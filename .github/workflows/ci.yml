@@ -10,6 +10,24 @@ on:
   workflow_dispatch:
 
 jobs:
+  profile-matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [core, tls, h2]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run tests (-Dprofile=${{ matrix.profile }})
+        run: zig build test -Dprofile=${{ matrix.profile }} --summary all
+
   test-audit-and-cross-compile:
     runs-on: ubuntu-latest
     steps:
