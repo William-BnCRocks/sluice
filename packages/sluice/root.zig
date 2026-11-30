@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-pub const version = "0.2.0";
+pub const version = "0.3.0";
 
 pub const core_io = @import("core_io");
 pub const tls = @import("tls");

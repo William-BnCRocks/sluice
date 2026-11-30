@@ -74,6 +74,9 @@ pub const Tls13BioFilter = struct {
 
             if (cfg.cert_pem_path != null and cfg.key_pem_path != null) {
                 try pki.x509.loadPemFilesIntoSslCtx(io, ssl_ctx, cfg.cacert_pem_path, cfg.cert_pem_path, cfg.key_pem_path);
+                if (cfg.cacert_pem_path != null) {
+                    c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
+                }
             } else {
                 leaf = try pki.x509.issueLeaf(null, cfg.ephemeral_cn.ptr, cfg.ephemeral_san.ptr, .server_auth, 1, 86400);
                 if (c.SSL_CTX_use_certificate(ssl_ctx, @ptrCast(leaf.?.cert)) != 1) return error.CertLoadFailed;
@@ -112,6 +115,9 @@ pub const Tls13BioFilter = struct {
             const new_ctx = try buildBaseSslCtx(self.enable_h2);
             errdefer c.SSL_CTX_free(new_ctx);
             try pki.x509.loadPemFilesIntoSslCtx(io, new_ctx, cacert_pem_path, cert_pem_path, key_pem_path);
+            if (cacert_pem_path != null) {
+                c.SSL_CTX_set_verify(new_ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
+            }
 
             if (self.ssl_ctx) |old_ctx| c.SSL_CTX_free(old_ctx);
             if (self.ephemeral_leaf) |*old_leaf| {
@@ -224,6 +230,18 @@ pub const Tls13BioFilter = struct {
                 if (n <= 0) break;
                 off += @intCast(n);
             }
+        }
+
+        pub fn writePlainPartial(self: *ConnState, plain: []const u8) usize {
+            if (comptime !build_options.enable_tls) return 0;
+            if (plain.len == 0) return 0;
+            const ssl = self.ssl orelse return 0;
+            const nb = self.net_bio orelse return 0;
+            const pending = c.BIO_ctrl_pending(nb);
+            const max_chunk = @min(plain.len, 4096);
+            if (pending + max_chunk + 256 > bio_buf_bytes) return 0;
+            const n = c.SSL_write(ssl, plain.ptr, @intCast(max_chunk));
+            return if (n > 0) @intCast(n) else 0;
         }
 
         pub fn shutdown(self: *ConnState) void {
