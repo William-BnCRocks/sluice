@@ -235,6 +235,7 @@ fn statusReason(status: u16) []const u8 {
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         425 => "Too Early",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -420,18 +421,26 @@ fn h2DataReadCb(
             return @intCast(n);
         },
         .file_region => |*fr| {
-            if (fr.remaining == 0 or builtin.os.tag == .windows) {
+            if (fr.remaining == 0) {
                 st.body_stream = .none;
                 data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
                 return 0;
             }
+            if (comptime builtin.os.tag == .windows) {
+                st.body_stream = .none;
+                return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            }
             const want: usize = @intCast(@min(fr.remaining, @min(length, 4096)));
-            const rc = std.posix.system.pread(fr.fd, buf[0..want].ptr, want, @intCast(fr.offset));
-            const r: isize = @bitCast(rc);
+            var r: isize = 0;
+            while (true) {
+                const rc = std.posix.system.pread(fr.fd, buf[0..want].ptr, want, @intCast(fr.offset));
+                r = @bitCast(rc);
+                if (r < 0 and std.posix.errno(rc) == .INTR) continue;
+                break;
+            }
             if (r <= 0) {
                 st.body_stream = .none;
-                data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
-                return 0;
+                return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
             }
             const got: usize = @intCast(r);
             fr.offset += got;
@@ -444,7 +453,10 @@ fn h2DataReadCb(
         },
         .stream => |bs| {
             const want = @min(length, 4096);
-            const maybe_n = bs.nextFn(bs.ctx, buf[0..want]) catch null;
+            const maybe_n = bs.nextFn(bs.ctx, buf[0..want]) catch {
+                st.body_stream = .none;
+                return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            };
             if (maybe_n) |n_u32| {
                 const n: usize = @min(@as(usize, n_u32), want);
                 if (n > 0) return @intCast(n);
@@ -1061,6 +1073,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     }
                 },
                 .file_region => |fr| {
+                    if (comptime builtin.os.tag == .windows) {
+                        if (fr.len > 0) return error.UnsupportedBodySource;
+                    }
                     st.body_stream = .{ .file_region = .{ .fd = fr.fd, .offset = fr.offset, .remaining = fr.len } };
                 },
                 .stream => |bs| {
@@ -1408,8 +1423,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             if (comptime !use_h2) return;
             const h2_sess = slot.h2_sess orelse return;
             slot.h2_cb_ctx.pump = self;
-            _ = c.nghttp2_session_send(h2_sess);
+            const rc = c.nghttp2_session_send(h2_sess);
             self.drainFilterIntoTx(slot);
+            if (rc < 0) {
+                self.releaseSlot(slot, true, .tls_error);
+            }
         }
 
         fn initSlotH2(self: *Self, idx: usize, now_ns: i64) bool {
@@ -1578,7 +1596,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             now_ns: i64,
         ) void {
             var p = core_io.poller.Poller(max_conns + 1){};
-            _ = p.add(listener.handle(), std.math.maxInt(usize), true, false);
+            _ = p.add(listener.handle(), std.math.maxInt(usize), self.active_conns < max_conns, false);
 
             for (&self.slots, 0..) |*slot, idx| {
                 if (!slot.active or !core_io.poller.isValid(slot.fd)) continue;
@@ -1594,10 +1612,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (l_ev.readable and self.active_conns < max_conns) {
                     if (listener.accept(io)) |stream| {
                         const fd = stream.handle();
-                        core_io.poller.setNonBlocking(fd);
-                        _ = self.openConnWithFd(fd, now_ns) catch {
+                        if (!core_io.poller.setNonBlocking(fd)) {
                             core_io.poller.closeSocket(fd);
-                        };
+                        } else {
+                            _ = self.openConnWithFd(fd, now_ns) catch {
+                                core_io.poller.closeSocket(fd);
+                            };
+                        }
                     } else |_| {}
                 }
 

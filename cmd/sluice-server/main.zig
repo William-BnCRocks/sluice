@@ -496,10 +496,15 @@ fn handleMultipartUpload(req_slice: []const u8, out_buf: []u8) http_server.Respo
     return .{ .status = 200, .content_type = "application/json", .body = .{ .slice = json } };
 }
 
-fn handleWhipEndpoint(req_slice: []const u8, out_buf: []u8) ![]const u8 {
+fn handleWhipEndpoint(
+    req_slice: []const u8,
+    loc_buf: *[64]u8,
+    etag_buf: *[32]u8,
+    sdp_buf: *[512]u8,
+) http_server.Response {
     const ct = findHeaderValue(req_slice, "Content-Type");
     if (!realtime.isSdpContentType(ct)) {
-        return "HTTP/1.1 415 Unsupported Media Type\r\nContent-Length: 19\r\nConnection: close\r\n\r\nexpected sdp offer\n";
+        return .{ .status = 415, .content_type = "text/plain", .body = .{ .slice = "expected sdp offer\n" } };
     }
     lockState();
     global_whip_sessions += 1;
@@ -507,13 +512,10 @@ fn handleWhipEndpoint(req_slice: []const u8, out_buf: []u8) ![]const u8 {
     const media_port = global_webrtc_session.local_port;
     unlockState();
 
-    var loc_buf: [64]u8 = undefined;
-    const loc = std.fmt.bufPrint(&loc_buf, "/whip/session-{d}", .{sess_id}) catch "/whip/session-1";
-    var etag_buf: [32]u8 = undefined;
-    const etag = std.fmt.bufPrint(&etag_buf, "whip-{d}", .{sess_id}) catch "whip-1";
-    var sdp_buf: [512]u8 = undefined;
-    const answer_sdp = try std.fmt.bufPrint(
-        &sdp_buf,
+    const loc = std.fmt.bufPrint(loc_buf, "/whip/session-{d}", .{sess_id}) catch "/whip/session-1";
+    const etag = std.fmt.bufPrint(etag_buf, "\"whip-{d}\"", .{sess_id}) catch "\"whip-1\"";
+    const answer_sdp = std.fmt.bufPrint(
+        sdp_buf,
         "v=0\r\n" ++
             "o=sluice 1 1 IN IP4 127.0.0.1\r\n" ++
             "s=sluice-webrtc\r\n" ++
@@ -523,8 +525,17 @@ fn handleWhipEndpoint(req_slice: []const u8, out_buf: []u8) ![]const u8 {
             "m=application {d} UDP/DTLS/SCTP webrtc-datachannel\r\n" ++
             "c=IN IP4 127.0.0.1\r\n",
         .{media_port},
-    );
-    return realtime.formatWhipCreatedResponse(out_buf, loc, etag, "stun:127.0.0.1:3478", answer_sdp);
+    ) catch return .{ .status = 500, .body = .{ .slice = "error" } };
+
+    var resp = http_server.Response{
+        .status = 201,
+        .content_type = "application/sdp",
+        .body = .{ .slice = answer_sdp },
+    };
+    _ = resp.addHeader("Location", loc);
+    _ = resp.addHeader("ETag", etag);
+    _ = resp.addHeader("Link", "<stun:127.0.0.1:3478>; rel=\"ice-server\"");
+    return resp;
 }
 
 fn handleStaticFile(
@@ -699,7 +710,7 @@ fn acmeHttpExchange(
     }
     if (total < 12) return error.InvalidAcmeResponse;
     const status = std.fmt.parseInt(u16, out_buf[9..12], 10) catch return error.InvalidAcmeResponse;
-    const sep = std.mem.indexOf(u8, out_buf[0..total], "\r\n\r\n") orelse total;
+    const sep = std.mem.indexOf(u8, out_buf[0..total], "\r\n\r\n") orelse return error.InvalidAcmeResponse;
     const head = out_buf[0..sep];
     const resp_body = if (sep + 4 <= total) out_buf[sep + 4 .. total] else "";
     return .{ .status = status, .head = head, .body = resp_body };
@@ -842,10 +853,13 @@ fn stunWorkerMain(job: StunJob) void {
     var served: u32 = 0;
     while (served < job.stun_max) : (served += 1) {
         const pkt = job.sock.receiveOne(job.io, &rx_buf) catch break;
-        const req = webrtc.parseStunHeader(rx_buf[0..pkt.len]) catch continue;
-        const resp = webrtc.encodeStunBindingResponse(req.transaction_id, pkt.peer, &tx_buf) catch continue;
-        const dgram = core_io.Datagram{ .peer = pkt.peer, .data = resp };
-        _ = job.sock.sendBatch(job.io, &.{dgram}) catch continue;
+        lockState();
+        const maybe_resp = global_webrtc_session.onDatagram(pkt.peer, rx_buf[0..pkt.len], &tx_buf);
+        unlockState();
+        if (maybe_resp) |resp| {
+            const dgram = core_io.Datagram{ .peer = pkt.peer, .data = resp };
+            _ = job.sock.sendBatch(job.io, &.{dgram}) catch continue;
+        }
     }
 }
 
@@ -1012,11 +1026,12 @@ fn dispatchPumpRequest(
     }
 
     if (parsed_head.method == .POST and std.mem.eql(u8, parsed_head.path, "/whip")) {
-        var out_buf: [1024]u8 = undefined;
-        const wire = handleWhipEndpoint(req_slice, &out_buf) catch
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror";
-        pump.respondRaw(ev.conn_id, wire) catch {};
-        recordTelemetry(req_slice, 201, 250_000);
+        var loc_buf: [64]u8 = undefined;
+        var etag_buf: [32]u8 = undefined;
+        var sdp_buf: [512]u8 = undefined;
+        const resp = handleWhipEndpoint(req_slice, &loc_buf, &etag_buf, &sdp_buf);
+        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+        recordTelemetry(req_slice, resp.status, 250_000);
         return;
     }
 
@@ -1039,14 +1054,31 @@ fn dispatchPumpRequest(
     }
 
     if (parsed_head.method == .GET and std.mem.eql(u8, parsed_head.path, "/events")) {
-        pump.beginSse(ev.conn_id) catch return;
-        pump.sendSseEvent(ev.conn_id, "1", "tick", "hello-sse", null) catch {};
-        pump.sendSseEvent(ev.conn_id, "2", "tick", "world-sse", null) catch {};
+        if (ev.stream_id > 0) {
+            const sse_payload = "id: 1\nevent: tick\ndata: hello-sse\n\nid: 2\nevent: tick\ndata: world-sse\n\n";
+            var resp = http_server.Response{
+                .status = 200,
+                .content_type = "text/event-stream",
+                .body = .{ .slice = sse_payload },
+            };
+            _ = resp.addHeader("Cache-Control", "no-cache");
+            pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+        } else {
+            pump.beginSse(ev.conn_id) catch return;
+            pump.sendSseEvent(ev.conn_id, "1", "tick", "hello-sse", null) catch {};
+            pump.sendSseEvent(ev.conn_id, "2", "tick", "world-sse", null) catch {};
+        }
         recordTelemetry(req_slice, 200, 200_000);
         return;
     }
 
     if (parsed_head.method == .GET and std.mem.eql(u8, parsed_head.path, "/ws")) {
+        if (ev.stream_id > 0) {
+            const bad = http_server.Response{ .status = 400, .body = .{ .slice = "websocket upgrade requires HTTP/1.1" } };
+            pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
+            recordTelemetry(req_slice, 400, 100_000);
+            return;
+        }
         if (findHeaderValue(req_slice, "Sec-WebSocket-Key")) |ws_key| {
             pump.upgradeWebSocket(ev.conn_id, ws_key) catch {};
             recordTelemetry(req_slice, 101, 200_000);
@@ -1228,12 +1260,13 @@ pub fn main(init: std.process.Init) !void {
         const srv_cert_pem = try pki.x509.exportCertPem(srv_leaf.cert, &buf1);
         const srv_chain = try std.fmt.bufPrint(&chain_buf, "{s}{s}", .{ srv_cert_pem, inter_pem });
         try acme.storage.writeFileAtomic(io, dir, "server.crt", srv_chain);
-        const srv_key_pem = try pki.x509.exportKeyPem(srv_leaf.pkey, &buf2);
-        try acme.storage.writeFileAtomic(io, dir, "server.key", srv_key_pem);
 
         const cli_cert_pem = try pki.x509.exportCertPem(cli_leaf.cert, &buf1);
         const cli_chain = try std.fmt.bufPrint(&chain_buf, "{s}{s}", .{ cli_cert_pem, inter_pem });
         try acme.storage.writeFileAtomic(io, dir, "client.crt", cli_chain);
+
+        const srv_key_pem = try pki.x509.exportKeyPem(srv_leaf.pkey, &buf2);
+        try acme.storage.writeFileAtomic(io, dir, "server.key", srv_key_pem);
         const cli_key_pem = try pki.x509.exportKeyPem(cli_leaf.pkey, &buf2);
         try acme.storage.writeFileAtomic(io, dir, "client.key", cli_key_pem);
 
@@ -1330,19 +1363,37 @@ pub fn main(init: std.process.Init) !void {
     var app = AppServer{};
     var rotate_serial: c_long = 2;
 
-    while (!global_draining.load(.acquire) and (max_requests == 0 or global_requests_total.load(.acquire) < max_requests or pump.activeCount() > 0)) {
-        if (global_draining.load(.acquire)) app.beginDrain();
+    var drain_ticks_remaining: u32 = 16;
+    while (true) {
+        const is_draining = global_draining.load(.acquire);
+        const hit_max = (max_requests > 0 and global_requests_total.load(.acquire) >= max_requests);
+        if (is_draining) app.beginDrain();
+
+        if (is_draining or hit_max) {
+            if (pump.activeCount() == 0 or drain_ticks_remaining == 0) break;
+            drain_ticks_remaining -= 1;
+        }
 
         // Race-free live ACME PEM hot-swap on the pump's own thread.
         if (global_acme_reload_pending.swap(false, .acq_rel)) {
             if (pump.reloadPemFiles(io, cacert_pem_path, acme_cert_path, acme_key_path)) |gen| {
+                lockState();
                 global_acme_generation = @intCast(gen);
+                unlockState();
             } else |_| {}
         }
         if (global_ephemeral_rotate_pending.swap(false, .acq_rel)) {
-            if (pump.rotateEphemeralLeaf("localhost", "DNS:localhost,IP:127.0.0.1", rotate_serial)) |gen| {
+            if (cert_pem_path != null and key_pem_path != null) {
+                if (pump.reloadPemFiles(io, cacert_pem_path, cert_pem_path.?, key_pem_path.?)) |gen| {
+                    lockState();
+                    global_acme_generation = @intCast(gen);
+                    unlockState();
+                } else |_| {}
+            } else if (pump.rotateEphemeralLeaf("localhost", "DNS:localhost,IP:127.0.0.1", rotate_serial)) |gen| {
                 rotate_serial += 1;
+                lockState();
                 global_acme_generation = @intCast(gen);
+                unlockState();
             } else |_| {}
         }
 
@@ -1353,7 +1404,11 @@ pub fn main(init: std.process.Init) !void {
         while (pump.pollEvent()) |ev| {
             switch (ev) {
                 .http_request => |req_ev| {
-                    dispatchPumpRequest(io, pump, &app, req_ev, static_dir, cors_origin, admin_token);
+                    if (max_requests == 0 or global_requests_total.load(.acquire) < max_requests) {
+                        dispatchPumpRequest(io, pump, &app, req_ev, static_dir, cors_origin, admin_token);
+                    } else {
+                        pump.closeConn(req_ev.conn_id);
+                    }
                 },
                 .ws_frame => |ws_ev| {
                     pump.sendWsFrame(ws_ev.conn_id, ws_ev.opcode, ws_ev.slice()) catch {};

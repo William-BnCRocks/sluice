@@ -781,17 +781,21 @@ test "TlsPump streams 128 KB BodySource.stream over ALPN HTTP/2 inside SimNet (z
     c.SSL_set_connect_state(cli_ssl);
 
     const CliState = struct {
+        total_bytes: usize = 0,
         total_q: usize = 0,
+        close_error_code: u32 = 0,
         closed: bool = false,
         fn onData(_: ?*c.nghttp2_session, _: u8, _: i32, data: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
             const st: *@This() = @ptrCast(@alignCast(ud.?));
+            st.total_bytes += len;
             for (data[0..len]) |b| {
                 if (b == 'Q') st.total_q += 1;
             }
             return 0;
         }
-        fn onClose(_: ?*c.nghttp2_session, _: i32, _: u32, ud: ?*anyopaque) callconv(.c) c_int {
+        fn onClose(_: ?*c.nghttp2_session, _: i32, err_code: u32, ud: ?*anyopaque) callconv(.c) c_int {
             const st: *@This() = @ptrCast(@alignCast(ud.?));
+            st.close_error_code = err_code;
             st.closed = true;
             return 0;
         }
@@ -893,5 +897,7 @@ test "TlsPump streams 128 KB BodySource.stream over ALPN HTTP/2 inside SimNet (z
     }
 
     try std.testing.expect(cli_state.closed);
+    try std.testing.expectEqual(@as(u32, c.NGHTTP2_NO_ERROR), cli_state.close_error_code);
+    try std.testing.expectEqual(@as(usize, 131_072), cli_state.total_bytes);
     try std.testing.expectEqual(@as(usize, 131_072), cli_state.total_q);
 }

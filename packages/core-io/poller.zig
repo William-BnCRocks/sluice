@@ -47,14 +47,15 @@ pub fn isValid(sock: SocketHandle) bool {
     }
 }
 
-pub fn setNonBlocking(sock: SocketHandle) void {
-    if (!isValid(sock)) return;
+pub fn setNonBlocking(sock: SocketHandle) bool {
+    if (!isValid(sock)) return false;
     if (comptime is_windows) {
         var mode: u32 = 1;
-        _ = ws2.ioctlsocket(sock, win_fionbio, &mode);
+        return ws2.ioctlsocket(sock, win_fionbio, &mode) == 0;
     }
     // On POSIX, recvNonBlocking/sendNonBlocking pass MSG.DONTWAIT per-call
     // so no fcntl syscall is required.
+    return true;
 }
 
 pub fn closeSocket(sock: SocketHandle) void {
@@ -108,7 +109,8 @@ pub fn sendNonBlocking(sock: SocketHandle, data: []const u8) WriteOutcome {
         if (ws2.WSAGetLastError() == win_wsaewouldblock) return .would_block;
         return .err;
     } else {
-        const rc = std.posix.system.sendto(sock, data.ptr, data.len, std.posix.MSG.DONTWAIT, null, 0);
+        const send_flags: u32 = std.posix.MSG.DONTWAIT | (if (@hasDecl(std.posix.MSG, "NOSIGNAL")) std.posix.MSG.NOSIGNAL else 0);
+        const rc = std.posix.system.sendto(sock, data.ptr, data.len, send_flags, null, 0);
         const n: isize = @bitCast(rc);
         if (n > 0) return .{ .bytes = @intCast(n) };
         const e = std.posix.errno(rc);
@@ -216,20 +218,27 @@ test "Poller detects live loopback TCP readiness and non-blocking recv/send" {
 
     var srv = try listener.accept(io);
     defer srv.close(io);
-    setNonBlocking(srv.handle());
+    try std.testing.expect(setNonBlocking(srv.handle()));
 
     try cli.writeAll(io, "poller-ok");
 
-    p.clear();
-    try std.testing.expect(p.add(srv.handle(), 42, true, true));
-    try std.testing.expect(p.wait(1000) >= 1);
-    const e1 = p.entry(0);
-    try std.testing.expectEqual(@as(usize, 42), e1.token);
-    try std.testing.expect(e1.readable);
-
     var rx: [32]u8 = undefined;
-    switch (recvNonBlocking(srv.handle(), &rx)) {
-        .bytes => |n| try std.testing.expectEqualStrings("poller-ok", rx[0..n]),
-        else => return error.UnexpectedRecvOutcome,
+    var total_rx: usize = 0;
+    for (0..8) |_| {
+        p.clear();
+        try std.testing.expect(p.add(srv.handle(), 42, true, false));
+        try std.testing.expect(p.wait(1000) >= 1);
+        const e1 = p.entry(0);
+        try std.testing.expectEqual(@as(usize, 42), e1.token);
+        try std.testing.expect(e1.readable);
+        switch (recvNonBlocking(srv.handle(), rx[total_rx..])) {
+            .bytes => |n| {
+                total_rx += n;
+                if (total_rx >= "poller-ok".len) break;
+            },
+            .would_block => continue,
+            else => return error.UnexpectedRecvOutcome,
+        }
     }
+    try std.testing.expectEqualStrings("poller-ok", rx[0..total_rx]);
 }

@@ -244,7 +244,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             now_ns: i64,
         ) void {
             var p = poller.Poller(max_conns + 1){};
-            _ = p.add(listener.handle(), std.math.maxInt(usize), true, false);
+            _ = p.add(listener.handle(), std.math.maxInt(usize), self.active_conns < max_conns, false);
 
             for (&self.slots, 0..) |*slot, idx| {
                 if (!slot.active or !poller.isValid(slot.fd)) continue;
@@ -257,10 +257,13 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
                 if (l_ev.readable and self.active_conns < max_conns) {
                     if (listener.accept(io)) |stream| {
                         const fd = stream.handle();
-                        poller.setNonBlocking(fd);
-                        _ = self.openConnWithFd(fd, now_ns) catch {
+                        if (!poller.setNonBlocking(fd)) {
                             poller.closeSocket(fd);
-                        };
+                        } else {
+                            _ = self.openConnWithFd(fd, now_ns) catch {
+                                poller.closeSocket(fd);
+                            };
+                        }
                     } else |_| {}
                 }
 
