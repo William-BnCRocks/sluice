@@ -240,7 +240,9 @@ fn statusReason(status: u16) []const u8 {
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         else => "OK",
     };
 }

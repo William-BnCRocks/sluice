@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-pub const version = "0.3.0";
+pub const version = "0.4.0";
 
 pub const core_io = @import("core_io");
 pub const tls = @import("tls");
@@ -45,6 +45,19 @@ pub const StreamPump = http_server.StreamPump;
 pub const PassThroughFilter = http_server.PassThroughFilter;
 pub const HttpPump = http_server.HttpPump;
 pub const Tls13BioFilter = http_server.Tls13BioFilter;
+pub const Tls13ClientBioFilter = http_server.Tls13ClientBioFilter;
+pub const TlsClientConfig = http_server.TlsClientConfig;
+pub const ClientPump = http_server.ClientPump;
+pub const HttpClientPump = http_server.HttpClientPump;
+pub const TlsClientPump = http_server.TlsClientPump;
+pub const ClientPumpEvent = http_server.ClientPumpEvent;
+pub const ClientCloseReason = http_server.ClientCloseReason;
+pub const HttpResponseEvent = http_server.HttpResponseEvent;
+pub const EdgeNode = http_server.EdgeNode;
+pub const HttpEdgeNode = http_server.HttpEdgeNode;
+pub const TlsEdgeNode = http_server.TlsEdgeNode;
+pub const EdgeEvent = http_server.EdgeEvent;
+pub const EdgeStats = http_server.EdgeStats;
 pub const serveHttpPump = http_server.serveHttpPump;
 pub const serveHttpPumpListener = http_server.serveHttpPumpListener;
 pub const TlsPump = http_server.TlsPump;

@@ -27,6 +27,21 @@ pub const StreamPump = stream_pump.StreamPump;
 pub const PassThroughFilter = stream_pump.PassThroughFilter;
 pub const HttpPump = stream_pump.HttpPump;
 pub const Tls13BioFilter = tls_filter.Tls13BioFilter;
+pub const Tls13ClientBioFilter = tls_filter.Tls13ClientBioFilter;
+pub const TlsClientConfig = tls_filter.TlsClientConfig;
+pub const client_pump = @import("client_pump.zig");
+pub const ClientPump = client_pump.ClientPump;
+pub const HttpClientPump = client_pump.HttpClientPump;
+pub const TlsClientPump = client_pump.TlsClientPump;
+pub const ClientPumpEvent = client_pump.ClientPumpEvent;
+pub const ClientCloseReason = client_pump.ClientCloseReason;
+pub const HttpResponseEvent = client_pump.HttpResponseEvent;
+pub const edge_node = @import("edge_node.zig");
+pub const EdgeNode = edge_node.EdgeNode;
+pub const HttpEdgeNode = edge_node.HttpEdgeNode;
+pub const TlsEdgeNode = edge_node.TlsEdgeNode;
+pub const EdgeEvent = edge_node.EdgeEvent;
+pub const EdgeStats = edge_node.EdgeStats;
 pub const serveHttpPump = serve.serveHttpPump;
 pub const serveHttpPumpListener = serve.serveHttpPumpListener;
 pub const tls_pump = @import("tls_pump.zig");
@@ -446,6 +461,9 @@ test {
     _ = tls_pump;
     _ = @import("live_loopback.zig");
     _ = @import("sim_faults.zig");
+    _ = client_pump;
+    _ = edge_node;
+    _ = @import("chaos_proxy.zig");
 }
 
 test {

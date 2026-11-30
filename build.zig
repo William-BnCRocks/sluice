@@ -216,6 +216,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "tls", .module = tls_mod },
             .{ .name = "pki", .module = pki_mod },
             .{ .name = "acme", .module = acme_mod },
+            .{ .name = "client", .module = client_mod },
             .{ .name = "cluster", .module = cluster_mod },
             .{ .name = "http_wire", .module = http_wire_mod },
             .{ .name = "http_middleware", .module = http_middleware_mod },
