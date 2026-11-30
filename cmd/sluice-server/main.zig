@@ -1556,7 +1556,14 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--io-timeout-ms")) {
             if (args.next()) |t_str| io_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch 5_000;
         } else if (std.mem.eql(u8, arg, "--max-body-bytes")) {
-            if (args.next()) |b_str| max_body_bytes = std.fmt.parseInt(u32, b_str, 10) catch 12_288;
+            if (args.next()) |b_str| {
+                max_body_bytes = std.fmt.parseInt(u32, b_str, 10) catch {
+                    std.debug.print("sluice-server: invalid --max-body-bytes '{s}'\n", .{b_str});
+                    return error.InvalidMaxBodyBytes;
+                };
+            } else {
+                return error.InvalidMaxBodyBytes;
+            }
         } else if (std.mem.eql(u8, arg, "--admin-token")) {
             admin_token = args.next();
         } else if (std.mem.eql(u8, arg, "--h3-probe")) {
@@ -1572,7 +1579,8 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--rate-limit <burst>]\n" ++
                 "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>] [--mtls-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
-                "                     [--acme-domain <host>] [--admin-token <token>] [--h3-probe <port> <path>]\n",
+                "                     [--acme-domain <host>] [--max-body-bytes <1..16384>] [--admin-token <token>]\n" ++
+                "                     [--h3-probe <port> <path>]\n",
             .{},
         );
         return;
@@ -1669,10 +1677,15 @@ pub fn main(init: std.process.Init) !void {
         cert_status = if (reloaded) "reloaded-pem" else "generated+saved-pem";
     }
 
-    const effective_max_body_bytes: u32 = @min(
-        if (max_body_bytes == 0) 12_288 else max_body_bytes,
-        @as(u32, @intCast(http_server.stream_pump.req_buf_bytes)),
-    );
+    const max_slab_bytes: u32 = @intCast(http_server.stream_pump.req_buf_bytes);
+    if (max_body_bytes == 0 or max_body_bytes > max_slab_bytes) {
+        std.debug.print(
+            "sluice-server: --max-body-bytes must be between 1 and {d} bytes (StreamPump request slab capacity)\n",
+            .{max_slab_bytes},
+        );
+        return error.MaxBodyBytesExceedsSlab;
+    }
+    const effective_max_body_bytes: u32 = max_body_bytes;
     const pump = &global_pump;
     try pump.initInPlace(io, .{
         .cacert_pem_path = cacert_pem_path,
