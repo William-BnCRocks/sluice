@@ -24,8 +24,8 @@ jobs:
       - name: Check formatting
         run: zig fmt --check packages cmd build.zig examples/hello-server/main.zig examples/hello-server/build.zig examples/sim-demo/main.zig
 
-      - name: Run all package tests (Debug)
-        run: zig build test --summary all
+      - name: Run full audit gate (Debug + SimNet chaos + x86_64-windows)
+        run: zig build audit -j2 --summary all
 
       - name: Run all package tests (ReleaseSafe)
         run: zig build test -Doptimize=ReleaseSafe --summary all
@@ -54,7 +54,7 @@ jobs:
       - name: Live ReleaseFast 8-probe sluice-audit gate + SIGTERM drain
         run: |
           zig build -Doptimize=ReleaseFast
-          ./zig-out/bin/sluice-server --port 18444 --workers 4 --admin-token ci-audit-secret --max-body-bytes 1048576 &
+          ./zig-out/bin/sluice-server --port 18444 --workers 4 --admin-token ci-audit-secret --max-body-bytes 16384 &
           SRV_PID=$!
           sleep 0.5
           ./zig-out/bin/sluice-audit --port 18444 --admin-token ci-audit-secret
