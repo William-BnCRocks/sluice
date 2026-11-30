@@ -77,7 +77,8 @@ pub fn saveCertPairAtomic(
     try writeKeyFileAtomic(io, dir, "privkey.pem", key_pem);
 }
 
-/// Loads `fullchain.pem` and `privkey.pem` into caller-owned fixed buffers.
+/// Loads `fullchain.pem` and `privkey.pem` into caller-owned fixed buffers,
+/// enforcing owner-only (`0600`) permissions on `privkey.pem` on POSIX targets.
 pub fn loadCertPair(
     io: Io,
     dir: Dir,
@@ -85,6 +86,11 @@ pub fn loadCertPair(
     out_key: []u8,
 ) !struct { cert_len: usize, key_len: usize } {
     const cert_slice = try dir.readFile(io, "fullchain.pem", out_cert);
+    if (comptime builtin.os.tag != .windows) {
+        var key_file = try dir.openFile(io, "privkey.pem", .{});
+        defer key_file.close(io);
+        try key_file.setPermissions(io, .fromMode(0o600));
+    }
     const key_slice = try dir.readFile(io, "privkey.pem", out_key);
     return .{ .cert_len = cert_slice.len, .key_len = key_slice.len };
 }

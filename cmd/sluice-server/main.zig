@@ -261,7 +261,7 @@ fn metricsHandler(_: *const http_server.RequestContext) http_server.Response {
 fn spansHandler(_: *const http_server.RequestContext) http_server.Response {
     lockState();
     defer unlockState();
-    var batch: [32]telemetry.SpanRecord = undefined;
+    var batch: [16]telemetry.SpanRecord = undefined;
     var count: usize = 0;
     while (count < batch.len) {
         const rec = global_spans.pop() orelse break;
@@ -1382,6 +1382,37 @@ fn dispatchPumpRequest(
     var resp = app.dispatchRaw(req_slice, null, ev.now_ns);
     if (allow_origin) |ao| {
         _ = resp.addHeader("Access-Control-Allow-Origin", ao);
+    }
+    const app_inline_limit: usize = if (ev.stream_id > 0) http_server.stream_pump.h2_resp_buf_bytes else 8192;
+    if (resp.body == .slice and resp.body.slice.len > app_inline_limit) {
+        const sl = resp.body.slice;
+        const slot = acquireStaticBufSlot() orelse {
+            const busy = http_server.Response{ .status = 503, .body = .{ .slice = "response buffers busy" } };
+            pump.respondStream(ev.conn_id, ev.stream_id, &busy) catch {};
+            recordTelemetry(req_slice, 503, 100_000);
+            return;
+        };
+        if (sl.len > slot.data.len) {
+            StaticBufSlot.releaseFn(slot);
+            const too_large = http_server.Response{ .status = 500, .body = .{ .slice = "response too large" } };
+            pump.respondStream(ev.conn_id, ev.stream_id, &too_large) catch {};
+            recordTelemetry(req_slice, 500, 100_000);
+            return;
+        }
+        @memcpy(slot.data[0..sl.len], sl);
+        slot.start = 0;
+        slot.len = sl.len;
+        slot.off = 0;
+        resp.body = .{ .stream = .{
+            .ctx = slot,
+            .nextFn = StaticBufSlot.nextFn,
+            .releaseFn = StaticBufSlot.releaseFn,
+        } };
+        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {
+            StaticBufSlot.releaseFn(slot);
+        };
+        recordTelemetry(req_slice, resp.status, 250_000);
+        return;
     }
     pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
     recordTelemetry(req_slice, resp.status, 250_000);

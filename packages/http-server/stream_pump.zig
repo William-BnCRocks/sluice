@@ -1050,6 +1050,16 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         pub fn respondStream(self: *Self, conn_id: ConnId, stream_id: i32, resp: *const http_server.Response) !void {
+            return self.submitH2Response(conn_id, stream_id, resp, true);
+        }
+
+        fn submitH2Response(
+            self: *Self,
+            conn_id: ConnId,
+            stream_id: i32,
+            resp: *const http_server.Response,
+            flush_now: bool,
+        ) !void {
             if (stream_id <= 0) {
                 return self.respond(conn_id, resp);
             }
@@ -1120,8 +1130,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 return error.H2SubmitFailed;
             }
 
-            self.flushH2Tx(slot);
-            self.drainFilterIntoTx(slot);
+            if (flush_now) {
+                self.flushH2Tx(slot);
+                self.drainFilterIntoTx(slot);
+            }
         }
 
         pub fn dispatchApp(
@@ -1440,12 +1452,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 const st = slot.findH2Stream(frame.*.hd.stream_id) orelse return 0;
                 if (st.body_overflow) {
                     const err_resp = http_server.Response{ .status = 413, .body = .{ .slice = "payload too large" } };
-                    self.respondStream(slot.conn_id, st.stream_id, &err_resp) catch {};
+                    self.submitH2Response(slot.conn_id, st.stream_id, &err_resp, false) catch {};
                     return 0;
                 }
                 if (st.framing_error or (st.content_length_hdr != null and st.content_length_hdr.? != st.body_len)) {
                     const err_resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
-                    self.respondStream(slot.conn_id, st.stream_id, &err_resp) catch {};
+                    self.submitH2Response(slot.conn_id, st.stream_id, &err_resp, false) catch {};
                     return 0;
                 }
                 const raw_len = st.buildRawHttp1();
@@ -1459,7 +1471,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     } });
                 } else {
                     const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
-                    self.respondStream(slot.conn_id, st.stream_id, &err_resp) catch {};
+                    self.submitH2Response(slot.conn_id, st.stream_id, &err_resp, false) catch {};
                 }
             }
             return 0;
