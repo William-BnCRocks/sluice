@@ -20,7 +20,7 @@ fn writeFileAtomicWithPermissions(
     dir: Dir,
     filename: []const u8,
     data: []const u8,
-    permissions: Io.File.Permissions,
+    explicit_permissions: ?Io.File.Permissions,
 ) !void {
     if (filename.len == 0 or filename.len > 120) return error.InvalidPath;
     if (data.len > pem_bytes_max) return error.PayloadTooLarge;
@@ -30,7 +30,7 @@ fn writeFileAtomicWithPermissions(
 
     var file = try dir.createFile(io, tmp_name, .{
         .truncate = true,
-        .permissions = permissions,
+        .permissions = explicit_permissions orelse .default_file,
     });
     var closed = false;
     errdefer {
@@ -39,7 +39,9 @@ fn writeFileAtomicWithPermissions(
     }
 
     if (comptime builtin.os.tag != .windows) {
-        try file.setPermissions(io, permissions);
+        if (explicit_permissions) |perms| {
+            try file.setPermissions(io, perms);
+        }
     }
     try file.writeStreamingAll(io, data);
     file.close(io);
@@ -51,14 +53,14 @@ fn writeFileAtomicWithPermissions(
 /// Atomically writes `data` to `filename` inside `dir` by writing `<filename>.tmp`
 /// and renaming it into place so concurrent readers never observe partial files.
 pub fn writeFileAtomic(io: Io, dir: Dir, filename: []const u8, data: []const u8) !void {
-    return writeFileAtomicWithPermissions(io, dir, filename, data, .default_file);
+    return writeFileAtomicWithPermissions(io, dir, filename, data, null);
 }
 
 /// Atomically writes sensitive private key material with owner-only (`0600`)
 /// permissions on POSIX platforms.
 pub fn writeKeyFileAtomic(io: Io, dir: Dir, filename: []const u8, data: []const u8) !void {
-    const perms: Io.File.Permissions = if (comptime builtin.os.tag == .windows)
-        .default_file
+    const perms: ?Io.File.Permissions = if (comptime builtin.os.tag == .windows)
+        null
     else
         .fromMode(0o600);
     return writeFileAtomicWithPermissions(io, dir, filename, data, perms);

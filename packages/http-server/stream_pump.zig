@@ -318,6 +318,9 @@ const H2StreamSlot = struct {
     authority_len: u16 = 0,
     extra_hdrs: [512]u8 = @splat(0),
     extra_hdrs_len: u16 = 0,
+    content_length_hdr: ?u32 = null,
+    framing_error: bool = false,
+    body_overflow: bool = false,
     body_buf: [1024]u8 = @splat(0),
     body_len: u16 = 0,
     raw_req_buf: [h2_raw_req_bytes]u8 = @splat(0),
@@ -336,6 +339,9 @@ const H2StreamSlot = struct {
         self.path_len = 0;
         self.authority_len = 0;
         self.extra_hdrs_len = 0;
+        self.content_length_hdr = null;
+        self.framing_error = false;
+        self.body_overflow = false;
         self.body_len = 0;
         self.raw_req_len = 0;
         self.resp_len = 0;
@@ -359,7 +365,7 @@ const H2StreamSlot = struct {
             @memcpy(self.raw_req_buf[pos .. pos + self.extra_hdrs_len], self.extra_hdrs[0..self.extra_hdrs_len]);
             pos += self.extra_hdrs_len;
         }
-        if (self.body_len > 0) {
+        if (self.body_len > 0 or self.content_length_hdr != null) {
             const cl = std.fmt.bufPrint(self.raw_req_buf[pos..], "Content-Length: {d}\r\n", .{self.body_len}) catch return 0;
             pos += cl.len;
         }
@@ -887,6 +893,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     conn_id,
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error",
                 );
+                if (resp.body == .stream) {
+                    if (resp.body.stream.releaseFn) |rel| rel(resp.body.stream.ctx);
+                }
                 return;
             };
 
@@ -1107,7 +1116,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             };
             const rc = c.nghttp2_submit_response2(h2_sess, stream_id, &nvs, nv_count, &provider);
             if (rc != 0) {
-                st.body_stream.clear();
+                st.body_stream = .none;
                 return error.H2SubmitFailed;
             }
 
@@ -1134,6 +1143,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     const scr_end = scr_start + scratch.len;
                     const max_inline: usize = if (ev.stream_id > 0) h2_resp_buf_bytes else 8192;
                     if (ptr_val >= scr_start and ptr_val < scr_end and body_slice.len > max_inline) {
+                        const err_resp = http_server.Response{
+                            .status = 500,
+                            .body = .{ .slice = "response exceeds inline scratch buffer" },
+                        };
+                        _ = self.respondStream(ev.conn_id, ev.stream_id, &err_resp) catch {};
                         return error.BufferTooSmall;
                     }
                 }
@@ -1352,6 +1366,22 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 @memcpy(st.authority[0..n], v[0..n]);
                 st.authority_len = @intCast(n);
             } else if (k.len > 0 and k[0] != ':') {
+                if (std.ascii.eqlIgnoreCase(k, "content-length")) {
+                    const trimmed = std.mem.trim(u8, v, " \t");
+                    const parsed_cl = std.fmt.parseInt(u32, trimmed, 10) catch {
+                        st.framing_error = true;
+                        return 0;
+                    };
+                    if (st.content_length_hdr) |prev| {
+                        if (prev != parsed_cl) st.framing_error = true;
+                    } else {
+                        st.content_length_hdr = parsed_cl;
+                    }
+                    if (parsed_cl > self.cfg.max_body_bytes or parsed_cl > st.body_buf.len) {
+                        st.body_overflow = true;
+                    }
+                    return 0;
+                }
                 const need = k.len + 2 + v.len + 2;
                 if (st.extra_hdrs_len + need <= st.extra_hdrs.len) {
                     var pos: usize = st.extra_hdrs_len;
@@ -1366,6 +1396,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     st.extra_hdrs[pos + 1] = '\n';
                     pos += 2;
                     st.extra_hdrs_len = @intCast(pos);
+                } else {
+                    st.framing_error = true;
                 }
             }
             return 0;
@@ -1384,10 +1416,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const slot = &self.slots[cb_ctx.slot_idx];
             const st = slot.findH2Stream(stream_id) orelse return 0;
             const avail = st.body_buf.len - st.body_len;
-            const n = @min(len, avail);
-            if (n > 0) {
-                @memcpy(st.body_buf[st.body_len .. st.body_len + n], data[0..n]);
-                st.body_len += @intCast(n);
+            if (len > avail or @as(u64, st.body_len) + len > self.cfg.max_body_bytes) {
+                st.body_overflow = true;
+                return 0;
+            }
+            if (len > 0) {
+                @memcpy(st.body_buf[st.body_len .. st.body_len + len], data[0..len]);
+                st.body_len += @intCast(len);
             }
             return 0;
         }
@@ -1403,6 +1438,16 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 const self = cb_ctx.pump orelse return 0;
                 const slot = &self.slots[cb_ctx.slot_idx];
                 const st = slot.findH2Stream(frame.*.hd.stream_id) orelse return 0;
+                if (st.body_overflow) {
+                    const err_resp = http_server.Response{ .status = 413, .body = .{ .slice = "payload too large" } };
+                    self.respondStream(slot.conn_id, st.stream_id, &err_resp) catch {};
+                    return 0;
+                }
+                if (st.framing_error or (st.content_length_hdr != null and st.content_length_hdr.? != st.body_len)) {
+                    const err_resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
+                    self.respondStream(slot.conn_id, st.stream_id, &err_resp) catch {};
+                    return 0;
+                }
                 const raw_len = st.buildRawHttp1();
                 if (raw_len > 0) {
                     self.pushEvent(.{ .http_request = .{
@@ -1412,6 +1457,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         .raw_len = raw_len,
                         .now_ns = cb_ctx.now_ns,
                     } });
+                } else {
+                    const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
+                    self.respondStream(slot.conn_id, st.stream_id, &err_resp) catch {};
                 }
             }
             return 0;
@@ -1628,8 +1676,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             poll_timeout_ms: i32,
             now_ns: i64,
         ) void {
+            _ = io;
+            const listener_token = std.math.maxInt(usize);
             var p = core_io.poller.Poller(max_conns + 1){};
-            _ = p.add(listener.handle(), std.math.maxInt(usize), self.accept_enabled and self.active_conns < max_conns, false);
+            if (self.accept_enabled and self.active_conns < max_conns and core_io.poller.isValid(listener.handle())) {
+                _ = p.add(listener.handle(), listener_token, true, false);
+            }
 
             for (&self.slots, 0..) |*slot, idx| {
                 if (!slot.active or !core_io.poller.isValid(slot.fd)) continue;
@@ -1641,22 +1693,22 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
             const ready = p.wait(poll_timeout_ms);
             if (ready > 0) {
-                const l_ev = p.entry(0);
-                _ = io;
-                if (l_ev.readable and self.accept_enabled and self.active_conns < max_conns) {
-                    switch (core_io.poller.acceptNonBlocking(listener.handle())) {
-                        .accepted => |fd| {
-                            _ = self.openConnWithFd(fd, now_ns) catch {
-                                core_io.poller.closeSocket(fd);
-                            };
-                        },
-                        .would_block, .err => {},
-                    }
-                }
-
                 var rx_buf: [8192]u8 = undefined;
-                for (1..p.len) |fi| {
+                for (0..p.len) |fi| {
                     const ev = p.entry(fi);
+                    if (ev.token == listener_token) {
+                        if (ev.readable and self.accept_enabled and self.active_conns < max_conns) {
+                            switch (core_io.poller.acceptNonBlocking(listener.handle())) {
+                                .accepted => |fd| {
+                                    _ = self.openConnWithFd(fd, now_ns) catch {
+                                        core_io.poller.closeSocket(fd);
+                                    };
+                                },
+                                .would_block, .err => {},
+                            }
+                        }
+                        continue;
+                    }
                     if (!ev.readable and !ev.writable and !ev.err) continue;
                     const slot = &self.slots[ev.token];
                     if (!slot.active or !core_io.poller.isValid(slot.fd)) continue;

@@ -125,7 +125,7 @@ fn decodeChunkedBodyInPlace(raw: []u8) ![]u8 {
             }
             return error.MalformedChunked;
         }
-        if (rpos + chunk_len + 2 > raw.len) return error.MalformedChunked;
+        if (raw.len - rpos < 2 or chunk_len > raw.len - rpos - 2) return error.MalformedChunked;
         if (raw[rpos + chunk_len] != '\r' or raw[rpos + chunk_len + 1] != '\n') return error.MalformedChunked;
         std.mem.copyForwards(u8, raw[wpos .. wpos + chunk_len], raw[rpos .. rpos + chunk_len]);
         wpos += chunk_len;
@@ -977,9 +977,12 @@ fn openSecureKeyDir(io: std.Io, dir_path: []const u8) !std.Io.Dir {
     else
         .fromMode(0o700);
     _ = try cwd.createDirPathStatus(io, dir_path, dir_perms);
-    const dir = try cwd.openDir(io, dir_path, .{});
+    var dir = try cwd.openDir(io, dir_path, .{});
     if (comptime builtin.os.tag != .windows) {
-        dir.setPermissions(io, dir_perms) catch {};
+        dir.setPermissions(io, dir_perms) catch |err| {
+            dir.close(io);
+            return err;
+        };
     }
     return dir;
 }
@@ -1155,8 +1158,13 @@ fn dispatchPumpRequest(
                 var expected_cl: ?usize = null;
                 var bad_framing = false;
 
-                if (std.mem.indexOf(u8, up_head, "\r\n")) |first_crlf| {
-                    var hdr_it = std.mem.splitSequence(u8, up_head[first_crlf + 2 ..], "\r\n");
+                const first_crlf_opt = std.mem.indexOf(u8, up_head, "\r\n");
+                const status_line = if (first_crlf_opt) |idx| up_head[0..idx] else up_head;
+                const hdr_section = if (first_crlf_opt) |idx| up_head[idx + 2 ..] else "";
+                if (!std.mem.startsWith(u8, status_line, "HTTP/1.") or res.status < 100) {
+                    bad_framing = true;
+                } else if (hdr_section.len > 0) {
+                    var hdr_it = std.mem.splitSequence(u8, hdr_section, "\r\n");
                     while (hdr_it.next()) |line| {
                         if (line.len == 0) continue;
                         const colon = std.mem.indexOfScalar(u8, line, ':') orelse {
@@ -1197,14 +1205,16 @@ fn dispatchPumpRequest(
                             break;
                         }
                     }
-                } else {
-                    bad_framing = true;
                 }
 
                 if (is_chunked and expected_cl != null) bad_framing = true;
 
+                const is_bodyless = (parsed_head.method == .HEAD or (res.status >= 100 and res.status < 200) or res.status == 204 or res.status == 304);
                 var decoded_slice: []const u8 = res.wire[body_start..];
-                if (!bad_framing and is_chunked) {
+                if (is_bodyless) {
+                    if (raw_body_len != 0) bad_framing = true;
+                    decoded_slice = "";
+                } else if (!bad_framing and is_chunked) {
                     if (wire_in_slot and raw_body_len > 0) {
                         decoded_slice = decodeChunkedBodyInPlace(slot.data[body_start .. body_start + raw_body_len]) catch blk: {
                             bad_framing = true;
@@ -1562,13 +1572,17 @@ pub fn main(init: std.process.Init) !void {
         cert_status = if (reloaded) "reloaded-pem" else "generated+saved-pem";
     }
 
+    const effective_max_body_bytes: u32 = @min(
+        if (max_body_bytes == 0) 12_288 else max_body_bytes,
+        @as(u32, @intCast(http_server.stream_pump.req_buf_bytes)),
+    );
     const pump = &global_pump;
     try pump.initInPlace(io, .{
         .cacert_pem_path = cacert_pem_path,
         .cert_pem_path = cert_pem_path,
         .key_pem_path = key_pem_path,
         .idle_timeout_ns = @as(i64, io_timeout_ms) * 1_000_000,
-        .max_body_bytes = max_body_bytes,
+        .max_body_bytes = effective_max_body_bytes,
         .enable_h2 = build_options.enable_h2,
     });
     defer pump.deinit();
@@ -1703,6 +1717,9 @@ pub fn main(init: std.process.Init) !void {
                 .http_request => |req_ev| {
                     if (max_requests == 0 or global_requests_total.load(.acquire) < max_requests) {
                         dispatchPumpRequest(io, pump, &app, req_ev, static_dir, cors_origin, admin_token);
+                    } else if (req_ev.stream_id > 0) {
+                        const busy = http_server.Response{ .status = 503, .body = .{ .slice = "draining" } };
+                        pump.respondStream(req_ev.conn_id, req_ev.stream_id, &busy) catch {};
                     } else {
                         pump.closeConn(req_ev.conn_id);
                     }
