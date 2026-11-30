@@ -33,6 +33,8 @@ const c = http_wire.c_cores.c;
 const workers_max: u32 = 16;
 const ServerPump = http_server.tls_pump.TlsPump(64, 128);
 var global_pump: ServerPump = undefined;
+var global_static_file_bufs: [16][65536]u8 = undefined;
+var global_static_buf_cursor: usize = 0;
 var global_acme_reload_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var global_ephemeral_rotate_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
@@ -564,8 +566,10 @@ fn handleStaticFile(
         return .{ .status = 404, .body = .{ .slice = "not found" } };
     defer dir.close(io);
 
-    const data = dir.readFile(io, rel_path, file_buf) catch
-        return .{ .status = 404, .body = .{ .slice = "not found" } };
+    const data = dir.readFile(io, rel_path, file_buf) catch |err| switch (err) {
+        error.FileTooBig => return .{ .status = 413, .body = .{ .slice = "static file too large" } },
+        else => return .{ .status = 404, .body = .{ .slice = "not found" } },
+    };
 
     var h: u64 = 14695981039346656037;
     for (data) |b| {
@@ -660,6 +664,13 @@ fn handleReverseProxy(
         const n = up_stream.read(io, raw_out[total..]) catch break;
         if (n == 0) break;
         total += n;
+    }
+    if (total == raw_out.len) {
+        var extra: [1]u8 = undefined;
+        const more = up_stream.read(io, &extra) catch 0;
+        if (more > 0) {
+            return .{ .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 27\r\nConnection: close\r\n\r\nupstream response too large", .status = 502 };
+        }
     }
     if (total == 0) {
         return .{ .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway", .status = 502 };
@@ -1005,9 +1016,22 @@ fn dispatchPumpRequest(
     if (global_proxy_config.route_count > 0 and !isControlPlanePath(parsed_head.path)) {
         const req_host = findHeaderValue(req_slice, "Host");
         if (global_proxy_config.matchRoute(req_host, parsed_head.path)) |proxy_route| {
-            var raw_out: [32768]u8 = undefined;
-            const res = handleReverseProxy(io, proxy_route, req_slice, &raw_out);
-            pump.respondRaw(ev.conn_id, res.wire) catch {};
+            const buf_idx = global_static_buf_cursor;
+            global_static_buf_cursor = (global_static_buf_cursor + 1) % global_static_file_bufs.len;
+            const res = handleReverseProxy(io, proxy_route, req_slice, global_static_file_bufs[buf_idx][0..32768]);
+            if (ev.stream_id > 0) {
+                const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n");
+                const up_head = if (sep) |idx| res.wire[0..idx] else "";
+                const up_body = if (sep) |idx| res.wire[idx + 4 ..] else "";
+                const resp = http_server.Response{
+                    .status = res.status,
+                    .content_type = findHeaderValue(up_head, "Content-Type"),
+                    .body = .{ .slice = up_body },
+                };
+                pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+            } else {
+                pump.respondRaw(ev.conn_id, res.wire) catch {};
+            }
             recordTelemetry(req_slice, res.status, 500_000);
             return;
         }
@@ -1037,10 +1061,11 @@ fn dispatchPumpRequest(
 
     if (std.mem.startsWith(u8, parsed_head.path, "/static/")) {
         if (static_dir) |sdir| {
-            var file_buf: [65536]u8 = undefined;
+            const buf_idx = global_static_buf_cursor;
+            global_static_buf_cursor = (global_static_buf_cursor + 1) % global_static_file_bufs.len;
             var etag_buf: [64]u8 = undefined;
             var range_buf: [64]u8 = undefined;
-            const resp = handleStaticFile(io, sdir, req_slice, &file_buf, &etag_buf, &range_buf);
+            const resp = handleStaticFile(io, sdir, req_slice, &global_static_file_bufs[buf_idx], &etag_buf, &range_buf);
             pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
             recordTelemetry(req_slice, resp.status, 200_000);
         } else {
@@ -1196,6 +1221,10 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("sluice-server requires -Dprofile=tls, h2, or full (AWS-LC TLS 1.3)\n", .{});
         return;
     }
+    if (proxy_v2) {
+        std.debug.print("sluice-server: --proxy-v2 is not yet supported on TlsPump\n", .{});
+        return error.UnsupportedProxyV2;
+    }
 
     if (h3_probe_port) |target_port| {
         const res = try http_wire.quic_h3.h3GetOverUdp(io, target_port, h3_probe_path);
@@ -1313,7 +1342,17 @@ pub fn main(init: std.process.Init) !void {
 
     var h3_thread: ?std.Thread = null;
     if (h3_max > 0 and h3_udp != null) {
-        h3_leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
+        if (cert_pem_path != null and key_pem_path != null) {
+            var h3_cert_buf: [16384]u8 = @splat(0);
+            var h3_key_buf: [16384]u8 = @splat(0);
+            defer std.crypto.secureZero(u8, &h3_key_buf);
+            const cwd = std.Io.Dir.cwd();
+            const h3_cert_pem = try cwd.readFile(io, cert_pem_path.?, &h3_cert_buf);
+            const h3_key_pem = try cwd.readFile(io, key_pem_path.?, &h3_key_buf);
+            h3_leaf = try pki.x509.importPem(h3_cert_pem, h3_key_pem);
+        } else {
+            h3_leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
+        }
         h3_thread = try std.Thread.spawn(.{}, h3WorkerMain, .{H3Job{
             .io = io,
             .sock = &h3_udp.?,
@@ -1344,6 +1383,10 @@ pub fn main(init: std.process.Init) !void {
 
     var acme_thread: ?std.Thread = null;
     if (acme_server) |aspec| {
+        const cwd = std.Io.Dir.cwd();
+        try cwd.createDirPath(io, effective_acme_dir);
+        var check_dir = try cwd.openDir(io, effective_acme_dir, .{});
+        check_dir.close(io);
         const ahp = try http_server.proxy.parseHostPort(aspec);
         acme_thread = try std.Thread.spawn(.{}, runLiveAcmeIssuance, .{AcmeJob{
             .io = io,
@@ -1370,6 +1413,7 @@ pub fn main(init: std.process.Init) !void {
         if (is_draining) app.beginDrain();
 
         if (is_draining or hit_max) {
+            pump.stopAccepting();
             if (pump.activeCount() == 0 or drain_ticks_remaining == 0) break;
             drain_ticks_remaining -= 1;
         }

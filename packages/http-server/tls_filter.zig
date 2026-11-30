@@ -232,16 +232,19 @@ pub const Tls13BioFilter = struct {
             }
         }
 
-        pub fn writePlainPartial(self: *ConnState, plain: []const u8) usize {
+        pub fn writePlainPartial(self: *ConnState, plain: []const u8) error{TlsWriteFailed}!usize {
             if (comptime !build_options.enable_tls) return 0;
             if (plain.len == 0) return 0;
-            const ssl = self.ssl orelse return 0;
-            const nb = self.net_bio orelse return 0;
+            const ssl = self.ssl orelse return error.TlsWriteFailed;
+            const nb = self.net_bio orelse return error.TlsWriteFailed;
             const pending = c.BIO_ctrl_pending(nb);
             const max_chunk = @min(plain.len, 4096);
             if (pending + max_chunk + 256 > bio_buf_bytes) return 0;
             const n = c.SSL_write(ssl, plain.ptr, @intCast(max_chunk));
-            return if (n > 0) @intCast(n) else 0;
+            if (n > 0) return @intCast(n);
+            const err = c.SSL_get_error(ssl, n);
+            if (err == c.SSL_ERROR_WANT_READ or err == c.SSL_ERROR_WANT_WRITE) return 0;
+            return error.TlsWriteFailed;
         }
 
         pub fn shutdown(self: *ConnState) void {

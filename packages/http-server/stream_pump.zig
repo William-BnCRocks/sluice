@@ -181,10 +181,10 @@ pub const PassThroughFilter = struct {
         }
 
         pub fn writePlain(self: *ConnState, plain: []const u8) void {
-            _ = self.writePlainPartial(plain);
+            _ = self.writePlainPartial(plain) catch {};
         }
 
-        pub fn writePlainPartial(self: *ConnState, plain: []const u8) usize {
+        pub fn writePlainPartial(self: *ConnState, plain: []const u8) error{TlsWriteFailed}!usize {
             if (self.tx_off == self.tx_len) {
                 self.tx_off = 0;
                 self.tx_len = 0;
@@ -561,6 +561,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         slots: [max_conns]ConnSlot = @splat(.{}),
         active_conns: u32 = 0,
+        accept_enabled: bool = true,
         next_conn_id: ConnId = 1,
 
         events: [max_events]StreamPumpEvent = undefined,
@@ -622,6 +623,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
             self.next_conn_id = 1;
             self.active_conns = 0;
+            self.accept_enabled = true;
             self.ev_head = 0;
             self.ev_count = 0;
             self.events_dropped = 0;
@@ -682,6 +684,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         pub fn activeCount(self: *const Self) u32 {
             return self.active_conns;
+        }
+
+        pub fn stopAccepting(self: *Self) void {
+            self.accept_enabled = false;
         }
 
         /// Zero-downtime PEM hot-swap (available when `ByteFilter.Context` supports `reloadPemFiles`).
@@ -1105,6 +1111,18 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             defer std.crypto.secureZero(u8, scratch);
             const raw = self.requestBytes(ev) orelse return error.UnknownConn;
             const resp = app.dispatchRawWithContext(raw, null, ev.now_ns, app_ctx, scratch);
+            if (resp.body == .slice) {
+                const body_slice = resp.body.slice;
+                if (body_slice.len > 0 and scratch.len > 0) {
+                    const ptr_val = @intFromPtr(body_slice.ptr);
+                    const scr_start = @intFromPtr(scratch.ptr);
+                    const scr_end = scr_start + scratch.len;
+                    const max_inline: usize = if (ev.stream_id > 0) h2_resp_buf_bytes else 8192;
+                    if (ptr_val >= scr_start and ptr_val < scr_end and body_slice.len > max_inline) {
+                        return error.BufferTooSmall;
+                    }
+                }
+            }
             try self.respondStream(ev.conn_id, ev.stream_id, &resp);
         }
 
@@ -1413,7 +1431,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             if ((slot.tx_len - slot.tx_off) > (tx_buf_bytes / 2)) {
                 return c.NGHTTP2_ERR_WOULDBLOCK;
             }
-            const written = slot.filter.writePlainPartial(data[0..length]);
+            const written = slot.filter.writePlainPartial(data[0..length]) catch return c.NGHTTP2_ERR_CALLBACK_FAILURE;
             if (written == 0) return c.NGHTTP2_ERR_WOULDBLOCK;
             self.drainFilterIntoTx(slot);
             return @intCast(written);
@@ -1596,7 +1614,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             now_ns: i64,
         ) void {
             var p = core_io.poller.Poller(max_conns + 1){};
-            _ = p.add(listener.handle(), std.math.maxInt(usize), self.active_conns < max_conns, false);
+            _ = p.add(listener.handle(), std.math.maxInt(usize), self.accept_enabled and self.active_conns < max_conns, false);
 
             for (&self.slots, 0..) |*slot, idx| {
                 if (!slot.active or !core_io.poller.isValid(slot.fd)) continue;
@@ -1609,7 +1627,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const ready = p.wait(poll_timeout_ms);
             if (ready > 0) {
                 const l_ev = p.entry(0);
-                if (l_ev.readable and self.active_conns < max_conns) {
+                if (l_ev.readable and self.accept_enabled and self.active_conns < max_conns) {
                     if (listener.accept(io)) |stream| {
                         const fd = stream.handle();
                         if (!core_io.poller.setNonBlocking(fd)) {
