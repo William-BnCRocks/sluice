@@ -8,6 +8,8 @@ pub const proxy_v2 = @import("proxy_v2.zig");
 pub const listen_fds = @import("listen_fds.zig");
 pub const udp_offload = @import("udp_offload.zig");
 pub const os_driver = @import("os_driver.zig");
+pub const poller = @import("poller.zig");
+pub const Poller = poller.Poller;
 pub const pump = @import("pump.zig");
 pub const tcp_pump = @import("tcp_pump.zig");
 pub const TcpPump = tcp_pump.TcpPump;
@@ -321,6 +323,7 @@ test {
     _ = listen_fds;
     _ = udp_offload;
     _ = os_driver;
+    _ = poller;
     _ = pump;
     _ = tcp_pump;
 }

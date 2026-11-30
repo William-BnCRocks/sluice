@@ -1,0 +1,235 @@
+//! poller: Cross-platform non-blocking socket readiness poller and socket I/O
+//! primitives (`Poller(max_fds)`) backed by POSIX `poll()` on Linux/macOS/BSD
+//! and Winsock2 `WSAPoll()` on Windows. Zero heap allocation, zero C deps, and
+//! zero libc requirement in `-Dprofile=core`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+
+const is_windows = builtin.os.tag == .windows;
+
+pub const SocketHandle = std.Io.net.Socket.Handle;
+
+const WsaPollFd = extern struct {
+    fd: SocketHandle,
+    events: i16,
+    revents: i16,
+};
+
+const win_poll_rdnorm: i16 = 0x0100;
+const win_poll_wrnorm: i16 = 0x0010;
+const win_poll_err: i16 = 0x0001;
+const win_poll_hup: i16 = 0x0002;
+const win_poll_nval: i16 = 0x0004;
+const win_fionbio: i32 = @bitCast(@as(u32, 0x8004667E));
+const win_wsaewouldblock: i32 = 10035;
+
+const ws2 = if (is_windows) struct {
+    extern "ws2_32" fn WSAPoll(fdArray: [*]WsaPollFd, fds: u32, timeout: i32) callconv(.winapi) i32;
+    extern "ws2_32" fn ioctlsocket(s: SocketHandle, cmd: i32, argp: *u32) callconv(.winapi) i32;
+    extern "ws2_32" fn closesocket(s: SocketHandle) callconv(.winapi) i32;
+    extern "ws2_32" fn recv(s: SocketHandle, buf: [*]u8, len: i32, flags: i32) callconv(.winapi) i32;
+    extern "ws2_32" fn send(s: SocketHandle, buf: [*]const u8, len: i32, flags: i32) callconv(.winapi) i32;
+    extern "ws2_32" fn WSAGetLastError() callconv(.winapi) i32;
+} else struct {};
+
+pub const invalid_socket: SocketHandle = if (is_windows)
+    @ptrFromInt(~@as(usize, 0))
+else
+    -1;
+
+pub fn isValid(sock: SocketHandle) bool {
+    if (comptime is_windows) {
+        return sock != invalid_socket;
+    } else {
+        return sock >= 0;
+    }
+}
+
+pub fn setNonBlocking(sock: SocketHandle) void {
+    if (!isValid(sock)) return;
+    if (comptime is_windows) {
+        var mode: u32 = 1;
+        _ = ws2.ioctlsocket(sock, win_fionbio, &mode);
+    }
+    // On POSIX, recvNonBlocking/sendNonBlocking pass MSG.DONTWAIT per-call
+    // so no fcntl syscall is required.
+}
+
+pub fn closeSocket(sock: SocketHandle) void {
+    if (!isValid(sock)) return;
+    if (comptime is_windows) {
+        _ = ws2.closesocket(sock);
+    } else {
+        _ = std.posix.system.close(sock);
+    }
+}
+
+pub const ReadOutcome = union(enum) {
+    bytes: usize,
+    would_block,
+    eof,
+    err,
+};
+
+pub fn recvNonBlocking(sock: SocketHandle, buf: []u8) ReadOutcome {
+    if (!isValid(sock) or buf.len == 0) return .err;
+    if (comptime is_windows) {
+        const len_i32: i32 = @intCast(@min(buf.len, std.math.maxInt(i32)));
+        const n = ws2.recv(sock, buf.ptr, len_i32, 0);
+        if (n > 0) return .{ .bytes = @intCast(n) };
+        if (n == 0) return .eof;
+        if (ws2.WSAGetLastError() == win_wsaewouldblock) return .would_block;
+        return .err;
+    } else {
+        const rc = std.posix.system.recvfrom(sock, buf.ptr, buf.len, std.posix.MSG.DONTWAIT, null, null);
+        const n: isize = @bitCast(rc);
+        if (n > 0) return .{ .bytes = @intCast(n) };
+        if (n == 0) return .eof;
+        const e = std.posix.errno(rc);
+        if (e == .AGAIN) return .would_block;
+        return .err;
+    }
+}
+
+pub const WriteOutcome = union(enum) {
+    bytes: usize,
+    would_block,
+    err,
+};
+
+pub fn sendNonBlocking(sock: SocketHandle, data: []const u8) WriteOutcome {
+    if (!isValid(sock) or data.len == 0) return .err;
+    if (comptime is_windows) {
+        const len_i32: i32 = @intCast(@min(data.len, std.math.maxInt(i32)));
+        const n = ws2.send(sock, data.ptr, len_i32, 0);
+        if (n > 0) return .{ .bytes = @intCast(n) };
+        if (ws2.WSAGetLastError() == win_wsaewouldblock) return .would_block;
+        return .err;
+    } else {
+        const rc = std.posix.system.sendto(sock, data.ptr, data.len, std.posix.MSG.DONTWAIT, null, 0);
+        const n: isize = @bitCast(rc);
+        if (n > 0) return .{ .bytes = @intCast(n) };
+        const e = std.posix.errno(rc);
+        if (e == .AGAIN) return .would_block;
+        return .err;
+    }
+}
+
+pub const ReadyEntry = struct {
+    sock: SocketHandle,
+    token: usize,
+    readable: bool,
+    writable: bool,
+    err: bool,
+};
+
+/// Fixed-capacity cross-platform readiness poller (`poll` on POSIX, `WSAPoll` on Windows).
+pub fn Poller(comptime max_fds: usize) type {
+    comptime {
+        assert(max_fds > 0 and max_fds <= 1024);
+    }
+
+    const NativePollFd = if (is_windows) WsaPollFd else std.posix.pollfd;
+
+    return struct {
+        const Self = @This();
+
+        fds: [max_fds]NativePollFd = undefined,
+        tokens: [max_fds]usize = undefined,
+        len: usize = 0,
+
+        pub fn clear(self: *Self) void {
+            self.len = 0;
+        }
+
+        pub fn add(self: *Self, sock: SocketHandle, token: usize, want_read: bool, want_write: bool) bool {
+            if (!isValid(sock) or self.len >= max_fds) return false;
+            if (comptime is_windows) {
+                var ev: i16 = 0;
+                if (want_read) ev |= win_poll_rdnorm;
+                if (want_write) ev |= win_poll_wrnorm;
+                self.fds[self.len] = .{ .fd = sock, .events = ev, .revents = 0 };
+            } else {
+                var ev: i16 = 0;
+                if (want_read) ev |= std.posix.POLL.IN;
+                if (want_write) ev |= std.posix.POLL.OUT;
+                self.fds[self.len] = .{ .fd = sock, .events = ev, .revents = 0 };
+            }
+            self.tokens[self.len] = token;
+            self.len += 1;
+            return true;
+        }
+
+        /// Blocks up to `timeout_ms` waiting for socket readiness. Returns number of ready entries.
+        pub fn wait(self: *Self, timeout_ms: i32) usize {
+            if (self.len == 0) return 0;
+            if (comptime is_windows) {
+                const rc = ws2.WSAPoll(&self.fds, @intCast(self.len), timeout_ms);
+                return if (rc > 0) @intCast(rc) else 0;
+            } else {
+                return std.posix.poll(self.fds[0..self.len], timeout_ms) catch 0;
+            }
+        }
+
+        pub fn entry(self: *const Self, idx: usize) ReadyEntry {
+            assert(idx < self.len);
+            const pfd = self.fds[idx];
+            if (comptime is_windows) {
+                return .{
+                    .sock = pfd.fd,
+                    .token = self.tokens[idx],
+                    .readable = (pfd.revents & (win_poll_rdnorm | win_poll_hup)) != 0,
+                    .writable = (pfd.revents & win_poll_wrnorm) != 0,
+                    .err = (pfd.revents & (win_poll_err | win_poll_nval)) != 0,
+                };
+            } else {
+                return .{
+                    .sock = pfd.fd,
+                    .token = self.tokens[idx],
+                    .readable = (pfd.revents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0,
+                    .writable = (pfd.revents & std.posix.POLL.OUT) != 0,
+                    .err = (pfd.revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0,
+                };
+            }
+        }
+    };
+}
+
+test "Poller detects live loopback TCP readiness and non-blocking recv/send" {
+    const os_driver = @import("os_driver.zig");
+    const io = std.testing.io;
+
+    var listener = try os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+
+    var cli = try os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer cli.close(io);
+
+    var p = Poller(4){};
+    try std.testing.expect(p.add(listener.handle(), 0, true, false));
+    try std.testing.expect(p.wait(1000) >= 1);
+    const e0 = p.entry(0);
+    try std.testing.expect(e0.readable);
+    try std.testing.expect(!e0.err);
+
+    var srv = try listener.accept(io);
+    defer srv.close(io);
+    setNonBlocking(srv.handle());
+
+    try cli.writeAll(io, "poller-ok");
+
+    p.clear();
+    try std.testing.expect(p.add(srv.handle(), 42, true, true));
+    try std.testing.expect(p.wait(1000) >= 1);
+    const e1 = p.entry(0);
+    try std.testing.expectEqual(@as(usize, 42), e1.token);
+    try std.testing.expect(e1.readable);
+
+    var rx: [32]u8 = undefined;
+    switch (recvNonBlocking(srv.handle(), &rx)) {
+        .bytes => |n| try std.testing.expectEqualStrings("poller-ok", rx[0..n]),
+        else => return error.UnexpectedRecvOutcome,
+    }
+}

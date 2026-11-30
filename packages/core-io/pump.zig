@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const core_io = @import("root.zig");
+const poller = @import("poller.zig");
 const os_driver = core_io.os_driver;
 
 pub const PeerId = u32;
@@ -188,30 +189,27 @@ pub fn SluicePump(comptime max_peers: u32, comptime max_events: u32) type {
             return sent;
         }
 
-        /// Non-blocking OS UDP pump using POSIX `poll` (caller passes `poll_timeout_ms = 0` inside a game tick loop).
+        /// Non-blocking cross-platform OS UDP pump using `core_io.Poller` (caller passes `poll_timeout_ms = 0` inside a game tick loop).
         pub fn stepUdp(self: *Self, io: std.Io, sock: *const os_driver.UdpSocket, now_ns: i64, poll_timeout_ms: i32) void {
             assert(now_ns >= 0);
-            if (builtin.os.tag != .windows) {
-                var fds = [_]std.posix.pollfd{
-                    .{ .fd = sock.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
+            var p = poller.Poller(1){};
+            var rx_buf: [core_io.datagram_bytes_max]u8 = undefined;
+            var timeout = poll_timeout_ms;
+            for (0..64) |_| {
+                p.clear();
+                if (!p.add(sock.socket.handle, 0, true, false)) break;
+                if (p.wait(timeout) == 0 or !p.entry(0).readable) break;
+                timeout = 0;
+                const pkt = sock.receiveOne(io, &rx_buf) catch break;
+                const peer_id = self.findOrRegisterPeer(pkt.peer, now_ns) orelse continue;
+                var ev = PacketEvent{
+                    .peer_id = peer_id,
+                    .addr = pkt.peer,
+                    .len = @intCast(pkt.len),
+                    .data = undefined,
                 };
-                var rx_buf: [core_io.datagram_bytes_max]u8 = undefined;
-                var timeout = poll_timeout_ms;
-                for (0..64) |_| {
-                    const ready = std.posix.poll(&fds, timeout) catch break;
-                    if (ready <= 0 or (fds[0].revents & std.posix.POLL.IN) == 0) break;
-                    timeout = 0;
-                    const pkt = sock.receiveOne(io, &rx_buf) catch break;
-                    const peer_id = self.findOrRegisterPeer(pkt.peer, now_ns) orelse continue;
-                    var ev = PacketEvent{
-                        .peer_id = peer_id,
-                        .addr = pkt.peer,
-                        .len = @intCast(pkt.len),
-                        .data = undefined,
-                    };
-                    @memcpy(ev.data[0..pkt.len], rx_buf[0..pkt.len]);
-                    self.pushEvent(.{ .packet = ev });
-                }
+                @memcpy(ev.data[0..pkt.len], rx_buf[0..pkt.len]);
+                self.pushEvent(.{ .packet = ev });
             }
             self.advanceTimers(now_ns);
         }

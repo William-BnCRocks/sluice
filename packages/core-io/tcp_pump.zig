@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const core_io = @import("root.zig");
 const os_driver = @import("os_driver.zig");
+const poller = @import("poller.zig");
 
 pub const ConnId = u32;
 pub const conns_max_cap: u32 = 256;
@@ -55,7 +56,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
         pub const ConnSlot = struct {
             active: bool = false,
             conn_id: ConnId = 0,
-            fd: std.posix.fd_t = -1,
+            fd: poller.SocketHandle = poller.invalid_socket,
             close_after_flush: bool = false,
             close_reason: CloseReason = .app_closed,
             last_activity_ns: i64 = 0,
@@ -122,11 +123,9 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
 
         fn releaseSlot(self: *Self, slot: *ConnSlot, emit_event: bool, reason: CloseReason) void {
             const cid = slot.conn_id;
-            if (slot.fd >= 0) {
-                if (builtin.os.tag != .windows) {
-                    _ = std.posix.system.close(slot.fd);
-                }
-                slot.fd = -1;
+            if (poller.isValid(slot.fd)) {
+                poller.closeSocket(slot.fd);
+                slot.fd = poller.invalid_socket;
             }
             std.crypto.secureZero(u8, &slot.tx_buf);
             slot.tx_off = 0;
@@ -139,12 +138,12 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             }
         }
 
-        /// Opens a new sans-IO / `SimNet` TCP slot (`fd = -1`).
+        /// Opens a new sans-IO / `SimNet` TCP slot (`fd = invalid_socket`).
         pub fn openConn(self: *Self, now_ns: i64) !ConnId {
-            return self.openConnWithFd(-1, now_ns);
+            return self.openConnWithFd(poller.invalid_socket, now_ns);
         }
 
-        fn openConnWithFd(self: *Self, fd: std.posix.fd_t, now_ns: i64) !ConnId {
+        fn openConnWithFd(self: *Self, fd: poller.SocketHandle, now_ns: i64) !ConnId {
             for (&self.slots) |*slot| {
                 if (slot.active) continue;
                 const cid = self.next_conn_id;
@@ -236,7 +235,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             return evicted;
         }
 
-        /// Runs one non-blocking POSIX `poll()` step over `listener` and all active TCP slots.
+        /// Runs one non-blocking cross-platform `Poller` step over `listener` and all active TCP slots.
         pub fn stepPoll(
             self: *Self,
             io: std.Io,
@@ -244,71 +243,64 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             poll_timeout_ms: i32,
             now_ns: i64,
         ) void {
-            if (builtin.os.tag == .windows) return;
-
-            var fds: [max_conns + 1]std.posix.pollfd = undefined;
-            var slot_map: [max_conns + 1]usize = undefined;
-            var nfds: usize = 0;
-
-            fds[0] = .{ .fd = listener.handle(), .events = std.posix.POLL.IN, .revents = 0 };
-            slot_map[0] = std.math.maxInt(usize);
-            nfds = 1;
+            var p = poller.Poller(max_conns + 1){};
+            _ = p.add(listener.handle(), std.math.maxInt(usize), true, false);
 
             for (&self.slots, 0..) |*slot, idx| {
-                if (!slot.active or slot.fd < 0) continue;
-                var ev_mask: i16 = std.posix.POLL.IN;
-                if (slot.hasPendingTx()) ev_mask |= std.posix.POLL.OUT;
-                fds[nfds] = .{ .fd = slot.fd, .events = ev_mask, .revents = 0 };
-                slot_map[nfds] = idx;
-                nfds += 1;
+                if (!slot.active or !poller.isValid(slot.fd)) continue;
+                _ = p.add(slot.fd, idx, true, slot.hasPendingTx());
             }
 
-            const ready = std.posix.poll(fds[0..nfds], poll_timeout_ms) catch 0;
+            const ready = p.wait(poll_timeout_ms);
             if (ready > 0) {
-                if ((fds[0].revents & std.posix.POLL.IN) != 0 and self.active_conns < max_conns) {
+                const l_ev = p.entry(0);
+                if (l_ev.readable and self.active_conns < max_conns) {
                     if (listener.accept(io)) |stream| {
                         const fd = stream.handle();
+                        poller.setNonBlocking(fd);
                         _ = self.openConnWithFd(fd, now_ns) catch {
-                            _ = std.posix.system.close(fd);
+                            poller.closeSocket(fd);
                         };
                     } else |_| {}
                 }
 
                 var rx_buf: [tcp_chunk_bytes_max]u8 = undefined;
-                for (1..nfds) |fi| {
-                    const rev = fds[fi].revents;
-                    if (rev == 0) continue;
-                    const sidx = slot_map[fi];
-                    const slot = &self.slots[sidx];
-                    if (!slot.active or slot.fd < 0) continue;
+                for (1..p.len) |fi| {
+                    const ev = p.entry(fi);
+                    if (!ev.readable and !ev.writable and !ev.err) continue;
+                    const slot = &self.slots[ev.token];
+                    if (!slot.active or !poller.isValid(slot.fd)) continue;
 
-                    if ((rev & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                    if (ev.err) {
                         self.releaseSlot(slot, true, .peer_eof);
                         continue;
                     }
 
-                    if ((rev & std.posix.POLL.IN) != 0) {
-                        const rc = std.posix.system.recvfrom(slot.fd, &rx_buf, rx_buf.len, std.posix.MSG.DONTWAIT, null, null);
-                        const n: isize = @bitCast(rc);
-                        if (n > 0) {
-                            _ = self.feedBytes(slot.conn_id, rx_buf[0..@intCast(n)], now_ns) catch {};
-                        } else if (n == 0) {
-                            self.releaseSlot(slot, true, .peer_eof);
-                            continue;
+                    if (ev.readable) {
+                        switch (poller.recvNonBlocking(slot.fd, &rx_buf)) {
+                            .bytes => |n| {
+                                _ = self.feedBytes(slot.conn_id, rx_buf[0..n], now_ns) catch {};
+                            },
+                            .eof, .err => {
+                                self.releaseSlot(slot, true, .peer_eof);
+                                continue;
+                            },
+                            .would_block => {},
                         }
                     }
 
                     if (slot.active and slot.tx_off < slot.tx_len) {
                         const rem = slot.tx_len - slot.tx_off;
-                        const wrc = std.posix.system.sendto(slot.fd, slot.tx_buf[slot.tx_off..].ptr, rem, std.posix.MSG.DONTWAIT, null, 0);
-                        const wn: isize = @bitCast(wrc);
-                        if (wn > 0) {
-                            slot.tx_off += @intCast(wn);
-                            slot.last_activity_ns = now_ns;
-                            if (slot.tx_off == slot.tx_len) {
-                                slot.tx_off = 0;
-                                slot.tx_len = 0;
-                            }
+                        switch (poller.sendNonBlocking(slot.fd, slot.tx_buf[slot.tx_off .. slot.tx_off + rem])) {
+                            .bytes => |wn| {
+                                slot.tx_off += @intCast(wn);
+                                slot.last_activity_ns = now_ns;
+                                if (slot.tx_off == slot.tx_len) {
+                                    slot.tx_off = 0;
+                                    slot.tx_len = 0;
+                                }
+                            },
+                            .would_block, .err => {},
                         }
                     }
 

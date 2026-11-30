@@ -20,6 +20,7 @@ pub const telemetry = @import("telemetry");
 
 // Ergonomic top-level aliases for common server, client, and deterministic pump types.
 pub const Limits = core_io.Limits;
+pub const Poller = core_io.Poller;
 pub const SluicePump = core_io.pump.SluicePump;
 pub const TcpPump = core_io.tcp_pump.TcpPump;
 pub const Method = http_wire.Method;
