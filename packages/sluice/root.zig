@@ -58,6 +58,10 @@ pub const HandlerFn = http_server.HandlerFn;
 pub const HostTlsPolicy = tls.HostTlsPolicy;
 pub const CircuitBreaker = client.CircuitBreaker;
 pub const ConnectionPool = client.ConnectionPool;
+pub const SsrfPolicy = client.SsrfPolicy;
+pub const ChunkedDecoder = http_wire.ChunkedDecoder;
+pub const SseDecoder = http_wire.SseDecoder;
+pub const SseEvent = http_wire.SseEvent;
 
 test "sluice umbrella re-exports compile and compose cleanly" {
     const App = Server(.{

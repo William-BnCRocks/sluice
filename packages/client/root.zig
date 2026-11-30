@@ -8,6 +8,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const tls = @import("tls");
+const http_wire = @import("http_wire");
+pub const ChunkedDecoder = http_wire.ChunkedDecoder;
+pub const SseDecoder = http_wire.SseDecoder;
+pub const SseEvent = http_wire.SseEvent;
 
 pub const pool_capacity_max: u32 = 1024;
 pub const happy_eyeballs_delay_ms: u32 = 250;
@@ -22,42 +26,56 @@ pub const Endpoint = struct {
     port: u16,
 };
 
+pub const SsrfPolicy = struct {
+    allow_loopback: bool = false,
+    allow_rfc1918: bool = false,
+};
+
 /// Post-DNS SSRF guard: returns true if the resolved IP must be blocked for
 /// untrusted outbound requests (loopback, private RFC 1918, CGNAT, link-local /
 /// cloud metadata 169.254.169.254, multicast, IPv6 ULA/loopback/link-local,
 /// and IPv4-mapped IPv6 addresses).
 pub fn isSsrfBlocked(ip: IpAddr) bool {
+    return isSsrfBlockedWithPolicy(ip, .{});
+}
+
+/// Configurable SSRF guard that can explicitly opt into loopback (`127.0.0.0/8`,
+/// `::1`) or RFC 1918 private ranges for local daemon clients while always
+/// blocking cloud metadata (`169.254.0.0/16`), CGNAT, link-local, unspecified,
+/// and multicast addresses.
+pub fn isSsrfBlockedWithPolicy(ip: IpAddr, policy: SsrfPolicy) bool {
     return switch (ip) {
-        .v4 => |a| isIpv4Blocked(a),
-        .v6 => |b| isIpv6Blocked(b),
+        .v4 => |a| isIpv4Blocked(a, policy),
+        .v6 => |b| isIpv6Blocked(b, policy),
     };
 }
 
-fn isIpv4Blocked(a: [4]u8) bool {
+fn isIpv4Blocked(a: [4]u8, policy: SsrfPolicy) bool {
     if (a[0] == 0) return true; // 0.0.0.0/8
-    if (a[0] == 10) return true; // 10.0.0.0/8 (RFC 1918)
-    if (a[0] == 100 and (a[1] >= 64 and a[1] <= 127)) return true; // 100.64.0.0/10 (CGNAT)
-    if (a[0] == 127) return true; // 127.0.0.0/8 (loopback)
     if (a[0] == 169 and a[1] == 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
-    if (a[0] == 172 and (a[1] >= 16 and a[1] <= 31)) return true; // 172.16.0.0/12 (RFC 1918)
-    if (a[0] == 192 and a[1] == 168) return true; // 192.168.0.0/16 (RFC 1918)
+    if (a[0] == 100 and (a[1] >= 64 and a[1] <= 127)) return true; // 100.64.0.0/10 (CGNAT)
     if (a[0] >= 224) return true; // multicast (224/4) & reserved/broadcast (240/4)
+    if (a[0] == 127) return !policy.allow_loopback; // 127.0.0.0/8 (loopback)
+    if (a[0] == 10) return !policy.allow_rfc1918; // 10.0.0.0/8 (RFC 1918)
+    if (a[0] == 172 and (a[1] >= 16 and a[1] <= 31)) return !policy.allow_rfc1918; // 172.16.0.0/12 (RFC 1918)
+    if (a[0] == 192 and a[1] == 168) return !policy.allow_rfc1918; // 192.168.0.0/16 (RFC 1918)
     return false;
 }
 
-fn isIpv6Blocked(b: [16]u8) bool {
-    // Unspecified (::) and loopback (::1).
+fn isIpv6Blocked(b: [16]u8, policy: SsrfPolicy) bool {
+    // Unspecified (::) is always blocked; loopback (::1) respects allow_loopback.
     const first_15_zero = std.mem.allEqual(u8, b[0..15], 0);
-    if (first_15_zero and (b[15] == 0 or b[15] == 1)) return true;
+    if (first_15_zero and b[15] == 0) return true;
+    if (first_15_zero and b[15] == 1) return !policy.allow_loopback;
 
     // IPv4-mapped IPv6 (::ffff:0:0/96): delegate to IPv4 rules.
     const is_v4_mapped = std.mem.allEqual(u8, b[0..10], 0) and b[10] == 0xFF and b[11] == 0xFF;
     if (is_v4_mapped) {
-        return isIpv4Blocked(.{ b[12], b[13], b[14], b[15] });
+        return isIpv4Blocked(.{ b[12], b[13], b[14], b[15] }, policy);
     }
 
     // Unique Local Address (fc00::/7).
-    if ((b[0] & 0xFE) == 0xFC) return true;
+    if ((b[0] & 0xFE) == 0xFC) return !policy.allow_rfc1918;
     // Link-local (fe80::/10).
     if (b[0] == 0xFE and (b[1] & 0xC0) == 0x80) return true;
     // Multicast (ff00::/8).
@@ -73,6 +91,15 @@ pub fn interleaveHappyEyeballs(
     enforce_ssrf: bool,
     out: []Endpoint,
 ) []Endpoint {
+    return interleaveHappyEyeballsWithPolicy(candidates, enforce_ssrf, .{}, out);
+}
+
+pub fn interleaveHappyEyeballsWithPolicy(
+    candidates: []const Endpoint,
+    enforce_ssrf: bool,
+    policy: SsrfPolicy,
+    out: []Endpoint,
+) []Endpoint {
     var v6_idx: usize = 0;
     var v4_idx: usize = 0;
     var out_len: usize = 0;
@@ -80,11 +107,11 @@ pub fn interleaveHappyEyeballs(
 
     while (out_len < out.len) {
         const chosen = if (pick_v6)
-            nextMatching(candidates, &v6_idx, true, enforce_ssrf) orelse
-                nextMatching(candidates, &v4_idx, false, enforce_ssrf)
+            nextMatching(candidates, &v6_idx, true, enforce_ssrf, policy) orelse
+                nextMatching(candidates, &v4_idx, false, enforce_ssrf, policy)
         else
-            nextMatching(candidates, &v4_idx, false, enforce_ssrf) orelse
-                nextMatching(candidates, &v6_idx, true, enforce_ssrf);
+            nextMatching(candidates, &v4_idx, false, enforce_ssrf, policy) orelse
+                nextMatching(candidates, &v6_idx, true, enforce_ssrf, policy);
 
         if (chosen) |ep| {
             out[out_len] = ep;
@@ -102,13 +129,14 @@ fn nextMatching(
     cursor: *usize,
     want_v6: bool,
     enforce_ssrf: bool,
+    policy: SsrfPolicy,
 ) ?Endpoint {
     while (cursor.* < candidates.len) {
         const ep = candidates[cursor.*];
         cursor.* += 1;
         const is_v6 = (ep.ip == .v6);
         if (is_v6 != want_v6) continue;
-        if (enforce_ssrf and isSsrfBlocked(ep.ip)) continue;
+        if (enforce_ssrf and isSsrfBlockedWithPolicy(ep.ip, policy)) continue;
         return ep;
     }
     return null;
@@ -292,4 +320,22 @@ test "CircuitBreaker and ConnectionPool enforce bounds and transitions" {
     try pool.release(99, 1, 250);
     // Expired after idle_ttl_ns (500).
     try std.testing.expectEqual(@as(?u64, null), pool.acquire(99, 800));
+}
+
+test "SsrfPolicy allows opt-in loopback or RFC 1918 while keeping metadata blocked" {
+    const loopback_only = SsrfPolicy{ .allow_loopback = true };
+    try std.testing.expect(!isSsrfBlockedWithPolicy(.{ .v4 = .{ 127, 0, 0, 1 } }, loopback_only));
+    try std.testing.expect(!isSsrfBlockedWithPolicy(.{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } }, loopback_only));
+    try std.testing.expect(!isSsrfBlockedWithPolicy(.{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 127, 0, 0, 1 } }, loopback_only));
+    try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v4 = .{ 169, 254, 169, 254 } }, loopback_only));
+    try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 169, 254, 169, 254 } }, loopback_only));
+    try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v4 = .{ 192, 168, 1, 1 } }, loopback_only));
+    try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v4 = .{ 0, 0, 0, 0 } }, loopback_only));
+
+    const rfc1918_only = SsrfPolicy{ .allow_rfc1918 = true };
+    try std.testing.expect(!isSsrfBlockedWithPolicy(.{ .v4 = .{ 10, 0, 0, 5 } }, rfc1918_only));
+    try std.testing.expect(!isSsrfBlockedWithPolicy(.{ .v4 = .{ 172, 16, 0, 1 } }, rfc1918_only));
+    try std.testing.expect(!isSsrfBlockedWithPolicy(.{ .v4 = .{ 192, 168, 1, 1 } }, rfc1918_only));
+    try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v4 = .{ 127, 0, 0, 1 } }, rfc1918_only));
+    try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v4 = .{ 169, 254, 169, 254 } }, rfc1918_only));
 }

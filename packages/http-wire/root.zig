@@ -4,6 +4,10 @@
 const std = @import("std");
 pub const c_cores = @import("c_cores.zig");
 pub const multipart = @import("multipart.zig");
+pub const streaming = @import("streaming.zig");
+pub const ChunkedDecoder = streaming.ChunkedDecoder;
+pub const SseDecoder = streaming.SseDecoder;
+pub const SseEvent = streaming.SseEvent;
 const assert = std.debug.assert;
 
 pub const headers_max: u32 = 64;
@@ -185,6 +189,7 @@ pub const quic_h3 = @import("quic_h3.zig");
 test {
     _ = c_cores;
     _ = multipart;
+    _ = streaming;
     _ = h2_driver;
     _ = quic_h3;
 }
