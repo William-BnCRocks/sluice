@@ -1,0 +1,48 @@
+#!/bin/sh
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+# 1. Whitespace and conflict-marker hygiene
+git diff --cached --check
+
+# 2. Block secrets and local build caches
+staged_files="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [ -z "$staged_files" ]; then
+  exit 0
+fi
+
+has_zig_files=0
+while IFS= read -r path; do
+  [ -z "$path" ] && continue
+  case "$path" in
+    .env|.env.*|*.pem|*.key|*.p12|*.pfx|.zig-cache/*|zig-out/*|zig-pkg/*)
+      echo "pre-commit: blocked path: $path" >&2
+      exit 1
+      ;;
+    *.zig|*.zon)
+      has_zig_files=1
+      ;;
+  esac
+done <<EOF
+$staged_files
+EOF
+
+# 3. Check Zig formatting on staged .zig / .zon files only
+if [ "$has_zig_files" -eq 1 ]; then
+  ZIG="${ZIG_BIN:-zig}"
+  if ! command -v "$ZIG" >/dev/null 2>&1; then
+    echo "pre-commit: zig binary not found (set ZIG_BIN or add zig to PATH)" >&2
+    exit 1
+  fi
+  while IFS= read -r path; do
+    [ -z "$path" ] && continue
+    case "$path" in
+      *.zig|*.zon)
+        "$ZIG" fmt --check "$path"
+        ;;
+    esac
+  done <<EOF
+$staged_files
+EOF
+fi

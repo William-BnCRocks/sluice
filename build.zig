@@ -349,9 +349,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(audit_exe);
-    const run_audit = b.addRunArtifact(audit_exe);
-    const audit_step = b.step("audit", "Run adversarial security probes against a live sluice-server");
-    audit_step.dependOn(&run_audit.step);
+    const run_audit_live = b.addRunArtifact(audit_exe);
+    const audit_live_step = b.step("audit-live", "Run adversarial security probes against a live sluice-server");
+    audit_live_step.dependOn(&run_audit_live.step);
 
     // Hot-path microbenchmark runner (Milestone 16).
     const bench_exe = b.addExecutable(.{
@@ -398,6 +398,23 @@ pub fn build(b: *std.Build) void {
         const run_tests = b.addRunArtifact(unit_tests);
         test_step.dependOn(&run_tests.step);
     }
+
+    // Standalone mechanical audit gate: full package + SimNet chaos/invariant test suite,
+    // binary/C-FFI build verification, and x86_64-windows core_io cross-target compile check.
+    const audit_step = b.step("audit", "Run full test suite, SimNet chaos oracles, and cross-target compile audit");
+    audit_step.dependOn(test_step);
+    audit_step.dependOn(b.getInstallStep());
+    const win_core_io_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .windows,
+    });
+    const win_core_io_mod = b.createModule(.{
+        .root_source_file = b.path("packages/core-io/root.zig"),
+        .target = win_core_io_target,
+        .optimize = optimize,
+    });
+    const win_core_io_tests = b.addTest(.{ .root_module = win_core_io_mod });
+    audit_step.dependOn(&win_core_io_tests.step);
 }
 
 fn buildNghttp2(

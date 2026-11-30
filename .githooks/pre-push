@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+ZIG="${ZIG_BIN:-zig}"
+if ! command -v "$ZIG" >/dev/null 2>&1; then
+  echo "pre-push: zig binary not found (set ZIG_BIN or add zig to PATH)" >&2
+  exit 1
+fi
+
+exec "$ZIG" build audit -j2 --summary all
