@@ -38,6 +38,9 @@ fn writeFileAtomicWithPermissions(
         dir.deleteFile(io, tmp_name) catch {};
     }
 
+    if (comptime builtin.os.tag != .windows) {
+        try file.setPermissions(io, permissions);
+    }
     try file.writeStreamingAll(io, data);
     file.close(io);
     closed = true;
@@ -110,5 +113,11 @@ test "M12 atomic PEM save, reload, overwrite, and secureZero wipe" {
     const loaded2 = try loadCertPair(io, tmp.dir, &cert_buf, &key_buf);
     try std.testing.expectEqualStrings(cert_v2, cert_buf[0..loaded2.cert_len]);
     try std.testing.expectEqualStrings(key_v2, key_buf[0..loaded2.key_len]);
+    if (comptime builtin.os.tag != .windows) {
+        var key_file = try tmp.dir.openFile(io, "privkey.pem", .{});
+        defer key_file.close(io);
+        const st = try key_file.stat(io);
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+    }
     std.crypto.secureZero(u8, key_buf[0..loaded2.key_len]);
 }

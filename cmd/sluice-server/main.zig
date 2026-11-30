@@ -94,6 +94,16 @@ fn isHopByHopHeader(name: []const u8) bool {
     return false;
 }
 
+fn isNamedInConnectionHeader(conn_hdr: ?[]const u8, name: []const u8) bool {
+    const raw = conn_hdr orelse return false;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |part| {
+        const tok = std.mem.trim(u8, part, " \t");
+        if (tok.len > 0 and std.ascii.eqlIgnoreCase(tok, name)) return true;
+    }
+    return false;
+}
+
 fn decodeChunkedBodyInPlace(raw: []u8) ![]u8 {
     var rpos: usize = 0;
     var wpos: usize = 0;
@@ -107,11 +117,11 @@ fn decodeChunkedBodyInPlace(raw: []u8) ![]u8 {
         const chunk_len = std.fmt.parseInt(usize, hex_str, 16) catch return error.MalformedChunked;
         rpos = line_end + 2;
         if (chunk_len == 0) {
-            if (rpos + 2 <= raw.len and raw[rpos] == '\r' and raw[rpos + 1] == '\n') {
+            if (rpos + 2 == raw.len and raw[rpos] == '\r' and raw[rpos + 1] == '\n') {
                 return raw[0..wpos];
             }
-            if (std.mem.indexOfPos(u8, raw, rpos, "\r\n\r\n") != null) {
-                return raw[0..wpos];
+            if (std.mem.indexOfPos(u8, raw, rpos, "\r\n\r\n")) |trl_end| {
+                if (trl_end + 4 == raw.len) return raw[0..wpos];
             }
             return error.MalformedChunked;
         }
@@ -903,9 +913,7 @@ fn runLiveAcmeIssuance(job: AcmeJob) void {
     defer std.crypto.secureZero(u8, &key_pem_buf);
     const key_pem = pki.x509.exportKeyPem(csr.pkey, &key_pem_buf) catch return;
 
-    const cwd = std.Io.Dir.cwd();
-    cwd.createDirPath(job.io, job.cert_dir) catch {};
-    if (cwd.openDir(job.io, job.cert_dir, .{})) |dir_val| {
+    if (openSecureKeyDir(job.io, job.cert_dir)) |dir_val| {
         var dir = dir_val;
         defer dir.close(job.io);
         acme.storage.saveCertPairAtomic(job.io, dir, r_fin.body, key_pem) catch return;
@@ -962,14 +970,22 @@ fn stunWorkerMain(job: StunJob) void {
     }
 }
 
-fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {
+fn openSecureKeyDir(io: std.Io, dir_path: []const u8) !std.Io.Dir {
     const cwd = std.Io.Dir.cwd();
     const dir_perms: std.Io.File.Permissions = if (comptime builtin.os.tag == .windows)
         .default_dir
     else
         .fromMode(0o700);
-    _ = cwd.createDirPathStatus(io, cert_dir_path, dir_perms) catch {};
-    var dir = try cwd.openDir(io, cert_dir_path, .{});
+    _ = try cwd.createDirPathStatus(io, dir_path, dir_perms);
+    const dir = try cwd.openDir(io, dir_path, .{});
+    if (comptime builtin.os.tag != .windows) {
+        dir.setPermissions(io, dir_perms) catch {};
+    }
+    return dir;
+}
+
+fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {
+    var dir = try openSecureKeyDir(io, cert_dir_path);
     defer dir.close(io);
 
     var cert_buf: [8192]u8 = @splat(0);
@@ -1116,16 +1132,80 @@ fn dispatchPumpRequest(
             };
             const res = handleReverseProxy(io, proxy_route, req_slice, slot.data[0..32768]);
             if (ev.stream_id > 0) {
-                const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n");
-                const up_head = if (sep) |idx| res.wire[0..idx] else "";
-                const body_start: usize = if (sep) |idx| idx + 4 else res.wire.len;
+                const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n") orelse {
+                    StaticBufSlot.releaseFn(slot);
+                    const bad = http_server.Response{ .status = 502, .body = .{ .slice = "incomplete upstream headers" } };
+                    pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
+                    recordTelemetry(req_slice, 502, 500_000);
+                    return;
+                };
+                const up_head = res.wire[0..sep];
+                const body_start: usize = sep + 4;
                 const raw_body_len: usize = res.wire.len - body_start;
                 const wire_in_slot = (@intFromPtr(res.wire.ptr) == @intFromPtr(&slot.data[0]));
+                const conn_hdr = findHeaderValue(up_head, "Connection");
 
-                var decoded_slice: []const u8 = if (sep != null) res.wire[body_start..] else "";
+                var resp = http_server.Response{
+                    .status = res.status,
+                    .content_type = findHeaderValue(up_head, "Content-Type"),
+                };
+
+                var te_count: u32 = 0;
+                var is_chunked = false;
+                var expected_cl: ?usize = null;
                 var bad_framing = false;
-                if (findHeaderValue(up_head, "Transfer-Encoding")) |te_val| {
-                    if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, te_val, " \t"), "chunked") and wire_in_slot and raw_body_len > 0) {
+
+                if (std.mem.indexOf(u8, up_head, "\r\n")) |first_crlf| {
+                    var hdr_it = std.mem.splitSequence(u8, up_head[first_crlf + 2 ..], "\r\n");
+                    while (hdr_it.next()) |line| {
+                        if (line.len == 0) continue;
+                        const colon = std.mem.indexOfScalar(u8, line, ':') orelse {
+                            bad_framing = true;
+                            break;
+                        };
+                        const hname = std.mem.trim(u8, line[0..colon], " \t");
+                        const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                        if (hname.len == 0) {
+                            bad_framing = true;
+                            break;
+                        }
+                        if (std.ascii.eqlIgnoreCase(hname, "Transfer-Encoding")) {
+                            te_count += 1;
+                            if (te_count == 1 and std.ascii.eqlIgnoreCase(hval, "chunked")) {
+                                is_chunked = true;
+                            } else {
+                                bad_framing = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        if (std.ascii.eqlIgnoreCase(hname, "Content-Length")) {
+                            const cl_val = std.fmt.parseInt(usize, hval, 10) catch {
+                                bad_framing = true;
+                                break;
+                            };
+                            if (expected_cl != null and expected_cl.? != cl_val) {
+                                bad_framing = true;
+                                break;
+                            }
+                            expected_cl = cl_val;
+                            continue;
+                        }
+                        if (isHopByHopHeader(hname) or isNamedInConnectionHeader(conn_hdr, hname)) continue;
+                        if (!resp.addHeader(hname, hval)) {
+                            bad_framing = true;
+                            break;
+                        }
+                    }
+                } else {
+                    bad_framing = true;
+                }
+
+                if (is_chunked and expected_cl != null) bad_framing = true;
+
+                var decoded_slice: []const u8 = res.wire[body_start..];
+                if (!bad_framing and is_chunked) {
+                    if (wire_in_slot and raw_body_len > 0) {
                         decoded_slice = decodeChunkedBodyInPlace(slot.data[body_start .. body_start + raw_body_len]) catch blk: {
                             bad_framing = true;
                             break :blk "";
@@ -1133,31 +1213,23 @@ fn dispatchPumpRequest(
                     } else {
                         bad_framing = true;
                     }
+                } else if (!bad_framing) {
+                    if (expected_cl) |cl_len| {
+                        if (raw_body_len != cl_len) bad_framing = true;
+                    }
                 }
 
                 if (bad_framing) {
                     StaticBufSlot.releaseFn(slot);
-                    const bad = http_server.Response{ .status = 502, .body = .{ .slice = "bad upstream transfer-encoding" } };
+                    const bad = http_server.Response{ .status = 502, .body = .{ .slice = "bad upstream response framing" } };
                     pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
                     recordTelemetry(req_slice, 502, 500_000);
                     return;
                 }
-
-                var resp = http_server.Response{
-                    .status = res.status,
-                    .content_type = findHeaderValue(up_head, "Content-Type"),
-                    .body = .{ .slice = decoded_slice },
-                };
-                // Forward all end-to-end upstream response headers.
-                if (std.mem.indexOf(u8, up_head, "\r\n")) |first_crlf| {
-                    var hdr_it = std.mem.splitSequence(u8, up_head[first_crlf + 2 ..], "\r\n");
-                    while (hdr_it.next()) |line| {
-                        if (line.len == 0) continue;
-                        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-                        const hname = std.mem.trim(u8, line[0..colon], " \t");
-                        const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
-                        if (hname.len == 0 or isHopByHopHeader(hname)) continue;
-                        _ = resp.addHeader(hname, hval);
+                resp.body = .{ .slice = decoded_slice };
+                if (allow_origin) |ao| {
+                    if (findHeaderValue(up_head, "Access-Control-Allow-Origin") == null) {
+                        _ = resp.addHeader("Access-Control-Allow-Origin", ao);
                     }
                 }
 
@@ -1454,13 +1526,7 @@ pub fn main(init: std.process.Init) !void {
         var cli_leaf = try pki.x509.issueLeaf(&inter_ca, "worker-1", "URI:spiffe://prod/worker-1", .client_auth, 200, 3600);
         defer cli_leaf.deinit();
 
-        const cwd = std.Io.Dir.cwd();
-        const dir_perms: std.Io.File.Permissions = if (comptime builtin.os.tag == .windows)
-            .default_dir
-        else
-            .fromMode(0o700);
-        _ = cwd.createDirPathStatus(io, mdir, dir_perms) catch {};
-        var dir = try cwd.openDir(io, mdir, .{});
+        var dir = try openSecureKeyDir(io, mdir);
         defer dir.close(io);
 
         var buf1: [8192]u8 = @splat(0);
@@ -1569,9 +1635,7 @@ pub fn main(init: std.process.Init) !void {
 
     var acme_thread: ?std.Thread = null;
     if (acme_server) |aspec| {
-        const cwd = std.Io.Dir.cwd();
-        try cwd.createDirPath(io, effective_acme_dir);
-        var check_dir = try cwd.openDir(io, effective_acme_dir, .{});
+        var check_dir = try openSecureKeyDir(io, effective_acme_dir);
         check_dir.close(io);
         const ahp = try http_server.proxy.parseHostPort(aspec);
         acme_thread = try std.Thread.spawn(.{}, runLiveAcmeIssuance, .{AcmeJob{
