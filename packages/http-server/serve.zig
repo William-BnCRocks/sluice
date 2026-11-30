@@ -15,8 +15,56 @@ const http_server = @import("root.zig");
 
 const c = http_wire.c_cores.c;
 
+var global_serve_signal_draining: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+fn handleServeShutdownSignal(_: std.posix.SIG) callconv(.c) void {
+    global_serve_signal_draining.store(true, .release);
+}
+
+fn installServeShutdownSignals() void {
+    if (comptime builtin.os.tag == .windows) return;
+    const act = std.posix.Sigaction{
+        .handler = .{ .handler = handleServeShutdownSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+    std.posix.sigaction(std.posix.SIG.INT, &act, null);
+}
+
+/// Triggers the global `serveHttpPump` / `serveTlsPump` signal-drain flag (for tests or signal hooks).
+pub fn triggerSignalDrain() void {
+    global_serve_signal_draining.store(true, .release);
+}
+
+/// Parses an IPv4 dotted-quad (`"0.0.0.0"`, `"127.0.0.1"`, `"localhost"`, `"*"`, `"::"`)
+/// and port into a `core_io.Address`.
+pub fn parseBindAddress(host: []const u8, port: u16) error{InvalidBindHost}!core_io.Address {
+    const trimmed = std.mem.trim(u8, host, " \t[]");
+    if (std.mem.eql(u8, trimmed, "0.0.0.0") or
+        std.mem.eql(u8, trimmed, "*") or
+        std.mem.eql(u8, trimmed, "::") or
+        std.mem.eql(u8, trimmed, "0:0:0:0:0:0:0:0"))
+    {
+        return .{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = port };
+    }
+    if (std.ascii.eqlIgnoreCase(trimmed, "localhost") or std.mem.eql(u8, trimmed, "::1")) {
+        return .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port };
+    }
+    var octets: [4]u8 = undefined;
+    var it = std.mem.splitScalar(u8, trimmed, '.');
+    var idx: usize = 0;
+    while (it.next()) |part| : (idx += 1) {
+        if (idx >= 4 or part.len == 0) return error.InvalidBindHost;
+        octets[idx] = std.fmt.parseInt(u8, part, 10) catch return error.InvalidBindHost;
+    }
+    if (idx != 4) return error.InvalidBindHost;
+    return .{ .ip_v4 = octets, .port = port };
+}
+
 pub const ServeConfig = struct {
     bind_addr: core_io.Address = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 8080 },
+    bind_host: ?[]const u8 = null,
     backlog: u31 = 128,
     max_requests: u32 = 0,
     read_buf_bytes: u32 = 64 * 1024,
@@ -25,6 +73,15 @@ pub const ServeConfig = struct {
     max_body_bytes: u32 = 48 * 1024,
     read_timeout_ms: u32 = 5_000,
     write_timeout_ms: u32 = 15_000,
+    handle_signals: bool = false,
+    drain_grace_ms: u32 = 5_000,
+
+    pub fn resolveBindAddress(self: ServeConfig) error{InvalidBindHost}!core_io.Address {
+        if (self.bind_host) |h| {
+            return parseBindAddress(h, self.bind_addr.port);
+        }
+        return self.bind_addr;
+    }
 };
 
 pub const TlsServeConfig = struct {
@@ -225,7 +282,8 @@ pub fn serveHttp1(
     assert(cfg.write_buf_bytes >= 1024);
     assert(cfg.scratch_buf_bytes >= 256);
 
-    var listener = try core_io.os_driver.TcpListener.bind(io, cfg.bind_addr, cfg.backlog);
+    const addr = try cfg.resolveBindAddress();
+    var listener = try core_io.os_driver.TcpListener.bind(io, addr, cfg.backlog);
     defer listener.close(io);
 
     try serveHttp1Listener(io, AppType, app, app_ctx, &listener, cfg);
@@ -245,6 +303,11 @@ pub fn serveHttp1Listener(
     assert(cfg.write_buf_bytes <= 1024 * 1024);
     assert(cfg.scratch_buf_bytes <= 256 * 1024);
 
+    if (cfg.handle_signals) {
+        global_serve_signal_draining.store(false, .release);
+        installServeShutdownSignals();
+    }
+
     var read_buf: [64 * 1024]u8 = undefined;
     var write_buf: [64 * 1024]u8 = undefined;
     var scratch_buf: [16 * 1024]u8 = undefined;
@@ -255,6 +318,9 @@ pub fn serveHttp1Listener(
 
     var handled: u32 = 0;
     while (cfg.max_requests == 0 or handled < cfg.max_requests) : (handled += 1) {
+        if (cfg.handle_signals and global_serve_signal_draining.load(.acquire)) {
+            app.beginDrain();
+        }
         if (app.draining.load(.acquire)) break;
 
         var stream = try listener.accept(io);
@@ -297,7 +363,8 @@ pub fn serveTls(
     assert(cfg.serve.write_buf_bytes >= 1024);
     assert(cfg.serve.scratch_buf_bytes >= 256);
 
-    var listener = try core_io.os_driver.TcpListener.bind(io, cfg.serve.bind_addr, cfg.serve.backlog);
+    const addr = try cfg.serve.resolveBindAddress();
+    var listener = try core_io.os_driver.TcpListener.bind(io, addr, cfg.serve.backlog);
     defer listener.close(io);
 
     try serveTlsListener(io, AppType, app, app_ctx, &listener, cfg);
@@ -318,6 +385,11 @@ pub fn serveTlsListener(
     assert(cfg.serve.read_buf_bytes <= 1024 * 1024);
     assert(cfg.serve.write_buf_bytes <= 1024 * 1024);
     assert(cfg.serve.scratch_buf_bytes <= 256 * 1024);
+
+    if (cfg.serve.handle_signals) {
+        global_serve_signal_draining.store(false, .release);
+        installServeShutdownSignals();
+    }
 
     const ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
     defer c.SSL_CTX_free(ssl_ctx);
@@ -345,6 +417,9 @@ pub fn serveTlsListener(
 
     var handled: u32 = 0;
     while (cfg.serve.max_requests == 0 or handled < cfg.serve.max_requests) : (handled += 1) {
+        if (cfg.serve.handle_signals and global_serve_signal_draining.load(.acquire)) {
+            app.beginDrain();
+        }
         if (app.draining.load(.acquire)) break;
 
         var stream = try listener.accept(io);
@@ -387,12 +462,15 @@ pub fn serveHttpPump(
     cfg: ServeConfig,
 ) !void {
     assert(cfg.scratch_buf_bytes >= 256);
-    var listener = try core_io.os_driver.TcpListener.bind(io, cfg.bind_addr, cfg.backlog);
+    const addr = try cfg.resolveBindAddress();
+    var listener = try core_io.os_driver.TcpListener.bind(io, addr, cfg.backlog);
     defer listener.close(io);
     try serveHttpPumpListener(io, AppType, app, app_ctx, &listener, cfg);
 }
 
 /// Runs the non-blocking pure-Zig `HttpPump` loop on an already-bound `TcpListener` (0 C deps).
+/// When `app.beginDrain()` or `SIGINT`/`SIGTERM` (with `handle_signals = true`) triggers,
+/// stops accepting new connections and drains in-flight requests up to `drain_grace_ms`.
 pub fn serveHttpPumpListener(
     io: std.Io,
     comptime AppType: type,
@@ -404,6 +482,12 @@ pub fn serveHttpPumpListener(
     assert(cfg.scratch_buf_bytes <= 256 * 1024);
     const idle_ns: i64 = @as(i64, @max(1000, cfg.read_timeout_ms)) * 1_000_000;
     const max_body: u32 = @min(cfg.max_body_bytes, http_server.stream_pump.req_buf_bytes);
+    const grace_ns: i64 = @as(i64, cfg.drain_grace_ms) * 1_000_000;
+
+    if (cfg.handle_signals) {
+        global_serve_signal_draining.store(false, .release);
+        installServeShutdownSignals();
+    }
 
     var pump = try http_server.HttpPump(32, 64).init(io, .{
         .idle_timeout_ns = idle_ns,
@@ -415,11 +499,23 @@ pub fn serveHttpPumpListener(
     const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.scratch_buf_bytes)];
 
     var handled: u32 = 0;
+    var drain_deadline_ns: ?i64 = null;
     while (true) {
-        if (app.draining.load(.acquire)) break;
-        if (cfg.max_requests > 0 and handled >= cfg.max_requests and pump.activeCount() == 0) break;
-
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+        if (cfg.handle_signals and global_serve_signal_draining.load(.acquire)) {
+            app.beginDrain();
+        }
+        const is_draining = app.draining.load(.acquire);
+        const hit_max = (cfg.max_requests > 0 and handled >= cfg.max_requests);
+
+        if (is_draining or hit_max) {
+            pump.stopAccepting();
+            if (drain_deadline_ns == null) {
+                drain_deadline_ns = now_ns + grace_ns;
+            }
+            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) break;
+        }
+
         pump.stepPoll(io, listener, 10, now_ns);
         while (pump.pollEvent()) |ev| {
             switch (ev) {
@@ -445,14 +541,16 @@ pub fn serveTlsPump(
 ) !void {
     assert(cfg.serve.scratch_buf_bytes >= 256);
 
-    var listener = try core_io.os_driver.TcpListener.bind(io, cfg.serve.bind_addr, cfg.serve.backlog);
+    const addr = try cfg.serve.resolveBindAddress();
+    var listener = try core_io.os_driver.TcpListener.bind(io, addr, cfg.serve.backlog);
     defer listener.close(io);
 
     try serveTlsPumpListener(io, AppType, app, app_ctx, &listener, cfg);
 }
 
 /// Runs the non-blocking `TlsPump` event loop on an already-bound `TcpListener`.
-/// Handles up to 32 concurrent TLS 1.3 connections on a single thread with zero mutexes.
+/// Handles up to 32 concurrent TLS 1.3 connections on a single thread with zero mutexes,
+/// and drains in-flight requests up to `drain_grace_ms` on `app.beginDrain()` or signal.
 pub fn serveTlsPumpListener(
     io: std.Io,
     comptime AppType: type,
@@ -466,6 +564,12 @@ pub fn serveTlsPumpListener(
 
     const idle_ns: i64 = @as(i64, @max(1000, cfg.serve.read_timeout_ms)) * 1_000_000;
     const max_body: u32 = @min(cfg.serve.max_body_bytes, http_server.tls_pump.req_buf_bytes);
+    const grace_ns: i64 = @as(i64, cfg.serve.drain_grace_ms) * 1_000_000;
+
+    if (cfg.serve.handle_signals) {
+        global_serve_signal_draining.store(false, .release);
+        installServeShutdownSignals();
+    }
 
     var pump = try http_server.TlsPump(32, 64).init(io, .{
         .cacert_pem_path = cfg.cacert_pem_path,
@@ -482,11 +586,23 @@ pub fn serveTlsPumpListener(
     const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.serve.scratch_buf_bytes)];
 
     var handled: u32 = 0;
+    var drain_deadline_ns: ?i64 = null;
     while (true) {
-        if (app.draining.load(.acquire)) break;
-        if (cfg.serve.max_requests > 0 and handled >= cfg.serve.max_requests and pump.activeCount() == 0) break;
-
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+        if (cfg.serve.handle_signals and global_serve_signal_draining.load(.acquire)) {
+            app.beginDrain();
+        }
+        const is_draining = app.draining.load(.acquire);
+        const hit_max = (cfg.serve.max_requests > 0 and handled >= cfg.serve.max_requests);
+
+        if (is_draining or hit_max) {
+            pump.stopAccepting();
+            if (drain_deadline_ns == null) {
+                drain_deadline_ns = now_ns + grace_ns;
+            }
+            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) break;
+        }
+
         pump.stepPoll(io, listener, 10, now_ns);
         while (pump.pollEvent()) |ev| {
             switch (ev) {
@@ -498,6 +614,23 @@ pub fn serveTlsPumpListener(
             }
         }
     }
+}
+
+test "parseBindAddress resolves 0.0.0.0, ::, localhost, and dotted-quad IPv4" {
+    const any_v4 = try parseBindAddress("0.0.0.0", 8080);
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, any_v4.ip_v4);
+    try std.testing.expectEqual(@as(u16, 8080), any_v4.port);
+
+    const any_v6 = try parseBindAddress("::", 9090);
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, any_v6.ip_v4);
+
+    const lo = try parseBindAddress("localhost", 3000);
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, lo.ip_v4);
+
+    const custom = try parseBindAddress("10.20.30.40", 4000);
+    try std.testing.expectEqual([4]u8{ 10, 20, 30, 40 }, custom.ip_v4);
+
+    try std.testing.expectError(error.InvalidBindHost, parseBindAddress("999.1.1.1", 80));
 }
 
 test "formatHttp1Response writes status, content-type, custom headers, and rejects CRLF content-type" {
@@ -764,7 +897,7 @@ test "serveTlsPumpListener serves concurrent TLS 1.3 requests without blocking o
     const srv_thread = try std.Thread.spawn(.{}, struct {
         fn run(args: Args) void {
             serveTlsPumpListener(args.io, TestApp, args.app, null, args.listener, .{
-                .serve = .{ .max_requests = 1, .read_timeout_ms = 2_000 },
+                .serve = .{ .max_requests = 1, .read_timeout_ms = 2_000, .drain_grace_ms = 50 },
             }) catch {};
         }
     }.run, .{Args{ .io = io, .app = &app, .listener = &listener }});

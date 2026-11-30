@@ -1,6 +1,7 @@
 //! telemetry: Pure-Zig W3C traceparent parser/formatter, bounded span ring
 //! buffer with drop-on-full backpressure, fixed-bucket latency histogram,
-//! Prometheus text exposition formatter, and OTLP/HTTP JSON span serializer.
+//! lock-free atomic latency histogram, Prometheus text exposition formatter
+//! with optional custom metric lines, and OTLP/HTTP JSON span serializer.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -154,12 +155,109 @@ pub const LatencyHistogram = struct {
     }
 };
 
+/// Lock-free multi-threaded latency histogram backed by atomic counters.
+pub const AtomicLatencyHistogram = struct {
+    pub const bucket_count: usize = LatencyHistogram.bucket_bounds_ns.len + 1;
+
+    counts: [bucket_count]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
+    total_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    sum_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+    pub fn init() AtomicLatencyHistogram {
+        return .{};
+    }
+
+    pub fn record(self: *AtomicLatencyHistogram, duration_ns: u64) void {
+        _ = self.total_count.fetchAdd(1, .monotonic);
+        _ = self.sum_ns.fetchAdd(duration_ns, .monotonic);
+
+        for (LatencyHistogram.bucket_bounds_ns, 0..) |bound, idx| {
+            if (duration_ns <= bound) {
+                _ = self.counts[idx].fetchAdd(1, .monotonic);
+                return;
+            }
+        }
+        _ = self.counts[LatencyHistogram.bucket_bounds_ns.len].fetchAdd(1, .monotonic);
+    }
+
+    /// Takes a consistent non-atomic `LatencyHistogram` snapshot for Prometheus/percentile reads.
+    pub fn snapshot(self: *const AtomicLatencyHistogram) LatencyHistogram {
+        var out = LatencyHistogram{};
+        var total_buckets: u64 = 0;
+        for (0..bucket_count) |idx| {
+            const c = self.counts[idx].load(.monotonic);
+            out.counts[idx] = c;
+            total_buckets += c;
+        }
+        out.total_count = @max(self.total_count.load(.monotonic), total_buckets);
+        out.sum_ns = self.sum_ns.load(.monotonic);
+        return out;
+    }
+
+    pub fn percentileUpperNs(self: *const AtomicLatencyHistogram, pct: u8) u64 {
+        const snap = self.snapshot();
+        return snap.percentileUpperNs(pct);
+    }
+};
+
+pub const MetricType = enum(u8) {
+    counter,
+    gauge,
+
+    pub fn label(self: MetricType) []const u8 {
+        return switch (self) {
+            .counter => "counter",
+            .gauge => "gauge",
+        };
+    }
+};
+
+pub const MetricLine = struct {
+    name: []const u8,
+    kind: MetricType = .counter,
+    labels: ?[]const u8 = null,
+    value: u64,
+};
+
+fn isCleanMetricName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    for (name, 0..) |c, i| {
+        const ok_first = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == ':';
+        const ok_rest = ok_first or (c >= '0' and c <= '9');
+        if (i == 0 and !ok_first) return false;
+        if (i > 0 and !ok_rest) return false;
+    }
+    return true;
+}
+
+fn isCleanMetricLabels(labels: []const u8) bool {
+    if (labels.len > 256) return false;
+    for (labels) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return false;
+    }
+    return true;
+}
+
 /// Formats Prometheus text exposition output into a caller-supplied buffer.
 pub fn formatPrometheus(
     hist: *const LatencyHistogram,
     spans_dropped: u64,
     out: []u8,
 ) error{NoSpaceLeft}![]const u8 {
+    return formatPrometheusWithMetrics(hist, spans_dropped, &.{}, out) catch |err| switch (err) {
+        error.NoSpaceLeft => return error.NoSpaceLeft,
+        error.InvalidMetric => unreachable,
+    };
+}
+
+/// Formats Sluice's request duration histogram and dropped-span counter plus
+/// caller-supplied custom `MetricLine` entries in a single zero-allocation pass.
+pub fn formatPrometheusWithMetrics(
+    hist: *const LatencyHistogram,
+    spans_dropped: u64,
+    extra_metrics: []const MetricLine,
+    out: []u8,
+) error{ NoSpaceLeft, InvalidMetric }![]const u8 {
     var pos: usize = 0;
     const hdr = try std.fmt.bufPrint(
         out[pos..],
@@ -191,6 +289,27 @@ pub fn formatPrometheus(
         .{ hist.total_count, sum_ms_whole, sum_ms_frac, hist.total_count, spans_dropped },
     );
     pos += tail.len;
+
+    for (extra_metrics) |m| {
+        if (!isCleanMetricName(m.name)) return error.InvalidMetric;
+        if (m.labels) |lbls| {
+            if (!isCleanMetricLabels(lbls)) return error.InvalidMetric;
+            const entry = try std.fmt.bufPrint(
+                out[pos..],
+                "# TYPE {s} {s}\n{s}{{{s}}} {d}\n",
+                .{ m.name, m.kind.label(), m.name, lbls, m.value },
+            );
+            pos += entry.len;
+        } else {
+            const entry = try std.fmt.bufPrint(
+                out[pos..],
+                "# TYPE {s} {s}\n{s} {d}\n",
+                .{ m.name, m.kind.label(), m.name, m.value },
+            );
+            pos += entry.len;
+        }
+    }
+
     return out[0..pos];
 }
 
@@ -298,4 +417,27 @@ test "LatencyHistogram, Prometheus exposition, and OTLP JSON batch serialization
     try std.testing.expect(std.mem.indexOf(u8, otlp, "\"service.name\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, otlp, "\"endTimeUnixNano\":\"1500000\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, otlp, "\"intValue\":\"201\"") != null);
+}
+
+test "AtomicLatencyHistogram and formatPrometheusWithMetrics render custom metrics cleanly" {
+    var atomic_hist = AtomicLatencyHistogram.init();
+    atomic_hist.record(200_000);
+    atomic_hist.record(2_000_000);
+    const snap = atomic_hist.snapshot();
+    try std.testing.expectEqual(@as(u64, 2), snap.total_count);
+    try std.testing.expectEqual(@as(u64, 500_000), atomic_hist.percentileUpperNs(50));
+
+    var prom_buf: [2048]u8 = undefined;
+    const extra = [_]MetricLine{
+        .{ .name = "app_embed_requests_total", .kind = .counter, .value = 42 },
+        .{ .name = "app_active_workers", .kind = .gauge, .labels = "pool=\"primary\"", .value = 4 },
+    };
+    const prom = try formatPrometheusWithMetrics(&snap, 0, &extra, &prom_buf);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "app_embed_requests_total 42\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "app_active_workers{pool=\"primary\"} 4\n") != null);
+
+    const bad = [_]MetricLine{
+        .{ .name = "bad-name\n", .value = 1 },
+    };
+    try std.testing.expectError(error.InvalidMetric, formatPrometheusWithMetrics(&snap, 0, &bad, &prom_buf));
 }

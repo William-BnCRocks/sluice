@@ -63,6 +63,8 @@ pub const BodySource = union(enum) {
 
 pub const RequestContext = struct {
     parsed: *const http_wire.ParsedRequest,
+    clean_path: []const u8 = "",
+    query: []const u8 = "",
     body: []const u8 = "",
     app_ctx: ?*anyopaque = null,
     scratch: []u8 = &.{},
@@ -79,6 +81,10 @@ pub const RequestContext = struct {
             if (std.mem.eql(u8, p.name, name)) return p.value;
         }
         return null;
+    }
+
+    pub fn header(self: *const RequestContext, name: []const u8) ?[]const u8 {
+        return self.parsed.getHeader(name);
     }
 
     pub fn appState(self: *const RequestContext, comptime T: type) ?*T {
@@ -131,6 +137,15 @@ pub const Response = struct {
         return true;
     }
 
+    pub fn withHeaders(self: Response, extra: []const ResponseHeader) error{ InvalidHeader, TooManyHeaders }!Response {
+        var out = self;
+        for (extra) |hdr| {
+            if (out.header_count >= response_headers_max) return error.TooManyHeaders;
+            if (!out.addHeader(hdr.name, hdr.value)) return error.InvalidHeader;
+        }
+        return out;
+    }
+
     pub fn headerSlice(self: *const Response) []const ResponseHeader {
         assert(self.header_count <= response_headers_max);
         return self.headers[0..self.header_count];
@@ -170,6 +185,7 @@ pub const Response = struct {
 };
 
 pub const HandlerFn = *const fn (ctx: *const RequestContext) Response;
+pub const PreRouteFn = *const fn (ctx: *const RequestContext) ?Response;
 
 pub const RouteDef = struct {
     method: http_wire.Method,
@@ -181,8 +197,17 @@ pub const RouteDef = struct {
 pub const ServerConfig = struct {
     limits: core_io.Limits = .{},
     allow_zero_rtt_mutations: bool = false,
+    intercept_probes: bool = true,
+    pre_route: ?PreRouteFn = null,
     routes: []const RouteDef,
 };
+
+fn hasExactRoute(comptime routes: []const RouteDef, comptime method: http_wire.Method, comptime target_path: []const u8) bool {
+    for (routes) |r| {
+        if (r.method == method and std.mem.eql(u8, r.path, target_path)) return true;
+    }
+    return false;
+}
 
 /// Matches a route pattern supporting exact segments, `:param` captures, and trailing `/*` wildcard.
 fn matchRoute(
@@ -236,6 +261,8 @@ pub fn Server(comptime config: ServerConfig) type {
 
     return struct {
         const Self = @This();
+        const custom_healthz = hasExactRoute(config.routes, .GET, "/healthz");
+        const custom_readyz = hasExactRoute(config.routes, .GET, "/readyz");
 
         draining: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         active_connections: u32 = 0,
@@ -283,14 +310,20 @@ pub fn Server(comptime config: ServerConfig) type {
             else
                 "";
 
-            if (parsed.method == .GET and std.mem.eql(u8, parsed.path, "/healthz")) {
-                return .{ .status = 200, .body = .{ .slice = "ok" } };
-            }
-            if (parsed.method == .GET and std.mem.eql(u8, parsed.path, "/readyz")) {
-                if (self.draining.load(.acquire)) {
-                    return .{ .status = 503, .body = .{ .slice = "draining" }, .retry_after_sec = 5 };
+            const q_idx = std.mem.indexOfScalar(u8, parsed.path, '?');
+            const clean_path = if (q_idx) |q| parsed.path[0..q] else parsed.path;
+            const query_slice = if (q_idx) |q| parsed.path[q + 1 ..] else "";
+
+            if (config.intercept_probes) {
+                if (!custom_healthz and parsed.method == .GET and std.mem.eql(u8, clean_path, "/healthz")) {
+                    return .{ .status = 200, .body = .{ .slice = "ok" } };
                 }
-                return .{ .status = 200, .body = .{ .slice = "ready" } };
+                if (!custom_readyz and parsed.method == .GET and std.mem.eql(u8, clean_path, "/readyz")) {
+                    if (self.draining.load(.acquire)) {
+                        return .{ .status = 503, .body = .{ .slice = "draining" }, .retry_after_sec = 5 };
+                    }
+                    return .{ .status = 200, .body = .{ .slice = "ready" } };
+                }
             }
 
             if (self.isOverloaded()) {
@@ -309,6 +342,8 @@ pub fn Server(comptime config: ServerConfig) type {
 
             var ctx = RequestContext{
                 .parsed = &parsed,
+                .clean_path = clean_path,
+                .query = query_slice,
                 .body = body_slice,
                 .app_ctx = app_ctx,
                 .scratch = scratch,
@@ -316,6 +351,21 @@ pub fn Server(comptime config: ServerConfig) type {
                 .trace = trace,
                 .now_ns = now_ns,
             };
+
+            if (config.pre_route) |hook| {
+                if (hook(&ctx)) |early_resp| {
+                    if (trace) |t| {
+                        _ = self.spans.push(.{
+                            .trace_id = t.trace_id,
+                            .span_id = t.span_id,
+                            .start_ns = now_ns,
+                            .duration_ns = 0,
+                            .status_code = early_resp.status,
+                        });
+                    }
+                    return early_resp;
+                }
+            }
 
             inline for (config.routes) |route| {
                 if (parsed.method == route.method and matchRoute(
@@ -426,6 +476,66 @@ test "comptime Server supports params, wildcards, mTLS, 0-RTT guard, shedding, a
     srv.beginDrain();
     try std.testing.expectEqual(@as(u16, 503), srv.dispatchRaw("GET /readyz HTTP/1.1\r\n\r\n", null, 100).status);
     try std.testing.expectEqual(@as(u16, 200), srv.dispatchRaw("GET /healthz HTTP/1.1\r\n\r\n", null, 100).status);
+}
+
+test "Server supports custom /healthz & /readyz handlers, pre_route hook, and Response.withHeaders" {
+    const CustomServer = Server(.{
+        .pre_route = struct {
+            fn check(ctx: *const RequestContext) ?Response {
+                if (std.mem.startsWith(u8, ctx.clean_path, "/mcp")) {
+                    const ver = ctx.header("MCP-Protocol-Version") orelse {
+                        return .{ .status = 400, .body = .{ .slice = "missing protocol version" } };
+                    };
+                    if (!std.mem.eql(u8, ver, "2025-06-18")) {
+                        return .{ .status = 400, .body = .{ .slice = "unsupported protocol version" } };
+                    }
+                }
+                return null;
+            }
+        }.check,
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/healthz",
+                .handler = struct {
+                    fn handle(_: *const RequestContext) Response {
+                        const r = Response{
+                            .status = 200,
+                            .content_type = "application/json",
+                            .body = .{ .slice = "{\"status\":\"healthy\"}" },
+                        };
+                        return r.withHeaders(&.{
+                            .{ .name = "Cache-Control", .value = "no-store" },
+                            .{ .name = "Access-Control-Allow-Origin", .value = "*" },
+                        }) catch .{ .status = 500 };
+                    }
+                }.handle,
+            },
+            .{
+                .method = .POST,
+                .path = "/mcp",
+                .handler = struct {
+                    fn handle(ctx: *const RequestContext) Response {
+                        return .{ .status = 200, .body = .{ .slice = ctx.query } };
+                    }
+                }.handle,
+            },
+        },
+    });
+
+    var srv = CustomServer{};
+    const hz = srv.dispatchRaw("GET /healthz HTTP/1.1\r\nHost: local\r\n\r\n", null, 10);
+    try std.testing.expectEqual(@as(u16, 200), hz.status);
+    try std.testing.expectEqualStrings("{\"status\":\"healthy\"}", hz.body.slice);
+    try std.testing.expectEqual(@as(u32, 2), hz.header_count);
+
+    const bad_mcp = srv.dispatchRaw("POST /mcp?session=1 HTTP/1.1\r\nHost: local\r\n\r\n", null, 20);
+    try std.testing.expectEqual(@as(u16, 400), bad_mcp.status);
+    try std.testing.expectEqualStrings("missing protocol version", bad_mcp.body.slice);
+
+    const ok_mcp = srv.dispatchRaw("POST /mcp?session=1 HTTP/1.1\r\nHost: local\r\nMCP-Protocol-Version: 2025-06-18\r\n\r\n", null, 30);
+    try std.testing.expectEqual(@as(u16, 200), ok_mcp.status);
+    try std.testing.expectEqualStrings("session=1", ok_mcp.body.slice);
 }
 
 test "Response.sandboxedHtml and setCookie enforce fail-closed security invariants" {

@@ -1,11 +1,24 @@
 //! realtime: Zero-allocation WebSocket (RFC 6455) handshake & frame parser,
-//! Server-Sent Events (SSE) formatter, and WHIP/WHEP (RFC 9725) helpers.
+//! Server-Sent Events (SSE) event & keepalive formatter, and WHIP/WHEP (RFC 9725) helpers.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
 pub const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub const ws_frame_payload_bytes_max: u64 = 16 * 1024 * 1024;
+
+pub const SseHeader = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+/// Standard HTTP response headers for Server-Sent Events (`text/event-stream`)
+/// disabling proxy buffering and intermediate caches.
+pub const sse_response_headers = [_]SseHeader{
+    .{ .name = "Content-Type", .value = "text/event-stream; charset=utf-8" },
+    .{ .name = "Cache-Control", .value = "no-cache" },
+    .{ .name = "X-Accel-Buffering", .value = "no" },
+};
 
 pub const WsOpcode = enum(u4) {
     continuation = 0x0,
@@ -172,6 +185,19 @@ pub fn formatSseEvent(
     return out[0..pos];
 }
 
+/// Formats a Server-Sent Events (SSE) comment / keepalive frame (`: <comment>\n\n`),
+/// rejecting CR/LF/NUL bytes to prevent event injection.
+pub fn formatSseComment(
+    out: []u8,
+    comment: []const u8,
+) error{ NoSpaceLeft, InvalidHeader }![]const u8 {
+    for (comment) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return error.InvalidHeader;
+    }
+    const text = if (comment.len > 0) comment else "keepalive";
+    return std.fmt.bufPrint(out, ": {s}\n\n", .{text});
+}
+
 /// Validates a WHIP/WHEP SDP offer content-type header.
 pub fn isSdpContentType(content_type: ?[]const u8) bool {
     const raw = content_type orelse return false;
@@ -224,10 +250,16 @@ test "RFC 6455 Sec-WebSocket-Accept vector and masked frame round-trip" {
     try std.testing.expectEqualStrings("pong", enc[dec.header_len..]);
 }
 
-test "SSE multi-line formatting and WHIP 201 response" {
+test "SSE multi-line formatting, keepalive comments, and WHIP 201 response" {
     var sse_buf: [256]u8 = undefined;
     const sse = try formatSseEvent(&sse_buf, "42", "metrics", "line1\nline2", 3000);
     try std.testing.expectEqualStrings("id: 42\nevent: metrics\nretry: 3000\ndata: line1\ndata: line2\n\n", sse);
+
+    var comment_buf: [64]u8 = undefined;
+    const ka = try formatSseComment(&comment_buf, "keepalive");
+    try std.testing.expectEqualStrings(": keepalive\n\n", ka);
+    try std.testing.expectError(error.InvalidHeader, formatSseComment(&comment_buf, "bad\ndata: pwn"));
+    try std.testing.expectEqual(@as(usize, 3), sse_response_headers.len);
 
     try std.testing.expect(isSdpContentType("application/sdp; charset=utf-8"));
     try std.testing.expect(!isSdpContentType("application/json"));
