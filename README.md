@@ -4,7 +4,7 @@ A modular networking and web server library for Zig.
 
 Instead of bolting a separate reverse proxy in front of your app, pulling in C libraries you do not use, or fighting flaky socket tests, `sluice` lets you pick the exact transport tier you need and run the same server code in memory or on live sockets.
 
-- **Pay Only for What You Use:** C dependencies are lazy and opt-in. Plain TCP, UDP, HTTP/1.1, WebSocket, and SSE build with zero C code and zero libc.
+- **Pay Only for What You Use:** C dependencies are lazy and optional (included by default in `full`). Pick the `core` profile for plain TCP, UDP, HTTP/1.1, WebSocket, and SSE with zero C code and zero libc.
 - **Built-In TLS 1.3 Without a Sidecar:** Terminate TLS 1.3, HTTP/2, HTTP/3, and ACME certificate renewals directly in your binary, including zero-downtime certificate reloads.
 - **Deterministic Network Testing:** Replay packet loss, latency, slowloris peers, and full TLS/HTTP exchanges in memory with `SimNet` before touching a real socket.
 - **Library or Standalone Proxy:** Embed `sluice` in your Zig app or run `sluice-server` straight in front of an existing upstream service.
@@ -51,7 +51,7 @@ const App = sluice.Server(.{
 
 pub fn main(init: std.process.Init) !void {
     var app: App = .{};
-    // Swap to sluice.serveTlsPump for TLS 1.3 + HTTP/2
+    // With .profile = .h2 or .full, swap to sluice.serveTlsPump for TLS 1.3 + HTTP/2
     try sluice.serveHttpPump(init.io, App, &app, null, .{
         .bind_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 8080 },
     });
