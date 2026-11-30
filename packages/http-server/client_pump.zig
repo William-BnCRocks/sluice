@@ -406,7 +406,7 @@ pub fn ClientPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             _ = self;
             var iters: u32 = 0;
             while (slot.req_off < slot.req_len and iters < 32) : (iters += 1) {
-                const n = slot.filter.writePlainPartial(slot.req_buf[slot.req_off..slot.req_len]);
+                const n = slot.filter.writePlainPartial(slot.req_buf[slot.req_off..slot.req_len]) catch break;
                 if (n == 0) break;
                 slot.req_off += @intCast(n);
             }

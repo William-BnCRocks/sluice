@@ -33,6 +33,106 @@ const c = http_wire.c_cores.c;
 const workers_max: u32 = 16;
 const ServerPump = http_server.tls_pump.TlsPump(64, 128);
 var global_pump: ServerPump = undefined;
+const StaticBufSlot = struct {
+    in_use: bool = false,
+    data: [65536]u8 = undefined,
+    start: usize = 0,
+    len: usize = 0,
+    off: usize = 0,
+
+    fn nextFn(ctx: *anyopaque, out: []u8) anyerror!?u32 {
+        const self: *StaticBufSlot = @ptrCast(@alignCast(ctx));
+        if (self.off >= self.len) return null;
+        const avail = self.len - self.off;
+        const n = @min(avail, out.len);
+        @memcpy(out[0..n], self.data[self.start + self.off .. self.start + self.off + n]);
+        self.off += n;
+        return @intCast(n);
+    }
+
+    fn releaseFn(ctx: *anyopaque) void {
+        const self: *StaticBufSlot = @ptrCast(@alignCast(ctx));
+        self.start = 0;
+        self.len = 0;
+        self.off = 0;
+        self.in_use = false;
+    }
+};
+
+var global_static_buf_pool: [16]StaticBufSlot = @splat(.{});
+
+fn acquireStaticBufSlot() ?*StaticBufSlot {
+    for (&global_static_buf_pool) |*slot| {
+        if (!slot.in_use) {
+            slot.in_use = true;
+            slot.start = 0;
+            slot.len = 0;
+            slot.off = 0;
+            return slot;
+        }
+    }
+    return null;
+}
+
+fn isHopByHopHeader(name: []const u8) bool {
+    const hop = [_][]const u8{
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+        "te",
+        "trailer",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "content-length",
+        "content-type",
+    };
+    for (hop) |h| {
+        if (std.ascii.eqlIgnoreCase(name, h)) return true;
+    }
+    return false;
+}
+
+fn isNamedInConnectionHeader(conn_hdr: ?[]const u8, name: []const u8) bool {
+    const raw = conn_hdr orelse return false;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |part| {
+        const tok = std.mem.trim(u8, part, " \t");
+        if (tok.len > 0 and std.ascii.eqlIgnoreCase(tok, name)) return true;
+    }
+    return false;
+}
+
+fn decodeChunkedBodyInPlace(raw: []u8) ![]u8 {
+    var rpos: usize = 0;
+    var wpos: usize = 0;
+    var chunks: u32 = 0;
+    while (chunks < 4096) : (chunks += 1) {
+        const line_end = std.mem.indexOfPos(u8, raw, rpos, "\r\n") orelse return error.MalformedChunked;
+        const size_line = raw[rpos..line_end];
+        const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
+        const hex_str = std.mem.trim(u8, size_line[0..semi], " \t");
+        if (hex_str.len == 0) return error.MalformedChunked;
+        const chunk_len = std.fmt.parseInt(usize, hex_str, 16) catch return error.MalformedChunked;
+        rpos = line_end + 2;
+        if (chunk_len == 0) {
+            if (rpos + 2 == raw.len and raw[rpos] == '\r' and raw[rpos + 1] == '\n') {
+                return raw[0..wpos];
+            }
+            if (std.mem.indexOfPos(u8, raw, rpos, "\r\n\r\n")) |trl_end| {
+                if (trl_end + 4 == raw.len) return raw[0..wpos];
+            }
+            return error.MalformedChunked;
+        }
+        if (raw.len - rpos < 2 or chunk_len > raw.len - rpos - 2) return error.MalformedChunked;
+        if (raw[rpos + chunk_len] != '\r' or raw[rpos + chunk_len + 1] != '\n') return error.MalformedChunked;
+        std.mem.copyForwards(u8, raw[wpos .. wpos + chunk_len], raw[rpos .. rpos + chunk_len]);
+        wpos += chunk_len;
+        rpos += chunk_len + 2;
+    }
+    return error.MalformedChunked;
+}
 var global_acme_reload_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var global_ephemeral_rotate_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
@@ -161,7 +261,7 @@ fn metricsHandler(_: *const http_server.RequestContext) http_server.Response {
 fn spansHandler(_: *const http_server.RequestContext) http_server.Response {
     lockState();
     defer unlockState();
-    var batch: [32]telemetry.SpanRecord = undefined;
+    var batch: [16]telemetry.SpanRecord = undefined;
     var count: usize = 0;
     while (count < batch.len) {
         const rec = global_spans.pop() orelse break;
@@ -564,8 +664,10 @@ fn handleStaticFile(
         return .{ .status = 404, .body = .{ .slice = "not found" } };
     defer dir.close(io);
 
-    const data = dir.readFile(io, rel_path, file_buf) catch
-        return .{ .status = 404, .body = .{ .slice = "not found" } };
+    const data = dir.readFile(io, rel_path, file_buf) catch |err| switch (err) {
+        error.FileTooBig => return .{ .status = 413, .body = .{ .slice = "static file too large" } },
+        else => return .{ .status = 404, .body = .{ .slice = "not found" } },
+    };
 
     var h: u64 = 14695981039346656037;
     for (data) |b| {
@@ -620,10 +722,48 @@ fn isControlPlanePath(path: []const u8) bool {
         std.mem.startsWith(u8, path, "/.well-known/acme-challenge/");
 }
 
+fn isChunkedWireComplete(body: []const u8) bool {
+    var pos: usize = 0;
+    var chunks: u32 = 0;
+    while (chunks < 4096) : (chunks += 1) {
+        const line_end = std.mem.indexOfPos(u8, body, pos, "\r\n") orelse return false;
+        const size_line = body[pos..line_end];
+        const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
+        const hex_str = std.mem.trim(u8, size_line[0..semi], " \t");
+        if (hex_str.len == 0) return false;
+        const chunk_len = std.fmt.parseInt(usize, hex_str, 16) catch return false;
+        pos = line_end + 2;
+        if (chunk_len == 0) {
+            if (body.len - pos >= 2 and body[pos] == '\r' and body[pos + 1] == '\n') return true;
+            if (std.mem.indexOfPos(u8, body, pos, "\r\n\r\n") != null) return true;
+            return false;
+        }
+        if (body.len - pos < 2 or chunk_len > body.len - pos - 2) return false;
+        pos += chunk_len + 2;
+    }
+    return false;
+}
+
+fn isFramedUpstreamComplete(is_head_req: bool, wire: []const u8) bool {
+    const head = http_server.client_pump.parseResponseHead(wire) catch return false;
+    if (is_head_req or (head.status >= 100 and head.status < 200) or head.status == 204 or head.status == 304) {
+        return true;
+    }
+    const body = wire[head.head_len..];
+    if (head.content_length) |cl| {
+        return body.len >= cl;
+    }
+    if (head.is_chunked) {
+        return isChunkedWireComplete(body);
+    }
+    return false;
+}
+
 fn handleReverseProxy(
     io: std.Io,
     route: *const http_server.proxy.ProxyRoute,
     req_slice: []const u8,
+    is_head_req: bool,
     raw_out: []u8,
 ) struct { wire: []const u8, status: u16 } {
     var fwd_buf: [20480]u8 = undefined;
@@ -641,13 +781,13 @@ fn handleReverseProxy(
     defer up_stream.close(io);
 
     const host_hash = std.hash.Wyhash.hash(0, route.upstream_host.slice()) ^ @as(u64, route.upstream_port);
-    const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+    const start_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
     lockState();
-    const conn_id = global_proxy_pool.acquire(host_hash, now_ns) orelse (@as(u64, @intCast(@max(1, up_stream.handle()))) + 1);
+    const conn_id = global_proxy_pool.acquire(host_hash, start_ns) orelse (@as(u64, @intCast(@max(1, up_stream.handle()))) + 1);
     unlockState();
     defer {
         lockState();
-        global_proxy_pool.release(host_hash, conn_id, now_ns) catch {};
+        global_proxy_pool.release(host_hash, conn_id, start_ns) catch {};
         unlockState();
     }
 
@@ -655,11 +795,41 @@ fn handleReverseProxy(
         return .{ .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway", .status = 502 };
     };
 
+    const sock_fd: core_io.poller.SocketHandle = @intCast(up_stream.handle());
+    _ = core_io.poller.setNonBlocking(sock_fd);
+    const deadline_ns: i64 = start_ns + 2_000 * std.time.ns_per_ms;
+
     var total: usize = 0;
+    var framed_done = false;
     while (total < raw_out.len) {
-        const n = up_stream.read(io, raw_out[total..]) catch break;
-        if (n == 0) break;
-        total += n;
+        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+        if (now_ns >= deadline_ns) break;
+
+        var p = core_io.poller.Poller(1){};
+        _ = p.add(sock_fd, 0, true, false);
+        const ready = p.wait(25);
+        if (ready == 0) continue;
+
+        switch (core_io.poller.recvNonBlocking(sock_fd, raw_out[total..])) {
+            .bytes => |n| {
+                total += n;
+                if (isFramedUpstreamComplete(is_head_req, raw_out[0..total])) {
+                    framed_done = true;
+                    break;
+                }
+            },
+            .eof, .err => break,
+            .would_block => continue,
+        }
+    }
+    if (total == raw_out.len and !framed_done) {
+        var extra: [1]u8 = undefined;
+        switch (core_io.poller.recvNonBlocking(sock_fd, &extra)) {
+            .bytes => |more| if (more > 0) {
+                return .{ .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 27\r\nConnection: close\r\n\r\nupstream response too large", .status = 502 };
+            },
+            else => {},
+        }
     }
     if (total == 0) {
         return .{ .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway", .status = 502 };
@@ -804,9 +974,7 @@ fn runLiveAcmeIssuance(job: AcmeJob) void {
     defer std.crypto.secureZero(u8, &key_pem_buf);
     const key_pem = pki.x509.exportKeyPem(csr.pkey, &key_pem_buf) catch return;
 
-    const cwd = std.Io.Dir.cwd();
-    cwd.createDirPath(job.io, job.cert_dir) catch {};
-    if (cwd.openDir(job.io, job.cert_dir, .{})) |dir_val| {
+    if (openSecureKeyDir(job.io, job.cert_dir)) |dir_val| {
         var dir = dir_val;
         defer dir.close(job.io);
         acme.storage.saveCertPairAtomic(job.io, dir, r_fin.body, key_pem) catch return;
@@ -863,10 +1031,25 @@ fn stunWorkerMain(job: StunJob) void {
     }
 }
 
-fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {
+fn openSecureKeyDir(io: std.Io, dir_path: []const u8) !std.Io.Dir {
     const cwd = std.Io.Dir.cwd();
-    cwd.createDirPath(io, cert_dir_path) catch {};
-    var dir = try cwd.openDir(io, cert_dir_path, .{});
+    const dir_perms: std.Io.File.Permissions = if (comptime builtin.os.tag == .windows)
+        .default_dir
+    else
+        .fromMode(0o700);
+    _ = try cwd.createDirPathStatus(io, dir_path, dir_perms);
+    var dir = try cwd.openDir(io, dir_path, .{});
+    if (comptime builtin.os.tag != .windows) {
+        dir.setPermissions(io, dir_perms) catch |err| {
+            dir.close(io);
+            return err;
+        };
+    }
+    return dir;
+}
+
+fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {
+    var dir = try openSecureKeyDir(io, cert_dir_path);
     defer dir.close(io);
 
     var cert_buf: [8192]u8 = @splat(0);
@@ -874,13 +1057,16 @@ fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {
     defer std.crypto.secureZero(u8, &key_buf);
     if (acme.storage.loadCertPair(io, dir, &cert_buf, &key_buf)) |_| {
         return true;
-    } else |_| {
-        var pair = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
-        defer pair.deinit();
-        const cert_pem = try pki.x509.exportCertPem(pair.cert, &cert_buf);
-        const key_pem = try pki.x509.exportKeyPem(pair.pkey, &key_buf);
-        try acme.storage.saveCertPairAtomic(io, dir, cert_pem, key_pem);
-        return false;
+    } else |err| switch (err) {
+        error.FileNotFound => {
+            var pair = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
+            defer pair.deinit();
+            const cert_pem = try pki.x509.exportCertPem(pair.cert, &cert_buf);
+            const key_pem = try pki.x509.exportKeyPem(pair.pkey, &key_buf);
+            try acme.storage.saveCertPairAtomic(io, dir, cert_pem, key_pem);
+            return false;
+        },
+        else => return err,
     }
 }
 
@@ -1005,9 +1191,145 @@ fn dispatchPumpRequest(
     if (global_proxy_config.route_count > 0 and !isControlPlanePath(parsed_head.path)) {
         const req_host = findHeaderValue(req_slice, "Host");
         if (global_proxy_config.matchRoute(req_host, parsed_head.path)) |proxy_route| {
-            var raw_out: [32768]u8 = undefined;
-            const res = handleReverseProxy(io, proxy_route, req_slice, &raw_out);
-            pump.respondRaw(ev.conn_id, res.wire) catch {};
+            const slot = acquireStaticBufSlot() orelse {
+                const busy = http_server.Response{ .status = 503, .body = .{ .slice = "proxy buffers busy" } };
+                pump.respondStream(ev.conn_id, ev.stream_id, &busy) catch {};
+                recordTelemetry(req_slice, 503, 100_000);
+                return;
+            };
+            const res = handleReverseProxy(io, proxy_route, req_slice, parsed_head.method == .HEAD, &slot.data);
+            const wire_in_slot = (@intFromPtr(res.wire.ptr) == @intFromPtr(&slot.data[0]));
+            if (ev.stream_id > 0) {
+                const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n") orelse {
+                    StaticBufSlot.releaseFn(slot);
+                    const bad = http_server.Response{ .status = 502, .body = .{ .slice = "incomplete upstream headers" } };
+                    pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
+                    recordTelemetry(req_slice, 502, 500_000);
+                    return;
+                };
+                const up_head = res.wire[0..sep];
+                const body_start: usize = sep + 4;
+                const raw_body_len: usize = res.wire.len - body_start;
+                const conn_hdr = findHeaderValue(up_head, "Connection");
+
+                var resp = http_server.Response{
+                    .status = res.status,
+                    .content_type = findHeaderValue(up_head, "Content-Type"),
+                };
+
+                var te_count: u32 = 0;
+                var is_chunked = false;
+                var expected_cl: ?usize = null;
+                var bad_framing = false;
+
+                const first_crlf_opt = std.mem.indexOf(u8, up_head, "\r\n");
+                const status_line = if (first_crlf_opt) |idx| up_head[0..idx] else up_head;
+                const hdr_section = if (first_crlf_opt) |idx| up_head[idx + 2 ..] else "";
+                if (!std.mem.startsWith(u8, status_line, "HTTP/1.") or res.status < 100) {
+                    bad_framing = true;
+                } else if (hdr_section.len > 0) {
+                    var hdr_it = std.mem.splitSequence(u8, hdr_section, "\r\n");
+                    while (hdr_it.next()) |line| {
+                        if (line.len == 0) continue;
+                        const colon = std.mem.indexOfScalar(u8, line, ':') orelse {
+                            bad_framing = true;
+                            break;
+                        };
+                        const hname = std.mem.trim(u8, line[0..colon], " \t");
+                        const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                        if (hname.len == 0) {
+                            bad_framing = true;
+                            break;
+                        }
+                        if (std.ascii.eqlIgnoreCase(hname, "Transfer-Encoding")) {
+                            te_count += 1;
+                            if (te_count == 1 and std.ascii.eqlIgnoreCase(hval, "chunked")) {
+                                is_chunked = true;
+                            } else {
+                                bad_framing = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        if (std.ascii.eqlIgnoreCase(hname, "Content-Length")) {
+                            const cl_val = std.fmt.parseInt(usize, hval, 10) catch {
+                                bad_framing = true;
+                                break;
+                            };
+                            if (expected_cl != null and expected_cl.? != cl_val) {
+                                bad_framing = true;
+                                break;
+                            }
+                            expected_cl = cl_val;
+                            continue;
+                        }
+                        if (isHopByHopHeader(hname) or isNamedInConnectionHeader(conn_hdr, hname)) continue;
+                        if (!resp.addHeader(hname, hval)) {
+                            bad_framing = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (is_chunked and expected_cl != null) bad_framing = true;
+
+                const is_bodyless = (parsed_head.method == .HEAD or (res.status >= 100 and res.status < 200) or res.status == 204 or res.status == 304);
+                var decoded_slice: []const u8 = res.wire[body_start..];
+                if (is_bodyless) {
+                    if (raw_body_len != 0) bad_framing = true;
+                    decoded_slice = "";
+                } else if (!bad_framing and is_chunked) {
+                    if (wire_in_slot and raw_body_len > 0) {
+                        decoded_slice = decodeChunkedBodyInPlace(slot.data[body_start .. body_start + raw_body_len]) catch blk: {
+                            bad_framing = true;
+                            break :blk "";
+                        };
+                    } else {
+                        bad_framing = true;
+                    }
+                } else if (!bad_framing) {
+                    if (expected_cl) |cl_len| {
+                        if (raw_body_len != cl_len) bad_framing = true;
+                    }
+                }
+
+                if (bad_framing) {
+                    StaticBufSlot.releaseFn(slot);
+                    const bad = http_server.Response{ .status = 502, .body = .{ .slice = "bad upstream response framing" } };
+                    pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
+                    recordTelemetry(req_slice, 502, 500_000);
+                    return;
+                }
+                resp.body = .{ .slice = decoded_slice };
+                if (allow_origin) |ao| {
+                    if (findHeaderValue(up_head, "Access-Control-Allow-Origin") == null) {
+                        _ = resp.addHeader("Access-Control-Allow-Origin", ao);
+                    }
+                }
+
+                const h2_inline_limit: usize = http_server.stream_pump.h2_resp_buf_bytes;
+                if (wire_in_slot and decoded_slice.len > h2_inline_limit) {
+                    slot.start = body_start;
+                    slot.len = decoded_slice.len;
+                    slot.off = 0;
+                    resp.body = .{ .stream = .{
+                        .ctx = slot,
+                        .nextFn = StaticBufSlot.nextFn,
+                        .releaseFn = StaticBufSlot.releaseFn,
+                    } };
+                    pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {
+                        StaticBufSlot.releaseFn(slot);
+                    };
+                } else {
+                    pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+                    StaticBufSlot.releaseFn(slot);
+                }
+            } else if (wire_in_slot) {
+                pump.respondRawOwned(ev.conn_id, res.wire, slot, StaticBufSlot.releaseFn) catch {};
+            } else {
+                pump.respondRaw(ev.conn_id, res.wire) catch {};
+                StaticBufSlot.releaseFn(slot);
+            }
             recordTelemetry(req_slice, res.status, 500_000);
             return;
         }
@@ -1037,11 +1359,44 @@ fn dispatchPumpRequest(
 
     if (std.mem.startsWith(u8, parsed_head.path, "/static/")) {
         if (static_dir) |sdir| {
-            var file_buf: [65536]u8 = undefined;
+            const slot = acquireStaticBufSlot() orelse {
+                const busy = http_server.Response{ .status = 503, .body = .{ .slice = "static buffers busy" } };
+                pump.respondStream(ev.conn_id, ev.stream_id, &busy) catch {};
+                recordTelemetry(req_slice, 503, 100_000);
+                return;
+            };
             var etag_buf: [64]u8 = undefined;
             var range_buf: [64]u8 = undefined;
-            const resp = handleStaticFile(io, sdir, req_slice, &file_buf, &etag_buf, &range_buf);
-            pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+            var resp = handleStaticFile(io, sdir, req_slice, &slot.data, &etag_buf, &range_buf);
+            const inline_limit: usize = if (ev.stream_id > 0) http_server.stream_pump.h2_resp_buf_bytes else 8192;
+            const retained = blk: {
+                if (resp.body == .slice) {
+                    const sl = resp.body.slice;
+                    const s_ptr = @intFromPtr(sl.ptr);
+                    const b_start = @intFromPtr(&slot.data[0]);
+                    const b_end = b_start + slot.data.len;
+                    if (sl.len > inline_limit and s_ptr >= b_start and s_ptr < b_end) {
+                        slot.start = s_ptr - b_start;
+                        slot.len = sl.len;
+                        slot.off = 0;
+                        resp.body = .{ .stream = .{
+                            .ctx = slot,
+                            .nextFn = StaticBufSlot.nextFn,
+                            .releaseFn = StaticBufSlot.releaseFn,
+                        } };
+                        break :blk true;
+                    }
+                }
+                break :blk false;
+            };
+            if (retained) {
+                pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {
+                    StaticBufSlot.releaseFn(slot);
+                };
+            } else {
+                pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+                StaticBufSlot.releaseFn(slot);
+            }
             recordTelemetry(req_slice, resp.status, 200_000);
         } else {
             var clean_buf: [512]u8 = undefined;
@@ -1093,6 +1448,37 @@ fn dispatchPumpRequest(
     var resp = app.dispatchRaw(req_slice, null, ev.now_ns);
     if (allow_origin) |ao| {
         _ = resp.addHeader("Access-Control-Allow-Origin", ao);
+    }
+    const app_inline_limit: usize = if (ev.stream_id > 0) http_server.stream_pump.h2_resp_buf_bytes else 8192;
+    if (resp.body == .slice and resp.body.slice.len > app_inline_limit) {
+        const sl = resp.body.slice;
+        const slot = acquireStaticBufSlot() orelse {
+            const busy = http_server.Response{ .status = 503, .body = .{ .slice = "response buffers busy" } };
+            pump.respondStream(ev.conn_id, ev.stream_id, &busy) catch {};
+            recordTelemetry(req_slice, 503, 100_000);
+            return;
+        };
+        if (sl.len > slot.data.len) {
+            StaticBufSlot.releaseFn(slot);
+            const too_large = http_server.Response{ .status = 500, .body = .{ .slice = "response too large" } };
+            pump.respondStream(ev.conn_id, ev.stream_id, &too_large) catch {};
+            recordTelemetry(req_slice, 500, 100_000);
+            return;
+        }
+        @memcpy(slot.data[0..sl.len], sl);
+        slot.start = 0;
+        slot.len = sl.len;
+        slot.off = 0;
+        resp.body = .{ .stream = .{
+            .ctx = slot,
+            .nextFn = StaticBufSlot.nextFn,
+            .releaseFn = StaticBufSlot.releaseFn,
+        } };
+        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {
+            StaticBufSlot.releaseFn(slot);
+        };
+        recordTelemetry(req_slice, resp.status, 250_000);
+        return;
     }
     pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
     recordTelemetry(req_slice, resp.status, 250_000);
@@ -1196,6 +1582,10 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("sluice-server requires -Dprofile=tls, h2, or full (AWS-LC TLS 1.3)\n", .{});
         return;
     }
+    if (proxy_v2) {
+        std.debug.print("sluice-server: --proxy-v2 is not yet supported on TlsPump\n", .{});
+        return error.UnsupportedProxyV2;
+    }
 
     if (h3_probe_port) |target_port| {
         const res = try http_wire.quic_h3.h3GetOverUdp(io, target_port, h3_probe_path);
@@ -1243,9 +1633,7 @@ pub fn main(init: std.process.Init) !void {
         var cli_leaf = try pki.x509.issueLeaf(&inter_ca, "worker-1", "URI:spiffe://prod/worker-1", .client_auth, 200, 3600);
         defer cli_leaf.deinit();
 
-        const cwd = std.Io.Dir.cwd();
-        cwd.createDirPath(io, mdir) catch {};
-        var dir = try cwd.openDir(io, mdir, .{});
+        var dir = try openSecureKeyDir(io, mdir);
         defer dir.close(io);
 
         var buf1: [8192]u8 = @splat(0);
@@ -1266,9 +1654,9 @@ pub fn main(init: std.process.Init) !void {
         try acme.storage.writeFileAtomic(io, dir, "client.crt", cli_chain);
 
         const srv_key_pem = try pki.x509.exportKeyPem(srv_leaf.pkey, &buf2);
-        try acme.storage.writeFileAtomic(io, dir, "server.key", srv_key_pem);
+        try acme.storage.writeKeyFileAtomic(io, dir, "server.key", srv_key_pem);
         const cli_key_pem = try pki.x509.exportKeyPem(cli_leaf.pkey, &buf2);
-        try acme.storage.writeFileAtomic(io, dir, "client.key", cli_key_pem);
+        try acme.storage.writeKeyFileAtomic(io, dir, "client.key", cli_key_pem);
 
         cacert_pem_path = try std.fmt.bufPrint(&ca_path_buf, "{s}/ca.pem", .{mdir});
         cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/server.crt", .{mdir});
@@ -1276,18 +1664,22 @@ pub fn main(init: std.process.Init) !void {
         cert_status = "mtls-ca-chain";
     } else if (cert_dir) |cdir| {
         const reloaded = try ensureCertDirPemFiles(io, cdir);
-        cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/cert.pem", .{cdir});
-        key_pem_path = try std.fmt.bufPrint(&key_path_buf, "{s}/key.pem", .{cdir});
+        cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/fullchain.pem", .{cdir});
+        key_pem_path = try std.fmt.bufPrint(&key_path_buf, "{s}/privkey.pem", .{cdir});
         cert_status = if (reloaded) "reloaded-pem" else "generated+saved-pem";
     }
 
+    const effective_max_body_bytes: u32 = @min(
+        if (max_body_bytes == 0) 12_288 else max_body_bytes,
+        @as(u32, @intCast(http_server.stream_pump.req_buf_bytes)),
+    );
     const pump = &global_pump;
     try pump.initInPlace(io, .{
         .cacert_pem_path = cacert_pem_path,
         .cert_pem_path = cert_pem_path,
         .key_pem_path = key_pem_path,
         .idle_timeout_ns = @as(i64, io_timeout_ms) * 1_000_000,
-        .max_body_bytes = max_body_bytes,
+        .max_body_bytes = effective_max_body_bytes,
         .enable_h2 = build_options.enable_h2,
     });
     defer pump.deinit();
@@ -1313,7 +1705,17 @@ pub fn main(init: std.process.Init) !void {
 
     var h3_thread: ?std.Thread = null;
     if (h3_max > 0 and h3_udp != null) {
-        h3_leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
+        if (cert_pem_path != null and key_pem_path != null) {
+            var h3_cert_buf: [16384]u8 = @splat(0);
+            var h3_key_buf: [16384]u8 = @splat(0);
+            defer std.crypto.secureZero(u8, &h3_key_buf);
+            const cwd = std.Io.Dir.cwd();
+            const h3_cert_pem = try cwd.readFile(io, cert_pem_path.?, &h3_cert_buf);
+            const h3_key_pem = try cwd.readFile(io, key_pem_path.?, &h3_key_buf);
+            h3_leaf = try pki.x509.importPem(h3_cert_pem, h3_key_pem);
+        } else {
+            h3_leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
+        }
         h3_thread = try std.Thread.spawn(.{}, h3WorkerMain, .{H3Job{
             .io = io,
             .sock = &h3_udp.?,
@@ -1339,11 +1741,13 @@ pub fn main(init: std.process.Init) !void {
     var acme_cert_path_buf: [512]u8 = undefined;
     var acme_key_path_buf: [512]u8 = undefined;
     const effective_acme_dir = cert_dir orelse ".sluice-acme";
-    const acme_cert_path = try std.fmt.bufPrint(&acme_cert_path_buf, "{s}/cert.pem", .{effective_acme_dir});
-    const acme_key_path = try std.fmt.bufPrint(&acme_key_path_buf, "{s}/key.pem", .{effective_acme_dir});
+    const acme_cert_path = try std.fmt.bufPrint(&acme_cert_path_buf, "{s}/fullchain.pem", .{effective_acme_dir});
+    const acme_key_path = try std.fmt.bufPrint(&acme_key_path_buf, "{s}/privkey.pem", .{effective_acme_dir});
 
     var acme_thread: ?std.Thread = null;
     if (acme_server) |aspec| {
+        var check_dir = try openSecureKeyDir(io, effective_acme_dir);
+        check_dir.close(io);
         const ahp = try http_server.proxy.parseHostPort(aspec);
         acme_thread = try std.Thread.spawn(.{}, runLiveAcmeIssuance, .{AcmeJob{
             .io = io,
@@ -1363,15 +1767,19 @@ pub fn main(init: std.process.Init) !void {
     var app = AppServer{};
     var rotate_serial: c_long = 2;
 
-    var drain_ticks_remaining: u32 = 16;
+    var drain_deadline_ns: ?i96 = null;
     while (true) {
         const is_draining = global_draining.load(.acquire);
         const hit_max = (max_requests > 0 and global_requests_total.load(.acquire) >= max_requests);
         if (is_draining) app.beginDrain();
 
         if (is_draining or hit_max) {
-            if (pump.activeCount() == 0 or drain_ticks_remaining == 0) break;
-            drain_ticks_remaining -= 1;
+            pump.stopAccepting();
+            const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+            if (drain_deadline_ns == null) {
+                drain_deadline_ns = now_ns + 500 * std.time.ns_per_ms;
+            }
+            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) break;
         }
 
         // Race-free live ACME PEM hot-swap on the pump's own thread.
@@ -1406,6 +1814,9 @@ pub fn main(init: std.process.Init) !void {
                 .http_request => |req_ev| {
                     if (max_requests == 0 or global_requests_total.load(.acquire) < max_requests) {
                         dispatchPumpRequest(io, pump, &app, req_ev, static_dir, cors_origin, admin_token);
+                    } else if (req_ev.stream_id > 0) {
+                        const busy = http_server.Response{ .status = 503, .body = .{ .slice = "draining" } };
+                        pump.respondStream(req_ev.conn_id, req_ev.stream_id, &busy) catch {};
                     } else {
                         pump.closeConn(req_ev.conn_id);
                     }

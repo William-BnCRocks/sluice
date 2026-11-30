@@ -72,6 +72,7 @@ pub const BodySource = union(enum) {
     stream: struct {
         ctx: *anyopaque,
         nextFn: *const fn (ctx: *anyopaque, buf: []u8) anyerror!?u32,
+        releaseFn: ?*const fn (ctx: *anyopaque) void = null,
     },
 };
 
@@ -101,8 +102,10 @@ pub const RequestContext = struct {
     }
 };
 
+pub const response_header_name_max: usize = 64;
+
 pub fn isCleanHeaderToken(name: []const u8) bool {
-    if (name.len == 0) return false;
+    if (name.len == 0 or name.len > response_header_name_max) return false;
     for (name) |c| {
         if (c <= 0x20 or c >= 0x7F or c == ':') return false;
     }
