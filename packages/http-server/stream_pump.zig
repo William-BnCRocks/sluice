@@ -101,7 +101,18 @@ const BodyStreamState = union(enum) {
     stream: struct {
         ctx: *anyopaque,
         nextFn: *const fn (ctx: *anyopaque, buf: []u8) anyerror!?u32,
+        releaseFn: ?*const fn (ctx: *anyopaque) void = null,
     },
+
+    fn clear(self: *BodyStreamState) void {
+        if (self.* == .stream) {
+            const st = self.stream;
+            self.* = .none;
+            if (st.releaseFn) |rel| rel(st.ctx);
+        } else {
+            self.* = .none;
+        }
+    }
 };
 
 /// Pure-Zig zero-C-dependency pass-through byte filter for plain TCP / `http://` / `ws://` / SSE.
@@ -329,7 +340,7 @@ const H2StreamSlot = struct {
         self.raw_req_len = 0;
         self.resp_len = 0;
         self.resp_off = 0;
-        self.body_stream = .none;
+        self.body_stream.clear();
     }
 
     fn buildRawHttp1(self: *H2StreamSlot) u16 {
@@ -454,14 +465,14 @@ fn h2DataReadCb(
         .stream => |bs| {
             const want = @min(length, 4096);
             const maybe_n = bs.nextFn(bs.ctx, buf[0..want]) catch {
-                st.body_stream = .none;
+                st.body_stream.clear();
                 return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
             };
             if (maybe_n) |n_u32| {
                 const n: usize = @min(@as(usize, n_u32), want);
                 if (n > 0) return @intCast(n);
             }
-            st.body_stream = .none;
+            st.body_stream.clear();
             data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
             return 0;
         },
@@ -772,7 +783,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.expected_req_len = null;
             slot.tx_off = 0;
             slot.tx_len = 0;
-            slot.body_stream = .none;
+            slot.body_stream.clear();
             slot.mode = .http1;
             slot.handshake_done = false;
             slot.request_dispatched = false;
@@ -906,7 +917,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 },
                 .stream => |st| {
                     slot.filter.writePlain(head);
-                    slot.body_stream = .{ .stream = .{ .ctx = st.ctx, .nextFn = st.nextFn } };
+                    slot.body_stream.clear();
+                    slot.body_stream = .{ .stream = .{ .ctx = st.ctx, .nextFn = st.nextFn, .releaseFn = st.releaseFn } };
                     slot.close_reason = .response_sent;
                 },
             }
@@ -1067,7 +1079,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
             st.resp_len = 0;
             st.resp_off = 0;
-            st.body_stream = .none;
+            st.body_stream.clear();
             switch (resp.body) {
                 .empty => {},
                 .slice => |s| {
@@ -1085,7 +1097,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     st.body_stream = .{ .file_region = .{ .fd = fr.fd, .offset = fr.offset, .remaining = fr.len } };
                 },
                 .stream => |bs| {
-                    st.body_stream = .{ .stream = .{ .ctx = bs.ctx, .nextFn = bs.nextFn } };
+                    st.body_stream = .{ .stream = .{ .ctx = bs.ctx, .nextFn = bs.nextFn, .releaseFn = bs.releaseFn } };
                 },
             }
 
@@ -1094,7 +1106,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 .read_callback = h2DataReadCb,
             };
             const rc = c.nghttp2_submit_response2(h2_sess, stream_id, &nvs, nv_count, &provider);
-            if (rc != 0) return error.H2SubmitFailed;
+            if (rc != 0) {
+                st.body_stream.clear();
+                return error.H2SubmitFailed;
+            }
 
             self.flushH2Tx(slot);
             self.drainFilterIntoTx(slot);
@@ -1205,7 +1220,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         }
                     }
                     slot.filter.writePlain("0\r\n\r\n");
-                    slot.body_stream = .none;
+                    slot.body_stream.clear();
                     slot.filter.shutdown();
                     slot.close_after_flush = true;
                 },
@@ -1627,17 +1642,16 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const ready = p.wait(poll_timeout_ms);
             if (ready > 0) {
                 const l_ev = p.entry(0);
+                _ = io;
                 if (l_ev.readable and self.accept_enabled and self.active_conns < max_conns) {
-                    if (listener.accept(io)) |stream| {
-                        const fd = stream.handle();
-                        if (!core_io.poller.setNonBlocking(fd)) {
-                            core_io.poller.closeSocket(fd);
-                        } else {
+                    switch (core_io.poller.acceptNonBlocking(listener.handle())) {
+                        .accepted => |fd| {
                             _ = self.openConnWithFd(fd, now_ns) catch {
                                 core_io.poller.closeSocket(fd);
                             };
-                        }
-                    } else |_| {}
+                        },
+                        .would_block, .err => {},
+                    }
                 }
 
                 var rx_buf: [8192]u8 = undefined;

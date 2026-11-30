@@ -2,6 +2,7 @@
 //! write-to-temp + rename semantics, bounded buffers, and `secureZero` wiping.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Dir = Io.Dir;
 const assert = std.debug.assert;
@@ -14,16 +15,23 @@ pub const StorageError = error{
     InvalidPath,
 };
 
-/// Atomically writes `data` to `filename` inside `dir` by writing `<filename>.tmp`
-/// and renaming it into place so concurrent readers never observe partial files.
-pub fn writeFileAtomic(io: Io, dir: Dir, filename: []const u8, data: []const u8) !void {
+fn writeFileAtomicWithPermissions(
+    io: Io,
+    dir: Dir,
+    filename: []const u8,
+    data: []const u8,
+    permissions: Io.File.Permissions,
+) !void {
     if (filename.len == 0 or filename.len > 120) return error.InvalidPath;
     if (data.len > pem_bytes_max) return error.PayloadTooLarge;
 
     var tmp_name_buf: [128]u8 = undefined;
     const tmp_name = std.fmt.bufPrint(&tmp_name_buf, "{s}.tmp", .{filename}) catch return error.InvalidPath;
 
-    var file = try dir.createFile(io, tmp_name, .{ .truncate = true });
+    var file = try dir.createFile(io, tmp_name, .{
+        .truncate = true,
+        .permissions = permissions,
+    });
     var closed = false;
     errdefer {
         if (!closed) file.close(io);
@@ -37,6 +45,22 @@ pub fn writeFileAtomic(io: Io, dir: Dir, filename: []const u8, data: []const u8)
     try dir.rename(tmp_name, dir, filename, io);
 }
 
+/// Atomically writes `data` to `filename` inside `dir` by writing `<filename>.tmp`
+/// and renaming it into place so concurrent readers never observe partial files.
+pub fn writeFileAtomic(io: Io, dir: Dir, filename: []const u8, data: []const u8) !void {
+    return writeFileAtomicWithPermissions(io, dir, filename, data, .default_file);
+}
+
+/// Atomically writes sensitive private key material with owner-only (`0600`)
+/// permissions on POSIX platforms.
+pub fn writeKeyFileAtomic(io: Io, dir: Dir, filename: []const u8, data: []const u8) !void {
+    const perms: Io.File.Permissions = if (comptime builtin.os.tag == .windows)
+        .default_file
+    else
+        .fromMode(0o600);
+    return writeFileAtomicWithPermissions(io, dir, filename, data, perms);
+}
+
 /// Atomically persists a certificate chain and private key PEM pair into `dir`.
 pub fn saveCertPairAtomic(
     io: Io,
@@ -45,7 +69,7 @@ pub fn saveCertPairAtomic(
     key_pem: []const u8,
 ) !void {
     try writeFileAtomic(io, dir, "fullchain.pem", cert_pem);
-    try writeFileAtomic(io, dir, "privkey.pem", key_pem);
+    try writeKeyFileAtomic(io, dir, "privkey.pem", key_pem);
 }
 
 /// Loads `fullchain.pem` and `privkey.pem` into caller-owned fixed buffers.

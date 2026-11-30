@@ -254,17 +254,16 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             const ready = p.wait(poll_timeout_ms);
             if (ready > 0) {
                 const l_ev = p.entry(0);
+                _ = io;
                 if (l_ev.readable and self.active_conns < max_conns) {
-                    if (listener.accept(io)) |stream| {
-                        const fd = stream.handle();
-                        if (!poller.setNonBlocking(fd)) {
-                            poller.closeSocket(fd);
-                        } else {
+                    switch (poller.acceptNonBlocking(listener.handle())) {
+                        .accepted => |fd| {
                             _ = self.openConnWithFd(fd, now_ns) catch {
                                 poller.closeSocket(fd);
                             };
-                        }
-                    } else |_| {}
+                        },
+                        .would_block, .err => {},
+                    }
                 }
 
                 var rx_buf: [tcp_chunk_bytes_max]u8 = undefined;

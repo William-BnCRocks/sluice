@@ -57,6 +57,7 @@ pub const BodySource = union(enum) {
     stream: struct {
         ctx: *anyopaque,
         nextFn: *const fn (ctx: *anyopaque, buf: []u8) anyerror!?u32,
+        releaseFn: ?*const fn (ctx: *anyopaque) void = null,
     },
 };
 

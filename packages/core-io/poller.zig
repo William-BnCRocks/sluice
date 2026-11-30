@@ -29,6 +29,7 @@ const ws2 = if (is_windows) struct {
     extern "ws2_32" fn WSAPoll(fdArray: [*]WsaPollFd, fds: u32, timeout: i32) callconv(.winapi) i32;
     extern "ws2_32" fn ioctlsocket(s: SocketHandle, cmd: i32, argp: *u32) callconv(.winapi) i32;
     extern "ws2_32" fn closesocket(s: SocketHandle) callconv(.winapi) i32;
+    extern "ws2_32" fn accept(s: SocketHandle, addr: ?*anyopaque, addrlen: ?*i32) callconv(.winapi) SocketHandle;
     extern "ws2_32" fn recv(s: SocketHandle, buf: [*]u8, len: i32, flags: i32) callconv(.winapi) i32;
     extern "ws2_32" fn send(s: SocketHandle, buf: [*]const u8, len: i32, flags: i32) callconv(.winapi) i32;
     extern "ws2_32" fn WSAGetLastError() callconv(.winapi) i32;
@@ -53,9 +54,58 @@ pub fn setNonBlocking(sock: SocketHandle) bool {
         var mode: u32 = 1;
         return ws2.ioctlsocket(sock, win_fionbio, &mode) == 0;
     }
-    // On POSIX, recvNonBlocking/sendNonBlocking pass MSG.DONTWAIT per-call
-    // so no fcntl syscall is required.
-    return true;
+    const flags_rc = std.posix.system.fcntl(sock, std.posix.F.GETFL, @as(usize, 0));
+    if (std.posix.errno(flags_rc) != .SUCCESS) return false;
+    const OInt = @typeInfo(std.posix.O).@"struct".backing_integer.?;
+    const raw_flags: usize = if (@typeInfo(@TypeOf(flags_rc)).int.signedness == .signed)
+        @intCast(flags_rc)
+    else
+        flags_rc;
+    var o_flags: std.posix.O = @bitCast(@as(OInt, @truncate(raw_flags)));
+    o_flags.NONBLOCK = true;
+    const set_rc = std.posix.system.fcntl(sock, std.posix.F.SETFL, @as(usize, @as(OInt, @bitCast(o_flags))));
+    return std.posix.errno(set_rc) == .SUCCESS;
+}
+
+pub const AcceptOutcome = union(enum) {
+    accepted: SocketHandle,
+    would_block,
+    err,
+};
+
+/// Non-blocking accept on a listener socket. Ensures the listener is in
+/// non-blocking mode and never panics on `EAGAIN`/`WSAEWOULDBLOCK` when a
+/// queued client resets before `accept` runs.
+pub fn acceptNonBlocking(listen_sock: SocketHandle) AcceptOutcome {
+    if (!isValid(listen_sock)) return .err;
+    if (!setNonBlocking(listen_sock)) return .err;
+    if (comptime is_windows) {
+        const client = ws2.accept(listen_sock, null, null);
+        if (isValid(client)) {
+            if (!setNonBlocking(client)) {
+                closeSocket(client);
+                return .err;
+            }
+            return .{ .accepted = client };
+        }
+        if (ws2.WSAGetLastError() == win_wsaewouldblock) return .would_block;
+        return .err;
+    } else {
+        const rc = std.posix.system.accept(listen_sock, null, null);
+        const err = std.posix.errno(rc);
+        if (err == .SUCCESS) {
+            const client: SocketHandle = @intCast(rc);
+            const one: c_int = 1;
+            std.posix.setsockopt(client, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(one)) catch {};
+            if (!setNonBlocking(client)) {
+                closeSocket(client);
+                return .err;
+            }
+            return .{ .accepted = client };
+        }
+        if (err == .AGAIN or err == .INTR or err == .CONNABORTED) return .would_block;
+        return .err;
+    }
 }
 
 pub fn closeSocket(sock: SocketHandle) void {

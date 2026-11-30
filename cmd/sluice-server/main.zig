@@ -33,8 +33,96 @@ const c = http_wire.c_cores.c;
 const workers_max: u32 = 16;
 const ServerPump = http_server.tls_pump.TlsPump(64, 128);
 var global_pump: ServerPump = undefined;
-var global_static_file_bufs: [16][65536]u8 = undefined;
-var global_static_buf_cursor: usize = 0;
+const StaticBufSlot = struct {
+    in_use: bool = false,
+    data: [65536]u8 = undefined,
+    start: usize = 0,
+    len: usize = 0,
+    off: usize = 0,
+
+    fn nextFn(ctx: *anyopaque, out: []u8) anyerror!?u32 {
+        const self: *StaticBufSlot = @ptrCast(@alignCast(ctx));
+        if (self.off >= self.len) return null;
+        const avail = self.len - self.off;
+        const n = @min(avail, out.len);
+        @memcpy(out[0..n], self.data[self.start + self.off .. self.start + self.off + n]);
+        self.off += n;
+        return @intCast(n);
+    }
+
+    fn releaseFn(ctx: *anyopaque) void {
+        const self: *StaticBufSlot = @ptrCast(@alignCast(ctx));
+        self.start = 0;
+        self.len = 0;
+        self.off = 0;
+        self.in_use = false;
+    }
+};
+
+var global_static_buf_pool: [16]StaticBufSlot = @splat(.{});
+
+fn acquireStaticBufSlot() ?*StaticBufSlot {
+    for (&global_static_buf_pool) |*slot| {
+        if (!slot.in_use) {
+            slot.in_use = true;
+            slot.start = 0;
+            slot.len = 0;
+            slot.off = 0;
+            return slot;
+        }
+    }
+    return null;
+}
+
+fn isHopByHopHeader(name: []const u8) bool {
+    const hop = [_][]const u8{
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+        "te",
+        "trailer",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "content-length",
+        "content-type",
+    };
+    for (hop) |h| {
+        if (std.ascii.eqlIgnoreCase(name, h)) return true;
+    }
+    return false;
+}
+
+fn decodeChunkedBodyInPlace(raw: []u8) ![]u8 {
+    var rpos: usize = 0;
+    var wpos: usize = 0;
+    var chunks: u32 = 0;
+    while (chunks < 4096) : (chunks += 1) {
+        const line_end = std.mem.indexOfPos(u8, raw, rpos, "\r\n") orelse return error.MalformedChunked;
+        const size_line = raw[rpos..line_end];
+        const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
+        const hex_str = std.mem.trim(u8, size_line[0..semi], " \t");
+        if (hex_str.len == 0) return error.MalformedChunked;
+        const chunk_len = std.fmt.parseInt(usize, hex_str, 16) catch return error.MalformedChunked;
+        rpos = line_end + 2;
+        if (chunk_len == 0) {
+            if (rpos + 2 <= raw.len and raw[rpos] == '\r' and raw[rpos + 1] == '\n') {
+                return raw[0..wpos];
+            }
+            if (std.mem.indexOfPos(u8, raw, rpos, "\r\n\r\n") != null) {
+                return raw[0..wpos];
+            }
+            return error.MalformedChunked;
+        }
+        if (rpos + chunk_len + 2 > raw.len) return error.MalformedChunked;
+        if (raw[rpos + chunk_len] != '\r' or raw[rpos + chunk_len + 1] != '\n') return error.MalformedChunked;
+        std.mem.copyForwards(u8, raw[wpos .. wpos + chunk_len], raw[rpos .. rpos + chunk_len]);
+        wpos += chunk_len;
+        rpos += chunk_len + 2;
+    }
+    return error.MalformedChunked;
+}
 var global_acme_reload_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var global_ephemeral_rotate_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
@@ -876,7 +964,11 @@ fn stunWorkerMain(job: StunJob) void {
 
 fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {
     const cwd = std.Io.Dir.cwd();
-    cwd.createDirPath(io, cert_dir_path) catch {};
+    const dir_perms: std.Io.File.Permissions = if (comptime builtin.os.tag == .windows)
+        .default_dir
+    else
+        .fromMode(0o700);
+    _ = cwd.createDirPathStatus(io, cert_dir_path, dir_perms) catch {};
     var dir = try cwd.openDir(io, cert_dir_path, .{});
     defer dir.close(io);
 
@@ -1016,21 +1108,79 @@ fn dispatchPumpRequest(
     if (global_proxy_config.route_count > 0 and !isControlPlanePath(parsed_head.path)) {
         const req_host = findHeaderValue(req_slice, "Host");
         if (global_proxy_config.matchRoute(req_host, parsed_head.path)) |proxy_route| {
-            const buf_idx = global_static_buf_cursor;
-            global_static_buf_cursor = (global_static_buf_cursor + 1) % global_static_file_bufs.len;
-            const res = handleReverseProxy(io, proxy_route, req_slice, global_static_file_bufs[buf_idx][0..32768]);
+            const slot = acquireStaticBufSlot() orelse {
+                const busy = http_server.Response{ .status = 503, .body = .{ .slice = "proxy buffers busy" } };
+                pump.respondStream(ev.conn_id, ev.stream_id, &busy) catch {};
+                recordTelemetry(req_slice, 503, 100_000);
+                return;
+            };
+            const res = handleReverseProxy(io, proxy_route, req_slice, slot.data[0..32768]);
             if (ev.stream_id > 0) {
                 const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n");
                 const up_head = if (sep) |idx| res.wire[0..idx] else "";
-                const up_body = if (sep) |idx| res.wire[idx + 4 ..] else "";
-                const resp = http_server.Response{
+                const body_start: usize = if (sep) |idx| idx + 4 else res.wire.len;
+                const raw_body_len: usize = res.wire.len - body_start;
+                const wire_in_slot = (@intFromPtr(res.wire.ptr) == @intFromPtr(&slot.data[0]));
+
+                var decoded_slice: []const u8 = if (sep != null) res.wire[body_start..] else "";
+                var bad_framing = false;
+                if (findHeaderValue(up_head, "Transfer-Encoding")) |te_val| {
+                    if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, te_val, " \t"), "chunked") and wire_in_slot and raw_body_len > 0) {
+                        decoded_slice = decodeChunkedBodyInPlace(slot.data[body_start .. body_start + raw_body_len]) catch blk: {
+                            bad_framing = true;
+                            break :blk "";
+                        };
+                    } else {
+                        bad_framing = true;
+                    }
+                }
+
+                if (bad_framing) {
+                    StaticBufSlot.releaseFn(slot);
+                    const bad = http_server.Response{ .status = 502, .body = .{ .slice = "bad upstream transfer-encoding" } };
+                    pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
+                    recordTelemetry(req_slice, 502, 500_000);
+                    return;
+                }
+
+                var resp = http_server.Response{
                     .status = res.status,
                     .content_type = findHeaderValue(up_head, "Content-Type"),
-                    .body = .{ .slice = up_body },
+                    .body = .{ .slice = decoded_slice },
                 };
-                pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+                // Forward all end-to-end upstream response headers.
+                if (std.mem.indexOf(u8, up_head, "\r\n")) |first_crlf| {
+                    var hdr_it = std.mem.splitSequence(u8, up_head[first_crlf + 2 ..], "\r\n");
+                    while (hdr_it.next()) |line| {
+                        if (line.len == 0) continue;
+                        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                        const hname = std.mem.trim(u8, line[0..colon], " \t");
+                        const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                        if (hname.len == 0 or isHopByHopHeader(hname)) continue;
+                        _ = resp.addHeader(hname, hval);
+                    }
+                }
+
+                const h2_inline_limit: usize = http_server.stream_pump.h2_resp_buf_bytes;
+                if (wire_in_slot and decoded_slice.len > h2_inline_limit) {
+                    slot.start = body_start;
+                    slot.len = decoded_slice.len;
+                    slot.off = 0;
+                    resp.body = .{ .stream = .{
+                        .ctx = slot,
+                        .nextFn = StaticBufSlot.nextFn,
+                        .releaseFn = StaticBufSlot.releaseFn,
+                    } };
+                    pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {
+                        StaticBufSlot.releaseFn(slot);
+                    };
+                } else {
+                    pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+                    StaticBufSlot.releaseFn(slot);
+                }
             } else {
                 pump.respondRaw(ev.conn_id, res.wire) catch {};
+                StaticBufSlot.releaseFn(slot);
             }
             recordTelemetry(req_slice, res.status, 500_000);
             return;
@@ -1061,12 +1211,44 @@ fn dispatchPumpRequest(
 
     if (std.mem.startsWith(u8, parsed_head.path, "/static/")) {
         if (static_dir) |sdir| {
-            const buf_idx = global_static_buf_cursor;
-            global_static_buf_cursor = (global_static_buf_cursor + 1) % global_static_file_bufs.len;
+            const slot = acquireStaticBufSlot() orelse {
+                const busy = http_server.Response{ .status = 503, .body = .{ .slice = "static buffers busy" } };
+                pump.respondStream(ev.conn_id, ev.stream_id, &busy) catch {};
+                recordTelemetry(req_slice, 503, 100_000);
+                return;
+            };
             var etag_buf: [64]u8 = undefined;
             var range_buf: [64]u8 = undefined;
-            const resp = handleStaticFile(io, sdir, req_slice, &global_static_file_bufs[buf_idx], &etag_buf, &range_buf);
-            pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+            var resp = handleStaticFile(io, sdir, req_slice, &slot.data, &etag_buf, &range_buf);
+            const inline_limit: usize = if (ev.stream_id > 0) http_server.stream_pump.h2_resp_buf_bytes else 8192;
+            const retained = blk: {
+                if (resp.body == .slice) {
+                    const sl = resp.body.slice;
+                    const s_ptr = @intFromPtr(sl.ptr);
+                    const b_start = @intFromPtr(&slot.data[0]);
+                    const b_end = b_start + slot.data.len;
+                    if (sl.len > inline_limit and s_ptr >= b_start and s_ptr < b_end) {
+                        slot.start = s_ptr - b_start;
+                        slot.len = sl.len;
+                        slot.off = 0;
+                        resp.body = .{ .stream = .{
+                            .ctx = slot,
+                            .nextFn = StaticBufSlot.nextFn,
+                            .releaseFn = StaticBufSlot.releaseFn,
+                        } };
+                        break :blk true;
+                    }
+                }
+                break :blk false;
+            };
+            if (retained) {
+                pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {
+                    StaticBufSlot.releaseFn(slot);
+                };
+            } else {
+                pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+                StaticBufSlot.releaseFn(slot);
+            }
             recordTelemetry(req_slice, resp.status, 200_000);
         } else {
             var clean_buf: [512]u8 = undefined;
@@ -1273,7 +1455,11 @@ pub fn main(init: std.process.Init) !void {
         defer cli_leaf.deinit();
 
         const cwd = std.Io.Dir.cwd();
-        cwd.createDirPath(io, mdir) catch {};
+        const dir_perms: std.Io.File.Permissions = if (comptime builtin.os.tag == .windows)
+            .default_dir
+        else
+            .fromMode(0o700);
+        _ = cwd.createDirPathStatus(io, mdir, dir_perms) catch {};
         var dir = try cwd.openDir(io, mdir, .{});
         defer dir.close(io);
 
@@ -1295,9 +1481,9 @@ pub fn main(init: std.process.Init) !void {
         try acme.storage.writeFileAtomic(io, dir, "client.crt", cli_chain);
 
         const srv_key_pem = try pki.x509.exportKeyPem(srv_leaf.pkey, &buf2);
-        try acme.storage.writeFileAtomic(io, dir, "server.key", srv_key_pem);
+        try acme.storage.writeKeyFileAtomic(io, dir, "server.key", srv_key_pem);
         const cli_key_pem = try pki.x509.exportKeyPem(cli_leaf.pkey, &buf2);
-        try acme.storage.writeFileAtomic(io, dir, "client.key", cli_key_pem);
+        try acme.storage.writeKeyFileAtomic(io, dir, "client.key", cli_key_pem);
 
         cacert_pem_path = try std.fmt.bufPrint(&ca_path_buf, "{s}/ca.pem", .{mdir});
         cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/server.crt", .{mdir});
@@ -1305,8 +1491,8 @@ pub fn main(init: std.process.Init) !void {
         cert_status = "mtls-ca-chain";
     } else if (cert_dir) |cdir| {
         const reloaded = try ensureCertDirPemFiles(io, cdir);
-        cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/cert.pem", .{cdir});
-        key_pem_path = try std.fmt.bufPrint(&key_path_buf, "{s}/key.pem", .{cdir});
+        cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/fullchain.pem", .{cdir});
+        key_pem_path = try std.fmt.bufPrint(&key_path_buf, "{s}/privkey.pem", .{cdir});
         cert_status = if (reloaded) "reloaded-pem" else "generated+saved-pem";
     }
 
@@ -1378,8 +1564,8 @@ pub fn main(init: std.process.Init) !void {
     var acme_cert_path_buf: [512]u8 = undefined;
     var acme_key_path_buf: [512]u8 = undefined;
     const effective_acme_dir = cert_dir orelse ".sluice-acme";
-    const acme_cert_path = try std.fmt.bufPrint(&acme_cert_path_buf, "{s}/cert.pem", .{effective_acme_dir});
-    const acme_key_path = try std.fmt.bufPrint(&acme_key_path_buf, "{s}/key.pem", .{effective_acme_dir});
+    const acme_cert_path = try std.fmt.bufPrint(&acme_cert_path_buf, "{s}/fullchain.pem", .{effective_acme_dir});
+    const acme_key_path = try std.fmt.bufPrint(&acme_key_path_buf, "{s}/privkey.pem", .{effective_acme_dir});
 
     var acme_thread: ?std.Thread = null;
     if (acme_server) |aspec| {
@@ -1406,7 +1592,7 @@ pub fn main(init: std.process.Init) !void {
     var app = AppServer{};
     var rotate_serial: c_long = 2;
 
-    var drain_ticks_remaining: u32 = 16;
+    var drain_deadline_ns: ?i96 = null;
     while (true) {
         const is_draining = global_draining.load(.acquire);
         const hit_max = (max_requests > 0 and global_requests_total.load(.acquire) >= max_requests);
@@ -1414,8 +1600,11 @@ pub fn main(init: std.process.Init) !void {
 
         if (is_draining or hit_max) {
             pump.stopAccepting();
-            if (pump.activeCount() == 0 or drain_ticks_remaining == 0) break;
-            drain_ticks_remaining -= 1;
+            const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+            if (drain_deadline_ns == null) {
+                drain_deadline_ns = now_ns + 500 * std.time.ns_per_ms;
+            }
+            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) break;
         }
 
         // Race-free live ACME PEM hot-swap on the pump's own thread.
