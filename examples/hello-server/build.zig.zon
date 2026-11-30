@@ -1,0 +1,16 @@
+.{
+    .name = .hello_server,
+    .version = "0.1.0",
+    .fingerprint = 0x327d2fb1a19e7515,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .sluice = .{
+            .path = "../..",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "main.zig",
+    },
+}

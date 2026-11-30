@@ -1,0 +1,375 @@
+//! Real X.509 v3 parent-CA certificate chain builder, PEM codec & mTLS verifier backed by AWS-LC:
+//! Supports standalone self-signed leaves and Root CA -> Intermediate CA -> Leaf chains
+//! (serverAuth, clientAuth, and mutual TLS peer verification).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const build_options = @import("build_options");
+
+pub const c = if (build_options.enable_tls) @import("pki_c") else struct {};
+
+pub const LeafUsage = enum(u8) {
+    server_auth,
+    client_auth,
+    both,
+};
+
+pub const KeyCertPair = if (build_options.enable_tls) struct {
+    pkey: *c.EVP_PKEY,
+    cert: *c.X509,
+
+    pub fn deinit(self: *KeyCertPair) void {
+        c.X509_free(self.cert);
+        c.EVP_PKEY_free(self.pkey);
+    }
+} else struct {};
+
+fn addExt(cert: *c.X509, issuer: *c.X509, nid: c_int, value: [*:0]const u8) !void {
+    var ctx: c.X509V3_CTX = undefined;
+    c.X509V3_set_nconf(&ctx, null);
+    c.X509V3_set_ctx(&ctx, issuer, cert, null, null, 0);
+    const ext = c.X509V3_EXT_conf_nid(null, &ctx, nid, value) orelse return error.ExtBuildFailed;
+    defer c.X509_EXTENSION_free(ext);
+    if (c.X509_add_ext(cert, ext, -1) != 1) return error.ExtAddFailed;
+}
+
+fn setCommonName(cert: *c.X509, cn: [*:0]const u8) !void {
+    const subj = c.X509_get_subject_name(cert) orelse return error.SubjectFailed;
+    if (c.X509_NAME_add_entry_by_txt(subj, "CN", c.MBSTRING_ASC, cn, -1, -1, 0) != 1) {
+        return error.SubjectFailed;
+    }
+}
+
+fn generateEcP256Key() !*c.EVP_PKEY {
+    const ec = c.EC_KEY_new_by_curve_name(c.NID_X9_62_prime256v1) orelse return error.KeyGenFailed;
+    if (c.EC_KEY_generate_key(ec) != 1) {
+        c.EC_KEY_free(ec);
+        return error.KeyGenFailed;
+    }
+    const pkey = c.EVP_PKEY_new() orelse {
+        c.EC_KEY_free(ec);
+        return error.KeyGenFailed;
+    };
+    errdefer c.EVP_PKEY_free(pkey);
+    if (c.EVP_PKEY_assign_EC_KEY(pkey, ec) != 1) {
+        c.EC_KEY_free(ec);
+        return error.KeyGenFailed;
+    }
+    return pkey;
+}
+
+/// Generates a Root CA (parent == null) or Intermediate CA (parent != null).
+pub fn generateCa(
+    cn: [*:0]const u8,
+    parent: ?*const KeyCertPair,
+    serial: c_long,
+    ttl_seconds: c_long,
+) !KeyCertPair {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    assert(serial > 0);
+    assert(ttl_seconds > 0);
+
+    const pkey = try generateEcP256Key();
+    errdefer c.EVP_PKEY_free(pkey);
+
+    const cert = c.X509_new() orelse return error.CertGenFailed;
+    errdefer c.X509_free(cert);
+
+    if (c.X509_set_version(cert, 2) != 1) return error.CertGenFailed;
+    if (c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), serial) != 1) return error.CertGenFailed;
+    _ = c.X509_gmtime_adj(c.X509_getm_notBefore(cert), -60);
+    _ = c.X509_gmtime_adj(c.X509_getm_notAfter(cert), ttl_seconds);
+    if (c.X509_set_pubkey(cert, pkey) != 1) return error.CertGenFailed;
+    try setCommonName(cert, cn);
+
+    const issuer_cert = if (parent) |p| p.cert else cert;
+    const signer_key = if (parent) |p| p.pkey else pkey;
+    if (c.X509_set_issuer_name(cert, c.X509_get_subject_name(issuer_cert)) != 1) return error.CertGenFailed;
+
+    const bc: [*:0]const u8 = if (parent == null) "critical,CA:TRUE" else "critical,CA:TRUE,pathlen:0";
+    try addExt(cert, issuer_cert, c.NID_basic_constraints, bc);
+    try addExt(cert, issuer_cert, c.NID_key_usage, "critical,keyCertSign,cRLSign");
+    try addExt(cert, issuer_cert, c.NID_subject_key_identifier, "hash");
+
+    if (c.X509_sign(cert, signer_key, c.EVP_sha256()) == 0) return error.CertSignFailed;
+    return .{ .pkey = pkey, .cert = cert };
+}
+
+/// Issues an X.509 v3 leaf certificate signed by `issuer` (or self-signed if `issuer == null`).
+pub fn issueLeaf(
+    issuer: ?*const KeyCertPair,
+    cn: [*:0]const u8,
+    san: [*:0]const u8,
+    usage: LeafUsage,
+    serial: c_long,
+    ttl_seconds: c_long,
+) !KeyCertPair {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    assert(serial > 0);
+    assert(ttl_seconds > 0);
+
+    const pkey = try generateEcP256Key();
+    errdefer c.EVP_PKEY_free(pkey);
+
+    const cert = c.X509_new() orelse return error.CertGenFailed;
+    errdefer c.X509_free(cert);
+
+    if (c.X509_set_version(cert, 2) != 1) return error.CertGenFailed;
+    if (c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), serial) != 1) return error.CertGenFailed;
+    _ = c.X509_gmtime_adj(c.X509_getm_notBefore(cert), -60);
+    _ = c.X509_gmtime_adj(c.X509_getm_notAfter(cert), ttl_seconds);
+    if (c.X509_set_pubkey(cert, pkey) != 1) return error.CertGenFailed;
+    try setCommonName(cert, cn);
+
+    const issuer_cert = if (issuer) |p| p.cert else cert;
+    const signer_key = if (issuer) |p| p.pkey else pkey;
+    if (c.X509_set_issuer_name(cert, c.X509_get_subject_name(issuer_cert)) != 1) return error.CertGenFailed;
+
+    try addExt(cert, issuer_cert, c.NID_basic_constraints, "critical,CA:FALSE");
+    try addExt(cert, issuer_cert, c.NID_key_usage, "critical,digitalSignature");
+    const eku: [*:0]const u8 = switch (usage) {
+        .server_auth => "serverAuth",
+        .client_auth => "clientAuth",
+        .both => "serverAuth,clientAuth",
+    };
+    try addExt(cert, issuer_cert, c.NID_ext_key_usage, eku);
+    try addExt(cert, issuer_cert, c.NID_subject_alt_name, san);
+
+    if (c.X509_sign(cert, signer_key, c.EVP_sha256()) == 0) return error.CertSignFailed;
+    return .{ .pkey = pkey, .cert = cert };
+}
+
+/// Serializes an X.509 certificate to PEM into a caller-owned buffer.
+pub fn exportCertPem(cert: *c.X509, out: []u8) ![]const u8 {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const bio = c.BIO_new(c.BIO_s_mem()) orelse return error.BioInitFailed;
+    defer _ = c.BIO_free(bio);
+    if (c.PEM_write_bio_X509(bio, cert) != 1) return error.PemEncodeFailed;
+    const n = c.BIO_read(bio, out.ptr, @intCast(out.len));
+    if (n <= 0) return error.BufferTooSmall;
+    return out[0..@intCast(n)];
+}
+
+/// Serializes an EVP_PKEY private key to PKCS#8 PEM into a caller-owned buffer.
+pub fn exportKeyPem(pkey: *c.EVP_PKEY, out: []u8) ![]const u8 {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const bio = c.BIO_new(c.BIO_s_mem()) orelse return error.BioInitFailed;
+    defer _ = c.BIO_free(bio);
+    if (c.PEM_write_bio_PrivateKey(bio, pkey, null, null, 0, null, null) != 1) return error.PemEncodeFailed;
+    const n = c.BIO_read(bio, out.ptr, @intCast(out.len));
+    if (n <= 0) return error.BufferTooSmall;
+    return out[0..@intCast(n)];
+}
+
+/// Parses a PEM certificate + PEM private key pair into a `KeyCertPair`.
+pub fn importPem(cert_pem: []const u8, key_pem: []const u8) !KeyCertPair {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const cbio = c.BIO_new_mem_buf(cert_pem.ptr, @intCast(cert_pem.len)) orelse return error.BioInitFailed;
+    defer _ = c.BIO_free(cbio);
+    const cert = c.PEM_read_bio_X509(cbio, null, null, null) orelse return error.PemDecodeFailed;
+    errdefer c.X509_free(cert);
+
+    const kbio = c.BIO_new_mem_buf(key_pem.ptr, @intCast(key_pem.len)) orelse return error.BioInitFailed;
+    defer _ = c.BIO_free(kbio);
+    const pkey = c.PEM_read_bio_PrivateKey(kbio, null, null, null) orelse return error.PemDecodeFailed;
+    return .{ .pkey = pkey, .cert = cert };
+}
+
+/// Loads optional CA PEM, certificate chain PEM, and private key PEM from disk
+/// via Zig `std.Io` + AWS-LC memory BIOs (with `secureZero` wiping on key RAM).
+pub fn loadPemFilesIntoSslCtx(
+    io: std.Io,
+    ssl_ctx_raw: *anyopaque,
+    cacert_path: ?[]const u8,
+    cert_path: ?[]const u8,
+    key_path: ?[]const u8,
+) !void {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
+    const cwd = std.Io.Dir.cwd();
+
+    if (cacert_path) |path| {
+        var buf: [16384]u8 = @splat(0);
+        const pem = try cwd.readFile(io, path, &buf);
+        const bio = c.BIO_new_mem_buf(pem.ptr, @intCast(pem.len)) orelse return error.BioInitFailed;
+        defer _ = c.BIO_free(bio);
+        const store = c.SSL_CTX_get_cert_store(ssl_ctx) orelse return error.StoreInitFailed;
+        var loaded: usize = 0;
+        while (c.PEM_read_bio_X509(bio, null, null, null)) |ca_cert| {
+            defer c.X509_free(ca_cert);
+            if (c.X509_STORE_add_cert(store, ca_cert) != 1) return error.CaLoadFailed;
+            loaded += 1;
+        }
+        if (loaded == 0) return error.CaLoadFailed;
+    }
+
+    if (cert_path) |path| {
+        var buf: [16384]u8 = @splat(0);
+        const pem = try cwd.readFile(io, path, &buf);
+        const bio = c.BIO_new_mem_buf(pem.ptr, @intCast(pem.len)) orelse return error.BioInitFailed;
+        defer _ = c.BIO_free(bio);
+        const leaf = c.PEM_read_bio_X509(bio, null, null, null) orelse return error.CertLoadFailed;
+        defer c.X509_free(leaf);
+        if (c.SSL_CTX_use_certificate(ssl_ctx, leaf) != 1) return error.CertLoadFailed;
+        while (c.PEM_read_bio_X509(bio, null, null, null)) |extra| {
+            if (c.SSL_CTX_add_extra_chain_cert(ssl_ctx, extra) != 1) {
+                c.X509_free(extra);
+                return error.CertLoadFailed;
+            }
+        }
+    }
+
+    if (key_path) |path| {
+        var buf: [16384]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &buf);
+        const pem = try cwd.readFile(io, path, &buf);
+        const bio = c.BIO_new_mem_buf(pem.ptr, @intCast(pem.len)) orelse return error.BioInitFailed;
+        defer _ = c.BIO_free(bio);
+        const pkey = c.PEM_read_bio_PrivateKey(bio, null, null, null) orelse return error.KeyLoadFailed;
+        defer c.EVP_PKEY_free(pkey);
+        if (c.SSL_CTX_use_PrivateKey(ssl_ctx, pkey) != 1) return error.KeyLoadFailed;
+    }
+}
+
+fn pumpBio(src_net: *c.BIO, dst_net: *c.BIO) void {
+    var buf: [4096]u8 = undefined;
+    for (0..16) |_| {
+        const n = c.BIO_read(src_net, &buf, buf.len);
+        if (n <= 0) break;
+        const w = c.BIO_write(dst_net, &buf, n);
+        assert(w == n);
+    }
+}
+
+test "X.509 PEM export and import round-trip" {
+    if (!build_options.enable_tls) return;
+    var leaf = try issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 7, 3600);
+    defer leaf.deinit();
+
+    var cert_buf: [4096]u8 = @splat(0);
+    var key_buf: [4096]u8 = @splat(0);
+    const cert_pem = try exportCertPem(leaf.cert, &cert_buf);
+    const key_pem = try exportKeyPem(leaf.pkey, &key_buf);
+    defer std.crypto.secureZero(u8, &key_buf);
+
+    try std.testing.expect(std.mem.startsWith(u8, cert_pem, "-----BEGIN CERTIFICATE-----"));
+    try std.testing.expect(std.mem.startsWith(u8, key_pem, "-----BEGIN PRIVATE KEY-----"));
+
+    var reloaded = try importPem(cert_pem, key_pem);
+    defer reloaded.deinit();
+    try std.testing.expectEqual(@as(c_int, 1), c.X509_check_private_key(reloaded.cert, reloaded.pkey));
+}
+
+test "X.509 v3 Root -> Intermediate -> Server & Client Leaf mTLS TLS 1.3 handshake" {
+    if (!build_options.enable_tls) return;
+
+    // 1. Build Root CA -> Intermediate CA -> Server Leaf & Client Leaf chains.
+    var root_ca = try generateCa("Sluice Root CA", null, 1, 86400);
+    defer root_ca.deinit();
+
+    var inter_ca = try generateCa("Sluice Intermediate CA", &root_ca, 2, 43200);
+    defer inter_ca.deinit();
+
+    var srv_leaf = try issueLeaf(&inter_ca, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 100, 3600);
+    defer srv_leaf.deinit();
+
+    var cli_leaf = try issueLeaf(&inter_ca, "worker-1", "URI:spiffe://myapp/worker-1", .client_auth, 200, 3600);
+    defer cli_leaf.deinit();
+
+    // 2. Server SSL_CTX: serves [srv_leaf, inter_ca], requires client cert chaining to root_ca.
+    const srv_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(srv_ctx);
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(srv_ctx, srv_leaf.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_PrivateKey(srv_ctx, srv_leaf.pkey));
+    _ = c.X509_up_ref(inter_ca.cert);
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_extra_chain_cert(srv_ctx, inter_ca.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.X509_STORE_add_cert(c.SSL_CTX_get_cert_store(srv_ctx), root_ca.cert));
+    c.SSL_CTX_set_verify(srv_ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
+
+    // 3. Client SSL_CTX: presents [cli_leaf, inter_ca], verifies server against root_ca.
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(cli_ctx, cli_leaf.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_PrivateKey(cli_ctx, cli_leaf.pkey));
+    _ = c.X509_up_ref(inter_ca.cert);
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_extra_chain_cert(cli_ctx, inter_ca.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.X509_STORE_add_cert(c.SSL_CTX_get_cert_store(cli_ctx), root_ca.cert));
+    c.SSL_CTX_set_verify(cli_ctx, c.SSL_VERIFY_PEER, null);
+
+    // 4. Complete full mutual TLS 1.3 handshake over BIO pairs.
+    const srv_ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(srv_ssl);
+    const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_ssl);
+
+    var srv_int: ?*c.BIO = null;
+    var srv_net: ?*c.BIO = null;
+    var cli_int: ?*c.BIO = null;
+    var cli_net: ?*c.BIO = null;
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&srv_int, 16384, &srv_net, 16384));
+    defer _ = c.BIO_free(srv_net);
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384));
+    defer _ = c.BIO_free(cli_net);
+
+    c.SSL_set_bio(srv_ssl, srv_int, srv_int);
+    c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+    c.SSL_set_accept_state(srv_ssl);
+    c.SSL_set_connect_state(cli_ssl);
+
+    var srv_done = false;
+    var cli_done = false;
+    for (0..64) |_| {
+        if (!cli_done and c.SSL_do_handshake(cli_ssl) == 1) cli_done = true;
+        pumpBio(cli_net.?, srv_net.?);
+        if (!srv_done and c.SSL_do_handshake(srv_ssl) == 1) srv_done = true;
+        pumpBio(srv_net.?, cli_net.?);
+        if (srv_done and cli_done) break;
+    }
+    try std.testing.expect(srv_done and cli_done);
+
+    // 5. Verify both sides received and verified the peer certificate!
+    const peer_on_srv = c.SSL_get_peer_certificate(srv_ssl) orelse return error.MissingPeerCert;
+    defer c.X509_free(peer_on_srv);
+    try std.testing.expectEqual(@as(c_long, c.X509_V_OK), c.SSL_get_verify_result(srv_ssl));
+    try std.testing.expectEqual(@as(c_long, c.X509_V_OK), c.SSL_get_verify_result(cli_ssl));
+}
+
+/// Generates a fresh ECDSA P-256 keypair and DER-encoded PKCS#10 CSR (RFC 2986) for `cn`.
+pub fn generateCsrDer(
+    cn: [*:0]const u8,
+    out_der: []u8,
+) !struct { pkey: *c.EVP_PKEY, der_len: usize } {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const pkey = try generateEcP256Key();
+    errdefer c.EVP_PKEY_free(pkey);
+
+    const req = c.X509_REQ_new() orelse return error.CsrInitFailed;
+    defer c.X509_REQ_free(req);
+
+    if (c.X509_REQ_set_version(req, 0) != 1) return error.CsrBuildFailed;
+    const subj = c.X509_REQ_get_subject_name(req) orelse return error.CsrBuildFailed;
+    if (c.X509_NAME_add_entry_by_txt(subj, "CN", c.MBSTRING_ASC, cn, -1, -1, 0) != 1) {
+        return error.CsrBuildFailed;
+    }
+    if (c.X509_REQ_set_pubkey(req, pkey) != 1) return error.CsrBuildFailed;
+    if (c.X509_REQ_sign(req, pkey, c.EVP_sha256()) <= 0) return error.CsrSignFailed;
+
+    const der_len_i = c.i2d_X509_REQ(req, null);
+    if (der_len_i <= 0) return error.CsrEncodeFailed;
+    const der_len: usize = @intCast(der_len_i);
+    if (der_len > out_der.len) return error.BufferTooSmall;
+    var ptr: [*c]u8 = out_der.ptr;
+    const written = c.i2d_X509_REQ(req, &ptr);
+    if (written != der_len_i) return error.CsrEncodeFailed;
+    return .{ .pkey = pkey, .der_len = der_len };
+}
+
+test "generateCsrDer emits valid DER-encoded PKCS#10 CSR" {
+    if (!build_options.enable_tls) return;
+    var der_buf: [2048]u8 = undefined;
+    const res = try generateCsrDer("example.test", &der_buf);
+    defer c.EVP_PKEY_free(res.pkey);
+    try std.testing.expect(res.der_len > 100);
+    // ASN.1 SEQUENCE tag
+    try std.testing.expectEqual(@as(u8, 0x30), der_buf[0]);
+}

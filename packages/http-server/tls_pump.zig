@@ -1,0 +1,706 @@
+//! tls_pump: `TlsPump` — `StreamPump(Tls13BioFilter, max_conns, max_events)`
+//! driving AWS-LC TLS 1.3 over in-memory `BIO_new_bio_pair` with optional
+//! ALPN HTTP/2 (`nghttp2`), RFC 6455 WebSocket (`wss://`), SSE, streaming
+//! `BodySource`, zero-downtime certificate hot-swap, deterministic `SimNet`,
+//! and live non-blocking POSIX `poll()`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
+const core_io = @import("core_io");
+const http_wire = @import("http_wire");
+const http_server = @import("root.zig");
+const stream_pump = @import("stream_pump.zig");
+const tls_filter = @import("tls_filter.zig");
+
+const c = if (build_options.enable_tls) http_wire.c_cores.c else struct {};
+
+pub const ConnId = stream_pump.ConnId;
+pub const conns_max_cap = stream_pump.conns_max_cap;
+pub const events_max_cap = stream_pump.events_max_cap;
+pub const req_buf_bytes = stream_pump.req_buf_bytes;
+pub const bio_buf_bytes = tls_filter.bio_buf_bytes;
+pub const tx_buf_bytes = stream_pump.tx_buf_bytes;
+pub const ws_payload_bytes_max = stream_pump.ws_payload_bytes_max;
+pub const h2_streams_max = stream_pump.h2_streams_max;
+
+pub const ConnMode = stream_pump.ConnMode;
+pub const CloseReason = stream_pump.CloseReason;
+pub const HttpRequestEvent = stream_pump.HttpRequestEvent;
+pub const WsFrameEvent = stream_pump.WsFrameEvent;
+pub const TlsPumpEvent = stream_pump.StreamPumpEvent;
+pub const TlsPumpConfig = tls_filter.TlsPumpConfig;
+
+pub fn TlsPump(comptime max_conns: u32, comptime max_events: u32) type {
+    return stream_pump.StreamPump(tls_filter.Tls13BioFilter, max_conns, max_events);
+}
+
+// ============================================================================
+// Tests: SimNet (HTTP + WS + SSE) & Live OS poll() (Slowloris + 128 KB Stream)
+// ============================================================================
+
+test "TlsPump completes real TLS 1.3 HTTP/1.1 exchange deterministically inside SimNet (zero OS sockets)" {
+    if (!build_options.enable_tls) return;
+    const io = std.testing.io;
+
+    const TestApp = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/ping",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return http_server.Response.sandboxedHtml("<p>sim-tls13</p>", "default-src 'none'") catch .{ .status = 500 };
+                    }
+                }.handle,
+            },
+        },
+    });
+
+    var app: TestApp = .{};
+    var pump = try TlsPump(4, 16).init(io, .{ .idle_timeout_ns = 10_000_000_000 });
+    defer pump.deinit();
+
+    var sim = core_io.SimNet(128).init(0x51C3_0037, .{
+        .drop_pct = 0,
+        .min_delay_ns = 1_000_000,
+        .max_jitter_ns = 0,
+    });
+    const cli_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 2 }, .port = 50000 };
+    const srv_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 1 }, .port = 443 };
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_ssl);
+    var cli_int: ?*c.BIO = null;
+    var cli_net: ?*c.BIO = null;
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, bio_buf_bytes, &cli_net, bio_buf_bytes));
+    defer _ = c.BIO_free(cli_net);
+    c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+    c.SSL_set_connect_state(cli_ssl);
+
+    const conn_id = try pump.openConn(0);
+    var req_sent = false;
+    var resp_buf: [2048]u8 = undefined;
+    var resp_len: usize = 0;
+    var scratch: [1024]u8 = undefined;
+    var pkt_buf: [core_io.datagram_bytes_max]u8 = undefined;
+    var chunk_buf: [1024]u8 = undefined;
+
+    for (0..64) |_| {
+        if (!req_sent) {
+            if (c.SSL_do_handshake(cli_ssl) == 1) {
+                const req = "GET /ping HTTP/1.1\r\nHost: sim.local\r\n\r\n";
+                if (c.SSL_write(cli_ssl, req.ptr, @intCast(req.len)) > 0) req_sent = true;
+            }
+        } else {
+            const rn = c.SSL_read(cli_ssl, &resp_buf[resp_len], @intCast(resp_buf.len - resp_len));
+            if (rn > 0) resp_len += @intCast(rn);
+        }
+
+        while (true) {
+            const n = c.BIO_read(cli_net.?, &chunk_buf, chunk_buf.len);
+            if (n <= 0) break;
+            try sim.send(cli_addr, srv_addr, chunk_buf[0..@intCast(n)]);
+        }
+
+        sim.advanceClock(3_000_000);
+        const now = sim.now_ns;
+
+        while (sim.recvFor(srv_addr, &pkt_buf)) |pkt| {
+            _ = try pump.feedCiphertext(conn_id, pkt_buf[0..pkt.len], now);
+        }
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .http_request => |req_ev| try pump.dispatchApp(TestApp, &app, null, req_ev, &scratch),
+                else => {},
+            }
+        }
+
+        while (true) {
+            const n = pump.drainCiphertext(conn_id, &chunk_buf);
+            if (n == 0) break;
+            try sim.send(srv_addr, cli_addr, chunk_buf[0..n]);
+        }
+
+        sim.advanceClock(3_000_000);
+        while (sim.recvFor(cli_addr, &pkt_buf)) |pkt| {
+            _ = c.BIO_write(cli_net.?, &pkt_buf, @intCast(pkt.len));
+        }
+
+        if (resp_len > 0 and std.mem.indexOf(u8, resp_buf[0..resp_len], "<p>sim-tls13</p>") != null) break;
+    }
+
+    const resp = resp_buf[0..resp_len];
+    try std.testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "X-Content-Type-Options: nosniff\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, resp, "\r\n\r\n<p>sim-tls13</p>"));
+}
+
+test "TlsPump supports deterministic SimNet TLS 1.3 WebSocket echo and SSE events (zero OS sockets)" {
+    if (!build_options.enable_tls) return;
+    const io = std.testing.io;
+
+    var pump = try TlsPump(4, 32).init(io, .{ .idle_timeout_ns = 10_000_000_000 });
+    defer pump.deinit();
+
+    var sim = core_io.SimNet(128).init(0x51C3_0050, .{
+        .drop_pct = 0,
+        .min_delay_ns = 1_000_000,
+        .max_jitter_ns = 0,
+    });
+    const ws_cli_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 2 }, .port = 50001 };
+    const sse_cli_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 3 }, .port = 50002 };
+    const srv_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 1 }, .port = 443 };
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+
+    // WebSocket client BIO pair
+    const ws_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(ws_ssl);
+    var ws_int: ?*c.BIO = null;
+    var ws_net: ?*c.BIO = null;
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&ws_int, bio_buf_bytes, &ws_net, bio_buf_bytes));
+    defer _ = c.BIO_free(ws_net);
+    c.SSL_set_bio(ws_ssl, ws_int, ws_int);
+    c.SSL_set_connect_state(ws_ssl);
+
+    // SSE client BIO pair
+    const sse_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(sse_ssl);
+    var sse_int: ?*c.BIO = null;
+    var sse_net: ?*c.BIO = null;
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&sse_int, bio_buf_bytes, &sse_net, bio_buf_bytes));
+    defer _ = c.BIO_free(sse_net);
+    c.SSL_set_bio(sse_ssl, sse_int, sse_int);
+    c.SSL_set_connect_state(sse_ssl);
+
+    const ws_cid = try pump.openConn(0);
+    const sse_cid = try pump.openConn(0);
+
+    var ws_req_sent = false;
+    var ws_frame_sent = false;
+    var sse_req_sent = false;
+    var ws_rx: [2048]u8 = undefined;
+    var ws_rx_len: usize = 0;
+    var sse_rx: [2048]u8 = undefined;
+    var sse_rx_len: usize = 0;
+
+    var pkt_buf: [core_io.datagram_bytes_max]u8 = undefined;
+    var chunk_buf: [1024]u8 = undefined;
+
+    for (0..80) |_| {
+        // Advance WS client
+        if (!ws_req_sent) {
+            if (c.SSL_do_handshake(ws_ssl) == 1) {
+                const req = "GET /ws HTTP/1.1\r\nHost: sim.local\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+                if (c.SSL_write(ws_ssl, req.ptr, @intCast(req.len)) > 0) ws_req_sent = true;
+            }
+        } else {
+            const rn = c.SSL_read(ws_ssl, &ws_rx[ws_rx_len], @intCast(ws_rx.len - ws_rx_len));
+            if (rn > 0) ws_rx_len += @intCast(rn);
+            if (!ws_frame_sent and std.mem.indexOf(u8, ws_rx[0..ws_rx_len], "101 Switching Protocols") != null) {
+                // Masked client text frame: "Hi"
+                const frame = [_]u8{ 0x81, 0x82, 0x37, 0xFA, 0x21, 0x3D, 'H' ^ 0x37, 'i' ^ 0xFA };
+                if (c.SSL_write(ws_ssl, &frame, frame.len) > 0) ws_frame_sent = true;
+            }
+        }
+
+        // Advance SSE client
+        if (!sse_req_sent) {
+            if (c.SSL_do_handshake(sse_ssl) == 1) {
+                const req = "GET /events HTTP/1.1\r\nHost: sim.local\r\n\r\n";
+                if (c.SSL_write(sse_ssl, req.ptr, @intCast(req.len)) > 0) sse_req_sent = true;
+            }
+        } else {
+            const rn = c.SSL_read(sse_ssl, &sse_rx[sse_rx_len], @intCast(sse_rx.len - sse_rx_len));
+            if (rn > 0) sse_rx_len += @intCast(rn);
+        }
+
+        // Ship client -> server
+        while (true) {
+            const n = c.BIO_read(ws_net.?, &chunk_buf, chunk_buf.len);
+            if (n <= 0) break;
+            try sim.send(ws_cli_addr, srv_addr, chunk_buf[0..@intCast(n)]);
+        }
+        while (true) {
+            const n = c.BIO_read(sse_net.?, &chunk_buf, chunk_buf.len);
+            if (n <= 0) break;
+            try sim.send(sse_cli_addr, srv_addr, chunk_buf[0..@intCast(n)]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(srv_addr, &pkt_buf)) |pkt| {
+            const cid = if (pkt.from.port == ws_cli_addr.port) ws_cid else sse_cid;
+            _ = try pump.feedCiphertext(cid, pkt_buf[0..pkt.len], sim.now_ns);
+        }
+
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .http_request => |req_ev| {
+                    const raw = pump.requestBytes(req_ev).?;
+                    if (std.mem.startsWith(u8, raw, "GET /ws ")) {
+                        try pump.upgradeWebSocket(req_ev.conn_id, "dGhlIHNhbXBsZSBub25jZQ==");
+                    } else if (std.mem.startsWith(u8, raw, "GET /events ")) {
+                        try pump.beginSse(req_ev.conn_id);
+                        try pump.sendSseEvent(req_ev.conn_id, "1", "ping", "sse-ok", null);
+                    }
+                },
+                .ws_frame => |wf| {
+                    try std.testing.expectEqualStrings("Hi", wf.slice());
+                    try pump.sendWsFrame(wf.conn_id, .text, "echo:Hi");
+                },
+                else => {},
+            }
+        }
+
+        // Ship server -> clients
+        while (true) {
+            const n = pump.drainCiphertext(ws_cid, &chunk_buf);
+            if (n == 0) break;
+            try sim.send(srv_addr, ws_cli_addr, chunk_buf[0..n]);
+        }
+        while (true) {
+            const n = pump.drainCiphertext(sse_cid, &chunk_buf);
+            if (n == 0) break;
+            try sim.send(srv_addr, sse_cli_addr, chunk_buf[0..n]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(ws_cli_addr, &pkt_buf)) |pkt| {
+            _ = c.BIO_write(ws_net.?, &pkt_buf, @intCast(pkt.len));
+        }
+        while (sim.recvFor(sse_cli_addr, &pkt_buf)) |pkt| {
+            _ = c.BIO_write(sse_net.?, &pkt_buf, @intCast(pkt.len));
+        }
+
+        if (std.mem.indexOf(u8, ws_rx[0..ws_rx_len], "echo:Hi") != null and
+            std.mem.indexOf(u8, sse_rx[0..sse_rx_len], "data: sse-ok\n\n") != null)
+        {
+            break;
+        }
+    }
+
+    try std.testing.expect(std.mem.indexOf(u8, ws_rx[0..ws_rx_len], "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ws_rx[0..ws_rx_len], "echo:Hi") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse_rx[0..sse_rx_len], "text/event-stream") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse_rx[0..sse_rx_len], "data: sse-ok\n\n") != null);
+}
+
+test "TlsPump stepPoll serves live TLS 1.3 under slowloris peers, enforces 413, and streams 128 KB BodySource" {
+    if (builtin.os.tag == .windows or !build_options.enable_tls) return;
+    const io = std.testing.io;
+
+    const StreamCtx = struct {
+        chunks_left: u32 = 32, // 32 * 4096 = 131,072 bytes (128 KB > 32 KB tx_buf)
+        fn next(raw: *anyopaque, buf: []u8) anyerror!?u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.chunks_left == 0) return null;
+            self.chunks_left -= 1;
+            const n = @min(buf.len, 4096);
+            @memset(buf[0..n], 'Z');
+            return @intCast(n);
+        }
+    };
+
+    const AppCtx = struct {
+        name: []const u8,
+        stream_ctx: StreamCtx = .{},
+    };
+
+    const helloHandler = struct {
+        fn handle(ctx: *const http_server.RequestContext) http_server.Response {
+            const st = ctx.appState(AppCtx) orelse return .{ .status = 500 };
+            const body = std.fmt.bufPrint(ctx.scratch, "pump:{s}", .{st.name}) catch return .{ .status = 500 };
+            return .{ .status = 200, .body = .{ .slice = body }, .content_type = "text/plain" };
+        }
+    }.handle;
+
+    const streamHandler = struct {
+        fn handle(ctx: *const http_server.RequestContext) http_server.Response {
+            const st = ctx.appState(AppCtx) orelse return .{ .status = 500 };
+            st.stream_ctx = .{ .chunks_left = 32 };
+            return .{
+                .status = 200,
+                .content_type = "application/octet-stream",
+                .body = .{ .stream = .{ .ctx = &st.stream_ctx, .nextFn = StreamCtx.next } },
+            };
+        }
+    }.handle;
+
+    const TestApp = http_server.Server(.{
+        .routes = &.{
+            .{ .method = .GET, .path = "/hello", .handler = helloHandler },
+            .{ .method = .GET, .path = "/big", .handler = streamHandler },
+        },
+    });
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
+    defer listener.close(io);
+
+    var done = std.atomic.Value(bool).init(false);
+    const ServerArgs = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        done: *std.atomic.Value(bool),
+    };
+
+    const srvFn = struct {
+        fn run(args: ServerArgs) void {
+            var app: TestApp = .{};
+            var ctx = AppCtx{ .name = "lockfree" };
+            var pump = TlsPump(16, 64).init(args.io, .{
+                .idle_timeout_ns = 3_000_000_000,
+                .max_body_bytes = 64,
+            }) catch return;
+            defer pump.deinit();
+
+            var scratch: [2048]u8 = undefined;
+            var iters: u32 = 0;
+            while (!args.done.load(.acquire) and iters < 600) : (iters += 1) {
+                const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(args.io).nanoseconds));
+                pump.stepPoll(args.io, args.listener, 10, now_ns);
+                while (pump.pollEvent()) |ev| {
+                    switch (ev) {
+                        .http_request => |req_ev| {
+                            pump.dispatchApp(TestApp, &app, &ctx, req_ev, &scratch) catch {};
+                        },
+                        else => {},
+                    }
+                }
+            }
+        }
+    }.run;
+
+    const srv_thread = try std.Thread.spawn(.{}, srvFn, .{ServerArgs{
+        .io = io,
+        .listener = &listener,
+        .done = &done,
+    }});
+    defer {
+        done.store(true, .release);
+        srv_thread.join();
+    }
+
+    // 2 stalled slowloris TCP sockets.
+    var slow1 = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer slow1.close(io);
+    var slow2 = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer slow2.close(io);
+
+    // 1. Healthy GET /hello under slowloris.
+    {
+        const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+        defer c.SSL_CTX_free(cli_ctx);
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli.close(io);
+        cli.setTimeouts(3_000, 3_000);
+        const ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(ssl);
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_set_fd(ssl, cli.handle()));
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_connect(ssl));
+        const req = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        try std.testing.expect(c.SSL_write(ssl, req.ptr, @intCast(req.len)) > 0);
+        var buf: [512]u8 = undefined;
+        const n = c.SSL_read(ssl, &buf, @intCast(buf.len));
+        try std.testing.expect(n > 0);
+        try std.testing.expect(std.mem.endsWith(u8, buf[0..@intCast(n)], "\r\n\r\npump:lockfree"));
+    }
+
+    // 2. Oversized Content-Length -> 413.
+    {
+        const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+        defer c.SSL_CTX_free(cli_ctx);
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli.close(io);
+        cli.setTimeouts(3_000, 3_000);
+        const ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(ssl);
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_set_fd(ssl, cli.handle()));
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_connect(ssl));
+        const req = "POST /hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999\r\n\r\nhi";
+        try std.testing.expect(c.SSL_write(ssl, req.ptr, @intCast(req.len)) > 0);
+        var buf: [512]u8 = undefined;
+        const n = c.SSL_read(ssl, &buf, @intCast(buf.len));
+        try std.testing.expect(n > 0);
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "413 Payload Too Large") != null);
+    }
+
+    // 3. 128 KB chunked BodySource.stream (4x larger than per-slot tx_buf).
+    {
+        const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+        defer c.SSL_CTX_free(cli_ctx);
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli.close(io);
+        cli.setTimeouts(5_000, 5_000);
+        const ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(ssl);
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_set_fd(ssl, cli.handle()));
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_connect(ssl));
+        const req = "GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        try std.testing.expect(c.SSL_write(ssl, req.ptr, @intCast(req.len)) > 0);
+
+        var total_z: usize = 0;
+        var saw_chunked = false;
+        var chunk_rx: [8192]u8 = undefined;
+        while (true) {
+            const n = c.SSL_read(ssl, &chunk_rx, @intCast(chunk_rx.len));
+            if (n <= 0) break;
+            const sl = chunk_rx[0..@intCast(n)];
+            if (!saw_chunked and std.mem.indexOf(u8, sl, "Transfer-Encoding: chunked") != null) {
+                saw_chunked = true;
+            }
+            for (sl) |b| {
+                if (b == 'Z') total_z += 1;
+            }
+        }
+        try std.testing.expect(saw_chunked);
+        try std.testing.expectEqual(@as(usize, 131_072), total_z);
+    }
+}
+
+fn testMakeNv(name: []const u8, value: []const u8) c.nghttp2_nv {
+    return .{
+        .name = @constCast(name.ptr),
+        .value = @constCast(value.ptr),
+        .namelen = name.len,
+        .valuelen = value.len,
+        .flags = c.NGHTTP2_NV_FLAG_NONE,
+    };
+}
+
+test "TlsPump negotiates ALPN h2 and multiplexes concurrent HTTP/2 streams inside SimNet (zero OS sockets)" {
+    if (!build_options.enable_tls or !build_options.enable_h2) return;
+    const io = std.testing.io;
+
+    const H2App = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/alpha",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .content_type = "text/plain", .body = .{ .slice = "resp-alpha" } };
+                    }
+                }.handle,
+            },
+            .{
+                .method = .GET,
+                .path = "/beta",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .content_type = "text/plain", .body = .{ .slice = "resp-beta" } };
+                    }
+                }.handle,
+            },
+        },
+    });
+
+    var app: H2App = .{};
+    var pump = try TlsPump(4, 32).init(io, .{ .idle_timeout_ns = 10_000_000_000, .enable_h2 = true });
+    defer pump.deinit();
+
+    var sim = core_io.SimNet(256).init(0x51C3_0051, .{
+        .drop_pct = 0,
+        .min_delay_ns = 1_000_000,
+        .max_jitter_ns = 0,
+    });
+    const cli_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 2 }, .port = 50051 };
+    const srv_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 1 }, .port = 443 };
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_ssl);
+    const h2_alpn = "\x02h2";
+    try std.testing.expectEqual(@as(c_int, 0), c.SSL_set_alpn_protos(cli_ssl, h2_alpn.ptr, h2_alpn.len));
+    var cli_int: ?*c.BIO = null;
+    var cli_net: ?*c.BIO = null;
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, bio_buf_bytes, &cli_net, bio_buf_bytes));
+    defer _ = c.BIO_free(cli_net);
+    c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+    c.SSL_set_connect_state(cli_ssl);
+
+    const CliH2 = struct {
+        s1_body: [64]u8 = @splat(0),
+        s1_len: usize = 0,
+        s3_body: [64]u8 = @splat(0),
+        s3_len: usize = 0,
+        closed_count: u32 = 0,
+
+        fn onData(_: ?*c.nghttp2_session, _: u8, sid: i32, data: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            if (sid == 1) {
+                const n = @min(len, st.s1_body.len - st.s1_len);
+                @memcpy(st.s1_body[st.s1_len .. st.s1_len + n], data[0..n]);
+                st.s1_len += n;
+            } else if (sid == 3) {
+                const n = @min(len, st.s3_body.len - st.s3_len);
+                @memcpy(st.s3_body[st.s3_len .. st.s3_len + n], data[0..n]);
+                st.s3_len += n;
+            }
+            return 0;
+        }
+
+        fn onClose(_: ?*c.nghttp2_session, _: i32, _: u32, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            st.closed_count += 1;
+            return 0;
+        }
+    };
+
+    var cli_h2_state = CliH2{};
+    var cli_cbs: ?*c.nghttp2_session_callbacks = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cli_cbs));
+    defer c.nghttp2_session_callbacks_del(cli_cbs);
+    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cli_cbs, CliH2.onData);
+    c.nghttp2_session_callbacks_set_on_stream_close_callback(cli_cbs, CliH2.onClose);
+
+    var cli_sess: ?*c.nghttp2_session = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&cli_sess, cli_cbs, &cli_h2_state));
+    defer c.nghttp2_session_del(cli_sess);
+
+    const conn_id = try pump.openConn(0);
+    var h2_started = false;
+    var scratch: [1024]u8 = undefined;
+    var pkt_buf: [core_io.datagram_bytes_max]u8 = undefined;
+    var chunk_buf: [1024]u8 = undefined;
+    var ssl_rx: [4096]u8 = undefined;
+
+    for (0..80) |_| {
+        if (!h2_started) {
+            if (c.SSL_do_handshake(cli_ssl) == 1) {
+                var sel_ptr: [*c]const u8 = null;
+                var sel_len: c_uint = 0;
+                c.SSL_get0_alpn_selected(cli_ssl, &sel_ptr, &sel_len);
+                try std.testing.expectEqualStrings("h2", sel_ptr[0..sel_len]);
+
+                const iv = [_]c.nghttp2_settings_entry{
+                    .{ .settings_id = c.NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, .value = 16 },
+                };
+                try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(cli_sess, c.NGHTTP2_FLAG_NONE, &iv, iv.len));
+
+                var req1 = [_]c.nghttp2_nv{
+                    testMakeNv(":method", "GET"),
+                    testMakeNv(":scheme", "https"),
+                    testMakeNv(":authority", "sim.local"),
+                    testMakeNv(":path", "/alpha"),
+                };
+                var req2 = [_]c.nghttp2_nv{
+                    testMakeNv(":method", "GET"),
+                    testMakeNv(":scheme", "https"),
+                    testMakeNv(":authority", "sim.local"),
+                    testMakeNv(":path", "/beta"),
+                };
+                try std.testing.expectEqual(@as(i32, 1), c.nghttp2_submit_request2(cli_sess, null, &req1, req1.len, null, null));
+                try std.testing.expectEqual(@as(i32, 3), c.nghttp2_submit_request2(cli_sess, null, &req2, req2.len, null, null));
+                h2_started = true;
+            }
+        }
+
+        if (h2_started) {
+            for (0..16) |_| {
+                var out_ptr: [*c]const u8 = null;
+                const n = c.nghttp2_session_mem_send2(cli_sess, &out_ptr);
+                if (n <= 0) break;
+                _ = c.SSL_write(cli_ssl, out_ptr, @intCast(n));
+            }
+            const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
+            if (rn > 0) {
+                _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+            }
+        }
+
+        while (true) {
+            const n = c.BIO_read(cli_net.?, &chunk_buf, chunk_buf.len);
+            if (n <= 0) break;
+            try sim.send(cli_addr, srv_addr, chunk_buf[0..@intCast(n)]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(srv_addr, &pkt_buf)) |pkt| {
+            _ = try pump.feedCiphertext(conn_id, pkt_buf[0..pkt.len], sim.now_ns);
+        }
+
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .http_request => |req_ev| try pump.dispatchApp(H2App, &app, null, req_ev, &scratch),
+                else => {},
+            }
+        }
+
+        while (true) {
+            const n = pump.drainCiphertext(conn_id, &chunk_buf);
+            if (n == 0) break;
+            try sim.send(srv_addr, cli_addr, chunk_buf[0..n]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(cli_addr, &pkt_buf)) |pkt| {
+            _ = c.BIO_write(cli_net.?, &pkt_buf, @intCast(pkt.len));
+        }
+
+        if (cli_h2_state.closed_count >= 2) break;
+    }
+
+    try std.testing.expectEqual(@as(u32, 2), cli_h2_state.closed_count);
+    try std.testing.expectEqualStrings("resp-alpha", cli_h2_state.s1_body[0..cli_h2_state.s1_len]);
+    try std.testing.expectEqualStrings("resp-beta", cli_h2_state.s3_body[0..cli_h2_state.s3_len]);
+}
+
+test "TlsPump hot-swaps SSL_CTX certificate without disrupting in-flight TLS 1.3 connections" {
+    if (!build_options.enable_tls) return;
+    const io = std.testing.io;
+
+    var pump = try TlsPump(4, 16).init(io, .{ .idle_timeout_ns = 10_000_000_000 });
+    defer pump.deinit();
+    try std.testing.expectEqual(@as(u64, 1), pump.certGeneration());
+
+    // Open connection 1 under generation 1 cert.
+    const c1 = try pump.openConn(0);
+
+    // Rotate cert while connection 1 is active.
+    const gen2 = try pump.rotateEphemeralLeaf("rotated.local", "DNS:rotated.local,IP:127.0.0.1", 2);
+    try std.testing.expectEqual(@as(u64, 2), gen2);
+
+    // Open connection 2 under generation 2 cert and complete handshake on both.
+    const c2 = try pump.openConn(1000);
+    try std.testing.expectEqual(@as(u32, 2), pump.activeCount());
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+
+    const cids = [_]ConnId{ c1, c2 };
+    for (cids) |cid| {
+        const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(cli_ssl);
+        var cli_int: ?*c.BIO = null;
+        var cli_net: ?*c.BIO = null;
+        try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, bio_buf_bytes, &cli_net, bio_buf_bytes));
+        defer _ = c.BIO_free(cli_net);
+        c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+        c.SSL_set_connect_state(cli_ssl);
+
+        var buf: [2048]u8 = undefined;
+        var done = false;
+        for (0..32) |_| {
+            if (c.SSL_do_handshake(cli_ssl) == 1) {
+                done = true;
+                break;
+            }
+            while (true) {
+                const n = c.BIO_read(cli_net.?, &buf, buf.len);
+                if (n <= 0) break;
+                _ = try pump.feedCiphertext(cid, buf[0..@intCast(n)], 2000);
+            }
+            while (true) {
+                const n = pump.drainCiphertext(cid, &buf);
+                if (n == 0) break;
+                _ = c.BIO_write(cli_net.?, &buf, @intCast(n));
+            }
+        }
+        try std.testing.expect(done);
+    }
+}

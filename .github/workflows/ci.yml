@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+jobs:
+  test-audit-and-cross-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Check formatting
+        run: zig fmt --check packages cmd build.zig examples/hello-server/main.zig examples/hello-server/build.zig examples/sim-demo/main.zig
+
+      - name: Run all package tests (Debug)
+        run: zig build test --summary all
+
+      - name: Run all package tests (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+
+      - name: Build binaries and run SimNet demo
+        run: |
+          zig build
+          zig build run
+
+      - name: Verify downstream consumer package build
+        run: |
+          cd examples/hello-server
+          zig build
+
+      - name: Live multi-worker TLS 1.3 H1 + H2 + Admin smoke test
+        run: |
+          ./zig-out/bin/sluice-server --port 18443 --workers 4 --max-requests 4 &
+          SRV_PID=$!
+          sleep 0.5
+          test "$(curl -sk --http1.1 https://127.0.0.1:18443/healthz)" = "ok"
+          test "$(curl -sk --http2 https://127.0.0.1:18443/api/jobs/42)" = "42"
+          curl -sk --http1.1 https://127.0.0.1:18443/metrics | grep -q "sluice_http_request_duration_seconds_count"
+          test "$(curl -sk --http1.1 https://127.0.0.1:18443/admin/health)" = '{"status":"ok"}'
+          wait $SRV_PID
+
+      - name: Live ReleaseFast 8-probe sluice-audit gate + SIGTERM drain
+        run: |
+          zig build -Doptimize=ReleaseFast
+          ./zig-out/bin/sluice-server --port 18444 --workers 4 --admin-token ci-audit-secret --max-body-bytes 1048576 &
+          SRV_PID=$!
+          sleep 0.5
+          ./zig-out/bin/sluice-audit --port 18444 --admin-token ci-audit-secret
+          kill -TERM $SRV_PID
+          wait $SRV_PID
+
+      - name: Cross-compile ARM64 Linux and macOS
+        run: |
+          zig build -Dtarget=aarch64-linux-gnu
+          zig build -Dtarget=aarch64-macos
+
+      - name: Run ReleaseFast hot-path benchmarks
+        run: zig build bench -Doptimize=ReleaseFast

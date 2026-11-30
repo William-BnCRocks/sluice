@@ -1,0 +1,38 @@
+.{
+    .name = .sluice,
+    .version = "0.2.0",
+    .fingerprint = 0x8594932b3ccec66,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .nghttp3 = .{
+            .url = "https://github.com/ngtcp2/nghttp3/releases/download/v1.19.0/nghttp3-1.19.0.tar.xz",
+            .hash = "N-V-__8AADZuMgDspY43u-br5xyrGgNLZCjutg-0FQsWhtfl",
+            .lazy = true,
+        },
+        .ztls = .{
+            .url = "git+https://github.com/lalinsky/ztls#4acfdd9f4669d81bce21a6928ce47049fbab15d0",
+            .hash = "ztls-0.3.0-kXOuzj8SDAB7mQ_mZkFaaacBRjQeumq5V_ijzOmmEaF_",
+            .lazy = true,
+        },
+        .nghttp2 = .{
+            .url = "https://github.com/nghttp2/nghttp2/releases/download/v1.71.0/nghttp2-1.71.0.tar.xz",
+            .hash = "N-V-__8AAIgi2gCNAFzaSP_Qwb8MVv4GhCI5tn9HjmJdBW5y",
+            .lazy = true,
+        },
+        .ngtcp2 = .{
+            .url = "https://github.com/ngtcp2/ngtcp2/releases/download/v1.26.0/ngtcp2-1.26.0.tar.xz",
+            .hash = "N-V-__8AAH_2bQAhrkdRZiprwilVmoiAT3z3biWSfAOTQtu6",
+            .lazy = true,
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "packages",
+        "cmd",
+        "deploy",
+        "examples",
+        "LICENSE",
+        "README.md",
+    },
+}

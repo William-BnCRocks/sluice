@@ -1,0 +1,239 @@
+//! realtime: Zero-allocation WebSocket (RFC 6455) handshake & frame parser,
+//! Server-Sent Events (SSE) formatter, and WHIP/WHEP (RFC 9725) helpers.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+pub const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+pub const ws_frame_payload_bytes_max: u64 = 16 * 1024 * 1024;
+
+pub const WsOpcode = enum(u4) {
+    continuation = 0x0,
+    text = 0x1,
+    binary = 0x2,
+    close = 0x8,
+    ping = 0x9,
+    pong = 0xA,
+    _,
+
+    pub fn isControl(self: WsOpcode) bool {
+        return (@backingInt(self) & 0x8) != 0;
+    }
+};
+
+pub const WsFrameHeader = struct {
+    fin: bool,
+    opcode: WsOpcode,
+    masked: bool,
+    mask_key: [4]u8,
+    payload_len: u64,
+    header_len: u8,
+};
+
+pub const WsError = error{
+    Incomplete,
+    UnmaskedClientFrame,
+    ControlFrameTooLarge,
+    FragmentedControlFrame,
+    PayloadTooLarge,
+    ReservedBitsSet,
+    BufferTooSmall,
+};
+
+/// Computes the RFC 6455 `Sec-WebSocket-Accept` value (28 base64 bytes).
+pub fn computeAcceptKey(client_key: []const u8, out: *[28]u8) void {
+    var hasher = std.crypto.hash.Sha1.init(.{});
+    hasher.update(client_key);
+    hasher.update(ws_guid);
+    var digest: [20]u8 = undefined;
+    hasher.final(&digest);
+    const encoded = std.base64.standard.Encoder.encode(out, &digest);
+    assert(encoded.len == 28);
+}
+
+/// Parses a WebSocket frame header with strict RFC 6455 bounds checks.
+pub fn parseFrameHeader(raw: []const u8, require_mask: bool) WsError!WsFrameHeader {
+    if (raw.len < 2) return error.Incomplete;
+
+    const b0 = raw[0];
+    const b1 = raw[1];
+    if ((b0 & 0x70) != 0) return error.ReservedBitsSet;
+
+    const fin = (b0 & 0x80) != 0;
+    const opcode: WsOpcode = @fromBackingInt(@intCast(@as(u4, @truncate(b0 & 0x0F))));
+    const masked = (b1 & 0x80) != 0;
+    if (require_mask and !masked) return error.UnmaskedClientFrame;
+
+    const len7: u8 = b1 & 0x7F;
+    var offset: usize = 2;
+    var payload_len: u64 = len7;
+
+    if (len7 == 126) {
+        if (raw.len < 4) return error.Incomplete;
+        payload_len = std.mem.readInt(u16, raw[2..4], .big);
+        offset = 4;
+    } else if (len7 == 127) {
+        if (raw.len < 10) return error.Incomplete;
+        payload_len = std.mem.readInt(u64, raw[2..10], .big);
+        offset = 10;
+    }
+
+    if (opcode.isControl()) {
+        if (!fin) return error.FragmentedControlFrame;
+        if (payload_len > 125) return error.ControlFrameTooLarge;
+    }
+    if (payload_len > ws_frame_payload_bytes_max) return error.PayloadTooLarge;
+
+    var mask_key: [4]u8 = .{ 0, 0, 0, 0 };
+    if (masked) {
+        if (raw.len < offset + 4) return error.Incomplete;
+        @memcpy(&mask_key, raw[offset .. offset + 4]);
+        offset += 4;
+    }
+
+    return .{
+        .fin = fin,
+        .opcode = opcode,
+        .masked = masked,
+        .mask_key = mask_key,
+        .payload_len = payload_len,
+        .header_len = @intCast(offset),
+    };
+}
+
+/// Applies RFC 6455 XOR masking/unmasking in place.
+pub fn applyMask(payload: []u8, mask_key: [4]u8) void {
+    for (payload, 0..) |*b, i| {
+        b.* ^= mask_key[i & 3];
+    }
+}
+
+/// Encodes an unmasked server-to-client WebSocket frame into `out`.
+pub fn encodeServerFrame(opcode: WsOpcode, fin: bool, payload: []const u8, out: []u8) WsError![]const u8 {
+    var hdr_len: usize = 2;
+    if (payload.len >= 126 and payload.len <= 65_535) {
+        hdr_len = 4;
+    } else if (payload.len > 65_535) {
+        hdr_len = 10;
+    }
+
+    if (out.len < hdr_len + payload.len) return error.BufferTooSmall;
+    out[0] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, @backingInt(opcode));
+
+    if (payload.len < 126) {
+        out[1] = @intCast(payload.len);
+    } else if (payload.len <= 65_535) {
+        out[1] = 126;
+        std.mem.writeInt(u16, out[2..4], @intCast(payload.len), .big);
+    } else {
+        out[1] = 127;
+        std.mem.writeInt(u64, out[2..10], @intCast(payload.len), .big);
+    }
+
+    @memcpy(out[hdr_len .. hdr_len + payload.len], payload);
+    return out[0 .. hdr_len + payload.len];
+}
+
+/// Formats a Server-Sent Event (SSE) record safely handling multi-line payloads.
+pub fn formatSseEvent(
+    out: []u8,
+    id: ?[]const u8,
+    event_name: ?[]const u8,
+    data: []const u8,
+    retry_ms: ?u32,
+) error{ NoSpaceLeft, InvalidHeader }![]const u8 {
+    var pos: usize = 0;
+
+    if (id) |v| {
+        if (std.mem.indexOfAny(u8, v, "\r\n") != null) return error.InvalidHeader;
+        const s = try std.fmt.bufPrint(out[pos..], "id: {s}\n", .{v});
+        pos += s.len;
+    }
+    if (event_name) |v| {
+        if (std.mem.indexOfAny(u8, v, "\r\n") != null) return error.InvalidHeader;
+        const s = try std.fmt.bufPrint(out[pos..], "event: {s}\n", .{v});
+        pos += s.len;
+    }
+    if (retry_ms) |ms| {
+        const s = try std.fmt.bufPrint(out[pos..], "retry: {d}\n", .{ms});
+        pos += s.len;
+    }
+
+    var line_it = std.mem.splitScalar(u8, data, '\n');
+    while (line_it.next()) |line| {
+        const clean_line = std.mem.trimEnd(u8, line, "\r");
+        const s = try std.fmt.bufPrint(out[pos..], "data: {s}\n", .{clean_line});
+        pos += s.len;
+    }
+
+    if (pos >= out.len) return error.NoSpaceLeft;
+    out[pos] = '\n';
+    pos += 1;
+    return out[0..pos];
+}
+
+/// Validates a WHIP/WHEP SDP offer content-type header.
+pub fn isSdpContentType(content_type: ?[]const u8) bool {
+    const raw = content_type orelse return false;
+    const semi = std.mem.indexOfScalar(u8, raw, ';');
+    const media = std.mem.trim(u8, if (semi) |s| raw[0..s] else raw, " \t");
+    return std.ascii.eqlIgnoreCase(media, "application/sdp");
+}
+
+/// Formats a WHIP/WHEP 201 Created HTTP/1.1 response with Location, ETag, and ICE Link header.
+pub fn formatWhipCreatedResponse(
+    out: []u8,
+    resource_location: []const u8,
+    etag: []const u8,
+    ice_server_url: []const u8,
+    answer_sdp: []const u8,
+) error{NoSpaceLeft}![]const u8 {
+    return std.fmt.bufPrint(
+        out,
+        "HTTP/1.1 201 Created\r\n" ++
+            "Content-Type: application/sdp\r\n" ++
+            "Location: {s}\r\n" ++
+            "ETag: \"{s}\"\r\n" ++
+            "Link: <{s}>; rel=\"ice-server\"\r\n" ++
+            "Content-Length: {d}\r\n\r\n{s}",
+        .{ resource_location, etag, ice_server_url, answer_sdp.len, answer_sdp },
+    );
+}
+
+test "RFC 6455 Sec-WebSocket-Accept vector and masked frame round-trip" {
+    var accept: [28]u8 = undefined;
+    computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==", &accept);
+    try std.testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", &accept);
+
+    // Masked client text frame containing "Hi".
+    var raw = [_]u8{ 0x81, 0x82, 0x37, 0xFA, 0x21, 0x3D, 'H' ^ 0x37, 'i' ^ 0xFA };
+    const hdr = try parseFrameHeader(&raw, true);
+    try std.testing.expect(hdr.fin);
+    try std.testing.expectEqual(WsOpcode.text, hdr.opcode);
+    try std.testing.expectEqual(@as(u64, 2), hdr.payload_len);
+    applyMask(raw[hdr.header_len .. hdr.header_len + @as(usize, @intCast(hdr.payload_len))], hdr.mask_key);
+    try std.testing.expectEqualStrings("Hi", raw[hdr.header_len..]);
+
+    // Unmasked client frame must be rejected when require_mask=true.
+    const unmasked = [_]u8{ 0x81, 0x02, 'H', 'i' };
+    try std.testing.expectError(error.UnmaskedClientFrame, parseFrameHeader(&unmasked, true));
+
+    var enc_buf: [64]u8 = undefined;
+    const enc = try encodeServerFrame(.text, true, "pong", &enc_buf);
+    const dec = try parseFrameHeader(enc, false);
+    try std.testing.expectEqualStrings("pong", enc[dec.header_len..]);
+}
+
+test "SSE multi-line formatting and WHIP 201 response" {
+    var sse_buf: [256]u8 = undefined;
+    const sse = try formatSseEvent(&sse_buf, "42", "metrics", "line1\nline2", 3000);
+    try std.testing.expectEqualStrings("id: 42\nevent: metrics\nretry: 3000\ndata: line1\ndata: line2\n\n", sse);
+
+    try std.testing.expect(isSdpContentType("application/sdp; charset=utf-8"));
+    try std.testing.expect(!isSdpContentType("application/json"));
+
+    var whip_buf: [512]u8 = undefined;
+    const whip = try formatWhipCreatedResponse(&whip_buf, "/whip/sess-1", "v1", "stun:stun.sluice.dev:3478", "v=0\r\n");
+    try std.testing.expect(std.mem.indexOf(u8, whip, "HTTP/1.1 201 Created") != null);
+    try std.testing.expect(std.mem.indexOf(u8, whip, "Location: /whip/sess-1") != null);
+}

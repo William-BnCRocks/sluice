@@ -1,0 +1,1220 @@
+//! quic_h3: Full bidirectional QUIC v1 (RFC 9000, ngtcp2 + ngtcp2_crypto_boringssl)
+//! handshake + HTTP/3 (RFC 9114, nghttp3) GET /healthz -> 200 ok-h3 exchange
+//! over in-memory QUIC UDP datagrams using one shared AWS-LC build.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const build_options = @import("build_options");
+const c_cores = @import("c_cores.zig");
+const c = c_cores.c;
+
+pub const H3DispatchResult = struct {
+    status_len: usize,
+    body_len: usize,
+};
+
+pub const H3DispatchFn = *const fn (
+    ctx: ?*anyopaque,
+    method: []const u8,
+    path: []const u8,
+    status_out: *[8]u8,
+    body_out: []u8,
+) H3DispatchResult;
+
+const PeerCtx = struct {
+    conn: ?*c.ngtcp2_conn = null,
+    h3: ?*c.nghttp3_conn = null,
+    ssl: ?*c.SSL = null,
+    conn_ref: c.ngtcp2_crypto_conn_ref = undefined,
+    is_server: bool = false,
+    h3_bound: bool = false,
+
+    dispatch_fn: ?H3DispatchFn = null,
+    dispatch_ctx: ?*anyopaque = null,
+
+    req_method: [16]u8 = @splat(0),
+    req_method_len: usize = 0,
+    req_path: [128]u8 = @splat(0),
+    req_path_len: usize = 0,
+    srv_resp_status: [8]u8 = @splat(0),
+    srv_resp_status_len: usize = 0,
+    srv_resp_body: [4096]u8 = @splat(0),
+    srv_resp_body_len: usize = 0,
+
+    resp_status: [16]u8 = @splat(0),
+    resp_status_len: usize = 0,
+    resp_body: [256]u8 = @splat(0),
+    resp_body_len: usize = 0,
+    resp_done: bool = false,
+};
+
+fn getConnRef(conn_ref: [*c]c.ngtcp2_crypto_conn_ref) callconv(.c) ?*c.ngtcp2_conn {
+    const peer: *PeerCtx = @ptrCast(@alignCast(conn_ref.*.user_data.?));
+    return peer.conn;
+}
+
+fn randCb(dest: [*c]u8, destlen: usize, _: [*c]const c.ngtcp2_rand_ctx) callconv(.c) void {
+    var i: usize = 0;
+    while (i < destlen) : (i += 1) {
+        dest[i] = @truncate(0xA5 ^ i);
+    }
+}
+
+var global_cid_seq: u8 = 1;
+
+fn getNewCidCb(
+    _: ?*c.ngtcp2_conn,
+    cid: [*c]c.ngtcp2_cid,
+    token: [*c]u8,
+    cidlen: usize,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    cid.*.datalen = cidlen;
+    var i: usize = 0;
+    while (i < cidlen) : (i += 1) {
+        cid.*.data[i] = @truncate(global_cid_seq +% @as(u8, @truncate(i)));
+    }
+    global_cid_seq +%= 1;
+    var j: usize = 0;
+    while (j < c.NGTCP2_STATELESS_RESET_TOKENLEN) : (j += 1) {
+        token[j] = @truncate(0x70 + j);
+    }
+    return 0;
+}
+
+fn alpnSelectH3(
+    _: ?*c.SSL,
+    out: [*c][*c]const u8,
+    outlen: [*c]u8,
+    in: [*c]const u8,
+    inlen: c_uint,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const proto = "\x02h3";
+    const rc = c.SSL_select_next_proto(@ptrCast(out), outlen, proto.ptr, proto.len, in, inlen);
+    if (rc == c.OPENSSL_NPN_NEGOTIATED) return c.SSL_TLSEXT_ERR_OK;
+    return c.SSL_TLSEXT_ERR_NOACK;
+}
+
+fn generateSelfSignedP256() !struct { pkey: *c.EVP_PKEY, cert: *c.X509 } {
+    const ec = c.EC_KEY_new_by_curve_name(c.NID_X9_62_prime256v1) orelse return error.KeyGenFailed;
+    if (c.EC_KEY_generate_key(ec) != 1) {
+        c.EC_KEY_free(ec);
+        return error.KeyGenFailed;
+    }
+    const pkey = c.EVP_PKEY_new() orelse {
+        c.EC_KEY_free(ec);
+        return error.KeyGenFailed;
+    };
+    errdefer c.EVP_PKEY_free(pkey);
+    if (c.EVP_PKEY_assign_EC_KEY(pkey, ec) != 1) {
+        c.EC_KEY_free(ec);
+        return error.KeyGenFailed;
+    }
+    const cert = c.X509_new() orelse return error.CertGenFailed;
+    errdefer c.X509_free(cert);
+    if (c.X509_set_version(cert, 2) != 1) return error.CertGenFailed;
+    if (c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), 1) != 1) return error.CertGenFailed;
+    _ = c.X509_gmtime_adj(c.X509_getm_notBefore(cert), -60);
+    _ = c.X509_gmtime_adj(c.X509_getm_notAfter(cert), 3600);
+    if (c.X509_set_pubkey(cert, pkey) != 1) return error.CertGenFailed;
+    if (c.X509_sign(cert, pkey, c.EVP_sha256()) == 0) return error.CertGenFailed;
+    return .{ .pkey = pkey, .cert = cert };
+}
+
+fn makeH3Nv(name: []const u8, value: []const u8) c.nghttp3_nv {
+    return .{
+        .name = @constCast(name.ptr),
+        .value = @constCast(value.ptr),
+        .namelen = name.len,
+        .valuelen = value.len,
+        .flags = c.NGHTTP3_NV_FLAG_NONE,
+    };
+}
+
+fn h3SrvRecvHeader(
+    _: ?*c.nghttp3_conn,
+    _: i64,
+    _: i32,
+    name: ?*c.nghttp3_rcbuf,
+    value: ?*c.nghttp3_rcbuf,
+    _: u8,
+    conn_user_data: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
+    const nbuf = c.nghttp3_rcbuf_get_buf(name);
+    const vbuf = c.nghttp3_rcbuf_get_buf(value);
+    if (std.mem.eql(u8, nbuf.base[0..nbuf.len], ":method")) {
+        const n = @min(vbuf.len, peer.req_method.len);
+        @memcpy(peer.req_method[0..n], vbuf.base[0..n]);
+        peer.req_method_len = n;
+    } else if (std.mem.eql(u8, nbuf.base[0..nbuf.len], ":path")) {
+        const n = @min(vbuf.len, peer.req_path.len);
+        @memcpy(peer.req_path[0..n], vbuf.base[0..n]);
+        peer.req_path_len = n;
+    }
+    return 0;
+}
+
+fn h3SrvReadData(
+    _: ?*c.nghttp3_conn,
+    _: i64,
+    vec: [*c]c.nghttp3_vec,
+    veccnt: usize,
+    pflags: [*c]u32,
+    conn_user_data: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) isize {
+    if (veccnt == 0) return 0;
+    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
+    const body: []const u8 = if (peer.dispatch_fn != null)
+        peer.srv_resp_body[0..peer.srv_resp_body_len]
+    else
+        "ok-h3";
+    vec[0].base = @constCast(body.ptr);
+    vec[0].len = body.len;
+    pflags.* |= c.NGHTTP3_DATA_FLAG_EOF;
+    return 1;
+}
+
+fn h3SrvEndStream(
+    h3: ?*c.nghttp3_conn,
+    stream_id: i64,
+    conn_user_data: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
+    var status_slice: []const u8 = "200";
+    if (peer.dispatch_fn) |dfn| {
+        const method = if (peer.req_method_len > 0) peer.req_method[0..peer.req_method_len] else "GET";
+        const path = if (peer.req_path_len > 0) peer.req_path[0..peer.req_path_len] else "/";
+        const out = dfn(peer.dispatch_ctx, method, path, &peer.srv_resp_status, &peer.srv_resp_body);
+        peer.srv_resp_status_len = out.status_len;
+        peer.srv_resp_body_len = out.body_len;
+        status_slice = peer.srv_resp_status[0..peer.srv_resp_status_len];
+    }
+    var hdrs = [_]c.nghttp3_nv{
+        makeH3Nv(":status", status_slice),
+        makeH3Nv("content-type", "text/plain"),
+    };
+    var dr = c.nghttp3_data_reader{
+        .read_data = h3SrvReadData,
+    };
+    const rc = c.nghttp3_conn_submit_response(h3, stream_id, &hdrs, hdrs.len, &dr);
+    if (rc != 0) return c.NGHTTP3_ERR_CALLBACK_FAILURE;
+    return 0;
+}
+
+fn h3CliRecvHeader(
+    _: ?*c.nghttp3_conn,
+    _: i64,
+    _: i32,
+    name: ?*c.nghttp3_rcbuf,
+    value: ?*c.nghttp3_rcbuf,
+    _: u8,
+    conn_user_data: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
+    const nbuf = c.nghttp3_rcbuf_get_buf(name);
+    const vbuf = c.nghttp3_rcbuf_get_buf(value);
+    if (std.mem.eql(u8, nbuf.base[0..nbuf.len], ":status")) {
+        const n = @min(vbuf.len, peer.resp_status.len);
+        @memcpy(peer.resp_status[0..n], vbuf.base[0..n]);
+        peer.resp_status_len = n;
+    }
+    return 0;
+}
+
+fn h3CliRecvData(
+    _: ?*c.nghttp3_conn,
+    _: i64,
+    data: [*c]const u8,
+    datalen: usize,
+    conn_user_data: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
+    const avail = peer.resp_body.len - peer.resp_body_len;
+    const n = @min(datalen, avail);
+    @memcpy(peer.resp_body[peer.resp_body_len .. peer.resp_body_len + n], data[0..n]);
+    peer.resp_body_len += n;
+    return 0;
+}
+
+fn h3CliEndStream(
+    _: ?*c.nghttp3_conn,
+    _: i64,
+    conn_user_data: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
+    peer.resp_done = true;
+    return 0;
+}
+
+fn quicRecvStreamData(
+    conn: ?*c.ngtcp2_conn,
+    flags: u32,
+    stream_id: i64,
+    _: u64,
+    data: [*c]const u8,
+    datalen: usize,
+    user_data: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const peer: *PeerCtx = @ptrCast(@alignCast(user_data.?));
+    const h3 = peer.h3 orelse return 0;
+    const fin: c_int = if ((flags & c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0) 1 else 0;
+    const consumed = c.nghttp3_conn_read_stream(h3, stream_id, data, datalen, fin);
+    if (consumed < 0) return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    _ = c.ngtcp2_conn_extend_max_stream_offset(conn, stream_id, @intCast(consumed));
+    c.ngtcp2_conn_extend_max_offset(conn, @intCast(consumed));
+    return 0;
+}
+
+fn quicAckedStreamDataOffset(
+    _: ?*c.ngtcp2_conn,
+    stream_id: i64,
+    _: u64,
+    datalen: u64,
+    user_data: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const peer: *PeerCtx = @ptrCast(@alignCast(user_data.?));
+    const h3 = peer.h3 orelse return 0;
+    if (c.nghttp3_conn_add_ack_offset(h3, stream_id, datalen) != 0) {
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+fn bindH3ControlStreams(peer: *PeerCtx) !void {
+    if (peer.h3_bound) return;
+    const conn = peer.conn.?;
+    const h3 = peer.h3.?;
+
+    var ctrl_id: i64 = 0;
+    var qenc_id: i64 = 0;
+    var qdec_id: i64 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_uni_stream(conn, &ctrl_id, null));
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_uni_stream(conn, &qenc_id, null));
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_uni_stream(conn, &qdec_id, null));
+
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_bind_control_stream(h3, ctrl_id));
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_bind_qpack_streams(h3, qenc_id, qdec_id));
+    peer.h3_bound = true;
+}
+
+fn pumpQuic(src: *PeerCtx, dst: *PeerCtx, path_to_dst: *const c.ngtcp2_path, ts: u64) !void {
+    var pkt_buf: [1452]u8 = undefined;
+    var pi: c.ngtcp2_pkt_info = undefined;
+
+    for (0..16) |_| {
+        var stream_id: i64 = -1;
+        var fin: c_int = 0;
+        var vecs: [8]c.nghttp3_vec = undefined;
+        var vcnt: isize = 0;
+
+        if (src.h3_bound) {
+            vcnt = c.nghttp3_conn_writev_stream(src.h3, &stream_id, &fin, &vecs, vecs.len);
+            if (vcnt < 0) return error.H3WriteFailed;
+        }
+
+        var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
+        if (fin != 0) flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
+
+        var pdatalen: isize = 0;
+        const n = if (stream_id >= 0)
+            c.ngtcp2_conn_writev_stream(
+                src.conn,
+                null,
+                &pi,
+                &pkt_buf,
+                pkt_buf.len,
+                &pdatalen,
+                flags,
+                stream_id,
+                @as([*c]const c.ngtcp2_vec, @ptrCast(&vecs)),
+                @as(usize, @intCast(vcnt)),
+                ts,
+            )
+        else
+            c.ngtcp2_conn_write_pkt(src.conn, null, &pi, &pkt_buf, pkt_buf.len, ts);
+
+        if (n == c.NGTCP2_ERR_WRITE_MORE) {
+            if (stream_id >= 0 and pdatalen >= 0) {
+                _ = c.nghttp3_conn_add_write_offset(src.h3, stream_id, @intCast(pdatalen));
+            }
+            continue;
+        }
+        if (n < 0) return error.QuicWriteFailed;
+        if (n == 0) break;
+
+        if (stream_id >= 0 and pdatalen > 0) {
+            _ = c.nghttp3_conn_add_write_offset(src.h3, stream_id, @intCast(pdatalen));
+        }
+
+        const rrc = c.ngtcp2_conn_read_pkt(dst.conn, path_to_dst, &pi, &pkt_buf, @as(usize, @intCast(n)), ts);
+        if (rrc != 0) return error.QuicReadFailed;
+    }
+}
+
+test "M8 full QUIC v1 client-server handshake + HTTP/3 GET /healthz -> 200 ok-h3" {
+    if (!build_options.enable_c_cores) return;
+
+    const id = try generateSelfSignedP256();
+    defer c.EVP_PKEY_free(id.pkey);
+    defer c.X509_free(id.cert);
+
+    // 1. Configure AWS-LC QUIC server & client SSL_CTX with ALPN "h3".
+    const srv_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(srv_ctx);
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_crypto_boringssl_configure_server_context(srv_ctx));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(srv_ctx, id.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_PrivateKey(srv_ctx, id.pkey));
+    c.SSL_CTX_set_alpn_select_cb(srv_ctx, alpnSelectH3, null);
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_crypto_boringssl_configure_client_context(cli_ctx));
+    c.SSL_CTX_set_verify(cli_ctx, c.SSL_VERIFY_NONE, null);
+
+    var srv_peer = PeerCtx{ .is_server = true };
+    var cli_peer = PeerCtx{ .is_server = false };
+
+    srv_peer.ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(srv_peer.ssl);
+    c.SSL_set_accept_state(srv_peer.ssl);
+
+    cli_peer.ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_peer.ssl);
+    const h3_alpn = "\x02h3";
+    try std.testing.expectEqual(@as(c_int, 0), c.SSL_set_alpn_protos(cli_peer.ssl, h3_alpn.ptr, h3_alpn.len));
+    _ = c.SSL_set_tlsext_host_name(cli_peer.ssl, "localhost");
+    c.SSL_set_connect_state(cli_peer.ssl);
+
+    srv_peer.conn_ref = .{ .get_conn = getConnRef, .user_data = &srv_peer };
+    cli_peer.conn_ref = .{ .get_conn = getConnRef, .user_data = &cli_peer };
+    _ = c.SSL_set_app_data(srv_peer.ssl, &srv_peer.conn_ref);
+    _ = c.SSL_set_app_data(cli_peer.ssl, &cli_peer.conn_ref);
+
+    // 2. Network paths & CIDs.
+    var cli_sa = std.mem.zeroes(c.sockaddr_in);
+    cli_sa.sin_family = c.AF_INET;
+    cli_sa.sin_port = std.mem.nativeToBig(u16, 40000);
+    cli_sa.sin_addr.s_addr = @bitCast([4]u8{ 127, 0, 0, 1 });
+
+    var srv_sa = std.mem.zeroes(c.sockaddr_in);
+    srv_sa.sin_family = c.AF_INET;
+    srv_sa.sin_port = std.mem.nativeToBig(u16, 443);
+    srv_sa.sin_addr.s_addr = @bitCast([4]u8{ 127, 0, 0, 1 });
+
+    const cli_path = c.ngtcp2_path{
+        .local = .{ .addr = @ptrCast(&cli_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .remote = .{ .addr = @ptrCast(&srv_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .user_data = null,
+    };
+    const srv_path = c.ngtcp2_path{
+        .local = .{ .addr = @ptrCast(&srv_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .remote = .{ .addr = @ptrCast(&cli_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .user_data = null,
+    };
+
+    var orig_dcid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+    @memcpy(orig_dcid.data[0..8], "SLUICE01");
+    var cli_scid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+    @memcpy(cli_scid.data[0..8], "CLIENT01");
+    var srv_scid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+    @memcpy(srv_scid.data[0..8], "SERVER01");
+
+    var cli_cbs = std.mem.zeroes(c.ngtcp2_callbacks);
+    cli_cbs.client_initial = c.ngtcp2_crypto_client_initial_cb;
+    cli_cbs.recv_crypto_data = c.ngtcp2_crypto_recv_crypto_data_cb;
+    cli_cbs.encrypt = c.ngtcp2_crypto_encrypt_cb;
+    cli_cbs.decrypt = c.ngtcp2_crypto_decrypt_cb;
+    cli_cbs.hp_mask = c.ngtcp2_crypto_hp_mask_cb;
+    cli_cbs.recv_retry = c.ngtcp2_crypto_recv_retry_cb;
+    cli_cbs.rand = randCb;
+    cli_cbs.get_new_connection_id = getNewCidCb;
+    cli_cbs.update_key = c.ngtcp2_crypto_update_key_cb;
+    cli_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    cli_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    cli_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
+    cli_cbs.recv_stream_data = quicRecvStreamData;
+    cli_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+
+    var srv_cbs = std.mem.zeroes(c.ngtcp2_callbacks);
+    srv_cbs.recv_client_initial = c.ngtcp2_crypto_recv_client_initial_cb;
+    srv_cbs.recv_crypto_data = c.ngtcp2_crypto_recv_crypto_data_cb;
+    srv_cbs.encrypt = c.ngtcp2_crypto_encrypt_cb;
+    srv_cbs.decrypt = c.ngtcp2_crypto_decrypt_cb;
+    srv_cbs.hp_mask = c.ngtcp2_crypto_hp_mask_cb;
+    srv_cbs.rand = randCb;
+    srv_cbs.get_new_connection_id = getNewCidCb;
+    srv_cbs.update_key = c.ngtcp2_crypto_update_key_cb;
+    srv_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    srv_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    srv_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
+    srv_cbs.recv_stream_data = quicRecvStreamData;
+    srv_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+
+    var settings = std.mem.zeroes(c.ngtcp2_settings);
+    c.ngtcp2_settings_default(&settings);
+    settings.initial_ts = 1_000_000;
+
+    var cli_tparams = std.mem.zeroes(c.ngtcp2_transport_params);
+    c.ngtcp2_transport_params_default(&cli_tparams);
+    cli_tparams.initial_max_streams_bidi = 100;
+    cli_tparams.initial_max_streams_uni = 10;
+    cli_tparams.initial_max_data = 1024 * 1024;
+    cli_tparams.initial_max_stream_data_bidi_local = 256 * 1024;
+    cli_tparams.initial_max_stream_data_bidi_remote = 256 * 1024;
+    cli_tparams.initial_max_stream_data_uni = 64 * 1024;
+    cli_tparams.active_connection_id_limit = 4;
+    cli_tparams.max_idle_timeout = 30 * c.NGTCP2_SECONDS;
+
+    var srv_tparams = cli_tparams;
+    srv_tparams.original_dcid = orig_dcid;
+    srv_tparams.original_dcid_present = 1;
+
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_client_new(
+        &cli_peer.conn,
+        &orig_dcid,
+        &cli_scid,
+        &cli_path,
+        c.NGTCP2_PROTO_VER_V1,
+        &cli_cbs,
+        &settings,
+        &cli_tparams,
+        null,
+        &cli_peer,
+    ));
+    defer c.ngtcp2_conn_del(cli_peer.conn);
+    c.ngtcp2_conn_set_tls_native_handle(cli_peer.conn, cli_peer.ssl);
+
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_server_new(
+        &srv_peer.conn,
+        &cli_scid,
+        &srv_scid,
+        &srv_path,
+        c.NGTCP2_PROTO_VER_V1,
+        &srv_cbs,
+        &settings,
+        &srv_tparams,
+        null,
+        &srv_peer,
+    ));
+    defer c.ngtcp2_conn_del(srv_peer.conn);
+    c.ngtcp2_conn_set_tls_native_handle(srv_peer.conn, srv_peer.ssl);
+
+    // 3. Create nghttp3 server & client sessions.
+    var h3_settings: c.nghttp3_settings = undefined;
+    c.nghttp3_settings_default(&h3_settings);
+
+    var h3_srv_cbs = std.mem.zeroes(c.nghttp3_callbacks);
+    h3_srv_cbs.recv_header = h3SrvRecvHeader;
+    h3_srv_cbs.end_stream = h3SrvEndStream;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_server_new(&srv_peer.h3, &h3_srv_cbs, &h3_settings, null, &srv_peer));
+    defer c.nghttp3_conn_del(srv_peer.h3);
+
+    var h3_cli_cbs = std.mem.zeroes(c.nghttp3_callbacks);
+    h3_cli_cbs.recv_header = h3CliRecvHeader;
+    h3_cli_cbs.recv_data = h3CliRecvData;
+    h3_cli_cbs.end_stream = h3CliEndStream;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_client_new(&cli_peer.h3, &h3_cli_cbs, &h3_settings, null, &cli_peer));
+    defer c.nghttp3_conn_del(cli_peer.h3);
+
+    // 4. Complete full QUIC v1 TLS 1.3 handshake!
+    var ts: u64 = 1_000_000;
+    for (0..12) |_| {
+        ts += 1_000_000;
+        try pumpQuic(&cli_peer, &srv_peer, &srv_path, ts);
+        try pumpQuic(&srv_peer, &cli_peer, &cli_path, ts);
+        if (c.ngtcp2_conn_get_handshake_completed(cli_peer.conn) != 0 and
+            c.ngtcp2_conn_get_handshake_completed(srv_peer.conn) != 0)
+        {
+            break;
+        }
+    }
+    try std.testing.expect(c.ngtcp2_conn_get_handshake_completed(cli_peer.conn) != 0);
+    try std.testing.expect(c.ngtcp2_conn_get_handshake_completed(srv_peer.conn) != 0);
+
+    // 5. Bind HTTP/3 control + QPACK uni streams on both sides and submit GET /healthz!
+    try bindH3ControlStreams(&cli_peer);
+    try bindH3ControlStreams(&srv_peer);
+
+    var req_stream_id: i64 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_bidi_stream(cli_peer.conn, &req_stream_id, null));
+    var req_hdrs = [_]c.nghttp3_nv{
+        makeH3Nv(":method", "GET"),
+        makeH3Nv(":scheme", "https"),
+        makeH3Nv(":authority", "localhost"),
+        makeH3Nv(":path", "/healthz"),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_submit_request(cli_peer.h3, req_stream_id, &req_hdrs, req_hdrs.len, null, null));
+
+    for (0..12) |_| {
+        ts += 1_000_000;
+        try pumpQuic(&cli_peer, &srv_peer, &srv_path, ts);
+        try pumpQuic(&srv_peer, &cli_peer, &cli_path, ts);
+        if (cli_peer.resp_done) break;
+    }
+
+    try std.testing.expect(cli_peer.resp_done);
+    try std.testing.expectEqualStrings("/healthz", srv_peer.req_path[0..srv_peer.req_path_len]);
+    try std.testing.expectEqualStrings("200", cli_peer.resp_status[0..cli_peer.resp_status_len]);
+    try std.testing.expectEqualStrings("ok-h3", cli_peer.resp_body[0..cli_peer.resp_body_len]);
+}
+
+fn pumpQuicOverUdp(
+    io: std.Io,
+    src: *PeerCtx,
+    src_sock: *const @import("core_io").os_driver.UdpSocket,
+    dst: *PeerCtx,
+    dst_sock: *const @import("core_io").os_driver.UdpSocket,
+    path_to_dst: *const c.ngtcp2_path,
+    ts: u64,
+) !void {
+    const core_io = @import("core_io");
+    var pkt_buf: [1452]u8 = undefined;
+    var rx_buf: [1500]u8 = undefined;
+    var pi: c.ngtcp2_pkt_info = undefined;
+
+    for (0..16) |_| {
+        var stream_id: i64 = -1;
+        var fin: c_int = 0;
+        var vecs: [8]c.nghttp3_vec = undefined;
+        var vcnt: isize = 0;
+
+        if (src.h3_bound) {
+            vcnt = c.nghttp3_conn_writev_stream(src.h3, &stream_id, &fin, &vecs, vecs.len);
+            if (vcnt < 0) return error.H3WriteFailed;
+        }
+
+        var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
+        if (fin != 0) flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
+
+        var pdatalen: isize = 0;
+        const n = if (stream_id >= 0)
+            c.ngtcp2_conn_writev_stream(
+                src.conn,
+                null,
+                &pi,
+                &pkt_buf,
+                pkt_buf.len,
+                &pdatalen,
+                flags,
+                stream_id,
+                @as([*c]const c.ngtcp2_vec, @ptrCast(&vecs)),
+                @as(usize, @intCast(vcnt)),
+                ts,
+            )
+        else
+            c.ngtcp2_conn_write_pkt(src.conn, null, &pi, &pkt_buf, pkt_buf.len, ts);
+
+        if (n == c.NGTCP2_ERR_WRITE_MORE) {
+            if (stream_id >= 0 and pdatalen >= 0) {
+                _ = c.nghttp3_conn_add_write_offset(src.h3, stream_id, @intCast(pdatalen));
+            }
+            continue;
+        }
+        if (n < 0) return error.QuicWriteFailed;
+        if (n == 0) break;
+
+        if (stream_id >= 0 and pdatalen > 0) {
+            _ = c.nghttp3_conn_add_write_offset(src.h3, stream_id, @intCast(pdatalen));
+        }
+
+        // Transmit real encrypted QUIC UDP datagram across kernel loopback!
+        const dg = [_]core_io.Datagram{.{ .peer = dst_sock.bound_addr, .data = pkt_buf[0..@intCast(n)] }};
+        _ = try src_sock.sendBatch(io, &dg);
+        const recvd = try dst_sock.receiveOne(io, &rx_buf);
+
+        const rrc = c.ngtcp2_conn_read_pkt(dst.conn, path_to_dst, &pi, &rx_buf, recvd.len, ts);
+        if (rrc != 0) return error.QuicReadFailed;
+    }
+}
+
+test "M11 live kernel UDP loopback: QUIC v1 handshake + HTTP/3 GET /healthz -> 200 ok-h3" {
+    const builtin = @import("builtin");
+    const core_io = @import("core_io");
+    if (!build_options.enable_c_cores or builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    var cli_sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer cli_sock.close(io);
+    var srv_sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer srv_sock.close(io);
+
+    const id = try generateSelfSignedP256();
+    defer c.EVP_PKEY_free(id.pkey);
+    defer c.X509_free(id.cert);
+
+    const srv_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(srv_ctx);
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_crypto_boringssl_configure_server_context(srv_ctx));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(srv_ctx, id.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_PrivateKey(srv_ctx, id.pkey));
+    c.SSL_CTX_set_alpn_select_cb(srv_ctx, alpnSelectH3, null);
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_crypto_boringssl_configure_client_context(cli_ctx));
+    c.SSL_CTX_set_verify(cli_ctx, c.SSL_VERIFY_NONE, null);
+
+    var srv_peer = PeerCtx{ .is_server = true };
+    var cli_peer = PeerCtx{ .is_server = false };
+
+    srv_peer.ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(srv_peer.ssl);
+    c.SSL_set_accept_state(srv_peer.ssl);
+
+    cli_peer.ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_peer.ssl);
+    const h3_alpn = "\x02h3";
+    try std.testing.expectEqual(@as(c_int, 0), c.SSL_set_alpn_protos(cli_peer.ssl, h3_alpn.ptr, h3_alpn.len));
+    _ = c.SSL_set_tlsext_host_name(cli_peer.ssl, "localhost");
+    c.SSL_set_connect_state(cli_peer.ssl);
+
+    srv_peer.conn_ref = .{ .get_conn = getConnRef, .user_data = &srv_peer };
+    cli_peer.conn_ref = .{ .get_conn = getConnRef, .user_data = &cli_peer };
+    _ = c.SSL_set_app_data(srv_peer.ssl, &srv_peer.conn_ref);
+    _ = c.SSL_set_app_data(cli_peer.ssl, &cli_peer.conn_ref);
+
+    var cli_sa = std.mem.zeroes(c.sockaddr_in);
+    cli_sa.sin_family = c.AF_INET;
+    cli_sa.sin_port = std.mem.nativeToBig(u16, cli_sock.bound_addr.port);
+    cli_sa.sin_addr.s_addr = @bitCast(cli_sock.bound_addr.ip_v4);
+
+    var srv_sa = std.mem.zeroes(c.sockaddr_in);
+    srv_sa.sin_family = c.AF_INET;
+    srv_sa.sin_port = std.mem.nativeToBig(u16, srv_sock.bound_addr.port);
+    srv_sa.sin_addr.s_addr = @bitCast(srv_sock.bound_addr.ip_v4);
+
+    const cli_path = c.ngtcp2_path{
+        .local = .{ .addr = @ptrCast(&cli_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .remote = .{ .addr = @ptrCast(&srv_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .user_data = null,
+    };
+    const srv_path = c.ngtcp2_path{
+        .local = .{ .addr = @ptrCast(&srv_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .remote = .{ .addr = @ptrCast(&cli_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .user_data = null,
+    };
+
+    var orig_dcid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+    @memcpy(orig_dcid.data[0..8], "UDPLOOP1");
+    var cli_scid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+    @memcpy(cli_scid.data[0..8], "UDPCLI01");
+    var srv_scid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+    @memcpy(srv_scid.data[0..8], "UDPSRV01");
+
+    var cli_cbs = std.mem.zeroes(c.ngtcp2_callbacks);
+    cli_cbs.client_initial = c.ngtcp2_crypto_client_initial_cb;
+    cli_cbs.recv_crypto_data = c.ngtcp2_crypto_recv_crypto_data_cb;
+    cli_cbs.encrypt = c.ngtcp2_crypto_encrypt_cb;
+    cli_cbs.decrypt = c.ngtcp2_crypto_decrypt_cb;
+    cli_cbs.hp_mask = c.ngtcp2_crypto_hp_mask_cb;
+    cli_cbs.recv_retry = c.ngtcp2_crypto_recv_retry_cb;
+    cli_cbs.rand = randCb;
+    cli_cbs.get_new_connection_id = getNewCidCb;
+    cli_cbs.update_key = c.ngtcp2_crypto_update_key_cb;
+    cli_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    cli_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    cli_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
+    cli_cbs.recv_stream_data = quicRecvStreamData;
+    cli_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+
+    var srv_cbs = std.mem.zeroes(c.ngtcp2_callbacks);
+    srv_cbs.recv_client_initial = c.ngtcp2_crypto_recv_client_initial_cb;
+    srv_cbs.recv_crypto_data = c.ngtcp2_crypto_recv_crypto_data_cb;
+    srv_cbs.encrypt = c.ngtcp2_crypto_encrypt_cb;
+    srv_cbs.decrypt = c.ngtcp2_crypto_decrypt_cb;
+    srv_cbs.hp_mask = c.ngtcp2_crypto_hp_mask_cb;
+    srv_cbs.rand = randCb;
+    srv_cbs.get_new_connection_id = getNewCidCb;
+    srv_cbs.update_key = c.ngtcp2_crypto_update_key_cb;
+    srv_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    srv_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    srv_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
+    srv_cbs.recv_stream_data = quicRecvStreamData;
+    srv_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+
+    var settings = std.mem.zeroes(c.ngtcp2_settings);
+    c.ngtcp2_settings_default(&settings);
+    settings.initial_ts = 1_000_000;
+
+    var cli_tparams = std.mem.zeroes(c.ngtcp2_transport_params);
+    c.ngtcp2_transport_params_default(&cli_tparams);
+    cli_tparams.initial_max_streams_bidi = 100;
+    cli_tparams.initial_max_streams_uni = 10;
+    cli_tparams.initial_max_data = 1024 * 1024;
+    cli_tparams.initial_max_stream_data_bidi_local = 256 * 1024;
+    cli_tparams.initial_max_stream_data_bidi_remote = 256 * 1024;
+    cli_tparams.initial_max_stream_data_uni = 64 * 1024;
+    cli_tparams.active_connection_id_limit = 4;
+    cli_tparams.max_idle_timeout = 30 * c.NGTCP2_SECONDS;
+
+    var srv_tparams = cli_tparams;
+    srv_tparams.original_dcid = orig_dcid;
+    srv_tparams.original_dcid_present = 1;
+
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_client_new(
+        &cli_peer.conn,
+        &orig_dcid,
+        &cli_scid,
+        &cli_path,
+        c.NGTCP2_PROTO_VER_V1,
+        &cli_cbs,
+        &settings,
+        &cli_tparams,
+        null,
+        &cli_peer,
+    ));
+    defer c.ngtcp2_conn_del(cli_peer.conn);
+    c.ngtcp2_conn_set_tls_native_handle(cli_peer.conn, cli_peer.ssl);
+
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_server_new(
+        &srv_peer.conn,
+        &cli_scid,
+        &srv_scid,
+        &srv_path,
+        c.NGTCP2_PROTO_VER_V1,
+        &srv_cbs,
+        &settings,
+        &srv_tparams,
+        null,
+        &srv_peer,
+    ));
+    defer c.ngtcp2_conn_del(srv_peer.conn);
+    c.ngtcp2_conn_set_tls_native_handle(srv_peer.conn, srv_peer.ssl);
+
+    var h3_settings: c.nghttp3_settings = undefined;
+    c.nghttp3_settings_default(&h3_settings);
+
+    var h3_srv_cbs = std.mem.zeroes(c.nghttp3_callbacks);
+    h3_srv_cbs.recv_header = h3SrvRecvHeader;
+    h3_srv_cbs.end_stream = h3SrvEndStream;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_server_new(&srv_peer.h3, &h3_srv_cbs, &h3_settings, null, &srv_peer));
+    defer c.nghttp3_conn_del(srv_peer.h3);
+
+    var h3_cli_cbs = std.mem.zeroes(c.nghttp3_callbacks);
+    h3_cli_cbs.recv_header = h3CliRecvHeader;
+    h3_cli_cbs.recv_data = h3CliRecvData;
+    h3_cli_cbs.end_stream = h3CliEndStream;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_client_new(&cli_peer.h3, &h3_cli_cbs, &h3_settings, null, &cli_peer));
+    defer c.nghttp3_conn_del(cli_peer.h3);
+
+    var ts: u64 = 1_000_000;
+    for (0..12) |_| {
+        ts += 1_000_000;
+        try pumpQuicOverUdp(io, &cli_peer, &cli_sock, &srv_peer, &srv_sock, &srv_path, ts);
+        try pumpQuicOverUdp(io, &srv_peer, &srv_sock, &cli_peer, &cli_sock, &cli_path, ts);
+        if (c.ngtcp2_conn_get_handshake_completed(cli_peer.conn) != 0 and
+            c.ngtcp2_conn_get_handshake_completed(srv_peer.conn) != 0)
+        {
+            break;
+        }
+    }
+    try std.testing.expect(c.ngtcp2_conn_get_handshake_completed(cli_peer.conn) != 0);
+    try std.testing.expect(c.ngtcp2_conn_get_handshake_completed(srv_peer.conn) != 0);
+
+    try bindH3ControlStreams(&cli_peer);
+    try bindH3ControlStreams(&srv_peer);
+
+    var req_stream_id: i64 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_bidi_stream(cli_peer.conn, &req_stream_id, null));
+    var req_hdrs = [_]c.nghttp3_nv{
+        makeH3Nv(":method", "GET"),
+        makeH3Nv(":scheme", "https"),
+        makeH3Nv(":authority", "localhost"),
+        makeH3Nv(":path", "/healthz"),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_submit_request(cli_peer.h3, req_stream_id, &req_hdrs, req_hdrs.len, null, null));
+
+    for (0..12) |_| {
+        ts += 1_000_000;
+        try pumpQuicOverUdp(io, &cli_peer, &cli_sock, &srv_peer, &srv_sock, &srv_path, ts);
+        try pumpQuicOverUdp(io, &srv_peer, &srv_sock, &cli_peer, &cli_sock, &cli_path, ts);
+        if (cli_peer.resp_done) break;
+    }
+
+    try std.testing.expect(cli_peer.resp_done);
+    try std.testing.expectEqualStrings("200", cli_peer.resp_status[0..cli_peer.resp_status_len]);
+    try std.testing.expectEqualStrings("ok-h3", cli_peer.resp_body[0..cli_peer.resp_body_len]);
+}
+
+// ============================================================================
+// M17: Public Live UDP QUIC v1 + HTTP/3 Server & Client Drivers
+// ============================================================================
+
+fn flushPeerToUdp(
+    io: std.Io,
+    peer: *PeerCtx,
+    sock: *const @import("core_io").os_driver.UdpSocket,
+    dest_addr: @import("core_io").Address,
+    ts: u64,
+) !void {
+    const core_io = @import("core_io");
+    var pkt_buf: [1500]u8 = undefined;
+    var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
+
+    for (0..16) |_| {
+        var stream_id: i64 = -1;
+        var fin: c_int = 0;
+        var vecs: [4]c.nghttp3_vec = undefined;
+        var veccnt: usize = 0;
+
+        if (peer.h3_bound and peer.h3 != null) {
+            const sv = c.nghttp3_conn_writev_stream(peer.h3, &stream_id, &fin, &vecs, vecs.len);
+            if (sv < 0) return error.H3WriteFailed;
+            veccnt = @intCast(sv);
+        }
+
+        var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
+        if (fin != 0) flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
+
+        var pdatalen: isize = 0;
+        const n = if (stream_id >= 0 and (veccnt > 0 or fin != 0))
+            c.ngtcp2_conn_writev_stream(
+                peer.conn,
+                null,
+                &pi,
+                &pkt_buf,
+                pkt_buf.len,
+                &pdatalen,
+                flags,
+                stream_id,
+                @as([*c]const c.ngtcp2_vec, @ptrCast(&vecs)),
+                veccnt,
+                ts,
+            )
+        else
+            c.ngtcp2_conn_write_pkt(peer.conn, null, &pi, &pkt_buf, pkt_buf.len, ts);
+
+        if (n == c.NGTCP2_ERR_WRITE_MORE) {
+            if (stream_id >= 0 and pdatalen > 0) {
+                _ = c.nghttp3_conn_add_write_offset(peer.h3, stream_id, @intCast(pdatalen));
+            }
+            continue;
+        }
+        if (n < 0) return error.QuicWriteFailed;
+        if (n == 0) break;
+
+        if (stream_id >= 0 and pdatalen > 0) {
+            _ = c.nghttp3_conn_add_write_offset(peer.h3, stream_id, @intCast(pdatalen));
+        }
+
+        const dg = [_]core_io.Datagram{.{ .peer = dest_addr, .data = pkt_buf[0..@intCast(n)] }};
+        _ = try sock.sendBatch(io, &dg);
+    }
+}
+
+/// Serves one live QUIC v1 + HTTP/3 connection on an already-bound `UdpSocket`
+/// using the server's X.509 cert & private key (`*anyopaque` cast to AWS-LC types).
+pub fn serveOneH3OverUdp(
+    io: std.Io,
+    srv_sock: *const @import("core_io").os_driver.UdpSocket,
+    cert_ptr: *anyopaque,
+    pkey_ptr: *anyopaque,
+) !void {
+    return serveOneH3Routed(io, srv_sock, cert_ptr, pkey_ptr, null, null);
+}
+
+pub fn serveOneH3Routed(
+    io: std.Io,
+    srv_sock: *const @import("core_io").os_driver.UdpSocket,
+    cert_ptr: *anyopaque,
+    pkey_ptr: *anyopaque,
+    dispatch_fn: ?H3DispatchFn,
+    dispatch_ctx: ?*anyopaque,
+) !void {
+    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+
+    var rx_buf: [2048]u8 = undefined;
+    var vc: c.ngtcp2_version_cid = undefined;
+    var first: @import("core_io").os_driver.UdpSocket.RecvPacket = undefined;
+    // Skip any trailing 1-RTT short-header ACKs from prior closed connections.
+    for (0..32) |_| {
+        first = try srv_sock.receiveOne(io, &rx_buf);
+        if (first.len > 0 and (rx_buf[0] & 0x80) != 0 and
+            c.ngtcp2_pkt_decode_version_cid(&vc, &rx_buf, first.len, 8) == 0 and
+            vc.dcidlen > 0 and vc.scidlen > 0)
+        {
+            break;
+        }
+    } else return error.InvalidQuicInitial;
+
+    var orig_dcid = c.ngtcp2_cid{ .datalen = vc.dcidlen, .data = @splat(0) };
+    @memcpy(orig_dcid.data[0..vc.dcidlen], vc.dcid[0..vc.dcidlen]);
+    var cli_scid = c.ngtcp2_cid{ .datalen = vc.scidlen, .data = @splat(0) };
+    @memcpy(cli_scid.data[0..vc.scidlen], vc.scid[0..vc.scidlen]);
+    var srv_scid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+    @memcpy(srv_scid.data[0..8], "SLUICEH3");
+
+    const srv_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(srv_ctx);
+    if (c.ngtcp2_crypto_boringssl_configure_server_context(srv_ctx) != 0) return error.SslCtxInitFailed;
+    if (c.SSL_CTX_use_certificate(srv_ctx, @ptrCast(cert_ptr)) != 1) return error.CertLoadFailed;
+    if (c.SSL_CTX_use_PrivateKey(srv_ctx, @ptrCast(pkey_ptr)) != 1) return error.KeyLoadFailed;
+    c.SSL_CTX_set_alpn_select_cb(srv_ctx, alpnSelectH3, null);
+
+    var srv_peer = PeerCtx{ .is_server = true, .dispatch_fn = dispatch_fn, .dispatch_ctx = dispatch_ctx };
+    srv_peer.ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(srv_peer.ssl);
+    c.SSL_set_accept_state(srv_peer.ssl);
+    srv_peer.conn_ref = .{ .get_conn = getConnRef, .user_data = &srv_peer };
+    _ = c.SSL_set_app_data(srv_peer.ssl, &srv_peer.conn_ref);
+
+    var srv_sa = std.mem.zeroes(c.sockaddr_in);
+    srv_sa.sin_family = c.AF_INET;
+    srv_sa.sin_port = std.mem.nativeToBig(u16, srv_sock.bound_addr.port);
+    srv_sa.sin_addr.s_addr = @bitCast(srv_sock.bound_addr.ip_v4);
+
+    var cli_sa = std.mem.zeroes(c.sockaddr_in);
+    cli_sa.sin_family = c.AF_INET;
+    cli_sa.sin_port = std.mem.nativeToBig(u16, first.peer.port);
+    cli_sa.sin_addr.s_addr = @bitCast(first.peer.ip_v4);
+
+    const srv_path = c.ngtcp2_path{
+        .local = .{ .addr = @ptrCast(&srv_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .remote = .{ .addr = @ptrCast(&cli_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .user_data = null,
+    };
+
+    var srv_cbs = std.mem.zeroes(c.ngtcp2_callbacks);
+    srv_cbs.recv_client_initial = c.ngtcp2_crypto_recv_client_initial_cb;
+    srv_cbs.recv_crypto_data = c.ngtcp2_crypto_recv_crypto_data_cb;
+    srv_cbs.encrypt = c.ngtcp2_crypto_encrypt_cb;
+    srv_cbs.decrypt = c.ngtcp2_crypto_decrypt_cb;
+    srv_cbs.hp_mask = c.ngtcp2_crypto_hp_mask_cb;
+    srv_cbs.rand = randCb;
+    srv_cbs.get_new_connection_id = getNewCidCb;
+    srv_cbs.update_key = c.ngtcp2_crypto_update_key_cb;
+    srv_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    srv_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    srv_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
+    srv_cbs.recv_stream_data = quicRecvStreamData;
+    srv_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+
+    var settings = std.mem.zeroes(c.ngtcp2_settings);
+    c.ngtcp2_settings_default(&settings);
+    settings.initial_ts = 1_000_000;
+
+    var tparams = std.mem.zeroes(c.ngtcp2_transport_params);
+    c.ngtcp2_transport_params_default(&tparams);
+    tparams.initial_max_streams_bidi = 100;
+    tparams.initial_max_streams_uni = 10;
+    tparams.initial_max_data = 1024 * 1024;
+    tparams.initial_max_stream_data_bidi_local = 256 * 1024;
+    tparams.initial_max_stream_data_bidi_remote = 256 * 1024;
+    tparams.initial_max_stream_data_uni = 64 * 1024;
+    tparams.active_connection_id_limit = 4;
+    tparams.max_idle_timeout = 30 * c.NGTCP2_SECONDS;
+    tparams.original_dcid = orig_dcid;
+    tparams.original_dcid_present = 1;
+
+    if (c.ngtcp2_conn_server_new(
+        &srv_peer.conn,
+        &cli_scid,
+        &srv_scid,
+        &srv_path,
+        c.NGTCP2_PROTO_VER_V1,
+        &srv_cbs,
+        &settings,
+        &tparams,
+        null,
+        &srv_peer,
+    ) != 0) return error.QuicServerInitFailed;
+    defer c.ngtcp2_conn_del(srv_peer.conn);
+    c.ngtcp2_conn_set_tls_native_handle(srv_peer.conn, srv_peer.ssl);
+
+    var h3_settings: c.nghttp3_settings = undefined;
+    c.nghttp3_settings_default(&h3_settings);
+    var h3_cbs = std.mem.zeroes(c.nghttp3_callbacks);
+    h3_cbs.recv_header = h3SrvRecvHeader;
+    h3_cbs.end_stream = h3SrvEndStream;
+    if (c.nghttp3_conn_server_new(&srv_peer.h3, &h3_cbs, &h3_settings, null, &srv_peer) != 0) {
+        return error.H3InitFailed;
+    }
+    defer c.nghttp3_conn_del(srv_peer.h3);
+
+    var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
+    var ts: u64 = 2_000_000;
+    if (c.ngtcp2_conn_read_pkt(srv_peer.conn, &srv_path, &pi, &rx_buf, first.len, ts) != 0) {
+        return error.QuicReadFailed;
+    }
+    try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts);
+
+    for (0..32) |_| {
+        const pkt = try srv_sock.receiveOne(io, &rx_buf);
+        ts += 1_000_000;
+        const rrc = c.ngtcp2_conn_read_pkt(srv_peer.conn, &srv_path, &pi, &rx_buf, pkt.len, ts);
+        if (rrc == c.NGTCP2_ERR_DRAINING or rrc == c.NGTCP2_ERR_CLOSING) break;
+        if (rrc != 0) return error.QuicReadFailed;
+
+        if (!srv_peer.h3_bound and c.ngtcp2_conn_get_handshake_completed(srv_peer.conn) != 0) {
+            try bindH3ControlStreams(&srv_peer);
+        }
+        try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts);
+        if (srv_peer.req_path_len > 0) {
+            // One extra flush ensures the H3 response DATA+FIN packet is on the wire.
+            try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts + 100_000);
+            break;
+        }
+    }
+}
+
+pub const H3Response = struct {
+    status_len: usize,
+    status: [16]u8,
+    body_len: usize,
+    body: [256]u8,
+};
+
+/// Performs a live QUIC v1 + HTTP/3 GET request over real kernel UDP to `127.0.0.1:<port>`.
+pub fn h3GetOverUdp(io: std.Io, server_port: u16, path: []const u8) !H3Response {
+    const core_io = @import("core_io");
+    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+
+    var cli_sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer cli_sock.close(io);
+    const srv_addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = server_port };
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    if (c.ngtcp2_crypto_boringssl_configure_client_context(cli_ctx) != 0) return error.SslCtxInitFailed;
+    c.SSL_CTX_set_verify(cli_ctx, c.SSL_VERIFY_NONE, null);
+
+    var cli_peer = PeerCtx{ .is_server = false };
+    cli_peer.ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_peer.ssl);
+    const h3_alpn = "\x02h3";
+    if (c.SSL_set_alpn_protos(cli_peer.ssl, h3_alpn.ptr, h3_alpn.len) != 0) return error.SslInitFailed;
+    _ = c.SSL_set_tlsext_host_name(cli_peer.ssl, "localhost");
+    c.SSL_set_connect_state(cli_peer.ssl);
+    cli_peer.conn_ref = .{ .get_conn = getConnRef, .user_data = &cli_peer };
+    _ = c.SSL_set_app_data(cli_peer.ssl, &cli_peer.conn_ref);
+
+    var cli_sa = std.mem.zeroes(c.sockaddr_in);
+    cli_sa.sin_family = c.AF_INET;
+    cli_sa.sin_port = std.mem.nativeToBig(u16, cli_sock.bound_addr.port);
+    cli_sa.sin_addr.s_addr = @bitCast(cli_sock.bound_addr.ip_v4);
+
+    var srv_sa = std.mem.zeroes(c.sockaddr_in);
+    srv_sa.sin_family = c.AF_INET;
+    srv_sa.sin_port = std.mem.nativeToBig(u16, server_port);
+    srv_sa.sin_addr.s_addr = @bitCast(srv_addr.ip_v4);
+
+    const cli_path = c.ngtcp2_path{
+        .local = .{ .addr = @ptrCast(&cli_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .remote = .{ .addr = @ptrCast(&srv_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .user_data = null,
+    };
+
+    var orig_dcid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+    @memcpy(orig_dcid.data[0..8], "SLUICEDC");
+    var cli_scid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+    @memcpy(cli_scid.data[0..8], "SLUICESC");
+
+    var cli_cbs = std.mem.zeroes(c.ngtcp2_callbacks);
+    cli_cbs.client_initial = c.ngtcp2_crypto_client_initial_cb;
+    cli_cbs.recv_crypto_data = c.ngtcp2_crypto_recv_crypto_data_cb;
+    cli_cbs.encrypt = c.ngtcp2_crypto_encrypt_cb;
+    cli_cbs.decrypt = c.ngtcp2_crypto_decrypt_cb;
+    cli_cbs.hp_mask = c.ngtcp2_crypto_hp_mask_cb;
+    cli_cbs.recv_retry = c.ngtcp2_crypto_recv_retry_cb;
+    cli_cbs.rand = randCb;
+    cli_cbs.get_new_connection_id = getNewCidCb;
+    cli_cbs.update_key = c.ngtcp2_crypto_update_key_cb;
+    cli_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    cli_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    cli_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
+    cli_cbs.recv_stream_data = quicRecvStreamData;
+    cli_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+
+    var settings = std.mem.zeroes(c.ngtcp2_settings);
+    c.ngtcp2_settings_default(&settings);
+    settings.initial_ts = 1_000_000;
+
+    var tparams = std.mem.zeroes(c.ngtcp2_transport_params);
+    c.ngtcp2_transport_params_default(&tparams);
+    tparams.initial_max_streams_bidi = 100;
+    tparams.initial_max_streams_uni = 10;
+    tparams.initial_max_data = 1024 * 1024;
+    tparams.initial_max_stream_data_bidi_local = 256 * 1024;
+    tparams.initial_max_stream_data_bidi_remote = 256 * 1024;
+    tparams.initial_max_stream_data_uni = 64 * 1024;
+    tparams.active_connection_id_limit = 4;
+    tparams.max_idle_timeout = 30 * c.NGTCP2_SECONDS;
+
+    if (c.ngtcp2_conn_client_new(
+        &cli_peer.conn,
+        &orig_dcid,
+        &cli_scid,
+        &cli_path,
+        c.NGTCP2_PROTO_VER_V1,
+        &cli_cbs,
+        &settings,
+        &tparams,
+        null,
+        &cli_peer,
+    ) != 0) return error.QuicClientInitFailed;
+    defer c.ngtcp2_conn_del(cli_peer.conn);
+    c.ngtcp2_conn_set_tls_native_handle(cli_peer.conn, cli_peer.ssl);
+
+    var h3_settings: c.nghttp3_settings = undefined;
+    c.nghttp3_settings_default(&h3_settings);
+    var h3_cbs = std.mem.zeroes(c.nghttp3_callbacks);
+    h3_cbs.recv_header = h3CliRecvHeader;
+    h3_cbs.recv_data = h3CliRecvData;
+    h3_cbs.end_stream = h3CliEndStream;
+    if (c.nghttp3_conn_client_new(&cli_peer.h3, &h3_cbs, &h3_settings, null, &cli_peer) != 0) {
+        return error.H3InitFailed;
+    }
+    defer c.nghttp3_conn_del(cli_peer.h3);
+
+    var rx_buf: [2048]u8 = undefined;
+    var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
+    var ts: u64 = 2_000_000;
+    var req_sent = false;
+
+    try flushPeerToUdp(io, &cli_peer, &cli_sock, srv_addr, ts);
+
+    for (0..32) |_| {
+        const pkt = try cli_sock.receiveOne(io, &rx_buf);
+        ts += 1_000_000;
+        if (c.ngtcp2_conn_read_pkt(cli_peer.conn, &cli_path, &pi, &rx_buf, pkt.len, ts) != 0) {
+            return error.QuicReadFailed;
+        }
+        if (!req_sent and c.ngtcp2_conn_get_handshake_completed(cli_peer.conn) != 0) {
+            try bindH3ControlStreams(&cli_peer);
+            var req_stream_id: i64 = 0;
+            if (c.ngtcp2_conn_open_bidi_stream(cli_peer.conn, &req_stream_id, null) != 0) {
+                return error.QuicStreamOpenFailed;
+            }
+            var req_hdrs = [_]c.nghttp3_nv{
+                makeH3Nv(":method", "GET"),
+                makeH3Nv(":scheme", "https"),
+                makeH3Nv(":authority", "localhost"),
+                makeH3Nv(":path", path),
+            };
+            if (c.nghttp3_conn_submit_request(cli_peer.h3, req_stream_id, &req_hdrs, req_hdrs.len, null, null) != 0) {
+                return error.H3SubmitFailed;
+            }
+            req_sent = true;
+        }
+        try flushPeerToUdp(io, &cli_peer, &cli_sock, srv_addr, ts);
+        if (cli_peer.resp_done) break;
+    }
+
+    if (!cli_peer.resp_done) return error.H3NoResponse;
+    return .{
+        .status_len = cli_peer.resp_status_len,
+        .status = cli_peer.resp_status,
+        .body_len = cli_peer.resp_body_len,
+        .body = cli_peer.resp_body,
+    };
+}

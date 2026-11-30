@@ -1,0 +1,593 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const Profile = enum { core, tls, h2, full };
+    const profile_opt = b.option(Profile, "profile", "Opt-in transport profile: core (0 C deps), tls (AWS-LC only), h2 (AWS-LC + nghttp2), full (all C cores)");
+    const enable_c_cores = b.option(bool, "c_cores", "Compile and link all C protocol cores (default: true unless -Dprofile is set)") orelse (if (profile_opt) |pr| pr == .full else true);
+    const default_tls = if (profile_opt) |pr| pr != .core else enable_c_cores;
+    const default_h2 = if (profile_opt) |pr| (pr == .h2 or pr == .full) else (default_tls and enable_c_cores);
+    const default_quic = if (profile_opt) |pr| (pr == .full) else (default_tls and enable_c_cores);
+    const enable_tls = b.option(bool, "tls", "Compile and link AWS-LC (ztls) for TLS 1.3, TlsPump, and wss://") orelse default_tls;
+    const enable_h2 = b.option(bool, "h2", "Compile and link nghttp2 for HTTP/2 ALPN multiplexing") orelse default_h2;
+    const enable_quic = b.option(bool, "quic", "Compile and link ngtcp2 + nghttp3 for QUIC / HTTP/3") orelse default_quic;
+
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "enable_c_cores", enable_c_cores and enable_tls and enable_h2 and enable_quic);
+    build_options.addOption(bool, "enable_tls", enable_tls);
+    build_options.addOption(bool, "enable_h2", enable_h2);
+    build_options.addOption(bool, "enable_quic", enable_quic);
+    const build_options_mod = build_options.createModule();
+
+    // Opt-in AWS-LC + nghttp2 + ngtcp2 + nghttp3 static libraries (lazy fetched only when enabled).
+    var ztls_mod: ?*std.Build.Module = null;
+    var libnghttp2: ?*std.Build.Step.Compile = null;
+    var libngtcp2: ?*std.Build.Step.Compile = null;
+    var libnghttp3: ?*std.Build.Step.Compile = null;
+    var libcrypto: ?*std.Build.Step.Compile = null;
+    var libssl: ?*std.Build.Step.Compile = null;
+
+    var nghttp2_dep: ?*std.Build.Dependency = null;
+    var ngtcp2_dep: ?*std.Build.Dependency = null;
+    var nghttp3_dep: ?*std.Build.Dependency = null;
+
+    if (enable_tls) {
+        if (b.lazyDependency("ztls", .{
+            .target = target,
+            .optimize = optimize,
+            .impl = .libssl,
+        })) |ztls_dep| {
+            ztls_mod = ztls_dep.module("ztls");
+            // Share the exact AWS-LC build produced by ztls so only one libcrypto/libssl exists.
+            const needs_nasm = target.result.os.tag == .windows and target.result.cpu.arch == .x86_64;
+            const aws_lc_dep = ztls_dep.builder.dependency("aws_lc", .{
+                .target = target,
+                .optimize = if (optimize == .debug) .safe else optimize,
+                .@"asm" = !needs_nasm,
+            });
+            libcrypto = aws_lc_dep.artifact("crypto");
+            libssl = aws_lc_dep.artifact("ssl");
+        }
+    }
+
+    if (enable_h2) {
+        if (b.lazyDependency("nghttp2", .{})) |dep| {
+            nghttp2_dep = dep;
+            libnghttp2 = buildNghttp2(b, dep, target, optimize);
+        }
+    }
+
+    if (enable_quic and libcrypto != null and libssl != null) {
+        if (b.lazyDependency("nghttp3", .{})) |dep3| {
+            nghttp3_dep = dep3;
+            libnghttp3 = buildNghttp3(b, dep3, target, optimize);
+        }
+        if (b.lazyDependency("ngtcp2", .{})) |dept| {
+            ngtcp2_dep = dept;
+            libngtcp2 = buildNgtcp2(b, dept, target, optimize, libcrypto.?, libssl.?);
+        }
+    }
+
+    // Independent composable modules (12 packages).
+    const core_io_mod = b.addModule("core_io", .{
+        .root_source_file = b.path("packages/core-io/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const tls_mod = b.addModule("tls", .{
+        .root_source_file = b.path("packages/tls/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
+        },
+    });
+    if (ztls_mod) |zm| tls_mod.addImport("ztls", zm);
+
+    const pki_mod = b.addModule("pki", .{
+        .root_source_file = b.path("packages/pki/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = enable_tls,
+        .imports = &.{
+            .{ .name = "tls", .module = tls_mod },
+        },
+    });
+    pki_mod.addImport("build_options", build_options_mod);
+    if (enable_tls and libcrypto != null and libssl != null) {
+        const pki_tc = b.addTranslateC(.{
+            .root_source_file = b.path("packages/pki/pki_c.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        pki_tc.addIncludePath(libcrypto.?.getEmittedIncludeTree());
+        pki_mod.addImport("pki_c", pki_tc.createModule());
+        pki_mod.linkLibrary(libssl.?);
+        pki_mod.linkLibrary(libcrypto.?);
+    }
+
+    const any_c_proto = enable_tls or enable_h2 or enable_quic;
+    const http_wire_mod = b.addModule("http_wire", .{
+        .root_source_file = b.path("packages/http-wire/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = any_c_proto,
+        .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
+        },
+    });
+    http_wire_mod.addImport("build_options", build_options_mod);
+
+    if (any_c_proto) {
+        const tc = b.addTranslateC(.{
+            .root_source_file = b.path("packages/http-wire/c_cores.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        if (enable_tls and libcrypto != null and libssl != null) {
+            tc.defineCMacro("SLUICE_ENABLE_TLS", "1");
+            tc.addIncludePath(libcrypto.?.getEmittedIncludeTree());
+            http_wire_mod.linkLibrary(libssl.?);
+            http_wire_mod.linkLibrary(libcrypto.?);
+            if (ztls_mod) |zm| http_wire_mod.addImport("ztls", zm);
+        }
+        if (enable_h2 and nghttp2_dep != null and libnghttp2 != null) {
+            tc.defineCMacro("SLUICE_ENABLE_H2", "1");
+            tc.addIncludePath(nghttp2_dep.?.path("lib/includes"));
+            http_wire_mod.linkLibrary(libnghttp2.?);
+        }
+        if (enable_quic and ngtcp2_dep != null and nghttp3_dep != null and libngtcp2 != null and libnghttp3 != null) {
+            tc.defineCMacro("SLUICE_ENABLE_QUIC", "1");
+            tc.addIncludePath(ngtcp2_dep.?.path("lib/includes"));
+            tc.addIncludePath(ngtcp2_dep.?.path("crypto/includes"));
+            tc.addIncludePath(nghttp3_dep.?.path("lib/includes"));
+            http_wire_mod.linkLibrary(libngtcp2.?);
+            http_wire_mod.linkLibrary(libnghttp3.?);
+        }
+        http_wire_mod.addImport("c_proto", tc.createModule());
+    }
+
+    const telemetry_mod = b.addModule("telemetry", .{
+        .root_source_file = b.path("packages/telemetry/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const http_middleware_mod = b.addModule("http_middleware", .{
+        .root_source_file = b.path("packages/http-middleware/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "http_wire", .module = http_wire_mod },
+        },
+    });
+
+    const acme_mod = b.addModule("acme", .{
+        .root_source_file = b.path("packages/acme/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
+            .{ .name = "tls", .module = tls_mod },
+        },
+    });
+
+    const client_mod = b.addModule("client", .{
+        .root_source_file = b.path("packages/client/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "tls", .module = tls_mod },
+        },
+    });
+
+    const realtime_mod = b.addModule("realtime", .{
+        .root_source_file = b.path("packages/realtime/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const webrtc_mod = b.addModule("webrtc", .{
+        .root_source_file = b.path("packages/webrtc/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
+        },
+    });
+
+    const cluster_mod = b.addModule("cluster", .{
+        .root_source_file = b.path("packages/cluster/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "tls", .module = tls_mod },
+        },
+    });
+
+    const http_server_mod = b.addModule("http_server", .{
+        .root_source_file = b.path("packages/http-server/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
+            .{ .name = "tls", .module = tls_mod },
+            .{ .name = "pki", .module = pki_mod },
+            .{ .name = "acme", .module = acme_mod },
+            .{ .name = "cluster", .module = cluster_mod },
+            .{ .name = "http_wire", .module = http_wire_mod },
+            .{ .name = "http_middleware", .module = http_middleware_mod },
+            .{ .name = "realtime", .module = realtime_mod },
+            .{ .name = "telemetry", .module = telemetry_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+
+    // Unified umbrella module re-exporting all 12 packages for downstream consumers (Milestone 40).
+    const sluice_mod = b.addModule("sluice", .{
+        .root_source_file = b.path("packages/sluice/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
+            .{ .name = "tls", .module = tls_mod },
+            .{ .name = "pki", .module = pki_mod },
+            .{ .name = "http_wire", .module = http_wire_mod },
+            .{ .name = "http_middleware", .module = http_middleware_mod },
+            .{ .name = "acme", .module = acme_mod },
+            .{ .name = "client", .module = client_mod },
+            .{ .name = "realtime", .module = realtime_mod },
+            .{ .name = "webrtc", .module = webrtc_mod },
+            .{ .name = "cluster", .module = cluster_mod },
+            .{ .name = "http_server", .module = http_server_mod },
+            .{ .name = "telemetry", .module = telemetry_mod },
+        },
+    });
+
+    // Runnable deterministic simulation demo.
+    const demo_exe = b.addExecutable(.{
+        .name = "sim-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/sim-demo/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core_io", .module = core_io_mod },
+                .{ .name = "tls", .module = tls_mod },
+                .{ .name = "pki", .module = pki_mod },
+                .{ .name = "http_wire", .module = http_wire_mod },
+                .{ .name = "http_middleware", .module = http_middleware_mod },
+                .{ .name = "acme", .module = acme_mod },
+                .{ .name = "client", .module = client_mod },
+                .{ .name = "realtime", .module = realtime_mod },
+                .{ .name = "webrtc", .module = webrtc_mod },
+                .{ .name = "cluster", .module = cluster_mod },
+                .{ .name = "http_server", .module = http_server_mod },
+                .{ .name = "telemetry", .module = telemetry_mod },
+            },
+        }),
+    });
+    b.installArtifact(demo_exe);
+
+    // Runnable single-binary direct-TLS 1.3 server CLI.
+    const server_exe = b.addExecutable(.{
+        .name = "sluice-server",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("cmd/sluice-server/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core_io", .module = core_io_mod },
+                .{ .name = "tls", .module = tls_mod },
+                .{ .name = "pki", .module = pki_mod },
+                .{ .name = "acme", .module = acme_mod },
+                .{ .name = "client", .module = client_mod },
+                .{ .name = "realtime", .module = realtime_mod },
+                .{ .name = "webrtc", .module = webrtc_mod },
+                .{ .name = "cluster", .module = cluster_mod },
+                .{ .name = "http_wire", .module = http_wire_mod },
+                .{ .name = "http_middleware", .module = http_middleware_mod },
+                .{ .name = "http_server", .module = http_server_mod },
+                .{ .name = "telemetry", .module = telemetry_mod },
+                .{ .name = "build_options", .module = build_options_mod },
+            },
+        }),
+    });
+    b.installArtifact(server_exe);
+
+    // Runnable hardened outbound TLS 1.3 HTTP/1.1 client with SSRF IP guard & mTLS.
+    const client_exe = b.addExecutable(.{
+        .name = "sluice-client",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("cmd/sluice-client/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core_io", .module = core_io_mod },
+                .{ .name = "client", .module = client_mod },
+                .{ .name = "pki", .module = pki_mod },
+                .{ .name = "http_wire", .module = http_wire_mod },
+                .{ .name = "build_options", .module = build_options_mod },
+            },
+        }),
+    });
+    b.installArtifact(client_exe);
+
+    // Runnable multi-threaded TLS 1.3 HTTP/1.1 & HTTP/2 load generator (Milestone 23).
+    const load_exe = b.addExecutable(.{
+        .name = "sluice-load",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("cmd/sluice-load/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core_io", .module = core_io_mod },
+                .{ .name = "pki", .module = pki_mod },
+                .{ .name = "http_wire", .module = http_wire_mod },
+                .{ .name = "telemetry", .module = telemetry_mod },
+                .{ .name = "build_options", .module = build_options_mod },
+            },
+        }),
+    });
+    b.installArtifact(load_exe);
+
+    // Adversarial self-attack security verifier (Milestone 47).
+    const audit_exe = b.addExecutable(.{
+        .name = "sluice-audit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("cmd/sluice-audit/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core_io", .module = core_io_mod },
+                .{ .name = "http_wire", .module = http_wire_mod },
+                .{ .name = "build_options", .module = build_options_mod },
+            },
+        }),
+    });
+    b.installArtifact(audit_exe);
+    const run_audit = b.addRunArtifact(audit_exe);
+    const audit_step = b.step("audit", "Run adversarial security probes against a live sluice-server");
+    audit_step.dependOn(&run_audit.step);
+
+    // Hot-path microbenchmark runner (Milestone 16).
+    const bench_exe = b.addExecutable(.{
+        .name = "sluice-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/bench/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core_io", .module = core_io_mod },
+                .{ .name = "tls", .module = tls_mod },
+                .{ .name = "http_middleware", .module = http_middleware_mod },
+                .{ .name = "http_server", .module = http_server_mod },
+            },
+        }),
+    });
+    const run_bench = b.addRunArtifact(bench_exe);
+    const bench_step = b.step("bench", "Run zero-allocation hot-path throughput benchmarks");
+    bench_step.dependOn(&run_bench.step);
+
+    const run_cmd = b.addRunArtifact(demo_exe);
+    const run_step = b.step("run", "Run the deterministic SimNet + comptime server demo");
+    run_step.dependOn(&run_cmd.step);
+
+    // Unified test step covering all 12 packages.
+    const test_step = b.step("test", "Run all package unit and deterministic simulation tests");
+    const modules = [_]*std.Build.Module{
+        core_io_mod,
+        tls_mod,
+        pki_mod,
+        http_wire_mod,
+        telemetry_mod,
+        http_middleware_mod,
+        acme_mod,
+        client_mod,
+        realtime_mod,
+        webrtc_mod,
+        cluster_mod,
+        http_server_mod,
+        sluice_mod,
+    };
+    for (modules) |mod| {
+        const unit_tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(unit_tests);
+        test_step.dependOn(&run_tests.step);
+    }
+}
+
+fn buildNghttp2(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) *std.Build.Step.Compile {
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    mod.addIncludePath(dep.path("lib/includes"));
+    mod.addIncludePath(dep.path("lib"));
+    mod.addCMacro("BUILDING_NGHTTP2", "1");
+    mod.addCMacro("NGHTTP2_STATICLIB", "1");
+    mod.addCMacro("HAVE_ARPA_INET_H", "1");
+    mod.addCMacro("HAVE_NETINET_IN_H", "1");
+    mod.addCMacro("HAVE_TIME_H", "1");
+    mod.addCSourceFiles(.{
+        .root = dep.path(""),
+        .files = &.{
+            "lib/nghttp2_alpn.c",
+            "lib/nghttp2_buf.c",
+            "lib/nghttp2_callbacks.c",
+            "lib/nghttp2_debug.c",
+            "lib/nghttp2_extpri.c",
+            "lib/nghttp2_frame.c",
+            "lib/nghttp2_hd.c",
+            "lib/nghttp2_hd_huffman.c",
+            "lib/nghttp2_hd_huffman_data.c",
+            "lib/nghttp2_helper.c",
+            "lib/nghttp2_http.c",
+            "lib/nghttp2_map.c",
+            "lib/nghttp2_mem.c",
+            "lib/nghttp2_option.c",
+            "lib/nghttp2_outbound_item.c",
+            "lib/nghttp2_pq.c",
+            "lib/nghttp2_priority_spec.c",
+            "lib/nghttp2_queue.c",
+            "lib/nghttp2_ratelim.c",
+            "lib/nghttp2_rcbuf.c",
+            "lib/nghttp2_session.c",
+            "lib/nghttp2_stream.c",
+            "lib/nghttp2_submit.c",
+            "lib/nghttp2_time.c",
+            "lib/nghttp2_version.c",
+            "lib/sfparse.c",
+        },
+        .flags = &.{ "-std=c11", "-fno-sanitize=undefined" },
+    });
+    return b.addLibrary(.{ .name = "nghttp2", .linkage = .static, .root_module = mod });
+}
+
+fn buildNghttp3(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) *std.Build.Step.Compile {
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    mod.addIncludePath(dep.path("lib/includes"));
+    mod.addIncludePath(dep.path("lib"));
+    mod.addCMacro("BUILDING_NGHTTP3", "1");
+    mod.addCMacro("NGHTTP3_STATICLIB", "1");
+    mod.addCMacro("HAVE_ARPA_INET_H", "1");
+    mod.addCMacro("HAVE_NETINET_IN_H", "1");
+    mod.addCSourceFiles(.{
+        .root = dep.path(""),
+        .files = &.{
+            "lib/nghttp3_balloc.c",
+            "lib/nghttp3_buf.c",
+            "lib/nghttp3_callbacks.c",
+            "lib/nghttp3_conn.c",
+            "lib/nghttp3_conv.c",
+            "lib/nghttp3_debug.c",
+            "lib/nghttp3_err.c",
+            "lib/nghttp3_frame.c",
+            "lib/nghttp3_gaptr.c",
+            "lib/nghttp3_http.c",
+            "lib/nghttp3_idtr.c",
+            "lib/nghttp3_ksl.c",
+            "lib/nghttp3_map.c",
+            "lib/nghttp3_mem.c",
+            "lib/nghttp3_objalloc.c",
+            "lib/nghttp3_opl.c",
+            "lib/nghttp3_pq.c",
+            "lib/nghttp3_qpack.c",
+            "lib/nghttp3_qpack_huffman.c",
+            "lib/nghttp3_qpack_huffman_data.c",
+            "lib/nghttp3_range.c",
+            "lib/nghttp3_ratelim.c",
+            "lib/nghttp3_rcbuf.c",
+            "lib/nghttp3_ringbuf.c",
+            "lib/nghttp3_settings.c",
+            "lib/nghttp3_str.c",
+            "lib/nghttp3_stream.c",
+            "lib/nghttp3_tnode.c",
+            "lib/nghttp3_unreachable.c",
+            "lib/nghttp3_vec.c",
+            "lib/nghttp3_version.c",
+            "lib/sfparse/sfparse.c",
+        },
+        .flags = &.{ "-std=c11", "-fno-sanitize=undefined" },
+    });
+    return b.addLibrary(.{ .name = "nghttp3", .linkage = .static, .root_module = mod });
+}
+
+fn buildNgtcp2(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    libcrypto: *std.Build.Step.Compile,
+    libssl: *std.Build.Step.Compile,
+) *std.Build.Step.Compile {
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    mod.addIncludePath(dep.path("lib/includes"));
+    mod.addIncludePath(dep.path("lib"));
+    mod.addIncludePath(dep.path("crypto/includes"));
+    mod.addIncludePath(dep.path("crypto"));
+    mod.addIncludePath(libcrypto.getEmittedIncludeTree());
+    mod.addCMacro("BUILDING_NGTCP2", "1");
+    mod.addCMacro("NGTCP2_STATICLIB", "1");
+    mod.addCMacro("HAVE_ARPA_INET_H", "1");
+    mod.addCMacro("HAVE_NETINET_IN_H", "1");
+    if (target.result.os.tag == .linux) mod.addCMacro("HAVE_ENDIAN_H", "1");
+    mod.addCSourceFiles(.{
+        .root = dep.path(""),
+        .files = &.{
+            "crypto/boringssl/boringssl.c",
+            "crypto/shared.c",
+            "lib/ngtcp2_acktr.c",
+            "lib/ngtcp2_addr.c",
+            "lib/ngtcp2_balloc.c",
+            "lib/ngtcp2_bbr.c",
+            "lib/ngtcp2_buf.c",
+            "lib/ngtcp2_callbacks.c",
+            "lib/ngtcp2_cc.c",
+            "lib/ngtcp2_cid.c",
+            "lib/ngtcp2_conn.c",
+            "lib/ngtcp2_conn_info.c",
+            "lib/ngtcp2_conv.c",
+            "lib/ngtcp2_crypto.c",
+            "lib/ngtcp2_dcidtr.c",
+            "lib/ngtcp2_err.c",
+            "lib/ngtcp2_fmt.c",
+            "lib/ngtcp2_frame_chain.c",
+            "lib/ngtcp2_gaptr.c",
+            "lib/ngtcp2_idtr.c",
+            "lib/ngtcp2_ksl.c",
+            "lib/ngtcp2_log.c",
+            "lib/ngtcp2_map.c",
+            "lib/ngtcp2_mem.c",
+            "lib/ngtcp2_objalloc.c",
+            "lib/ngtcp2_opl.c",
+            "lib/ngtcp2_path.c",
+            "lib/ngtcp2_pcg.c",
+            "lib/ngtcp2_pkt.c",
+            "lib/ngtcp2_pmtud.c",
+            "lib/ngtcp2_ppe.c",
+            "lib/ngtcp2_pq.c",
+            "lib/ngtcp2_pv.c",
+            "lib/ngtcp2_qlog.c",
+            "lib/ngtcp2_range.c",
+            "lib/ngtcp2_ratelim.c",
+            "lib/ngtcp2_ringbuf.c",
+            "lib/ngtcp2_rob.c",
+            "lib/ngtcp2_rst.c",
+            "lib/ngtcp2_rtb.c",
+            "lib/ngtcp2_settings.c",
+            "lib/ngtcp2_str.c",
+            "lib/ngtcp2_strm.c",
+            "lib/ngtcp2_transport_params.c",
+            "lib/ngtcp2_unreachable.c",
+            "lib/ngtcp2_vec.c",
+            "lib/ngtcp2_version.c",
+            "lib/ngtcp2_wf.c",
+        },
+        .flags = &.{ "-std=c11", "-fno-sanitize=undefined" },
+    });
+    mod.linkLibrary(libssl);
+    mod.linkLibrary(libcrypto);
+    return b.addLibrary(.{ .name = "ngtcp2", .linkage = .static, .root_module = mod });
+}
