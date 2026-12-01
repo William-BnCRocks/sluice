@@ -848,7 +848,7 @@ fn handleReverseProxy(
                     .status = 502,
                     .valid_upstream = false,
                 };
-            }
+            };
             if (step.consumed == 0 and step.written == 0 and !dec.isDone()) {
                 return .{
                     .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
@@ -1089,18 +1089,21 @@ fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {
     var dir = try openSecureKeyDir(io, cert_dir_path);
     defer dir.close(io);
 
-    var cert_buf: [8192]u8 = @splat(0);
-    var key_buf: [8192]u8 = @splat(0);
+    var cert_buf: [acme.storage.pem_bytes_max]u8 = @splat(0);
+    var key_buf: [acme.storage.pem_bytes_max]u8 = @splat(0);
     defer std.crypto.secureZero(u8, &key_buf);
     if (acme.storage.loadCertPair(io, dir, &cert_buf, &key_buf)) |_| {
         return true;
-    } else |_| {
-        var pair = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
-        defer pair.deinit();
-        const cert_pem = try pki.x509.exportCertPem(pair.cert, &cert_buf);
-        const key_pem = try pki.x509.exportKeyPem(pair.pkey, &key_buf);
-        try acme.storage.saveCertPairAtomic(io, dir, cert_pem, key_pem);
-        return false;
+    } else |err| switch (err) {
+        error.BufferTooSmall => return err,
+        else => {
+            var pair = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
+            defer pair.deinit();
+            const cert_pem = try pki.x509.exportCertPem(pair.cert, &cert_buf);
+            const key_pem = try pki.x509.exportKeyPem(pair.pkey, &key_buf);
+            try acme.storage.saveCertPairAtomic(io, dir, cert_pem, key_pem);
+            return false;
+        },
     }
 }
 
@@ -1153,7 +1156,7 @@ fn dispatchPumpRequest(
         pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
         recordTelemetry(req_slice, 400, 100_000);
         return;
-    }
+    };
 
     // Constant-time Bearer auth gate on /admin/* and /metrics.
     if (admin_token) |tok| {
@@ -1494,7 +1497,7 @@ fn dispatchPumpRequest(
             pump.respondStream(ev.conn_id, ev.stream_id, &too_large) catch {};
             recordTelemetry(req_slice, 500, 100_000);
             return;
-        };
+        }
         @memcpy(slot.data[0..sl.len], sl);
         slot.start = 0;
         slot.len = sl.len;
@@ -1831,7 +1834,8 @@ pub fn main(init: std.process.Init) !void {
             } else |_| {}
         }
         if (global_ephemeral_rotate_pending.swap(false, .acq_rel)) {
-            if (cert_dir) |cdir| {
+            if (mtls_dir == null and cert_dir != null) {
+                const cdir = cert_dir.?;
                 if (openSecureKeyDir(io, cdir)) |opened| {
                     var cdir_handle = opened;
                     defer cdir_handle.close(io);
