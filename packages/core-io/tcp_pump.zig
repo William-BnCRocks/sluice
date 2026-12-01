@@ -104,14 +104,22 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             return ev;
         }
 
-        fn pushEvent(self: *Self, ev: TcpPumpEvent) void {
-            if (self.ev_count >= max_events) {
-                self.events_dropped += 1;
-                return;
-            }
+        pub fn hasEventCapacity(self: *const Self, needed: u32) bool {
+            return (max_events - self.ev_count) >= needed;
+        }
+
+        fn tryPushEvent(self: *Self, ev: TcpPumpEvent) bool {
+            if (self.ev_count >= max_events) return false;
             const tail = (self.ev_head + self.ev_count) % max_events;
             self.events[tail] = ev;
             self.ev_count += 1;
+            return true;
+        }
+
+        fn pushEvent(self: *Self, ev: TcpPumpEvent) void {
+            if (!self.tryPushEvent(ev)) {
+                self.events_dropped += 1;
+            }
         }
 
         fn findSlotIndex(self: *const Self, conn_id: ConnId) ?usize {
@@ -144,6 +152,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
         }
 
         fn openConnWithFd(self: *Self, fd: poller.SocketHandle, now_ns: i64) !ConnId {
+            if (self.ev_count >= max_events) return error.EventQueueFull;
             for (&self.slots) |*slot| {
                 if (slot.active) continue;
                 const cid = self.next_conn_id;
@@ -168,13 +177,15 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
         }
 
         /// Feeds inbound bytes into a connection slot and emits bounded `data` events.
+        /// Applies backpressure when the event ring is full, stopping before dropping data
+        /// and returning only the exact byte count accepted into the event queue.
         pub fn feedBytes(self: *Self, conn_id: ConnId, bytes: []const u8, now_ns: i64) !usize {
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
-            slot.last_activity_ns = now_ns;
 
             var off: usize = 0;
             while (off < bytes.len) {
+                if (self.ev_count >= max_events) break;
                 const n = @min(bytes.len - off, tcp_chunk_bytes_max);
                 var ev = TcpDataEvent{
                     .conn_id = conn_id,
@@ -182,8 +193,12 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
                     .data = undefined,
                 };
                 @memcpy(ev.data[0..n], bytes[off .. off + n]);
-                self.pushEvent(.{ .data = ev });
+                const pushed = self.tryPushEvent(.{ .data = ev });
+                assert(pushed);
                 off += n;
+            }
+            if (off > 0 or bytes.len == 0) {
+                slot.last_activity_ns = now_ns;
             }
             return off;
         }
@@ -222,10 +237,21 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             return n;
         }
 
-        /// Evicts connections idle longer than `idle_timeout_ns`.
+        fn flushPendingCloses(self: *Self) void {
+            for (&self.slots) |*slot| {
+                if (self.ev_count >= max_events) break;
+                if (slot.active and slot.close_after_flush and !slot.hasPendingTx()) {
+                    self.releaseSlot(slot, true, slot.close_reason);
+                }
+            }
+        }
+
+        /// Evicts connections idle longer than `idle_timeout_ns` when event capacity is available.
         pub fn tick(self: *Self, now_ns: i64) u32 {
+            self.flushPendingCloses();
             var evicted: u32 = 0;
             for (&self.slots) |*slot| {
+                if (self.ev_count >= max_events) break;
                 if (!slot.active) continue;
                 if (now_ns - slot.last_activity_ns >= self.cfg.idle_timeout_ns) {
                     self.releaseSlot(slot, true, .idle_timeout);
@@ -243,71 +269,104 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             poll_timeout_ms: i32,
             now_ns: i64,
         ) void {
-            var p = poller.Poller(max_conns + 1){};
-            _ = p.add(listener.handle(), std.math.maxInt(usize), self.active_conns < max_conns, false);
+            self.flushPendingCloses();
 
-            for (&self.slots, 0..) |*slot, idx| {
-                if (!slot.active or !poller.isValid(slot.fd)) continue;
-                _ = p.add(slot.fd, idx, true, slot.hasPendingTx());
+            var p = poller.Poller(max_conns + 1){};
+            const can_accept = self.active_conns < max_conns and self.ev_count < max_events;
+            if (can_accept) {
+                _ = p.add(listener.handle(), std.math.maxInt(usize), true, false);
             }
 
-            const ready = p.wait(poll_timeout_ms);
-            if (ready > 0) {
-                const l_ev = p.entry(0);
-                _ = io;
-                if (l_ev.readable and self.active_conns < max_conns) {
-                    switch (poller.acceptNonBlocking(listener.handle())) {
-                        .accepted => |fd| {
-                            _ = self.openConnWithFd(fd, now_ns) catch {
-                                poller.closeSocket(fd);
-                            };
-                        },
-                        .would_block, .err => {},
+            const want_read_all = self.ev_count < max_events;
+            for (&self.slots, 0..) |*slot, idx| {
+                if (!slot.active or !poller.isValid(slot.fd)) continue;
+                const want_write = slot.hasPendingTx();
+                if (!want_read_all and !want_write) continue;
+                _ = p.add(slot.fd, idx, want_read_all, want_write);
+            }
+
+            _ = io;
+            if (p.len > 0) {
+                const ready = p.wait(poll_timeout_ms);
+                if (ready > 0) {
+                    var start_idx: usize = 0;
+                    if (can_accept) {
+                        const l_ev = p.entry(0);
+                        start_idx = 1;
+                        if (l_ev.readable and self.active_conns < max_conns and self.ev_count < max_events) {
+                            switch (poller.acceptNonBlocking(listener.handle())) {
+                                .accepted => |fd| {
+                                    _ = self.openConnWithFd(fd, now_ns) catch {
+                                        poller.closeSocket(fd);
+                                    };
+                                },
+                                .would_block, .err => {},
+                            }
+                        }
                     }
-                }
 
-                var rx_buf: [tcp_chunk_bytes_max]u8 = undefined;
-                for (1..p.len) |fi| {
-                    const ev = p.entry(fi);
-                    if (!ev.readable and !ev.writable and !ev.err) continue;
-                    const slot = &self.slots[ev.token];
-                    if (!slot.active or !poller.isValid(slot.fd)) continue;
+                    var rx_buf: [tcp_chunk_bytes_max]u8 = undefined;
+                    for (start_idx..p.len) |fi| {
+                        const ev = p.entry(fi);
+                        if (!ev.readable and !ev.writable and !ev.err) continue;
+                        const slot = &self.slots[ev.token];
+                        if (!slot.active or !poller.isValid(slot.fd)) continue;
 
-                    if (ev.err) {
-                        self.releaseSlot(slot, true, .peer_eof);
-                        continue;
-                    }
-
-                    if (ev.readable) {
-                        switch (poller.recvNonBlocking(slot.fd, &rx_buf)) {
-                            .bytes => |n| {
-                                _ = self.feedBytes(slot.conn_id, rx_buf[0..n], now_ns) catch {};
-                            },
-                            .eof, .err => {
+                        if (ev.err) {
+                            if (self.ev_count < max_events) {
                                 self.releaseSlot(slot, true, .peer_eof);
-                                continue;
-                            },
-                            .would_block => {},
+                            } else {
+                                poller.closeSocket(slot.fd);
+                                slot.fd = poller.invalid_socket;
+                                slot.tx_off = 0;
+                                slot.tx_len = 0;
+                                slot.close_after_flush = true;
+                                slot.close_reason = .peer_eof;
+                            }
+                            continue;
                         }
-                    }
 
-                    if (slot.active and slot.tx_off < slot.tx_len) {
-                        const rem = slot.tx_len - slot.tx_off;
-                        switch (poller.sendNonBlocking(slot.fd, slot.tx_buf[slot.tx_off .. slot.tx_off + rem])) {
-                            .bytes => |wn| {
-                                slot.tx_off += @intCast(wn);
-                                slot.last_activity_ns = now_ns;
-                                if (slot.tx_off == slot.tx_len) {
-                                    slot.tx_off = 0;
-                                    slot.tx_len = 0;
-                                }
-                            },
-                            .would_block, .err => {},
+                        if (ev.readable and self.ev_count < max_events) {
+                            switch (poller.recvNonBlocking(slot.fd, &rx_buf)) {
+                                .bytes => |n| {
+                                    const accepted = self.feedBytes(slot.conn_id, rx_buf[0..n], now_ns) catch 0;
+                                    assert(accepted == n);
+                                },
+                                .eof, .err => {
+                                    if (self.ev_count < max_events) {
+                                        self.releaseSlot(slot, true, .peer_eof);
+                                    } else {
+                                        poller.closeSocket(slot.fd);
+                                        slot.fd = poller.invalid_socket;
+                                        slot.tx_off = 0;
+                                        slot.tx_len = 0;
+                                        slot.close_after_flush = true;
+                                        slot.close_reason = .peer_eof;
+                                    }
+                                    continue;
+                                },
+                                .would_block => {},
+                            }
                         }
-                    }
 
-                    if (slot.active and slot.close_after_flush and !slot.hasPendingTx()) {
-                        self.releaseSlot(slot, true, slot.close_reason);
+                        if (slot.active and slot.tx_off < slot.tx_len) {
+                            const rem = slot.tx_len - slot.tx_off;
+                            switch (poller.sendNonBlocking(slot.fd, slot.tx_buf[slot.tx_off .. slot.tx_off + rem])) {
+                                .bytes => |wn| {
+                                    slot.tx_off += @intCast(wn);
+                                    slot.last_activity_ns = now_ns;
+                                    if (slot.tx_off == slot.tx_len) {
+                                        slot.tx_off = 0;
+                                        slot.tx_len = 0;
+                                    }
+                                },
+                                .would_block, .err => {},
+                            }
+                        }
+
+                        if (slot.active and slot.close_after_flush and !slot.hasPendingTx() and self.ev_count < max_events) {
+                            self.releaseSlot(slot, true, slot.close_reason);
+                        }
                     }
                 }
             }
@@ -392,4 +451,57 @@ test "TcpPump stepPoll serves live TCP loopback alongside a stalled slowloris pe
     var buf: [64]u8 = undefined;
     const n = try cli.read(io, &buf);
     try std.testing.expectEqualStrings("ping-plain-tcp", buf[0..n]);
+}
+
+test "TcpPump applies backpressure when bounded event queue fills without dropping bytes" {
+    var pump = TcpPump(4, 3).init(.{ .idle_timeout_ns = 10_000_000_000 });
+    defer pump.deinit();
+
+    // openConn uses 1 of 3 event slots, leaving 2 free data-event slots (2 * 4096 = 8192 bytes).
+    const cid = try pump.openConn(100);
+    var payload: [tcp_chunk_bytes_max * 2 + 1]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @intCast((i * 31 + 7) & 0xFF);
+
+    const accepted1 = try pump.feedBytes(cid, &payload, 200);
+    try std.testing.expectEqual(@as(usize, tcp_chunk_bytes_max * 2), accepted1);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+
+    // Queue is now full; openConn returns EventQueueFull and tick does not drop .closed events.
+    try std.testing.expectError(error.EventQueueFull, pump.openConn(210));
+    try std.testing.expectEqual(@as(u32, 0), pump.tick(20_000_000_000));
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+
+    // Queue is now full; another feed must accept 0 bytes without dropping.
+    const accepted_full = try pump.feedBytes(cid, payload[accepted1..], 250);
+    try std.testing.expectEqual(@as(usize, 0), accepted_full);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+
+    // Drain the queued events and verify exact byte order.
+    const ev0 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ev0 == .connected);
+
+    var received: [tcp_chunk_bytes_max * 2 + 1]u8 = undefined;
+    var rx_len: usize = 0;
+    while (pump.pollEvent()) |ev| {
+        switch (ev) {
+            .data => |d| {
+                @memcpy(received[rx_len .. rx_len + d.len], d.slice());
+                rx_len += d.len;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, tcp_chunk_bytes_max * 2), rx_len);
+
+    // Retry the remaining tail byte once capacity returns.
+    const accepted2 = try pump.feedBytes(cid, payload[accepted1..], 300);
+    try std.testing.expectEqual(@as(usize, 1), accepted2);
+    const tail_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(tail_ev == .data);
+    @memcpy(received[rx_len .. rx_len + tail_ev.data.len], tail_ev.data.slice());
+    rx_len += tail_ev.data.len;
+
+    try std.testing.expectEqual(payload.len, rx_len);
+    try std.testing.expectEqualSlices(u8, &payload, &received);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
 }
