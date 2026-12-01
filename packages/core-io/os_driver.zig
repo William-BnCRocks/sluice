@@ -73,15 +73,19 @@ pub const TcpListener = struct {
     /// `poll` readiness and `accept`.
     pub fn acceptIfReady(self: *TcpListener) error{AcceptFailed}!?TcpStream {
         switch (core_io.poller.acceptBlockingClientNonBlocking(self.handle())) {
-            .accepted => |client_fd| {
+            .accepted => |peer| {
+                const peer_addr = core_io.Address{
+                    .ip_v4 = peer.ip_v4,
+                    .port = peer.port,
+                };
                 return .{
                     .stream = .{
                         .socket = .{
-                            .handle = client_fd,
-                            .address = toIpAddress(self.bound_addr),
+                            .handle = peer.handle,
+                            .address = toIpAddress(peer_addr),
                         },
                     },
-                    .peer_addr = self.bound_addr,
+                    .peer_addr = peer_addr,
                 };
             },
             .would_block => return null,
@@ -251,4 +255,30 @@ test "os_driver live UDP loopback batched sendBatch and receiveOne" {
     const p2 = try srv.receiveOne(io, &rx2);
     try std.testing.expectEqualStrings("quic-pkt-1", rx1[0..p1.len]);
     try std.testing.expectEqualStrings("quic-pkt-2", rx2[0..p2.len]);
+}
+
+test "acceptIfReady captures client peer_addr and ephemeral port" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+    var listener = try TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+
+    try std.testing.expect((try listener.acceptIfReady()) == null);
+
+    var client = try TcpStream.connect(io, listener.bound_addr);
+    defer client.close(io);
+
+    var accepted: ?TcpStream = null;
+    var tries: u32 = 0;
+    while (accepted == null and tries < 200) : (tries += 1) {
+        accepted = try listener.acceptIfReady();
+        if (accepted == null) std.atomic.spinLoopHint();
+    }
+    try std.testing.expect(accepted != null);
+    var srv_stream = accepted.?;
+    defer srv_stream.close(io);
+
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, srv_stream.peer_addr.ip_v4);
+    try std.testing.expect(srv_stream.peer_addr.port != 0);
+    try std.testing.expect(srv_stream.peer_addr.port != listener.bound_addr.port);
 }

@@ -89,9 +89,9 @@ pub const AtomicLatencyHistogram = telemetry.AtomicLatencyHistogram;
 pub const MetricLine = telemetry.MetricLine;
 pub const MetricType = telemetry.MetricType;
 pub const formatPrometheusWithMetrics = telemetry.formatPrometheusWithMetrics;
-pub const WebhookSignatureConfig = http_middleware.WebhookSignatureConfig;
-pub const verifyWebhookSignatureHeader = http_middleware.verifyWebhookSignatureHeader;
-pub const verifyWebhookRequest = http_middleware.verifyWebhookRequest;
+pub const HmacSha256Config = http_middleware.HmacSha256Config;
+pub const verifyHmacSha256Header = http_middleware.verifyHmacSha256Header;
+pub const verifyHmacSha256Request = http_middleware.verifyHmacSha256Request;
 pub const formatSseComment = realtime.formatSseComment;
 pub const sse_response_headers = realtime.sse_response_headers;
 
@@ -116,4 +116,35 @@ test "sluice umbrella re-exports compile and compose cleanly" {
     const resp = app.dispatchRaw(raw, null, 0);
     try std.testing.expectEqual(@as(u16, 200), resp.status);
     try std.testing.expectEqualStrings("sluice", resp.body.slice);
+}
+
+test "Move 3 scope gate enforces transport-only umbrella exports and serve entrypoint budget" {
+    const forbidden_app_tokens = [_][]const u8{
+        "webhook",
+        "tenant",
+        "billing",
+        "invoice",
+        "customer",
+        "subscription",
+    };
+
+    for (std.meta.declarations(@This())) |decl_name| {
+        var lower_buf: [128]u8 = undefined;
+        const n = @min(decl_name.len, lower_buf.len);
+        for (decl_name[0..n], 0..) |ch, i| {
+            lower_buf[i] = std.ascii.toLower(ch);
+        }
+        const lower = lower_buf[0..n];
+        for (forbidden_app_tokens) |tok| {
+            try std.testing.expect(std.mem.indexOf(u8, lower, tok) == null);
+        }
+    }
+
+    var serve_entrypoints: u32 = 0;
+    for (std.meta.declarations(http_server.serve)) |decl_name| {
+        if (std.mem.startsWith(u8, decl_name, "serve")) {
+            serve_entrypoints += 1;
+        }
+    }
+    try std.testing.expect(serve_entrypoints <= 8);
 }

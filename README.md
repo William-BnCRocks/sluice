@@ -46,7 +46,7 @@ ZIG_GLOBAL_CACHE_DIR=/opt/zig-cache zig build test -Dprofile=full --summary all
 | `packages/tls` | Runtime-swappable atomic `HostTlsPolicy`/`CertBundle`, `RevocationList`, opaque external `Signer` hook (HSM/TPM/KMS), and `secureZero` key wiping. |
 | `packages/pki` | AWS-LC X.509 v3 Root CA -> Intermediate CA -> Server/Client Leaf builder (`BasicConstraints`, `KeyUsage`, `EKU`, `SAN`), BIO PEM export/import codec, SPKI & certificate SHA-256 pin verification (`verifySpkiPin`, `verifyCertPin`), reusable `LoopbackMtlsHarness`, and end-to-end mTLS 1.3 verification. |
 | `packages/http-wire` | Strict RFC 9112 HTTP/1.1 request/response parser (`parseHttp1Head`, `parseHttp1HeadSpans`, `parseHttp1ResponseHead`), outbound request encoder (`encodeHttp1Request`), sans-IO `ChunkedDecoder` and `SseDecoder`, streaming `multipart/form-data` iterator (`POST /upload`), Zig 0.17 `Smith` fuzz targets, unified `nghttp2`/`ngtcp2`/`nghttp3` C core bindings, and live UDP QUIC/HTTP/3 drivers. |
-| `packages/http-middleware` | Traversal-safe static path canonicalizer, `ETag`/`If-None-Match` + HTTP `Range` (`206`), `Accept-Encoding` (`zstd`/`br`/`gzip`), CORS, CSRF `Sec-Fetch-Site`, HSTS/`Alt-Svc` headers, constant-time HMAC-SHA256 webhook signature verifier (`verifyWebhookSignatureHeader` with dual-key rotation), and fixed-capacity token-bucket rate limiter. |
+| `packages/http-middleware` | Traversal-safe static path canonicalizer, `ETag`/`If-None-Match` + HTTP `Range` (`206`), `Accept-Encoding` (`zstd`/`br`/`gzip`), CORS, CSRF `Sec-Fetch-Site`, HSTS/`Alt-Svc` headers, constant-time HTTP request-body HMAC-SHA256 verifier (`verifyHmacSha256Header` with dual-key rotation), and fixed-capacity token-bucket rate limiter. |
 | `packages/http-server` | `comptime`-unrolled `Server` router (`:param`, `/*`, `pre_route` middleware hook, custom `/healthz` & `/readyz`), unified `StreamPump(ByteFilter)`, pure-Zig `HttpPump`, Memory-BIO `TlsPump` (TLS 1.3, ALPN `h2`, `wss://`, SSE, streaming `BodySource`, cert hot-swap), `serveHttpPump`/`serveTlsPump`/`serveHttp1`/`serveTls` runners (with `SIGTERM`/`SIGINT` drain and `>64 KiB` `external_read_buf`), watermark load shedding (`503`), 0-RTT mutation guard (`425`), Admin API, and mTLS `PeerCert` authorization. |
 | `packages/acme` | Sans-IO ACME v2 (RFC 8555) state machine (HTTP-01 / TLS-ALPN-01 / DNS-01), live `/.well-known/acme-challenge/:token` responder, ARI/lifetime renewal scheduling & `HostTlsPolicy` hot-swap (`/admin/acme/status`, `POST /admin/acme/renew`), and atomic write-temp + rename PEM persistence. |
 | `packages/client` | Hardened zero-heap outbound HTTP/1.1 & TLS 1.3 client (`requestHttp1`, `requestTls13`, `executeOnTransport`, `readResponseHead` with automatic `secureZero` wiping of outbound credential headers), `SsrfPolicy` (opt-in loopback/RFC 1918 while blocking `169.254.169.254`), Happy Eyeballs v2 (RFC 8305) interleaver, fixed-capacity connection pool, circuit breaker, SPKI pin verification, and mTLS config. |
@@ -75,8 +75,9 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/sluice-load --host 127.0.0.1 --port 8443 --path /api/jobs/42 --proto h2 --keep-alive -c 8 -n 2000 --insecure
 ./zig-out/bin/sluice-load --host 127.0.0.1 --port 8443 --path /healthz --proto h3 -c 1 -n 10 --insecure
 
-# Hardened outbound TLS 1.3 client (SSRF guard + Happy Eyeballs v2 + CircuitBreaker + ConnectionPool + native mTLS)
-./zig-out/bin/sluice-client --host 127.0.0.1 --port 8443 --path /healthz -n 5 --allow-loopback --cacert ./mtls/ca.pem --cert ./mtls/client.crt --key ./mtls/client.key
+# Start a dedicated mTLS server (generates ./mtls/ca.pem, client.crt, client.key) and query it with sluice-client
+./zig-out/bin/sluice-server --port 8444 --mtls-dir ./mtls
+./zig-out/bin/sluice-client --host 127.0.0.1 --port 8444 --path /healthz -n 5 --allow-loopback --cacert ./mtls/ca.pem --cert ./mtls/client.crt --key ./mtls/client.key
 
 # Run ReleaseFast hot-path microbenchmarks & deterministic SimNet demo
 zig build bench -Doptimize=ReleaseFast

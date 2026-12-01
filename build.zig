@@ -5,8 +5,15 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const Profile = enum { core, tls, h2, full };
     const default_profile: Profile = if (target.result.os.tag == .windows) .core else .full;
-    const profile_opt = b.option(Profile, "profile", "Opt-in transport profile: core (0 C deps; default on Windows), tls (AWS-LC only), h2 (AWS-LC + nghttp2), full (all C cores; default on POSIX)") orelse default_profile;
-    const enable_c_cores = b.option(bool, "c_cores", "Compile and link all C protocol cores (default: true unless -Dprofile is set)") orelse (profile_opt == .full);
+    const explicit_profile = b.option(Profile, "profile", "Opt-in transport profile: core (0 C deps; default on Windows), tls (AWS-LC only), h2 (AWS-LC + nghttp2), full (all C cores; default on POSIX)");
+    const explicit_c_cores = b.option(bool, "c_cores", "Compile and link all C protocol cores (default: true unless -Dprofile is set)");
+    const profile_opt: Profile = if (explicit_profile) |p|
+        p
+    else if (explicit_c_cores != null and !explicit_c_cores.?)
+        .core
+    else
+        default_profile;
+    const enable_c_cores = explicit_c_cores orelse (profile_opt == .full);
     const default_tls = (profile_opt != .core) or enable_c_cores;
     const default_h2 = (profile_opt == .h2 or profile_opt == .full) or (default_tls and enable_c_cores);
     const default_quic = (profile_opt == .full) or (default_tls and enable_c_cores);

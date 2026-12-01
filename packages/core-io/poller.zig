@@ -24,6 +24,7 @@ const win_poll_hup: i16 = 0x0002;
 const win_poll_nval: i16 = 0x0004;
 const win_fionbio: i32 = @bitCast(@as(u32, 0x8004667E));
 const win_wsaewouldblock: i32 = 10035;
+const win_wsaeconnreset: i32 = 10054;
 
 const ws2 = if (is_windows) struct {
     extern "ws2_32" fn WSAPoll(fdArray: [*]WsaPollFd, fds: u32, timeout: i32) callconv(.winapi) i32;
@@ -92,6 +93,34 @@ pub const AcceptOutcome = union(enum) {
     err,
 };
 
+pub const AcceptedPeer = struct {
+    handle: SocketHandle,
+    ip_v4: [4]u8 = .{ 127, 0, 0, 1 },
+    port: u16 = 0,
+};
+
+pub const AcceptPeerOutcome = union(enum) {
+    accepted: AcceptedPeer,
+    would_block,
+    err,
+};
+
+fn decodeIpv4Sockaddr(storage: *const [128]u8, len: usize) struct { ip_v4: [4]u8, port: u16 } {
+    if (len >= 8) {
+        const family = std.mem.readInt(u16, storage[0..2], .little);
+        // AF_INET is 2 on Linux, macOS, and Windows (on BSD/macOS byte 1 is family when len is byte 0).
+        const is_inet = (family == 2) or (storage[1] == 2);
+        if (is_inet) {
+            const port = std.mem.readInt(u16, storage[2..4], .big);
+            return .{
+                .ip_v4 = .{ storage[4], storage[5], storage[6], storage[7] },
+                .port = port,
+            };
+        }
+    }
+    return .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 };
+}
+
 /// Non-blocking accept on a listener socket returning a non-blocking client socket.
 /// Ensures the listener is in non-blocking mode and never panics on `EAGAIN`/`WSAEWOULDBLOCK`
 /// when a queued client resets before `accept` runs.
@@ -107,7 +136,8 @@ pub fn acceptNonBlocking(listen_sock: SocketHandle) AcceptOutcome {
             }
             return .{ .accepted = client };
         }
-        if (ws2.WSAGetLastError() == win_wsaewouldblock) return .would_block;
+        const werr = ws2.WSAGetLastError();
+        if (werr == win_wsaewouldblock or werr == win_wsaeconnreset) return .would_block;
         return .err;
     } else {
         const rc = std.posix.system.accept(listen_sock, null, null);
@@ -131,22 +161,31 @@ pub fn acceptNonBlocking(listen_sock: SocketHandle) AcceptOutcome {
 /// is placed in blocking mode (`O_NONBLOCK` cleared), preserving `SO_RCVTIMEO`/`SO_SNDTIMEO`
 /// and blocking `read`/`write` semantics while preventing `accept()` from hanging if
 /// readiness disappears between `poll` and `accept`.
-pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptOutcome {
+pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutcome {
     if (!isValid(listen_sock)) return .err;
     if (!setNonBlocking(listen_sock)) return .err;
+    var addr_storage: [128]u8 align(8) = @splat(0);
     if (comptime is_windows) {
-        const client = ws2.accept(listen_sock, null, null);
+        var addr_len: i32 = @intCast(addr_storage.len);
+        const client = ws2.accept(listen_sock, @ptrCast(&addr_storage), &addr_len);
         if (isValid(client)) {
             if (!setBlocking(client)) {
                 closeSocket(client);
                 return .err;
             }
-            return .{ .accepted = client };
+            const peer = decodeIpv4Sockaddr(&addr_storage, if (addr_len > 0) @intCast(addr_len) else 0);
+            return .{ .accepted = .{
+                .handle = client,
+                .ip_v4 = peer.ip_v4,
+                .port = peer.port,
+            } };
         }
-        if (ws2.WSAGetLastError() == win_wsaewouldblock) return .would_block;
+        const werr = ws2.WSAGetLastError();
+        if (werr == win_wsaewouldblock or werr == win_wsaeconnreset) return .would_block;
         return .err;
     } else {
-        const rc = std.posix.system.accept(listen_sock, null, null);
+        var addr_len: std.posix.socklen_t = @intCast(addr_storage.len);
+        const rc = std.posix.system.accept(listen_sock, @ptrCast(&addr_storage), &addr_len);
         const err = std.posix.errno(rc);
         if (err == .SUCCESS) {
             const client: SocketHandle = @intCast(rc);
@@ -156,7 +195,12 @@ pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptOutcome 
                 closeSocket(client);
                 return .err;
             }
-            return .{ .accepted = client };
+            const peer = decodeIpv4Sockaddr(&addr_storage, @intCast(addr_len));
+            return .{ .accepted = .{
+                .handle = client,
+                .ip_v4 = peer.ip_v4,
+                .port = peer.port,
+            } };
         }
         if (err == .AGAIN or err == .INTR or err == .CONNABORTED) return .would_block;
         return .err;
