@@ -18,6 +18,9 @@ const telemetry = @import("telemetry");
 
 const c = http_wire.c_cores.c;
 
+const routes = @import("route_control.zig");
+var managed_routes: ?routes.Control = null;
+
 const workers_max: u32 = 16;
 const ServerPump = http_server.tls_pump.TlsPump(64, 128);
 var global_pump: ServerPump = undefined;
@@ -693,14 +696,6 @@ fn parseIpv4OrLocalhost(host: []const u8) [4]u8 {
     return if (idx == 4) out else .{ 127, 0, 0, 1 };
 }
 
-fn isControlPlanePath(path: []const u8) bool {
-    return std.mem.eql(u8, path, "/healthz") or
-        std.mem.eql(u8, path, "/readyz") or
-        std.mem.eql(u8, path, "/metrics") or
-        std.mem.startsWith(u8, path, "/admin/") or
-        std.mem.startsWith(u8, path, "/.well-known/acme-challenge/");
-}
-
 fn handleReverseProxy(
     io: std.Io,
     route: *const http_server.proxy.ProxyRoute,
@@ -1179,6 +1174,41 @@ fn dispatchPumpRequest(
         }
     }
 
+    if (managed_routes) |*control| {
+        if (std.mem.eql(u8, parsed_head.path, "/admin/routes") or std.mem.startsWith(u8, parsed_head.path, "/admin/routes/")) {
+            if (admin_token == null or !pump.transportIsLoopback(ev.conn_id) or ev.peer_addr.ip_v4[0] != 127 or
+                !http_middleware.checkCsrf(parsed_head.method, findHeaderValue(req_slice, "Sec-Fetch-Site")))
+            {
+                pump.respondStream(ev.conn_id, ev.stream_id, &.{ .status = 403 }) catch {};
+                return;
+            }
+            const slot = acquireStaticBufSlot() orelse {
+                pump.respondStream(ev.conn_id, ev.stream_id, &.{ .status = 503 }) catch {};
+                return;
+            };
+            var diagnostic: [192]u8 = undefined;
+            const reply = control.handle(io, @tagName(parsed_head.method), parsed_head.path, req_slice[parsed_head.body_offset..], .{
+                .file_digest = findHeaderValue(req_slice, "Sluice-Route-File-SHA256"),
+                .base = findHeaderValue(req_slice, "If-Match"),
+                .operation_id = findHeaderValue(req_slice, "Idempotency-Key"),
+            }, &diagnostic);
+            @memcpy(slot.data[0..reply.body.len], reply.body);
+            slot.len = reply.body.len;
+            var response = http_server.Response{
+                .status = reply.status,
+                .content_type = "application/json",
+                .body = .{ .stream = .{ .ctx = slot, .nextFn = StaticBufSlot.nextFn, .releaseFn = StaticBufSlot.releaseFn } },
+            };
+            _ = response.addHeader("ETag", &control.tag);
+            _ = response.addHeader("Cache-Control", "no-store");
+            if (control.operation_len != 0) _ = response.addHeader("Idempotency-Key", control.operation());
+            pump.respondStream(ev.conn_id, ev.stream_id, &response) catch {
+                StaticBufSlot.releaseFn(slot);
+            };
+            return;
+        }
+    }
+
     // CORS preflight & Origin validation when --cors-origin is configured.
     var allow_origin: ?[]const u8 = null;
     if (cors_origin) |allowed_orig| {
@@ -1216,9 +1246,11 @@ fn dispatchPumpRequest(
 
     // Reverse proxy traffic is dispatched BEFORE Sluice's own CSRF check (SF-011) so upstream apps
     // manage their own CSRF policies while receiving verified client IP and original Host headers.
-    if (global_proxy_config.route_count > 0 and !isControlPlanePath(parsed_head.path)) {
+    const is_proxy_path = if (managed_routes != null) !http_server.route_preview.isReserved(parsed_head.path) else !http_server.route_preview.isBuiltinPath(parsed_head.path);
+    if ((managed_routes != null or global_proxy_config.route_count > 0) and is_proxy_path) {
         const req_host = findHeaderValue(req_slice, "Host");
-        if (global_proxy_config.matchRoute(req_host, parsed_head.path)) |proxy_route| {
+        const selected = if (managed_routes) |*control| control.match(req_host, parsed_head.path) else if (global_proxy_config.matchRoute(req_host, parsed_head.path)) |route| route.* else null;
+        if (selected) |*proxy_route| {
             const slot = acquireStaticBufSlot() orelse {
                 const busy = http_server.Response{ .status = 503, .body = .{ .slice = "proxy buffers busy" } };
                 pump.respondStream(ev.conn_id, ev.stream_id, &busy) catch {};
@@ -1531,6 +1563,7 @@ pub fn main(init: std.process.Init) !void {
     var mtls_dir: ?[]const u8 = null;
     var static_dir: ?[]const u8 = null;
     var cors_origin: ?[]const u8 = null;
+    var routes_path: ?[]const u8 = null;
     var config_path: ?[]const u8 = null;
     var cli_upstream: ?[]const u8 = null;
     var acme_server: ?[]const u8 = null;
@@ -1545,7 +1578,16 @@ pub fn main(init: std.process.Init) !void {
     var arg_fba = std.heap.FixedBufferAllocator.init(&arg_buf);
     var args = try init.minimal.args.iterateAllocator(arg_fba.allocator());
     _ = args.next();
+    var first_arg = true;
     while (args.next()) |arg| {
+        if (first_arg and std.mem.eql(u8, arg, "routes")) {
+            if (!std.mem.eql(u8, args.next() orelse "", "diff")) return error.ExpectedRoutesDiff;
+            const old = args.next() orelse return error.MissingOldTable;
+            const new = args.next() orelse return error.MissingCandidateTable;
+            if (args.next() != null) return error.UnexpectedArgument;
+            return routes.offlineDiff(init, old, new);
+        }
+        first_arg = false;
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             show_help = true;
         } else if (std.mem.eql(u8, arg, "--port")) {
@@ -1577,6 +1619,8 @@ pub fn main(init: std.process.Init) !void {
             cert_dir = args.next();
         } else if (std.mem.eql(u8, arg, "--mtls-dir")) {
             mtls_dir = args.next();
+        } else if (std.mem.eql(u8, arg, "--routes-file")) {
+            routes_path = args.next() orelse return error.MissingRouteTable;
         } else if (std.mem.eql(u8, arg, "--config")) {
             config_path = args.next();
         } else if (std.mem.eql(u8, arg, "--upstream")) {
@@ -1600,7 +1644,9 @@ pub fn main(init: std.process.Init) !void {
     if (show_help) {
         std.debug.print(
             "sluice-server — TlsPump-powered single-binary direct-TLS 1.3 (TCP h2+h1+ws+sse, UDP h3+stun, ACME hot-swap, mTLS, Proxy, Static, Admin) server\n" ++
-                "Usage: sluice-server [--port <port>] [--workers <1..16>] [--max-requests <n>] [--h3-max <n>]\n" ++
+                "Usage: sluice-server routes diff OLD.json NEW.json\n" ++
+                "       sluice-server [--routes-file TABLE.json --admin-token TOKEN]\n" ++
+                "       sluice-server [--port <port>] [--workers <1..16>] [--max-requests <n>] [--h3-max <n>]\n" ++
                 "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--rate-limit <burst>]\n" ++
                 "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>] [--mtls-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
@@ -1635,6 +1681,19 @@ pub fn main(init: std.process.Init) !void {
         const hp = try http_server.proxy.parseHostPort(up_spec);
         try global_proxy_config.addRoute("*", "/", hp.host, hp.port, false);
     }
+
+    if (routes_path) |path| {
+        if (global_proxy_config.route_count != 0) return error.CompetingProxyTables;
+        if (admin_token == null or admin_token.?.len == 0) return error.ManagedRoutesRequireAdminToken;
+        const raw = try routes.readDocument(init.gpa, io, path);
+        defer init.gpa.free(raw);
+        var why: ?http_server.route_preview.Diagnostic = null;
+        managed_routes = routes.Control.init(init.gpa, io, path, raw, &why) catch |err| {
+            if (why) |v| std.debug.print("route {d}: {s}\n", .{ v.route_index, v.reason });
+            return err;
+        };
+    }
+    defer if (managed_routes) |*control| control.deinit();
 
     global_webrtc_session.local_port = stun_port;
     global_workers_configured = @intCast(workers);

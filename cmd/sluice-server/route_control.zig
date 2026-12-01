@@ -1,0 +1,179 @@
+//! Single-dispatcher publication of managed HTTP routing tables.
+const std = @import("std");
+const http = @import("http_server");
+const preview = http.route_preview;
+const Table = http.snapshot.IngressSnapshot;
+const Allocator = std.mem.Allocator;
+
+const Tag = [34]u8;
+fn freshTag(io: std.Io) !Tag {
+    var random: [16]u8 = undefined;
+    try io.randomSecure(&random);
+    var tag: Tag = undefined;
+    tag[0] = '"';
+    tag[1..33].* = std.fmt.bytesToHex(random, .lower);
+    tag[33] = '"';
+    return tag;
+}
+
+const Prepared = struct {
+    table: *Table,
+    raw: []u8,
+
+    fn init(gpa: Allocator, raw: []const u8, diagnostic: *?preview.Diagnostic) !Prepared {
+        const table = try gpa.create(Table);
+        errdefer gpa.destroy(table);
+        table.* = .{};
+        try preview.compile(gpa, raw, table, diagnostic);
+        return .{ .table = table, .raw = try gpa.dupe(u8, raw) };
+    }
+
+    fn deinit(self: Prepared, gpa: Allocator) void {
+        gpa.destroy(self.table);
+        gpa.free(self.raw);
+    }
+};
+
+pub const Reply = struct {
+    status: u16,
+    body: []const u8,
+};
+
+pub const PublicationHeaders = struct {
+    file_digest: ?[]const u8,
+    base: ?[]const u8,
+    operation_id: ?[]const u8,
+};
+
+pub const Control = struct {
+    gpa: Allocator,
+    startup_path: []const u8,
+    active: Prepared,
+    tag: Tag,
+    previous: ?Tag = null,
+    last_operation: [64]u8 = undefined,
+    operation_len: usize = 0,
+
+    pub fn init(gpa: Allocator, io: std.Io, startup_path: []const u8, raw: []const u8, why: *?preview.Diagnostic) !Control {
+        const tag = try freshTag(io);
+        return .{ .gpa = gpa, .startup_path = startup_path, .active = try Prepared.init(gpa, raw, why), .tag = tag };
+    }
+
+    pub fn deinit(self: *Control) void {
+        self.active.deinit(self.gpa);
+    }
+
+    pub fn operation(self: *const Control) []const u8 {
+        return self.last_operation[0..self.operation_len];
+    }
+
+    // Requests are dispatched serially on the TCP pump. The relay takes a
+    // value copy before any further dispatch, so it never borrows a retired table.
+    pub fn match(self: *const Control, host: ?[]const u8, path: []const u8) ?http.proxy.ProxyRoute {
+        const route = self.active.table.matchHttp(host orelse return null, path) orelse return null;
+        var result = http.proxy.ProxyRoute{
+            .upstream_port = route.upstream_port,
+            .strip_prefix = route.strip_prefix,
+            .preserve_host = route.preserve_host,
+        };
+        result.upstream_host.set(route.upstream_host.slice()) catch unreachable;
+        result.path_prefix.set(route.path_prefix.slice()) catch unreachable;
+        return result;
+    }
+
+    pub fn handle(self: *Control, io: std.Io, method: []const u8, path: []const u8, body: []const u8, headers: PublicationHeaders, scratch: []u8) Reply {
+        const file_digest = headers.file_digest;
+        if (std.mem.eql(u8, path, "/admin/routes") and std.mem.eql(u8, method, "GET"))
+            return .{ .status = 200, .body = self.active.raw };
+        const apply = std.mem.eql(u8, path, "/admin/routes/apply");
+        if ((!apply and !std.mem.eql(u8, path, "/admin/routes/validate")) or !std.mem.eql(u8, method, "POST"))
+            return .{ .status = 404, .body = "{\"error\":\"unknown_route_operation\"}" };
+        if (file_digest) |digest| {
+            if (body.len != 0 or digest.len != 64)
+                return .{ .status = 400, .body = "{\"error\":\"invalid_staged_digest\"}" };
+        }
+        const key = headers.operation_id orelse "";
+        if (apply) {
+            const expected = headers.base orelse return .{ .status = 428, .body = "{\"error\":\"if_match_required\"}" };
+            if (key.len == 0 or key.len > self.last_operation.len)
+                return .{ .status = 400, .body = "{\"error\":\"invalid_idempotency_key\"}" };
+            for (key) |ch| {
+                if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.')
+                    return .{ .status = 400, .body = "{\"error\":\"invalid_idempotency_key\"}" };
+            }
+            if (std.mem.eql(u8, key, self.operation())) {
+                if (self.previous != null and std.mem.eql(u8, expected, &self.previous.?) and
+                    (if (file_digest) |digest| digestMatches(self.active.raw, digest) else std.mem.eql(u8, body, self.active.raw)))
+                    return .{ .status = 200, .body = "{\"result\":\"confirmed\"}" };
+                return .{ .status = 409, .body = "{\"error\":\"operation_conflict\"}" };
+            }
+            if (!std.mem.eql(u8, expected, &self.tag))
+                return .{ .status = 412, .body = "{\"error\":\"stale_generation\"}" };
+        }
+        // Read only the configured startup file. The digest binds both this read
+        // and any later retry to the exact bytes the controller previewed.
+        var staged: ?[]u8 = null;
+        defer if (staged) |bytes| self.gpa.free(bytes);
+        if (file_digest) |digest| {
+            staged = readDocument(self.gpa, io, self.startup_path) catch
+                return .{ .status = 400, .body = "{\"error\":\"cannot_read_staged_table\"}" };
+            if (!digestMatches(staged.?, digest))
+                return .{ .status = 409, .body = "{\"error\":\"staged_content_changed\"}" };
+        }
+        const raw = staged orelse body;
+        var why: ?preview.Diagnostic = null;
+        const next = Prepared.init(self.gpa, raw, &why) catch |err| {
+            const detail = if (why) |v| std.fmt.bufPrint(scratch, "{{\"route_index\":{d},\"error\":\"{s}\"}}", .{ v.route_index, v.reason }) catch unreachable else std.fmt.bufPrint(scratch, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch unreachable;
+            return .{ .status = if (err == error.OutOfMemory) 503 else 400, .body = detail };
+        };
+        if (!apply) {
+            next.deinit(self.gpa);
+            return .{ .status = 200, .body = "{\"result\":\"valid\"}" };
+        }
+        const tag = freshTag(io) catch {
+            next.deinit(self.gpa);
+            return .{ .status = 503, .body = "{\"error\":\"generation_unavailable\"}" };
+        };
+        self.active.deinit(self.gpa);
+        self.active = next;
+        self.previous = self.tag;
+        self.tag = tag;
+        @memcpy(self.last_operation[0..key.len], key);
+        self.operation_len = key.len;
+        return .{ .status = 200, .body = "{\"result\":\"confirmed\"}" };
+    }
+};
+
+fn digestMatches(raw: []const u8, expected: []const u8) bool {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &hash, .{});
+    return std.mem.eql(u8, expected, &std.fmt.bytesToHex(hash, .lower));
+}
+
+pub fn readDocument(gpa: Allocator, io: std.Io, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(preview.document_bytes_max + 1));
+}
+
+pub fn offlineDiff(init: std.process.Init, old_path: []const u8, new_path: []const u8) !void {
+    const gpa = init.gpa;
+    var tables: [2]*Table = undefined;
+    var count: usize = 0;
+    defer for (tables[0..count]) |t| gpa.destroy(t);
+    for ([2][]const u8{ old_path, new_path }, 0..) |path, i| {
+        const raw = try readDocument(gpa, init.io, path);
+        defer gpa.free(raw);
+        const table = try gpa.create(Table);
+        tables[i] = table;
+        count += 1;
+        table.* = .{};
+        var why: ?preview.Diagnostic = null;
+        preview.compile(gpa, raw, table, &why) catch |err| {
+            if (why) |v| std.debug.print("{s}: route {d}: {s}\n", .{ path, v.route_index, v.reason });
+            return err;
+        };
+    }
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.File.stdout().writer(init.io, &buffer);
+    try preview.diff(gpa, tables[0], tables[1], &writer.interface);
+    try writer.interface.flush();
+}

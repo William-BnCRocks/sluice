@@ -100,4 +100,38 @@ Run `sluice-server` directly in front of an upstream service (one-liner or decla
 ./zig-out/bin/sluice-server --config deploy/sluice.example.json --cert-dir /var/lib/sluice/certs
 ```
 
+### Preview and publish HTTP proxy routes
+
+Start the TLS server with `--routes-file routes.json --admin-token TOKEN` to enable versioned HTTP routing. Each binding has a host, an IPv4 or `localhost` upstream, a port, and an optional path prefix (default `/`). The optional `strip_prefix` and `preserve_host` fields control forwarding.
+
+```json
+{"routes":[{"host":"*.example.test","upstream_host":"127.0.0.1","upstream_port":9001}]}
+```
+
+Compare two files offline with any build profile.
+
+```sh
+sluice-server routes diff old.json candidate.json
+```
+
+The command writes newline-delimited JSON to stdout. After the scope record, each row shows a host, path and the upstream selected in each table. A null destination means the managed proxy returns 404. An exact host owns its entire path space. For example, adding `app.example.test /api` below the wildcard moves `/api` to its new upstream and makes `app.example.test /` return 404. Equivalent tables produce only the scope record. Preview covers HTTP upstream selection on the TCP listener. It excludes reserved health, metrics, admin and ACME challenge paths, header and path rewrites, certificates, upstream health and transport behavior.
+
+Fetch the confirmed table and its generation in one request. Use the same candidate file for preview, validation and conditional apply. These examples assume curl trusts the listener's certificate.
+
+```sh
+base=https://localhost:8443/admin/routes
+auth="Authorization: Bearer $SLUICE_ADMIN_TOKEN"
+curl --fail --silent --show-error -H "$auth" --etag-save generation -o confirmed.json "$base"
+sluice-server routes diff confirmed.json candidate.json
+curl --fail -H "$auth" --data-binary @candidate.json "$base/validate"
+curl --fail -H "$auth" -H "If-Match: $(cat generation)" -H "Idempotency-Key: change-42" \
+  --data-binary @candidate.json "$base/apply"
+```
+
+Readback returns the exact serving document with an opaque `ETag` and the last confirmed `Idempotency-Key` when present. Validation leaves the generation intact. Apply publishes the complete table in the HTTP dispatcher. After losing an acknowledgment, read back the operation and generation or retry the same key, base tag and bytes. A stale tag returns 412. Reusing the current operation key with different inputs returns 409. On restart, the server reloads `--routes-file` with a fresh generation. A controller owns durable storage of its intended table.
+
+Managed tables accept up to 256 exact bindings and one one-label wildcard within 48 KiB. Inline POSTs are also subject to the listener's request-body and buffer limits. For a larger update, atomically replace the configured routes file, then send an empty POST to the same validate/apply endpoints with `Sluice-Route-File-SHA256` set to the lowercase SHA-256 of the previewed bytes. Apply still requires `If-Match` and `Idempotency-Key`. Replacing the file alone affects the next startup. Running traffic changes only after apply.
+
+Control requests require the configured bearer token and a loopback connection. Legacy `--upstream` and `--config` proxy bindings use their existing matching rules and cannot be combined with a managed table. Run the loopback integration test with `python3 tests/managed_routes.py zig-out/bin/sluice-server` after building the TLS, H2 or full profile.
+
 Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project — see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, and [`deploy/`](deploy/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).

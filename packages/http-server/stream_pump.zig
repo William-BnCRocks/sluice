@@ -238,9 +238,12 @@ fn statusReason(status: u16) []const u8 {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
+        412 => "Precondition Failed",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         425 => "Too Early",
+        428 => "Precondition Required",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -557,6 +560,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             mode: ConnMode = .http1,
             conn_id: ConnId = 0,
             fd: core_io.poller.SocketHandle = core_io.poller.invalid_socket,
+            transport_is_loopback: bool = false,
             peer_addr: core_io.Address = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 },
             proxy_v2_done: bool = true,
             proxy_v2_len: u8 = 0,
@@ -890,6 +894,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return slot.filter.extractPeerCert(cn_buf, san_buf);
         }
 
+        /// Kernel peer before any PROXY header rewrites.
+        pub fn transportIsLoopback(self: *const Self, conn_id: ConnId) bool {
+            const idx = self.findSlotIndex(conn_id) orelse return false;
+            return self.slots[idx].transport_is_loopback;
+        }
+
         pub fn peerAddress(self: *const Self, conn_id: ConnId) ?core_io.Address {
             const idx = self.findSlotIndex(conn_id) orelse return null;
             return self.slots[idx].peer_addr;
@@ -1000,6 +1010,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     .mode = .http1,
                     .conn_id = cid,
                     .fd = fd,
+                    .transport_is_loopback = peer_addr.ip_v4[0] == 127,
                     .peer_addr = peer_addr,
                     .proxy_v2_done = (self.proxy_v2_mode == .off) or (self.proxy_v2_mode == .optional and !peer_trusted),
                     .proxy_v2_len = 0,
