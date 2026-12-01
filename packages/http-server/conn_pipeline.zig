@@ -276,7 +276,9 @@ pub const CloseCause = enum(u8) {
 /// generation for its lifetime and multiplexing PROXY v2, SNI peek, and
 /// bounded-memory full-duplex byte splicing.
 pub const ConnPipeline = struct {
+    store: ?*snapshot.SnapshotStore = null,
     handle: ?snapshot.SnapshotHandle = null,
+    route_pin: ?snapshot.RoutePin = null,
     stage: Stage = .closed,
     close_cause: CloseCause = .none,
     peer_is_trusted_proxy: bool = false,
@@ -314,6 +316,7 @@ pub const ConnPipeline = struct {
         const h = store.acquire();
         if (h.snapshot.proxy_v2_mode == .required and !peer_is_trusted_proxy) {
             return .{
+                .store = store,
                 .handle = h,
                 .stage = .closed,
                 .close_cause = .invalid_proxy_v2,
@@ -326,6 +329,7 @@ pub const ConnPipeline = struct {
         else
             .proxy_v2_peek;
         return .{
+            .store = store,
             .handle = h,
             .stage = start_stage,
             .peer_is_trusted_proxy = peer_is_trusted_proxy,
@@ -334,7 +338,11 @@ pub const ConnPipeline = struct {
     }
 
     pub fn deinit(self: *ConnPipeline, store: *snapshot.SnapshotStore) void {
-        if (self.handle) |h| {
+        if (self.route_pin) |pin| {
+            store.releaseRoute(pin);
+            self.route_pin = null;
+            self.handle = null;
+        } else if (self.handle) |h| {
             store.release(h);
             self.handle = null;
         }
@@ -477,6 +485,14 @@ pub const ConnPipeline = struct {
                         self.closeWith(.unknown_sni);
                         return;
                     };
+                    if (self.store) |st| {
+                        const pin = st.pinRouteOnHandle(h, route) orelse {
+                            self.closeWith(.app_closed);
+                            return;
+                        };
+                        self.route_pin = pin;
+                        self.handle = null;
+                    }
                     self.matched_route = route;
                     if (route.l4_passthrough) {
                         if (route.proxy_v2_write) {
@@ -809,4 +825,34 @@ test "ConnPipeline.init defaults peer_is_trusted_proxy to false so untrusted pee
     }, &pv2_buf);
     _ = pipe_opt.feedDownstream(forged_pv2);
     try std.testing.expectEqual([4]u8{ 198, 51, 100, 50 }, pipe_opt.client_endpoint.inet4.src_ip);
+}
+
+test "ConnPipeline upgrades SnapshotHandle to RoutePin on SNI match and respects per-upstream drain" {
+    var store = snapshot.SnapshotStore{};
+    store.initInPlace();
+    const specs = [_]snapshot.RouteSpec{
+        .{ .host = "sni.example.com", .path_prefix = "/", .upstream_host = "10.99.0.1", .upstream_port = 9443, .l4_passthrough = true },
+    };
+    _ = store.apply(&specs, .off, .overwrite_and_strip);
+
+    var pipe = ConnPipeline.init(&store, .unspec);
+    var ch_buf: [512]u8 = undefined;
+    const ch = buildTestClientHello("sni.example.com", &ch_buf);
+    _ = pipe.feedDownstream(ch);
+    try std.testing.expectEqual(Stage.l4_splice, pipe.stage);
+    try std.testing.expect(pipe.route_pin != null);
+    try std.testing.expectEqual(@as(u32, 1), store.countUpstreamInFlight("10.99.0.1", 9443));
+
+    // Draining 10.99.0.1:9443 sees the active ConnPipeline connection and blocks new SNI connections.
+    const d1 = try store.drainUpstream("10.99.0.1", 9443, 1_000, 0);
+    try std.testing.expectEqual(@as(u32, 1), d1.remaining);
+
+    var blocked_pipe = ConnPipeline.init(&store, .unspec);
+    defer blocked_pipe.deinit(&store);
+    _ = blocked_pipe.feedDownstream(ch);
+    try std.testing.expectEqual(Stage.closed, blocked_pipe.stage);
+    try std.testing.expectEqual(CloseCause.app_closed, blocked_pipe.close_cause);
+
+    pipe.deinit(&store);
+    try std.testing.expectEqual(@as(u32, 0), store.countUpstreamInFlight("10.99.0.1", 9443));
 }
