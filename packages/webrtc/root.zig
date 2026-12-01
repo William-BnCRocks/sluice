@@ -460,10 +460,7 @@ test "STUN Binding codec, TURN HMAC-SHA1 credentials, and WebRtcSession verified
     direct_sess.bindRemotePeer(peer_addr);
     try std.testing.expectEqual(SessionState.ice_checking, direct_sess.state);
     direct_sess.setExpectedPeerFingerprint(expected_digest);
-    try session_verify_direct: {
-        try direct_sess.completeVerifiedDtlsHandshake(peer_addr, peer_cert_der);
-        break :session_verify_direct;
-    };
+    try direct_sess.completeVerifiedDtlsHandshake(peer_addr, peer_cert_der);
     try std.testing.expectEqual(SessionState.connected, direct_sess.state);
     try std.testing.expect(direct_sess.dtls_verified);
 }
