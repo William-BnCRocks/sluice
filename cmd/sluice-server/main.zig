@@ -1089,18 +1089,21 @@ fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {
     var dir = try openSecureKeyDir(io, cert_dir_path);
     defer dir.close(io);
 
-    var cert_buf: [8192]u8 = @splat(0);
-    var key_buf: [8192]u8 = @splat(0);
+    var cert_buf: [acme.storage.pem_bytes_max]u8 = @splat(0);
+    var key_buf: [acme.storage.pem_bytes_max]u8 = @splat(0);
     defer std.crypto.secureZero(u8, &key_buf);
     if (acme.storage.loadCertPair(io, dir, &cert_buf, &key_buf)) |_| {
         return true;
-    } else |_| {
-        var pair = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
-        defer pair.deinit();
-        const cert_pem = try pki.x509.exportCertPem(pair.cert, &cert_buf);
-        const key_pem = try pki.x509.exportKeyPem(pair.pkey, &key_buf);
-        try acme.storage.saveCertPairAtomic(io, dir, cert_pem, key_pem);
-        return false;
+    } else |err| switch (err) {
+        error.BufferTooSmall => return err,
+        else => {
+            var pair = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
+            defer pair.deinit();
+            const cert_pem = try pki.x509.exportCertPem(pair.cert, &cert_buf);
+            const key_pem = try pki.x509.exportKeyPem(pair.pkey, &key_buf);
+            try acme.storage.saveCertPairAtomic(io, dir, cert_pem, key_pem);
+            return false;
+        },
     }
 }
 
@@ -1692,8 +1695,11 @@ pub fn main(init: std.process.Init) !void {
         cert_status = "mtls-ca-chain";
     } else if (cert_dir) |cdir| {
         const reloaded = try ensureCertDirPemFiles(io, cdir);
-        cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/fullchain.pem", .{cdir});
-        key_pem_path = try std.fmt.bufPrint(&key_path_buf, "{s}/privkey.pem", .{cdir});
+        var dir = try openSecureKeyDir(io, cdir);
+        defer dir.close(io);
+        const resolved = try acme.storage.resolveActiveCertPaths(io, dir, cdir, &cert_path_buf, &key_path_buf);
+        cert_pem_path = resolved.cert_path;
+        key_pem_path = resolved.key_path;
         cert_status = if (reloaded) "reloaded-pem" else "generated+saved-pem";
     }
 
@@ -1774,8 +1780,6 @@ pub fn main(init: std.process.Init) !void {
     var acme_cert_path_buf: [512]u8 = undefined;
     var acme_key_path_buf: [512]u8 = undefined;
     const effective_acme_dir = cert_dir orelse ".sluice-acme";
-    const acme_cert_path = try std.fmt.bufPrint(&acme_cert_path_buf, "{s}/fullchain.pem", .{effective_acme_dir});
-    const acme_key_path = try std.fmt.bufPrint(&acme_key_path_buf, "{s}/privkey.pem", .{effective_acme_dir});
 
     var acme_thread: ?std.Thread = null;
     if (acme_server) |aspec| {
@@ -1817,14 +1821,35 @@ pub fn main(init: std.process.Init) !void {
 
         // Race-free live ACME PEM hot-swap on the pump's own thread.
         if (global_acme_reload_pending.swap(false, .acq_rel)) {
-            if (pump.reloadPemFiles(io, cacert_pem_path, acme_cert_path, acme_key_path)) |gen| {
-                lockState();
-                global_acme_generation = @intCast(gen);
-                unlockState();
+            if (openSecureKeyDir(io, effective_acme_dir)) |opened| {
+                var adir = opened;
+                defer adir.close(io);
+                if (acme.storage.resolveActiveCertPaths(io, adir, effective_acme_dir, &acme_cert_path_buf, &acme_key_path_buf)) |paths| {
+                    if (pump.reloadPemFiles(io, cacert_pem_path, paths.cert_path, paths.key_path)) |gen| {
+                        lockState();
+                        global_acme_generation = @intCast(gen);
+                        unlockState();
+                    } else |_| {}
+                } else |_| {}
             } else |_| {}
         }
         if (global_ephemeral_rotate_pending.swap(false, .acq_rel)) {
-            if (cert_pem_path != null and key_pem_path != null) {
+            if (mtls_dir == null and cert_dir != null) {
+                const cdir = cert_dir.?;
+                if (openSecureKeyDir(io, cdir)) |opened| {
+                    var cdir_handle = opened;
+                    defer cdir_handle.close(io);
+                    if (acme.storage.resolveActiveCertPaths(io, cdir_handle, cdir, &cert_path_buf, &key_path_buf)) |paths| {
+                        cert_pem_path = paths.cert_path;
+                        key_pem_path = paths.key_path;
+                        if (pump.reloadPemFiles(io, cacert_pem_path, paths.cert_path, paths.key_path)) |gen| {
+                            lockState();
+                            global_acme_generation = @intCast(gen);
+                            unlockState();
+                        } else |_| {}
+                    } else |_| {}
+                } else |_| {}
+            } else if (cert_pem_path != null and key_pem_path != null) {
                 if (pump.reloadPemFiles(io, cacert_pem_path, cert_pem_path.?, key_pem_path.?)) |gen| {
                     lockState();
                     global_acme_generation = @intCast(gen);
