@@ -347,13 +347,13 @@ pub const RequestOptions = struct {
     enforce_ssrf: bool = true,
     read_timeout_ms: u32 = 5_000,
     write_timeout_ms: u32 = 5_000,
-    /// Overall wall-clock deadline in milliseconds across HTTP/1.1 or TLS 1.3 response head and body reads
-    /// (`0` falls back to `read_timeout_ms`; `0` for both disables the wall-clock deadline).
-    total_timeout_ms: u32 = 0,
-    /// Maximum number of `transport.readFn` calls allowed across a single response head or body phase
-    /// (`0` disables the read-call cap; defaults to `4096` to bound single-byte drip loops — raise or
-    /// disable when increasing `max_body_bytes` into multi-megabyte transfers).
-    max_read_calls: u32 = 4096,
+    /// Overall wall-clock deadline in milliseconds across the entire HTTP/1.1 or TLS 1.3 exchange
+    /// (`0` disables the overall wall-clock deadline and enforces only per-operation `read_timeout_ms` / `write_timeout_ms`).
+    total_timeout_ms: u32 = 30_000,
+    /// Optional cap on the number of `transport.readFn` calls allowed across a single response head or body phase
+    /// (`0` disables the call-count cap and relies on `max_body_bytes` plus time deadlines; set `> 0` to bound
+    /// deterministic in-memory transports that have no wall-clock advancement).
+    max_read_calls: u32 = 0,
     max_body_bytes: u32 = 48 * 1024,
     keep_alive: bool = false,
 };
@@ -569,41 +569,47 @@ pub fn executeOnTransport(
     };
 }
 
-fn effectiveTotalReadTimeoutMs(opts: RequestOptions) u32 {
-    return if (opts.total_timeout_ms > 0) opts.total_timeout_ms else opts.read_timeout_ms;
-}
-
-fn computeDeadlineFromTimeoutMs(io: std.Io, total_ms: u32) ?i96 {
-    if (total_ms == 0) return null;
+fn computeDeadlineFromTimeoutMs(io: std.Io, timeout_ms: u32) ?i96 {
+    if (timeout_ms == 0) return null;
     const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
-    return now_ns + (@as(i96, total_ms) * std.time.ns_per_ms);
+    return now_ns + (@as(i96, timeout_ms) * std.time.ns_per_ms);
 }
 
-fn computeWaitBudgetMs(io: std.Io, per_op_ms: u32, deadline_ns: ?i96) error{ReadTimeout}!i32 {
-    var budget_ms: u32 = if (per_op_ms > 0) per_op_ms else 60_000;
-    if (deadline_ns) |dl| {
-        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
-        if (now_ns >= dl) return error.ReadTimeout;
-        const rem_ms_i96 = @max(@as(i96, 1), @divTrunc(dl - now_ns, std.time.ns_per_ms));
-        const rem_ms: u32 = @intCast(@min(@as(i96, std.math.maxInt(i32)), rem_ms_i96));
-        budget_ms = if (per_op_ms > 0) @min(per_op_ms, rem_ms) else rem_ms;
+fn combineDeadlines(a: ?i96, b: ?i96) ?i96 {
+    if (a) |da| {
+        if (b) |db| return @min(da, db);
+        return da;
     }
-    return @intCast(@min(@as(u32, std.math.maxInt(i32)), budget_ms));
+    return b;
 }
 
-fn armRemainingReadTimeout(
-    io: std.Io,
-    stream: *const core_io.os_driver.TcpStream,
-    per_read_ms: u32,
-    deadline_ns: ?i96,
-) error{ReadTimeout}!void {
-    if (deadline_ns) |dl| {
+fn computeWaitBudgetMs(io: std.Io, step_deadline_ns: ?i96) error{ReadTimeout}!i32 {
+    if (step_deadline_ns) |dl| {
         const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
         if (now_ns >= dl) return error.ReadTimeout;
-        const rem_ms_i96 = @max(@as(i96, 1), @divTrunc(dl - now_ns, std.time.ns_per_ms));
-        const rem_ms: u32 = @intCast(@min(@as(i96, std.math.maxInt(u32)), rem_ms_i96));
-        const eff_ms: u32 = if (per_read_ms > 0) @min(per_read_ms, rem_ms) else rem_ms;
-        stream.setTimeouts(eff_ms, 0);
+        const rem_ns = dl - now_ns;
+        const rem_ms_i96 = @max(@as(i96, 1), @divTrunc(rem_ns + (std.time.ns_per_ms - 1), std.time.ns_per_ms));
+        return @intCast(@min(@as(i96, std.math.maxInt(i32)), rem_ms_i96));
+    }
+    return 60_000;
+}
+
+fn waitSocketReady(
+    io: std.Io,
+    handle: core_io.poller.SocketHandle,
+    want_read: bool,
+    want_write: bool,
+    step_deadline_ns: ?i96,
+) error{ ReadTimeout, SocketPollFailed }!void {
+    while (true) {
+        const wait_ms = try computeWaitBudgetMs(io, step_deadline_ns);
+        var poller = core_io.Poller(1){};
+        if (!poller.add(handle, 0, want_read, want_write)) return error.SocketPollFailed;
+        const ready = poller.wait(wait_ms);
+        if (ready > 0) return;
+        if (step_deadline_ns) |dl| {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ReadTimeout;
+        }
     }
 }
 
@@ -629,10 +635,17 @@ const TcpTransportCtx = struct {
     fn read(ctx_raw: *anyopaque, buf: []u8) anyerror!usize {
         const self: *TcpTransportCtx = @ptrCast(@alignCast(ctx_raw));
         self.ensureReadDeadlineStarted();
-        try armRemainingReadTimeout(self.io, self.stream, self.per_read_ms, self.deadline_ns);
+        const per_call_dl = computeDeadlineFromTimeoutMs(self.io, self.per_read_ms);
+        const eff_dl = combineDeadlines(self.deadline_ns, per_call_dl);
+        if (eff_dl != null) {
+            try waitSocketReady(self.io, self.stream.handle(), true, false, eff_dl);
+        }
         const n = self.stream.read(self.io, buf) catch |err| {
-            if (err == error.WouldBlock) return error.ReadTimeout;
-            if (self.deadline_ns) |dl| {
+            const any_err: anyerror = err;
+            if (any_err == error.WouldBlock or any_err == error.ConnectionTimedOut) {
+                return error.ReadTimeout;
+            }
+            if (eff_dl) |dl| {
                 if (std.Io.Clock.awake.now(self.io).nanoseconds >= dl) return error.ReadTimeout;
             }
             return err;
@@ -645,7 +658,8 @@ const TcpTransportCtx = struct {
 };
 
 /// Sends an HTTP/1.1 request over an already-connected `TcpStream`, wiping `wire_scratch`
-/// and returning the parsed `ResponseHead` while leaving `stream` open for streaming reads.
+/// and returning the parsed `ResponseHead` while leaving `stream` open for streaming reads
+/// without mutating the caller's socket receive timeout configuration.
 pub fn readResponseHead(
     io: std.Io,
     stream: *core_io.os_driver.TcpStream,
@@ -653,12 +667,11 @@ pub fn readResponseHead(
     wire_scratch: []u8,
     head_buf: []u8,
 ) !ResponseHead {
-    defer stream.setTimeouts(opts.read_timeout_ms, opts.write_timeout_ms);
     var tctx = TcpTransportCtx{
         .io = io,
         .stream = stream,
         .per_read_ms = opts.read_timeout_ms,
-        .total_timeout_ms = effectiveTotalReadTimeoutMs(opts),
+        .total_timeout_ms = opts.total_timeout_ms,
     };
     return readResponseHeadOnTransport(.{
         .ctx = &tctx,
@@ -687,7 +700,7 @@ pub fn requestHttp1(
         .io = io,
         .stream = &stream,
         .per_read_ms = opts.read_timeout_ms,
-        .total_timeout_ms = effectiveTotalReadTimeoutMs(opts),
+        .total_timeout_ms = opts.total_timeout_ms,
     };
     return executeOnTransport(.{
         .ctx = &tctx,
@@ -711,26 +724,13 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
         }
     }
 
-    fn waitSocketReady(self: *@This(), want_read: bool, want_write: bool, step_deadline_ns: ?i96, per_op_ms: u32) !void {
-        const wait_ms = try computeWaitBudgetMs(self.io, per_op_ms, step_deadline_ns);
-        var poller = core_io.Poller(1){};
-        if (!poller.add(self.stream.handle(), 0, want_read, want_write)) return error.TlsReadFailed;
-        const ready = poller.wait(wait_ms);
-        if (ready == 0) {
-            if (step_deadline_ns) |dl| {
-                if (std.Io.Clock.awake.now(self.io).nanoseconds >= dl) return error.ReadTimeout;
-            }
-            if (per_op_ms > 0) return error.ReadTimeout;
-        }
-    }
-
     fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
         if (!core_io.poller.setNonBlocking(self.stream.handle())) return error.TlsWriteFailed;
         var written: usize = 0;
         while (written < data.len) {
             const rem = data.len - written;
-            const step_dl = computeDeadlineFromTimeoutMs(self.io, self.per_write_ms);
+            const step_dl = combineDeadlines(self.deadline_ns, computeDeadlineFromTimeoutMs(self.io, self.per_write_ms));
             while (true) {
                 const n = c.SSL_write(self.ssl, data.ptr + written, @intCast(rem));
                 if (n > 0) {
@@ -739,13 +739,24 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                 }
                 const ssl_err = c.SSL_get_error(self.ssl, n);
                 if (ssl_err == c.SSL_ERROR_WANT_WRITE or ssl_err == c.SSL_ERROR_WANT_READ) {
-                    self.waitSocketReady(
+                    waitSocketReady(
+                        self.io,
+                        self.stream.handle(),
                         ssl_err == c.SSL_ERROR_WANT_READ,
                         ssl_err == c.SSL_ERROR_WANT_WRITE,
                         step_dl,
-                        self.per_write_ms,
                     ) catch return error.TlsWriteFailed;
                     continue;
+                }
+                if (comptime builtin.os.tag != .windows) {
+                    if (ssl_err == c.SSL_ERROR_SYSCALL) {
+                        const err_no = std.c._errno().*;
+                        if (err_no == @backingInt(std.posix.E.INTR)) continue;
+                        if (err_no == @backingInt(std.posix.E.AGAIN)) {
+                            waitSocketReady(self.io, self.stream.handle(), false, true, step_dl) catch return error.TlsWriteFailed;
+                            continue;
+                        }
+                    }
                 }
                 return error.TlsWriteFailed;
             }
@@ -758,10 +769,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
         self.ensureReadDeadlineStarted();
         if (!core_io.poller.setNonBlocking(self.stream.handle())) return error.TlsReadFailed;
         const per_call_dl = computeDeadlineFromTimeoutMs(self.io, self.per_read_ms);
-        const eff_dl: ?i96 = if (self.deadline_ns) |total_dl|
-            if (per_call_dl) |call_dl| @min(total_dl, call_dl) else total_dl
-        else
-            per_call_dl;
+        const eff_dl = combineDeadlines(self.deadline_ns, per_call_dl);
 
         while (true) {
             if (eff_dl) |dl| {
@@ -777,12 +785,16 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
             const ssl_err = c.SSL_get_error(self.ssl, n);
             if (ssl_err == c.SSL_ERROR_ZERO_RETURN) return 0;
             if (ssl_err == c.SSL_ERROR_WANT_READ or ssl_err == c.SSL_ERROR_WANT_WRITE) {
-                try self.waitSocketReady(
+                waitSocketReady(
+                    self.io,
+                    self.stream.handle(),
                     ssl_err == c.SSL_ERROR_WANT_READ,
                     ssl_err == c.SSL_ERROR_WANT_WRITE,
                     eff_dl,
-                    self.per_read_ms,
-                );
+                ) catch |err| switch (err) {
+                    error.ReadTimeout => return error.ReadTimeout,
+                    error.SocketPollFailed => return error.TlsReadFailed,
+                };
                 continue;
             }
             if (comptime builtin.os.tag != .windows) {
@@ -790,7 +802,10 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                     const err_no = std.c._errno().*;
                     if (err_no == @backingInt(std.posix.E.INTR)) continue;
                     if (err_no == @backingInt(std.posix.E.AGAIN)) {
-                        try self.waitSocketReady(true, false, eff_dl, self.per_read_ms);
+                        waitSocketReady(self.io, self.stream.handle(), true, false, eff_dl) catch |err| switch (err) {
+                            error.ReadTimeout => return error.ReadTimeout,
+                            error.SocketPollFailed => return error.TlsReadFailed,
+                        };
                         continue;
                     }
                 }
@@ -883,7 +898,53 @@ pub fn requestTls13(
             return error.SslSetHostFailed;
         }
     }
-    if (c.SSL_connect(ssl) != 1) return error.TlsHandshakeFailed;
+
+    const total_deadline_ns = computeDeadlineFromTimeoutMs(io, tls_opts.request.total_timeout_ms);
+    if (!core_io.poller.setNonBlocking(stream.handle())) return error.TlsHandshakeFailed;
+    while (true) {
+        if (total_deadline_ns) |dl| {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ReadTimeout;
+        }
+        const rc = c.SSL_connect(ssl);
+        if (rc == 1) break;
+        const ssl_err = c.SSL_get_error(ssl, rc);
+        if (ssl_err == c.SSL_ERROR_WANT_READ or ssl_err == c.SSL_ERROR_WANT_WRITE) {
+            const per_op_ms = if (ssl_err == c.SSL_ERROR_WANT_READ)
+                tls_opts.request.read_timeout_ms
+            else
+                tls_opts.request.write_timeout_ms;
+            const step_dl = combineDeadlines(total_deadline_ns, computeDeadlineFromTimeoutMs(io, per_op_ms));
+            waitSocketReady(
+                io,
+                stream.handle(),
+                ssl_err == c.SSL_ERROR_WANT_READ,
+                ssl_err == c.SSL_ERROR_WANT_WRITE,
+                step_dl,
+            ) catch |err| switch (err) {
+                error.ReadTimeout => return error.ReadTimeout,
+                error.SocketPollFailed => return error.TlsHandshakeFailed,
+            };
+            continue;
+        }
+        if (comptime builtin.os.tag != .windows) {
+            if (ssl_err == c.SSL_ERROR_SYSCALL) {
+                const err_no = std.c._errno().*;
+                if (err_no == @backingInt(std.posix.E.INTR)) continue;
+                if (err_no == @backingInt(std.posix.E.AGAIN)) {
+                    const step_dl = combineDeadlines(
+                        total_deadline_ns,
+                        computeDeadlineFromTimeoutMs(io, tls_opts.request.read_timeout_ms),
+                    );
+                    waitSocketReady(io, stream.handle(), true, false, step_dl) catch |err| switch (err) {
+                        error.ReadTimeout => return error.ReadTimeout,
+                        error.SocketPollFailed => return error.TlsHandshakeFailed,
+                    };
+                    continue;
+                }
+            }
+        }
+        return error.TlsHandshakeFailed;
+    }
     defer _ = c.SSL_shutdown(ssl);
 
     if (tls_opts.expected_spki_sha256 != null or tls_opts.revocations != null) {
@@ -904,7 +965,8 @@ pub fn requestTls13(
         .ssl = ssl,
         .per_read_ms = tls_opts.request.read_timeout_ms,
         .per_write_ms = tls_opts.request.write_timeout_ms,
-        .total_timeout_ms = effectiveTotalReadTimeoutMs(tls_opts.request),
+        .total_timeout_ms = tls_opts.request.total_timeout_ms,
+        .deadline_ns = total_deadline_ns,
     };
     return executeOnTransport(.{
         .ctx = &tctx,
@@ -1205,5 +1267,105 @@ test "client readResponseHeadOnTransport and requestHttp1 enforce overall read d
             &resp_buf,
         );
         try std.testing.expectError(error.ReadTimeout, res);
+    }
+
+    // 4. Default max_read_calls = 0 allows > 4096 single-byte reads when within max_body_bytes.
+    const LargeSingleByteCtx = struct {
+        pos: usize = 0,
+        head: []const u8 = "HTTP/1.1 200 OK\r\nContent-Length: 4200\r\n\r\n",
+        body_len: usize = 4200,
+        fn writeAll(_: *anyopaque, _: []const u8) anyerror!void {}
+        fn readOneByte(ctx_raw: *anyopaque, out: []u8) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+            const total_len = self.head.len + self.body_len;
+            if (self.pos >= total_len) return 0;
+            out[0] = if (self.pos < self.head.len) self.head[self.pos] else 'z';
+            self.pos += 1;
+            return 1;
+        }
+    };
+    var large_drip = LargeSingleByteCtx{};
+    var large_resp_buf: [4600]u8 = undefined;
+    const large_resp = try executeOnTransport(
+        .{ .ctx = &large_drip, .writeAllFn = LargeSingleByteCtx.writeAll, .readFn = LargeSingleByteCtx.readOneByte },
+        .{},
+        &wire_scratch,
+        &large_resp_buf,
+    );
+    try std.testing.expectEqual(@as(u16, 200), large_resp.status);
+    try std.testing.expectEqual(@as(usize, 4200), large_resp.body.len);
+
+    // 5. Steady peer sending chunks every 30 ms over ~90 ms succeeds when read_timeout_ms = 80
+    // and total_timeout_ms = 0 (disabling the overall deadline while keeping per-read timeout),
+    // and stalled TLS 1.3 handshake times out promptly when read_timeout_ms = 0, total_timeout_ms = 55.
+    if (comptime builtin.os.tag != .windows) {
+        const io = std.testing.io;
+        var steady_listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer steady_listener.close(io);
+
+        const SteadyArgs = struct {
+            io: std.Io,
+            listener: *core_io.os_driver.TcpListener,
+        };
+        const steady_srv = try std.Thread.spawn(.{}, struct {
+            fn run(args: SteadyArgs) void {
+                var peer = args.listener.accept(args.io) catch return;
+                defer peer.close(args.io);
+                var req_tmp: [256]u8 = undefined;
+                _ = peer.read(args.io, &req_tmp) catch return;
+                peer.writeAll(args.io, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n") catch return;
+                for (0..3) |_| {
+                    args.io.sleep(std.Io.Duration.fromMilliseconds(30), .awake) catch return;
+                    peer.writeAll(args.io, "k") catch return;
+                }
+            }
+        }.run, .{SteadyArgs{ .io = io, .listener = &steady_listener }});
+        defer steady_srv.join();
+
+        const steady_resp = try requestHttp1(
+            io,
+            steady_listener.bound_addr,
+            .{
+                .read_timeout_ms = 80,
+                .total_timeout_ms = 0,
+                .enforce_ssrf = false,
+            },
+            &wire_scratch,
+            &resp_buf,
+        );
+        try std.testing.expectEqual(@as(u16, 200), steady_resp.status);
+        try std.testing.expectEqualStrings("kkk", steady_resp.body);
+
+        if (comptime build_options.enable_tls) {
+            var stall_listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+            defer stall_listener.close(io);
+
+            const stall_srv = try std.Thread.spawn(.{}, struct {
+                fn run(args: SteadyArgs) void {
+                    var peer = args.listener.accept(args.io) catch return;
+                    defer peer.close(args.io);
+                    args.io.sleep(std.Io.Duration.fromMilliseconds(140), .awake) catch return;
+                }
+            }.run, .{SteadyArgs{ .io = io, .listener = &stall_listener }});
+            defer stall_srv.join();
+
+            try std.testing.expectError(
+                error.ReadTimeout,
+                requestTls13(
+                    io,
+                    stall_listener.bound_addr,
+                    .{
+                        .verify_peer = false,
+                        .request = .{
+                            .read_timeout_ms = 0,
+                            .total_timeout_ms = 55,
+                            .enforce_ssrf = false,
+                        },
+                    },
+                    &wire_scratch,
+                    &resp_buf,
+                ),
+            );
+        }
     }
 }
