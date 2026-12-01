@@ -367,8 +367,22 @@ pub fn formatSecurityHeaders(config: SecurityHeadersConfig, out: []u8) error{NoS
     return out[0..pos];
 }
 
+pub const RateLimitDecision = struct {
+    allowed: bool,
+    retry_after_sec: u32 = 0,
+    table_full: bool = false,
+};
+
+/// Formats an HTTP `Retry-After` response header line for a 429 response with zero heap allocation.
+pub fn formatRetryAfterHeader(retry_after_sec: u32, out: []u8) error{NoSpaceLeft}![]const u8 {
+    return std.fmt.bufPrint(out, "Retry-After: {d}\r\n", .{@max(@as(u32, 1), retry_after_sec)});
+}
+
 /// Fixed-capacity per-key token-bucket rate limiter with zero heap allocations.
-/// Uses integer millitokens (1 token = 1000 units) for deterministic refill math.
+/// Uses integer nanotokens (1 token = 1_000_000_000 units) for exact, lossless
+/// deterministic refill math with zero sub-millisecond truncation.
+/// Reclaims fully-refilled idle buckets before failing closed when all slots hold
+/// actively throttled keys, and computes integer `Retry-After` seconds for 429 responses.
 pub fn TokenBucketTable(comptime capacity_max: u32) type {
     comptime {
         assert(capacity_max > 0);
@@ -377,36 +391,65 @@ pub fn TokenBucketTable(comptime capacity_max: u32) type {
 
     return struct {
         const Self = @This();
-        const scale: u64 = 1000;
+        const scale: u128 = 1_000_000_000;
 
         pub const Entry = struct {
             key_hash: u64 = 0,
-            millitokens: u64 = 0,
+            nanotokens: u128 = 0,
             last_ns: i64 = 0,
             occupied: bool = false,
         };
 
         burst_tokens: u32,
         refill_per_sec: u32,
+        seed: u64 = 0,
         entries: [capacity_max]Entry = @splat(.{}),
 
         pub fn init(burst_tokens: u32, refill_per_sec: u32) Self {
+            return initWithSeed(burst_tokens, refill_per_sec, 0);
+        }
+
+        pub fn initWithSeed(burst_tokens: u32, refill_per_sec: u32, seed: u64) Self {
             assert(burst_tokens > 0);
             assert(refill_per_sec > 0);
             return .{
                 .burst_tokens = burst_tokens,
                 .refill_per_sec = refill_per_sec,
+                .seed = seed,
             };
         }
 
-        pub fn allow(self: *Self, key_hash: u64, now_ns: i64) bool {
+        fn refilledNanotokens(self: *const Self, entry: Entry, now_ns: i64, max_nano: u128) u128 {
+            if (now_ns <= entry.last_ns) return entry.nanotokens;
+            const elapsed_ns: u128 = @intCast(now_ns - entry.last_ns);
+            const added: u128 = elapsed_ns *| @as(u128, self.refill_per_sec);
+            return @min(max_nano, entry.nanotokens +| added);
+        }
+
+        fn retryAfterSecForDeficit(self: *const Self, deficit_nano: u128) u32 {
+            if (deficit_nano == 0) return 0;
+            const denom: u128 = @as(u128, self.refill_per_sec) * scale;
+            const sec: u128 = (deficit_nano +| (denom - 1)) / denom;
+            return @intCast(@min(@max(@as(u128, 1), sec), std.math.maxInt(u32)));
+        }
+
+        pub fn activeCount(self: *const Self) u32 {
+            var count: u32 = 0;
+            for (self.entries) |entry| {
+                if (entry.occupied) count += 1;
+            }
+            return count;
+        }
+
+        pub fn check(self: *Self, key_hash: u64, now_ns: i64) RateLimitDecision {
             assert(now_ns >= 0);
-            const max_milli: u64 = @as(u64, self.burst_tokens) * scale;
+            const max_nano: u128 = @as(u128, self.burst_tokens) * scale;
 
             var slot_idx: ?usize = null;
             var free_idx: ?usize = null;
-            var oldest_idx: usize = 0;
-            var oldest_ns: i64 = std.math.maxInt(i64);
+            var reclaim_idx: ?usize = null;
+            var reclaim_oldest_ns: i64 = std.math.maxInt(i64);
+            var min_reclaim_deficit: u128 = std.math.maxInt(u128);
 
             for (self.entries, 0..) |entry, idx| {
                 if (entry.occupied) {
@@ -414,9 +457,15 @@ pub fn TokenBucketTable(comptime capacity_max: u32) type {
                         slot_idx = idx;
                         break;
                     }
-                    if (entry.last_ns < oldest_ns) {
-                        oldest_ns = entry.last_ns;
-                        oldest_idx = idx;
+                    const refilled = self.refilledNanotokens(entry, now_ns, max_nano);
+                    if (refilled >= max_nano) {
+                        if (reclaim_idx == null or entry.last_ns < reclaim_oldest_ns) {
+                            reclaim_oldest_ns = entry.last_ns;
+                            reclaim_idx = idx;
+                        }
+                    } else {
+                        const deficit = max_nano - refilled;
+                        if (deficit < min_reclaim_deficit) min_reclaim_deficit = deficit;
                     }
                 } else if (free_idx == null) {
                     free_idx = idx;
@@ -426,25 +475,40 @@ pub fn TokenBucketTable(comptime capacity_max: u32) type {
             if (slot_idx) |idx| {
                 var e = &self.entries[idx];
                 if (now_ns > e.last_ns) {
-                    const elapsed_ns: u64 = @intCast(now_ns - e.last_ns);
-                    // millitokens added = elapsed_ns * refill_per_sec / 1_000_000
-                    const added: u64 = (elapsed_ns * @as(u64, self.refill_per_sec)) / 1_000_000;
-                    e.millitokens = @min(max_milli, e.millitokens + added);
+                    e.nanotokens = self.refilledNanotokens(e.*, now_ns, max_nano);
                     e.last_ns = now_ns;
                 }
-                if (e.millitokens < scale) return false;
-                e.millitokens -= scale;
-                return true;
+                if (e.nanotokens < scale) {
+                    return .{
+                        .allowed = false,
+                        .retry_after_sec = self.retryAfterSecForDeficit(scale - e.nanotokens),
+                        .table_full = false,
+                    };
+                }
+                e.nanotokens -= scale;
+                return .{ .allowed = true };
             }
 
-            const target_idx = free_idx orelse oldest_idx;
+            const target_idx = free_idx orelse reclaim_idx orelse return .{
+                .allowed = false,
+                .retry_after_sec = self.retryAfterSecForDeficit(min_reclaim_deficit),
+                .table_full = true,
+            };
             self.entries[target_idx] = .{
                 .key_hash = key_hash,
-                .millitokens = max_milli - scale,
+                .nanotokens = max_nano - scale,
                 .last_ns = now_ns,
                 .occupied = true,
             };
-            return true;
+            return .{ .allowed = true };
+        }
+
+        pub fn checkKey(self: *Self, key: []const u8, now_ns: i64) RateLimitDecision {
+            return self.check(std.hash.Wyhash.hash(self.seed, key), now_ns);
+        }
+
+        pub fn allow(self: *Self, key_hash: u64, now_ns: i64) bool {
+            return self.check(key_hash, now_ns).allowed;
         }
     };
 }
@@ -592,4 +656,57 @@ test "compressGzip produces valid RFC 1952 gzip payload that round-trips" {
     var plain_buf: [1024]u8 = undefined;
     const n = try decomp.reader.readSliceShort(&plain_buf);
     try std.testing.expectEqualStrings(payload, plain_buf[0..n]);
+}
+
+test "TokenBucketTable fails closed when full, reclaims refilled buckets, and computes Retry-After" {
+    var rl = TokenBucketTable(2).init(1, 1); // burst 1, refill 1/sec, capacity 2
+
+    // Fill both slots with active throttled keys.
+    const d1 = rl.checkKey("198.51.100.1", 0);
+    const d2 = rl.checkKey("198.51.100.2", 0);
+    try std.testing.expect(d1.allowed);
+    try std.testing.expect(d2.allowed);
+    try std.testing.expectEqual(@as(u32, 2), rl.activeCount());
+
+    // Both keys are depleted at t=0.5s; Retry-After is 1s.
+    const denied_existing = rl.checkKey("198.51.100.1", 500_000_000);
+    try std.testing.expect(!denied_existing.allowed);
+    try std.testing.expect(!denied_existing.table_full);
+    try std.testing.expectEqual(@as(u32, 1), denied_existing.retry_after_sec);
+
+    // Third key at t=0.5s must fail closed (neither active key may be evicted).
+    const denied_full = rl.checkKey("198.51.100.3", 500_000_000);
+    try std.testing.expect(!denied_full.allowed);
+    try std.testing.expect(denied_full.table_full);
+    try std.testing.expectEqual(@as(u32, 1), denied_full.retry_after_sec);
+
+    var hdr_buf: [64]u8 = undefined;
+    const hdr = try formatRetryAfterHeader(denied_full.retry_after_sec, &hdr_buf);
+    try std.testing.expectEqualStrings("Retry-After: 1\r\n", hdr);
+
+    // At t=1.0s, both buckets have fully refilled to burst=1, so a new key reclaims an idle slot.
+    const reclaimed = rl.checkKey("198.51.100.3", 1_000_000_000);
+    try std.testing.expect(reclaimed.allowed);
+    try std.testing.expect(!reclaimed.table_full);
+
+    // Sub-millisecond retries must never lose fractional refill progress.
+    var sub_ms = TokenBucketTable(2).initWithSeed(1, 1, 0x9e37_79b9_7f4a_7c15);
+    try std.testing.expect(sub_ms.checkKey("client-a", 0).allowed);
+    var t: i64 = 500_000; // 0.5 ms steps
+    while (t < 1_000_000_000) : (t += 500_000) {
+        try std.testing.expect(!sub_ms.checkKey("client-a", t).allowed);
+    }
+    try std.testing.expect(sub_ms.checkKey("client-a", 1_000_000_000).allowed);
+
+    // Table-full Retry-After reflects actual seconds until a slot can be reclaimed.
+    var bursty = TokenBucketTable(1).initWithSeed(5, 1, 0x1234);
+    for (0..5) |_| try std.testing.expect(bursty.checkKey("heavy", 0).allowed);
+    const full_dec = bursty.checkKey("other", 0);
+    try std.testing.expect(!full_dec.allowed);
+    try std.testing.expect(full_dec.table_full);
+    try std.testing.expectEqual(@as(u32, 5), full_dec.retry_after_sec);
+
+    // Very large elapsed time (100 days) refills cleanly without overflow.
+    const far_future: i64 = 100 * 86_400 * @as(i64, 1_000_000_000);
+    try std.testing.expect(rl.checkKey("198.51.100.3", far_future).allowed);
 }
