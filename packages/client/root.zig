@@ -4,8 +4,8 @@
 //! - Happy Eyeballs v2 (RFC 8305) IPv6/IPv4 address interleaver
 //! - Fixed-capacity per-host connection pool & circuit breaker state machine
 //! - Pluggable `Transport` vtable (deterministic in-memory / `SimNet` testing)
-//! - Bounded TCP (`requestHttp1`, `readResponseHead`) and TLS 1.3 (`requestTls13`,
-//!   `readTlsResponseHead`) HTTP/1.1 client drivers with automatic `secureZero`
+//! - Bounded TCP (`requestHttp1`, `readResponseHead`) and TLS 1.3 (`requestTls13`)
+//!   HTTP/1.1 client drivers with automatic `secureZero`
 //!   wiping of outbound credential headers (`Authorization`, `Cookie`), `ChunkedDecoder`
 //!   and `Content-Length` body framing, SPKI SHA-256 pinning, and mTLS revocation checks.
 
@@ -372,9 +372,6 @@ pub fn readResponseHeadOnTransport(
             error.Incomplete => continue,
             else => return err,
         };
-        if (parsed.content_length) |cl| {
-            if (cl > opts.max_body_bytes) return error.PayloadTooLarge;
-        }
         return .{
             .status = parsed.status,
             .parsed = parsed,
@@ -414,12 +411,16 @@ pub fn executeOnTransport(
         var raw_chunk_scratch: [4096]u8 = undefined;
         var decoded_len: usize = 0;
 
-        // First feed any initial chunked bytes already in `resp_buf[body_offset..total]`.
-        if (total > body_offset) {
-            const init_len = total - body_offset;
-            if (init_len > raw_chunk_scratch.len) return error.PayloadTooLarge;
-            @memcpy(raw_chunk_scratch[0..init_len], resp_buf[body_offset..total]);
-            const res = try dec.feed(raw_chunk_scratch[0..init_len], resp_buf[body_offset..]);
+        // First feed any initial chunked bytes already in `resp_buf[body_offset..total]`
+        // in bounded `raw_chunk_scratch.len` slices so large single-segment responses work.
+        const init_len = total - body_offset;
+        var init_off: usize = 0;
+        while (init_off < init_len and !dec.isDone()) {
+            const n = @min(raw_chunk_scratch.len, init_len - init_off);
+            @memcpy(raw_chunk_scratch[0..n], resp_buf[body_offset + init_off .. body_offset + init_off + n]);
+            const res = try dec.feed(raw_chunk_scratch[0..n], resp_buf[body_offset + decoded_len ..]);
+            if (res.consumed == 0 and res.written == 0) return error.PayloadTooLarge;
+            init_off += res.consumed;
             decoded_len += res.written;
             if (decoded_len > opts.max_body_bytes) return error.PayloadTooLarge;
         }
@@ -458,6 +459,7 @@ pub fn executeOnTransport(
             if (n == 0) return error.Incomplete;
             total += n;
         }
+        if (total < target_total) return error.Incomplete;
         return .{
             .status = head.status,
             .parsed = head.parsed,
@@ -467,13 +469,18 @@ pub fn executeOnTransport(
 
     // Read until EOF when neither Content-Length nor chunked is present.
     var iterations: u32 = 0;
+    var saw_eof = false;
     while (iterations < 4096) : (iterations += 1) {
         if (total >= resp_buf.len) return error.PayloadTooLarge;
         const n = try transport.readFn(transport.ctx, resp_buf[total..]);
-        if (n == 0) break;
+        if (n == 0) {
+            saw_eof = true;
+            break;
+        }
         total += n;
         if (total - body_offset > opts.max_body_bytes) return error.PayloadTooLarge;
     }
+    if (!saw_eof) return error.Incomplete;
     return .{
         .status = head.status,
         .parsed = head.parsed,
@@ -556,7 +563,11 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
     fn read(ctx_raw: *anyopaque, buf: []u8) anyerror!usize {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
         const n = c.SSL_read(self.ssl, buf.ptr, @intCast(buf.len));
-        if (n <= 0) return 0;
+        if (n <= 0) {
+            const ssl_err = c.SSL_get_error(self.ssl, n);
+            if (ssl_err == c.SSL_ERROR_ZERO_RETURN) return 0;
+            return error.TlsReadFailed;
+        }
         return @intCast(n);
     }
 } else struct {};
@@ -594,10 +605,14 @@ pub fn requestTls13(
             tls_opts.cert_pem_path,
             tls_opts.key_pem_path,
         );
-        if (tls_opts.verify_peer and tls_opts.cacert_pem_path != null) {
+        if (tls_opts.verify_peer) {
+            if (tls_opts.cacert_pem_path == null and c.SSL_CTX_set_default_verify_paths(ssl_ctx) != 1) {
+                return error.TrustStoreLoadFailed;
+            }
             c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_PEER, null);
         }
     } else if (tls_opts.verify_peer) {
+        if (c.SSL_CTX_set_default_verify_paths(ssl_ctx) != 1) return error.TrustStoreLoadFailed;
         c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_PEER, null);
     }
 
@@ -609,6 +624,9 @@ pub fn requestTls13(
     defer c.SSL_free(ssl);
     if (c.SSL_set_fd(ssl, stream.handle()) != 1) return error.SslSetFdFailed;
     _ = c.SSL_set_tlsext_host_name(ssl, tls_opts.server_name.ptr);
+    if (tls_opts.verify_peer and c.SSL_set1_host(ssl, tls_opts.server_name.ptr) != 1) {
+        return error.SslSetHostFailed;
+    }
     if (c.SSL_connect(ssl) != 1) return error.TlsHandshakeFailed;
     defer _ = c.SSL_shutdown(ssl);
 
@@ -619,8 +637,8 @@ pub fn requestTls13(
             if (!(try pki.x509.verifySpkiPin(peer_cert, pin))) return error.SpkiPinMismatch;
         }
         if (tls_opts.revocations) |rev| {
-            const serial = pki.x509.extractCertSerial(peer_cert);
-            if (serial > 0 and rev.isRevoked(serial)) return error.PeerCertificateRevoked;
+            const serial = try pki.x509.extractCertSerial(peer_cert);
+            if (rev.isRevoked(serial)) return error.PeerCertificateRevoked;
         }
     }
 

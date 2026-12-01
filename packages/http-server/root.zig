@@ -131,6 +131,11 @@ pub const Response = struct {
         if (!isCleanHeaderToken(name) or !isCleanHeaderValue(value)) {
             return false;
         }
+        if (std.ascii.eqlIgnoreCase(name, "Content-Length") or
+            std.ascii.eqlIgnoreCase(name, "Transfer-Encoding"))
+        {
+            return false;
+        }
         if (self.header_count >= response_headers_max) return false;
         self.headers[self.header_count] = .{ .name = name, .value = value };
         self.header_count += 1;
