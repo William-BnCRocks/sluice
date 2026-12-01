@@ -1,13 +1,4 @@
-//! stream_pump: Single-threaded, pull-based, transport-agnostic event pump
-//! (`StreamPump(comptime ByteFilter, max_conns, max_events)`).
-//!
-//! Owns the fixed connection slab, zero-socket `SimNet` replay, live
-//! non-blocking POSIX `poll()` loop, HTTP/1.1 strict RFC 9112 parsing + `413`
-//! body caps, RFC 6455 WebSocket (`ws://` or `wss://`), Server-Sent Events
-//! (SSE), non-blocking streaming `BodySource`, per-slot slowloris deadlines,
-//! and `secureZero` wiping — with ZERO C dependencies when instantiated with
-//! `PassThroughFilter` (`HttpPump`), and full TLS 1.3 + optional ALPN HTTP/2
-//! when instantiated with `Tls13BioFilter` (`TlsPump`).
+//! stream_pump: Single-threaded, pull-based, transport-agnostic event pump (`StreamPump`) supporting `SimNet` replay and live non-blocking `poll()`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -743,6 +734,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         }
                         if (reset_any) {
                             self.flushH2Tx(slot);
+                            if (!slot.active) continue;
                         }
                     }
                 }
@@ -984,6 +976,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 },
             }
 
+            std.crypto.secureZero(u8, &slot.req_buf);
+            slot.req_len = 0;
+            slot.expected_req_len = null;
             slot.request_dispatched = false;
             self.pumpBodyStream(slot);
             self.drainFilterIntoTx(slot);
@@ -994,6 +989,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const slot = &self.slots[idx];
             if (!slot.handshake_done) return error.HandshakeIncomplete;
 
+            std.crypto.secureZero(u8, &slot.req_buf);
+            slot.req_len = 0;
+            slot.expected_req_len = null;
             slot.request_dispatched = false;
             slot.filter.writePlain(wire_bytes);
             slot.filter.shutdown();
@@ -1320,9 +1318,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         fn sendImmediateError(self: *Self, slot: *ConnSlot, wire: []const u8, reason: CloseReason) void {
+            std.crypto.secureZero(u8, &slot.req_buf);
+            slot.req_len = 0;
+            slot.expected_req_len = null;
+            slot.request_dispatched = false;
             slot.filter.writePlain(wire);
             slot.filter.shutdown();
-            slot.request_dispatched = true;
             slot.close_after_flush = true;
             slot.close_reason = reason;
             self.drainFilterIntoTx(slot);
@@ -1679,7 +1680,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 } else if (slot.mode == .websocket) {
                     self.stepSlotWebSocket(slot, now_ns);
                     if (!slot.active) return;
-                } else if (slot.mode == .http1 and !slot.request_dispatched) {
+                } else if (slot.mode == .http1 and !slot.request_dispatched and !slot.close_after_flush) {
                     var reads: u32 = 0;
                     while (reads < 16 and slot.req_len < slot.req_buf.len) : (reads += 1) {
                         switch (slot.filter.readPlain(slot.req_buf[slot.req_len..])) {
@@ -1918,4 +1919,37 @@ test "HttpPump (StreamPump(PassThroughFilter)) serves HTTP/1.1, ws:// echo, and 
     }
     const n3 = pump.drainRaw(c2, &out);
     try std.testing.expect(std.mem.indexOf(u8, out[0..n3], "ws-plain-ok") != null);
+
+    // 3. Immediate 413 error releases slot as soon as output drains and ignores trailing bytes.
+    const c3 = try pump.openConn(40);
+    _ = try pump.feedRaw(c3, "POST /hi HTTP/1.1\r\nHost: local\r\nContent-Length: 99999999\r\n\r\n", 45);
+    const n4 = pump.drainRaw(c3, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out[0..n4], "413 Payload Too Large") != null);
+    var saw_413_close = false;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .closed and ev.closed.conn_id == c3 and ev.closed.reason == .payload_too_large) {
+            saw_413_close = true;
+        }
+    }
+    try std.testing.expect(saw_413_close);
+
+    // 4. Trailing bytes arriving after respond() before drainRaw() do not re-dispatch the completed request.
+    const c4 = try pump.openConn(50);
+    _ = try pump.feedRaw(c4, "GET /hi HTTP/1.1\r\nHost: local\r\n\r\n", 55);
+    var dispatch_count: usize = 0;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .http_request and ev.http_request.conn_id == c4) {
+            dispatch_count += 1;
+            try pump.dispatchApp(PlainApp, &app, null, ev.http_request, &scratch);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), dispatch_count);
+    _ = try pump.feedRaw(c4, "GET /hi HTTP/1.1\r\nHost: local\r\n\r\n", 60);
+    while (pump.pollEvent()) |ev| {
+        if (ev == .http_request and ev.http_request.conn_id == c4) {
+            dispatch_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), dispatch_count);
+    _ = pump.drainRaw(c4, &out);
 }

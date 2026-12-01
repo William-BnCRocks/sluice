@@ -1,6 +1,6 @@
 //! telemetry: Pure-Zig W3C traceparent parser/formatter, bounded span ring
 //! buffer with drop-on-full backpressure, fixed-bucket latency histogram,
-//! lock-free atomic latency histogram, Prometheus text exposition formatter
+//! lock-protected atomic latency histogram, Prometheus text exposition formatter
 //! with optional custom metric lines, and OTLP/HTTP JSON span serializer.
 
 const std = @import("std");
@@ -184,7 +184,7 @@ pub const AtomicLatencyHistogram = struct {
         defer self.releaseLock();
 
         _ = self.total_count.fetchAdd(1, .monotonic);
-        _ = self.sum_ns.fetchAdd(duration_ns, .monotonic);
+        self.sum_ns.store(self.sum_ns.load(.monotonic) +| duration_ns, .monotonic);
 
         for (LatencyHistogram.bucket_bounds_ns, 0..) |bound, idx| {
             if (duration_ns <= bound) {
@@ -351,8 +351,13 @@ pub fn formatPrometheusWithMetrics(
             if (!isCleanMetricLabels(lbls)) return error.InvalidMetric;
         }
         for (extra_metrics[0..i]) |prev| {
-            if (std.mem.eql(u8, prev.name, m.name) and prev.kind != m.kind) {
-                return error.InvalidMetric;
+            if (std.mem.eql(u8, prev.name, m.name)) {
+                if (prev.kind != m.kind) return error.InvalidMetric;
+                const same_labels = if (prev.labels) |pl|
+                    (if (m.labels) |ml| std.mem.eql(u8, pl, ml) else false)
+                else
+                    (m.labels == null);
+                if (same_labels) return error.InvalidMetric;
             }
         }
     }
@@ -572,4 +577,20 @@ test "AtomicLatencyHistogram and formatPrometheusWithMetrics validate label gram
         .{ .name = "sluice_spans_dropped_total", .kind = .counter, .value = 1 },
     };
     try std.testing.expectError(error.InvalidMetric, formatPrometheusWithMetrics(&snap, 0, &bad_builtin, &prom_buf));
+
+    // Duplicate sample with identical name and null/matching labels -> InvalidMetric
+    const dup_null = [_]MetricLine{
+        .{ .name = "app_up", .kind = .gauge, .value = 1 },
+        .{ .name = "app_up", .kind = .gauge, .value = 1 },
+    };
+    try std.testing.expectError(error.InvalidMetric, formatPrometheusWithMetrics(&snap, 0, &dup_null, &prom_buf));
+    const dup_lbl = [_]MetricLine{
+        .{ .name = "app_up", .kind = .gauge, .labels = "env=\"prod\"", .value = 1 },
+        .{ .name = "app_up", .kind = .gauge, .labels = "env=\"prod\"", .value = 2 },
+    };
+    try std.testing.expectError(error.InvalidMetric, formatPrometheusWithMetrics(&snap, 0, &dup_lbl, &prom_buf));
+
+    // Saturating sum_ns under lock does not wrap on u64 overflow
+    atomic_hist.record(std.math.maxInt(u64));
+    try std.testing.expectEqual(std.math.maxInt(u64), atomic_hist.snapshot().sum_ns);
 }

@@ -1,13 +1,4 @@
-//! client: Hardened zero-heap outbound TCP/UDP/HTTP/1.1 & TLS 1.3 client:
-//! - Post-DNS SSRF IP filter (`SsrfPolicy`: blocks loopback, RFC 1918, link-local,
-//!   cloud metadata `169.254.169.254`, ULA, and IPv4-mapped IPv6 unless opted in)
-//! - Happy Eyeballs v2 (RFC 8305) IPv6/IPv4 address interleaver
-//! - Fixed-capacity per-host connection pool & circuit breaker state machine
-//! - Pluggable `Transport` vtable (deterministic in-memory / `SimNet` testing)
-//! - Bounded TCP (`requestHttp1`, `readResponseHead`) and TLS 1.3 (`requestTls13`)
-//!   HTTP/1.1 client drivers with automatic `secureZero`
-//!   wiping of outbound credential headers (`Authorization`, `Cookie`), `ChunkedDecoder`
-//!   and `Content-Length` body framing, SPKI SHA-256 pinning, and mTLS revocation checks.
+//! client: Zero-heap outbound TCP/UDP/HTTP/1.1 & TLS 1.3 client with SSRF filtering, Happy Eyeballs v2, connection pooling, and circuit breaking.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -584,6 +575,9 @@ pub fn requestTls13(
     resp_buf: []u8,
 ) !ClientResponse {
     if (!build_options.enable_tls) return error.TlsCoresDisabled;
+    if (tls_opts.server_name.len == 0 or std.mem.indexOfScalar(u8, tls_opts.server_name, 0) != null) {
+        return error.SslSetHostFailed;
+    }
     if (tls_opts.request.enforce_ssrf and
         isSsrfBlockedWithPolicy(.{ .v4 = addr.ip_v4 }, tls_opts.request.ssrf_policy))
     {
@@ -814,4 +808,17 @@ test "requestHttp1 enforces SsrfPolicy before connect and completes live loopbac
     );
     try std.testing.expectEqual(@as(u16, 200), resp.status);
     try std.testing.expectEqualStrings("client-ok", resp.body);
+
+    if (comptime build_options.enable_tls) {
+        try std.testing.expectError(error.SslSetHostFailed, requestTls13(
+            io,
+            listener.bound_addr,
+            .{
+                .server_name = "",
+                .request = .{ .ssrf_policy = .{ .allow_loopback = true } },
+            },
+            &wire_scratch,
+            &resp_buf,
+        ));
+    }
 }
