@@ -8,6 +8,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 pub const exact_routes_max: u32 = 256;
+comptime {
+    assert(exact_routes_max <= std.math.maxInt(u16));
+}
 pub const host_bytes_max: usize = 253;
 pub const path_bytes_max: usize = 128;
 pub const upstream_host_bytes_max: usize = 128;
@@ -444,19 +447,67 @@ pub const IngressSnapshot = struct {
     }
 };
 
+pub const default_upstream_drain_grace_ns: i64 = 5 * std.time.ns_per_s;
+pub const default_listener_drain_grace_ms: u32 = 5_000;
+pub const listener_drain_grace_ms_min: u32 = 100;
+pub const listener_drain_grace_ms_max: u32 = 300_000;
+pub const upstream_drains_max: u32 = 64;
+
+/// Drain status returned by `drainUpstream` and `pollListenerDrain`.
+pub const DrainOutcome = union(enum) {
+    proved_zero,
+    remaining: u32,
+};
+
+pub const UpstreamDrainEntry = struct {
+    upstream_host: BoundedBytes(upstream_host_bytes_max) = .{},
+    upstream_port: u16 = 0,
+    deadline_ns: i64 = 0,
+    aborted: bool = false,
+    active: bool = false,
+};
+
 /// Generation-pinned handle acquired by a connection for its lifetime.
 pub const SnapshotHandle = struct {
     slot: u1,
+    is_route_pin: bool = false,
+    generation: u64 = 0,
+    slot_abort_epoch: u32 = 0,
     snapshot: *const IngressSnapshot,
 };
 
+/// Route- and generation-pinned handle acquired by an active downstream/upstream exchange.
+/// Tracks both the snapshot generation pin and the route's in-flight count so per-upstream
+/// draining (`drainUpstream`) and mid-flight snapshot swaps work without a separate drain table.
+pub const RoutePin = struct {
+    handle: SnapshotHandle,
+    route_index: u16,
+    is_wildcard: bool,
+    route_abort_epoch: u32,
+    route: *const IngressRoute,
+};
+
+fn routeMatchesUpstream(route: *const IngressRoute, clean_host: []const u8, port: u16) bool {
+    if (route.upstream_port != port) return false;
+    return std.ascii.eqlIgnoreCase(route.upstream_host.slice(), clean_host);
+}
+
 /// Single-thread-owned, double-buffered, refcounted store for atomic zero-downtime
 /// `IngressSnapshot` swaps on the event-loop thread. In-flight connections hold a
-/// `SnapshotHandle` on their generation while new connections immediately see the
-/// newly applied generation.
+/// `SnapshotHandle` or `RoutePin` on their generation while new connections immediately
+/// see the newly applied generation.
 pub const SnapshotStore = struct {
     slots: [2]IngressSnapshot = .{ .{}, .{} },
     refcounts: [2]u32 = .{ 0, 0 },
+    slot_abort_epochs: [2]u32 = .{ 0, 0 },
+    route_in_flight: [2][exact_routes_max]u32 = .{ @splat(0), @splat(0) },
+    route_abort_epochs: [2][exact_routes_max]u32 = .{ @splat(0), @splat(0) },
+    wildcard_in_flight: [2]u32 = .{ 0, 0 },
+    wildcard_abort_epochs: [2]u32 = .{ 0, 0 },
+    upstream_drains: [upstream_drains_max]UpstreamDrainEntry = @splat(.{}),
+    listener_drain_grace_ms: u32 = default_listener_drain_grace_ms,
+    listener_draining: bool = false,
+    listener_drain_deadline_ns: i64 = 0,
     active_slot: u1 = 0,
     generation: u64 = 0,
 
@@ -464,8 +515,24 @@ pub const SnapshotStore = struct {
         self.slots[0].clear();
         self.slots[1].clear();
         self.refcounts = .{ 0, 0 };
+        self.slot_abort_epochs = .{ 0, 0 };
+        self.route_in_flight = .{ @splat(0), @splat(0) };
+        self.route_abort_epochs = .{ @splat(0), @splat(0) };
+        self.wildcard_in_flight = .{ 0, 0 };
+        self.wildcard_abort_epochs = .{ 0, 0 };
+        self.upstream_drains = @splat(.{});
+        self.listener_drain_grace_ms = default_listener_drain_grace_ms;
+        self.listener_draining = false;
+        self.listener_drain_deadline_ns = 0;
         self.active_slot = 0;
         self.generation = 0;
+    }
+
+    pub fn setListenerDrainGraceMs(self: *SnapshotStore, grace_ms: u32) error{InvalidTimeout}!void {
+        if (grace_ms < listener_drain_grace_ms_min or grace_ms > listener_drain_grace_ms_max) {
+            return error.InvalidTimeout;
+        }
+        self.listener_drain_grace_ms = grace_ms;
     }
 
     pub fn active(self: *const SnapshotStore) *const IngressSnapshot {
@@ -476,20 +543,278 @@ pub const SnapshotStore = struct {
         return self.generation;
     }
 
+    pub fn totalInFlight(self: *const SnapshotStore) u32 {
+        return self.refcounts[0] + self.refcounts[1];
+    }
+
     /// Acquires a pinned reference to the current active snapshot generation.
     pub fn acquire(self: *SnapshotStore) SnapshotHandle {
         const s = self.active_slot;
         self.refcounts[s] += 1;
         return .{
             .slot = s,
+            .generation = self.slots[s].generation,
+            .slot_abort_epoch = self.slot_abort_epochs[s],
             .snapshot = &self.slots[s],
         };
     }
 
-    /// Releases a previously acquired `SnapshotHandle`.
+    /// Returns `true` if `handle` still refers to a live, non-aborted snapshot slot.
+    pub fn isHandleValid(self: *const SnapshotStore, handle: SnapshotHandle) bool {
+        const s = handle.slot;
+        return handle.slot_abort_epoch == self.slot_abort_epochs[s] and
+            handle.generation == self.slots[s].generation;
+    }
+
+    /// Releases a previously acquired `SnapshotHandle`. Safe no-op if the slot was
+    /// already forcibly aborted upon listener drain deadline expiry.
     pub fn release(self: *SnapshotStore, handle: SnapshotHandle) void {
-        assert(self.refcounts[handle.slot] > 0);
-        self.refcounts[handle.slot] -= 1;
+        assert(!handle.is_route_pin);
+        if (!self.isHandleValid(handle)) return;
+        const s = handle.slot;
+        assert(self.refcounts[s] > 0);
+        self.refcounts[s] -= 1;
+    }
+
+    fn pinMatchedRoute(self: *SnapshotStore, route: *const IngressRoute) RoutePin {
+        const s = self.active_slot;
+        const snap = &self.slots[s];
+        var h = self.acquire();
+        h.is_route_pin = true;
+        if (route == &snap.wildcard_route) {
+            self.wildcard_in_flight[s] += 1;
+            return .{
+                .handle = h,
+                .route_index = 0,
+                .is_wildcard = true,
+                .route_abort_epoch = self.wildcard_abort_epochs[s],
+                .route = route,
+            };
+        }
+        const base_ptr = @intFromPtr(&snap.exact_routes[0]);
+        const route_ptr = @intFromPtr(route);
+        assert(route_ptr >= base_ptr);
+        const idx: usize = (route_ptr - base_ptr) / @sizeOf(IngressRoute);
+        assert(idx < snap.exact_count);
+        self.route_in_flight[s][idx] += 1;
+        return .{
+            .handle = h,
+            .route_index = @intCast(idx),
+            .is_wildcard = false,
+            .route_abort_epoch = self.route_abort_epochs[s][idx],
+            .route = route,
+        };
+    }
+
+    /// Matches `(raw_host, raw_path)` on the active snapshot and pins both the generation
+    /// and the route's upstream in-flight counter. Returns `null` if no route matches,
+    /// the listener is draining, or the target upstream is currently draining.
+    pub fn acquireRouteHttp(self: *SnapshotStore, raw_host: []const u8, raw_path: []const u8) ?RoutePin {
+        if (self.listener_draining) return null;
+        const route = self.active().matchHttp(raw_host, raw_path) orelse return null;
+        if (self.isUpstreamDraining(route.upstream_host.slice(), route.upstream_port)) return null;
+        return self.pinMatchedRoute(route);
+    }
+
+    /// Matches `raw_sni_host` on the active snapshot and pins both the generation
+    /// and the route's upstream in-flight counter. Returns `null` if no route matches,
+    /// the listener is draining, or the target upstream is currently draining.
+    pub fn acquireRouteSni(self: *SnapshotStore, raw_sni_host: []const u8) ?RoutePin {
+        if (self.listener_draining) return null;
+        const route = self.active().matchSni(raw_sni_host) orelse return null;
+        if (self.isUpstreamDraining(route.upstream_host.slice(), route.upstream_port)) return null;
+        return self.pinMatchedRoute(route);
+    }
+
+    /// Returns `true` if `pin` is still active (not forcibly aborted by an expired
+    /// per-upstream or listener drain grace period).
+    pub fn isPinValid(self: *const SnapshotStore, pin: RoutePin) bool {
+        assert(pin.handle.is_route_pin);
+        assert(pin.is_wildcard or pin.route_index < exact_routes_max);
+        if (!self.isHandleValid(pin.handle)) return false;
+        const s = pin.handle.slot;
+        const cur_epoch = if (pin.is_wildcard)
+            self.wildcard_abort_epochs[s]
+        else
+            self.route_abort_epochs[s][pin.route_index];
+        return pin.route_abort_epoch == cur_epoch;
+    }
+
+    /// Releases a `RoutePin`. Safe no-op if the pin was already forcibly aborted
+    /// when a per-upstream or listener drain grace period expired.
+    pub fn releaseRoute(self: *SnapshotStore, pin: RoutePin) void {
+        if (!self.isPinValid(pin)) return;
+        const s = pin.handle.slot;
+        if (pin.is_wildcard) {
+            assert(self.wildcard_in_flight[s] > 0);
+            self.wildcard_in_flight[s] -= 1;
+        } else {
+            assert(self.route_in_flight[s][pin.route_index] > 0);
+            self.route_in_flight[s][pin.route_index] -= 1;
+        }
+        assert(self.refcounts[s] > 0);
+        self.refcounts[s] -= 1;
+    }
+
+    /// Sums in-flight route pins targeting `(upstream_host, upstream_port)` across both
+    /// active and previous snapshot generations.
+    pub fn countUpstreamInFlight(self: *const SnapshotStore, upstream_host: []const u8, upstream_port: u16) u32 {
+        const clean_host = extractHostWithoutPort(upstream_host);
+        if (clean_host.len == 0 or upstream_port == 0) return 0;
+        var total: u32 = 0;
+        for (0..2) |s| {
+            const snap = &self.slots[s];
+            var idx: u32 = 0;
+            while (idx < snap.exact_count) : (idx += 1) {
+                if (routeMatchesUpstream(&snap.exact_routes[idx], clean_host, upstream_port)) {
+                    total += self.route_in_flight[s][idx];
+                }
+            }
+            if (snap.has_wildcard and routeMatchesUpstream(&snap.wildcard_route, clean_host, upstream_port)) {
+                total += self.wildcard_in_flight[s];
+            }
+        }
+        return total;
+    }
+
+    fn findUpstreamDrainMut(self: *SnapshotStore, clean_host: []const u8, port: u16) ?*UpstreamDrainEntry {
+        for (&self.upstream_drains) |*entry| {
+            if (entry.active and entry.upstream_port == port and
+                std.ascii.eqlIgnoreCase(entry.upstream_host.slice(), clean_host))
+            {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    pub fn isUpstreamDraining(self: *const SnapshotStore, upstream_host: []const u8, upstream_port: u16) bool {
+        const clean_host = extractHostWithoutPort(upstream_host);
+        for (self.upstream_drains) |entry| {
+            if (entry.active and entry.upstream_port == upstream_port and
+                std.ascii.eqlIgnoreCase(entry.upstream_host.slice(), clean_host))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn abortUpstreamInFlight(self: *SnapshotStore, clean_host: []const u8, upstream_port: u16) void {
+        for (0..2) |s| {
+            const snap = &self.slots[s];
+            var idx: u32 = 0;
+            while (idx < snap.exact_count) : (idx += 1) {
+                if (routeMatchesUpstream(&snap.exact_routes[idx], clean_host, upstream_port)) {
+                    const n = self.route_in_flight[s][idx];
+                    if (n > 0) {
+                        self.route_in_flight[s][idx] = 0;
+                        self.route_abort_epochs[s][idx] +%= 1;
+                        assert(self.refcounts[s] >= n);
+                        self.refcounts[s] -= n;
+                    }
+                }
+            }
+            if (snap.has_wildcard and routeMatchesUpstream(&snap.wildcard_route, clean_host, upstream_port)) {
+                const n = self.wildcard_in_flight[s];
+                if (n > 0) {
+                    self.wildcard_in_flight[s] = 0;
+                    self.wildcard_abort_epochs[s] +%= 1;
+                    assert(self.refcounts[s] >= n);
+                    self.refcounts[s] -= n;
+                }
+            }
+        }
+    }
+
+    /// Initiates or polls a per-upstream drain with a grace period (`grace_ns <= 0` uses
+    /// the 5-second default `default_upstream_drain_grace_ns`). While draining, new route
+    /// pins to this upstream are refused. Once `now_ns >= deadline_ns`, any remaining
+    /// in-flight pins on this upstream are forcibly aborted and `.proved_zero` is returned.
+    pub fn drainUpstream(
+        self: *SnapshotStore,
+        upstream_host: []const u8,
+        upstream_port: u16,
+        now_ns: i64,
+        grace_ns: i64,
+    ) error{ DrainTableFull, InputTooLong, InvalidUpstream }!DrainOutcome {
+        assert(now_ns >= 0);
+        const clean_host = extractHostWithoutPort(upstream_host);
+        if (clean_host.len == 0 or upstream_port == 0) return error.InvalidUpstream;
+        if (clean_host.len > upstream_host_bytes_max) return error.InputTooLong;
+        const effective_grace = if (grace_ns > 0) grace_ns else default_upstream_drain_grace_ns;
+
+        var entry_ptr = self.findUpstreamDrainMut(clean_host, upstream_port);
+        if (entry_ptr == null) {
+            for (&self.upstream_drains) |*slot| {
+                if (!slot.active) {
+                    slot.* = .{
+                        .upstream_port = upstream_port,
+                        .deadline_ns = now_ns +| effective_grace,
+                        .aborted = false,
+                        .active = true,
+                    };
+                    try slot.upstream_host.setLower(clean_host);
+                    entry_ptr = slot;
+                    break;
+                }
+            }
+        }
+        const entry = entry_ptr orelse return error.DrainTableFull;
+        if (now_ns >= entry.deadline_ns) {
+            self.abortUpstreamInFlight(clean_host, upstream_port);
+            entry.aborted = true;
+            return .proved_zero;
+        }
+        const rem = self.countUpstreamInFlight(clean_host, upstream_port);
+        if (rem == 0) return .proved_zero;
+        return .{ .remaining = rem };
+    }
+
+    /// Clears the drain entry for `(upstream_host, upstream_port)` so future requests
+    /// to that upstream can be admitted again.
+    pub fn clearUpstreamDrain(self: *SnapshotStore, upstream_host: []const u8, upstream_port: u16) bool {
+        const clean_host = extractHostWithoutPort(upstream_host);
+        if (self.findUpstreamDrainMut(clean_host, upstream_port)) |entry| {
+            entry.* = .{};
+            return true;
+        }
+        return false;
+    }
+
+    /// Starts a listener-wide drain using `grace_ms` (or `self.listener_drain_grace_ms` when `null`).
+    pub fn beginListenerDrain(self: *SnapshotStore, now_ns: i64, grace_ms: ?u32) DrainOutcome {
+        assert(now_ns >= 0);
+        const ms = grace_ms orelse self.listener_drain_grace_ms;
+        if (!self.listener_draining) {
+            self.listener_draining = true;
+            self.listener_drain_deadline_ns = now_ns +| (@as(i64, ms) *| std.time.ns_per_ms);
+        }
+        return self.pollListenerDrain(now_ns);
+    }
+
+    /// Clears listener-wide draining state so new routes can be admitted again.
+    pub fn resetListenerDrain(self: *SnapshotStore) void {
+        self.listener_draining = false;
+        self.listener_drain_deadline_ns = 0;
+    }
+
+    /// Polls listener-wide drain progress; forcibly aborts any remaining pins across
+    /// both snapshot slots once `now_ns >= listener_drain_deadline_ns`.
+    pub fn pollListenerDrain(self: *SnapshotStore, now_ns: i64) DrainOutcome {
+        assert(now_ns >= 0);
+        if (self.listener_draining and now_ns >= self.listener_drain_deadline_ns) {
+            for (0..2) |s| {
+                self.refcounts[s] = 0;
+                self.slot_abort_epochs[s] +%= 1;
+                self.route_in_flight[s] = @splat(0);
+                self.wildcard_in_flight[s] = 0;
+            }
+            return .proved_zero;
+        }
+        const rem = self.totalInFlight();
+        if (rem == 0) return .proved_zero;
+        return .{ .remaining = rem };
     }
 
     pub fn inFlightOnPrevious(self: *const SnapshotStore) u32 {
@@ -513,6 +838,8 @@ pub const SnapshotStore = struct {
         const res = self.slots[inactive].buildFromSpecs(next_gen, specs, proxy_v2_mode, forwarded_policy);
         switch (res) {
             .applied => {
+                self.route_in_flight[inactive] = @splat(0);
+                self.wildcard_in_flight[inactive] = 0;
                 self.active_slot = inactive;
                 self.generation = next_gen;
                 return .{ .applied = next_gen };
@@ -632,4 +959,147 @@ test "IngressSnapshot normalizes trailing dot before wildcard validation and dup
     };
     const r_conf = snap.buildFromSpecs(3, &conflict_dot, .off, .overwrite_and_strip);
     try std.testing.expectEqual(RefuseReason.conflicting_passthrough, r_conf.refused.reason);
+}
+
+test "SnapshotStore 100-seed deterministic mid-flight snapshot-swap, per-upstream 5s grace drain, and listener drain" {
+    const alloc = std.testing.allocator;
+    const store = try alloc.create(SnapshotStore);
+    defer alloc.destroy(store);
+
+    // 1. Verify per-upstream drain (default 5s grace, then abort -> proved_zero) and post-abort release safety.
+    store.initInPlace();
+    try store.setListenerDrainGraceMs(2_500);
+    try std.testing.expectError(error.InvalidTimeout, store.setListenerDrainGraceMs(50));
+
+    const specs_v1 = [_]RouteSpec{
+        .{ .host = "a.example.com", .path_prefix = "/v1", .upstream_host = "10.10.0.1", .upstream_port = 8001 },
+        .{ .host = "b.example.com", .path_prefix = "/", .upstream_host = "10.10.0.2", .upstream_port = 8002 },
+        .{ .host = "*.wild.example.com", .path_prefix = "/", .upstream_host = "10.10.0.1", .upstream_port = 8001 },
+    };
+    try std.testing.expectEqual(@as(u64, 1), store.apply(&specs_v1, .off, .overwrite_and_strip).applied);
+
+    const pin_a1 = store.acquireRouteHttp("a.example.com", "/v1/items").?;
+    const pin_w1 = store.acquireRouteHttp("sub.wild.example.com", "/").?;
+    const pin_b1 = store.acquireRouteHttp("b.example.com", "/").?;
+    try std.testing.expectEqual(@as(u32, 2), store.countUpstreamInFlight("10.10.0.1", 8001));
+    try std.testing.expectEqual(@as(u32, 1), store.countUpstreamInFlight("10.10.0.2", 8002));
+
+    // Swap to generation 2 while 3 pins remain on generation 1.
+    const specs_v2 = [_]RouteSpec{
+        .{ .host = "a.example.com", .path_prefix = "/v1", .upstream_host = "10.10.0.1", .upstream_port = 8001 },
+        .{ .host = "b.example.com", .path_prefix = "/", .upstream_host = "10.10.0.3", .upstream_port = 8003 },
+    };
+    try std.testing.expectEqual(@as(u64, 2), store.apply(&specs_v2, .off, .overwrite_and_strip).applied);
+    const pin_a2 = store.acquireRouteHttp("a.example.com", "/v1/new").?;
+    // Upstream 10.10.0.1:8001 now has 2 pins on gen 1 + 1 pin on gen 2 = 3 in-flight total.
+    try std.testing.expectEqual(@as(u32, 3), store.countUpstreamInFlight("10.10.0.1", 8001));
+
+    // Start per-upstream drain on 10.10.0.1:8001 at t = 1_000_000 using default 5s grace (grace_ns = 0).
+    const d1 = try store.drainUpstream("10.10.0.1.", 8001, 1_000_000, 0);
+    try std.testing.expectEqual(@as(u32, 3), d1.remaining);
+    // New requests to draining upstream 10.10.0.1:8001 are refused, while 10.10.0.3:8003 remains open.
+    try std.testing.expect(store.acquireRouteHttp("a.example.com", "/v1") == null);
+    const pin_b2 = store.acquireRouteHttp("b.example.com", "/").?;
+    store.releaseRoute(pin_b2);
+
+    // One gen-1 pin finishes naturally during grace window.
+    store.releaseRoute(pin_a1);
+    const d2 = try store.drainUpstream("10.10.0.1", 8001, 2_000_000_000, 0);
+    try std.testing.expectEqual(@as(u32, 2), d2.remaining);
+    try std.testing.expect(store.isPinValid(pin_w1));
+    try std.testing.expect(store.isPinValid(pin_a2));
+
+    // At t = 1_000_000 + 5_000_000_000 (5s grace elapsed), drainUpstream aborts remaining pins on 10.10.0.1:8001 -> proved_zero.
+    const d3 = try store.drainUpstream("10.10.0.1", 8001, 5_001_000_000, 0);
+    try std.testing.expect(d3 == .proved_zero);
+    try std.testing.expectEqual(@as(u32, 0), store.countUpstreamInFlight("10.10.0.1", 8001));
+    try std.testing.expect(!store.isPinValid(pin_w1));
+    try std.testing.expect(!store.isPinValid(pin_a2));
+    // Unrelated upstream pin_b1 on gen 1 is still valid and counted!
+    try std.testing.expect(store.isPinValid(pin_b1));
+    try std.testing.expectEqual(@as(u32, 1), store.inFlightOnPrevious());
+
+    // Late releaseRoute on already-aborted pins is a safe no-op and does not corrupt pin_b1's refcount.
+    store.releaseRoute(pin_w1);
+    store.releaseRoute(pin_a2);
+    try std.testing.expectEqual(@as(u32, 1), store.inFlightOnPrevious());
+    store.releaseRoute(pin_b1);
+    try std.testing.expectEqual(@as(u32, 0), store.inFlightOnPrevious());
+    try std.testing.expect(store.clearUpstreamDrain("10.10.0.1", 8001));
+
+    // 2. 100-seed deterministic mid-flight snapshot-swap & upstream drain simulation.
+    var seed: u64 = 1;
+    while (seed <= 100) : (seed += 1) {
+        store.initInPlace();
+        var prng = std.Random.Xoshiro256.init(seed);
+        const rnd = prng.random();
+
+        const base_specs = [_]RouteSpec{
+            .{ .host = "svc-a.example.com", .path_prefix = "/", .upstream_host = "10.20.0.1", .upstream_port = 9001 },
+            .{ .host = "svc-b.example.com", .path_prefix = "/", .upstream_host = "10.20.0.2", .upstream_port = 9002 },
+            .{ .host = "*.edge.example.com", .path_prefix = "/", .upstream_host = "10.20.0.3", .upstream_port = 9003 },
+        };
+        try std.testing.expectEqual(@as(u64, 1), store.apply(&base_specs, .off, .overwrite_and_strip).applied);
+
+        var pins: [16]?RoutePin = @splat(null);
+        var now_ns: i64 = 1_000_000;
+
+        var step: u32 = 0;
+        while (step < 40) : (step += 1) {
+            now_ns += 250_000_000; // +250ms per tick
+            const action = rnd.uintLessThan(u8, 5);
+            switch (action) {
+                0, 1 => {
+                    // Acquire a pin on a random free slot.
+                    for (&pins) |*slot| {
+                        if (slot.* == null) {
+                            const which = rnd.uintLessThan(u8, 3);
+                            const host = switch (which) {
+                                0 => "svc-a.example.com",
+                                1 => "svc-b.example.com",
+                                else => "app.edge.example.com",
+                            };
+                            slot.* = store.acquireRouteHttp(host, "/");
+                            break;
+                        }
+                    }
+                },
+                2 => {
+                    // Release a random held pin.
+                    const idx = rnd.uintLessThan(usize, pins.len);
+                    if (pins[idx]) |p| {
+                        store.releaseRoute(p);
+                        pins[idx] = null;
+                    }
+                },
+                3 => {
+                    // Attempt atomic snapshot swap when previous generation is drained.
+                    const res = store.apply(&base_specs, .off, .overwrite_and_strip);
+                    switch (res) {
+                        .applied => {},
+                        .refused => |r| try std.testing.expectEqual(RefuseReason.drain_in_progress, r.reason),
+                    }
+                },
+                else => {
+                    // Pulse upstream drain on 10.20.0.1:9001 with 500ms grace and clear once proved_zero.
+                    const outcome = try store.drainUpstream("10.20.0.1", 9001, now_ns, 500 * std.time.ns_per_ms);
+                    if (outcome == .proved_zero) {
+                        _ = store.clearUpstreamDrain("10.20.0.1", 9001);
+                    }
+                },
+            }
+        }
+
+        // Release all remaining pins and verify listener drain reaches proved_zero cleanly.
+        for (&pins) |*slot| {
+            if (slot.*) |p| {
+                store.releaseRoute(p);
+                slot.* = null;
+            }
+        }
+        _ = store.clearUpstreamDrain("10.20.0.1", 9001);
+        try std.testing.expectEqual(@as(u32, 0), store.totalInFlight());
+        const l_drain = store.beginListenerDrain(now_ns, 1_000);
+        try std.testing.expect(l_drain == .proved_zero);
+    }
 }
