@@ -58,6 +58,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             conn_id: ConnId = 0,
             fd: poller.SocketHandle = poller.invalid_socket,
             close_after_flush: bool = false,
+            peer_read_eof: bool = false,
             close_reason: CloseReason = .app_closed,
             last_activity_ns: i64 = 0,
             tx_buf: [tx_buf_bytes]u8 = @splat(0),
@@ -130,6 +131,19 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             return null;
         }
 
+        fn hasQueuedReadEvents(self: *const Self, conn_id: ConnId) bool {
+            var i: u32 = 0;
+            while (i < self.ev_count) : (i += 1) {
+                const idx = (self.ev_head + i) % max_events;
+                switch (self.events[idx]) {
+                    .connected => |c| if (c.conn_id == conn_id) return true,
+                    .data => |d| if (d.conn_id == conn_id) return true,
+                    .closed => {},
+                }
+            }
+            return false;
+        }
+
         fn deferSlotClose(slot: *ConnSlot, reason: CloseReason) void {
             if (poller.isValid(slot.fd)) {
                 poller.closeSocket(slot.fd);
@@ -139,6 +153,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             slot.tx_off = 0;
             slot.tx_len = 0;
             slot.close_after_flush = true;
+            slot.peer_read_eof = false;
             slot.close_reason = reason;
         }
 
@@ -152,6 +167,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             slot.tx_off = 0;
             slot.tx_len = 0;
             slot.close_after_flush = false;
+            slot.peer_read_eof = false;
             slot.active = false;
             if (self.active_conns > 0) self.active_conns -= 1;
             if (emit_event) {
@@ -204,7 +220,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
         pub fn feedBytes(self: *Self, conn_id: ConnId, bytes: []const u8, now_ns: i64) !usize {
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
-            if (slot.close_after_flush) return error.ConnClosing;
+            if (slot.close_after_flush or slot.peer_read_eof) return error.ConnClosing;
 
             var off: usize = 0;
             while (off < bytes.len) {
@@ -264,12 +280,18 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
         fn flushPendingCloses(self: *Self) void {
             const start: usize = self.rr_cursor;
             for (0..max_conns) |offset| {
-                if (self.ev_count >= max_events) break;
                 const idx: usize = (start + offset) % max_conns;
                 const slot = &self.slots[idx];
-                if (slot.active and slot.close_after_flush and (!slot.hasPendingTx() or !poller.isValid(slot.fd))) {
-                    self.releaseSlot(slot, true, slot.close_reason);
+                if (!slot.active) continue;
+                const ready_to_close = (slot.close_after_flush and (!slot.hasPendingTx() or !poller.isValid(slot.fd))) or
+                    (slot.peer_read_eof and !slot.hasPendingTx() and !self.hasQueuedReadEvents(slot.conn_id));
+                if (!ready_to_close) continue;
+                const reason: CloseReason = if (slot.close_after_flush) slot.close_reason else .peer_eof;
+                if (self.ev_count < max_events) {
+                    self.releaseSlot(slot, true, reason);
                     self.rr_cursor = @intCast((idx + 1) % max_conns);
+                } else if (poller.isValid(slot.fd)) {
+                    deferSlotClose(slot, reason);
                 }
             }
         }
@@ -317,7 +339,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
                 const slot = &self.slots[idx];
                 if (!slot.active or !poller.isValid(slot.fd)) continue;
                 const want_write = slot.hasPendingTx();
-                const want_read = want_read_all and !slot.close_after_flush;
+                const want_read = want_read_all and !slot.close_after_flush and !slot.peer_read_eof;
                 if (!want_read and !want_write) continue;
                 _ = p.add(slot.fd, idx, want_read, want_write);
             }
@@ -358,14 +380,22 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
                             continue;
                         }
 
-                        if (ev.readable and !slot.close_after_flush and self.ev_count < max_events) {
+                        if (ev.readable and !slot.close_after_flush and !slot.peer_read_eof and self.ev_count < max_events) {
                             switch (poller.recvNonBlocking(slot.fd, &rx_buf)) {
                                 .bytes => |n| {
                                     const accepted = self.feedBytes(slot.conn_id, rx_buf[0..n], now_ns) catch 0;
                                     assert(accepted == n);
                                     self.rr_cursor = @intCast((ev.token + 1) % max_conns);
                                 },
-                                .eof, .err => {
+                                .eof => {
+                                    slot.peer_read_eof = true;
+                                    if (!slot.hasPendingTx() and !self.hasQueuedReadEvents(slot.conn_id)) {
+                                        self.releaseSlot(slot, true, .peer_eof);
+                                        self.rr_cursor = @intCast((ev.token + 1) % max_conns);
+                                        continue;
+                                    }
+                                },
+                                .err => {
                                     self.releaseSlot(slot, true, .peer_eof);
                                     self.rr_cursor = @intCast((ev.token + 1) % max_conns);
                                     continue;
@@ -385,12 +415,28 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
                                         slot.tx_len = 0;
                                     }
                                 },
-                                .would_block, .err => {},
+                                .would_block => {},
+                                .err => {
+                                    const reason: CloseReason = if (slot.close_after_flush) slot.close_reason else .peer_eof;
+                                    if (self.ev_count < max_events) {
+                                        self.releaseSlot(slot, true, reason);
+                                        self.rr_cursor = @intCast((ev.token + 1) % max_conns);
+                                    } else {
+                                        deferSlotClose(slot, reason);
+                                    }
+                                    continue;
+                                },
                             }
                         }
 
-                        if (slot.active and slot.close_after_flush and !slot.hasPendingTx() and self.ev_count < max_events) {
-                            self.releaseSlot(slot, true, slot.close_reason);
+                        if (slot.active and !slot.hasPendingTx() and (slot.close_after_flush or (slot.peer_read_eof and !self.hasQueuedReadEvents(slot.conn_id)))) {
+                            const reason: CloseReason = if (slot.close_after_flush) slot.close_reason else .peer_eof;
+                            if (self.ev_count < max_events) {
+                                self.releaseSlot(slot, true, reason);
+                                self.rr_cursor = @intCast((ev.token + 1) % max_conns);
+                            } else {
+                                deferSlotClose(slot, reason);
+                            }
                         }
                     }
                 }
@@ -639,5 +685,170 @@ test "TcpPump stepPoll pauses reads while flushing TX on full queue and rotates 
     try std.testing.expect(second_ev == .data);
     if (second_ev.data.conn_id == cid1) saw_c1 = true else saw_c2 = true;
     try std.testing.expect(saw_c1 and saw_c2);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+}
+
+test "TcpPump stepPoll flushes queued responses after peer write half-close across delayed drains and bounded queues" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    var listener = try os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+
+    var pump = TcpPump(4, 2).init(.{ .idle_timeout_ns = 10_000_000_000 });
+    defer pump.deinit();
+
+    var expected_reply: [tx_buf_bytes]u8 = undefined;
+    for (&expected_reply, 0..) |*b, i| b.* = @intCast((i * 17 + 3) & 0xFF);
+
+    // Part A: Client sends a request, immediately shuts down its write side (SHUT_WR),
+    // and delays reading until after the server observes read EOF while a full 16 KiB reply is queued.
+    var cli_a = try os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer cli_a.close(io);
+    cli_a.setTimeouts(3_000, 3_000);
+    try cli_a.writeAll(io, "req-half-close-a");
+    try cli_a.stream.shutdown(io, .send);
+
+    var queued_a = false;
+    var closed_a: ?CloseReason = null;
+    var rx_a: [tx_buf_bytes]u8 = undefined;
+    var rx_a_len: usize = 0;
+
+    for (0..120) |step_i| {
+        pump.stepPoll(io, &listener, 5, 1_000_000 + @as(i64, @intCast(step_i)) * 1_000_000);
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .data => |d| {
+                    try std.testing.expectEqualStrings("req-half-close-a", d.slice());
+                    try pump.send(d.conn_id, &expected_reply);
+                    queued_a = true;
+                },
+                .closed => |ce| closed_a = ce.reason,
+                else => {},
+            }
+        }
+        // Delay reading for several poll ticks after queuing so stepPoll observes peer_read_eof while TX is pending.
+        if (queued_a and step_i >= 4 and rx_a_len < rx_a.len) {
+            var chunk: [2048]u8 = undefined;
+            switch (poller.recvNonBlocking(cli_a.handle(), &chunk)) {
+                .bytes => |n| {
+                    @memcpy(rx_a[rx_a_len .. rx_a_len + n], chunk[0..n]);
+                    rx_a_len += n;
+                },
+                else => {},
+            }
+        }
+        if (closed_a != null and rx_a_len == rx_a.len) break;
+    }
+    while (rx_a_len < rx_a.len) {
+        const n = cli_a.read(io, rx_a[rx_a_len..]) catch 0;
+        if (n == 0) break;
+        rx_a_len += n;
+    }
+    var eof_probe: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try cli_a.read(io, &eof_probe));
+    try std.testing.expect(queued_a);
+    try std.testing.expectEqual(expected_reply.len, rx_a_len);
+    try std.testing.expectEqualSlices(u8, &expected_reply, &rx_a);
+    try std.testing.expectEqual(@as(?CloseReason, .peer_eof), closed_a);
+    try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
+
+    // Part B: Peer write half-close (EOF) is observed by stepPoll BEFORE the caller drains
+    // the queued .data event and calls pump.send(); slot must stay open so send() succeeds and flushes.
+    var cli_b = try os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer cli_b.close(io);
+    cli_b.setTimeouts(3_000, 3_000);
+    try cli_b.writeAll(io, "req-half-close-b");
+    try cli_b.stream.shutdown(io, .send);
+
+    // Step 1: accept connection and drain only .connected so the event ring has space for .data + EOF check.
+    for (0..20) |step_i| {
+        pump.stepPoll(io, &listener, 5, 200_000_000 + @as(i64, @intCast(step_i)) * 1_000_000);
+        if (pump.pollEvent()) |ev| {
+            try std.testing.expect(ev == .connected);
+            break;
+        }
+    }
+    // Step 2: run two stepPoll ticks without calling pollEvent(), so tick 1 reads "req-half-close-b"
+    // into the event ring and tick 2 observes socket read EOF while .data is still unconsumed.
+    pump.stepPoll(io, &listener, 5, 250_000_000);
+    pump.stepPoll(io, &listener, 5, 251_000_000);
+    try std.testing.expectEqual(@as(u32, 1), pump.activeCount());
+
+    const data_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(data_ev == .data);
+    try std.testing.expectEqualStrings("req-half-close-b", data_ev.data.slice());
+    try pump.send(data_ev.data.conn_id, "reply-after-pre-send-eof");
+
+    var closed_b: ?CloseReason = null;
+    for (0..30) |step_i| {
+        pump.stepPoll(io, &listener, 5, 260_000_000 + @as(i64, @intCast(step_i)) * 1_000_000);
+        while (pump.pollEvent()) |ev| {
+            if (ev == .closed) closed_b = ev.closed.reason;
+        }
+        if (closed_b != null) break;
+    }
+    var rx_b: [64]u8 = undefined;
+    const rn_b = try cli_b.read(io, &rx_b);
+    try std.testing.expectEqualStrings("reply-after-pre-send-eof", rx_b[0..rn_b]);
+    try std.testing.expectEqual(@as(usize, 0), try cli_b.read(io, &eof_probe));
+    try std.testing.expectEqual(@as(?CloseReason, .peer_eof), closed_b);
+    try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
+
+    // Part C: Final TX flush after peer write half-close finishes while the event queue is full;
+    // socket closes immediately (delivering EOF to peer) and .closed is deferred with 0 drops.
+    var cli_c = try os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer cli_c.close(io);
+    cli_c.setTimeouts(3_000, 3_000);
+    try cli_c.writeAll(io, "req-half-close-c");
+    try cli_c.stream.shutdown(io, .send);
+
+    var cid_c: ConnId = 0;
+    for (0..20) |step_i| {
+        pump.stepPoll(io, &listener, 5, 300_000_000 + @as(i64, @intCast(step_i)) * 1_000_000);
+        if (pump.pollEvent()) |ev| {
+            try std.testing.expect(ev == .connected);
+            cid_c = ev.connected.conn_id;
+            break;
+        }
+    }
+    try std.testing.expect(cid_c != 0);
+
+    // Tick 1 enqueues .data; tick 2 observes socket .eof while .data is still unconsumed, setting peer_read_eof.
+    pump.stepPoll(io, &listener, 5, 305_000_000);
+    pump.stepPoll(io, &listener, 5, 306_000_000);
+    const data_ev_c = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(data_ev_c == .data);
+    try std.testing.expectEqualStrings("req-half-close-c", data_ev_c.data.slice());
+    try pump.send(cid_c, "reply-full-queue");
+
+    // Fill both slots of the 2-event ring so ev_count == max_events during the final TX flush.
+    const aux_cid = try pump.openConn(310_000_000);
+    _ = try pump.feedBytes(aux_cid, "fill-second-slot", 310_000_000);
+    try std.testing.expect(!pump.hasEventCapacity(1));
+
+    // stepPoll flushes "reply-full-queue" and enters deferSlotClose (closing socket immediately, deferring .closed).
+    pump.stepPoll(io, &listener, 5, 315_000_000);
+    var rx_c: [64]u8 = undefined;
+    const rn_c = try cli_c.read(io, &rx_c);
+    try std.testing.expectEqualStrings("reply-full-queue", rx_c[0..rn_c]);
+    try std.testing.expectEqual(@as(usize, 0), try cli_c.read(io, &eof_probe));
+    try std.testing.expectEqual(@as(u32, 2), pump.activeCount());
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+
+    // Drain the 2 auxiliary events (neither is .closed for cid_c), then tick() emits the deferred .closed(.peer_eof).
+    const aux_ev0 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(aux_ev0 == .connected and aux_ev0.connected.conn_id == aux_cid);
+    const aux_ev1 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(aux_ev1 == .data and aux_ev1.data.conn_id == aux_cid);
+    _ = pump.tick(320_000_000);
+    const closed_ev_c = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(closed_ev_c == .closed);
+    try std.testing.expectEqual(cid_c, closed_ev_c.closed.conn_id);
+    try std.testing.expectEqual(CloseReason.peer_eof, closed_ev_c.closed.reason);
+
+    pump.closeConn(aux_cid);
+    _ = pump.pollEvent();
+    try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
     try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
 }
