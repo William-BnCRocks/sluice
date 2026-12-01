@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import hashlib
 import json
+import os
 import socket
 import ssl
 import subprocess
@@ -37,7 +38,7 @@ def upstream(name):
             worker.join()
 
 
-def run(binary, check_http2=False):
+def run(binary, check_http2=False, check_http3=False):
     with ExitStack() as stack:
         first = stack.enter_context(upstream("first"))
         second = stack.enter_context(upstream("second"))
@@ -216,11 +217,44 @@ def run(binary, check_http2=False):
         stop()
         args[:] = [binary, "--upstream", f"127.0.0.1:{first}", "--port", str(port),
                    "--admin-token", "local-test"]
-        start()
+        stop = start()
         assert request("/metrics")[0] == 401
         assert request("/metrics?view=app")[2] == b"first"
+        stop()
+
+        def h2_status(target, headers=()):
+            cmd = ["curl", "--http2", "-ksS", "--max-time", "5", "-o", os.devnull, "-w", "%{http_version} %{http_code}"]
+            for header in headers:
+                cmd.extend(["-H", header])
+            return subprocess.check_output([*cmd, f"https://127.0.0.1:{port}{target}"])
+
+        # The packaged service supplies no operator token.
+        args[:] = [binary, "--port", str(port)]
+        if check_http3:
+            args.extend(["--h3-max", "2"])
+        stop = start()
+        assert request("/healthz")[0] == 200
+        assert request("/admin/health", headers=auth)[0] == 403
+        assert request("/metrics?view=operator")[0] == 403
+        if check_http2:
+            assert h2_status("/admin/health") == b"2 403"
+        if check_http3:
+            for target, expected in (("/healthz", b"200"), ("/admin/health", b"403")):
+                probe = subprocess.check_output([binary, "--h3-probe", str(port), target],
+                                                stderr=subprocess.STDOUT, timeout=8)
+                assert probe.startswith(b"HTTP/3 " + expected + b" "), probe
+        stop()
+        token_file = directory / "operator-token"
+        token_file.write_text("local-test\n", encoding="ascii")
+        args[:] = [binary, "--port", str(port), "--admin-token-file", str(token_file)]
+        stop = start()
+        assert request("/metrics?view=operator")[0] == 401
+        assert request("/admin/health", headers=auth)[0] == 200
+        if check_http2:
+            assert h2_status("/metrics?view=operator", ["Authorization: Bearer local-test"]) == b"2 200"
+        stop()
         print("Managed route preview, live forwarding, conditional apply, retry, and restart passed.")
 
 
 if __name__ == "__main__":
-    run(str(Path(sys.argv[1]).resolve()), check_http2="--http2" in sys.argv[2:])
+    run(str(Path(sys.argv[1]).resolve()), check_http2="--http2" in sys.argv[2:], check_http3="--http3" in sys.argv[2:])

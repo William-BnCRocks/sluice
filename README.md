@@ -125,6 +125,17 @@ Run `sluice-server` directly in front of an upstream service (one-liner or decla
 
 ### Preview and publish HTTP proxy routes
 
+The shipped service keeps public health probes available on `/healthz` and `/readyz`. Sluice-owned `/admin/*` and `/metrics` return 403 until an operator token is configured. With a configured token, a missing or invalid bearer credential returns 401. This applies to HTTP/1.1, HTTP/2, and HTTP/3. The managed route publication API remains on the TCP listener. HTTP/3 uses the same configured client CA and server certificate chain as TCP when `--mtls-dir` is enabled.
+
+Use `--admin-token-file PATH` to load an operator token from a protected file at startup. Use 1–488 visible ASCII bytes without spaces. A final newline is accepted. The existing `--admin-token TOKEN` flag is also supported. The packaged systemd service can read the token from its credential directory with this optional drop-in.
+
+```ini
+[Service]
+LoadCredential=admin-token:/etc/sluice/admin.token
+ExecStart=
+ExecStart=/usr/local/bin/sluice-server --config /etc/sluice/sluice.json --cert-dir /var/lib/sluice/certs --admin-token-file %d/admin-token
+```
+
 Start the TLS server with `--routes-file routes.json --admin-token TOKEN` to enable versioned HTTP routing. Each binding has a host, an IPv4 or `localhost` upstream, a port, and an optional path prefix (default `/`). The optional `strip_prefix` and `preserve_host` fields control forwarding.
 
 ```json
@@ -157,6 +168,6 @@ Sluice reserves every path under `/admin/` and `/.well-known/acme-challenge/`. M
 
 Managed tables accept up to 256 exact bindings and one one-label wildcard within 48 KiB. Inline POSTs are also subject to the listener's request-body and buffer limits. For a larger update, atomically replace the configured routes file, then send an empty POST to the same validate/apply endpoints with `Sluice-Route-File-SHA256` set to the lowercase SHA-256 of the previewed bytes. Apply still requires `If-Match` and `Idempotency-Key`. Replacing the file alone affects the next startup. Running traffic changes only after apply.
 
-Control requests require the configured bearer token and a loopback connection. With PROXY v2, the transport peer and the reported client must both be loopback. A header without a client address cannot authorize route control. Legacy `--upstream` and `--config` proxy bindings use their existing matching rules and cannot be combined with a managed table. Run the loopback integration test with `python3 tests/managed_routes.py zig-out/bin/sluice-server` after building the TLS, H2 or full profile. With an H2-enabled build and curl compiled with HTTP/2 support, append `--http2` to check full-length authorities over the wire.
+Control requests require the configured bearer token and a loopback connection. With PROXY v2, the transport peer and the reported client must both be loopback. A header without a client address cannot authorize route control. Legacy `--upstream` and `--config` proxy bindings use their existing matching rules and cannot be combined with a managed table. Run the loopback integration test with `python3 tests/managed_routes.py zig-out/bin/sluice-server` after building the TLS, H2 or full profile. With an H2-enabled build and curl compiled with HTTP/2 support, append `--http2` to check full-length authorities over the wire. A full build also accepts `--http3` in this test to check public health and the packaged admin defaults over QUIC.
 
 Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project — see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, and [`deploy/`](deploy/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).

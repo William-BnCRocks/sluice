@@ -19,6 +19,7 @@ const telemetry = @import("telemetry");
 const c = http_wire.c_cores.c;
 
 const routes = @import("route_control.zig");
+const admin_policy = @import("admin_policy.zig");
 var managed_routes: ?routes.Control = null;
 
 const workers_max: u32 = 16;
@@ -489,37 +490,65 @@ const AppServer = http_server.Server(.{
     },
 });
 
+fn requestCors(allowed: ?[]const u8, method: http_wire.Method, origin: ?[]const u8, preflight: bool) http_middleware.CorsDecision {
+    const origins = [_][]const u8{allowed orelse return .{ .allowed = true }};
+    return http_middleware.evaluateCors(.{ .allowed_origins = &origins }, method, origin, preflight);
+}
+
+const H3Auth = struct { io: std.Io, token: ?[]const u8, require_client_cert: bool, cors_origin: ?[]const u8 };
+
 fn h3AppDispatch(
-    _: ?*anyopaque,
-    method: []const u8,
-    path: []const u8,
+    ctx: ?*anyopaque,
+    request: http_wire.quic_h3.H3Request,
     status_out: *[8]u8,
     body_out: []u8,
 ) http_wire.quic_h3.H3DispatchResult {
+    const policy: *const H3Auth = @ptrCast(@alignCast(ctx.?));
+    const operation = admin_policy.resolve(request.path, .application);
+    const decision = admin_policy.authorize(operation, policy.token, request.authorization);
     var app = AppServer{};
     if (global_draining.load(.acquire)) app.beginDrain();
-
     var synth_req: [512]u8 = undefined;
-    const req_line = std.fmt.bufPrint(
-        &synth_req,
-        "{s} {s} HTTP/1.1\r\nHost: localhost\r\n\r\n",
-        .{ method, path },
-    ) catch {
-        const s = std.fmt.bufPrint(status_out, "500", .{}) catch "";
-        return .{ .status_len = s.len, .body_len = 0 };
+    var cors: http_middleware.CorsDecision = .{ .allowed = true };
+    var cn: [128]u8 = undefined;
+    var san: [256]u8 = undefined;
+    const res: http_server.Response = dispatch: {
+        const method = http_wire.Method.parse(request.method) orelse break :dispatch .{ .status = 400 };
+        for (request.path) |ch| if (ch <= 0x20 or ch == 0x7f) break :dispatch .{ .status = 400 };
+        const req_line = std.fmt.bufPrint(&synth_req, "{s} {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{ request.method, request.path }) catch
+            break :dispatch .{ .status = 414 };
+        const cert = if (policy.require_client_cert)
+            http_server.tls_filter.extractPeerCertFromSsl(@ptrCast(@alignCast(request.ssl)), &cn, &san)
+        else
+            null;
+        switch (decision) {
+            .forbidden => break :dispatch .{ .status = 403 },
+            .challenge => break :dispatch .{ .status = 401 },
+            .allow => {},
+        }
+        cors = requestCors(policy.cors_origin, method, request.origin, request.preflight);
+        if (!cors.allowed) break :dispatch .{ .status = 403 };
+        if (cors.is_preflight) break :dispatch .{ .status = 204 };
+        if (!checkRateLimit(policy.io)) break :dispatch .{ .status = 429 };
+        // Managed publication stays on its single TCP dispatcher.
+        if (operation == .route_control) break :dispatch .{ .status = 404 };
+        if (request.early_data and !method.isIdempotent()) break :dispatch .{ .status = 425 };
+        if (!http_middleware.checkCsrf(method, request.fetch_site)) break :dispatch .{ .status = 403 };
+        break :dispatch app.dispatchRaw(req_line, if (cert) |*peer| peer else null, 0);
     };
-
-    const res = app.dispatchRaw(req_line, null, 0);
     recordTelemetry(null, res.status, 350_000);
-
-    const status_str = std.fmt.bufPrint(status_out, "{d}", .{res.status}) catch "500";
-    const body: []const u8 = switch (res.body) {
-        .slice => |sl| sl,
-        else => "",
-    };
+    const status_str = std.fmt.bufPrint(status_out, "{d}", .{res.status}) catch unreachable;
+    const body: []const u8 = if (res.body == .slice) res.body.slice else "";
     const n = @min(body.len, body_out.len);
     @memcpy(body_out[0..n], body[0..n]);
-    return .{ .status_len = status_str.len, .body_len = n };
+    return .{
+        .status_len = status_str.len,
+        .body_len = n,
+        .challenge_bearer = res.status == 401 and decision == .challenge,
+        .allow_origin = cors.allow_origin,
+        .preflight = cors.is_preflight,
+        .retry_after_one_second = res.status == 429,
+    };
 }
 
 fn findHeaderValue(raw_req: []const u8, name: []const u8) ?[]const u8 {
@@ -1024,26 +1053,81 @@ fn runLiveAcmeIssuance(job: AcmeJob) void {
     global_acme_reload_pending.store(true, .release);
 }
 
+fn initH3Tls(io: std.Io, ca_path: ?[]const u8, cert_path: ?[]const u8, key_path: ?[]const u8) !*anyopaque {
+    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    const raw_ctx = try http_wire.quic_h3.initH3ServerContext();
+    errdefer http_wire.quic_h3.deinitH3ServerContext(raw_ctx);
+    const ctx: *c.SSL_CTX = @ptrCast(@alignCast(raw_ctx));
+    if (cert_path != null) {
+        try pki.x509.loadPemFilesIntoSslCtx(io, raw_ctx, ca_path, cert_path, key_path);
+    } else {
+        var leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
+        defer leaf.deinit();
+        if (c.SSL_CTX_use_certificate(ctx, @ptrCast(leaf.cert)) != 1 or c.SSL_CTX_use_PrivateKey(ctx, @ptrCast(leaf.pkey)) != 1)
+            return error.CertLoadFailed;
+    }
+    if (ca_path != null) c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
+    return raw_ctx;
+}
+
 const H3Job = struct {
     io: std.Io,
     sock: *const core_io.os_driver.UdpSocket,
-    cert_ptr: *anyopaque,
-    pkey_ptr: *anyopaque,
+    ssl_ctx: *anyopaque,
+    auth: H3Auth,
     h3_max: u32,
 };
 
 fn h3WorkerMain(job: H3Job) void {
+    var auth = job.auth;
     var served: u32 = 0;
     while (served < job.h3_max) : (served += 1) {
-        _ = http_wire.quic_h3.serveOneH3Routed(
-            job.io,
-            job.sock,
-            job.cert_ptr,
-            job.pkey_ptr,
-            h3AppDispatch,
-            null,
-        ) catch break;
+        http_wire.quic_h3.serveOneH3WithContext(job.io, job.sock, job.ssl_ctx, .{ .request = h3AppDispatch }, &auth) catch break;
     }
+}
+
+test "authenticated HTTP/3 requests use the deployed trust and route policy" {
+    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    var auth: H3Auth = .{ .io = std.testing.io, .token = "fixture-token", .require_client_cert = true, .cors_origin = "https://ops.example" };
+    try @import("h3_auth_test.zig").run(initH3Tls, h3AppDispatch, &auth);
+}
+
+test "HTTP/3 admission refuses guarded state changes before invoking the handler" {
+    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    const io = std.testing.io;
+    var auth: H3Auth = .{ .io = io, .token = "fixture-token", .require_client_cert = false, .cors_origin = "https://ops.example" };
+    // No TLS fields are consulted by the handler in bearer-only mode.
+    var placeholder: u8 = 0;
+    var request: http_wire.quic_h3.H3Request = .{
+        .method = "POST",
+        .path = "/admin/drain",
+        .authorization = "Bearer fixture-token",
+        .ssl = &placeholder,
+        .fetch_site = null,
+        .early_data = false,
+        .preflight = false,
+        .origin = "https://outside.example",
+    };
+    var status: [8]u8 = undefined;
+    var body: [256]u8 = undefined;
+    const origin = h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("403", status[0..origin.status_len]);
+    try std.testing.expect(!global_draining.load(.acquire));
+
+    global_rate_limiter = http_middleware.TokenBucketTable(64).init(1, 1);
+    defer global_rate_limiter = null;
+    // Exhaust this bucket at a future test timestamp so machine speed cannot refill it.
+    try std.testing.expect(global_rate_limiter.?.allow(1, std.math.maxInt(i64)));
+    request.origin = "https://ops.example";
+    const limited = h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("429", status[0..limited.status_len]);
+    try std.testing.expect(limited.retry_after_one_second);
+    try std.testing.expect(!global_draining.load(.acquire));
+}
+
+test {
+    _ = admin_policy;
+    _ = routes;
 }
 
 const StunJob = struct {
@@ -1159,47 +1243,33 @@ fn dispatchPumpRequest(
     };
 
     const request_path = http_server.route_preview.pathWithoutQuery(parsed_head.path);
-    // Legacy proxy tables match the raw target. Managed tables and the app
-    // router strip the query before reserving a built-in endpoint.
-    const proxy_dispatch = if (managed_routes != null)
-        !http_server.route_preview.isBuiltinPath(request_path)
-    else
-        global_proxy_config.route_count != 0 and !http_server.route_preview.isBuiltinPath(parsed_head.path);
-    // Authorize the built-in handler only when it actually owns this request.
-    if (admin_token) |tok| {
-        if (!proxy_dispatch and (std.mem.startsWith(u8, request_path, "/admin/") or std.mem.eql(u8, request_path, "/metrics"))) {
-            var authorized = false;
-            if (findHeaderValue(req_slice, "Authorization")) |auth_hdr| {
-                if (std.mem.startsWith(u8, auth_hdr, "Bearer ")) {
-                    const presented = auth_hdr["Bearer ".len..];
-                    if (presented.len == tok.len) {
-                        var diff: u8 = 0;
-                        for (presented, tok) |a, b| diff |= (a ^ b);
-                        authorized = (diff == 0);
-                    }
-                }
+    const routing: admin_policy.Routing = if (managed_routes != null) .managed_proxy else if (global_proxy_config.route_count != 0) .legacy_proxy else .application;
+    const operation = admin_policy.resolve(parsed_head.path, routing);
+    var authorization: ?[]const u8 = null;
+    for (parsed_head.headers[0..parsed_head.header_count]) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "Authorization")) {
+            if (authorization != null) {
+                authorization = null;
+                break;
             }
-            if (!authorized) {
-                var resp = http_server.Response{ .status = 401, .body = .{ .slice = "unauthorized" } };
-                _ = resp.addHeader("WWW-Authenticate", "Bearer");
-                pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
-                recordTelemetry(req_slice, 401, 100_000);
-                return;
-            }
+            authorization = header.value;
         }
+    }
+    const auth_decision = admin_policy.authorize(operation, admin_token, authorization);
+    if (auth_decision != .allow) {
+        const status: u16 = if (auth_decision == .challenge) 401 else 403;
+        var resp = http_server.Response{ .status = status };
+        if (auth_decision == .challenge) _ = resp.addHeader("WWW-Authenticate", "Bearer");
+        recordTelemetry(req_slice, status, 100_000);
+        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+        return;
     }
 
     // CORS preflight & Origin validation when --cors-origin is configured.
     var allow_origin: ?[]const u8 = null;
     if (cors_origin) |allowed_orig| {
-        const allowed_list = [_][]const u8{allowed_orig};
-        const has_acrm = findHeaderValue(req_slice, "Access-Control-Request-Method") != null;
-        const decision = http_middleware.evaluateCors(
-            .{ .allowed_origins = &allowed_list },
-            parsed_head.method,
-            findHeaderValue(req_slice, "Origin"),
-            has_acrm,
-        );
+        const has_acrm = parsed_head.getHeader("Access-Control-Request-Method") != null;
+        const decision = requestCors(allowed_orig, parsed_head.method, parsed_head.getHeader("Origin"), has_acrm);
         if (!decision.allowed) {
             const resp = http_server.Response{ .status = 403, .body = .{ .slice = "cors blocked" } };
             pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
@@ -1225,9 +1295,9 @@ fn dispatchPumpRequest(
     }
 
     if (managed_routes) |*control| {
-        if (std.mem.eql(u8, request_path, "/admin/routes") or std.mem.startsWith(u8, request_path, "/admin/routes/")) {
+        if (operation == .route_control) {
             const start = std.Io.Clock.awake.now(io);
-            if (admin_token == null or !pump.isLocalControlPeer(ev.conn_id) or
+            if (!pump.isLocalControlPeer(ev.conn_id) or
                 !http_middleware.checkCsrf(parsed_head.method, findHeaderValue(req_slice, "Sec-Fetch-Site")))
             {
                 recordTelemetrySince(io, start, req_slice, 403);
@@ -1271,7 +1341,7 @@ fn dispatchPumpRequest(
 
     // Reverse proxy traffic is dispatched BEFORE Sluice's own CSRF check (SF-011) so upstream apps
     // manage their own CSRF policies while receiving verified client IP and original Host headers.
-    if (proxy_dispatch) {
+    if (operation == .upstream) {
         const req_host = findHeaderValue(req_slice, "Host");
         const selected = if (managed_routes) |*control| control.match(req_host, parsed_head.path) else if (global_proxy_config.matchRoute(req_host, parsed_head.path)) |route| route.* else null;
         if (selected) |*proxy_route| {
@@ -1595,6 +1665,7 @@ pub fn main(init: std.process.Init) !void {
     var io_timeout_ms: u32 = 5_000;
     var max_body_bytes: u32 = 12_288;
     var admin_token: ?[]const u8 = null;
+    var admin_token_path: ?[]const u8 = null;
     var h3_probe_port: ?u16 = null;
     var h3_probe_path: []const u8 = "/healthz";
 
@@ -1657,8 +1728,11 @@ pub fn main(init: std.process.Init) !void {
             if (args.next()) |t_str| io_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch 5_000;
         } else if (std.mem.eql(u8, arg, "--max-body-bytes")) {
             if (args.next()) |b_str| max_body_bytes = std.fmt.parseInt(u32, b_str, 10) catch 12_288;
+        } else if (std.mem.eql(u8, arg, "--admin-token-file")) {
+            admin_token_path = args.next() orelse return error.MissingAdminTokenFile;
         } else if (std.mem.eql(u8, arg, "--admin-token")) {
-            admin_token = args.next();
+            admin_token = args.next() orelse return error.MissingAdminToken;
+            if (admin_token.?.len == 0) return error.EmptyAdminToken;
         } else if (std.mem.eql(u8, arg, "--h3-probe")) {
             if (args.next()) |p_str| h3_probe_port = std.fmt.parseInt(u16, p_str, 10) catch null;
             if (args.next()) |path_str| h3_probe_path = path_str;
@@ -1674,7 +1748,7 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--rate-limit <burst>]\n" ++
                 "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>] [--mtls-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
-                "                     [--acme-domain <host>] [--admin-token <token>] [--h3-probe <port> <path>]\n",
+                "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n",
             .{},
         );
         return;
@@ -1683,6 +1757,21 @@ pub fn main(init: std.process.Init) !void {
     if (!build_options.enable_tls) {
         std.debug.print("sluice-server requires -Dprofile=tls, h2, or full (AWS-LC TLS 1.3)\n", .{});
         return;
+    }
+
+    var token_storage: ?[]u8 = null;
+    defer if (token_storage) |bytes| {
+        std.crypto.secureZero(u8, bytes);
+        init.gpa.free(bytes);
+    };
+    if (admin_token_path) |path| {
+        if (admin_token != null) return error.ConflictingAdminCredentials;
+        token_storage = try std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(http_wire.header_bytes_max));
+        admin_token = std.mem.trimEnd(u8, token_storage.?, "\r\n");
+        if (admin_token.?.len == 0) return error.EmptyAdminToken;
+    }
+    if (admin_token) |token| {
+        if (!admin_policy.validToken(token)) return error.InvalidAdminToken;
     }
 
     if (h3_probe_port) |target_port| {
@@ -1814,32 +1903,23 @@ pub fn main(init: std.process.Init) !void {
         if (global_listen_fd.swap(-1, .acq_rel) >= 0) listener.close(io);
     }
 
-    var h3_leaf: ?pki.x509.KeyCertPair = null;
-    defer if (h3_leaf) |*l| l.deinit();
+    var h3_ssl_ctx: ?*anyopaque = null;
+    defer if (h3_ssl_ctx) |ctx| http_wire.quic_h3.deinitH3ServerContext(ctx);
     var h3_udp: ?core_io.os_driver.UdpSocket = null;
     if (h3_max > 0 or inherited_fd == null) {
         h3_udp = core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port }) catch null;
     }
     defer if (h3_udp) |*u| u.close(io);
 
-    var h3_thread: ?std.Thread = null;
+    var h3_task: ?std.Io.Future(void) = null;
+    defer if (h3_task) |*task| task.cancel(io);
     if (h3_max > 0 and h3_udp != null) {
-        if (cert_pem_path != null and key_pem_path != null) {
-            var h3_cert_buf: [16384]u8 = @splat(0);
-            var h3_key_buf: [16384]u8 = @splat(0);
-            defer std.crypto.secureZero(u8, &h3_key_buf);
-            const cwd = std.Io.Dir.cwd();
-            const h3_cert_pem = try cwd.readFile(io, cert_pem_path.?, &h3_cert_buf);
-            const h3_key_pem = try cwd.readFile(io, key_pem_path.?, &h3_key_buf);
-            h3_leaf = try pki.x509.importPem(h3_cert_pem, h3_key_pem);
-        } else {
-            h3_leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
-        }
-        h3_thread = try std.Thread.spawn(.{}, h3WorkerMain, .{H3Job{
+        h3_ssl_ctx = try initH3Tls(io, cacert_pem_path, cert_pem_path, key_pem_path);
+        h3_task = try io.concurrent(h3WorkerMain, .{H3Job{
             .io = io,
             .sock = &h3_udp.?,
-            .cert_ptr = @ptrCast(h3_leaf.?.cert),
-            .pkey_ptr = @ptrCast(h3_leaf.?.pkey),
+            .ssl_ctx = h3_ssl_ctx.?,
+            .auth = .{ .io = io, .token = admin_token, .require_client_cert = cacert_pem_path != null, .cors_origin = cors_origin },
             .h3_max = h3_max,
         }});
     }
@@ -1968,7 +2048,6 @@ pub fn main(init: std.process.Init) !void {
         _ = pump.tick(now_ns);
     }
 
-    if (h3_thread) |t| t.join();
     if (stun_thread) |t| t.join();
     if (acme_thread) |t| t.join();
 }
