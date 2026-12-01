@@ -11,6 +11,7 @@ pub const os_driver = @import("os_driver.zig");
 pub const poller = @import("poller.zig");
 pub const Poller = poller.Poller;
 pub const pump = @import("pump.zig");
+pub const SimStreamPair = @import("sim_stream.zig").SimStreamPair;
 pub const tcp_pump = @import("tcp_pump.zig");
 pub const TcpPump = tcp_pump.TcpPump;
 const assert = std.debug.assert;
@@ -950,4 +951,5 @@ test {
     _ = poller;
     _ = pump;
     _ = tcp_pump;
+    _ = SimStreamPair;
 }
