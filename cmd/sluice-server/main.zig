@@ -1,4 +1,4 @@
-//! sluice-server: Multi-worker direct-TLS 1.3 HTTP/1.1, HTTP/2, HTTP/3, WebSocket/SSE, and reverse-proxy server.
+//! sluice-server: Direct-TLS 1.3 HTTP/1.1, HTTP/2, HTTP/3, WebSocket/SSE, and reverse-proxy server.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -93,34 +93,25 @@ fn isNamedInConnectionHeader(conn_hdr: ?[]const u8, name: []const u8) bool {
 }
 
 fn decodeChunkedBodyInPlace(raw: []u8) ![]u8 {
+    var dec = http_wire.ChunkedDecoder{};
     var rpos: usize = 0;
     var wpos: usize = 0;
-    var chunks: u32 = 0;
-    while (chunks < 4096) : (chunks += 1) {
-        const line_end = std.mem.indexOfPos(u8, raw, rpos, "\r\n") orelse return error.MalformedChunked;
-        const size_line = raw[rpos..line_end];
-        const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
-        const hex_str = std.mem.trim(u8, size_line[0..semi], " \t");
-        if (hex_str.len == 0) return error.MalformedChunked;
-        const chunk_len = std.fmt.parseInt(usize, hex_str, 16) catch return error.MalformedChunked;
-        rpos = line_end + 2;
-        if (chunk_len == 0) {
-            if (rpos + 2 == raw.len and raw[rpos] == '\r' and raw[rpos + 1] == '\n') {
-                return raw[0..wpos];
-            }
-            if (std.mem.indexOfPos(u8, raw, rpos, "\r\n\r\n")) |trl_end| {
-                if (trl_end + 4 == raw.len) return raw[0..wpos];
-            }
-            return error.MalformedChunked;
+    var tmp: [4096]u8 = undefined;
+
+    while (!dec.isDone()) {
+        if (rpos >= raw.len) return error.MalformedChunked;
+        const res = try dec.feed(raw[rpos..], &tmp);
+        if (res.consumed == 0 and res.written == 0 and !dec.isDone()) return error.MalformedChunked;
+        if (res.written > 0) {
+            std.mem.copyForwards(u8, raw[wpos .. wpos + res.written], tmp[0..res.written]);
+            wpos += res.written;
         }
-        if (raw.len - rpos < 2 or chunk_len > raw.len - rpos - 2) return error.MalformedChunked;
-        if (raw[rpos + chunk_len] != '\r' or raw[rpos + chunk_len + 1] != '\n') return error.MalformedChunked;
-        std.mem.copyForwards(u8, raw[wpos .. wpos + chunk_len], raw[rpos .. rpos + chunk_len]);
-        wpos += chunk_len;
-        rpos += chunk_len + 2;
+        rpos += res.consumed;
     }
-    return error.MalformedChunked;
+    if (rpos != raw.len) return error.MalformedChunked;
+    return raw[0..wpos];
 }
+
 var global_acme_reload_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var global_ephemeral_rotate_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
@@ -714,11 +705,24 @@ fn handleReverseProxy(
     io: std.Io,
     route: *const http_server.proxy.ProxyRoute,
     req_slice: []const u8,
+    req_method: http_wire.Method,
+    client_ip_v4: [4]u8,
     raw_out: []u8,
-) struct { wire: []const u8, status: u16 } {
+) struct { wire: []const u8, status: u16, valid_upstream: bool } {
+    var client_ip_buf: [24]u8 = undefined;
+    const client_ip_str = std.fmt.bufPrint(
+        &client_ip_buf,
+        "{d}.{d}.{d}.{d}",
+        .{ client_ip_v4[0], client_ip_v4[1], client_ip_v4[2], client_ip_v4[3] },
+    ) catch "127.0.0.1";
+
     var fwd_buf: [20480]u8 = undefined;
-    const wire = http_server.proxy.formatUpstreamRequest(req_slice, route, "127.0.0.1", &fwd_buf) catch {
-        return .{ .wire = "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request", .status = 400 };
+    const wire = http_server.proxy.formatUpstreamRequest(req_slice, route, client_ip_str, &fwd_buf) catch {
+        return .{
+            .wire = "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request",
+            .status = 400,
+            .valid_upstream = false,
+        };
     };
 
     const up_ip = parseIpv4OrLocalhost(route.upstream_host.slice());
@@ -726,7 +730,11 @@ fn handleReverseProxy(
         .ip_v4 = up_ip,
         .port = route.upstream_port,
     }) catch {
-        return .{ .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway", .status = 502 };
+        return .{
+            .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway",
+            .status = 502,
+            .valid_upstream = false,
+        };
     };
     defer up_stream.close(io);
 
@@ -742,7 +750,11 @@ fn handleReverseProxy(
     }
 
     up_stream.writeAll(io, wire) catch {
-        return .{ .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway", .status = 502 };
+        return .{
+            .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway",
+            .status = 502,
+            .valid_upstream = false,
+        };
     };
 
     var total: usize = 0;
@@ -755,18 +767,89 @@ fn handleReverseProxy(
         var extra: [1]u8 = undefined;
         const more = up_stream.read(io, &extra) catch 0;
         if (more > 0) {
-            return .{ .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 27\r\nConnection: close\r\n\r\nupstream response too large", .status = 502 };
+            return .{
+                .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 27\r\nConnection: close\r\n\r\nupstream response too large",
+                .status = 502,
+                .valid_upstream = false,
+            };
         }
     }
     if (total == 0) {
-        return .{ .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway", .status = 502 };
+        return .{
+            .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway",
+            .status = 502,
+            .valid_upstream = false,
+        };
     }
-    var status: u16 = 200;
-    if (total >= 12 and std.mem.startsWith(u8, raw_out[0..total], "HTTP/1.")) {
-        status = std.fmt.parseInt(u16, raw_out[9..12], 10) catch 200;
+
+    // Validate HTTP/1.1 response framing from upstream before relaying (SF-013: no smuggling either direction).
+    const head_check = raw_out[0..@min(total, http_wire.header_bytes_max)];
+    const parsed_resp = http_wire.parseHttp1ResponseHead(head_check) catch {
+        return .{
+            .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
+            .status = 502,
+            .valid_upstream = false,
+        };
+    };
+    const body_start: usize = parsed_resp.body_offset;
+    const raw_body_len: usize = total - body_start;
+    const is_bodyless = (req_method == .HEAD or (parsed_resp.status >= 100 and parsed_resp.status < 200) or parsed_resp.status == 204 or parsed_resp.status == 304);
+    if (is_bodyless) {
+        if (raw_body_len != 0) {
+            return .{
+                .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
+                .status = 502,
+                .valid_upstream = false,
+            };
+        }
+    } else if (parsed_resp.chunked) {
+        var dec = http_wire.ChunkedDecoder{};
+        var tmp: [4096]u8 = undefined;
+        var rpos: usize = 0;
+        const enc = raw_out[body_start..total];
+        while (!dec.isDone()) {
+            if (rpos >= enc.len) {
+                return .{
+                    .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
+                    .status = 502,
+                    .valid_upstream = false,
+                };
+            }
+            const step = dec.feed(enc[rpos..], &tmp) catch {
+                return .{
+                    .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
+                    .status = 502,
+                    .valid_upstream = false,
+                };
+            };
+            if (step.consumed == 0 and step.written == 0 and !dec.isDone()) {
+                return .{
+                    .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
+                    .status = 502,
+                    .valid_upstream = false,
+                };
+            }
+            rpos += step.consumed;
+        }
+        if (rpos != enc.len) {
+            return .{
+                .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
+                .status = 502,
+                .valid_upstream = false,
+            };
+        }
+    } else if (parsed_resp.content_length) |cl| {
+        if (raw_body_len != @as(usize, @intCast(cl))) {
+            return .{
+                .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
+                .status = 502,
+                .valid_upstream = false,
+            };
+        }
     }
+
     _ = global_proxy_forwarded.fetchAdd(1, .monotonic);
-    return .{ .wire = raw_out[0..total], .status = status };
+    return .{ .wire = raw_out[0..total], .status = parsed_resp.status, .valid_upstream = true };
 }
 
 fn acmeHttpExchange(
@@ -1069,14 +1152,6 @@ fn dispatchPumpRequest(
         }
     }
 
-    // CSRF Sec-Fetch-Site guard on mutating requests.
-    if (!http_middleware.checkCsrf(parsed_head.method, findHeaderValue(req_slice, "Sec-Fetch-Site"))) {
-        const resp = http_server.Response{ .status = 403, .body = .{ .slice = "csrf blocked" } };
-        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
-        recordTelemetry(req_slice, 403, 100_000);
-        return;
-    }
-
     // CORS preflight & Origin validation when --cors-origin is configured.
     var allow_origin: ?[]const u8 = null;
     if (cors_origin) |allowed_orig| {
@@ -1112,6 +1187,8 @@ fn dispatchPumpRequest(
         return;
     }
 
+    // Reverse proxy traffic is dispatched BEFORE Sluice's own CSRF check (SF-011) so upstream apps
+    // manage their own CSRF policies while receiving verified client IP and original Host headers.
     if (global_proxy_config.route_count > 0 and !isControlPlanePath(parsed_head.path)) {
         const req_host = findHeaderValue(req_slice, "Host");
         if (global_proxy_config.matchRoute(req_host, parsed_head.path)) |proxy_route| {
@@ -1121,7 +1198,27 @@ fn dispatchPumpRequest(
                 recordTelemetry(req_slice, 503, 100_000);
                 return;
             };
-            const res = handleReverseProxy(io, proxy_route, req_slice, slot.data[0..32768]);
+            const res = handleReverseProxy(
+                io,
+                proxy_route,
+                req_slice,
+                parsed_head.method,
+                ev.peer_addr.ip_v4,
+                slot.data[0..32768],
+            );
+            if (!res.valid_upstream) {
+                StaticBufSlot.releaseFn(slot);
+                if (ev.stream_id > 0) {
+                    const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n");
+                    const err_body = if (sep) |s| res.wire[s + 4 ..] else "bad gateway";
+                    const bad = http_server.Response{ .status = res.status, .body = .{ .slice = err_body } };
+                    pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
+                } else {
+                    pump.respondRaw(ev.conn_id, res.wire) catch {};
+                }
+                recordTelemetry(req_slice, res.status, 500_000);
+                return;
+            }
             if (ev.stream_id > 0) {
                 const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n") orelse {
                     StaticBufSlot.releaseFn(slot);
@@ -1141,17 +1238,12 @@ fn dispatchPumpRequest(
                     .content_type = findHeaderValue(up_head, "Content-Type"),
                 };
 
-                var te_count: u32 = 0;
                 var is_chunked = false;
-                var expected_cl: ?usize = null;
                 var bad_framing = false;
 
                 const first_crlf_opt = std.mem.indexOf(u8, up_head, "\r\n");
-                const status_line = if (first_crlf_opt) |idx| up_head[0..idx] else up_head;
                 const hdr_section = if (first_crlf_opt) |idx| up_head[idx + 2 ..] else "";
-                if (!std.mem.startsWith(u8, status_line, "HTTP/1.") or res.status < 100) {
-                    bad_framing = true;
-                } else if (hdr_section.len > 0) {
+                if (hdr_section.len > 0) {
                     var hdr_it = std.mem.splitSequence(u8, hdr_section, "\r\n");
                     while (hdr_it.next()) |line| {
                         if (line.len == 0) continue;
@@ -1161,32 +1253,11 @@ fn dispatchPumpRequest(
                         };
                         const hname = std.mem.trim(u8, line[0..colon], " \t");
                         const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
-                        if (hname.len == 0) {
-                            bad_framing = true;
-                            break;
-                        }
                         if (std.ascii.eqlIgnoreCase(hname, "Transfer-Encoding")) {
-                            te_count += 1;
-                            if (te_count == 1 and std.ascii.eqlIgnoreCase(hval, "chunked")) {
-                                is_chunked = true;
-                            } else {
-                                bad_framing = true;
-                                break;
-                            }
+                            is_chunked = true;
                             continue;
                         }
-                        if (std.ascii.eqlIgnoreCase(hname, "Content-Length")) {
-                            const cl_val = std.fmt.parseInt(usize, hval, 10) catch {
-                                bad_framing = true;
-                                break;
-                            };
-                            if (expected_cl != null and expected_cl.? != cl_val) {
-                                bad_framing = true;
-                                break;
-                            }
-                            expected_cl = cl_val;
-                            continue;
-                        }
+                        if (std.ascii.eqlIgnoreCase(hname, "Content-Length")) continue;
                         if (isHopByHopHeader(hname) or isNamedInConnectionHeader(conn_hdr, hname)) continue;
                         if (!resp.addHeader(hname, hval)) {
                             bad_framing = true;
@@ -1195,12 +1266,9 @@ fn dispatchPumpRequest(
                     }
                 }
 
-                if (is_chunked and expected_cl != null) bad_framing = true;
-
                 const is_bodyless = (parsed_head.method == .HEAD or (res.status >= 100 and res.status < 200) or res.status == 204 or res.status == 304);
                 var decoded_slice: []const u8 = res.wire[body_start..];
                 if (is_bodyless) {
-                    if (raw_body_len != 0) bad_framing = true;
                     decoded_slice = "";
                 } else if (!bad_framing and is_chunked) {
                     if (wire_in_slot and raw_body_len > 0) {
@@ -1210,10 +1278,6 @@ fn dispatchPumpRequest(
                         };
                     } else {
                         bad_framing = true;
-                    }
-                } else if (!bad_framing) {
-                    if (expected_cl) |cl_len| {
-                        if (raw_body_len != cl_len) bad_framing = true;
                     }
                 }
 
@@ -1258,6 +1322,14 @@ fn dispatchPumpRequest(
         const nf = http_server.Response{ .status = 404, .body = .{ .slice = "no proxy route" } };
         pump.respondStream(ev.conn_id, ev.stream_id, &nf) catch {};
         recordTelemetry(req_slice, 404, 100_000);
+        return;
+    }
+
+    // CSRF Sec-Fetch-Site guard on Sluice's own mutating endpoints (/admin/*, /whip, /upload, app routes).
+    if (!http_middleware.checkCsrf(parsed_head.method, findHeaderValue(req_slice, "Sec-Fetch-Site"))) {
+        const resp = http_server.Response{ .status = 403, .body = .{ .slice = "csrf blocked" } };
+        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+        recordTelemetry(req_slice, 403, 100_000);
         return;
     }
 
@@ -1367,7 +1439,12 @@ fn dispatchPumpRequest(
         return;
     }
 
-    var resp = app.dispatchRaw(req_slice, null, ev.now_ns);
+    var peer_cn_buf: [128]u8 = undefined;
+    var peer_san_buf: [256]u8 = undefined;
+    const maybe_peer_cert = pump.extractPeerCert(ev.conn_id, &peer_cn_buf, &peer_san_buf);
+    const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
+
+    var resp = app.dispatchRaw(req_slice, peer_cert_ptr, ev.now_ns);
     if (allow_origin) |ao| {
         _ = resp.addHeader("Access-Control-Allow-Origin", ao);
     }
@@ -1504,10 +1581,6 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("sluice-server requires -Dprofile=tls, h2, or full (AWS-LC TLS 1.3)\n", .{});
         return;
     }
-    if (proxy_v2) {
-        std.debug.print("sluice-server: --proxy-v2 is not yet supported on TlsPump\n", .{});
-        return error.UnsupportedProxyV2;
-    }
 
     if (h3_probe_port) |target_port| {
         const res = try http_wire.quic_h3.h3GetOverUdp(io, target_port, h3_probe_path);
@@ -1605,6 +1678,9 @@ pub fn main(init: std.process.Init) !void {
         .enable_h2 = build_options.enable_h2,
     });
     defer pump.deinit();
+    if (proxy_v2) {
+        pump.setProxyV2Mode(.required);
+    }
 
     const inherited_fd = detectInheritedListenFd();
     var listener = if (inherited_fd) |fd|

@@ -7,6 +7,7 @@ const build_options = @import("build_options");
 const core_io = @import("core_io");
 const http_wire = @import("http_wire");
 const pki = @import("pki");
+const tls = @import("tls");
 const http_server = @import("root.zig");
 
 const c = http_wire.c_cores.c;
@@ -42,7 +43,7 @@ fn acquireServeShutdownSignals() void {
             const act = std.posix.Sigaction{
                 .handler = .{ .handler = handleServeShutdownSignal },
                 .mask = std.posix.sigemptyset(),
-                .flags = 0,
+                .flags = std.posix.SA.RESTART,
             };
             std.posix.sigaction(std.posix.SIG.TERM, &act, &global_prev_sigterm);
             std.posix.sigaction(std.posix.SIG.INT, &act, &global_prev_sigint);
@@ -288,6 +289,7 @@ fn writeHttp1Response(
                     const to_read: usize = @intCast(@min(rem, fbuf.len));
                     const rc = std.posix.system.pread(fr.fd, &fbuf, to_read, @intCast(off));
                     const r: isize = @bitCast(rc);
+                    if (r < 0 and std.posix.errno(rc) == .INTR) continue;
                     if (r <= 0) break;
                     const n: usize = @intCast(r);
                     stream.writeAll(io, fbuf[0..n]) catch break;
@@ -307,8 +309,7 @@ fn writeHttp1Response(
             var chunk_payload: [4096]u8 = undefined;
             var chunk_hdr: [32]u8 = undefined;
             var finished_cleanly = false;
-            var iterations: u32 = 0;
-            while (iterations < 65536) : (iterations += 1) {
+            while (true) {
                 const maybe_n = st.nextFn(st.ctx, &chunk_payload) catch break;
                 const n = maybe_n orelse {
                     finished_cleanly = true;
@@ -318,6 +319,7 @@ fn writeHttp1Response(
                     finished_cleanly = true;
                     break;
                 }
+                if (n > chunk_payload.len) break;
                 const hdr = std.fmt.bufPrint(&chunk_hdr, "{x}\r\n", .{n}) catch break;
                 stream.writeAll(io, hdr) catch break;
                 stream.writeAll(io, chunk_payload[0..n]) catch break;
@@ -331,28 +333,30 @@ fn writeHttp1Response(
 }
 
 fn writeTlsHttp1Response(
+    io: std.Io,
     ssl: *c.SSL,
     resp: *const http_server.Response,
     write_slice: []u8,
+    write_timeout_ms: u32,
 ) void {
     switch (resp.body) {
         .empty, .slice => {
             const wire = formatHttp1Response(resp, write_slice) catch
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
-            _ = writeTlsAll(ssl, wire);
+            _ = writeTlsAll(io, ssl, wire, write_timeout_ms);
         },
         .file_region => |fr| {
             if (comptime builtin.os.tag == .windows) {
                 if (fr.len > 0) {
-                    _ = writeTlsAll(ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error");
+                    _ = writeTlsAll(io, ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error", write_timeout_ms);
                     return;
                 }
             }
             const head = formatHttp1ResponseHead(resp, write_slice) catch {
-                _ = writeTlsAll(ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error");
+                _ = writeTlsAll(io, ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error", write_timeout_ms);
                 return;
             };
-            if (!writeTlsAll(ssl, head)) return;
+            if (!writeTlsAll(io, ssl, head, write_timeout_ms)) return;
             if (comptime builtin.os.tag != .windows) {
                 var off: u64 = fr.offset;
                 var rem: u64 = fr.len;
@@ -361,9 +365,10 @@ fn writeTlsHttp1Response(
                     const to_read: usize = @intCast(@min(rem, fbuf.len));
                     const rc = std.posix.system.pread(fr.fd, &fbuf, to_read, @intCast(off));
                     const r: isize = @bitCast(rc);
+                    if (r < 0 and std.posix.errno(rc) == .INTR) continue;
                     if (r <= 0) break;
                     const n: usize = @intCast(r);
-                    if (!writeTlsAll(ssl, fbuf[0..n])) break;
+                    if (!writeTlsAll(io, ssl, fbuf[0..n], write_timeout_ms)) break;
                     off += n;
                     rem -= n;
                 }
@@ -372,16 +377,15 @@ fn writeTlsHttp1Response(
         .stream => |st| {
             defer if (st.releaseFn) |rel| rel(st.ctx);
             const head = formatHttp1ResponseHead(resp, write_slice) catch {
-                _ = writeTlsAll(ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error");
+                _ = writeTlsAll(io, ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error", write_timeout_ms);
                 return;
             };
-            if (!writeTlsAll(ssl, head)) return;
+            if (!writeTlsAll(io, ssl, head, write_timeout_ms)) return;
 
             var chunk_payload: [4096]u8 = undefined;
             var chunk_hdr: [32]u8 = undefined;
             var finished_cleanly = false;
-            var iterations: u32 = 0;
-            while (iterations < 65536) : (iterations += 1) {
+            while (true) {
                 const maybe_n = st.nextFn(st.ctx, &chunk_payload) catch break;
                 const n = maybe_n orelse {
                     finished_cleanly = true;
@@ -391,13 +395,14 @@ fn writeTlsHttp1Response(
                     finished_cleanly = true;
                     break;
                 }
+                if (n > chunk_payload.len) break;
                 const hdr = std.fmt.bufPrint(&chunk_hdr, "{x}\r\n", .{n}) catch break;
-                if (!writeTlsAll(ssl, hdr)) break;
-                if (!writeTlsAll(ssl, chunk_payload[0..n])) break;
-                if (!writeTlsAll(ssl, "\r\n")) break;
+                if (!writeTlsAll(io, ssl, hdr, write_timeout_ms)) break;
+                if (!writeTlsAll(io, ssl, chunk_payload[0..n], write_timeout_ms)) break;
+                if (!writeTlsAll(io, ssl, "\r\n", write_timeout_ms)) break;
             }
             if (finished_cleanly) {
-                _ = writeTlsAll(ssl, "0\r\n\r\n");
+                _ = writeTlsAll(io, ssl, "0\r\n\r\n", write_timeout_ms);
             }
         },
     }
@@ -409,36 +414,92 @@ const ReadOutcome = union(enum) {
     bad_request,
 };
 
+fn decodeChunkedInPlace(
+    read_buf: []u8,
+    body_offset: usize,
+    total: usize,
+    max_body_bytes: u32,
+) union(enum) { incomplete, ok: usize, payload_too_large, bad_request } {
+    var dec = http_wire.ChunkedDecoder{};
+    const encoded = read_buf[body_offset..total];
+    var rpos: usize = 0;
+    var wpos: usize = 0;
+    var tmp: [4096]u8 = undefined;
+
+    while (!dec.isDone()) {
+        if (rpos >= encoded.len) {
+            return if (total >= read_buf.len) .payload_too_large else .incomplete;
+        }
+        const avail_out = @min(tmp.len, @as(usize, max_body_bytes) + 1 -| wpos);
+        const res = dec.feed(encoded[rpos..], tmp[0..avail_out]) catch return .bad_request;
+        if (res.consumed == 0 and res.written == 0 and !dec.isDone()) {
+            return if (total >= read_buf.len) .payload_too_large else .incomplete;
+        }
+        if (wpos + res.written > max_body_bytes) return .payload_too_large;
+        if (res.written > 0) {
+            std.mem.copyForwards(
+                u8,
+                read_buf[body_offset + wpos .. body_offset + wpos + res.written],
+                tmp[0..res.written],
+            );
+            wpos += res.written;
+        }
+        rpos += res.consumed;
+    }
+
+    if (rpos != encoded.len) return .bad_request;
+    return .{ .ok = body_offset + wpos };
+}
+
 fn readHttp1Request(
     io: std.Io,
     stream: *const core_io.os_driver.TcpStream,
     read_buf: []u8,
     max_body_bytes: u32,
+    read_timeout_ms: u32,
 ) ReadOutcome {
     assert(read_buf.len >= http_wire.header_bytes_max);
 
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    const timeout_ns: i96 = @as(i96, @max(100, read_timeout_ms)) * std.time.ns_per_ms;
+    const deadline_ns = start_ns + timeout_ns;
+
     var total: usize = 0;
     var expected_total: ?usize = null;
+    var is_chunked = false;
+    var body_offset: usize = 0;
 
-    var iterations: u32 = 0;
-    const iterations_max: u32 = 4096;
-    while (iterations < iterations_max) : (iterations += 1) {
+    while (std.Io.Clock.awake.now(io).nanoseconds < deadline_ns) {
         if (total >= read_buf.len) break;
         const n = stream.read(io, read_buf[total..]) catch return .bad_request;
         if (n == 0) break;
         total += n;
 
-        if (expected_total == null) {
+        if (expected_total == null and !is_chunked) {
             const head_slice = read_buf[0..@min(total, http_wire.header_bytes_max)];
             const parsed = http_wire.parseHttp1Head(head_slice) catch |err| switch (err) {
                 error.Incomplete => continue,
                 else => return .{ .ok = read_buf[0..total] },
             };
-            const cl = parsed.content_length orelse 0;
-            if (cl > max_body_bytes or @as(u64, parsed.body_offset) + cl > read_buf.len) {
-                return .payload_too_large;
+            body_offset = parsed.body_offset;
+            if (parsed.chunked) {
+                is_chunked = true;
+            } else {
+                const cl = parsed.content_length orelse 0;
+                if (cl > max_body_bytes or @as(u64, parsed.body_offset) + cl > read_buf.len) {
+                    return .payload_too_large;
+                }
+                expected_total = @as(usize, parsed.body_offset) + @as(usize, @intCast(cl));
             }
-            expected_total = @as(usize, parsed.body_offset) + @as(usize, @intCast(cl));
+        }
+
+        if (is_chunked) {
+            switch (decodeChunkedInPlace(read_buf, body_offset, total, max_body_bytes)) {
+                .incomplete => continue,
+                .ok => |final_len| return .{ .ok = read_buf[0..final_len] },
+                .payload_too_large => return .payload_too_large,
+                .bad_request => return .bad_request,
+            }
         }
 
         if (expected_total) |exp| {
@@ -447,6 +508,13 @@ fn readHttp1Request(
     }
 
     if (total == 0) return .bad_request;
+    if (is_chunked) {
+        return switch (decodeChunkedInPlace(read_buf, body_offset, total, max_body_bytes)) {
+            .ok => |final_len| .{ .ok = read_buf[0..final_len] },
+            .payload_too_large => .payload_too_large,
+            .incomplete, .bad_request => .bad_request,
+        };
+    }
     if (expected_total) |exp| {
         if (total < exp) return .bad_request;
         return .{ .ok = read_buf[0..exp] };
@@ -455,35 +523,67 @@ fn readHttp1Request(
 }
 
 fn readTlsHttp1Request(
+    io: std.Io,
     ssl: *c.SSL,
     read_buf: []u8,
     max_body_bytes: u32,
+    read_timeout_ms: u32,
 ) ReadOutcome {
     assert(read_buf.len >= http_wire.header_bytes_max);
 
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    const timeout_ns: i96 = @as(i96, @max(100, read_timeout_ms)) * std.time.ns_per_ms;
+    const deadline_ns = start_ns + timeout_ns;
+
     var total: usize = 0;
     var expected_total: ?usize = null;
+    var is_chunked = false;
+    var body_offset: usize = 0;
 
-    var iterations: u32 = 0;
-    const iterations_max: u32 = 4096;
-    while (iterations < iterations_max) : (iterations += 1) {
+    while (std.Io.Clock.awake.now(io).nanoseconds < deadline_ns) {
         if (total >= read_buf.len) break;
-        const rem = read_buf.len - total;
+        const rem = @min(read_buf.len - total, 16384);
         const n = c.SSL_read(ssl, read_buf.ptr + total, @intCast(rem));
-        if (n <= 0) break;
+        if (n <= 0) {
+            const ssl_err = c.SSL_get_error(ssl, n);
+            if (ssl_err == c.SSL_ERROR_WANT_READ or ssl_err == c.SSL_ERROR_WANT_WRITE) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            if (comptime builtin.os.tag != .windows) {
+                if (ssl_err == c.SSL_ERROR_SYSCALL and std.c._errno().* == @intFromEnum(std.posix.E.INTR)) {
+                    continue;
+                }
+            }
+            break;
+        }
         total += @intCast(n);
 
-        if (expected_total == null) {
+        if (expected_total == null and !is_chunked) {
             const head_slice = read_buf[0..@min(total, http_wire.header_bytes_max)];
             const parsed = http_wire.parseHttp1Head(head_slice) catch |err| switch (err) {
                 error.Incomplete => continue,
                 else => return .{ .ok = read_buf[0..total] },
             };
-            const cl = parsed.content_length orelse 0;
-            if (cl > max_body_bytes or @as(u64, parsed.body_offset) + cl > read_buf.len) {
-                return .payload_too_large;
+            body_offset = parsed.body_offset;
+            if (parsed.chunked) {
+                is_chunked = true;
+            } else {
+                const cl = parsed.content_length orelse 0;
+                if (cl > max_body_bytes or @as(u64, parsed.body_offset) + cl > read_buf.len) {
+                    return .payload_too_large;
+                }
+                expected_total = @as(usize, parsed.body_offset) + @as(usize, @intCast(cl));
             }
-            expected_total = @as(usize, parsed.body_offset) + @as(usize, @intCast(cl));
+        }
+
+        if (is_chunked) {
+            switch (decodeChunkedInPlace(read_buf, body_offset, total, max_body_bytes)) {
+                .incomplete => continue,
+                .ok => |final_len| return .{ .ok = read_buf[0..final_len] },
+                .payload_too_large => return .payload_too_large,
+                .bad_request => return .bad_request,
+            }
         }
 
         if (expected_total) |exp| {
@@ -492,6 +592,13 @@ fn readTlsHttp1Request(
     }
 
     if (total == 0) return .bad_request;
+    if (is_chunked) {
+        return switch (decodeChunkedInPlace(read_buf, body_offset, total, max_body_bytes)) {
+            .ok => |final_len| .{ .ok = read_buf[0..final_len] },
+            .payload_too_large => .payload_too_large,
+            .incomplete, .bad_request => .bad_request,
+        };
+    }
     if (expected_total) |exp| {
         if (total < exp) return .bad_request;
         return .{ .ok = read_buf[0..exp] };
@@ -499,12 +606,14 @@ fn readTlsHttp1Request(
     return .bad_request;
 }
 
-fn writeTlsAll(ssl: *c.SSL, data: []const u8) bool {
+fn writeTlsAll(io: std.Io, ssl: *c.SSL, data: []const u8, write_timeout_ms: u32) bool {
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    const timeout_ns: i96 = @as(i96, @max(100, write_timeout_ms)) * std.time.ns_per_ms;
+    const deadline_ns = start_ns + timeout_ns;
+
     var written: usize = 0;
-    var iterations: u32 = 0;
-    const iterations_max: u32 = 4096;
-    while (written < data.len and iterations < iterations_max) : (iterations += 1) {
-        const rem = data.len - written;
+    while (written < data.len and std.Io.Clock.awake.now(io).nanoseconds < deadline_ns) {
+        const rem = @min(data.len - written, 16384);
         const n = c.SSL_write(ssl, data.ptr + written, @intCast(rem));
         if (n > 0) {
             written += @intCast(n);
@@ -514,6 +623,11 @@ fn writeTlsAll(ssl: *c.SSL, data: []const u8) bool {
         if (ssl_err == c.SSL_ERROR_WANT_READ or ssl_err == c.SSL_ERROR_WANT_WRITE) {
             std.atomic.spinLoopHint();
             continue;
+        }
+        if (comptime builtin.os.tag != .windows) {
+            if (ssl_err == c.SSL_ERROR_SYSCALL and std.c._errno().* == @intFromEnum(std.posix.E.INTR)) {
+                continue;
+            }
         }
         return false;
     }
@@ -613,7 +727,7 @@ pub fn serveHttp1Listener(
             std.crypto.secureZero(u8, read_slice);
         }
 
-        const outcome = readHttp1Request(io, &stream, read_slice, cfg.max_body_bytes);
+        const outcome = readHttp1Request(io, &stream, read_slice, cfg.max_body_bytes, cfg.read_timeout_ms);
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
 
         const resp: http_server.Response = switch (outcome) {
@@ -704,6 +818,9 @@ pub fn serveTlsListener(
 
     if (cfg.cert_pem_path != null and cfg.key_pem_path != null) {
         try pki.x509.loadPemFilesIntoSslCtx(io, ssl_ctx, cfg.cacert_pem_path, cfg.cert_pem_path, cfg.key_pem_path);
+        if (cfg.cacert_pem_path != null) {
+            c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
+        }
     } else {
         ephemeral_leaf = try pki.x509.issueLeaf(null, cfg.ephemeral_cn.ptr, cfg.ephemeral_san.ptr, .server_auth, 1, 86400);
         if (c.SSL_CTX_use_certificate(ssl_ctx, @ptrCast(ephemeral_leaf.?.cert)) != 1) return error.CertLoadFailed;
@@ -736,20 +853,29 @@ pub fn serveTlsListener(
 
         const ssl = c.SSL_new(ssl_ctx) orelse continue;
         defer c.SSL_free(ssl);
-        if (c.SSL_set_fd(ssl, stream.handle()) != 1) continue;
+        const fd_c: c_int = if (comptime builtin.os.tag == .windows)
+            @intCast(@intFromPtr(stream.handle()))
+        else
+            @intCast(stream.handle());
+        if (c.SSL_set_fd(ssl, fd_c) != 1) continue;
         if (c.SSL_accept(ssl) != 1) continue;
         defer _ = c.SSL_shutdown(ssl);
 
-        const outcome = readTlsHttp1Request(ssl, read_slice, cfg.serve.max_body_bytes);
+        var peer_cn_buf: [128]u8 = undefined;
+        var peer_san_buf: [256]u8 = undefined;
+        const maybe_peer_cert = http_server.tls_filter.extractPeerCertFromSsl(ssl, &peer_cn_buf, &peer_san_buf);
+        const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
+
+        const outcome = readTlsHttp1Request(io, ssl, read_slice, cfg.serve.max_body_bytes, cfg.serve.read_timeout_ms);
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
 
         const resp: http_server.Response = switch (outcome) {
             .payload_too_large => .{ .status = 413, .body = .{ .slice = "payload too large" } },
             .bad_request => .{ .status = 400, .body = .{ .slice = "bad request" } },
-            .ok => |req_bytes| app.dispatchRawWithContext(req_bytes, null, now_ns, app_ctx, scratch_slice),
+            .ok => |req_bytes| app.dispatchRawWithContext(req_bytes, peer_cert_ptr, now_ns, app_ctx, scratch_slice),
         };
 
-        writeTlsHttp1Response(ssl, &resp, write_slice);
+        writeTlsHttp1Response(io, ssl, &resp, write_slice, cfg.serve.write_timeout_ms);
     }
 }
 
@@ -967,7 +1093,7 @@ test "formatHttp1Response writes status, content-type, custom headers, and rejec
     try std.testing.expectError(error.InvalidHeader, formatHttp1Response(&bad_resp, &out));
 }
 
-test "serveHttp1Listener handles live TCP loopback with app_ctx, scratch, CSP, and 413 body cap" {
+test "serveHttp1Listener handles live TCP loopback with app_ctx, scratch, CSP, chunked request body, and 413 body cap" {
     if (builtin.os.tag == .windows) return;
     const io = std.testing.io;
 
@@ -1014,7 +1140,7 @@ test "serveHttp1Listener handles live TCP loopback with app_ctx, scratch, CSP, a
     const serverFn = struct {
         fn run(args: ServerArgs) void {
             serveHttp1Listener(args.io, TestApp, args.app, args.app_ctx, args.listener, .{
-                .max_requests = 3,
+                .max_requests = 4,
                 .max_body_bytes = 128,
             }) catch {};
         }
@@ -1052,7 +1178,17 @@ test "serveHttp1Listener handles live TCP loopback with app_ctx, scratch, CSP, a
         try std.testing.expect(std.mem.endsWith(u8, resp_wire, "\r\n\r\nsurface:s42:pins"));
     }
 
-    // Request 3: Oversized Content-Length -> 413 Payload Too Large
+    // Request 3: POST /surfaces/s99 with chunked Transfer-Encoding body
+    {
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli.close(io);
+        try cli.writeAll(io, "POST /surfaces/s99 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nchun\r\n3\r\nked\r\n0\r\n\r\n");
+        var buf: [512]u8 = undefined;
+        const n = try cli.read(io, &buf);
+        try std.testing.expect(std.mem.endsWith(u8, buf[0..n], "\r\n\r\nsurface:s99:chunked"));
+    }
+
+    // Request 4: Oversized Content-Length -> 413 Payload Too Large
     {
         var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
         defer cli.close(io);
