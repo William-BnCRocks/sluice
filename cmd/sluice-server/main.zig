@@ -785,7 +785,7 @@ fn handleReverseProxy(
     // Validate HTTP/1.1 response framing from upstream before relaying (SF-013: no smuggling either direction),
     // skipping up to 8 1xx interim response heads (except 101 Switching Protocols).
     var resp_start: usize = 0;
-    var parsed_resp: http_wire.ParsedHttp1Response = undefined;
+    var parsed_resp: http_wire.ParsedResponse = undefined;
     var interim_seen: u32 = 0;
     while (true) {
         if (resp_start >= total) {
@@ -848,7 +848,8 @@ fn handleReverseProxy(
                     .status = 502,
                     .valid_upstream = false,
                 };
-            };
+            }
+;
             if (step.consumed == 0 and step.written == 0 and !dec.isDone()) {
                 return .{
                     .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
@@ -1257,7 +1258,11 @@ fn dispatchPumpRequest(
                 const up_head = res.wire[0..sep];
                 const body_start: usize = sep + 4;
                 const raw_body_len: usize = res.wire.len - body_start;
-                const wire_in_slot = (@intFromPtr(res.wire.ptr) == @intFromPtr(&slot.data[0]));
+                const wire_ptr = @intFromPtr(res.wire.ptr);
+                const slot_base = @intFromPtr(&slot.data[0]);
+                const wire_in_slot = (wire_ptr >= slot_base and wire_ptr < slot_base + slot.data.len);
+                const wire_slot_off: usize = if (wire_in_slot) (wire_ptr - slot_base) else 0;
+                const slot_body_start: usize = wire_slot_off + body_start;
                 const conn_hdr = findHeaderValue(up_head, "Connection");
 
                 var resp = http_server.Response{
@@ -1298,8 +1303,8 @@ fn dispatchPumpRequest(
                 if (is_bodyless) {
                     decoded_slice = "";
                 } else if (!bad_framing and is_chunked) {
-                    if (wire_in_slot and raw_body_len > 0) {
-                        decoded_slice = decodeChunkedBodyInPlace(slot.data[body_start .. body_start + raw_body_len]) catch blk: {
+                    if (wire_in_slot and raw_body_len > 0 and slot_body_start + raw_body_len <= slot.data.len) {
+                        decoded_slice = decodeChunkedBodyInPlace(slot.data[slot_body_start .. slot_body_start + raw_body_len]) catch blk: {
                             bad_framing = true;
                             break :blk "";
                         };
@@ -1324,7 +1329,7 @@ fn dispatchPumpRequest(
 
                 const h2_inline_limit: usize = http_server.stream_pump.h2_resp_buf_bytes;
                 if (wire_in_slot and decoded_slice.len > h2_inline_limit) {
-                    slot.start = body_start;
+                    slot.start = slot_body_start;
                     slot.len = decoded_slice.len;
                     slot.off = 0;
                     resp.body = .{ .stream = .{
@@ -1537,7 +1542,9 @@ pub fn main(init: std.process.Init) !void {
     var h3_probe_port: ?u16 = null;
     var h3_probe_path: []const u8 = "/healthz";
 
-    var args = init.minimal.args.iterate();
+    var arg_buf: [8192]u8 = undefined;
+    var arg_fba = std.heap.FixedBufferAllocator.init(&arg_buf);
+    var args = try init.minimal.args.iterateAllocator(arg_fba.allocator());
     _ = args.next();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
