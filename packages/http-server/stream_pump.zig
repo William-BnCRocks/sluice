@@ -7,6 +7,7 @@ const build_options = @import("build_options");
 const core_io = @import("core_io");
 const http_wire = @import("http_wire");
 const realtime = @import("realtime");
+const tls = @import("tls");
 const http_server = @import("root.zig");
 
 const c = if (build_options.enable_h2) http_wire.c_cores.c else struct {};
@@ -58,6 +59,7 @@ pub const HttpRequestEvent = struct {
     stream_id: i32 = 0,
     raw_len: u32,
     now_ns: i64,
+    peer_addr: core_io.Address = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 },
 };
 
 pub const WsFrameEvent = struct {
@@ -478,6 +480,56 @@ fn h2DataReadCb(
     }
 }
 
+/// Rewrites an HTTP/1.1 request header block after in-place chunked decoding so
+/// `Transfer-Encoding` is replaced with an authoritative `Content-Length: <body_len>`.
+pub fn normalizeDechunkedRequest(
+    buf: []u8,
+    body_off: usize,
+    decoded_body: []const u8,
+) ?u32 {
+    if (body_off < 4 or body_off > http_wire.header_bytes_max) return null;
+    const raw_head = buf[0 .. body_off - 4];
+    var head_tmp: [http_wire.header_bytes_max]u8 = undefined;
+    var pos: usize = 0;
+
+    var lines = std.mem.splitSequence(u8, raw_head, "\r\n");
+    const req_line = lines.next() orelse return null;
+    if (pos + req_line.len + 2 > head_tmp.len) return null;
+    @memcpy(head_tmp[pos .. pos + req_line.len], req_line);
+    pos += req_line.len;
+    @memcpy(head_tmp[pos .. pos + 2], "\r\n");
+    pos += 2;
+
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+            const hname = std.mem.trim(u8, line[0..colon], " \t");
+            if (std.ascii.eqlIgnoreCase(hname, "transfer-encoding") or
+                std.ascii.eqlIgnoreCase(hname, "content-length"))
+            {
+                continue;
+            }
+        }
+        if (pos + line.len + 2 > head_tmp.len) return null;
+        @memcpy(head_tmp[pos .. pos + line.len], line);
+        pos += line.len;
+        @memcpy(head_tmp[pos .. pos + 2], "\r\n");
+        pos += 2;
+    }
+
+    const cl_line = std.fmt.bufPrint(
+        head_tmp[pos..],
+        "Content-Length: {d}\r\n\r\n",
+        .{decoded_body.len},
+    ) catch return null;
+    pos += cl_line.len;
+
+    if (pos + decoded_body.len > buf.len) return null;
+    std.mem.copyForwards(u8, buf[0..pos], head_tmp[0..pos]);
+    std.mem.copyForwards(u8, buf[pos .. pos + decoded_body.len], decoded_body);
+    return @intCast(pos + decoded_body.len);
+}
+
 pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime max_events: u32) type {
     comptime {
         assert(max_conns > 0 and max_conns <= conns_max_cap);
@@ -505,9 +557,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             mode: ConnMode = .http1,
             conn_id: ConnId = 0,
             fd: core_io.poller.SocketHandle = core_io.poller.invalid_socket,
+            peer_addr: core_io.Address = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 },
+            proxy_v2_done: bool = true,
+            proxy_v2_len: u8 = 0,
+            proxy_v2_buf: [core_io.proxy_v2.inet6_header_bytes]u8 = @splat(0),
             filter: ByteFilter.ConnState = .{},
             handshake_done: bool = false,
             request_dispatched: bool = false,
+            req_chunked: bool = false,
+            retained_for_drain: bool = false,
             close_after_flush: bool = false,
             close_reason: CloseReason = .response_sent,
             last_activity_ns: i64 = 0,
@@ -573,12 +631,25 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 }
                 return self.filter.pendingRawBytes() > 0;
             }
+
+            fn wantsSocketWrite(self: *const ConnSlot) bool {
+                if (self.tx_off < self.tx_len) return true;
+                if (self.filter.pendingRawBytes() > 0) return true;
+                if (comptime use_h2) {
+                    if (self.h2_sess) |hs| {
+                        if (c.nghttp2_session_want_write(hs) != 0) return true;
+                    }
+                }
+                return false;
+            }
         };
 
         cfg: ByteFilter.Config,
         filter_ctx: ByteFilter.Context,
         h2_opts: H2OptionPtr = if (use_h2) null else {},
         h2_cbs: H2CallbacksPtr = if (use_h2) null else {},
+        proxy_v2_mode: http_server.snapshot.ProxyV2Mode = .off,
+        trusted_proxies: http_server.conn_pipeline.TrustedProxyList = .{},
 
         slots: [max_conns]ConnSlot = @splat(.{}),
         active_conns: u32 = 0,
@@ -621,16 +692,23 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.filter_ctx = filter_ctx;
             self.h2_opts = h2_opts;
             self.h2_cbs = h2_cbs;
+            self.proxy_v2_mode = .off;
+            self.trusted_proxies.clear();
             for (&self.slots) |*slot| {
                 slot.active = false;
                 slot.mode = .http1;
                 slot.conn_id = 0;
                 slot.fd = core_io.poller.invalid_socket;
+                slot.peer_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 };
+                slot.proxy_v2_done = true;
+                slot.proxy_v2_len = 0;
                 slot.filter = .{};
                 slot.handshake_done = false;
                 slot.req_len = 0;
                 slot.expected_req_len = null;
                 slot.request_dispatched = false;
+                slot.req_chunked = false;
+                slot.retained_for_drain = false;
                 slot.tx_off = 0;
                 slot.tx_len = 0;
                 slot.body_stream = .none;
@@ -705,6 +783,35 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.filter_ctx.deinit();
         }
 
+        /// Configures pre-TLS PROXY protocol v2 parsing mode (`.off`, `.optional`, `.required`).
+        pub fn setProxyV2Mode(self: *Self, mode: http_server.snapshot.ProxyV2Mode) void {
+            self.proxy_v2_mode = mode;
+        }
+
+        /// Registers a trusted proxy IPv4 CIDR block permitted to supply pre-TLS PROXY v2 headers.
+        pub fn allowTrustedProxyIpv4(
+            self: *Self,
+            net_ip: [4]u8,
+            prefix_len: u8,
+        ) error{ InvalidPrefixLength, TooManyEntries }!void {
+            try self.trusted_proxies.allowIpv4(net_ip, prefix_len);
+        }
+
+        pub fn clearTrustedProxies(self: *Self) void {
+            self.trusted_proxies.clear();
+        }
+
+        pub fn isTrustedProxyPeer(self: *const Self, peer_addr: core_io.Address) bool {
+            return self.trusted_proxies.isTrusted(.{
+                .inet4 = .{
+                    .src_ip = peer_addr.ip_v4,
+                    .dst_ip = .{ 0, 0, 0, 0 },
+                    .src_port = peer_addr.port,
+                    .dst_port = 0,
+                },
+            });
+        }
+
         pub fn activeCount(self: *const Self) u32 {
             return self.active_conns;
         }
@@ -714,7 +821,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         /// Stops accepting new connections and closes idle slots that have no in-flight
-        /// request or pending response bytes, while continuing to flush active responses.
+        /// request or pending response bytes, while allowing partially received HTTP/1.1
+        /// requests and active responses to finish within the drain window.
         pub fn beginDrain(self: *Self) void {
             self.accept_enabled = false;
             self.draining = true;
@@ -738,7 +846,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         }
                     }
                 }
-                const has_in_flight = slot.request_dispatched or slot.hasDispatchedH2Stream();
+                slot.retained_for_drain = (slot.mode == .http1 and !slot.request_dispatched and slot.req_len > 0);
+                const has_in_flight = slot.request_dispatched or slot.retained_for_drain or slot.hasDispatchedH2Stream();
                 if (!has_in_flight and !slot.hasPendingTx()) {
                     self.releaseSlot(slot, true, .app_closed);
                 } else {
@@ -769,6 +878,21 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 return self.filter_ctx.cert_generation;
             }
             return 0;
+        }
+
+        /// Extracts verified mTLS client certificate identity (`PeerCert`) for `conn_id`
+        /// into caller-owned `cn_buf` and `san_buf` when `ByteFilter.ConnState` supports TLS peer verification.
+        pub fn extractPeerCert(self: *const Self, conn_id: ConnId, cn_buf: []u8, san_buf: []u8) ?tls.PeerCert {
+            if (comptime !@hasDecl(ByteFilter.ConnState, "extractPeerCert")) return null;
+            const idx = self.findSlotIndex(conn_id) orelse return null;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done) return null;
+            return slot.filter.extractPeerCert(cn_buf, san_buf);
+        }
+
+        pub fn peerAddress(self: *const Self, conn_id: ConnId) ?core_io.Address {
+            const idx = self.findSlotIndex(conn_id) orelse return null;
+            return self.slots[idx].peer_addr;
         }
 
         pub fn pollEvent(self: *Self) ?StreamPumpEvent {
@@ -826,14 +950,19 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.fd = core_io.poller.invalid_socket;
             }
             std.crypto.secureZero(u8, &slot.req_buf);
+            std.crypto.secureZero(u8, &slot.proxy_v2_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.req_chunked = false;
+            slot.proxy_v2_done = true;
+            slot.proxy_v2_len = 0;
             slot.tx_off = 0;
             slot.tx_len = 0;
             slot.body_stream.clear();
             slot.mode = .http1;
             slot.handshake_done = false;
             slot.request_dispatched = false;
+            slot.retained_for_drain = false;
             slot.close_after_flush = false;
             slot.active = false;
             if (self.active_conns > 0) self.active_conns -= 1;
@@ -845,10 +974,19 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         /// Opens a new sans-IO / `SimNet` connection slot (`fd = invalid_socket`).
         pub fn openConn(self: *Self, now_ns: i64) !ConnId {
-            return self.openConnWithFd(core_io.poller.invalid_socket, now_ns);
+            return self.openConnWithFdAndPeer(core_io.poller.invalid_socket, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, now_ns);
         }
 
-        fn openConnWithFd(self: *Self, fd: core_io.poller.SocketHandle, now_ns: i64) !ConnId {
+        /// Opens a new sans-IO / `SimNet` connection slot with an explicit peer address.
+        pub fn openConnWithPeer(self: *Self, peer_addr: core_io.Address, now_ns: i64) !ConnId {
+            return self.openConnWithFdAndPeer(core_io.poller.invalid_socket, peer_addr, now_ns);
+        }
+
+        fn openConnWithFdAndPeer(self: *Self, fd: core_io.poller.SocketHandle, peer_addr: core_io.Address, now_ns: i64) !ConnId {
+            const peer_trusted = self.isTrustedProxyPeer(peer_addr);
+            if (self.proxy_v2_mode == .required and !peer_trusted) {
+                return error.UntrustedProxyPeer;
+            }
             for (&self.slots) |*slot| {
                 if (slot.active) continue;
 
@@ -857,12 +995,14 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 const cid = self.next_conn_id;
                 self.next_conn_id +%= 1;
                 if (self.next_conn_id == 0) self.next_conn_id = 1;
-
                 slot.* = .{
                     .active = true,
                     .mode = .http1,
                     .conn_id = cid,
                     .fd = fd,
+                    .peer_addr = peer_addr,
+                    .proxy_v2_done = (self.proxy_v2_mode == .off) or (self.proxy_v2_mode == .optional and !peer_trusted),
+                    .proxy_v2_len = 0,
                     .filter = filter_state,
                     .last_activity_ns = now_ns,
                 };
@@ -878,17 +1018,99 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.releaseSlot(&self.slots[idx], true, .app_closed);
         }
 
-        /// Feeds raw wire bytes (plaintext for `PassThroughFilter`, TLS ciphertext for `Tls13BioFilter`).
+        /// Feeds raw wire bytes (plaintext for `PassThroughFilter`, TLS ciphertext for `Tls13BioFilter`,
+        /// preceded by optional/required PROXY v2 header when `proxy_v2_mode != .off`).
         pub fn feedRaw(self: *Self, conn_id: ConnId, wire_bytes: []const u8, now_ns: i64) !usize {
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
             if (wire_bytes.len == 0) return 0;
 
-            const written = slot.filter.feedRaw(wire_bytes);
-            if (written == 0) return 0;
-            slot.last_activity_ns = now_ns;
-            self.stepSlot(idx, now_ns);
-            return written;
+            var payload = wire_bytes;
+            var consumed_total: usize = 0;
+
+            if (!slot.proxy_v2_done) {
+                if (!self.isTrustedProxyPeer(slot.peer_addr)) {
+                    if (self.proxy_v2_mode == .required) {
+                        self.releaseSlot(slot, true, .bad_request);
+                        return consumed_total;
+                    }
+                    slot.proxy_v2_done = true;
+                }
+            }
+
+            if (!slot.proxy_v2_done) {
+                const avail = slot.proxy_v2_buf.len - slot.proxy_v2_len;
+                const take = @min(avail, payload.len);
+                @memcpy(slot.proxy_v2_buf[slot.proxy_v2_len .. slot.proxy_v2_len + take], payload[0..take]);
+                slot.proxy_v2_len += @intCast(take);
+                consumed_total += take;
+                payload = payload[take..];
+
+                const slice = slot.proxy_v2_buf[0..slot.proxy_v2_len];
+                if (self.proxy_v2_mode == .optional) {
+                    const cmp_len = @min(slice.len, core_io.proxy_v2.signature.len);
+                    if (!std.mem.eql(u8, slice[0..cmp_len], core_io.proxy_v2.signature[0..cmp_len])) {
+                        slot.proxy_v2_done = true;
+                        const pushed = slot.filter.feedRaw(slice);
+                        slot.last_activity_ns = now_ns;
+                        if (pushed < slice.len) {
+                            self.stepSlot(idx, now_ns);
+                            return consumed_total;
+                        }
+                    }
+                }
+
+                if (!slot.proxy_v2_done) {
+                    const hdr = core_io.proxy_v2.parse(slice) catch |err| switch (err) {
+                        error.Incomplete => {
+                            if (slot.proxy_v2_len == slot.proxy_v2_buf.len) {
+                                self.releaseSlot(slot, true, .bad_request);
+                            }
+                            return consumed_total;
+                        },
+                        else => {
+                            self.releaseSlot(slot, true, .bad_request);
+                            return consumed_total;
+                        },
+                    };
+                    if (hdr.command == .proxy) {
+                        switch (hdr.endpoint) {
+                            .inet4 => |ep| {
+                                slot.peer_addr = .{ .ip_v4 = ep.src_ip, .port = ep.src_port };
+                            },
+                            .inet6 => |ep| {
+                                // Map IPv4-mapped IPv6 (::ffff:a.b.c.d) to ip_v4.
+                                if (std.mem.allEqual(u8, ep.src_ip[0..10], 0) and ep.src_ip[10] == 0xFF and ep.src_ip[11] == 0xFF) {
+                                    slot.peer_addr = .{
+                                        .ip_v4 = .{ ep.src_ip[12], ep.src_ip[13], ep.src_ip[14], ep.src_ip[15] },
+                                        .port = ep.src_port,
+                                    };
+                                }
+                            },
+                            .unspec => {},
+                        }
+                    }
+                    slot.proxy_v2_done = true;
+                    slot.last_activity_ns = now_ns;
+                    const leftover = slice[hdr.consumed_bytes..];
+                    if (leftover.len > 0) {
+                        _ = slot.filter.feedRaw(leftover);
+                    }
+                }
+            }
+
+            if (payload.len > 0) {
+                const written = slot.filter.feedRaw(payload);
+                consumed_total += written;
+                if (written > 0) {
+                    slot.last_activity_ns = now_ns;
+                }
+            }
+
+            if (consumed_total > 0) {
+                self.stepSlot(idx, now_ns);
+            }
+            return consumed_total;
         }
 
         /// Alias for `feedRaw` preserving `TlsPump` ergonomics.
@@ -914,7 +1136,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (slot.mode == .http2) self.flushH2Tx(slot);
                 self.pumpBodyStream(slot);
                 self.drainFilterIntoTx(slot);
-                if (slot.close_after_flush and !slot.request_dispatched and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
+                if (slot.close_after_flush and !slot.retained_for_drain and !slot.request_dispatched and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
                     self.releaseSlot(slot, true, slot.close_reason);
                 }
             }
@@ -943,6 +1165,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 return;
             };
 
+            slot.body_stream.clear();
+
             switch (resp.body) {
                 .empty => {
                     slot.filter.writePlain(head);
@@ -970,16 +1194,19 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 },
                 .stream => |st| {
                     slot.filter.writePlain(head);
-                    slot.body_stream.clear();
                     slot.body_stream = .{ .stream = .{ .ctx = st.ctx, .nextFn = st.nextFn, .releaseFn = st.releaseFn } };
                     slot.close_reason = .response_sent;
                 },
             }
 
-            std.crypto.secureZero(u8, &slot.req_buf);
-            slot.req_len = 0;
-            slot.expected_req_len = null;
-            slot.request_dispatched = false;
+            slot.retained_for_drain = false;
+            if (slot.body_stream == .none) {
+                std.crypto.secureZero(u8, &slot.req_buf);
+                slot.req_len = 0;
+                slot.expected_req_len = null;
+                slot.req_chunked = false;
+                slot.request_dispatched = false;
+            }
             self.pumpBodyStream(slot);
             self.drainFilterIntoTx(slot);
         }
@@ -989,10 +1216,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const slot = &self.slots[idx];
             if (!slot.handshake_done) return error.HandshakeIncomplete;
 
+            slot.body_stream.clear();
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.req_chunked = false;
             slot.request_dispatched = false;
+            slot.retained_for_drain = false;
             slot.filter.writePlain(wire_bytes);
             slot.filter.shutdown();
             slot.close_after_flush = true;
@@ -1017,10 +1247,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 .{accept_key},
             ) catch return error.BufferTooSmall;
 
+            slot.body_stream.clear();
             slot.filter.writePlain(resp);
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.req_chunked = false;
             slot.request_dispatched = false;
             slot.close_after_flush = false;
             slot.mode = .websocket;
@@ -1061,6 +1293,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 "Content-Type: text/event-stream\r\n" ++
                 "Cache-Control: no-cache\r\n" ++
                 "Connection: keep-alive\r\n\r\n";
+            slot.body_stream.clear();
             slot.filter.writePlain(hdr);
             slot.close_after_flush = false;
             slot.mode = .sse;
@@ -1178,7 +1411,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             };
             const rc = c.nghttp2_submit_response2(h2_sess, stream_id, &nvs, nv_count, &provider);
             if (rc != 0) {
-                st.body_stream = .none;
+                st.body_stream.clear();
                 return error.H2SubmitFailed;
             }
 
@@ -1198,7 +1431,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         ) !void {
             defer std.crypto.secureZero(u8, scratch);
             const raw = self.requestBytes(ev) orelse return error.UnknownConn;
-            const resp = app.dispatchRawWithContext(raw, null, ev.now_ns, app_ctx, scratch);
+
+            var peer_cn_buf: [128]u8 = undefined;
+            var peer_san_buf: [256]u8 = undefined;
+            const maybe_peer_cert = self.extractPeerCert(ev.conn_id, &peer_cn_buf, &peer_san_buf);
+            const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
+
+            const resp = app.dispatchRawWithContext(raw, peer_cert_ptr, ev.now_ns, app_ctx, scratch);
             if (resp.body == .slice) {
                 const body_slice = resp.body.slice;
                 if (body_slice.len > 0 and scratch.len > 0) {
@@ -1231,6 +1470,18 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return evicted;
         }
 
+        fn finishBodyStream(slot: *ConnSlot) void {
+            slot.body_stream.clear();
+            std.crypto.secureZero(u8, &slot.req_buf);
+            slot.req_len = 0;
+            slot.expected_req_len = null;
+            slot.req_chunked = false;
+            slot.request_dispatched = false;
+            slot.retained_for_drain = false;
+            slot.filter.shutdown();
+            slot.close_after_flush = true;
+        }
+
         fn pumpBodyStream(self: *Self, slot: *ConnSlot) void {
             _ = self;
             if (slot.body_stream == .none) return;
@@ -1242,35 +1493,32 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 .slice => |*sl| {
                     const rem = sl.data.len - sl.off;
                     if (rem == 0) {
-                        slot.body_stream = .none;
-                        slot.filter.shutdown();
-                        slot.close_after_flush = true;
+                        finishBodyStream(slot);
                         return;
                     }
                     const n = @min(rem, 4096);
                     slot.filter.writePlain(sl.data[sl.off .. sl.off + n]);
                     sl.off += n;
                     if (sl.off >= sl.data.len) {
-                        slot.body_stream = .none;
-                        slot.filter.shutdown();
-                        slot.close_after_flush = true;
+                        finishBodyStream(slot);
                     }
                 },
                 .file_region => |*fr| {
                     if (fr.remaining == 0 or builtin.os.tag == .windows) {
-                        slot.body_stream = .none;
-                        slot.filter.shutdown();
-                        slot.close_after_flush = true;
+                        finishBodyStream(slot);
                         return;
                     }
                     var chunk: [4096]u8 = undefined;
                     const want: usize = @intCast(@min(fr.remaining, chunk.len));
-                    const rc = std.posix.system.pread(fr.fd, &chunk, want, @intCast(fr.offset));
-                    const r: isize = @bitCast(rc);
+                    var r: isize = 0;
+                    while (true) {
+                        const rc = std.posix.system.pread(fr.fd, &chunk, want, @intCast(fr.offset));
+                        r = @bitCast(rc);
+                        if (r < 0 and std.posix.errno(rc) == .INTR) continue;
+                        break;
+                    }
                     if (r <= 0) {
-                        slot.body_stream = .none;
-                        slot.filter.shutdown();
-                        slot.close_after_flush = true;
+                        finishBodyStream(slot);
                         return;
                     }
                     const got: usize = @intCast(r);
@@ -1278,9 +1526,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     fr.offset += got;
                     fr.remaining -= got;
                     if (fr.remaining == 0) {
-                        slot.body_stream = .none;
-                        slot.filter.shutdown();
-                        slot.close_after_flush = true;
+                        finishBodyStream(slot);
                     }
                 },
                 .stream => |st| {
@@ -1298,9 +1544,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         }
                     }
                     slot.filter.writePlain("0\r\n\r\n");
-                    slot.body_stream.clear();
-                    slot.filter.shutdown();
-                    slot.close_after_flush = true;
+                    finishBodyStream(slot);
                 },
             }
         }
@@ -1318,10 +1562,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         fn sendImmediateError(self: *Self, slot: *ConnSlot, wire: []const u8, reason: CloseReason) void {
+            slot.body_stream.clear();
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.req_chunked = false;
             slot.request_dispatched = false;
+            slot.retained_for_drain = false;
             slot.filter.writePlain(wire);
             slot.filter.shutdown();
             slot.close_after_flush = true;
@@ -1419,8 +1666,17 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const slot = &self.slots[cb_ctx.slot_idx];
             if (self.draining) {
                 if (slot.findH2Stream(frame.*.hd.stream_id)) |existing| {
-                    if (!existing.request_dispatched) return 0;
+                    if (!existing.request_dispatched) {
+                        existing.reset();
+                        if (slot.h2_sess) |hs| {
+                            _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
+                        }
+                        return 0;
+                    }
                 } else {
+                    if (slot.h2_sess) |hs| {
+                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
+                    }
                     return 0;
                 }
             }
@@ -1541,6 +1797,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         .stream_id = st.stream_id,
                         .raw_len = raw_len,
                         .now_ns = cb_ctx.now_ns,
+                        .peer_addr = slot.peer_addr,
                     } });
                 } else {
                     const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
@@ -1646,7 +1903,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         fn stepSlot(self: *Self, idx: usize, now_ns: i64) void {
             const slot = &self.slots[idx];
-            if (!slot.active) return;
+            if (!slot.active or !slot.proxy_v2_done) return;
 
             if (!slot.handshake_done) {
                 switch (slot.filter.stepHandshake()) {
@@ -1680,7 +1937,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 } else if (slot.mode == .websocket) {
                     self.stepSlotWebSocket(slot, now_ns);
                     if (!slot.active) return;
-                } else if (slot.mode == .http1 and !slot.request_dispatched and !slot.close_after_flush) {
+                } else if (slot.mode == .http1 and !slot.request_dispatched and (!slot.close_after_flush or slot.retained_for_drain)) {
                     var reads: u32 = 0;
                     while (reads < 16 and slot.req_len < slot.req_buf.len) : (reads += 1) {
                         switch (slot.filter.readPlain(slot.req_buf[slot.req_len..])) {
@@ -1697,6 +1954,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                                 break;
                             },
                         }
+                    }
+
+                    if (self.draining and slot.req_len == 0) {
+                        if (!slot.hasPendingTx()) {
+                            self.releaseSlot(slot, true, .app_closed);
+                        }
+                        return;
                     }
 
                     if (slot.req_len > 0 and slot.expected_req_len == null) {
@@ -1724,8 +1988,37 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                             },
                         };
 
-                        const cl = parsed.content_length orelse 0;
-                        if (cl > self.cfg.max_body_bytes or @as(u64, parsed.body_offset) + cl > slot.req_buf.len) {
+                        if (parsed.chunked) {
+                            slot.req_chunked = true;
+                            slot.expected_req_len = parsed.body_offset;
+                        } else {
+                            const cl = parsed.content_length orelse 0;
+                            if (cl > self.cfg.max_body_bytes or @as(u64, parsed.body_offset) + cl > slot.req_buf.len) {
+                                self.sendImmediateError(
+                                    slot,
+                                    "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\npayload too large",
+                                    .payload_too_large,
+                                );
+                                return;
+                            }
+                            slot.expected_req_len = @intCast(@as(u64, parsed.body_offset) + cl);
+                        }
+                    }
+
+                    if (slot.req_chunked) {
+                        const body_off: usize = slot.expected_req_len orelse 0;
+                        const encoded_body = slot.req_buf[body_off..slot.req_len];
+                        var dec_buf: [req_buf_bytes]u8 = undefined;
+                        var dec = http_wire.ChunkedDecoder{};
+                        const res = dec.feed(encoded_body, &dec_buf) catch {
+                            self.sendImmediateError(
+                                slot,
+                                "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request",
+                                .bad_request,
+                            );
+                            return;
+                        };
+                        if (res.written > self.cfg.max_body_bytes) {
                             self.sendImmediateError(
                                 slot,
                                 "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\npayload too large",
@@ -1733,23 +2026,57 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                             );
                             return;
                         }
-                        slot.expected_req_len = @intCast(@as(u64, parsed.body_offset) + cl);
-                    }
-
-                    if (self.draining) {
-                        if (!slot.hasPendingTx()) {
-                            self.releaseSlot(slot, true, .app_closed);
+                        if (dec.isDone()) {
+                            if (res.consumed != encoded_body.len) {
+                                self.sendImmediateError(
+                                    slot,
+                                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request",
+                                    .bad_request,
+                                );
+                                return;
+                            }
+                            const final_len: u32 = normalizeDechunkedRequest(
+                                &slot.req_buf,
+                                body_off,
+                                dec_buf[0..res.written],
+                            ) orelse {
+                                self.sendImmediateError(
+                                    slot,
+                                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request",
+                                    .bad_request,
+                                );
+                                return;
+                            };
+                            slot.req_len = final_len;
+                            slot.expected_req_len = final_len;
+                            slot.req_chunked = false;
+                            slot.retained_for_drain = false;
+                            slot.request_dispatched = true;
+                            self.pushEvent(.{ .http_request = .{
+                                .conn_id = slot.conn_id,
+                                .slot_idx = @intCast(idx),
+                                .raw_len = final_len,
+                                .now_ns = now_ns,
+                                .peer_addr = slot.peer_addr,
+                            } });
+                        } else if (slot.req_len >= slot.req_buf.len) {
+                            self.sendImmediateError(
+                                slot,
+                                "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\npayload too large",
+                                .payload_too_large,
+                            );
+                            return;
                         }
-                        return;
-                    }
-                    if (slot.expected_req_len) |exp| {
+                    } else if (slot.expected_req_len) |exp| {
                         if (slot.req_len >= exp) {
+                            slot.retained_for_drain = false;
                             slot.request_dispatched = true;
                             self.pushEvent(.{ .http_request = .{
                                 .conn_id = slot.conn_id,
                                 .slot_idx = @intCast(idx),
                                 .raw_len = exp,
                                 .now_ns = now_ns,
+                                .peer_addr = slot.peer_addr,
                             } });
                         }
                     }
@@ -1779,7 +2106,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (slot.mode == .http2) self.flushH2Tx(slot);
                 self.pumpBodyStream(slot);
                 self.drainFilterIntoTx(slot);
-                _ = p.add(slot.fd, idx, true, slot.hasPendingTx());
+                _ = p.add(slot.fd, idx, true, slot.wantsSocketWrite());
             }
 
             const ready = p.wait(poll_timeout_ms);
@@ -1789,10 +2116,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     const ev = p.entry(fi);
                     if (ev.token == listener_token) {
                         if (ev.readable and self.accept_enabled and self.active_conns < max_conns) {
-                            switch (core_io.poller.acceptNonBlocking(listener.handle())) {
-                                .accepted => |fd| {
-                                    _ = self.openConnWithFd(fd, now_ns) catch {
-                                        core_io.poller.closeSocket(fd);
+                            switch (core_io.poller.acceptPeerNonBlocking(listener.handle())) {
+                                .accepted => |peer| {
+                                    _ = self.openConnWithFdAndPeer(peer.handle, .{ .ip_v4 = peer.ip_v4, .port = peer.port }, now_ns) catch {
+                                        core_io.poller.closeSocket(peer.handle);
                                     };
                                 },
                                 .would_block, .err => {},
@@ -1842,7 +2169,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                                 .would_block, .err => {},
                             }
                         }
-                        if (slot.close_after_flush and !slot.request_dispatched and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
+                        if (slot.close_after_flush and !slot.retained_for_drain and !slot.request_dispatched and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
                             self.releaseSlot(slot, true, slot.close_reason);
                         }
                     }
@@ -1859,7 +2186,7 @@ pub fn HttpPump(comptime max_conns: u32, comptime max_events: u32) type {
     return StreamPump(PassThroughFilter, max_conns, max_events);
 }
 
-test "HttpPump (StreamPump(PassThroughFilter)) serves HTTP/1.1, ws:// echo, and SSE with zero C deps" {
+test "HttpPump (StreamPump(PassThroughFilter)) serves HTTP/1.1, chunked requests, PROXY v2, ws:// echo, and SSE with zero C deps" {
     const io = std.testing.io;
 
     const PlainApp = http_server.Server(.{
@@ -1870,6 +2197,15 @@ test "HttpPump (StreamPump(PassThroughFilter)) serves HTTP/1.1, ws:// echo, and 
                 .handler = struct {
                     fn handle(_: *const http_server.RequestContext) http_server.Response {
                         return .{ .status = 200, .content_type = "text/plain", .body = .{ .slice = "plain-ok" } };
+                    }
+                }.handle,
+            },
+            .{
+                .method = .POST,
+                .path = "/echo",
+                .handler = struct {
+                    fn handle(ctx: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .content_type = "text/plain", .body = .{ .slice = ctx.body } };
                     }
                 }.handle,
             },
@@ -1952,4 +2288,33 @@ test "HttpPump (StreamPump(PassThroughFilter)) serves HTTP/1.1, ws:// echo, and 
     }
     try std.testing.expectEqual(@as(usize, 1), dispatch_count);
     _ = pump.drainRaw(c4, &out);
+
+    // 5. Chunked HTTP/1.1 request body + pre-TLS PROXY v2 header extraction gated by trusted proxy allowlist.
+    pump.setProxyV2Mode(.required);
+    try pump.allowTrustedProxyIpv4(.{ 127, 0, 0, 1 }, 32);
+    const c5 = try pump.openConn(70);
+    var pv2_buf: [core_io.proxy_v2.inet4_header_bytes]u8 = undefined;
+    const pv2_hdr = try core_io.proxy_v2.encode(.proxy, .stream, .{
+        .inet4 = .{ .src_ip = .{ 203, 0, 113, 99 }, .dst_ip = .{ 10, 0, 0, 1 }, .src_port = 44444, .dst_port = 443 },
+    }, &pv2_buf);
+    _ = try pump.feedRaw(c5, pv2_hdr, 71);
+    _ = try pump.feedRaw(c5, "POST /echo HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n-world\r\n0\r\n\r\n", 75);
+    var saw_chunked = false;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .http_request and ev.http_request.conn_id == c5) {
+            saw_chunked = true;
+            try std.testing.expectEqual([4]u8{ 203, 0, 113, 99 }, ev.http_request.peer_addr.ip_v4);
+            try std.testing.expectEqual(@as(u16, 44444), ev.http_request.peer_addr.port);
+            try pump.dispatchApp(PlainApp, &app, null, ev.http_request, &scratch);
+        }
+    }
+    try std.testing.expect(saw_chunked);
+    const n5 = pump.drainRaw(c5, &out);
+    try std.testing.expect(std.mem.endsWith(u8, out[0..n5], "\r\n\r\nhello-world"));
+
+    // Untrusted peer in .required mode is rejected immediately at accept/open without allocating a slot.
+    try std.testing.expectError(
+        error.UntrustedProxyPeer,
+        pump.openConnWithPeer(.{ .ip_v4 = .{ 198, 51, 100, 77 }, .port = 51000 }, 80),
+    );
 }

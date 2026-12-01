@@ -1,8 +1,10 @@
 //! http-server/proxy: Bounded declarative configuration and HTTP/1.1 reverse
-//! proxy request/header rewriting with hop-by-hop stripping and X-Forwarded-*.
+//! proxy request/header rewriting with hop-by-hop stripping, Host preservation,
+//! and verified client address overwriting (`X-Forwarded-For`, `X-Real-IP`, `Fly-Client-IP`).
 
 const std = @import("std");
 const assert = std.debug.assert;
+const snapshot = @import("snapshot.zig");
 
 pub const routes_max: u32 = 32;
 pub const str_field_max: u32 = 128;
@@ -29,6 +31,11 @@ pub const ProxyRoute = struct {
     upstream_host: BoundedStr = .{},
     upstream_port: u16 = 8080,
     strip_prefix: bool = false,
+    /// Preserves the incoming `Host` header by default; set false to rewrite `Host` to `{upstream_host}:{upstream_port}`.
+    preserve_host: bool = true,
+    /// Overwrites `X-Forwarded-For`, `X-Real-IP`, and `Fly-Client-IP` with the verified peer IP
+    /// and strips client-spoofed `Forwarded` / `X-Forwarded-*` headers by default.
+    overwrite_forwarded: bool = true,
 };
 
 pub const ProxyConfig = struct {
@@ -50,10 +57,25 @@ pub const ProxyConfig = struct {
         upstream_port: u16,
         strip_prefix: bool,
     ) error{ TooManyRoutes, InputTooLong }!void {
+        return self.addRouteWithOpts(host, path_prefix, upstream_host, upstream_port, strip_prefix, true, true);
+    }
+
+    pub fn addRouteWithOpts(
+        self: *ProxyConfig,
+        host: []const u8,
+        path_prefix: []const u8,
+        upstream_host: []const u8,
+        upstream_port: u16,
+        strip_prefix: bool,
+        preserve_host: bool,
+        overwrite_forwarded: bool,
+    ) error{ TooManyRoutes, InputTooLong }!void {
         if (self.route_count >= routes_max) return error.TooManyRoutes;
         var r = ProxyRoute{
             .upstream_port = upstream_port,
             .strip_prefix = strip_prefix,
+            .preserve_host = preserve_host,
+            .overwrite_forwarded = overwrite_forwarded,
         };
         try r.host.set(host);
         try r.path_prefix.set(path_prefix);
@@ -62,23 +84,34 @@ pub const ProxyConfig = struct {
         self.route_count += 1;
     }
 
-    /// Selects the most specific matching route (longest path_prefix) for (host, path).
+    /// Selects the most specific matching route (exact host + longest segment-aware path_prefix) for `(host, path)`.
     pub fn matchRoute(self: *const ProxyConfig, host: ?[]const u8, path: []const u8) ?*const ProxyRoute {
         assert(self.route_count <= routes_max);
-        const clean_host = if (host) |h| (if (std.mem.indexOfScalar(u8, h, ':')) |c| h[0..c] else h) else "";
+        const clean_host = if (host) |h| blk: {
+            const trimmed = snapshot.stripTrailingDot(std.mem.trim(u8, h, " \t"));
+            break :blk if (snapshot.isValidBareIpv6(trimmed)) trimmed else snapshot.extractHostWithoutPort(h);
+        } else "";
         const clean_path = if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path;
 
         var best: ?*const ProxyRoute = null;
         var best_score: usize = 0;
 
         for (self.routes[0..self.route_count]) |*r| {
-            const rh = r.host.slice();
-            const host_ok = rh.len == 0 or std.mem.eql(u8, rh, "*") or std.ascii.eqlIgnoreCase(rh, clean_host);
+            const raw_rh = snapshot.stripTrailingDot(std.mem.trim(u8, r.host.slice(), " \t"));
+            const rh = if (snapshot.isValidBareIpv6(raw_rh)) raw_rh else snapshot.extractHostWithoutPort(raw_rh);
+            const is_wc_all = rh.len == 0 or std.mem.eql(u8, rh, "*");
+            const is_wc_label = std.mem.startsWith(u8, rh, "*.");
+            const host_ok = if (is_wc_all)
+                true
+            else if (is_wc_label)
+                snapshot.matchesOneLabelWildcard(rh, clean_host)
+            else
+                std.ascii.eqlIgnoreCase(rh, clean_host);
             if (!host_ok) continue;
 
             const rp = r.path_prefix.slice();
-            if (rp.len == 0 or std.mem.startsWith(u8, clean_path, rp)) {
-                const host_bonus: usize = if (rh.len > 0 and !std.mem.eql(u8, rh, "*")) 1024 else 0;
+            if (rp.len == 0 or snapshot.matchesPathPrefix(clean_path, rp)) {
+                const host_bonus: usize = if (!is_wc_all and !is_wc_label) 2048 else if (is_wc_label) 1024 else 0;
                 const score = host_bonus + rp.len;
                 if (best == null or score > best_score) {
                     best = r;
@@ -95,6 +128,8 @@ pub const ProxyConfig = struct {
         upstream_host: []const u8 = "127.0.0.1",
         upstream_port: u16 = 8080,
         strip_prefix: bool = false,
+        preserve_host: bool = true,
+        overwrite_forwarded: bool = true,
     };
 
     const JsonDoc = struct {
@@ -129,7 +164,15 @@ pub const ProxyConfig = struct {
         if (doc.acme_directory_url) |v| try cfg.acme_directory_url.set(v);
 
         for (doc.routes) |r| {
-            try cfg.addRoute(r.host, r.path_prefix, r.upstream_host, r.upstream_port, r.strip_prefix);
+            try cfg.addRouteWithOpts(
+                r.host,
+                r.path_prefix,
+                r.upstream_host,
+                r.upstream_port,
+                r.strip_prefix,
+                r.preserve_host,
+                r.overwrite_forwarded,
+            );
         }
         return cfg;
     }
@@ -139,9 +182,11 @@ pub fn isHopByHopHeader(name: []const u8) bool {
     const hop_headers = [_][]const u8{
         "connection",
         "keep-alive",
+        "proxy-connection",
         "proxy-authenticate",
         "proxy-authorization",
         "te",
+        "trailer",
         "trailers",
         "transfer-encoding",
         "upgrade",
@@ -152,9 +197,50 @@ pub fn isHopByHopHeader(name: []const u8) bool {
     return false;
 }
 
+pub fn isSpoofableForwardedHeader(name: []const u8) bool {
+    const x_fwd_prefix = "x-forwarded-";
+    if (name.len >= x_fwd_prefix.len and std.ascii.eqlIgnoreCase(name[0..x_fwd_prefix.len], x_fwd_prefix)) {
+        return true;
+    }
+    const fwd_headers = [_][]const u8{
+        "forwarded",
+        "x-real-ip",
+        "fly-client-ip",
+        "x-envoy-external-address",
+        "x-client-ip",
+        "true-client-ip",
+        "cf-connecting-ip",
+    };
+    for (fwd_headers) |h| {
+        if (std.ascii.eqlIgnoreCase(name, h)) return true;
+    }
+    return false;
+}
+
+fn isNamedInAnyConnectionHeader(head: []const u8, name: []const u8) bool {
+    var scan_lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = scan_lines.next();
+    while (scan_lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const hname = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(hname, "connection")) continue;
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        var it = std.mem.splitScalar(u8, val, ',');
+        while (it.next()) |part| {
+            const tok = std.mem.trim(u8, part, " \t");
+            if (tok.len > 0 and std.ascii.eqlIgnoreCase(tok, name)) return true;
+        }
+    }
+    return false;
+}
+
 /// Rewrites an inbound HTTP/1.1 request for an upstream backend:
-/// strips hop-by-hop headers, rewrites Host & optional path prefix, and injects
-/// X-Forwarded-For, X-Forwarded-Proto, X-Forwarded-Host, and Via.
+/// strips hop-by-hop headers and client-spoofed forwarding headers, preserves the
+/// client's original `Host` header by default (or rewrites to upstream when
+/// `route.preserve_host == false`), strips optional path prefix while preserving
+/// query strings, and injects verified `X-Forwarded-For`, `X-Real-IP`,
+/// `Fly-Client-IP`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and `Via`.
 pub fn formatUpstreamRequest(
     raw_req: []const u8,
     route: *const ProxyRoute,
@@ -172,27 +258,56 @@ pub fn formatUpstreamRequest(
     const method = rl_parts.next() orelse return error.InvalidRequest;
     const raw_target = rl_parts.next() orelse return error.InvalidRequest;
 
+    const clean_target = if (std.mem.indexOfScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
+    var target_buf: [1024]u8 = undefined;
     var target = raw_target;
     const prefix = route.path_prefix.slice();
-    if (route.strip_prefix and prefix.len > 1 and std.mem.startsWith(u8, raw_target, prefix)) {
+    if (route.strip_prefix and prefix.len > 1 and snapshot.matchesPathPrefix(clean_target, prefix)) {
         const rest = raw_target[prefix.len..];
-        if (rest.len == 0 or rest[0] == '?') {
+        if (rest.len == 0) {
             target = "/";
+        } else if (rest[0] == '?') {
+            target = try std.fmt.bufPrint(&target_buf, "/{s}", .{rest});
         } else {
             target = rest;
         }
     }
 
-    var orig_host: []const u8 = "localhost";
+    var orig_host: ?[]const u8 = null;
     var existing_xff: ?[]const u8 = null;
+    var had_framing_header = false;
 
+    var scan_lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = scan_lines.next();
+    while (scan_lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "host")) {
+            orig_host = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "x-forwarded-for")) {
+            existing_xff = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-length") or std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            had_framing_header = true;
+        }
+    }
+
+    const effective_orig_host = orig_host orelse route.upstream_host.slice();
     var pos: usize = 0;
-    const line0 = try std.fmt.bufPrint(out[pos..], "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\n", .{
-        method,
-        target,
-        route.upstream_host.slice(),
-        route.upstream_port,
-    });
+    const line0 = if (route.preserve_host and orig_host != null)
+        try std.fmt.bufPrint(out[pos..], "{s} {s} HTTP/1.1\r\nHost: {s}\r\n", .{
+            method,
+            target,
+            effective_orig_host,
+        })
+    else
+        try std.fmt.bufPrint(out[pos..], "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\n", .{
+            method,
+            target,
+            route.upstream_host.slice(),
+            route.upstream_port,
+        });
     pos += line0.len;
 
     while (lines.next()) |line| {
@@ -201,31 +316,31 @@ pub fn formatUpstreamRequest(
         const name = std.mem.trim(u8, line[0..colon], " \t");
         const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
 
-        if (std.ascii.eqlIgnoreCase(name, "host")) {
-            orig_host = val;
-            continue;
-        }
-        if (std.ascii.eqlIgnoreCase(name, "x-forwarded-for")) {
-            existing_xff = val;
-            continue;
-        }
-        if (isHopByHopHeader(name)) continue;
+        if (std.ascii.eqlIgnoreCase(name, "host")) continue;
+        if (std.ascii.eqlIgnoreCase(name, "content-length") or std.ascii.eqlIgnoreCase(name, "transfer-encoding")) continue;
+        if (isHopByHopHeader(name) or isNamedInAnyConnectionHeader(head, name)) continue;
+        if (isSpoofableForwardedHeader(name)) continue;
 
         const copied = try std.fmt.bufPrint(out[pos..], "{s}: {s}\r\n", .{ name, val });
         pos += copied.len;
     }
 
-    const fwd = if (existing_xff) |prev|
+    if (body.len > 0 or had_framing_header) {
+        const cl_hdr = try std.fmt.bufPrint(out[pos..], "Content-Length: {d}\r\n", .{body.len});
+        pos += cl_hdr.len;
+    }
+
+    const fwd = if (!route.overwrite_forwarded and existing_xff != null)
         try std.fmt.bufPrint(
             out[pos..],
-            "X-Forwarded-For: {s}, {s}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: {s}\r\nVia: 1.1 sluice\r\nConnection: close\r\n\r\n",
-            .{ prev, client_ip, orig_host },
+            "X-Forwarded-For: {s}, {s}\r\nX-Real-IP: {s}\r\nFly-Client-IP: {s}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: {s}\r\nVia: 1.1 sluice\r\nConnection: close\r\n\r\n",
+            .{ existing_xff.?, client_ip, client_ip, client_ip, effective_orig_host },
         )
     else
         try std.fmt.bufPrint(
             out[pos..],
-            "X-Forwarded-For: {s}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: {s}\r\nVia: 1.1 sluice\r\nConnection: close\r\n\r\n",
-            .{ client_ip, orig_host },
+            "X-Forwarded-For: {s}\r\nX-Real-IP: {s}\r\nFly-Client-IP: {s}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: {s}\r\nVia: 1.1 sluice\r\nConnection: close\r\n\r\n",
+            .{ client_ip, client_ip, client_ip, effective_orig_host },
         );
     pos += fwd.len;
 
@@ -245,7 +360,7 @@ pub fn parseHostPort(spec: []const u8) !struct { host: []const u8, port: u16 } {
     return .{ .host = host, .port = port };
 }
 
-test "ProxyConfig parses JSON and matches host + longest path prefix" {
+test "ProxyConfig parses JSON and matches host + longest segment-aware path prefix" {
     const json =
         \\{
         \\  "port": 443,
@@ -266,12 +381,17 @@ test "ProxyConfig parses JSON and matches host + longest path prefix" {
     const r1 = cfg.matchRoute("api.example.com:443", "/v1/items?limit=5").?;
     try std.testing.expectEqual(@as(u16, 9001), r1.upstream_port);
     try std.testing.expect(r1.strip_prefix);
+    try std.testing.expect(r1.preserve_host);
+
+    // "/v10" must NOT match segment prefix "/v1", falling back to wildcard route 3000.
+    const r_non_seg = cfg.matchRoute("api.example.com", "/v10").?;
+    try std.testing.expectEqual(@as(u16, 3000), r_non_seg.upstream_port);
 
     const r2 = cfg.matchRoute("web.example.com", "/index.html").?;
     try std.testing.expectEqual(@as(u16, 3000), r2.upstream_port);
 }
 
-test "formatUpstreamRequest strips hop-by-hop headers, strips prefix, and injects X-Forwarded-*" {
+test "formatUpstreamRequest preserves original Host by default, overwrites spoofed forwarded headers, and strips prefix" {
     var cfg = ProxyConfig{};
     try cfg.addRoute("api.example.com", "/api", "127.0.0.1", 8081, true);
     const route = cfg.matchRoute("api.example.com", "/api/hello").?;
@@ -279,18 +399,99 @@ test "formatUpstreamRequest strips hop-by-hop headers, strips prefix, and inject
     const raw =
         "POST /api/hello HTTP/1.1\r\n" ++
         "Host: api.example.com\r\n" ++
-        "Connection: keep-alive\r\n" ++
+        "Connection: keep-alive, X-Drop-Me\r\n" ++
         "Keep-Alive: timeout=5\r\n" ++
+        "X-Drop-Me: secret\r\n" ++
+        "X-Forwarded-For: 1.2.3.4\r\n" ++
+        "X-Real-IP: 1.2.3.4\r\n" ++
+        "Fly-Client-IP: 1.2.3.4\r\n" ++
+        "Forwarded: for=1.2.3.4;proto=http\r\n" ++
+        "X-Envoy-External-Address: 1.2.3.4\r\n" ++
         "X-Custom: ok\r\n" ++
         "Content-Length: 5\r\n\r\nhello";
 
     var out: [1024]u8 = undefined;
     const wire = try formatUpstreamRequest(raw, route, "203.0.113.7", &out);
-    try std.testing.expect(std.mem.startsWith(u8, wire, "POST /hello HTTP/1.1\r\nHost: 127.0.0.1:8081\r\n"));
+    try std.testing.expect(std.mem.startsWith(u8, wire, "POST /hello HTTP/1.1\r\nHost: api.example.com\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, wire, "Keep-Alive:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "X-Drop-Me:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "1.2.3.4") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "Forwarded:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "X-Envoy-External-Address:") == null);
     try std.testing.expect(std.mem.indexOf(u8, wire, "X-Custom: ok\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, wire, "X-Forwarded-For: 203.0.113.7\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "X-Real-IP: 203.0.113.7\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "Fly-Client-IP: 203.0.113.7\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, wire, "X-Forwarded-Proto: https\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, wire, "X-Forwarded-Host: api.example.com\r\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\nhello"));
+
+    // Also verify preserve_host = false rewrites Host to upstream_host:upstream_port.
+    var rewrite_route = route.*;
+    rewrite_route.preserve_host = false;
+    const wire_rewritten = try formatUpstreamRequest(raw, &rewrite_route, "203.0.113.7", &out);
+    try std.testing.expect(std.mem.startsWith(u8, wire_rewritten, "POST /hello HTTP/1.1\r\nHost: 127.0.0.1:8081\r\n"));
+}
+
+test "ProxyConfig preserves bare IPv6 route host and formatUpstreamRequest strips multi-line Connection tokens and X-Forwarded-* headers" {
+    var cfg = ProxyConfig{};
+    try cfg.addRoute("::1", "/v6", "127.0.0.1", 9006, false);
+    try std.testing.expect(cfg.matchRoute("example.com", "/v6/test") == null);
+    const matched_v6 = cfg.matchRoute("[::1]:8443", "/v6/test") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 9006), matched_v6.upstream_port);
+
+    const raw_req =
+        "GET /v6/items HTTP/1.1\r\n" ++
+        "Host: [::1]:8443\r\n" ++
+        "Connection: X-Drop-First\r\n" ++
+        "Connection: keep-alive, X-Drop-Second\r\n" ++
+        "X-Drop-First: secret1\r\n" ++
+        "X-Drop-Second: secret2\r\n" ++
+        "X-Forwarded-Server: spoof-srv\r\n" ++
+        "True-Client-IP: 1.2.3.4\r\n" ++
+        "CF-Connecting-IP: 1.2.3.4\r\n" ++
+        "X-Keep-Me: ok\r\n\r\n";
+    var out: [2048]u8 = undefined;
+    const formatted = try formatUpstreamRequest(raw_req, matched_v6, "192.0.2.55", &out);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "X-Drop-First") == null);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "X-Drop-Second") == null);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "X-Forwarded-Server") == null);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "True-Client-IP") == null);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "CF-Connecting-IP") == null);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "X-Keep-Me: ok\r\n") != null);
+}
+
+test "formatUpstreamRequest prevents Connection: Content-Length and de-chunked body request smuggling" {
+    const json =
+        \\{
+        \\  "routes": [
+        \\    { "host": "api.example.com", "path_prefix": "/", "upstream": "127.0.0.1:8080" }
+        \\  ]
+        \\}
+    ;
+    const cfg = try ProxyConfig.parseJson(json);
+    const route = cfg.matchRoute("api.example.com", "/submit").?;
+    var out: [2048]u8 = undefined;
+
+    // 1. Client attempts to strip Content-Length via Connection: Content-Length while sending a body.
+    const smuggle_req =
+        "POST /submit HTTP/1.1\r\n" ++
+        "Host: api.example.com\r\n" ++
+        "Connection: Content-Length\r\n" ++
+        "Content-Length: 27\r\n\r\n" ++
+        "GET /admin HTTP/1.1\r\nHost:x";
+    const wire1 = try formatUpstreamRequest(smuggle_req, route, "198.51.100.7", &out);
+    try std.testing.expect(std.mem.indexOf(u8, wire1, "Content-Length: 27\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, wire1, "\r\n\r\nGET /admin HTTP/1.1\r\nHost:x"));
+
+    // 2. De-chunked body arriving with original Transfer-Encoding: chunked header gets authoritative Content-Length.
+    const dechunked_req =
+        "POST /submit HTTP/1.1\r\n" ++
+        "Host: api.example.com\r\n" ++
+        "Transfer-Encoding: chunked\r\n\r\n" ++
+        "Wikipedia";
+    const wire2 = try formatUpstreamRequest(dechunked_req, route, "198.51.100.7", &out);
+    try std.testing.expect(std.mem.indexOf(u8, wire2, "Transfer-Encoding") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wire2, "Content-Length: 9\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, wire2, "\r\n\r\nWikipedia"));
 }

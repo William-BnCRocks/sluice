@@ -24,7 +24,11 @@ if command -v zig >/dev/null 2>&1; then
   staged_targets=()
   while IFS= read -r -d '' zpath; do
     [ -z "$zpath" ] && continue
-    mkdir -p "$tmpdir/$(dirname "$zpath")"
+    case "$zpath" in
+      */*) parent="${zpath%/*}" ;;
+      *) parent="." ;;
+    esac
+    mkdir -p "$tmpdir/$parent"
     git show ":$zpath" > "$tmpdir/$zpath"
     staged_targets+=("$tmpdir/$zpath")
   done < <(git diff --cached -z --name-only --diff-filter=ACMR -- '*.zig' '*.zon')

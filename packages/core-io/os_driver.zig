@@ -30,6 +30,7 @@ pub fn fromIpAddress(ip: net.IpAddress) core_io.Address {
 pub const TcpListener = struct {
     server: net.Server,
     bound_addr: core_io.Address,
+    non_blocking: bool = false,
 
     pub fn bind(io: Io, addr: core_io.Address, backlog: u31) !TcpListener {
         const ip = toIpAddress(addr);
@@ -40,6 +41,7 @@ pub const TcpListener = struct {
         return .{
             .server = srv,
             .bound_addr = fromIpAddress(srv.socket.address),
+            .non_blocking = false,
         };
     }
 
@@ -56,12 +58,30 @@ pub const TcpListener = struct {
                 .options = default_opts,
             },
             .bound_addr = addr,
+            .non_blocking = false,
         };
+    }
+
+    pub fn setListenerNonBlocking(self: *TcpListener) bool {
+        if (core_io.poller.setNonBlocking(self.handle())) {
+            self.non_blocking = true;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn setListenerBlocking(self: *TcpListener) bool {
+        if (core_io.poller.setBlocking(self.handle())) {
+            self.non_blocking = false;
+            return true;
+        }
+        return false;
     }
 
     pub fn accept(self: *TcpListener, io: Io) !TcpStream {
         const stream = try self.server.accept(io);
         setTcpNoDelay(stream.socket.handle);
+        core_io.poller.setCloseOnExec(stream.socket.handle);
         return .{
             .stream = stream,
             .peer_addr = fromIpAddress(stream.socket.address),
@@ -70,8 +90,11 @@ pub const TcpListener = struct {
 
     /// Non-blocking accept on the listener socket that returns a blocking `TcpStream`,
     /// or `null` on `EAGAIN`/`WSAEWOULDBLOCK` if a queued connection disappeared between
-    /// `poll` readiness and `accept`.
+    /// `poll` readiness and `accept`. Restores the listener's tracked blocking mode on exit.
     pub fn acceptIfReady(self: *TcpListener) error{AcceptFailed}!?TcpStream {
+        defer if (self.non_blocking) {
+            _ = core_io.poller.setNonBlocking(self.handle());
+        };
         switch (core_io.poller.acceptBlockingClientNonBlocking(self.handle())) {
             .accepted => |peer| {
                 const peer_addr = core_io.Address{
@@ -110,16 +133,21 @@ pub const TcpStream = struct {
         const ip = toIpAddress(addr);
         const stream = try ip.connect(io, .{ .mode = .stream });
         setTcpNoDelay(stream.socket.handle);
+        core_io.poller.setCloseOnExec(stream.socket.handle);
         return .{
             .stream = stream,
             .peer_addr = addr,
         };
     }
 
-    /// Applies POSIX SO_RCVTIMEO and SO_SNDTIMEO deadlines to defeat slowloris/idle stalls.
+    /// Applies OS socket `SO_RCVTIMEO` and `SO_SNDTIMEO` deadlines (POSIX `timeval`, Windows `DWORD` ms)
+    /// to defeat slowloris and idle stalls.
     pub fn setTimeouts(self: *const TcpStream, recv_ms: u32, send_ms: u32) void {
-        if (builtin.os.tag == .windows) return;
         const fd = self.stream.socket.handle;
+        if (comptime builtin.os.tag == .windows) {
+            core_io.poller.setWindowsTimeouts(fd, recv_ms, send_ms);
+            return;
+        }
         if (recv_ms > 0) {
             const tv = std.posix.timeval{
                 .sec = @intCast(recv_ms / 1000),
@@ -140,16 +168,59 @@ pub const TcpStream = struct {
         return self.stream.socket.handle;
     }
 
+    /// Reads up to `buf.len` bytes from the socket, retrying `EINTR` and returning
+    /// `error.WouldBlock` on `EAGAIN`/`SO_RCVTIMEO` expiry without panicking in Debug builds.
     pub fn read(self: *const TcpStream, io: Io, buf: []u8) !usize {
-        var iov = [_][]u8{buf};
-        return self.stream.read(io, &iov);
+        if (buf.len == 0) return 0;
+        if (comptime builtin.os.tag == .windows) {
+            var iov = [_][]u8{buf};
+            return self.stream.read(io, &iov);
+        } else {
+            const fd = self.stream.socket.handle;
+            while (true) {
+                const rc = std.posix.system.read(fd, buf.ptr, buf.len);
+                const n: isize = @bitCast(rc);
+                if (n >= 0) return @intCast(n);
+                const err = std.posix.errno(rc);
+                if (err == .INTR) {
+                    try io.checkCancel();
+                    continue;
+                }
+                if (err == .AGAIN) return error.WouldBlock;
+                return error.ReadFailed;
+            }
+        }
     }
 
+    /// Writes all `data` bytes to the socket, retrying `EINTR` and returning
+    /// `error.WouldBlock` on `EAGAIN`/`SO_SNDTIMEO` expiry without panicking in Debug builds.
     pub fn writeAll(self: *const TcpStream, io: Io, data: []const u8) !void {
-        var write_buf: [512]u8 = undefined;
-        var w = self.stream.writer(io, &write_buf);
-        try w.interface.writeAll(data);
-        try w.interface.flush();
+        if (data.len == 0) return;
+        if (comptime builtin.os.tag == .windows) {
+            var write_buf: [512]u8 = undefined;
+            var w = self.stream.writer(io, &write_buf);
+            try w.interface.writeAll(data);
+            try w.interface.flush();
+        } else {
+            const fd = self.stream.socket.handle;
+            const send_flags: u32 = if (@hasDecl(std.posix.MSG, "NOSIGNAL")) std.posix.MSG.NOSIGNAL else 0;
+            var off: usize = 0;
+            while (off < data.len) {
+                const rc = std.posix.system.sendto(fd, data[off..].ptr, data.len - off, send_flags, null, 0);
+                const n: isize = @bitCast(rc);
+                if (n > 0) {
+                    off += @intCast(n);
+                    continue;
+                }
+                const err = std.posix.errno(rc);
+                if (err == .INTR) {
+                    try io.checkCancel();
+                    continue;
+                }
+                if (err == .AGAIN) return error.WouldBlock;
+                return error.WriteFailed;
+            }
+        }
     }
 
     pub fn close(self: *TcpStream, io: Io) void {
@@ -205,7 +276,7 @@ pub const UdpSocket = struct {
     }
 };
 
-test "os_driver live TCP loopback accept, connect, and echo" {
+test "os_driver live TCP loopback accept, connect, echo, and read timeout without Debug panic" {
     if (builtin.os.tag == .windows) return;
     const io = std.testing.io;
 
@@ -213,9 +284,9 @@ test "os_driver live TCP loopback accept, connect, and echo" {
     defer listener.close(io);
     try std.testing.expect(listener.bound_addr.port > 0);
 
-    // When no client has connected yet, acceptIfReady returns null without blocking.
+    // When no client has connected yet, acceptIfReady returns null without blocking
+    // and restores the listener's original blocking flags.
     try std.testing.expect((try listener.acceptIfReady()) == null);
-    _ = core_io.poller.setBlocking(listener.handle());
 
     var client = try TcpStream.connect(io, listener.bound_addr);
     defer client.close(io);
@@ -231,6 +302,10 @@ test "os_driver live TCP loopback accept, connect, and echo" {
     try server.writeAll(io, "pong-sluice-tcp");
     const m = try client.read(io, &rx);
     try std.testing.expectEqualStrings("pong-sluice-tcp", rx[0..m]);
+
+    // Idle peer timeout returns error.WouldBlock instead of panicking in Debug builds.
+    server.setTimeouts(20, 20);
+    try std.testing.expectError(error.WouldBlock, server.read(io, &rx));
 }
 
 test "os_driver live UDP loopback batched sendBatch and receiveOne" {

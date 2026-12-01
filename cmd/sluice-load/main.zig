@@ -395,7 +395,9 @@ pub fn main(init: std.process.Init) !void {
     var key: ?[]const u8 = null;
     var show_help = false;
 
-    var args = init.minimal.args.iterate();
+    var arg_buf: [8192]u8 = undefined;
+    var arg_fba = std.heap.FixedBufferAllocator.init(&arg_buf);
+    var args = try init.minimal.args.iterateAllocator(arg_fba.allocator());
     _ = args.next();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {

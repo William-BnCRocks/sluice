@@ -45,6 +45,14 @@ pub const AccountKey = struct {
 
     /// Builds an RFC 8555 Flattened JWS JSON payload signed with ES256 (r || s).
     /// When `kid == null`, embeds `"jwk"` (used for newAccount); otherwise embeds `"kid"`.
+    fn isCleanJwsHeaderField(s: []const u8) bool {
+        if (s.len == 0) return false;
+        for (s) |ch| {
+            if (ch <= 0x20 or ch >= 0x7F or ch == '"' or ch == '\\') return false;
+        }
+        return true;
+    }
+
     pub fn signFlattenedJws(
         self: *const AccountKey,
         nonce: []const u8,
@@ -53,6 +61,10 @@ pub const AccountKey = struct {
         payload_json: []const u8,
         out: []u8,
     ) ![]const u8 {
+        if (!isCleanJwsHeaderField(nonce) or !isCleanJwsHeaderField(url)) return error.InvalidJwsHeader;
+        if (kid) |k| {
+            if (!isCleanJwsHeaderField(k)) return error.InvalidJwsHeader;
+        }
         var prot_json_buf: [2048]u8 = undefined;
         const prot_json = if (kid) |k|
             try std.fmt.bufPrint(
@@ -145,4 +157,13 @@ test "ES256 JWS signing, RFC 7638 JWK thumbprint, and verification round-trip" {
     const max_nonce: [128]u8 = @splat('n');
     const max_jws = try acct.signFlattenedJws(&max_nonce, &max_url, &max_kid, "{}", &jws_buf);
     try std.testing.expect(max_jws.len > 1024);
+}
+
+test "AccountKey.signFlattenedJws rejects quotes, backslashes, and control characters in protected header fields" {
+    const seed: [32]u8 = @splat(0x42);
+    const key = try AccountKey.fromSeed(seed);
+    var out: [4096]u8 = undefined;
+    try std.testing.expectError(error.InvalidJwsHeader, key.signFlattenedJws("bad\"nonce", "https://ca.test/acct", null, "{}", &out));
+    try std.testing.expectError(error.InvalidJwsHeader, key.signFlattenedJws("nonce-1", "https://ca.test/acct\\x", null, "{}", &out));
+    try std.testing.expectError(error.InvalidJwsHeader, key.signFlattenedJws("nonce-1", "https://ca.test/order", "https://ca.test/acct\n1", "{}", &out));
 }

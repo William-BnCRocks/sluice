@@ -68,7 +68,7 @@ pub const LocalCa = struct {
     ) error{ Expired, Revoked, InvalidSignature }!void {
         if (id.peer.isExpired(now_epoch)) return error.Expired;
         if (revocations) |rev| {
-            if (rev.isRevoked(id.peer.serial)) return error.Revoked;
+            if (rev.isPeerRevoked(&id.peer)) return error.Revoked;
         }
         id.signature.verify(&id.peer.sha256, self.key_pair.public_key) catch return error.InvalidSignature;
     }

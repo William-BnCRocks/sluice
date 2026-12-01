@@ -199,6 +199,61 @@ pub fn parseClientHelloSniInto(raw: []const u8, host_out: *[snapshot.host_bytes_
     return .no_sni;
 }
 
+pub const trusted_proxies_max: usize = 32;
+
+/// Fixed-capacity IPv4 CIDR allowlist gating which immediate socket peers are permitted
+/// to supply pre-TLS PROXY protocol v2 headers.
+pub const TrustedProxyList = struct {
+    pub const CidrV4 = struct {
+        net_u32: u32 = 0,
+        mask_u32: u32 = 0,
+    };
+
+    entries: [trusted_proxies_max]CidrV4 = @splat(.{}),
+    count: u32 = 0,
+
+    pub fn clear(self: *TrustedProxyList) void {
+        self.count = 0;
+    }
+
+    pub fn allowIpv4(
+        self: *TrustedProxyList,
+        net_ip: [4]u8,
+        prefix_len: u8,
+    ) error{ InvalidPrefixLength, TooManyEntries }!void {
+        if (prefix_len > 32) return error.InvalidPrefixLength;
+        if (self.count >= trusted_proxies_max) return error.TooManyEntries;
+        const mask: u32 = if (prefix_len == 0)
+            0
+        else
+            ~(@as(u32, 0)) << @intCast(32 - prefix_len);
+        const ip_u32 = std.mem.readInt(u32, &net_ip, .big);
+        self.entries[self.count] = .{
+            .net_u32 = ip_u32 & mask,
+            .mask_u32 = mask,
+        };
+        self.count += 1;
+    }
+
+    pub fn isTrusted(self: *const TrustedProxyList, peer: core_io.proxy_v2.Endpoint) bool {
+        const ip: [4]u8 = switch (peer) {
+            .inet4 => |v4| v4.src_ip,
+            .inet6 => |v6| blk: {
+                if (std.mem.allEqual(u8, v6.src_ip[0..10], 0) and v6.src_ip[10] == 0xFF and v6.src_ip[11] == 0xFF) {
+                    break :blk .{ v6.src_ip[12], v6.src_ip[13], v6.src_ip[14], v6.src_ip[15] };
+                }
+                return false;
+            },
+            .unspec => return false,
+        };
+        const ip_u32 = std.mem.readInt(u32, &ip, .big);
+        for (self.entries[0..self.count]) |e| {
+            if ((ip_u32 & e.mask_u32) == e.net_u32) return true;
+        }
+        return false;
+    }
+};
+
 pub const Stage = enum(u8) {
     proxy_v2_peek,
     sni_peek,
@@ -224,7 +279,7 @@ pub const ConnPipeline = struct {
     handle: ?snapshot.SnapshotHandle = null,
     stage: Stage = .closed,
     close_cause: CloseCause = .none,
-    peer_is_trusted_proxy: bool = true,
+    peer_is_trusted_proxy: bool = false,
     client_endpoint: core_io.proxy_v2.Endpoint = .unspec,
     matched_route: ?*const snapshot.IngressRoute = null,
 
@@ -237,11 +292,14 @@ pub const ConnPipeline = struct {
     d2u: ByteRing(ring_capacity_default) = .{},
     u2d: ByteRing(ring_capacity_default) = .{},
 
+    /// Initializes a connection pipeline defaulting `peer_is_trusted_proxy` to `false`
+    /// (fail-closed against untrusted PROXY v2 spoofing; callers that have verified the
+    /// immediate peer against a trusted proxy allowlist use `initWithTrust(..., true)`).
     pub fn init(
         store: *snapshot.SnapshotStore,
         initial_endpoint: core_io.proxy_v2.Endpoint,
     ) ConnPipeline {
-        return initWithTrust(store, initial_endpoint, true);
+        return initWithTrust(store, initial_endpoint, false);
     }
 
     /// Initializes a connection pipeline with an explicit `peer_is_trusted_proxy` flag.
@@ -546,7 +604,7 @@ test "ConnPipeline parses PROXY v2 + ClientHello SNI, multi-record and oversized
     try std.testing.expectEqual(@as(u64, 1), store.apply(&specs, .required, .overwrite_and_strip).applied);
 
     // 1. Valid PROXY v2 + ClientHello for app.example.com -> L4 splice with PROXY v2 header prepended.
-    var pipe = ConnPipeline.init(store, .unspec);
+    var pipe = ConnPipeline.initWithTrust(store, .unspec, true);
     defer pipe.deinit(store);
 
     var pv2_in: [core_io.proxy_v2.inet4_header_bytes]u8 = undefined;
@@ -592,7 +650,7 @@ test "ConnPipeline parses PROXY v2 + ClientHello SNI, multi-record and oversized
         @memcpy(multi_rec[r2_off + 5 .. r2_off + 5 + r2_len], hs_only[split_at..]);
         const multi_wire = multi_rec[0 .. r2_off + 5 + r2_len];
 
-        var mp = ConnPipeline.init(store, .unspec);
+        var mp = ConnPipeline.initWithTrust(store, .unspec, true);
         defer mp.deinit(store);
         _ = mp.feedDownstream(pv2_wire);
         _ = mp.feedDownstream(multi_wire[0 .. 5 + split_at]);
@@ -606,7 +664,7 @@ test "ConnPipeline parses PROXY v2 + ClientHello SNI, multi-record and oversized
     {
         var big_ch_buf: [12 * 1024]u8 = undefined;
         const big_ch = buildTestClientHelloWithPadding("app.example.com", 10 * 1024, true, &big_ch_buf);
-        var bp = ConnPipeline.init(store, .unspec);
+        var bp = ConnPipeline.initWithTrust(store, .unspec, true);
         defer bp.deinit(store);
         _ = bp.feedDownstream(pv2_wire);
         const accepted = bp.feedDownstream(big_ch);
@@ -622,7 +680,7 @@ test "ConnPipeline parses PROXY v2 + ClientHello SNI, multi-record and oversized
 
     // 4. TLS-terminating route (term.example.com) reaches .tls_ready and drains ClientHello via drainPeekedTls.
     {
-        var tp = ConnPipeline.init(store, .unspec);
+        var tp = ConnPipeline.initWithTrust(store, .unspec, true);
         defer tp.deinit(store);
         _ = tp.feedDownstream(pv2_wire);
         const ch_term = buildTestClientHello("term.example.com", &ch_buf);
@@ -634,23 +692,24 @@ test "ConnPipeline parses PROXY v2 + ClientHello SNI, multi-record and oversized
         try std.testing.expectEqualSlices(u8, ch_term, tls_in[0..drained_tls]);
     }
 
-    // 5. Untrusted peer on .required mode is rejected immediately with .invalid_proxy_v2.
+    // 5. Default ConnPipeline.init (peer_is_trusted_proxy == false) on .required mode fails closed immediately with .invalid_proxy_v2.
     {
-        var untrusted = ConnPipeline.initWithTrust(store, .unspec, false);
+        var untrusted = ConnPipeline.init(store, .unspec);
         defer untrusted.deinit(store);
+        try std.testing.expect(!untrusted.peer_is_trusted_proxy);
         try std.testing.expectEqual(Stage.closed, untrusted.stage);
         try std.testing.expectEqual(CloseCause.invalid_proxy_v2, untrusted.close_cause);
     }
 
     // 6. PROXY v1 text header must be rejected when mode = .required.
-    var bad_v1 = ConnPipeline.init(store, .unspec);
+    var bad_v1 = ConnPipeline.initWithTrust(store, .unspec, true);
     defer bad_v1.deinit(store);
     _ = bad_v1.feedDownstream("PROXY TCP4 1.2.3.4 5.6.7.8 1234 443\r\n");
     try std.testing.expectEqual(Stage.closed, bad_v1.stage);
     try std.testing.expectEqual(CloseCause.invalid_proxy_v2, bad_v1.close_cause);
 
     // 7. Unknown SNI must be closed cleanly.
-    var bad_sni = ConnPipeline.init(store, .unspec);
+    var bad_sni = ConnPipeline.initWithTrust(store, .unspec, true);
     defer bad_sni.deinit(store);
     _ = bad_sni.feedDownstream(pv2_wire);
     const ch_unknown = buildTestClientHello("evil.example.com", &ch_buf);
@@ -720,4 +779,34 @@ test "ConnPipeline streams 16 MiB through a 32 KiB ring buffer under asymmetric 
     rx_hasher.final(&rx_digest);
     try std.testing.expect(saw_backpressure);
     try std.testing.expectEqualSlices(u8, &tx_digest, &rx_digest);
+}
+
+test "ConnPipeline.init defaults peer_is_trusted_proxy to false so untrusted peers cannot spoof PROXY v2 in optional or required mode" {
+    var store = snapshot.SnapshotStore{};
+    store.initInPlace();
+    const specs = [_]snapshot.RouteSpec{
+        .{ .host = "secure.example.com", .path_prefix = "/", .upstream_host = "10.0.0.1", .upstream_port = 8443, .l4_passthrough = true },
+    };
+
+    // 1. In .required mode, ConnPipeline.init fails closed immediately with .invalid_proxy_v2.
+    _ = store.apply(&specs, .required, .overwrite_and_strip);
+    const untrusted_ep = core_io.proxy_v2.Endpoint{
+        .inet4 = .{ .src_ip = .{ 198, 51, 100, 50 }, .dst_ip = .{ 10, 0, 0, 1 }, .src_port = 50000, .dst_port = 443 },
+    };
+    var pipe_req = ConnPipeline.init(&store, untrusted_ep);
+    defer pipe_req.deinit(&store);
+    try std.testing.expectEqual(Stage.closed, pipe_req.stage);
+    try std.testing.expectEqual(CloseCause.invalid_proxy_v2, pipe_req.close_cause);
+
+    // 2. In .optional mode, ConnPipeline.init starts in .sni_peek and never accepts a forged PROXY v2 header.
+    _ = store.apply(&specs, .optional, .overwrite_and_strip);
+    var pipe_opt = ConnPipeline.init(&store, untrusted_ep);
+    defer pipe_opt.deinit(&store);
+    try std.testing.expectEqual(Stage.sni_peek, pipe_opt.stage);
+    var pv2_buf: [core_io.proxy_v2.inet4_header_bytes]u8 = undefined;
+    const forged_pv2 = try core_io.proxy_v2.encode(.proxy, .stream, .{
+        .inet4 = .{ .src_ip = .{ 10, 0, 0, 99 }, .dst_ip = .{ 10, 0, 0, 1 }, .src_port = 1234, .dst_port = 443 },
+    }, &pv2_buf);
+    _ = pipe_opt.feedDownstream(forged_pv2);
+    try std.testing.expectEqual([4]u8{ 198, 51, 100, 50 }, pipe_opt.client_endpoint.inet4.src_ip);
 }

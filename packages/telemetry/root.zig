@@ -262,63 +262,100 @@ fn isLabelIdentContinue(c: u8) bool {
     return isLabelIdentStart(c) or (c >= '0' and c <= '9');
 }
 
-/// Validates complete Prometheus label-list syntax: `k="v"(,k2="v2")*` (with optional
-/// whitespace around `,` and `=`, and valid `\\`, `\"`, `\n` escapes inside quoted values).
-fn isCleanMetricLabels(labels: []const u8) bool {
-    if (labels.len == 0 or labels.len > 256) return false;
-    if (!std.unicode.utf8ValidateSlice(labels)) return false;
+const LabelPair = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+fn parseMetricLabelPairs(labels: []const u8, out: *[32]LabelPair) ?usize {
+    if (labels.len == 0 or labels.len > 256) return null;
+    if (!std.unicode.utf8ValidateSlice(labels)) return null;
     for (labels) |c| {
-        if (c == '\r' or c == '\n' or c == 0) return false;
+        if (c == '\r' or c == '\n' or c == 0) return null;
     }
 
-    var seen_names: [32][]const u8 = undefined;
-    var seen_count: usize = 0;
+    var count: usize = 0;
     var idx: usize = 0;
     while (true) {
         while (idx < labels.len and (labels[idx] == ' ' or labels[idx] == '\t')) : (idx += 1) {}
-        if (idx >= labels.len or !isLabelIdentStart(labels[idx])) return false;
+        if (idx >= labels.len or !isLabelIdentStart(labels[idx])) return null;
         const name_start = idx;
         idx += 1;
         while (idx < labels.len and isLabelIdentContinue(labels[idx])) : (idx += 1) {}
         const label_name = labels[name_start..idx];
-        if (std.mem.eql(u8, label_name, "__name__")) return false;
-        for (seen_names[0..seen_count]) |prev| {
-            if (std.mem.eql(u8, prev, label_name)) return false;
+        if (std.mem.eql(u8, label_name, "__name__")) return null;
+        for (out[0..count]) |prev| {
+            if (std.mem.eql(u8, prev.name, label_name)) return null;
         }
-        if (seen_count >= seen_names.len) return false;
-        seen_names[seen_count] = label_name;
-        seen_count += 1;
+        if (count >= out.len) return null;
         while (idx < labels.len and (labels[idx] == ' ' or labels[idx] == '\t')) : (idx += 1) {}
-        if (idx >= labels.len or labels[idx] != '=') return false;
+        if (idx >= labels.len or labels[idx] != '=') return null;
         idx += 1;
         while (idx < labels.len and (labels[idx] == ' ' or labels[idx] == '\t')) : (idx += 1) {}
-        if (idx >= labels.len or labels[idx] != '"') return false;
+        if (idx >= labels.len or labels[idx] != '"') return null;
         idx += 1;
+        const val_start = idx;
 
         var closed = false;
+        var val_end: usize = idx;
         while (idx < labels.len) {
             const ch = labels[idx];
-            idx += 1;
             if (ch == '"') {
+                val_end = idx;
+                idx += 1;
                 closed = true;
                 break;
             }
+            idx += 1;
             if (ch == '\\') {
-                if (idx >= labels.len) return false;
+                if (idx >= labels.len) return null;
                 const esc = labels[idx];
-                if (esc != '\\' and esc != '"' and esc != 'n') return false;
+                if (esc != '\\' and esc != '"' and esc != 'n') return null;
                 idx += 1;
             }
         }
-        if (!closed) return false;
+        if (!closed) return null;
+
+        out[count] = .{ .name = label_name, .value = labels[val_start..val_end] };
+        count += 1;
 
         while (idx < labels.len and (labels[idx] == ' ' or labels[idx] == '\t')) : (idx += 1) {}
-        if (idx == labels.len) return true;
-        if (labels[idx] != ',') return false;
+        if (idx == labels.len) return count;
+        if (labels[idx] != ',') return null;
         idx += 1;
         while (idx < labels.len and (labels[idx] == ' ' or labels[idx] == '\t')) : (idx += 1) {}
-        if (idx == labels.len) return true; // trailing comma permitted by Prometheus grammar
+        if (idx == labels.len) return count;
     }
+}
+
+/// Validates complete Prometheus label-list syntax: `k="v"(,k2="v2")*` (with optional
+/// whitespace around `,` and `=`, and valid `\\`, `\"`, `\n` escapes inside quoted values).
+fn isCleanMetricLabels(labels: []const u8) bool {
+    var pairs: [32]LabelPair = undefined;
+    return parseMetricLabelPairs(labels, &pairs) != null;
+}
+
+/// Compares two Prometheus label strings for order- and whitespace-independent equivalence.
+fn areMetricLabelsEquivalent(a_opt: ?[]const u8, b_opt: ?[]const u8) bool {
+    if (a_opt == null and b_opt == null) return true;
+    const a_raw = a_opt orelse return false;
+    const b_raw = b_opt orelse return false;
+    var pairs_a: [32]LabelPair = undefined;
+    var pairs_b: [32]LabelPair = undefined;
+    const count_a = parseMetricLabelPairs(a_raw, &pairs_a) orelse return false;
+    const count_b = parseMetricLabelPairs(b_raw, &pairs_b) orelse return false;
+    if (count_a != count_b) return false;
+    for (pairs_a[0..count_a]) |pa| {
+        var matched = false;
+        for (pairs_b[0..count_b]) |pb| {
+            if (std.mem.eql(u8, pa.name, pb.name) and std.mem.eql(u8, pa.value, pb.value)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return false;
+    }
+    return true;
 }
 
 /// Formats Prometheus text exposition output into a caller-supplied buffer.
@@ -353,11 +390,7 @@ pub fn formatPrometheusWithMetrics(
         for (extra_metrics[0..i]) |prev| {
             if (std.mem.eql(u8, prev.name, m.name)) {
                 if (prev.kind != m.kind) return error.InvalidMetric;
-                const same_labels = if (prev.labels) |pl|
-                    (if (m.labels) |ml| std.mem.eql(u8, pl, ml) else false)
-                else
-                    (m.labels == null);
-                if (same_labels) return error.InvalidMetric;
+                if (areMetricLabelsEquivalent(prev.labels, m.labels)) return error.InvalidMetric;
             }
         }
     }
@@ -578,7 +611,7 @@ test "AtomicLatencyHistogram and formatPrometheusWithMetrics validate label gram
     };
     try std.testing.expectError(error.InvalidMetric, formatPrometheusWithMetrics(&snap, 0, &bad_builtin, &prom_buf));
 
-    // Duplicate sample with identical name and null/matching labels -> InvalidMetric
+    // Duplicate sample with identical name and null/matching/reordered labels -> InvalidMetric
     const dup_null = [_]MetricLine{
         .{ .name = "app_up", .kind = .gauge, .value = 1 },
         .{ .name = "app_up", .kind = .gauge, .value = 1 },
@@ -589,6 +622,11 @@ test "AtomicLatencyHistogram and formatPrometheusWithMetrics validate label gram
         .{ .name = "app_up", .kind = .gauge, .labels = "env=\"prod\"", .value = 2 },
     };
     try std.testing.expectError(error.InvalidMetric, formatPrometheusWithMetrics(&snap, 0, &dup_lbl, &prom_buf));
+    const dup_reordered = [_]MetricLine{
+        .{ .name = "app_up", .kind = .gauge, .labels = "a=\"1\",b=\"2\"", .value = 1 },
+        .{ .name = "app_up", .kind = .gauge, .labels = "b = \"2\", a = \"1\",", .value = 2 },
+    };
+    try std.testing.expectError(error.InvalidMetric, formatPrometheusWithMetrics(&snap, 0, &dup_reordered, &prom_buf));
 
     // Saturating sum_ns under lock does not wrap on u64 overflow
     atomic_hist.record(std.math.maxInt(u64));

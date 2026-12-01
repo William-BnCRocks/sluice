@@ -30,6 +30,7 @@
         "build.zig.zon",
         "packages",
         "cmd",
+        "examples",
         "LICENSE",
         "README.md",
     },
