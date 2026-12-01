@@ -912,6 +912,41 @@ fn flushPeerToUdp(
     }
 }
 
+pub const DecodedQuicV1Cids = if (build_options.enable_c_cores) struct {
+    dcid: c.ngtcp2_cid,
+    scid: c.ngtcp2_cid,
+} else struct {};
+
+/// Decodes a QUIC v1 Initial long-header packet's DCID and SCID while enforcing
+/// RFC 9000 bounds (`NGTCP2_MIN_INITIAL_DCIDLEN <= dcidlen <= NGTCP2_MAX_CIDLEN`,
+/// `scidlen <= NGTCP2_MAX_CIDLEN`, Long Header + Fixed Bit + Initial Type) so
+/// malformed, non-Initial, or non-v1 headers with >20-byte CIDs cannot overrun
+/// `ngtcp2_cid.data`.
+pub fn decodeCheckedQuicV1Cids(pkt: []const u8) ?DecodedQuicV1Cids {
+    if (comptime !build_options.enable_c_cores) return null;
+    // Require Long Header (0x80), Fixed Bit (0x40), and Initial Type (0x00).
+    if (pkt.len == 0 or (pkt[0] & 0xF0) != 0xC0) return null;
+
+    var vc: c.ngtcp2_version_cid = undefined;
+    if (c.ngtcp2_pkt_decode_version_cid(&vc, pkt.ptr, pkt.len, 8) != 0) return null;
+    if (vc.version != c.NGTCP2_PROTO_VER_V1) return null;
+
+    var dcid = c.ngtcp2_cid{ .datalen = 0, .data = @splat(0) };
+    var scid = c.ngtcp2_cid{ .datalen = 0, .data = @splat(0) };
+    if (vc.dcidlen < c.NGTCP2_MIN_INITIAL_DCIDLEN or vc.dcidlen > dcid.data.len) return null;
+    if (vc.scidlen > scid.data.len) return null;
+    if (vc.dcid == null) return null;
+    if (vc.scidlen > 0 and vc.scid == null) return null;
+
+    dcid.datalen = vc.dcidlen;
+    @memcpy(dcid.data[0..vc.dcidlen], vc.dcid[0..vc.dcidlen]);
+    scid.datalen = vc.scidlen;
+    if (vc.scidlen > 0) {
+        @memcpy(scid.data[0..vc.scidlen], vc.scid[0..vc.scidlen]);
+    }
+    return .{ .dcid = dcid, .scid = scid };
+}
+
 /// Serves one live QUIC v1 + HTTP/3 connection on an already-bound `UdpSocket`
 /// using the server's X.509 cert & private key (`*anyopaque` cast to AWS-LC types).
 pub fn serveOneH3OverUdp(
@@ -934,23 +969,19 @@ pub fn serveOneH3Routed(
     if (!build_options.enable_c_cores) return error.CryptoDisabled;
 
     var rx_buf: [2048]u8 = undefined;
-    var vc: c.ngtcp2_version_cid = undefined;
+    var decoded_cids: DecodedQuicV1Cids = undefined;
     var first: @import("core_io").os_driver.UdpSocket.RecvPacket = undefined;
     // Skip any trailing 1-RTT short-header ACKs from prior closed connections.
     for (0..32) |_| {
         first = try srv_sock.receiveOne(io, &rx_buf);
-        if (first.len > 0 and (rx_buf[0] & 0x80) != 0 and
-            c.ngtcp2_pkt_decode_version_cid(&vc, &rx_buf, first.len, 8) == 0 and
-            vc.dcidlen > 0 and vc.scidlen > 0)
-        {
+        if (decodeCheckedQuicV1Cids(rx_buf[0..first.len])) |cids| {
+            decoded_cids = cids;
             break;
         }
     } else return error.InvalidQuicInitial;
 
-    var orig_dcid = c.ngtcp2_cid{ .datalen = vc.dcidlen, .data = @splat(0) };
-    @memcpy(orig_dcid.data[0..vc.dcidlen], vc.dcid[0..vc.dcidlen]);
-    var cli_scid = c.ngtcp2_cid{ .datalen = vc.scidlen, .data = @splat(0) };
-    @memcpy(cli_scid.data[0..vc.scidlen], vc.scid[0..vc.scidlen]);
+    const orig_dcid = decoded_cids.dcid;
+    const cli_scid = decoded_cids.scid;
     var srv_scid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
     @memcpy(srv_scid.data[0..8], "SLUICEH3");
 
@@ -1217,4 +1248,87 @@ pub fn h3GetOverUdp(io: std.Io, server_port: u16, path: []const u8) !H3Response 
         .body_len = cli_peer.resp_body_len,
         .body = cli_peer.resp_body,
     };
+}
+
+test "decodeCheckedQuicV1Cids rejects oversized CIDs and non-v1 versions without overrunning" {
+    if (!build_options.enable_c_cores) return;
+
+    // Crafted long-header packet with QUIC v1 version (0x00000001) and 21-byte DCID (> NGTCP2_MAX_CIDLEN=20).
+    var bad_dcid: [64]u8 = @splat(0xAA);
+    bad_dcid[0] = 0xC0;
+    bad_dcid[1] = 0x00;
+    bad_dcid[2] = 0x00;
+    bad_dcid[3] = 0x00;
+    bad_dcid[4] = 0x01;
+    bad_dcid[5] = 21; // DCID len > 20
+    bad_dcid[6 + 21] = 8; // SCID len
+    try std.testing.expect(decodeCheckedQuicV1Cids(&bad_dcid) == null);
+
+    // Crafted long-header packet with 8-byte DCID and 21-byte SCID (> NGTCP2_MAX_CIDLEN=20).
+    var bad_scid: [64]u8 = @splat(0xBB);
+    bad_scid[0] = 0xC0;
+    bad_scid[1] = 0x00;
+    bad_scid[2] = 0x00;
+    bad_scid[3] = 0x00;
+    bad_scid[4] = 0x01;
+    bad_scid[5] = 8;
+    bad_scid[6 + 8] = 21; // SCID len > 20
+    try std.testing.expect(decodeCheckedQuicV1Cids(&bad_scid) == null);
+
+    // Crafted unknown-version long-header packet with 32-byte DCID (accepted by ngtcp2_pkt_decode_version_cid).
+    var bad_ver: [80]u8 = @splat(0xCC);
+    bad_ver[0] = 0xC0;
+    bad_ver[1] = 0x1A;
+    bad_ver[2] = 0x2A;
+    bad_ver[3] = 0x3A;
+    bad_ver[4] = 0x4A;
+    bad_ver[5] = 32;
+    bad_ver[6 + 32] = 8;
+    try std.testing.expect(decodeCheckedQuicV1Cids(&bad_ver) == null);
+
+    // Non-Initial QUIC v1 long-header packets (Handshake 0xE0, 0-RTT 0xD0, fixed-bit-0 0x80)
+    // and Initial packets with DCID < 8 bytes (RFC 9000 §7.2) must be rejected.
+    var non_init: [32]u8 = @splat(0);
+    non_init[0] = 0xE0; // Handshake
+    non_init[4] = 0x01;
+    non_init[5] = 8;
+    non_init[14] = 8;
+    try std.testing.expect(decodeCheckedQuicV1Cids(&non_init) == null);
+    non_init[0] = 0x80; // Fixed bit clear
+    try std.testing.expect(decodeCheckedQuicV1Cids(&non_init) == null);
+    non_init[0] = 0xC0;
+    non_init[5] = 4; // DCID < 8 bytes
+    non_init[10] = 8;
+    try std.testing.expect(decodeCheckedQuicV1Cids(&non_init) == null);
+
+    // Valid QUIC v1 long-header packet with 8-byte DCID and 8-byte SCID.
+    var valid: [32]u8 = @splat(0);
+    valid[0] = 0xC0;
+    valid[1] = 0x00;
+    valid[2] = 0x00;
+    valid[3] = 0x00;
+    valid[4] = 0x01;
+    valid[5] = 8;
+    @memcpy(valid[6..14], "DCID1234");
+    valid[14] = 8;
+    @memcpy(valid[15..23], "SCID5678");
+    const cids = decodeCheckedQuicV1Cids(&valid) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 8), cids.dcid.datalen);
+    try std.testing.expectEqualStrings("DCID1234", cids.dcid.data[0..8]);
+    try std.testing.expectEqual(@as(usize, 8), cids.scid.datalen);
+    try std.testing.expectEqualStrings("SCID5678", cids.scid.data[0..8]);
+
+    // Valid QUIC v1 long-header packet with 0-byte SCID (permitted by RFC 9000).
+    var zero_scid: [24]u8 = @splat(0);
+    zero_scid[0] = 0xC0;
+    zero_scid[1] = 0x00;
+    zero_scid[2] = 0x00;
+    zero_scid[3] = 0x00;
+    zero_scid[4] = 0x01;
+    zero_scid[5] = 8;
+    @memcpy(zero_scid[6..14], "DCIDZERO");
+    zero_scid[14] = 0;
+    const zcids = decodeCheckedQuicV1Cids(&zero_scid) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 8), zcids.dcid.datalen);
+    try std.testing.expectEqual(@as(usize, 0), zcids.scid.datalen);
 }
