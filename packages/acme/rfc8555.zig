@@ -286,6 +286,7 @@ pub const Rfc8555Session = struct {
     poll_attempts: u16 = 0,
     poll_attempts_max: u16 = max_poll_attempts_default,
     bad_nonce_retries: u8 = 0,
+    fetching_fresh_nonce: bool = false,
 
     pub fn init(
         host_domain: []const u8,
@@ -458,6 +459,16 @@ pub const Rfc8555Session = struct {
         body_scratch: []u8,
     ) ?OutboundRequest {
         if (self.nonce_len == 0) {
+            if (self.new_nonce_url_len > 0) {
+                self.fetching_fresh_nonce = true;
+                return .{
+                    .method = .HEAD,
+                    .url = self.new_nonce_url_buf[0..self.new_nonce_url_len],
+                    .content_type = null,
+                    .accept = null,
+                    .body = "",
+                };
+            }
             self.fail(.missing_nonce);
             return null;
         }
@@ -506,14 +517,19 @@ pub const Rfc8555Session = struct {
 
         self.retry_after_sec = 0;
         self.retry_after_http_date_epoch = null;
+        var parsed_retry_after = false;
         if (resp.retry_after) |ra| {
             if (parseRetryAfterSeconds(ra)) |sec| {
                 self.retry_after_sec = sec;
+                parsed_retry_after = true;
             } else if (parseHttpDateEpoch(ra)) |target_epoch| {
                 self.retry_after_http_date_epoch = target_epoch;
+                parsed_retry_after = true;
                 if (resp.now_epoch) |now| {
                     const delta: i64 = @max(@as(i64, 0), target_epoch - now);
                     self.retry_after_sec = @intCast(@min(delta, @as(i64, retry_after_sec_max)));
+                } else {
+                    self.retry_after_sec = 1;
                 }
             }
         }
@@ -549,8 +565,8 @@ pub const Rfc8555Session = struct {
 
         // Transient 429 / 503 with Retry-After keeps the current state for bounded backoff retry.
         if ((resp.status == 429 or resp.status == 503) and
-            (self.retry_after_sec > 0 or self.retry_after_http_date_epoch != null) and
-            (!self.isPostState() or got_fresh_nonce))
+            parsed_retry_after and
+            (!self.isPostState() or got_fresh_nonce or self.new_nonce_url_len > 0))
         {
             self.poll_attempts += 1;
             if (self.poll_attempts >= self.poll_attempts_max) {
@@ -560,11 +576,19 @@ pub const Rfc8555Session = struct {
         }
 
         if (resp.status < 200 or resp.status >= 300) {
+            self.fetching_fresh_nonce = false;
             self.fail(.http_error);
             return;
         }
 
         self.bad_nonce_retries = 0;
+        if (self.fetching_fresh_nonce) {
+            self.fetching_fresh_nonce = false;
+            if (self.nonce_len == 0) {
+                self.fail(.missing_nonce);
+            }
+            return;
+        }
 
         switch (self.state) {
             .fetch_directory => self.handleDirectory(resp.body),
@@ -1241,4 +1265,66 @@ test "Rfc8555Session completes full RFC 8555 transcript with JWS verification, b
     try std.testing.expect(!isValidPemCertificateChain("-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n"));
     try std.testing.expectEqual(@as(u32, 1), responder.clearByOrder(1001));
     try std.testing.expectEqual(@as(u16, 404), responder.serve(.GET, "/.well-known/acme-challenge/tok-pebble-01", "app.example.com", 5_000).status);
+}
+
+test "Rfc8555Session recovers missing Replay-Nonce via HEAD newNonce and handles Retry-After: 0 and HTTP-date without now_epoch" {
+    const seed: [32]u8 = @splat(0x77);
+    const acct = try jws.AccountKey.fromSeed(seed);
+    var sess = try Rfc8555Session.init(
+        "recover.example.com",
+        "https://ca.test/dir",
+        acct,
+        "DER-CSR",
+        .http_01,
+    );
+    var scratch: [16 * 1024]u8 = undefined;
+
+    _ = sess.nextRequest(&scratch).?;
+    sess.onResponse(.{
+        .status = 200,
+        .body = "{\"newNonce\":\"https://ca.test/nonce\",\"newAccount\":\"https://ca.test/acct\",\"newOrder\":\"https://ca.test/order\"}",
+    });
+    _ = sess.nextRequest(&scratch).?;
+    sess.onResponse(.{ .status = 200, .replay_nonce = "nonce-init" });
+
+    // register_account POST succeeds without a Replay-Nonce header on the response.
+    const acct_req = sess.nextRequest(&scratch).?;
+    try std.testing.expectEqual(HttpMethod.POST, acct_req.method);
+    sess.onResponse(.{
+        .status = 201,
+        .location = "https://ca.test/acct/1",
+        .body = "{\"status\":\"valid\"}",
+    });
+    try std.testing.expectEqual(SessionState.create_order, sess.state);
+    try std.testing.expectEqual(@as(u16, 0), sess.nonce_len);
+
+    // Next request in create_order automatically issues HEAD newNonce instead of failing.
+    const recover_req = sess.nextRequest(&scratch).?;
+    try std.testing.expectEqual(HttpMethod.HEAD, recover_req.method);
+    try std.testing.expectEqualStrings("https://ca.test/nonce", recover_req.url);
+    sess.onResponse(.{ .status = 200, .replay_nonce = "nonce-recovered" });
+    try std.testing.expectEqual(SessionState.create_order, sess.state);
+
+    // create_order POST encounters 503 with Retry-After: 0 and then HTTP-date without now_epoch.
+    const order_req1 = sess.nextRequest(&scratch).?;
+    try std.testing.expectEqual(HttpMethod.POST, order_req1.method);
+    sess.onResponse(.{
+        .status = 503,
+        .replay_nonce = "nonce-retry-0",
+        .retry_after = "0",
+        .body = "busy",
+    });
+    try std.testing.expectEqual(SessionState.create_order, sess.state);
+    try std.testing.expectEqual(@as(u32, 0), sess.retry_after_sec);
+
+    const order_req2 = sess.nextRequest(&scratch).?;
+    try std.testing.expectEqual(HttpMethod.POST, order_req2.method);
+    sess.onResponse(.{
+        .status = 429,
+        .replay_nonce = "nonce-retry-date",
+        .retry_after = "Sun, 06 Nov 1994 08:49:37 GMT",
+        .body = "rate limited",
+    });
+    try std.testing.expectEqual(SessionState.create_order, sess.state);
+    try std.testing.expectEqual(@as(u32, 1), sess.retry_after_sec);
 }

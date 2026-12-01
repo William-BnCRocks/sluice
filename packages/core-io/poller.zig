@@ -212,12 +212,16 @@ pub fn acceptNonBlocking(listen_sock: SocketHandle) AcceptOutcome {
 /// Non-blocking accept on a listener socket that ensures the accepted client socket
 /// is placed in blocking mode (`O_NONBLOCK` cleared, `FD_CLOEXEC` set) and restores the
 /// listener socket's original blocking flags before returning.
+/// Requires `listen_sock` to be in blocking mode on entry (on Windows `ioctlsocket(FIONBIO)`
+/// is write-only, so blocking mode is unconditionally restored on exit; on POSIX `F.GETFL`
+/// must succeed before flags are mutated).
 pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutcome {
     if (!isValid(listen_sock)) return .err;
-    const orig_flags = if (comptime !is_windows)
-        std.posix.system.fcntl(listen_sock, std.posix.F.GETFL, @as(usize, 0))
-    else
-        0;
+    const orig_flags = if (comptime !is_windows) blk: {
+        const fl = std.posix.system.fcntl(listen_sock, std.posix.F.GETFL, @as(usize, 0));
+        if (std.posix.errno(fl) != .SUCCESS) return .err;
+        break :blk fl;
+    } else 0;
     if (!setNonBlocking(listen_sock)) return .err;
     defer {
         if (comptime is_windows) {

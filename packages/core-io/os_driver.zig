@@ -71,7 +71,8 @@ pub const TcpListener = struct {
 
     /// Non-blocking accept on the listener socket that returns a blocking `TcpStream`,
     /// or `null` on `EAGAIN`/`WSAEWOULDBLOCK` if a queued connection disappeared between
-    /// `poll` readiness and `accept`. Restores the listener's original blocking flags.
+    /// `poll` readiness and `accept`. Requires `self` to be in blocking mode on entry
+    /// (as created by `TcpListener.bind`) and restores blocking mode before returning.
     pub fn acceptIfReady(self: *TcpListener) error{AcceptFailed}!?TcpStream {
         switch (core_io.poller.acceptBlockingClientNonBlocking(self.handle())) {
             .accepted => |peer| {
@@ -160,7 +161,10 @@ pub const TcpStream = struct {
                 const n: isize = @bitCast(rc);
                 if (n >= 0) return @intCast(n);
                 const err = std.posix.errno(rc);
-                if (err == .INTR) continue;
+                if (err == .INTR) {
+                    try io.checkCancel();
+                    continue;
+                }
                 if (err == .AGAIN) return error.WouldBlock;
                 return error.ReadFailed;
             }
@@ -188,7 +192,10 @@ pub const TcpStream = struct {
                     continue;
                 }
                 const err = std.posix.errno(rc);
-                if (err == .INTR) continue;
+                if (err == .INTR) {
+                    try io.checkCancel();
+                    continue;
+                }
                 if (err == .AGAIN) return error.WouldBlock;
                 return error.WriteFailed;
             }

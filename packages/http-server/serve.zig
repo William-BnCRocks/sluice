@@ -414,41 +414,42 @@ const ReadOutcome = union(enum) {
     bad_request,
 };
 
-fn decodeChunkedInPlace(
+fn stepChunkedInPlace(
+    dec: *http_wire.ChunkedDecoder,
     read_buf: []u8,
     body_offset: usize,
     total: usize,
+    raw_offset: *usize,
+    write_len: *usize,
     max_body_bytes: u32,
 ) union(enum) { incomplete, ok: usize, payload_too_large, bad_request } {
-    var dec = http_wire.ChunkedDecoder{};
     const encoded = read_buf[body_offset..total];
-    var rpos: usize = 0;
-    var wpos: usize = 0;
     var tmp: [4096]u8 = undefined;
 
     while (!dec.isDone()) {
-        if (rpos >= encoded.len) {
+        if (raw_offset.* >= encoded.len) {
             return if (total >= read_buf.len) .payload_too_large else .incomplete;
         }
-        const avail_out = @min(tmp.len, @as(usize, max_body_bytes) + 1 -| wpos);
-        const res = dec.feed(encoded[rpos..], tmp[0..avail_out]) catch return .bad_request;
+        const avail_out = @min(tmp.len, @as(usize, max_body_bytes) + 1 -| write_len.*);
+        const res = dec.feed(encoded[raw_offset.*..], tmp[0..avail_out]) catch return .bad_request;
         if (res.consumed == 0 and res.written == 0 and !dec.isDone()) {
             return if (total >= read_buf.len) .payload_too_large else .incomplete;
         }
-        if (wpos + res.written > max_body_bytes) return .payload_too_large;
+        if (write_len.* + res.written > max_body_bytes) return .payload_too_large;
+        raw_offset.* += res.consumed;
         if (res.written > 0) {
+            assert(write_len.* + res.written <= raw_offset.*);
             std.mem.copyForwards(
                 u8,
-                read_buf[body_offset + wpos .. body_offset + wpos + res.written],
+                read_buf[body_offset + write_len.* .. body_offset + write_len.* + res.written],
                 tmp[0..res.written],
             );
-            wpos += res.written;
+            write_len.* += res.written;
         }
-        rpos += res.consumed;
     }
 
-    if (rpos != encoded.len) return .bad_request;
-    return .{ .ok = body_offset + wpos };
+    if (raw_offset.* != encoded.len) return .bad_request;
+    return .{ .ok = body_offset + write_len.* };
 }
 
 fn readHttp1Request(
@@ -468,10 +469,22 @@ fn readHttp1Request(
     var expected_total: ?usize = null;
     var is_chunked = false;
     var body_offset: usize = 0;
+    var chunk_dec = http_wire.ChunkedDecoder{};
+    var chunk_raw_offset: usize = 0;
+    var chunk_write_len: usize = 0;
 
-    while (std.Io.Clock.awake.now(io).nanoseconds < deadline_ns) {
+    while (true) {
+        const now_before = std.Io.Clock.awake.now(io).nanoseconds;
+        if (now_before >= deadline_ns) break;
         if (total >= read_buf.len) break;
+        const rem_ms: u32 = @intCast(@min(
+            @as(i96, read_timeout_ms),
+            @max(@as(i96, 1), @divTrunc(deadline_ns - now_before, std.time.ns_per_ms)),
+        ));
+        stream.setTimeouts(rem_ms, rem_ms);
+
         const n = stream.read(io, read_buf[total..]) catch return .bad_request;
+        if (std.Io.Clock.awake.now(io).nanoseconds > deadline_ns) return .bad_request;
         if (n == 0) break;
         total += n;
 
@@ -494,7 +507,15 @@ fn readHttp1Request(
         }
 
         if (is_chunked) {
-            switch (decodeChunkedInPlace(read_buf, body_offset, total, max_body_bytes)) {
+            switch (stepChunkedInPlace(
+                &chunk_dec,
+                read_buf,
+                body_offset,
+                total,
+                &chunk_raw_offset,
+                &chunk_write_len,
+                max_body_bytes,
+            )) {
                 .incomplete => continue,
                 .ok => |final_len| return .{ .ok = read_buf[0..final_len] },
                 .payload_too_large => return .payload_too_large,
@@ -507,9 +528,17 @@ fn readHttp1Request(
         }
     }
 
-    if (total == 0) return .bad_request;
+    if (total == 0 or std.Io.Clock.awake.now(io).nanoseconds > deadline_ns) return .bad_request;
     if (is_chunked) {
-        return switch (decodeChunkedInPlace(read_buf, body_offset, total, max_body_bytes)) {
+        return switch (stepChunkedInPlace(
+            &chunk_dec,
+            read_buf,
+            body_offset,
+            total,
+            &chunk_raw_offset,
+            &chunk_write_len,
+            max_body_bytes,
+        )) {
             .ok => |final_len| .{ .ok = read_buf[0..final_len] },
             .payload_too_large => .payload_too_large,
             .incomplete, .bad_request => .bad_request,
@@ -539,11 +568,15 @@ fn readTlsHttp1Request(
     var expected_total: ?usize = null;
     var is_chunked = false;
     var body_offset: usize = 0;
+    var chunk_dec = http_wire.ChunkedDecoder{};
+    var chunk_raw_offset: usize = 0;
+    var chunk_write_len: usize = 0;
 
     while (std.Io.Clock.awake.now(io).nanoseconds < deadline_ns) {
         if (total >= read_buf.len) break;
         const rem = @min(read_buf.len - total, 16384);
         const n = c.SSL_read(ssl, read_buf.ptr + total, @intCast(rem));
+        if (std.Io.Clock.awake.now(io).nanoseconds > deadline_ns) return .bad_request;
         if (n <= 0) {
             const ssl_err = c.SSL_get_error(ssl, n);
             if (ssl_err == c.SSL_ERROR_WANT_READ or ssl_err == c.SSL_ERROR_WANT_WRITE) {
@@ -551,7 +584,7 @@ fn readTlsHttp1Request(
                 continue;
             }
             if (comptime builtin.os.tag != .windows) {
-                if (ssl_err == c.SSL_ERROR_SYSCALL and std.c._errno().* == @intFromEnum(std.posix.E.INTR)) {
+                if (ssl_err == c.SSL_ERROR_SYSCALL and std.c._errno().* == @backingInt(std.posix.E.INTR)) {
                     continue;
                 }
             }
@@ -578,7 +611,15 @@ fn readTlsHttp1Request(
         }
 
         if (is_chunked) {
-            switch (decodeChunkedInPlace(read_buf, body_offset, total, max_body_bytes)) {
+            switch (stepChunkedInPlace(
+                &chunk_dec,
+                read_buf,
+                body_offset,
+                total,
+                &chunk_raw_offset,
+                &chunk_write_len,
+                max_body_bytes,
+            )) {
                 .incomplete => continue,
                 .ok => |final_len| return .{ .ok = read_buf[0..final_len] },
                 .payload_too_large => return .payload_too_large,
@@ -591,9 +632,17 @@ fn readTlsHttp1Request(
         }
     }
 
-    if (total == 0) return .bad_request;
+    if (total == 0 or std.Io.Clock.awake.now(io).nanoseconds > deadline_ns) return .bad_request;
     if (is_chunked) {
-        return switch (decodeChunkedInPlace(read_buf, body_offset, total, max_body_bytes)) {
+        return switch (stepChunkedInPlace(
+            &chunk_dec,
+            read_buf,
+            body_offset,
+            total,
+            &chunk_raw_offset,
+            &chunk_write_len,
+            max_body_bytes,
+        )) {
             .ok => |final_len| .{ .ok = read_buf[0..final_len] },
             .payload_too_large => .payload_too_large,
             .incomplete, .bad_request => .bad_request,
@@ -625,7 +674,7 @@ fn writeTlsAll(io: std.Io, ssl: *c.SSL, data: []const u8, write_timeout_ms: u32)
             continue;
         }
         if (comptime builtin.os.tag != .windows) {
-            if (ssl_err == c.SSL_ERROR_SYSCALL and std.c._errno().* == @intFromEnum(std.posix.E.INTR)) {
+            if (ssl_err == c.SSL_ERROR_SYSCALL and std.c._errno().* == @backingInt(std.posix.E.INTR)) {
                 continue;
             }
         }
@@ -1549,4 +1598,30 @@ test "serveTlsPumpListener serves concurrent TLS 1.3 requests without blocking o
     const n = c.SSL_read(ssl, &buf, @intCast(buf.len));
     try std.testing.expect(n > 0);
     try std.testing.expect(std.mem.endsWith(u8, buf[0..@intCast(n)], "\r\n\r\nserve-tls-pump-ok"));
+}
+
+test "stepChunkedInPlace preserves decoder progress across multi-read chunk boundaries without corrupting read_buf" {
+    const head = "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const part1 = "4\r\nWiki\r\n";
+    const part2 = "5\r\npedia\r\n0\r\n\r\n";
+
+    var buf: [512]u8 = undefined;
+    @memcpy(buf[0..head.len], head);
+    @memcpy(buf[head.len .. head.len + part1.len], part1);
+    var total: usize = head.len + part1.len;
+
+    var dec = http_wire.ChunkedDecoder{};
+    var raw_offset: usize = 0;
+    var write_len: usize = 0;
+
+    const s1 = stepChunkedInPlace(&dec, &buf, head.len, total, &raw_offset, &write_len, 1024);
+    try std.testing.expect(s1 == .incomplete);
+    try std.testing.expectEqual(@as(usize, part1.len), raw_offset);
+    try std.testing.expectEqual(@as(usize, 4), write_len);
+
+    @memcpy(buf[total .. total + part2.len], part2);
+    total += part2.len;
+    const s2 = stepChunkedInPlace(&dec, &buf, head.len, total, &raw_offset, &write_len, 1024);
+    try std.testing.expectEqual(head.len + 9, s2.ok);
+    try std.testing.expectEqualStrings("Wikipedia", buf[head.len .. head.len + 9]);
 }

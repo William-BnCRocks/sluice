@@ -95,7 +95,10 @@ pub const ChunkedDecoder = struct {
                         const size_line = self.line_buf[0 .. self.line_len - 1];
                         self.line_len = 0;
                         const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
-                        const hex_str = size_line[0..semi];
+                        const hex_str = if (semi < size_line.len)
+                            std.mem.trimEnd(u8, size_line[0..semi], " \t")
+                        else
+                            size_line[0..semi];
                         const chunk_len = isStrictHexChunkSize(hex_str) orelse {
                             self.state = .malformed;
                             return error.MalformedChunked;
@@ -468,4 +471,15 @@ test "SseDecoder parses split leading UTF-8 BOM, persistent retry_ms, multi-line
 
     sse.resetStream();
     try std.testing.expectEqual(@as(?u32, null), sse.retry_ms);
+}
+
+test "ChunkedDecoder allows RFC 9112 BWS before chunk-ext semicolon while rejecting trailing whitespace without chunk-ext" {
+    var dec = ChunkedDecoder{};
+    var out: [32]u8 = undefined;
+    const r = try dec.feed("4 \t;ext=val\r\nWiki\r\n0 ;last=1\r\n\r\n", &out);
+    try std.testing.expect(dec.isDone());
+    try std.testing.expectEqualStrings("Wiki", out[0..r.written]);
+
+    var bad = ChunkedDecoder{};
+    try std.testing.expectError(error.MalformedChunked, bad.feed("4 \r\nWiki\r\n0\r\n\r\n", &out));
 }
