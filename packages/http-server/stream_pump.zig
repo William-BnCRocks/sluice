@@ -579,6 +579,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         slots: [max_conns]ConnSlot = @splat(.{}),
         active_conns: u32 = 0,
         accept_enabled: bool = true,
+        draining: bool = false,
         next_conn_id: ConnId = 1,
 
         events: [max_events]StreamPumpEvent = undefined,
@@ -705,6 +706,19 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         pub fn stopAccepting(self: *Self) void {
             self.accept_enabled = false;
+        }
+
+        /// Stops accepting new connections and closes idle slots that have no in-flight
+        /// request or pending response bytes, while continuing to flush active responses.
+        pub fn beginDrain(self: *Self) void {
+            self.accept_enabled = false;
+            self.draining = true;
+            for (&self.slots) |*slot| {
+                if (!slot.active) continue;
+                if (!slot.request_dispatched and !slot.hasPendingTx()) {
+                    self.releaseSlot(slot, true, .app_closed);
+                }
+            }
         }
 
         /// Zero-downtime PEM hot-swap (available when `ByteFilter.Context` supports `reloadPemFiles`).
@@ -1663,13 +1677,19 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         slot.expected_req_len = @intCast(@as(u64, parsed.body_offset) + cl);
                     }
 
+                    if (self.draining) {
+                        if (!slot.hasPendingTx()) {
+                            self.releaseSlot(slot, true, .app_closed);
+                        }
+                        return;
+                    }
                     if (slot.expected_req_len) |exp| {
                         if (slot.req_len >= exp) {
                             slot.request_dispatched = true;
                             self.pushEvent(.{ .http_request = .{
                                 .conn_id = slot.conn_id,
                                 .slot_idx = @intCast(idx),
-                                .raw_len = slot.req_len,
+                                .raw_len = exp,
                                 .now_ns = now_ns,
                             } });
                         }

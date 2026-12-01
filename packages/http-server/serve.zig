@@ -275,6 +275,12 @@ fn writeHttp1Response(
             stream.writeAll(io, wire) catch {};
         },
         .file_region => |fr| {
+            if (comptime builtin.os.tag == .windows) {
+                if (fr.len > 0) {
+                    stream.writeAll(io, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error") catch {};
+                    return;
+                }
+            }
             const head = formatHttp1ResponseHead(resp, write_slice) catch {
                 stream.writeAll(io, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error") catch {};
                 return;
@@ -306,17 +312,26 @@ fn writeHttp1Response(
 
             var chunk_payload: [4096]u8 = undefined;
             var chunk_hdr: [32]u8 = undefined;
+            var finished_cleanly = false;
             var iterations: u32 = 0;
             while (iterations < 65536) : (iterations += 1) {
                 const maybe_n = st.nextFn(st.ctx, &chunk_payload) catch break;
-                const n = maybe_n orelse break;
-                if (n == 0) break;
+                const n = maybe_n orelse {
+                    finished_cleanly = true;
+                    break;
+                };
+                if (n == 0) {
+                    finished_cleanly = true;
+                    break;
+                }
                 const hdr = std.fmt.bufPrint(&chunk_hdr, "{x}\r\n", .{n}) catch break;
                 stream.writeAll(io, hdr) catch break;
                 stream.writeAll(io, chunk_payload[0..n]) catch break;
                 stream.writeAll(io, "\r\n") catch break;
             }
-            stream.writeAll(io, "0\r\n\r\n") catch {};
+            if (finished_cleanly) {
+                stream.writeAll(io, "0\r\n\r\n") catch {};
+            }
         },
     }
 }
@@ -330,14 +345,20 @@ fn writeTlsHttp1Response(
         .empty, .slice => {
             const wire = formatHttp1Response(resp, write_slice) catch
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
-            writeTlsAll(ssl, wire);
+            _ = writeTlsAll(ssl, wire);
         },
         .file_region => |fr| {
+            if (comptime builtin.os.tag == .windows) {
+                if (fr.len > 0) {
+                    _ = writeTlsAll(ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error");
+                    return;
+                }
+            }
             const head = formatHttp1ResponseHead(resp, write_slice) catch {
-                writeTlsAll(ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error");
+                _ = writeTlsAll(ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error");
                 return;
             };
-            writeTlsAll(ssl, head);
+            if (!writeTlsAll(ssl, head)) return;
             if (comptime builtin.os.tag != .windows) {
                 var off: u64 = fr.offset;
                 var rem: u64 = fr.len;
@@ -348,7 +369,7 @@ fn writeTlsHttp1Response(
                     const r: isize = @bitCast(rc);
                     if (r <= 0) break;
                     const n: usize = @intCast(r);
-                    writeTlsAll(ssl, fbuf[0..n]);
+                    if (!writeTlsAll(ssl, fbuf[0..n])) break;
                     off += n;
                     rem -= n;
                 }
@@ -357,24 +378,33 @@ fn writeTlsHttp1Response(
         .stream => |st| {
             defer if (st.releaseFn) |rel| rel(st.ctx);
             const head = formatHttp1ResponseHead(resp, write_slice) catch {
-                writeTlsAll(ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error");
+                _ = writeTlsAll(ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error");
                 return;
             };
-            writeTlsAll(ssl, head);
+            if (!writeTlsAll(ssl, head)) return;
 
             var chunk_payload: [4096]u8 = undefined;
             var chunk_hdr: [32]u8 = undefined;
+            var finished_cleanly = false;
             var iterations: u32 = 0;
             while (iterations < 65536) : (iterations += 1) {
                 const maybe_n = st.nextFn(st.ctx, &chunk_payload) catch break;
-                const n = maybe_n orelse break;
-                if (n == 0) break;
+                const n = maybe_n orelse {
+                    finished_cleanly = true;
+                    break;
+                };
+                if (n == 0) {
+                    finished_cleanly = true;
+                    break;
+                }
                 const hdr = std.fmt.bufPrint(&chunk_hdr, "{x}\r\n", .{n}) catch break;
-                writeTlsAll(ssl, hdr);
-                writeTlsAll(ssl, chunk_payload[0..n]);
-                writeTlsAll(ssl, "\r\n");
+                if (!writeTlsAll(ssl, hdr)) break;
+                if (!writeTlsAll(ssl, chunk_payload[0..n])) break;
+                if (!writeTlsAll(ssl, "\r\n")) break;
             }
-            writeTlsAll(ssl, "0\r\n\r\n");
+            if (finished_cleanly) {
+                _ = writeTlsAll(ssl, "0\r\n\r\n");
+            }
         },
     }
 }
@@ -418,12 +448,16 @@ fn readHttp1Request(
         }
 
         if (expected_total) |exp| {
-            if (total >= exp) break;
+            if (total >= exp) return .{ .ok = read_buf[0..exp] };
         }
     }
 
     if (total == 0) return .bad_request;
-    return .{ .ok = read_buf[0..total] };
+    if (expected_total) |exp| {
+        if (total < exp) return .bad_request;
+        return .{ .ok = read_buf[0..exp] };
+    }
+    return .bad_request;
 }
 
 fn readTlsHttp1Request(
@@ -459,24 +493,37 @@ fn readTlsHttp1Request(
         }
 
         if (expected_total) |exp| {
-            if (total >= exp) break;
+            if (total >= exp) return .{ .ok = read_buf[0..exp] };
         }
     }
 
     if (total == 0) return .bad_request;
-    return .{ .ok = read_buf[0..total] };
+    if (expected_total) |exp| {
+        if (total < exp) return .bad_request;
+        return .{ .ok = read_buf[0..exp] };
+    }
+    return .bad_request;
 }
 
-fn writeTlsAll(ssl: *c.SSL, data: []const u8) void {
+fn writeTlsAll(ssl: *c.SSL, data: []const u8) bool {
     var written: usize = 0;
     var iterations: u32 = 0;
     const iterations_max: u32 = 4096;
     while (written < data.len and iterations < iterations_max) : (iterations += 1) {
         const rem = data.len - written;
         const n = c.SSL_write(ssl, data.ptr + written, @intCast(rem));
-        if (n <= 0) break;
-        written += @intCast(n);
+        if (n > 0) {
+            written += @intCast(n);
+            continue;
+        }
+        const ssl_err = c.SSL_get_error(ssl, n);
+        if (ssl_err == c.SSL_ERROR_WANT_READ or ssl_err == c.SSL_ERROR_WANT_WRITE) {
+            std.atomic.spinLoopHint();
+            continue;
+        }
+        return false;
     }
+    return written == data.len;
 }
 
 /// Runs a bounded HTTP/1.1 TCP listener loop over `sluice.Server(...)`.
@@ -521,7 +568,10 @@ pub fn serveHttp1Listener(
     defer if (cfg.handle_signals) {
         releaseServeShutdownSignals();
     };
-    defer _ = core_io.poller.setBlocking(listener.handle());
+    var listener_mode_changed = false;
+    defer if (listener_mode_changed) {
+        _ = core_io.poller.setBlocking(listener.handle());
+    };
 
     var read_buf: [64 * 1024]u8 = undefined;
     var write_buf: [64 * 1024]u8 = undefined;
@@ -531,14 +581,17 @@ pub fn serveHttp1Listener(
         ext
     else
         read_buf[0..@min(read_buf.len, cfg.read_buf_bytes)];
+    if (read_slice.len < http_wire.header_bytes_max) return error.InvalidConfig;
     const write_slice = if (cfg.external_write_buf) |ext|
         ext
     else
         write_buf[0..@min(write_buf.len, cfg.write_buf_bytes)];
+    if (write_slice.len < 1024) return error.InvalidConfig;
     const scratch_slice = if (cfg.external_scratch_buf) |ext|
         ext
     else
         scratch_buf[0..@min(scratch_buf.len, cfg.scratch_buf_bytes)];
+    if (scratch_slice.len < 256) return error.InvalidConfig;
 
     var handled: u32 = 0;
     while (cfg.max_requests == 0 or handled < cfg.max_requests) {
@@ -553,6 +606,7 @@ pub fn serveHttp1Listener(
         }
         if (app.draining.load(.acquire)) break;
 
+        listener_mode_changed = true;
         var stream = (try listener.acceptIfReady()) orelse continue;
         defer stream.close(io);
         handled += 1;
@@ -621,7 +675,30 @@ pub fn serveTlsListener(
     defer if (cfg.serve.handle_signals) {
         releaseServeShutdownSignals();
     };
-    defer _ = core_io.poller.setBlocking(listener.handle());
+    var listener_mode_changed = false;
+    defer if (listener_mode_changed) {
+        _ = core_io.poller.setBlocking(listener.handle());
+    };
+
+    var read_buf: [64 * 1024]u8 = undefined;
+    var write_buf: [64 * 1024]u8 = undefined;
+    var scratch_buf: [16 * 1024]u8 = undefined;
+
+    const read_slice = if (cfg.serve.external_read_buf) |ext|
+        ext
+    else
+        read_buf[0..@min(read_buf.len, cfg.serve.read_buf_bytes)];
+    if (read_slice.len < http_wire.header_bytes_max) return error.InvalidConfig;
+    const write_slice = if (cfg.serve.external_write_buf) |ext|
+        ext
+    else
+        write_buf[0..@min(write_buf.len, cfg.serve.write_buf_bytes)];
+    if (write_slice.len < 1024) return error.InvalidConfig;
+    const scratch_slice = if (cfg.serve.external_scratch_buf) |ext|
+        ext
+    else
+        scratch_buf[0..@min(scratch_buf.len, cfg.serve.scratch_buf_bytes)];
+    if (scratch_slice.len < 256) return error.InvalidConfig;
 
     const ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
     defer c.SSL_CTX_free(ssl_ctx);
@@ -639,23 +716,6 @@ pub fn serveTlsListener(
         if (c.SSL_CTX_use_PrivateKey(ssl_ctx, @ptrCast(ephemeral_leaf.?.pkey)) != 1) return error.KeyLoadFailed;
     }
 
-    var read_buf: [64 * 1024]u8 = undefined;
-    var write_buf: [64 * 1024]u8 = undefined;
-    var scratch_buf: [16 * 1024]u8 = undefined;
-
-    const read_slice = if (cfg.serve.external_read_buf) |ext|
-        ext
-    else
-        read_buf[0..@min(read_buf.len, cfg.serve.read_buf_bytes)];
-    const write_slice = if (cfg.serve.external_write_buf) |ext|
-        ext
-    else
-        write_buf[0..@min(write_buf.len, cfg.serve.write_buf_bytes)];
-    const scratch_slice = if (cfg.serve.external_scratch_buf) |ext|
-        ext
-    else
-        scratch_buf[0..@min(scratch_buf.len, cfg.serve.scratch_buf_bytes)];
-
     var handled: u32 = 0;
     while (cfg.serve.max_requests == 0 or handled < cfg.serve.max_requests) {
         if (cfg.serve.handle_signals and global_serve_signal_draining.load(.acquire)) {
@@ -669,6 +729,7 @@ pub fn serveTlsListener(
         }
         if (app.draining.load(.acquire)) break;
 
+        listener_mode_changed = true;
         var stream = (try listener.acceptIfReady()) orelse continue;
         defer stream.close(io);
         handled += 1;
@@ -757,7 +818,7 @@ pub fn serveHttpPumpListener(
         const hit_max = (cfg.max_requests > 0 and handled >= cfg.max_requests);
 
         if (is_draining or hit_max) {
-            pump.stopAccepting();
+            pump.beginDrain();
             if (drain_deadline_ns == null) {
                 drain_deadline_ns = now_ns + grace_ns;
             }
@@ -846,7 +907,7 @@ pub fn serveTlsPumpListener(
         const hit_max = (cfg.serve.max_requests > 0 and handled >= cfg.serve.max_requests);
 
         if (is_draining or hit_max) {
-            pump.stopAccepting();
+            pump.beginDrain();
             if (drain_deadline_ns == null) {
                 drain_deadline_ns = now_ns + grace_ns;
             }
@@ -1078,7 +1139,10 @@ test "serveHttp1Listener supports BodySource.stream chunked responses and >64 Ki
         .listener = &listener,
         .ext_read = &big_read_buf,
     }});
-    defer srv_thread.join();
+    defer {
+        app.beginDrain();
+        srv_thread.join();
+    }
 
     var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
     defer cli.close(io);
@@ -1099,6 +1163,7 @@ test "serveHttp1Listener supports BodySource.stream chunked responses and >64 Ki
     try std.testing.expect(std.mem.indexOf(u8, wire, "Transfer-Encoding: chunked\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, wire, "data: chunk-1\n\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, wire, "data: [DONE]\n\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n0\r\n\r\n"));
 }
 
 test "serveHttp1Listener and serveTlsListener exit cleanly on shutdown when readiness disappears before accept" {
@@ -1141,11 +1206,14 @@ test "serveHttp1Listener and serveTlsListener exit cleanly on shutdown when read
             }
         }.run, .{Args{ .io = io, .app = &app, .listener = &listener }});
 
-        while (activeSignalListenerCount() == 0 or test_spurious_poll_wakeups.load(.acquire) > 0) {
+        var spins: u32 = 0;
+        while ((activeSignalListenerCount() == 0 or test_spurious_poll_wakeups.load(.acquire) > 0) and spins < 5_000_000) : (spins += 1) {
             std.atomic.spinLoopHint();
         }
         triggerSignalDrain();
+        app.beginDrain();
         srv_thread.join();
+        try std.testing.expectEqual(@as(u32, 0), test_spurious_poll_wakeups.load(.acquire));
         try std.testing.expect(app.draining.load(.acquire));
     }
 
@@ -1172,11 +1240,14 @@ test "serveHttp1Listener and serveTlsListener exit cleanly on shutdown when read
             }
         }.run, .{Args{ .io = io, .app = &app, .listener = &listener }});
 
-        while (activeSignalListenerCount() == 0 or test_spurious_poll_wakeups.load(.acquire) > 0) {
+        var spins: u32 = 0;
+        while ((activeSignalListenerCount() == 0 or test_spurious_poll_wakeups.load(.acquire) > 0) and spins < 5_000_000) : (spins += 1) {
             std.atomic.spinLoopHint();
         }
         triggerSignalDrain();
+        app.beginDrain();
         srv_thread.join();
+        try std.testing.expectEqual(@as(u32, 0), test_spurious_poll_wakeups.load(.acquire));
         try std.testing.expect(app.draining.load(.acquire));
     }
 }
