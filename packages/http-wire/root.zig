@@ -228,7 +228,8 @@ pub fn encodeHttp1Request(req: OutboundRequest, out: []u8) EncodeError![]const u
         if (!isCleanToken(hdr.name) or !isCleanValue(hdr.value)) return error.InvalidHeader;
         if (std.ascii.eqlIgnoreCase(hdr.name, "Host") or
             std.ascii.eqlIgnoreCase(hdr.name, "Connection") or
-            std.ascii.eqlIgnoreCase(hdr.name, "Content-Length"))
+            std.ascii.eqlIgnoreCase(hdr.name, "Content-Length") or
+            std.ascii.eqlIgnoreCase(hdr.name, "Transfer-Encoding"))
         {
             return error.InvalidHeader;
         }
@@ -325,6 +326,10 @@ pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse
         if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
             if (has_content_length) return error.DuplicateContentLength;
             has_content_length = true;
+            if (value.len == 0) return error.InvalidContentLength;
+            for (value) |ch| {
+                if (ch < '0' or ch > '9') return error.InvalidContentLength;
+            }
             resp.content_length = std.fmt.parseInt(u64, value, 10) catch return error.InvalidContentLength;
         } else if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
             if (containsIgnoreCase(value, "chunked")) {
@@ -431,6 +436,10 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
         if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
             if (has_content_length) return error.DuplicateContentLength;
             has_content_length = true;
+            if (value.len == 0) return error.InvalidContentLength;
+            for (value) |ch| {
+                if (ch < '0' or ch > '9') return error.InvalidContentLength;
+            }
             req.content_length = std.fmt.parseInt(u64, value, 10) catch return error.InvalidContentLength;
         } else if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
             if (containsIgnoreCase(value, "chunked")) {

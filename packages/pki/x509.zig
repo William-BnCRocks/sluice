@@ -183,13 +183,18 @@ pub fn verifyCertPin(cert_raw: *anyopaque, expected_sha256: [32]u8) !bool {
     return std.crypto.timing_safe.eql([32]u8, actual, expected_sha256);
 }
 
-/// Extracts the 64-bit certificate serial number from an `X509` pointer.
-pub fn extractCertSerial(cert_raw: *anyopaque) u64 {
-    if (!build_options.enable_tls) return 0;
+/// Extracts the unsigned 64-bit certificate serial number from an `X509` pointer.
+/// Fails closed with `error.InvalidSerial` if the serial is missing, zero, negative,
+/// or exceeds `u64`.
+pub fn extractCertSerial(cert_raw: *anyopaque) error{ CryptoDisabled, InvalidSerial }!u64 {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
     const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
-    const asn1_serial = c.X509_get_serialNumber(cert) orelse return 0;
-    const val = c.ASN1_INTEGER_get(asn1_serial);
-    return if (val > 0) @intCast(val) else 0;
+    const asn1_serial = c.X509_get_serialNumber(cert) orelse return error.InvalidSerial;
+    var val: u64 = 0;
+    if (c.ASN1_INTEGER_get_uint64(&val, asn1_serial) != 1 or val == 0) {
+        return error.InvalidSerial;
+    }
+    return val;
 }
 
 /// Reusable in-process Root -> Intermediate -> Server Leaf + Client Leaf mTLS test harness.
@@ -251,7 +256,7 @@ pub const LoopbackMtlsHarness = struct {
             return error.CertLoadFailed;
         }
         const store = c.SSL_CTX_get_cert_store(srv_ctx) orelse return error.StoreInitFailed;
-        _ = c.X509_STORE_add_cert(store, self.root_ca.cert);
+        if (c.X509_STORE_add_cert(store, self.root_ca.cert) != 1) return error.CaLoadFailed;
         if (require_client_cert) {
             c.SSL_CTX_set_verify(srv_ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
         }
@@ -262,7 +267,7 @@ pub const LoopbackMtlsHarness = struct {
         if (!build_options.enable_tls) return error.CryptoDisabled;
         const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
         const store = c.SSL_CTX_get_cert_store(cli_ctx) orelse return error.StoreInitFailed;
-        _ = c.X509_STORE_add_cert(store, self.root_ca.cert);
+        if (c.X509_STORE_add_cert(store, self.root_ca.cert) != 1) return error.CaLoadFailed;
         c.SSL_CTX_set_verify(cli_ctx, c.SSL_VERIFY_PEER, null);
         if (present_client_cert) {
             if (c.SSL_CTX_use_certificate(cli_ctx, self.client_leaf.cert) != 1) return error.CertLoadFailed;

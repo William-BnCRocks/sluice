@@ -276,8 +276,8 @@ pub fn checkCsrf(method: http_wire.Method, sec_fetch_site: ?[]const u8) bool {
     return false;
 }
 
-pub const WebhookSignatureConfig = struct {
-    header_name: []const u8 = "X-Hub-Signature-256",
+pub const HmacSha256Config = struct {
+    header_name: []const u8 = "X-Signature-256",
     prefix: []const u8 = "sha256=",
     primary_secret: []const u8,
     secondary_secret: ?[]const u8 = null,
@@ -312,10 +312,10 @@ fn verifySingleSecretHmacSha256(secret: []const u8, candidate_mac: [32]u8, body:
     return std.crypto.timing_safe.eql([32]u8, expected_mac, candidate_mac);
 }
 
-/// Constant-time HMAC-SHA256 webhook signature verifier (supports single secret and
+/// Constant-time HTTP request-body HMAC-SHA256 verifier (supports single secret and
 /// zero-downtime dual-key rotation). Rejects missing, truncated, or non-hex headers.
-pub fn verifyWebhookSignatureHeader(
-    cfg: WebhookSignatureConfig,
+pub fn verifyHmacSha256Header(
+    cfg: HmacSha256Config,
     header_value: ?[]const u8,
     body: []const u8,
 ) bool {
@@ -336,13 +336,13 @@ pub fn verifyWebhookSignatureHeader(
     return primary_ok or secondary_ok;
 }
 
-/// Verifies a parsed HTTP/1.1 request's webhook signature header against `body` in constant time.
-pub fn verifyWebhookRequest(
-    cfg: WebhookSignatureConfig,
+/// Verifies a parsed HTTP/1.1 request's HMAC-SHA256 header against `body` in constant time.
+pub fn verifyHmacSha256Request(
+    cfg: HmacSha256Config,
     parsed: *const http_wire.ParsedRequest,
     body: []const u8,
 ) bool {
-    return verifyWebhookSignatureHeader(cfg, parsed.getHeader(cfg.header_name), body);
+    return verifyHmacSha256Header(cfg, parsed.getHeader(cfg.header_name), body);
 }
 
 pub const SecurityHeadersConfig = struct {
@@ -523,7 +523,7 @@ test "CORS, CSRF, security headers, and token bucket rate limiter" {
     try std.testing.expect(rl.allow(1001, 1_000_000_000)); // 1.0s -> 1 token refilled
 }
 
-test "verifyWebhookSignatureHeader validates constant-time HMAC-SHA256 and dual-key rotation" {
+test "verifyHmacSha256Header validates constant-time HMAC-SHA256 and dual-key rotation" {
     const body = "{\"action\":\"opened\",\"number\":42}";
     var sig_buf: [128]u8 = undefined;
     const sig_v1 = try formatHmacSha256Signature("secret-v1", "sha256=", body, &sig_buf);
@@ -531,15 +531,15 @@ test "verifyWebhookSignatureHeader validates constant-time HMAC-SHA256 and dual-
     var sig_v2_buf: [128]u8 = undefined;
     const sig_v2 = try formatHmacSha256Signature("secret-v2", "sha256=", body, &sig_v2_buf);
 
-    const cfg = WebhookSignatureConfig{
+    const cfg = HmacSha256Config{
         .primary_secret = "secret-v2",
         .secondary_secret = "secret-v1",
     };
-    try std.testing.expect(verifyWebhookSignatureHeader(cfg, sig_v1, body));
-    try std.testing.expect(verifyWebhookSignatureHeader(cfg, sig_v2, body));
-    try std.testing.expect(!verifyWebhookSignatureHeader(cfg, sig_v1, "{\"action\":\"tampered\"}"));
-    try std.testing.expect(!verifyWebhookSignatureHeader(cfg, "sha256=deadbeef", body));
-    try std.testing.expect(!verifyWebhookSignatureHeader(cfg, null, body));
+    try std.testing.expect(verifyHmacSha256Header(cfg, sig_v1, body));
+    try std.testing.expect(verifyHmacSha256Header(cfg, sig_v2, body));
+    try std.testing.expect(!verifyHmacSha256Header(cfg, sig_v1, "{\"action\":\"tampered\"}"));
+    try std.testing.expect(!verifyHmacSha256Header(cfg, "sha256=deadbeef", body));
+    try std.testing.expect(!verifyHmacSha256Header(cfg, null, body));
 }
 
 pub const gzip_min_bytes: usize = 256;

@@ -169,16 +169,14 @@ pub const AtomicLatencyHistogram = struct {
         return .{};
     }
 
-    fn acquireLock(self: *const AtomicLatencyHistogram) void {
-        const lock_ptr: *std.atomic.Value(u32) = @constCast(&self.lock);
-        while (lock_ptr.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+    fn acquireLock(self: *AtomicLatencyHistogram) void {
+        while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
             std.atomic.spinLoopHint();
         }
     }
 
-    fn releaseLock(self: *const AtomicLatencyHistogram) void {
-        const lock_ptr: *std.atomic.Value(u32) = @constCast(&self.lock);
-        lock_ptr.store(0, .release);
+    fn releaseLock(self: *AtomicLatencyHistogram) void {
+        self.lock.store(0, .release);
     }
 
     pub fn record(self: *AtomicLatencyHistogram, duration_ns: u64) void {
@@ -199,7 +197,7 @@ pub const AtomicLatencyHistogram = struct {
 
     /// Takes a consistent non-atomic `LatencyHistogram` snapshot where `counts`,
     /// `total_count`, and `sum_ns` come from the exact same recorded state.
-    pub fn snapshot(self: *const AtomicLatencyHistogram) LatencyHistogram {
+    pub fn snapshot(self: *AtomicLatencyHistogram) LatencyHistogram {
         self.acquireLock();
         defer self.releaseLock();
 
@@ -212,7 +210,7 @@ pub const AtomicLatencyHistogram = struct {
         return out;
     }
 
-    pub fn percentileUpperNs(self: *const AtomicLatencyHistogram, pct: u8) u64 {
+    pub fn percentileUpperNs(self: *AtomicLatencyHistogram, pct: u8) u64 {
         const snap = self.snapshot();
         return snap.percentileUpperNs(pct);
     }
@@ -272,12 +270,23 @@ fn isCleanMetricLabels(labels: []const u8) bool {
         if (c == '\r' or c == '\n' or c == 0) return false;
     }
 
+    var seen_names: [32][]const u8 = undefined;
+    var seen_count: usize = 0;
     var idx: usize = 0;
     while (true) {
         while (idx < labels.len and (labels[idx] == ' ' or labels[idx] == '\t')) : (idx += 1) {}
         if (idx >= labels.len or !isLabelIdentStart(labels[idx])) return false;
+        const name_start = idx;
         idx += 1;
         while (idx < labels.len and isLabelIdentContinue(labels[idx])) : (idx += 1) {}
+        const label_name = labels[name_start..idx];
+        if (std.mem.eql(u8, label_name, "__name__")) return false;
+        for (seen_names[0..seen_count]) |prev| {
+            if (std.mem.eql(u8, prev, label_name)) return false;
+        }
+        if (seen_count >= seen_names.len) return false;
+        seen_names[seen_count] = label_name;
+        seen_count += 1;
         while (idx < labels.len and (labels[idx] == ' ' or labels[idx] == '\t')) : (idx += 1) {}
         if (idx >= labels.len or labels[idx] != '=') return false;
         idx += 1;
