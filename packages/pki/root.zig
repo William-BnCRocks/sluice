@@ -3,7 +3,6 @@
 
 const std = @import("std");
 pub const x509 = @import("x509.zig");
-const assert = std.debug.assert;
 const tls = @import("tls");
 
 pub const Ed25519 = std.crypto.sign.Ed25519;
@@ -12,6 +11,36 @@ pub const SignedClientIdentity = struct {
     peer: tls.PeerCert,
     signature: Ed25519.Signature,
 };
+
+fn computeIdentityDigest(
+    subject_cn: []const u8,
+    san_uri: []const u8,
+    serial: u64,
+    not_after_epoch: i64,
+) [32]u8 {
+    var digest: [32]u8 = undefined;
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("sluice.local_ca.v1\x00");
+
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, @intCast(subject_cn.len), .little);
+    hasher.update(&len_buf);
+    hasher.update(subject_cn);
+
+    std.mem.writeInt(u64, &len_buf, @intCast(san_uri.len), .little);
+    hasher.update(&len_buf);
+    hasher.update(san_uri);
+
+    std.mem.writeInt(u64, &len_buf, serial, .little);
+    hasher.update(&len_buf);
+
+    var exp_buf: [8]u8 = undefined;
+    std.mem.writeInt(i64, &exp_buf, not_after_epoch, .little);
+    hasher.update(&exp_buf);
+
+    hasher.final(&digest);
+    return digest;
+}
 
 /// Minimal parent CA signer for local dev & internal mTLS meshes.
 pub const LocalCa = struct {
@@ -32,29 +61,25 @@ pub const LocalCa = struct {
         now_epoch: i64,
         ttl_seconds: i64,
     ) !SignedClientIdentity {
-        assert(subject_cn.len > 0);
-        assert(san_uri.len > 0);
-        assert(ttl_seconds > 0);
+        if (subject_cn.len == 0 or san_uri.len == 0 or ttl_seconds <= 0) {
+            return error.InvalidArgument;
+        }
+        if (self.next_serial == 0) return error.SerialExhausted;
 
+        const not_after_epoch = try std.math.add(i64, now_epoch, ttl_seconds);
         const serial = self.next_serial;
-        self.next_serial += 1;
+        const next_serial = std.math.add(u64, serial, 1) catch return error.SerialExhausted;
 
-        var digest: [32]u8 = undefined;
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        hasher.update(subject_cn);
-        hasher.update("|");
-        hasher.update(san_uri);
-        hasher.update(std.mem.asBytes(&serial));
-        hasher.final(&digest);
-
+        const digest = computeIdentityDigest(subject_cn, san_uri, serial, not_after_epoch);
         const sig = try self.key_pair.sign(&digest, null);
+        self.next_serial = next_serial;
         return .{
             .peer = .{
                 .subject_cn = subject_cn,
                 .san_uri = san_uri,
                 .serial = serial,
                 .sha256 = digest,
-                .not_after_epoch = now_epoch + ttl_seconds,
+                .not_after_epoch = not_after_epoch,
             },
             .signature = sig,
         };
@@ -66,11 +91,24 @@ pub const LocalCa = struct {
         now_epoch: i64,
         revocations: ?*const tls.RevocationList,
     ) error{ Expired, Revoked, InvalidSignature }!void {
+        if (id.peer.serial_len != 0 or !std.mem.allEqual(u8, &id.peer.serial_bytes, 0)) {
+            return error.InvalidSignature;
+        }
+        const expected = computeIdentityDigest(
+            id.peer.subject_cn,
+            id.peer.san_uri,
+            id.peer.serial,
+            id.peer.not_after_epoch,
+        );
+        if (!std.crypto.timing_safe.eql([32]u8, id.peer.sha256, expected)) {
+            return error.InvalidSignature;
+        }
+        id.signature.verify(&expected, self.key_pair.public_key) catch return error.InvalidSignature;
+
         if (id.peer.isExpired(now_epoch)) return error.Expired;
         if (revocations) |rev| {
             if (rev.isPeerRevoked(&id.peer)) return error.Revoked;
         }
-        id.signature.verify(&id.peer.sha256, self.key_pair.public_key) catch return error.InvalidSignature;
     }
 };
 
@@ -86,6 +124,63 @@ test "LocalCa issues, verifies, expires, and revokes mTLS client identities" {
 
     try rev.revoke(id.peer.serial);
     try std.testing.expectError(error.Revoked, ca.verifyClientIdentity(&id, 1500, &rev));
+}
+
+test "LocalCa verification binds signature to subject, SAN, serial, expiry, and digest" {
+    const seed: [Ed25519.KeyPair.seed_length]u8 = @splat(0x7C);
+    var ca = try LocalCa.initDeterministic(seed);
+
+    const valid = try ca.issueClientIdentity("worker-1", "spiffe://prod/worker-1", 1000, 3600);
+    try ca.verifyClientIdentity(&valid, 1500, null);
+
+    // Tampering with subject_cn must fail even though id.peer.sha256 & signature were unchanged.
+    var bad_cn = valid;
+    bad_cn.peer.subject_cn = "admin";
+    try std.testing.expectError(error.InvalidSignature, ca.verifyClientIdentity(&bad_cn, 1500, null));
+
+    // Tampering with san_uri must fail.
+    var bad_san = valid;
+    bad_san.peer.san_uri = "spiffe://prod/admin";
+    try std.testing.expectError(error.InvalidSignature, ca.verifyClientIdentity(&bad_san, 1500, null));
+
+    // Tampering with not_after_epoch to extend expiry must fail with InvalidSignature.
+    var bad_exp = valid;
+    bad_exp.peer.not_after_epoch = 999_999;
+    try std.testing.expectError(error.InvalidSignature, ca.verifyClientIdentity(&bad_exp, 5000, null));
+
+    // Tampering with serial must fail.
+    var bad_serial = valid;
+    bad_serial.peer.serial = valid.peer.serial + 1;
+    try std.testing.expectError(error.InvalidSignature, ca.verifyClientIdentity(&bad_serial, 1500, null));
+
+    // Tampering with peer.sha256 must fail.
+    var bad_hash = valid;
+    bad_hash.peer.sha256[0] ^= 0xFF;
+    try std.testing.expectError(error.InvalidSignature, ca.verifyClientIdentity(&bad_hash, 1500, null));
+
+    // Tampering with unbound serial_len/serial_bytes must fail before revocation checks.
+    var bad_serial_len = valid;
+    bad_serial_len.peer.serial_len = 255;
+    var rev = tls.RevocationList{};
+    try std.testing.expectError(error.InvalidSignature, ca.verifyClientIdentity(&bad_serial_len, 1500, &rev));
+
+    var bad_serial_bytes = valid;
+    bad_serial_bytes.peer.serial_len = 1;
+    bad_serial_bytes.peer.serial_bytes[0] = 0x42;
+    try std.testing.expectError(error.InvalidSignature, ca.verifyClientIdentity(&bad_serial_bytes, 1500, &rev));
+
+    // Length-prefixing prevents delimiter collision between ("a|b", "c") and ("a", "b|c").
+    const pipe_id = try ca.issueClientIdentity("a|b", "c", 1000, 3600);
+    var collided = pipe_id;
+    collided.peer.subject_cn = "a";
+    collided.peer.san_uri = "b|c";
+    try std.testing.expectError(error.InvalidSignature, ca.verifyClientIdentity(&collided, 1500, null));
+
+    // Invalid issuance arguments fail cleanly instead of relying on Debug asserts.
+    try std.testing.expectError(error.InvalidArgument, ca.issueClientIdentity("", "spiffe://x", 1000, 60));
+    try std.testing.expectError(error.InvalidArgument, ca.issueClientIdentity("x", "", 1000, 60));
+    try std.testing.expectError(error.InvalidArgument, ca.issueClientIdentity("x", "spiffe://x", 1000, 0));
+    try std.testing.expectError(error.InvalidArgument, ca.issueClientIdentity("x", "spiffe://x", 1000, -10));
 }
 
 test {
