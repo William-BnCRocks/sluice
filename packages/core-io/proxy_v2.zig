@@ -205,11 +205,19 @@ test "PROXY v2 encodes and parses IPv4, IPv6, and LOCAL headers and rejects inva
         },
     }, &buf4);
 
+    const expected_wire4 = [28]u8{
+        0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
+        0x21, 0x11, 0x00, 0x0C, 203,  0,    113,  9,    10,   0,    0,    1,
+        0xD4, 0x31, 0x01, 0xBB,
+    };
+    try std.testing.expectEqualSlices(u8, &expected_wire4, wire4);
+
     const hdr4 = try parse(wire4);
     try std.testing.expectEqual(Command.proxy, hdr4.command);
     try std.testing.expectEqual(Transport.stream, hdr4.transport);
     try std.testing.expectEqual(@as(u32, 28), hdr4.consumed_bytes);
     try std.testing.expectEqualSlices(u8, &.{ 203, 0, 113, 9 }, &hdr4.endpoint.inet4.src_ip);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 0, 0, 1 }, &hdr4.endpoint.inet4.dst_ip);
     try std.testing.expectEqual(@as(u16, 54321), hdr4.endpoint.inet4.src_port);
     try std.testing.expectEqual(@as(u16, 443), hdr4.endpoint.inet4.dst_port);
 
@@ -222,7 +230,9 @@ test "PROXY v2 encodes and parses IPv4, IPv6, and LOCAL headers and rejects inva
     const hdr6 = try parse(wire6);
     try std.testing.expectEqual(@as(u32, 52), hdr6.consumed_bytes);
     try std.testing.expectEqualSlices(u8, &src6, &hdr6.endpoint.inet6.src_ip);
+    try std.testing.expectEqualSlices(u8, &dst6, &hdr6.endpoint.inet6.dst_ip);
     try std.testing.expectEqual(@as(u16, 44444), hdr6.endpoint.inet6.src_port);
+    try std.testing.expectEqual(@as(u16, 8443), hdr6.endpoint.inet6.dst_port);
 
     var local_buf: [header_fixed_bytes]u8 = undefined;
     const wire_local = try encode(.local, .unspec, .unspec, &local_buf);

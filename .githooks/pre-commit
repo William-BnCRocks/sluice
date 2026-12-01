@@ -10,16 +10,24 @@ staged_files="$(git diff --cached --name-only --diff-filter=ACMR)"
 
 while IFS= read -r path; do
   case "$path" in
-    .env|.env.*|*.pem|*.key|*.p12|*.pfx|.zig-cache/*|zig-out/*|zig-pkg/*|target/*)
+    .env|.env.*|*/.env|*/.env.*|*.pem|*.key|*.p12|*.pfx|.zig-cache/*|zig-out/*|zig-pkg/*|target/*)
       echo "pre-commit: blocked path: $path" >&2
       exit 1
       ;;
   esac
 done <<< "$staged_files"
 
-# 3. Fast repo-native formatter check
-if [ -f "build.zig" ] && command -v zig >/dev/null 2>&1; then
-  zig fmt --check build.zig build.zig.zon packages cmd examples
+# 3. Fast repo-native formatter check against staged index contents
+staged_zig_files="$(git diff --cached --name-only --diff-filter=ACMR -- '*.zig' '*.zon')"
+if [ -n "$staged_zig_files" ] && command -v zig >/dev/null 2>&1; then
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"' EXIT
+  while IFS= read -r zpath; do
+    [ -z "$zpath" ] && continue
+    mkdir -p "$tmpdir/$(dirname "$zpath")"
+    git show ":$zpath" > "$tmpdir/$zpath"
+  done <<< "$staged_zig_files"
+  zig fmt --check "$tmpdir"
 fi
 
 # 4. Block workaround/rationalization comments in added lines

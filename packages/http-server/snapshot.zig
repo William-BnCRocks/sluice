@@ -40,6 +40,7 @@ pub const RefuseReason = enum(u8) {
     too_many_wildcards,
     too_many_routes,
     duplicate_route,
+    conflicting_passthrough,
     invalid_path_prefix,
     invalid_upstream_host,
     invalid_upstream_port,
@@ -161,13 +162,33 @@ pub fn matchesOneLabelWildcard(wildcard_host: []const u8, candidate_host: []cons
     return std.mem.indexOfScalar(u8, label, '.') == null;
 }
 
-fn isCleanHostChars(s: []const u8) bool {
+fn isCleanDnsChars(s: []const u8) bool {
     if (s.len == 0 or s.len > host_bytes_max) return false;
     for (s) |ch| {
         const ok = (ch >= 'a' and ch <= 'z') or
             (ch >= 'A' and ch <= 'Z') or
             (ch >= '0' and ch <= '9') or
-            ch == '.' or ch == '-' or ch == ':' or ch == '_';
+            ch == '.' or ch == '-' or ch == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Accepts DNS hostnames, IPv4 literals, and bare IPv6 literals (`::1`, `2001:db8::1`),
+/// while rejecting `host:port` suffixes (single colon) and bracketed `[...]` forms.
+fn isCleanHostOrBareIpv6(s: []const u8) bool {
+    if (s.len == 0 or s.len > host_bytes_max) return false;
+    var colons: usize = 0;
+    for (s) |ch| {
+        if (ch == ':') colons += 1;
+    }
+    if (colons == 0) return isCleanDnsChars(s);
+    if (colons < 2) return false;
+    for (s) |ch| {
+        const ok = (ch >= '0' and ch <= '9') or
+            (ch >= 'a' and ch <= 'f') or
+            (ch >= 'A' and ch <= 'F') or
+            ch == ':' or ch == '.';
         if (!ok) return false;
     }
     return true;
@@ -188,13 +209,14 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
         const rest = spec.host[2..];
         if (rest.len < 3 or std.mem.indexOfScalar(u8, rest, '*') != null) return .invalid_wildcard;
         if (std.mem.indexOfScalar(u8, rest, '.') == null) return .invalid_wildcard;
-        if (!isCleanHostChars(rest)) return .invalid_wildcard;
+        if (!isCleanDnsChars(rest)) return .invalid_wildcard;
     } else {
-        if (!isCleanHostChars(spec.host)) return .invalid_host;
+        if (!isCleanHostOrBareIpv6(spec.host)) return .invalid_host;
     }
 
     if (spec.path_prefix.len == 0 or spec.path_prefix[0] != '/') return .invalid_path_prefix;
-    if (spec.upstream_host.len == 0 or !isCleanHostChars(spec.upstream_host)) return .invalid_upstream_host;
+    if (spec.l4_passthrough and !std.mem.eql(u8, spec.path_prefix, "/")) return .invalid_path_prefix;
+    if (spec.upstream_host.len == 0 or !isCleanHostOrBareIpv6(spec.upstream_host)) return .invalid_upstream_host;
     if (spec.upstream_port == 0) return .invalid_upstream_port;
     if (spec.connect_timeout_ms < connect_timeout_ms_min or spec.connect_timeout_ms > connect_timeout_ms_max) {
         return .invalid_timeout;
@@ -238,7 +260,7 @@ pub const IngressSnapshot = struct {
         var exact_n: u32 = 0;
         var seen_wildcard = false;
 
-        // Pass 1: validate all specs and check for duplicates before mutating state.
+        // Pass 1: validate all specs and check for duplicates/passthrough conflicts before mutating state.
         for (specs, 0..) |spec, i| {
             if (validateRouteSpec(spec)) |reason| {
                 return .{ .refused = .{ .route_index = @intCast(i), .reason = reason } };
@@ -254,10 +276,13 @@ pub const IngressSnapshot = struct {
                     return .{ .refused = .{ .route_index = @intCast(i), .reason = .too_many_routes } };
                 }
                 for (specs[0..i]) |prev| {
-                    if (std.ascii.eqlIgnoreCase(prev.host, spec.host) and
-                        std.mem.eql(u8, prev.path_prefix, spec.path_prefix))
-                    {
-                        return .{ .refused = .{ .route_index = @intCast(i), .reason = .duplicate_route } };
+                    if (std.ascii.eqlIgnoreCase(prev.host, spec.host)) {
+                        if (prev.l4_passthrough != spec.l4_passthrough) {
+                            return .{ .refused = .{ .route_index = @intCast(i), .reason = .conflicting_passthrough } };
+                        }
+                        if (spec.l4_passthrough or std.mem.eql(u8, prev.path_prefix, spec.path_prefix)) {
+                            return .{ .refused = .{ .route_index = @intCast(i), .reason = .duplicate_route } };
+                        }
                     }
                 }
                 exact_n += 1;
@@ -429,10 +454,11 @@ test "SnapshotStore applies atomic 256-route + 1-wildcard table, refuses invalid
     defer alloc.destroy(store);
     store.initInPlace();
 
-    // 1. Apply valid generation 1 (exact + one-label wildcard + segment prefix)
+    // 1. Apply valid generation 1 (exact + bare IPv6 + one-label wildcard + segment prefix)
     const gen1_specs = [_]RouteSpec{
         .{ .host = "api.example.com", .path_prefix = "/api", .upstream_host = "10.0.0.10", .upstream_port = 8080 },
         .{ .host = "api.example.com", .path_prefix = "/api/v2", .upstream_host = "10.0.0.11", .upstream_port = 8081 },
+        .{ .host = "::1", .path_prefix = "/", .upstream_host = "::1", .upstream_port = 8082 },
         .{ .host = "*.apps.example.com", .path_prefix = "/", .upstream_host = "10.0.0.20", .upstream_port = 9000 },
     };
     const r1 = store.apply(&gen1_specs, .required, .overwrite_and_strip);
@@ -452,10 +478,11 @@ test "SnapshotStore applies atomic 256-route + 1-wildcard table, refuses invalid
     try std.testing.expect(h1.snapshot.matchHttp("a.b.apps.example.com", "/") == null);
     try std.testing.expect(h1.snapshot.matchHttp("apps.example.com", "/") == null);
 
-    // Bracketed IPv6 Host parsing.
+    // Bracketed IPv6 Host parsing and matching against bare "::1" route.
     try std.testing.expectEqualStrings("::1", extractHostWithoutPort("[::1]:8443"));
+    try std.testing.expectEqual(@as(u16, 8082), h1.snapshot.matchHttp("[::1]:8443", "/").?.upstream_port);
 
-    // 2. Refuse invalid route (port 0) naming exact route_index, leaving gen 1 untouched.
+    // 2. Refuse invalid route (port 0, host:port suffix, or mixed l4_passthrough) naming exact route_index.
     const bad_specs = [_]RouteSpec{
         .{ .host = "ok.example.com", .upstream_host = "127.0.0.1", .upstream_port = 8080 },
         .{ .host = "bad.example.com", .upstream_host = "127.0.0.1", .upstream_port = 0 },
@@ -463,6 +490,17 @@ test "SnapshotStore applies atomic 256-route + 1-wildcard table, refuses invalid
     const bad_res = store.apply(&bad_specs, .off, .overwrite_and_strip);
     try std.testing.expectEqual(@as(u32, 1), bad_res.refused.route_index);
     try std.testing.expectEqual(RefuseReason.invalid_upstream_port, bad_res.refused.reason);
+
+    const bad_host_port = [_]RouteSpec{
+        .{ .host = "api.example.com:443", .upstream_host = "127.0.0.1", .upstream_port = 8080 },
+    };
+    try std.testing.expectEqual(RefuseReason.invalid_host, store.apply(&bad_host_port, .off, .overwrite_and_strip).refused.reason);
+
+    const bad_mixed_l4 = [_]RouteSpec{
+        .{ .host = "mix.example.com", .path_prefix = "/", .upstream_host = "127.0.0.1", .upstream_port = 8080, .l4_passthrough = true },
+        .{ .host = "mix.example.com", .path_prefix = "/api", .upstream_host = "127.0.0.1", .upstream_port = 8081, .l4_passthrough = false },
+    };
+    try std.testing.expectEqual(RefuseReason.conflicting_passthrough, store.apply(&bad_mixed_l4, .off, .overwrite_and_strip).refused.reason);
     try std.testing.expectEqual(@as(u64, 1), store.activeGeneration());
 
     // 3. Apply generation 2 while h1 is still pinned on generation 1.

@@ -20,4 +20,4 @@ When reporting an issue, please include:
 2. A minimal reproduction input, `SimNet` test case, or `sluice-audit` probe demonstrating the behavior.
 3. The expected security invariant vs. the observed behavior.
 
-We review reports promptly and coordinate fixes alongside an updated regression test in `zig build test` / `zig build audit`.
+We review reports promptly and coordinate fixes alongside an updated regression test in `zig build test`, `zig build audit`, and `zig build live-audit`.

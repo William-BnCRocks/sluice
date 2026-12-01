@@ -108,6 +108,11 @@ fn sniSelectCallback(ssl: ?*c.SSL, _: [*c]c_int, arg: ?*anyopaque) callconv(.c) 
         if (std.ascii.eqlIgnoreCase(entry.hostSlice(), sni_name)) {
             if (entry.ssl_ctx) |target_ctx| {
                 _ = c.SSL_set_SSL_CTX(s, target_ctx);
+                c.SSL_set_verify(
+                    s,
+                    c.SSL_CTX_get_verify_mode(target_ctx),
+                    c.SSL_CTX_get_verify_callback(target_ctx),
+                );
                 return c.SSL_TLSEXT_ERR_OK;
             }
         }
@@ -397,8 +402,8 @@ pub const Tls13BioFilter = struct {
         }
 
         /// Extracts verified mTLS client certificate identity (`PeerCert`) into caller-owned
-        /// `cn_buf` and `san_buf` after a successful handshake. Returns `null` if no verified
-        /// peer certificate was presented.
+        /// `cn_buf` and `san_buf` after a successful handshake. Fails closed (`null`) if no
+        /// verified peer certificate was presented or if CN/SAN exceeds the caller's buffers.
         pub fn extractPeerCert(self: *const ConnState, cn_buf: []u8, san_buf: []u8) ?tls.PeerCert {
             if (comptime !build_options.enable_tls) return null;
             const ssl = self.ssl orelse return null;
@@ -408,11 +413,17 @@ pub const Tls13BioFilter = struct {
 
             const serial = pki.x509.extractCertSerial(peer) catch return null;
             const sha256 = pki.x509.computeCertSha256(peer) catch return null;
+            const not_after_epoch = pki.x509.extractCertNotAfterEpoch(peer) catch return null;
 
             var cn_len: usize = 0;
             if (c.X509_get_subject_name(peer)) |subj| {
-                const n = c.X509_NAME_get_text_by_NID(subj, c.NID_commonName, cn_buf.ptr, @intCast(cn_buf.len));
-                if (n > 0) cn_len = @min(@as(usize, @intCast(n)), cn_buf.len);
+                const req_len = c.X509_NAME_get_text_by_NID(subj, c.NID_commonName, null, 0);
+                if (req_len > 0) {
+                    if (@as(usize, @intCast(req_len)) >= cn_buf.len) return null;
+                    const n = c.X509_NAME_get_text_by_NID(subj, c.NID_commonName, cn_buf.ptr, @intCast(cn_buf.len));
+                    if (n != req_len) return null;
+                    cn_len = @intCast(n);
+                }
             }
 
             var san_len: usize = 0;
@@ -427,10 +438,12 @@ pub const Tls13BioFilter = struct {
                         const ia5 = gn.*.d.uniformResourceIdentifier orelse continue;
                         const data_ptr = c.ASN1_STRING_get0_data(ia5) orelse continue;
                         const data_len_i = c.ASN1_STRING_length(ia5);
+                        if (data_len_i < 0) return null;
                         if (data_len_i > 0) {
-                            const copy_n = @min(@as(usize, @intCast(data_len_i)), san_buf.len);
-                            @memcpy(san_buf[0..copy_n], data_ptr[0..copy_n]);
-                            san_len = copy_n;
+                            const data_len: usize = @intCast(data_len_i);
+                            if (data_len > san_buf.len) return null;
+                            @memcpy(san_buf[0..data_len], data_ptr[0..data_len]);
+                            san_len = data_len;
                             if (gn.*.type == c.GEN_URI) break;
                         }
                     }
@@ -442,7 +455,7 @@ pub const Tls13BioFilter = struct {
                 .san_uri = san_buf[0..san_len],
                 .serial = serial,
                 .sha256 = sha256,
-                .not_after_epoch = 0,
+                .not_after_epoch = not_after_epoch,
             };
         }
 
@@ -537,7 +550,7 @@ fn runMemoryBioHandshake(
     return false;
 }
 
-test "Tls13BioFilter selects per-name SNI cert, rejects unknown SNI, and supports configurable TLS 1.2" {
+test "Tls13BioFilter selects per-name SNI cert, propagates per-SNI mTLS verify mode, rejects unknown SNI, and supports configurable TLS 1.2" {
     if (comptime !build_options.enable_tls) return;
     const io = std.testing.io;
 
@@ -550,6 +563,18 @@ test "Tls13BioFilter selects per-name SNI cert, rejects unknown SNI, and support
 
     _ = try ctx.setSniEphemeralLeaf("alpha.test", "alpha.test", "DNS:alpha.test", 101);
     _ = try ctx.setSniEphemeralLeaf("beta.test", "beta.test", "DNS:beta.test", 202);
+
+    // Install a per-SNI entry ("mtls.test") requiring client certificates while default ctx does not.
+    var mtls_harness = try pki.x509.LoopbackMtlsHarness.init(
+        "mtls.test",
+        "DNS:mtls.test",
+        "sni-client-1",
+        "URI:spiffe://cluster.local/sni-client-1",
+    );
+    defer mtls_harness.deinit();
+    const mtls_sni_ctx = try Tls13BioFilter.Context.buildBaseSslCtx(false, .tls1_3, default_tls12_cipher_list);
+    try mtls_harness.configureServerSslCtx(mtls_sni_ctx, true);
+    _ = try ctx.installSniSlot("mtls.test", mtls_sni_ctx, null);
 
     // 1. Handshake for alpha.test selects serial 101 (even over TLS 1.2).
     {
@@ -574,7 +599,47 @@ test "Tls13BioFilter selects per-name SNI cert, rejects unknown SNI, and support
         try std.testing.expectEqual(@as(u64, 101), try pki.x509.extractCertSerial(peer));
     }
 
-    // 2. Handshake for unknown.test is rejected with fatal alert.
+    // 2. Handshake for mtls.test without a client cert fails because sniSelectCallback propagates SSL_VERIFY_FAIL_IF_NO_PEER_CERT.
+    {
+        var srv = try Tls13BioFilter.ConnState.init(&ctx);
+        defer srv.deinit();
+        const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+        defer c.SSL_CTX_free(cli_ctx);
+        try mtls_harness.configureClientSslCtx(cli_ctx, false);
+        const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(cli_ssl);
+        _ = c.SSL_set_tlsext_host_name(cli_ssl, "mtls.test");
+        var cli_int: ?*c.BIO = null;
+        var cli_net: ?*c.BIO = null;
+        try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384));
+        defer _ = c.BIO_free(cli_net);
+        c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+        c.SSL_set_connect_state(cli_ssl);
+
+        try std.testing.expect(!runMemoryBioHandshake(&srv, cli_ssl, cli_net.?));
+    }
+
+    // 3. Handshake for mtls.test WITH a valid client cert succeeds.
+    {
+        var srv = try Tls13BioFilter.ConnState.init(&ctx);
+        defer srv.deinit();
+        const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+        defer c.SSL_CTX_free(cli_ctx);
+        try mtls_harness.configureClientSslCtx(cli_ctx, true);
+        const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(cli_ssl);
+        _ = c.SSL_set_tlsext_host_name(cli_ssl, "mtls.test");
+        var cli_int: ?*c.BIO = null;
+        var cli_net: ?*c.BIO = null;
+        try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384));
+        defer _ = c.BIO_free(cli_net);
+        c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+        c.SSL_set_connect_state(cli_ssl);
+
+        try std.testing.expect(runMemoryBioHandshake(&srv, cli_ssl, cli_net.?));
+    }
+
+    // 4. Handshake for unknown.test is rejected with fatal alert.
     {
         var srv = try Tls13BioFilter.ConnState.init(&ctx);
         defer srv.deinit();
@@ -594,7 +659,7 @@ test "Tls13BioFilter selects per-name SNI cert, rejects unknown SNI, and support
     }
 }
 
-test "Tls13BioFilter.ConnState.extractPeerCert returns verified mTLS CN, SPIFFE SAN, serial, and SHA-256" {
+test "Tls13BioFilter.ConnState.extractPeerCert returns verified mTLS CN, SPIFFE SAN, serial, SHA-256, and not_after_epoch" {
     if (comptime !build_options.enable_tls) return;
     var harness = try pki.x509.LoopbackMtlsHarness.init(
         "localhost",
@@ -632,4 +697,11 @@ test "Tls13BioFilter.ConnState.extractPeerCert returns verified mTLS CN, SPIFFE 
     try std.testing.expectEqualStrings("agent-7", pc.subject_cn);
     try std.testing.expectEqualStrings("spiffe://cluster.local/agent-7", pc.san_uri);
     try std.testing.expectEqual(@as(u64, 200), pc.serial);
+    try std.testing.expect(pc.not_after_epoch > 1_700_000_000);
+    try std.testing.expect(!pc.isExpired(pc.not_after_epoch - 1));
+    try std.testing.expect(pc.isExpired(pc.not_after_epoch));
+
+    // Oversized SAN/CN relative to caller buffer must fail closed (return null) rather than truncating.
+    try std.testing.expect(srv.extractPeerCert(&cn_buf, san_buf[0..10]) == null);
+    try std.testing.expect(srv.extractPeerCert(cn_buf[0..4], &san_buf) == null);
 }

@@ -8,6 +8,7 @@ const b64url = std.base64.url_safe_no_pad;
 
 pub const domain_bytes_max: usize = 253;
 pub const url_bytes_max: usize = 512;
+pub const authz_urls_max: usize = 8;
 pub const token_bytes_max: usize = 128;
 pub const key_auth_bytes_max: usize = token_bytes_max + 1 + 43;
 pub const nonce_bytes_max: usize = 128;
@@ -80,6 +81,7 @@ pub const ResponseInput = struct {
     replay_nonce: ?[]const u8 = null,
     location: ?[]const u8 = null,
     retry_after: ?[]const u8 = null,
+    now_epoch: ?i64 = null,
     body: []const u8 = "",
 };
 
@@ -102,6 +104,94 @@ pub fn parseRetryAfterSeconds(raw: []const u8) ?u32 {
     }
     const parsed = std.fmt.parseInt(u32, trimmed, 10) catch return retry_after_sec_max;
     return @min(parsed, retry_after_sec_max);
+}
+
+fn parseTwoDigits(s: []const u8) ?u8 {
+    if (s.len != 2) return null;
+    if (s[0] < '0' or s[0] > '9' or s[1] < '0' or s[1] > '9') return null;
+    return (s[0] - '0') * 10 + (s[1] - '0');
+}
+
+fn civilToEpochSeconds(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) ?i64 {
+    if (month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or min > 59 or sec > 60) return null;
+    const y: i64 = if (month <= 2) year - 1 else year;
+    const era: i64 = @divFloor(if (y >= 0) y else y - 399, 400);
+    const yoe: i64 = y - era * 400;
+    const m: i64 = month;
+    const doy: i64 = @divFloor(153 * (if (m > 2) m - 3 else m + 9) + 2, 5) + @as(i64, day) - 1;
+    const doe: i64 = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    const days: i64 = era * 146097 + doe - 719468;
+    const clamped_sec: i64 = @min(@as(i64, sec), 59);
+    return days * 86400 + @as(i64, hour) * 3600 + @as(i64, min) * 60 + clamped_sec;
+}
+
+/// Parses an RFC 9110 §5.6.7 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix epoch seconds.
+pub fn parseHttpDateEpoch(raw: []const u8) ?i64 {
+    const s = std.mem.trim(u8, raw, " \t");
+    // Exact IMF-fixdate length is 29 bytes: "Day, DD Mon YYYY HH:MM:SS GMT"
+    if (s.len != 29) return null;
+    if (s[3] != ',' or s[4] != ' ' or s[7] != ' ' or s[11] != ' ' or s[16] != ' ') return null;
+    if (s[19] != ':' or s[22] != ':' or s[25] != ' ') return null;
+    if (!std.mem.eql(u8, s[26..29], "GMT")) return null;
+
+    const day = parseTwoDigits(s[5..7]) orelse return null;
+    const mon_str = s[8..11];
+    const month: u8 = if (std.mem.eql(u8, mon_str, "Jan"))
+        1
+    else if (std.mem.eql(u8, mon_str, "Feb"))
+        2
+    else if (std.mem.eql(u8, mon_str, "Mar"))
+        3
+    else if (std.mem.eql(u8, mon_str, "Apr"))
+        4
+    else if (std.mem.eql(u8, mon_str, "May"))
+        5
+    else if (std.mem.eql(u8, mon_str, "Jun"))
+        6
+    else if (std.mem.eql(u8, mon_str, "Jul"))
+        7
+    else if (std.mem.eql(u8, mon_str, "Aug"))
+        8
+    else if (std.mem.eql(u8, mon_str, "Sep"))
+        9
+    else if (std.mem.eql(u8, mon_str, "Oct"))
+        10
+    else if (std.mem.eql(u8, mon_str, "Nov"))
+        11
+    else if (std.mem.eql(u8, mon_str, "Dec"))
+        12
+    else
+        return null;
+
+    const y_hi = parseTwoDigits(s[12..14]) orelse return null;
+    const y_lo = parseTwoDigits(s[14..16]) orelse return null;
+    const year: i64 = @as(i64, y_hi) * 100 + @as(i64, y_lo);
+    const hour = parseTwoDigits(s[17..19]) orelse return null;
+    const min = parseTwoDigits(s[20..22]) orelse return null;
+    const sec = parseTwoDigits(s[23..25]) orelse return null;
+    return civilToEpochSeconds(year, month, day, hour, min, sec);
+}
+
+/// Validates that `body` contains one or more `-----BEGIN CERTIFICATE-----` /
+/// `-----END CERTIFICATE-----` PEM blocks and zero non-certificate PEM blocks.
+pub fn isValidPemCertificateChain(body: []const u8) bool {
+    const begin_prefix = "-----BEGIN ";
+    const begin_cert = "-----BEGIN CERTIFICATE-----";
+    const end_cert = "-----END CERTIFICATE-----";
+
+    var pos: usize = 0;
+    var cert_blocks: usize = 0;
+    while (std.mem.indexOfPos(u8, body, pos, begin_prefix)) |b_idx| {
+        if (!std.mem.startsWith(u8, body[b_idx..], begin_cert)) return false;
+        const payload_start = b_idx + begin_cert.len;
+        const e_idx = std.mem.indexOfPos(u8, body, payload_start, end_cert) orelse return false;
+        const inner = std.mem.trim(u8, body[payload_start..e_idx], " \t\r\n");
+        if (inner.len == 0) return false;
+        if (std.mem.indexOf(u8, inner, begin_prefix) != null) return false;
+        cert_blocks += 1;
+        pos = e_idx + end_cert.len;
+    }
+    return cert_blocks > 0;
 }
 
 /// Zero-heap sans-IO RFC 8555 ACME v2 client session.
@@ -136,6 +226,10 @@ pub const Rfc8555Session = struct {
 
     authz_url_buf: [url_bytes_max]u8 = @splat(0),
     authz_url_len: u16 = 0,
+    pending_authz_urls_buf: [authz_urls_max][url_bytes_max]u8 = @splat(@splat(0)),
+    pending_authz_urls_len: [authz_urls_max]u16 = @splat(0),
+    authz_count: u8 = 0,
+    authz_index: u8 = 0,
 
     challenge_url_buf: [url_bytes_max]u8 = @splat(0),
     challenge_url_len: u16 = 0,
@@ -162,6 +256,7 @@ pub const Rfc8555Session = struct {
     cert_chain_len: u16 = 0,
 
     retry_after_sec: u32 = 0,
+    retry_after_http_date_epoch: ?i64 = null,
     poll_attempts: u16 = 0,
     poll_attempts_max: u16 = max_poll_attempts_default,
     bad_nonce_retries: u8 = 0,
@@ -357,14 +452,34 @@ pub const Rfc8555Session = struct {
         self.state = .failed;
     }
 
+    fn advanceNextAuthzOrPollOrder(self: *Rfc8555Session) void {
+        if (self.authz_index + 1 < self.authz_count) {
+            self.authz_index += 1;
+            const idx = self.authz_index;
+            const next_url = self.pending_authz_urls_buf[idx][0..self.pending_authz_urls_len[idx]];
+            _ = BoundedStr.copy(&self.authz_url_buf, &self.authz_url_len, next_url);
+            self.state = .fetch_authz;
+        } else {
+            self.poll_attempts = 0;
+            self.state = .poll_order;
+        }
+    }
+
     /// Feeds an HTTP response from the ACME server into the state machine.
     pub fn onResponse(self: *Rfc8555Session, resp: ResponseInput) void {
         if (self.state == .complete or self.state == .failed or self.state == .waiting_challenge_ready) return;
 
         self.retry_after_sec = 0;
+        self.retry_after_http_date_epoch = null;
         if (resp.retry_after) |ra| {
             if (parseRetryAfterSeconds(ra)) |sec| {
                 self.retry_after_sec = sec;
+            } else if (parseHttpDateEpoch(ra)) |target_epoch| {
+                self.retry_after_http_date_epoch = target_epoch;
+                if (resp.now_epoch) |now| {
+                    const delta: i64 = @max(@as(i64, 0), target_epoch - now);
+                    self.retry_after_sec = @intCast(@min(delta, @as(i64, retry_after_sec_max)));
+                }
             }
         }
 
@@ -419,10 +534,7 @@ pub const Rfc8555Session = struct {
             },
             .create_order => self.handleOrderCreated(resp.location, resp.body),
             .fetch_authz => self.handleAuthz(resp.body),
-            .ack_challenge => {
-                self.poll_attempts = 0;
-                self.state = .poll_order;
-            },
+            .ack_challenge => self.advanceNextAuthzOrPollOrder(),
             .poll_order => self.handleOrderPoll(resp.body),
             .finalize_order => self.handleFinalize(resp.body),
             .download_cert => {
@@ -432,6 +544,10 @@ pub const Rfc8555Session = struct {
                 }
                 if (resp.body.len > cert_chain_bytes_max) {
                     self.fail(.buffer_too_small);
+                    return;
+                }
+                if (!isValidPemCertificateChain(resp.body)) {
+                    self.fail(.empty_certificate);
                     return;
                 }
                 @memcpy(self.cert_chain_buf[0..resp.body.len], resp.body);
@@ -531,10 +647,23 @@ pub const Rfc8555Session = struct {
             self.fail(.malformed_json);
             return;
         }
-        if (!BoundedStr.copy(&self.authz_url_buf, &self.authz_url_len, parsed.value.authorizations[0])) {
+        if (parsed.value.authorizations.len > authz_urls_max) {
             self.fail(.buffer_too_small);
             return;
         }
+        for (parsed.value.authorizations, 0..) |authz_u, idx| {
+            if (authz_u.len == 0) {
+                self.fail(.malformed_json);
+                return;
+            }
+            if (!BoundedStr.copy(&self.pending_authz_urls_buf[idx], &self.pending_authz_urls_len[idx], authz_u)) {
+                self.fail(.buffer_too_small);
+                return;
+            }
+        }
+        self.authz_count = @intCast(parsed.value.authorizations.len);
+        self.authz_index = 0;
+        _ = BoundedStr.copy(&self.authz_url_buf, &self.authz_url_len, parsed.value.authorizations[0]);
         self.state = .fetch_authz;
     }
 
@@ -542,7 +671,7 @@ pub const Rfc8555Session = struct {
         const ChallengeEntry = struct {
             type: []const u8,
             url: []const u8,
-            token: []const u8,
+            token: ?[]const u8 = null,
             status: []const u8 = "pending",
         };
         const AuthzDoc = struct {
@@ -558,7 +687,7 @@ pub const Rfc8555Session = struct {
         defer parsed.deinit();
 
         if (std.mem.eql(u8, parsed.value.status, "valid")) {
-            self.state = .poll_order;
+            self.advanceNextAuthzOrPollOrder();
             return;
         }
         if (std.mem.eql(u8, parsed.value.status, "invalid")) {
@@ -569,17 +698,21 @@ pub const Rfc8555Session = struct {
         const want_type = self.challenge_type.rfcName();
         for (parsed.value.challenges) |ch| {
             if (std.mem.eql(u8, ch.type, want_type)) {
-                if (ch.token.len == 0 or ch.token.len > token_bytes_max) {
+                const tok = ch.token orelse {
+                    self.fail(.malformed_json);
+                    return;
+                };
+                if (tok.len == 0 or tok.len > token_bytes_max) {
                     self.fail(.malformed_json);
                     return;
                 }
                 if (!BoundedStr.copy(&self.challenge_url_buf, &self.challenge_url_len, ch.url) or
-                    !BoundedStr.copy(&self.challenge_token_buf, &self.challenge_token_len, ch.token))
+                    !BoundedStr.copy(&self.challenge_token_buf, &self.challenge_token_len, tok))
                 {
                     self.fail(.buffer_too_small);
                     return;
                 }
-                const ka = std.fmt.bufPrint(&self.key_auth_buf, "{s}.{s}", .{ ch.token, self.thumbprint_buf[0..43] }) catch {
+                const ka = std.fmt.bufPrint(&self.key_auth_buf, "{s}.{s}", .{ tok, self.thumbprint_buf[0..43] }) catch {
                     self.fail(.buffer_too_small);
                     return;
                 };
@@ -903,13 +1036,19 @@ test "Rfc8555Session completes full RFC 8555 transcript with JWS verification, b
                 .status = 201,
                 .replay_nonce = "nonce-3",
                 .location = "https://ca.test/order/42",
-                .body = "{\"status\":\"pending\",\"authorizations\":[\"https://ca.test/authz/99\"],\"finalize\":\"https://ca.test/order/42/finalize\"}",
+                .body = "{\"status\":\"pending\",\"authorizations\":[\"https://ca.test/authz/98\",\"https://ca.test/authz/99\"],\"finalize\":\"https://ca.test/order/42/finalize\"}",
+            });
+        } else if (std.mem.eql(u8, req.url, "https://ca.test/authz/98")) {
+            sess.onResponse(.{
+                .status = 200,
+                .replay_nonce = "nonce-3b",
+                .body = "{\"status\":\"valid\",\"challenges\":[]}",
             });
         } else if (std.mem.eql(u8, req.url, "https://ca.test/authz/99")) {
             sess.onResponse(.{
                 .status = 200,
                 .replay_nonce = "nonce-4",
-                .body = "{\"status\":\"pending\",\"challenges\":[{\"type\":\"dns-01\",\"url\":\"https://ca.test/ch/dns\",\"token\":\"tok-dns\"},{\"type\":\"http-01\",\"url\":\"https://ca.test/ch/http\",\"token\":\"tok-pebble-01\"}]}",
+                .body = "{\"status\":\"pending\",\"challenges\":[{\"type\":\"ext-no-token\",\"url\":\"https://ca.test/ch/ext\"},{\"type\":\"dns-01\",\"url\":\"https://ca.test/ch/dns\",\"token\":\"tok-dns\"},{\"type\":\"http-01\",\"url\":\"https://ca.test/ch/http\",\"token\":\"tok-pebble-01\"}]}",
             });
         } else if (std.mem.eql(u8, req.url, "https://ca.test/ch/http")) {
             if (!injected_bad_nonce) {
@@ -935,10 +1074,12 @@ test "Rfc8555Session completes full RFC 8555 transcript with JWS verification, b
                     sess.onResponse(.{
                         .status = 200,
                         .replay_nonce = "nonce-7",
-                        .retry_after = "2",
+                        .retry_after = "Sun, 06 Nov 1994 08:49:37 GMT",
+                        .now_epoch = 784111775,
                         .body = "{\"status\":\"pending\",\"finalize\":\"https://ca.test/order/42/finalize\"}",
                     });
                     try std.testing.expectEqual(@as(u32, 2), sess.retry_after_sec);
+                    try std.testing.expectEqual(@as(?i64, 784111777), sess.retry_after_http_date_epoch);
                 } else {
                     sess.onResponse(.{
                         .status = 200,
@@ -978,6 +1119,7 @@ test "Rfc8555Session completes full RFC 8555 transcript with JWS verification, b
     try std.testing.expect(injected_bad_nonce);
     try std.testing.expectEqualStrings("https://ca.test/acct/7", sess.accountKid());
     try std.testing.expect(std.mem.startsWith(u8, sess.certificateChainPem(), "-----BEGIN CERTIFICATE-----"));
+    try std.testing.expect(!isValidPemCertificateChain("-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n"));
     try std.testing.expectEqual(@as(u32, 1), responder.clearByOrder(1001));
     try std.testing.expectEqual(@as(u16, 404), responder.serve(.GET, "/.well-known/acme-challenge/tok-pebble-01", "app.example.com", 5_000).status);
 }
