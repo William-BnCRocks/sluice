@@ -14,10 +14,22 @@ const current_link_name = "current";
 const current_tmp_prefix = "current.tmp-";
 const current_marker_name = "current.gen";
 const current_marker_tmp_prefix = "current.gen.tmp-";
+const save_lock_name = ".save.lock";
 const gen_prefix = "gen-";
 const gen_name_len: usize = gen_prefix.len + 16;
 
 var atomic_tmp_seq = std.atomic.Value(u32).init(1);
+var save_mutex_state = std.atomic.Value(u32).init(0);
+
+fn lockInProcessSave() void {
+    while (save_mutex_state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn unlockInProcessSave() void {
+    save_mutex_state.store(0, .release);
+}
 
 pub const StorageError = error{
     PayloadTooLarge,
@@ -270,13 +282,14 @@ pub fn writeKeyFileAtomic(io: Io, dir: Dir, filename: []const u8, data: []const 
 }
 
 /// Atomically and durably persists a certificate chain and private key PEM pair
-/// into `dir`. Writes both files into a fresh generation directory, fsyncs both
-/// files, the generation directory, and the parent directory, then publishes the
-/// pair via a single atomic pointer swap (`current` symlink on POSIX, `current.gen`
-/// marker on Windows) followed by a parent directory fsync so readers never observe
-/// a torn or mismatched cert/key pair. Retains the immediate previous generation
-/// (`N-1`) and prunes older generations (`< N` excluding `N-1`) so in-flight
-/// concurrent readers and writers remain race-free.
+/// into `dir`. Serializes writers via an in-process lock and an exclusive file lock
+/// on `.save.lock` across generation allocation, pointer swap, and pruning; writes
+/// both files into a fresh generation directory; fsyncs both files, the generation
+/// directory, and the parent directory; then publishes the pair via a single atomic
+/// pointer swap (`current` symlink on POSIX, `current.gen` marker on Windows)
+/// followed by a parent directory fsync so readers never observe a torn or
+/// mismatched cert/key pair. Retains the immediate previous generation (`N-1`) and
+/// prunes older generations (`< N` excluding `N-1`).
 pub fn saveCertPairAtomic(
     io: Io,
     dir: Dir,
@@ -286,6 +299,22 @@ pub fn saveCertPairAtomic(
     if (cert_pem.len > pem_bytes_max or key_pem.len > pem_bytes_max) {
         return error.PayloadTooLarge;
     }
+
+    lockInProcessSave();
+    defer unlockInProcessSave();
+
+    var lock_file = try dir.createFile(io, save_lock_name, .{
+        .truncate = false,
+        .permissions = .default_file,
+    });
+    defer lock_file.close(io);
+    var file_locked = false;
+    lock_file.lock(io, .exclusive) catch |err| switch (err) {
+        error.FileLocksUnsupported => {},
+        else => return err,
+    };
+    file_locked = true;
+    defer if (file_locked) lock_file.unlock(io);
 
     var prev_buf: [64]u8 = undefined;
     const prev_gen: ?[]const u8 = readActiveGenName(io, dir, &prev_buf) catch |err| blk: {
@@ -409,19 +438,26 @@ pub fn loadCertPair(
     out_cert: []u8,
     out_key: []u8,
 ) !LoadedCertPair {
+    const max_attempts: u8 = 4;
     var attempt: u8 = 0;
-    while (attempt < 2) : (attempt += 1) {
+    while (attempt < max_attempts) : (attempt += 1) {
         var gen_buf: [64]u8 = undefined;
         if (try readActiveGenName(io, dir, &gen_buf)) |gen_name| {
             var gen_dir = dir.openDir(io, gen_name, .{}) catch |err| switch (err) {
                 error.FileNotFound => {
-                    if (attempt == 0) continue;
+                    if (attempt + 1 < max_attempts) continue;
                     return error.FileNotFound;
                 },
                 else => return err,
             };
             defer gen_dir.close(io);
-            return loadCertPairFromDir(io, gen_dir, out_cert, out_key);
+            return loadCertPairFromDir(io, gen_dir, out_cert, out_key) catch |err| switch (err) {
+                error.FileNotFound => {
+                    if (attempt + 1 < max_attempts) continue;
+                    return error.FileNotFound;
+                },
+                else => return err,
+            };
         }
         return loadCertPairFromDir(io, dir, out_cert, out_key);
     }
@@ -442,13 +478,14 @@ pub fn resolveActiveCertPaths(
     out_cert_path: []u8,
     out_key_path: []u8,
 ) !ResolvedCertPaths {
+    const max_attempts: u8 = 4;
     var attempt: u8 = 0;
-    while (attempt < 2) : (attempt += 1) {
+    while (attempt < max_attempts) : (attempt += 1) {
         var gen_buf: [64]u8 = undefined;
         if (try readActiveGenName(io, dir, &gen_buf)) |gen_name| {
             var gen_dir = dir.openDir(io, gen_name, .{}) catch |err| switch (err) {
                 error.FileNotFound => {
-                    if (attempt == 0) continue;
+                    if (attempt + 1 < max_attempts) continue;
                     return error.FileNotFound;
                 },
                 else => return err,
@@ -633,4 +670,80 @@ test "loadCertPair and writeFileAtomic reject path traversal, invalid pointers, 
         try std.testing.expectEqualStrings("HEALED_CERT", cert_buf[0..healed.cert_len]);
         try std.testing.expectEqualStrings("HEALED_KEY", key_buf[0..healed.key_len]);
     }
+}
+
+test "concurrent saveCertPairAtomic calls never leave current dangling or serve mismatched pairs" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try saveCertPairAtomic(io, tmp.dir, "CERT-0", "KEY-0");
+
+    const WorkerCtx = struct {
+        io: Io,
+        dir: Dir,
+        worker_id: u32,
+        failed: *std.atomic.Value(bool),
+
+        fn writerMain(ctx: @This()) void {
+            for (0..6) |iter| {
+                var cbuf: [64]u8 = undefined;
+                var kbuf: [64]u8 = undefined;
+                const c = std.fmt.bufPrint(&cbuf, "CERT-{d}-{d}", .{ ctx.worker_id, iter }) catch unreachable;
+                const k = std.fmt.bufPrint(&kbuf, "KEY-{d}-{d}", .{ ctx.worker_id, iter }) catch unreachable;
+                saveCertPairAtomic(ctx.io, ctx.dir, c, k) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+            }
+        }
+
+        fn readerMain(ctx: @This()) void {
+            for (0..12) |_| {
+                var cbuf: [64]u8 = undefined;
+                var kbuf: [64]u8 = undefined;
+                const loaded = loadCertPair(ctx.io, ctx.dir, &cbuf, &kbuf) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                const c = cbuf[0..loaded.cert_len];
+                const k = kbuf[0..loaded.key_len];
+                if (!std.mem.startsWith(u8, c, "CERT-") or !std.mem.startsWith(u8, k, "KEY-")) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                if (!std.mem.eql(u8, c[5..], k[4..])) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+
+    var failed = std.atomic.Value(bool).init(false);
+    var writers: [3]std.Thread = undefined;
+    for (0..writers.len) |i| {
+        writers[i] = try std.Thread.spawn(.{}, WorkerCtx.writerMain, .{WorkerCtx{
+            .io = io,
+            .dir = tmp.dir,
+            .worker_id = @intCast(i + 1),
+            .failed = &failed,
+        }});
+    }
+    var reader = try std.Thread.spawn(.{}, WorkerCtx.readerMain, .{WorkerCtx{
+        .io = io,
+        .dir = tmp.dir,
+        .worker_id = 99,
+        .failed = &failed,
+    }});
+
+    for (writers) |t| t.join();
+    reader.join();
+
+    try std.testing.expect(!failed.load(.acquire));
+
+    var final_c: [64]u8 = undefined;
+    var final_k: [64]u8 = undefined;
+    const loaded_final = try loadCertPair(io, tmp.dir, &final_c, &final_k);
+    try std.testing.expectEqualStrings(final_c[5..loaded_final.cert_len], final_k[4..loaded_final.key_len]);
 }
