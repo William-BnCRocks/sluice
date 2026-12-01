@@ -180,8 +180,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
             .{ .name = "tls", .module = tls_mod },
+            .{ .name = "pki", .module = pki_mod },
             .{ .name = "http_wire", .module = http_wire_mod },
+            .{ .name = "build_options", .module = build_options_mod },
         },
     });
 

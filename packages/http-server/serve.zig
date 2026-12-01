@@ -1,8 +1,10 @@
 //! serve: Reusable bounded HTTP/1.1 wire formatter and live TCP / TLS 1.3
 //! listener runners for downstream `sluice.Server(...)` applications. Zero
 //! heap allocation on the request dispatch path, with socket timeouts, body
-//! caps, header CRLF validation, TLS 1.3 minimum enforcement, and `secureZero`
-//! wiping of per-request scratch RAM.
+//! caps (including caller-supplied `>64 KiB` buffers), `BodySource.stream`
+//! chunked transfer encoding & `BodySource.file_region`, header CRLF validation,
+//! TLS 1.3 minimum enforcement, non-blocking accept readiness handling, and
+//! `secureZero` wiping of per-request scratch RAM.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -20,6 +22,7 @@ var global_signal_reg_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0
 var global_signal_active_listeners: u32 = 0;
 var global_prev_sigterm: if (builtin.os.tag == .windows) void else std.posix.Sigaction = undefined;
 var global_prev_sigint: if (builtin.os.tag == .windows) void else std.posix.Sigaction = undefined;
+var test_spurious_poll_wakeups: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
 fn lockSignalReg() void {
     while (global_signal_reg_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
@@ -68,14 +71,27 @@ fn releaseServeShutdownSignals() void {
     }
 }
 
+pub fn activeSignalListenerCount() u32 {
+    lockSignalReg();
+    defer unlockSignalReg();
+    return global_signal_active_listeners;
+}
+
 /// Triggers the global `serveHttpPump` / `serveTlsPump` signal-drain flag (for tests or signal hooks).
 pub fn triggerSignalDrain() void {
     global_serve_signal_draining.store(true, .release);
 }
 
-/// Waits up to `poll_ms` for `listener` to become readable so blocking accept loops
+/// Waits up to `poll_ms` for `listener` to become readable so accept loops
 /// can periodically re-check `app.draining` and `global_serve_signal_draining`.
 fn waitListenerReadable(listener: *const core_io.os_driver.TcpListener, poll_ms: i32) bool {
+    while (true) {
+        const cur = test_spurious_poll_wakeups.load(.acquire);
+        if (cur == 0) break;
+        if (test_spurious_poll_wakeups.cmpxchgWeak(cur, cur - 1, .acq_rel, .acquire) == null) {
+            return true;
+        }
+    }
     var p = core_io.poller.Poller(1){};
     if (!p.add(listener.handle(), 0, true, false)) return false;
     const ready = p.wait(poll_ms);
@@ -122,6 +138,11 @@ pub const ServeConfig = struct {
     write_timeout_ms: u32 = 15_000,
     handle_signals: bool = false,
     drain_grace_ms: u32 = 5_000,
+    /// Optional caller-supplied buffers for >64 KiB request bodies or responses
+    /// (e.g. multimodal/vision base64 payloads up to 32 MiB).
+    external_read_buf: ?[]u8 = null,
+    external_write_buf: ?[]u8 = null,
+    external_scratch_buf: ?[]u8 = null,
 
     pub fn resolveBindAddress(self: ServeConfig) error{InvalidBindHost}!core_io.Address {
         if (self.bind_host) |h| {
@@ -172,23 +193,33 @@ fn appendBytes(out_buf: []u8, pos: *usize, bytes: []const u8) FormatError!void {
     pos.* += bytes.len;
 }
 
-/// Formats an HTTP/1.1 response into caller-owned `out_buf` with zero heap allocation.
-/// Rejects CR/LF/NUL bytes in `content_type` and custom headers to prevent response splitting.
-pub fn formatHttp1Response(resp: *const http_server.Response, out_buf: []u8) FormatError![]const u8 {
+/// Formats an HTTP/1.1 response head (for `.empty`, `.slice`, `.file_region`, or chunked `.stream`).
+pub fn formatHttp1ResponseHead(resp: *const http_server.Response, out_buf: []u8) FormatError![]const u8 {
     assert(resp.header_count <= http_server.response_headers_max);
-
-    const body_bytes: []const u8 = switch (resp.body) {
-        .empty => "",
-        .slice => |s| s,
-        .file_region, .stream => return error.UnsupportedBodySource,
-    };
-
     var pos: usize = 0;
-    const head = std.fmt.bufPrint(
-        out_buf[pos..],
-        "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
-        .{ resp.status, statusReason(resp.status), body_bytes.len },
-    ) catch return error.BufferTooSmall;
+
+    const head = switch (resp.body) {
+        .empty => std.fmt.bufPrint(
+            out_buf[pos..],
+            "HTTP/1.1 {d} {s}\r\nContent-Length: 0\r\nConnection: close\r\n",
+            .{ resp.status, statusReason(resp.status) },
+        ) catch return error.BufferTooSmall,
+        .slice => |s| std.fmt.bufPrint(
+            out_buf[pos..],
+            "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
+            .{ resp.status, statusReason(resp.status), s.len },
+        ) catch return error.BufferTooSmall,
+        .file_region => |fr| std.fmt.bufPrint(
+            out_buf[pos..],
+            "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
+            .{ resp.status, statusReason(resp.status), fr.len },
+        ) catch return error.BufferTooSmall,
+        .stream => std.fmt.bufPrint(
+            out_buf[pos..],
+            "HTTP/1.1 {d} {s}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n",
+            .{ resp.status, statusReason(resp.status) },
+        ) catch return error.BufferTooSmall,
+    };
     pos += head.len;
 
     if (resp.content_type) |ct| {
@@ -213,8 +244,139 @@ pub fn formatHttp1Response(resp: *const http_server.Response, out_buf: []u8) For
     }
 
     try appendBytes(out_buf, &pos, "\r\n");
+    return out_buf[0..pos];
+}
+
+/// Formats an HTTP/1.1 response into caller-owned `out_buf` with zero heap allocation.
+/// Rejects CR/LF/NUL bytes in `content_type` and custom headers to prevent response splitting.
+pub fn formatHttp1Response(resp: *const http_server.Response, out_buf: []u8) FormatError![]const u8 {
+    const body_bytes: []const u8 = switch (resp.body) {
+        .empty => "",
+        .slice => |s| s,
+        .file_region, .stream => return error.UnsupportedBodySource,
+    };
+
+    const head = try formatHttp1ResponseHead(resp, out_buf);
+    var pos: usize = head.len;
     try appendBytes(out_buf, &pos, body_bytes);
     return out_buf[0..pos];
+}
+
+fn writeHttp1Response(
+    io: std.Io,
+    stream: *const core_io.os_driver.TcpStream,
+    resp: *const http_server.Response,
+    write_slice: []u8,
+) void {
+    switch (resp.body) {
+        .empty, .slice => {
+            const wire = formatHttp1Response(resp, write_slice) catch
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
+            stream.writeAll(io, wire) catch {};
+        },
+        .file_region => |fr| {
+            const head = formatHttp1ResponseHead(resp, write_slice) catch {
+                stream.writeAll(io, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error") catch {};
+                return;
+            };
+            stream.writeAll(io, head) catch return;
+            if (comptime builtin.os.tag != .windows) {
+                var off: u64 = fr.offset;
+                var rem: u64 = fr.len;
+                var fbuf: [8192]u8 = undefined;
+                while (rem > 0) {
+                    const to_read: usize = @intCast(@min(rem, fbuf.len));
+                    const rc = std.posix.system.pread(fr.fd, &fbuf, to_read, @intCast(off));
+                    const r: isize = @bitCast(rc);
+                    if (r <= 0) break;
+                    const n: usize = @intCast(r);
+                    stream.writeAll(io, fbuf[0..n]) catch break;
+                    off += n;
+                    rem -= n;
+                }
+            }
+        },
+        .stream => |st| {
+            defer if (st.releaseFn) |rel| rel(st.ctx);
+            const head = formatHttp1ResponseHead(resp, write_slice) catch {
+                stream.writeAll(io, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error") catch {};
+                return;
+            };
+            stream.writeAll(io, head) catch return;
+
+            var chunk_payload: [4096]u8 = undefined;
+            var chunk_hdr: [32]u8 = undefined;
+            var iterations: u32 = 0;
+            while (iterations < 65536) : (iterations += 1) {
+                const maybe_n = st.nextFn(st.ctx, &chunk_payload) catch break;
+                const n = maybe_n orelse break;
+                if (n == 0) break;
+                const hdr = std.fmt.bufPrint(&chunk_hdr, "{x}\r\n", .{n}) catch break;
+                stream.writeAll(io, hdr) catch break;
+                stream.writeAll(io, chunk_payload[0..n]) catch break;
+                stream.writeAll(io, "\r\n") catch break;
+            }
+            stream.writeAll(io, "0\r\n\r\n") catch {};
+        },
+    }
+}
+
+fn writeTlsHttp1Response(
+    ssl: *c.SSL,
+    resp: *const http_server.Response,
+    write_slice: []u8,
+) void {
+    switch (resp.body) {
+        .empty, .slice => {
+            const wire = formatHttp1Response(resp, write_slice) catch
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
+            writeTlsAll(ssl, wire);
+        },
+        .file_region => |fr| {
+            const head = formatHttp1ResponseHead(resp, write_slice) catch {
+                writeTlsAll(ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error");
+                return;
+            };
+            writeTlsAll(ssl, head);
+            if (comptime builtin.os.tag != .windows) {
+                var off: u64 = fr.offset;
+                var rem: u64 = fr.len;
+                var fbuf: [8192]u8 = undefined;
+                while (rem > 0) {
+                    const to_read: usize = @intCast(@min(rem, fbuf.len));
+                    const rc = std.posix.system.pread(fr.fd, &fbuf, to_read, @intCast(off));
+                    const r: isize = @bitCast(rc);
+                    if (r <= 0) break;
+                    const n: usize = @intCast(r);
+                    writeTlsAll(ssl, fbuf[0..n]);
+                    off += n;
+                    rem -= n;
+                }
+            }
+        },
+        .stream => |st| {
+            defer if (st.releaseFn) |rel| rel(st.ctx);
+            const head = formatHttp1ResponseHead(resp, write_slice) catch {
+                writeTlsAll(ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error");
+                return;
+            };
+            writeTlsAll(ssl, head);
+
+            var chunk_payload: [4096]u8 = undefined;
+            var chunk_hdr: [32]u8 = undefined;
+            var iterations: u32 = 0;
+            while (iterations < 65536) : (iterations += 1) {
+                const maybe_n = st.nextFn(st.ctx, &chunk_payload) catch break;
+                const n = maybe_n orelse break;
+                if (n == 0) break;
+                const hdr = std.fmt.bufPrint(&chunk_hdr, "{x}\r\n", .{n}) catch break;
+                writeTlsAll(ssl, hdr);
+                writeTlsAll(ssl, chunk_payload[0..n]);
+                writeTlsAll(ssl, "\r\n");
+            }
+            writeTlsAll(ssl, "0\r\n\r\n");
+        },
+    }
 }
 
 const ReadOutcome = union(enum) {
@@ -337,7 +499,10 @@ pub fn serveHttp1(
 }
 
 /// Runs the HTTP/1.1 accept/dispatch loop on an already-bound `TcpListener`.
-/// Applies socket read/write timeouts and `secureZero` wipes scratch + request buffers after each request.
+/// Uses non-blocking listener `acceptIfReady()` (restoring blocking mode on exit)
+/// so shutdown never hangs if a connection disappears between `poll` and `accept`,
+/// applies socket timeouts, supports `BodySource.stream` and `external_read_buf`
+/// (`>64 KiB`), and `secureZero` wipes scratch + request buffers after each request.
 pub fn serveHttp1Listener(
     io: std.Io,
     comptime AppType: type,
@@ -346,9 +511,9 @@ pub fn serveHttp1Listener(
     listener: *core_io.os_driver.TcpListener,
     cfg: ServeConfig,
 ) !void {
-    assert(cfg.read_buf_bytes <= 1024 * 1024);
-    assert(cfg.write_buf_bytes <= 1024 * 1024);
-    assert(cfg.scratch_buf_bytes <= 256 * 1024);
+    assert(cfg.read_buf_bytes <= 64 * 1024 * 1024);
+    assert(cfg.write_buf_bytes <= 64 * 1024 * 1024);
+    assert(cfg.scratch_buf_bytes <= 16 * 1024 * 1024);
 
     if (cfg.handle_signals) {
         acquireServeShutdownSignals();
@@ -356,14 +521,24 @@ pub fn serveHttp1Listener(
     defer if (cfg.handle_signals) {
         releaseServeShutdownSignals();
     };
+    defer _ = core_io.poller.setBlocking(listener.handle());
 
     var read_buf: [64 * 1024]u8 = undefined;
     var write_buf: [64 * 1024]u8 = undefined;
     var scratch_buf: [16 * 1024]u8 = undefined;
 
-    const read_slice = read_buf[0..@min(read_buf.len, cfg.read_buf_bytes)];
-    const write_slice = write_buf[0..@min(write_buf.len, cfg.write_buf_bytes)];
-    const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.scratch_buf_bytes)];
+    const read_slice = if (cfg.external_read_buf) |ext|
+        ext
+    else
+        read_buf[0..@min(read_buf.len, cfg.read_buf_bytes)];
+    const write_slice = if (cfg.external_write_buf) |ext|
+        ext
+    else
+        write_buf[0..@min(write_buf.len, cfg.write_buf_bytes)];
+    const scratch_slice = if (cfg.external_scratch_buf) |ext|
+        ext
+    else
+        scratch_buf[0..@min(scratch_buf.len, cfg.scratch_buf_bytes)];
 
     var handled: u32 = 0;
     while (cfg.max_requests == 0 or handled < cfg.max_requests) {
@@ -378,7 +553,7 @@ pub fn serveHttp1Listener(
         }
         if (app.draining.load(.acquire)) break;
 
-        var stream = try listener.accept(io);
+        var stream = (try listener.acceptIfReady()) orelse continue;
         defer stream.close(io);
         handled += 1;
         stream.setTimeouts(cfg.read_timeout_ms, cfg.write_timeout_ms);
@@ -399,9 +574,7 @@ pub fn serveHttp1Listener(
             .ok => |req_bytes| app.dispatchRawWithContext(req_bytes, null, now_ns, app_ctx, scratch_slice),
         };
 
-        const wire = formatHttp1Response(&resp, write_slice) catch
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
-        stream.writeAll(io, wire) catch {};
+        writeHttp1Response(io, &stream, &resp, write_slice);
     }
 }
 
@@ -438,9 +611,9 @@ pub fn serveTlsListener(
     cfg: TlsServeConfig,
 ) !void {
     if (!build_options.enable_tls) return error.TlsCoresDisabled;
-    assert(cfg.serve.read_buf_bytes <= 1024 * 1024);
-    assert(cfg.serve.write_buf_bytes <= 1024 * 1024);
-    assert(cfg.serve.scratch_buf_bytes <= 256 * 1024);
+    assert(cfg.serve.read_buf_bytes <= 64 * 1024 * 1024);
+    assert(cfg.serve.write_buf_bytes <= 64 * 1024 * 1024);
+    assert(cfg.serve.scratch_buf_bytes <= 16 * 1024 * 1024);
 
     if (cfg.serve.handle_signals) {
         acquireServeShutdownSignals();
@@ -448,6 +621,7 @@ pub fn serveTlsListener(
     defer if (cfg.serve.handle_signals) {
         releaseServeShutdownSignals();
     };
+    defer _ = core_io.poller.setBlocking(listener.handle());
 
     const ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
     defer c.SSL_CTX_free(ssl_ctx);
@@ -469,9 +643,18 @@ pub fn serveTlsListener(
     var write_buf: [64 * 1024]u8 = undefined;
     var scratch_buf: [16 * 1024]u8 = undefined;
 
-    const read_slice = read_buf[0..@min(read_buf.len, cfg.serve.read_buf_bytes)];
-    const write_slice = write_buf[0..@min(write_buf.len, cfg.serve.write_buf_bytes)];
-    const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.serve.scratch_buf_bytes)];
+    const read_slice = if (cfg.serve.external_read_buf) |ext|
+        ext
+    else
+        read_buf[0..@min(read_buf.len, cfg.serve.read_buf_bytes)];
+    const write_slice = if (cfg.serve.external_write_buf) |ext|
+        ext
+    else
+        write_buf[0..@min(write_buf.len, cfg.serve.write_buf_bytes)];
+    const scratch_slice = if (cfg.serve.external_scratch_buf) |ext|
+        ext
+    else
+        scratch_buf[0..@min(scratch_buf.len, cfg.serve.scratch_buf_bytes)];
 
     var handled: u32 = 0;
     while (cfg.serve.max_requests == 0 or handled < cfg.serve.max_requests) {
@@ -486,7 +669,7 @@ pub fn serveTlsListener(
         }
         if (app.draining.load(.acquire)) break;
 
-        var stream = try listener.accept(io);
+        var stream = (try listener.acceptIfReady()) orelse continue;
         defer stream.close(io);
         handled += 1;
         stream.setTimeouts(cfg.serve.read_timeout_ms, cfg.serve.write_timeout_ms);
@@ -511,9 +694,7 @@ pub fn serveTlsListener(
             .ok => |req_bytes| app.dispatchRawWithContext(req_bytes, null, now_ns, app_ctx, scratch_slice),
         };
 
-        const wire = formatHttp1Response(&resp, write_slice) catch
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
-        writeTlsAll(ssl, wire);
+        writeTlsHttp1Response(ssl, &resp, write_slice);
     }
 }
 
@@ -824,6 +1005,179 @@ test "serveHttp1Listener handles live TCP loopback with app_ctx, scratch, CSP, a
         var buf: [512]u8 = undefined;
         const n = try cli.read(io, &buf);
         try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "413 Payload Too Large") != null);
+    }
+}
+
+test "serveHttp1Listener supports BodySource.stream chunked responses and >64 KiB external_read_buf" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    const StreamGen = struct {
+        step: u8 = 0,
+        fn next(ctx_raw: *anyopaque, out: []u8) anyerror!?u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+            self.step += 1;
+            const part: []const u8 = switch (self.step) {
+                1 => "data: chunk-1\n\n",
+                2 => "data: [DONE]\n\n",
+                else => return null,
+            };
+            @memcpy(out[0..part.len], part);
+            return @intCast(part.len);
+        }
+    };
+
+    var global_gen = StreamGen{};
+    const TestApp = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .POST,
+                .path = "/big",
+                .handler = struct {
+                    fn handle(ctx: *const http_server.RequestContext) http_server.Response {
+                        const gen_ptr = ctx.appState(StreamGen) orelse return .{ .status = 500 };
+                        if (ctx.body.len != 80 * 1024) return .{ .status = 400 };
+                        gen_ptr.step = 0;
+                        return .{
+                            .status = 200,
+                            .content_type = "text/event-stream",
+                            .body = .{ .stream = .{ .ctx = gen_ptr, .nextFn = StreamGen.next } },
+                        };
+                    }
+                }.handle,
+            },
+        },
+    });
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+
+    var app: TestApp = .{};
+    var big_read_buf: [128 * 1024]u8 = undefined;
+
+    const ServerArgs = struct {
+        io: std.Io,
+        app: *TestApp,
+        gen: *StreamGen,
+        listener: *core_io.os_driver.TcpListener,
+        ext_read: []u8,
+    };
+
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(args: ServerArgs) void {
+            serveHttp1Listener(args.io, TestApp, args.app, args.gen, args.listener, .{
+                .max_requests = 1,
+                .max_body_bytes = 96 * 1024,
+                .external_read_buf = args.ext_read,
+            }) catch {};
+        }
+    }.run, .{ServerArgs{
+        .io = io,
+        .app = &app,
+        .gen = &global_gen,
+        .listener = &listener,
+        .ext_read = &big_read_buf,
+    }});
+    defer srv_thread.join();
+
+    var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer cli.close(io);
+    try cli.writeAll(io, "POST /big HTTP/1.1\r\nHost: localhost\r\nContent-Length: 81920\r\n\r\n");
+    const chunk_8k: [8192]u8 = @splat('A');
+    for (0..10) |_| {
+        try cli.writeAll(io, &chunk_8k);
+    }
+
+    var rx_buf: [1024]u8 = undefined;
+    var rx_len: usize = 0;
+    while (rx_len < rx_buf.len) {
+        const n = try cli.read(io, rx_buf[rx_len..]);
+        if (n == 0) break;
+        rx_len += n;
+    }
+    const wire = rx_buf[0..rx_len];
+    try std.testing.expect(std.mem.indexOf(u8, wire, "Transfer-Encoding: chunked\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "data: chunk-1\n\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "data: [DONE]\n\n") != null);
+}
+
+test "serveHttp1Listener and serveTlsListener exit cleanly on shutdown when readiness disappears before accept" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    const TestApp = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/noop",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .body = .{ .slice = "ok" } };
+                    }
+                }.handle,
+            },
+        },
+    });
+
+    // 1. Test serveHttp1Listener when waitListenerReadable reports readiness but no pending
+    // connection remains when acceptIfReady() runs (WouldBlock), followed by signal drain.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+        var app: TestApp = .{};
+        test_spurious_poll_wakeups.store(2, .release);
+
+        const Args = struct {
+            io: std.Io,
+            app: *TestApp,
+            listener: *core_io.os_driver.TcpListener,
+        };
+        const srv_thread = try std.Thread.spawn(.{}, struct {
+            fn run(args: Args) void {
+                serveHttp1Listener(args.io, TestApp, args.app, null, args.listener, .{
+                    .max_requests = 0,
+                    .handle_signals = true,
+                }) catch {};
+            }
+        }.run, .{Args{ .io = io, .app = &app, .listener = &listener }});
+
+        while (activeSignalListenerCount() == 0 or test_spurious_poll_wakeups.load(.acquire) > 0) {
+            std.atomic.spinLoopHint();
+        }
+        triggerSignalDrain();
+        srv_thread.join();
+        try std.testing.expect(app.draining.load(.acquire));
+    }
+
+    // 2. Test serveTlsListener under the exact same disappeared-readiness + signal-drain sequence.
+    if (build_options.enable_tls) {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+        var app: TestApp = .{};
+        test_spurious_poll_wakeups.store(2, .release);
+
+        const Args = struct {
+            io: std.Io,
+            app: *TestApp,
+            listener: *core_io.os_driver.TcpListener,
+        };
+        const srv_thread = try std.Thread.spawn(.{}, struct {
+            fn run(args: Args) void {
+                serveTlsListener(args.io, TestApp, args.app, null, args.listener, .{
+                    .serve = .{
+                        .max_requests = 0,
+                        .handle_signals = true,
+                    },
+                }) catch {};
+            }
+        }.run, .{Args{ .io = io, .app = &app, .listener = &listener }});
+
+        while (activeSignalListenerCount() == 0 or test_spurious_poll_wakeups.load(.acquire) > 0) {
+            std.atomic.spinLoopHint();
+        }
+        triggerSignalDrain();
+        srv_thread.join();
+        try std.testing.expect(app.draining.load(.acquire));
     }
 }
 

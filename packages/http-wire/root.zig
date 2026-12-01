@@ -1,6 +1,7 @@
-//! http-wire: Zero-allocation, bounded sans-IO HTTP/1.1 request parser with strict
-//! smuggling defense, offset-based `ParsedRequestSpans` (immune to buffer reallocation),
-//! plus HTTP/2 Rapid Reset & 0-RTT protocol guard configs.
+//! http-wire: Zero-allocation, bounded sans-IO HTTP/1.1 request/response parser
+//! and outbound request encoder with strict smuggling defense, offset-based
+//! `ParsedRequestSpans` (immune to buffer reallocation), plus HTTP/2 Rapid Reset
+//! & 0-RTT protocol guard configs.
 
 const std = @import("std");
 pub const c_cores = @import("c_cores.zig");
@@ -27,6 +28,18 @@ pub const Method = enum(u8) {
         return switch (self) {
             .GET, .HEAD, .OPTIONS => true,
             .POST, .PUT, .DELETE, .PATCH => false,
+        };
+    }
+
+    pub fn asText(self: Method) []const u8 {
+        return switch (self) {
+            .GET => "GET",
+            .HEAD => "HEAD",
+            .POST => "POST",
+            .PUT => "PUT",
+            .DELETE => "DELETE",
+            .OPTIONS => "OPTIONS",
+            .PATCH => "PATCH",
         };
     }
 
@@ -115,8 +128,7 @@ pub const ParsedRequestSpans = struct {
 /// Borrowed-slice view of a parsed HTTP/1.1 request head.
 /// NOTE: `path` and `headers` borrow directly from the `raw` slice passed to
 /// `parseHttp1Head`. If your caller grows or reallocates the buffer while reading
-/// a large request body, use `parseHttp1HeadSpans` (or call `.toSpans(old_raw)`)
-/// so slice pointers cannot dangle across reallocation.
+/// a large request body, use `parseHttp1HeadSpans` so slice pointers cannot dangle.
 pub const ParsedRequest = struct {
     method: Method,
     path: []const u8,
@@ -150,6 +162,183 @@ pub const ParseError = error{
     DuplicateContentLength,
     InvalidContentLength,
 };
+
+pub const OutboundRequest = struct {
+    method: Method = .GET,
+    path: []const u8 = "/",
+    host: []const u8,
+    headers: []const Header = &.{},
+    body: []const u8 = "",
+    keep_alive: bool = false,
+};
+
+pub const EncodeError = error{
+    BufferTooSmall,
+    InvalidRequestTarget,
+    InvalidHost,
+    InvalidHeader,
+};
+
+fn isCleanToken(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    for (s) |c| {
+        if (c <= 0x20 or c >= 0x7F or c == ':') return false;
+    }
+    return true;
+}
+
+fn isCleanValue(s: []const u8) bool {
+    for (s) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return false;
+    }
+    return true;
+}
+
+fn isCleanTargetOrHost(s: []const u8) bool {
+    if (s.len == 0 or s.len > 4096) return false;
+    for (s) |c| {
+        if (c <= 0x20 or c >= 0x7F) return false;
+    }
+    return true;
+}
+
+/// Zero-allocation sans-IO HTTP/1.1 outbound request encoder with strict header
+/// token and CR/LF/NUL injection rejection.
+pub fn encodeHttp1Request(req: OutboundRequest, out: []u8) EncodeError![]const u8 {
+    if (!isCleanTargetOrHost(req.path) or (req.path[0] != '/' and !std.mem.eql(u8, req.path, "*"))) {
+        return error.InvalidRequestTarget;
+    }
+    if (!isCleanTargetOrHost(req.host)) return error.InvalidHost;
+
+    var pos: usize = 0;
+    const conn_val = if (req.keep_alive) "keep-alive" else "close";
+    const head = std.fmt.bufPrint(
+        out[pos..],
+        "{s} {s} HTTP/1.1\r\nHost: {s}\r\nConnection: {s}\r\n",
+        .{ req.method.asText(), req.path, req.host, conn_val },
+    ) catch return error.BufferTooSmall;
+    pos += head.len;
+
+    if (req.body.len > 0 or !req.method.isIdempotent()) {
+        const cl = std.fmt.bufPrint(out[pos..], "Content-Length: {d}\r\n", .{req.body.len}) catch return error.BufferTooSmall;
+        pos += cl.len;
+    }
+
+    for (req.headers) |hdr| {
+        if (!isCleanToken(hdr.name) or !isCleanValue(hdr.value)) return error.InvalidHeader;
+        if (std.ascii.eqlIgnoreCase(hdr.name, "Host") or
+            std.ascii.eqlIgnoreCase(hdr.name, "Connection") or
+            std.ascii.eqlIgnoreCase(hdr.name, "Content-Length"))
+        {
+            return error.InvalidHeader;
+        }
+        const line = std.fmt.bufPrint(out[pos..], "{s}: {s}\r\n", .{ hdr.name, hdr.value }) catch return error.BufferTooSmall;
+        pos += line.len;
+    }
+
+    if (pos + 2 + req.body.len > out.len) return error.BufferTooSmall;
+    out[pos] = '\r';
+    out[pos + 1] = '\n';
+    pos += 2;
+    if (req.body.len > 0) {
+        @memcpy(out[pos .. pos + req.body.len], req.body);
+        pos += req.body.len;
+    }
+    return out[0..pos];
+}
+
+pub const ParsedResponse = struct {
+    status: u16,
+    headers: [headers_max]Header = undefined,
+    header_count: u32 = 0,
+    content_length: ?u64 = null,
+    chunked: bool = false,
+    body_offset: u32 = 0,
+
+    pub fn getHeader(self: *const ParsedResponse, target_name: []const u8) ?[]const u8 {
+        assert(self.header_count <= headers_max);
+        for (self.headers[0..self.header_count]) |hdr| {
+            if (std.ascii.eqlIgnoreCase(hdr.name, target_name)) {
+                return hdr.value;
+            }
+        }
+        return null;
+    }
+};
+
+pub const ResponseParseError = error{
+    Incomplete,
+    HeadersTooLarge,
+    TooManyHeaders,
+    InvalidStatusLine,
+    InvalidStatusCode,
+    InvalidHeader,
+    ObsoleteLineFolding,
+    AmbiguousFraming,
+    DuplicateContentLength,
+    InvalidContentLength,
+};
+
+/// Zero-allocation sans-IO HTTP/1.1 response head parser with smuggling defense.
+pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse {
+    if (raw.len > header_bytes_max) return error.HeadersTooLarge;
+
+    const head_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse {
+        if (raw.len == header_bytes_max) return error.HeadersTooLarge;
+        return error.Incomplete;
+    };
+
+    const head = raw[0..head_end];
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    const status_line = lines.next() orelse return error.InvalidStatusLine;
+
+    if (!std.mem.startsWith(u8, status_line, "HTTP/1.1 ") and !std.mem.startsWith(u8, status_line, "HTTP/1.0 ")) {
+        return error.InvalidStatusLine;
+    }
+    const after_ver = status_line[9..];
+    if (after_ver.len < 3) return error.InvalidStatusLine;
+    const status_str = after_ver[0..3];
+    if (after_ver.len > 3 and after_ver[3] != ' ') return error.InvalidStatusLine;
+    const status_code = std.fmt.parseInt(u16, status_str, 10) catch return error.InvalidStatusCode;
+    if (status_code < 100 or status_code > 599) return error.InvalidStatusCode;
+
+    var resp = ParsedResponse{
+        .status = status_code,
+        .body_offset = @intCast(head_end + 4),
+    };
+
+    var has_content_length = false;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (line[0] == ' ' or line[0] == '\t') return error.ObsoleteLineFolding;
+        if (resp.header_count >= headers_max) return error.TooManyHeaders;
+
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeader;
+        if (colon == 0) return error.InvalidHeader;
+
+        const name = line[0..colon];
+        for (name) |c| {
+            if (c <= 0x20 or c >= 0x7F) return error.InvalidHeader;
+        }
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+
+        if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
+            if (has_content_length) return error.DuplicateContentLength;
+            has_content_length = true;
+            resp.content_length = std.fmt.parseInt(u64, value, 10) catch return error.InvalidContentLength;
+        } else if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
+            if (containsIgnoreCase(value, "chunked")) {
+                resp.chunked = true;
+            }
+        }
+
+        resp.headers[resp.header_count] = .{ .name = name, .value = value };
+        resp.header_count += 1;
+    }
+
+    if (has_content_length and resp.chunked) return error.AmbiguousFraming;
+    return resp;
+}
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     assert(needle.len > 0);
@@ -282,6 +471,42 @@ test "parseHttp1Head and parseHttp1HeadSpans survive buffer reallocation" {
 
     const fold_raw = "GET / HTTP/1.1\r\nX-Test: a\r\n continued\r\n\r\n";
     try std.testing.expectError(error.ObsoleteLineFolding, parseHttp1Head(fold_raw));
+}
+
+test "encodeHttp1Request and parseHttp1ResponseHead round-trip and reject header injection" {
+    var req_buf: [512]u8 = undefined;
+    const encoded = try encodeHttp1Request(.{
+        .method = .POST,
+        .path = "/v2/pipeline",
+        .host = "db.internal:8080",
+        .headers = &.{
+            .{ .name = "Authorization", .value = "Bearer tok_123" },
+            .{ .name = "Content-Type", .value = "application/json" },
+        },
+        .body = "{\"requests\":[]}",
+    }, &req_buf);
+    const parsed_req = try parseHttp1Head(encoded);
+    try std.testing.expectEqual(Method.POST, parsed_req.method);
+    try std.testing.expectEqualStrings("/v2/pipeline", parsed_req.path);
+    try std.testing.expectEqualStrings("Bearer tok_123", parsed_req.getHeader("authorization").?);
+    try std.testing.expectEqual(@as(?u64, 15), parsed_req.content_length);
+
+    try std.testing.expectError(error.InvalidHeader, encodeHttp1Request(.{
+        .method = .GET,
+        .path = "/",
+        .host = "example.com",
+        .headers = &.{.{ .name = "X-Inject", .value = "a\r\nX-Evil: 1" }},
+    }, &req_buf));
+
+    const raw_resp = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+    const parsed_resp = try parseHttp1ResponseHead(raw_resp);
+    try std.testing.expectEqual(@as(u16, 201), parsed_resp.status);
+    try std.testing.expectEqual(@as(?u64, 11), parsed_resp.content_length);
+    try std.testing.expectEqualStrings("application/json", parsed_resp.getHeader("content-type").?);
+    try std.testing.expectEqualStrings("{\"ok\":true}", raw_resp[parsed_resp.body_offset..]);
+
+    const bad_resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n";
+    try std.testing.expectError(error.AmbiguousFraming, parseHttp1ResponseHead(bad_resp));
 }
 
 test "fuzz parseHttp1Head never crashes" {

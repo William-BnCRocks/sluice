@@ -67,15 +67,34 @@ pub fn setNonBlocking(sock: SocketHandle) bool {
     return std.posix.errno(set_rc) == .SUCCESS;
 }
 
+pub fn setBlocking(sock: SocketHandle) bool {
+    if (!isValid(sock)) return false;
+    if (comptime is_windows) {
+        var mode: u32 = 0;
+        return ws2.ioctlsocket(sock, win_fionbio, &mode) == 0;
+    }
+    const flags_rc = std.posix.system.fcntl(sock, std.posix.F.GETFL, @as(usize, 0));
+    if (std.posix.errno(flags_rc) != .SUCCESS) return false;
+    const OInt = @typeInfo(std.posix.O).@"struct".backing_integer.?;
+    const raw_flags: usize = if (@typeInfo(@TypeOf(flags_rc)).int.signedness == .signed)
+        @intCast(flags_rc)
+    else
+        flags_rc;
+    var o_flags: std.posix.O = @bitCast(@as(OInt, @truncate(raw_flags)));
+    o_flags.NONBLOCK = false;
+    const set_rc = std.posix.system.fcntl(sock, std.posix.F.SETFL, @as(usize, @as(OInt, @bitCast(o_flags))));
+    return std.posix.errno(set_rc) == .SUCCESS;
+}
+
 pub const AcceptOutcome = union(enum) {
     accepted: SocketHandle,
     would_block,
     err,
 };
 
-/// Non-blocking accept on a listener socket. Ensures the listener is in
-/// non-blocking mode and never panics on `EAGAIN`/`WSAEWOULDBLOCK` when a
-/// queued client resets before `accept` runs.
+/// Non-blocking accept on a listener socket returning a non-blocking client socket.
+/// Ensures the listener is in non-blocking mode and never panics on `EAGAIN`/`WSAEWOULDBLOCK`
+/// when a queued client resets before `accept` runs.
 pub fn acceptNonBlocking(listen_sock: SocketHandle) AcceptOutcome {
     if (!isValid(listen_sock)) return .err;
     if (!setNonBlocking(listen_sock)) return .err;
@@ -98,6 +117,42 @@ pub fn acceptNonBlocking(listen_sock: SocketHandle) AcceptOutcome {
             const one: c_int = 1;
             std.posix.setsockopt(client, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(one)) catch {};
             if (!setNonBlocking(client)) {
+                closeSocket(client);
+                return .err;
+            }
+            return .{ .accepted = client };
+        }
+        if (err == .AGAIN or err == .INTR or err == .CONNABORTED) return .would_block;
+        return .err;
+    }
+}
+
+/// Non-blocking accept on a listener socket that ensures the accepted client socket
+/// is placed in blocking mode (`O_NONBLOCK` cleared), preserving `SO_RCVTIMEO`/`SO_SNDTIMEO`
+/// and blocking `read`/`write` semantics while preventing `accept()` from hanging if
+/// readiness disappears between `poll` and `accept`.
+pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptOutcome {
+    if (!isValid(listen_sock)) return .err;
+    if (!setNonBlocking(listen_sock)) return .err;
+    if (comptime is_windows) {
+        const client = ws2.accept(listen_sock, null, null);
+        if (isValid(client)) {
+            if (!setBlocking(client)) {
+                closeSocket(client);
+                return .err;
+            }
+            return .{ .accepted = client };
+        }
+        if (ws2.WSAGetLastError() == win_wsaewouldblock) return .would_block;
+        return .err;
+    } else {
+        const rc = std.posix.system.accept(listen_sock, null, null);
+        const err = std.posix.errno(rc);
+        if (err == .SUCCESS) {
+            const client: SocketHandle = @intCast(rc);
+            const one: c_int = 1;
+            std.posix.setsockopt(client, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(one)) catch {};
+            if (!setBlocking(client)) {
                 closeSocket(client);
                 return .err;
             }

@@ -68,6 +68,27 @@ pub const TcpListener = struct {
         };
     }
 
+    /// Non-blocking accept on the listener socket that returns a blocking `TcpStream`,
+    /// or `null` on `EAGAIN`/`WSAEWOULDBLOCK` if a queued connection disappeared between
+    /// `poll` readiness and `accept`.
+    pub fn acceptIfReady(self: *TcpListener) error{AcceptFailed}!?TcpStream {
+        switch (core_io.poller.acceptBlockingClientNonBlocking(self.handle())) {
+            .accepted => |client_fd| {
+                return .{
+                    .stream = .{
+                        .socket = .{
+                            .handle = client_fd,
+                            .address = toIpAddress(self.bound_addr),
+                        },
+                    },
+                    .peer_addr = self.bound_addr,
+                };
+            },
+            .would_block => return null,
+            .err => return error.AcceptFailed,
+        }
+    }
+
     pub fn handle(self: *const TcpListener) net.Socket.Handle {
         return self.server.socket.handle;
     }
@@ -187,6 +208,10 @@ test "os_driver live TCP loopback accept, connect, and echo" {
     var listener = try TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
     defer listener.close(io);
     try std.testing.expect(listener.bound_addr.port > 0);
+
+    // When no client has connected yet, acceptIfReady returns null without blocking.
+    try std.testing.expect((try listener.acceptIfReady()) == null);
+    _ = core_io.poller.setBlocking(listener.handle());
 
     var client = try TcpStream.connect(io, listener.bound_addr);
     defer client.close(io);

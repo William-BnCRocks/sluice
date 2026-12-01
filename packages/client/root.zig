@@ -1,17 +1,32 @@
-//! client: Hardened outbound TCP/UDP/HTTP client primitives:
-//! - Post-DNS SSRF IP filter (blocks loopback, RFC 1918, link-local, metadata, ULA, IPv4-mapped IPv6)
+//! client: Hardened zero-heap outbound TCP/UDP/HTTP/1.1 & TLS 1.3 client:
+//! - Post-DNS SSRF IP filter (`SsrfPolicy`: blocks loopback, RFC 1918, link-local,
+//!   cloud metadata `169.254.169.254`, ULA, and IPv4-mapped IPv6 unless opted in)
 //! - Happy Eyeballs v2 (RFC 8305) IPv6/IPv4 address interleaver
-//! - Fixed-capacity per-host connection pool
-//! - Circuit breaker state machine
-//! - mTLS client certificate bundle attachment
+//! - Fixed-capacity per-host connection pool & circuit breaker state machine
+//! - Pluggable `Transport` vtable (deterministic in-memory / `SimNet` testing)
+//! - Bounded TCP (`requestHttp1`, `readResponseHead`) and TLS 1.3 (`requestTls13`,
+//!   `readTlsResponseHead`) HTTP/1.1 client drivers with automatic `secureZero`
+//!   wiping of outbound credential headers (`Authorization`, `Cookie`), `ChunkedDecoder`
+//!   and `Content-Length` body framing, SPKI SHA-256 pinning, and mTLS revocation checks.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
+const build_options = @import("build_options");
+const core_io = @import("core_io");
 const tls = @import("tls");
+const pki = @import("pki");
 const http_wire = @import("http_wire");
+
+const c = if (build_options.enable_tls) http_wire.c_cores.c else struct {};
+
 pub const ChunkedDecoder = http_wire.ChunkedDecoder;
 pub const SseDecoder = http_wire.SseDecoder;
 pub const SseEvent = http_wire.SseEvent;
+pub const OutboundRequest = http_wire.OutboundRequest;
+pub const ParsedResponse = http_wire.ParsedResponse;
+pub const encodeHttp1Request = http_wire.encodeHttp1Request;
+pub const parseHttp1ResponseHead = http_wire.parseHttp1ResponseHead;
 
 pub const pool_capacity_max: u32 = 1024;
 pub const happy_eyeballs_delay_ms: u32 = 250;
@@ -267,6 +282,356 @@ pub fn ConnectionPool(comptime capacity_max: u32) type {
     };
 }
 
+/// Pluggable zero-heap byte transport vtable for deterministic in-process / `SimNet`
+/// HTTP/1.1 client testing as well as live TCP and TLS 1.3 sockets.
+pub const Transport = struct {
+    ctx: *anyopaque,
+    writeAllFn: *const fn (ctx: *anyopaque, data: []const u8) anyerror!void,
+    readFn: *const fn (ctx: *anyopaque, buf: []u8) anyerror!usize,
+};
+
+pub const RequestOptions = struct {
+    method: http_wire.Method = .GET,
+    path: []const u8 = "/",
+    host: []const u8 = "localhost",
+    headers: []const http_wire.Header = &.{},
+    body: []const u8 = "",
+    ssrf_policy: SsrfPolicy = .{},
+    enforce_ssrf: bool = true,
+    read_timeout_ms: u32 = 5_000,
+    write_timeout_ms: u32 = 5_000,
+    max_body_bytes: u32 = 48 * 1024,
+    keep_alive: bool = false,
+};
+
+pub const TlsRequestOptions = struct {
+    request: RequestOptions = .{},
+    server_name: [:0]const u8 = "localhost",
+    verify_peer: bool = true,
+    cacert_pem_path: ?[]const u8 = null,
+    cert_pem_path: ?[]const u8 = null,
+    key_pem_path: ?[]const u8 = null,
+    harness: ?*const pki.x509.LoopbackMtlsHarness = null,
+    present_harness_client_cert: bool = false,
+    expected_spki_sha256: ?[32]u8 = null,
+    revocations: ?*const tls.RevocationList = null,
+};
+
+pub const ClientResponse = struct {
+    status: u16,
+    parsed: ParsedResponse,
+    body: []const u8,
+
+    pub fn getHeader(self: *const ClientResponse, name: []const u8) ?[]const u8 {
+        return self.parsed.getHeader(name);
+    }
+};
+
+pub const ResponseHead = struct {
+    status: u16,
+    parsed: ParsedResponse,
+    initial_body: []const u8,
+
+    pub fn getHeader(self: *const ResponseHead, name: []const u8) ?[]const u8 {
+        return self.parsed.getHeader(name);
+    }
+};
+
+/// Encodes and sends `opts` over `transport`, wipes `wire_scratch` with `secureZero`
+/// immediately after write (redacting `Authorization`, `Cookie`, and signing headers),
+/// and reads the response head (`\r\n\r\n`) plus any initial body bytes already received.
+pub fn readResponseHeadOnTransport(
+    transport: Transport,
+    opts: RequestOptions,
+    wire_scratch: []u8,
+    head_buf: []u8,
+) !ResponseHead {
+    const req_wire = try encodeHttp1Request(.{
+        .method = opts.method,
+        .path = opts.path,
+        .host = opts.host,
+        .headers = opts.headers,
+        .body = opts.body,
+        .keep_alive = opts.keep_alive,
+    }, wire_scratch);
+    defer std.crypto.secureZero(u8, wire_scratch[0..req_wire.len]);
+
+    try transport.writeAllFn(transport.ctx, req_wire);
+
+    var total: usize = 0;
+    var iterations: u32 = 0;
+    const iterations_max: u32 = 4096;
+    while (iterations < iterations_max) : (iterations += 1) {
+        if (total >= head_buf.len) return error.HeadersTooLarge;
+        const n = try transport.readFn(transport.ctx, head_buf[total..]);
+        if (n == 0) break;
+        total += n;
+
+        const check_slice = head_buf[0..@min(total, http_wire.header_bytes_max)];
+        const parsed = parseHttp1ResponseHead(check_slice) catch |err| switch (err) {
+            error.Incomplete => continue,
+            else => return err,
+        };
+        if (parsed.content_length) |cl| {
+            if (cl > opts.max_body_bytes) return error.PayloadTooLarge;
+        }
+        return .{
+            .status = parsed.status,
+            .parsed = parsed,
+            .initial_body = head_buf[parsed.body_offset..total],
+        };
+    }
+    return error.Incomplete;
+}
+
+/// Executes a complete bounded HTTP/1.1 request/response exchange over `transport`
+/// with automatic `secureZero` wiping of outbound request headers, `Content-Length`
+/// framing, and `Transfer-Encoding: chunked` decoding via `ChunkedDecoder`.
+pub fn executeOnTransport(
+    transport: Transport,
+    opts: RequestOptions,
+    wire_scratch: []u8,
+    resp_buf: []u8,
+) !ClientResponse {
+    const head = try readResponseHeadOnTransport(transport, opts, wire_scratch, resp_buf);
+    const body_offset: usize = head.parsed.body_offset;
+    var total: usize = body_offset + head.initial_body.len;
+
+    const is_bodyless = (opts.method == .HEAD or
+        (head.status >= 100 and head.status < 200) or
+        head.status == 204 or
+        head.status == 304);
+    if (is_bodyless) {
+        return .{
+            .status = head.status,
+            .parsed = head.parsed,
+            .body = resp_buf[body_offset..body_offset],
+        };
+    }
+
+    if (head.parsed.chunked) {
+        var dec = ChunkedDecoder{};
+        var raw_chunk_scratch: [4096]u8 = undefined;
+        var decoded_len: usize = 0;
+
+        // First feed any initial chunked bytes already in `resp_buf[body_offset..total]`.
+        if (total > body_offset) {
+            const init_len = total - body_offset;
+            if (init_len > raw_chunk_scratch.len) return error.PayloadTooLarge;
+            @memcpy(raw_chunk_scratch[0..init_len], resp_buf[body_offset..total]);
+            const res = try dec.feed(raw_chunk_scratch[0..init_len], resp_buf[body_offset..]);
+            decoded_len += res.written;
+            if (decoded_len > opts.max_body_bytes) return error.PayloadTooLarge;
+        }
+
+        var iterations: u32 = 0;
+        while (!dec.isDone() and iterations < 4096) : (iterations += 1) {
+            const n = try transport.readFn(transport.ctx, &raw_chunk_scratch);
+            if (n == 0) return error.Incomplete;
+            var fed: usize = 0;
+            while (fed < n and !dec.isDone()) {
+                const avail_out = resp_buf.len - (body_offset + decoded_len);
+                if (avail_out == 0) return error.PayloadTooLarge;
+                const res = try dec.feed(raw_chunk_scratch[fed..n], resp_buf[body_offset + decoded_len ..]);
+                if (res.consumed == 0 and res.written == 0) return error.PayloadTooLarge;
+                fed += res.consumed;
+                decoded_len += res.written;
+                if (decoded_len > opts.max_body_bytes) return error.PayloadTooLarge;
+            }
+        }
+        if (!dec.isDone()) return error.Incomplete;
+        return .{
+            .status = head.status,
+            .parsed = head.parsed,
+            .body = resp_buf[body_offset .. body_offset + decoded_len],
+        };
+    }
+
+    if (head.parsed.content_length) |cl| {
+        if (cl > opts.max_body_bytes or body_offset + @as(usize, @intCast(cl)) > resp_buf.len) {
+            return error.PayloadTooLarge;
+        }
+        const target_total = body_offset + @as(usize, @intCast(cl));
+        var iterations: u32 = 0;
+        while (total < target_total and iterations < 4096) : (iterations += 1) {
+            const n = try transport.readFn(transport.ctx, resp_buf[total..target_total]);
+            if (n == 0) return error.Incomplete;
+            total += n;
+        }
+        return .{
+            .status = head.status,
+            .parsed = head.parsed,
+            .body = resp_buf[body_offset..target_total],
+        };
+    }
+
+    // Read until EOF when neither Content-Length nor chunked is present.
+    var iterations: u32 = 0;
+    while (iterations < 4096) : (iterations += 1) {
+        if (total >= resp_buf.len) return error.PayloadTooLarge;
+        const n = try transport.readFn(transport.ctx, resp_buf[total..]);
+        if (n == 0) break;
+        total += n;
+        if (total - body_offset > opts.max_body_bytes) return error.PayloadTooLarge;
+    }
+    return .{
+        .status = head.status,
+        .parsed = head.parsed,
+        .body = resp_buf[body_offset..total],
+    };
+}
+
+const TcpTransportCtx = struct {
+    io: std.Io,
+    stream: *core_io.os_driver.TcpStream,
+
+    fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
+        const self: *TcpTransportCtx = @ptrCast(@alignCast(ctx_raw));
+        try self.stream.writeAll(self.io, data);
+    }
+
+    fn read(ctx_raw: *anyopaque, buf: []u8) anyerror!usize {
+        const self: *TcpTransportCtx = @ptrCast(@alignCast(ctx_raw));
+        return try self.stream.read(self.io, buf);
+    }
+};
+
+/// Sends an HTTP/1.1 request over an already-connected `TcpStream`, wiping `wire_scratch`
+/// and returning the parsed `ResponseHead` while leaving `stream` open for streaming reads.
+pub fn readResponseHead(
+    io: std.Io,
+    stream: *core_io.os_driver.TcpStream,
+    opts: RequestOptions,
+    wire_scratch: []u8,
+    head_buf: []u8,
+) !ResponseHead {
+    var tctx = TcpTransportCtx{ .io = io, .stream = stream };
+    return readResponseHeadOnTransport(.{
+        .ctx = &tctx,
+        .writeAllFn = TcpTransportCtx.writeAll,
+        .readFn = TcpTransportCtx.read,
+    }, opts, wire_scratch, head_buf);
+}
+
+/// Connects to `addr` (enforcing `opts.ssrf_policy`), applies read/write timeouts,
+/// wipes outbound credential headers after write, and returns the decoded `ClientResponse`.
+pub fn requestHttp1(
+    io: std.Io,
+    addr: core_io.Address,
+    opts: RequestOptions,
+    wire_scratch: []u8,
+    resp_buf: []u8,
+) !ClientResponse {
+    if (opts.enforce_ssrf and isSsrfBlockedWithPolicy(.{ .v4 = addr.ip_v4 }, opts.ssrf_policy)) {
+        return error.SsrfBlocked;
+    }
+    var stream = try core_io.os_driver.TcpStream.connect(io, addr);
+    defer stream.close(io);
+    stream.setTimeouts(opts.read_timeout_ms, opts.write_timeout_ms);
+
+    var tctx = TcpTransportCtx{ .io = io, .stream = &stream };
+    return executeOnTransport(.{
+        .ctx = &tctx,
+        .writeAllFn = TcpTransportCtx.writeAll,
+        .readFn = TcpTransportCtx.read,
+    }, opts, wire_scratch, resp_buf);
+}
+
+const TlsTransportCtx = if (build_options.enable_tls) struct {
+    ssl: *c.SSL,
+
+    fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+        var written: usize = 0;
+        var iterations: u32 = 0;
+        while (written < data.len and iterations < 4096) : (iterations += 1) {
+            const rem = data.len - written;
+            const n = c.SSL_write(self.ssl, data.ptr + written, @intCast(rem));
+            if (n <= 0) return error.TlsWriteFailed;
+            written += @intCast(n);
+        }
+        if (written < data.len) return error.TlsWriteFailed;
+    }
+
+    fn read(ctx_raw: *anyopaque, buf: []u8) anyerror!usize {
+        const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+        const n = c.SSL_read(self.ssl, buf.ptr, @intCast(buf.len));
+        if (n <= 0) return 0;
+        return @intCast(n);
+    }
+} else struct {};
+
+/// Connects over TLS 1.3 (enforcing `tls_opts.request.ssrf_policy`, minimum TLS 1.3,
+/// SNI, optional CA/client certs or `LoopbackMtlsHarness`, optional SPKI SHA-256 pin,
+/// and optional `RevocationList`), wipes outbound credential headers with `secureZero`,
+/// and returns the decoded `ClientResponse`.
+pub fn requestTls13(
+    io: std.Io,
+    addr: core_io.Address,
+    tls_opts: TlsRequestOptions,
+    wire_scratch: []u8,
+    resp_buf: []u8,
+) !ClientResponse {
+    if (!build_options.enable_tls) return error.TlsCoresDisabled;
+    if (tls_opts.request.enforce_ssrf and
+        isSsrfBlockedWithPolicy(.{ .v4 = addr.ip_v4 }, tls_opts.request.ssrf_policy))
+    {
+        return error.SsrfBlocked;
+    }
+
+    const ssl_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(ssl_ctx);
+    _ = c.SSL_CTX_set_min_proto_version(ssl_ctx, c.TLS1_3_VERSION);
+    _ = c.SSL_CTX_set_options(ssl_ctx, c.SSL_OP_NO_COMPRESSION);
+
+    if (tls_opts.harness) |h| {
+        try h.configureClientSslCtx(ssl_ctx, tls_opts.present_harness_client_cert);
+    } else if (tls_opts.cacert_pem_path != null or tls_opts.cert_pem_path != null or tls_opts.key_pem_path != null) {
+        try pki.x509.loadPemFilesIntoSslCtx(
+            io,
+            ssl_ctx,
+            tls_opts.cacert_pem_path,
+            tls_opts.cert_pem_path,
+            tls_opts.key_pem_path,
+        );
+        if (tls_opts.verify_peer and tls_opts.cacert_pem_path != null) {
+            c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_PEER, null);
+        }
+    } else if (tls_opts.verify_peer) {
+        c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_PEER, null);
+    }
+
+    var stream = try core_io.os_driver.TcpStream.connect(io, addr);
+    defer stream.close(io);
+    stream.setTimeouts(tls_opts.request.read_timeout_ms, tls_opts.request.write_timeout_ms);
+
+    const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(ssl);
+    if (c.SSL_set_fd(ssl, stream.handle()) != 1) return error.SslSetFdFailed;
+    _ = c.SSL_set_tlsext_host_name(ssl, tls_opts.server_name.ptr);
+    if (c.SSL_connect(ssl) != 1) return error.TlsHandshakeFailed;
+    defer _ = c.SSL_shutdown(ssl);
+
+    if (tls_opts.expected_spki_sha256 != null or tls_opts.revocations != null) {
+        const peer_cert = c.SSL_get_peer_certificate(ssl) orelse return error.MissingPeerCertificate;
+        defer c.X509_free(peer_cert);
+        if (tls_opts.expected_spki_sha256) |pin| {
+            if (!(try pki.x509.verifySpkiPin(peer_cert, pin))) return error.SpkiPinMismatch;
+        }
+        if (tls_opts.revocations) |rev| {
+            const serial = pki.x509.extractCertSerial(peer_cert);
+            if (serial > 0 and rev.isRevoked(serial)) return error.PeerCertificateRevoked;
+        }
+    }
+
+    var tctx = TlsTransportCtx{ .ssl = ssl };
+    return executeOnTransport(.{
+        .ctx = &tctx,
+        .writeAllFn = TlsTransportCtx.writeAll,
+        .readFn = TlsTransportCtx.read,
+    }, tls_opts.request, wire_scratch, resp_buf);
+}
+
 test "SSRF filter blocks private, metadata, and IPv4-mapped IPv6 addresses" {
     try std.testing.expect(isSsrfBlocked(.{ .v4 = .{ 127, 0, 0, 1 } }));
     try std.testing.expect(isSsrfBlocked(.{ .v4 = .{ 10, 0, 0, 5 } }));
@@ -338,4 +703,97 @@ test "SsrfPolicy allows opt-in loopback or RFC 1918 while keeping metadata block
     try std.testing.expect(!isSsrfBlockedWithPolicy(.{ .v4 = .{ 192, 168, 1, 1 } }, rfc1918_only));
     try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v4 = .{ 127, 0, 0, 1 } }, rfc1918_only));
     try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v4 = .{ 169, 254, 169, 254 } }, rfc1918_only));
+}
+
+test "executeOnTransport decodes chunked responses and wipes credential wire_scratch with secureZero" {
+    const MockTransport = struct {
+        tx_captured: [512]u8 = @splat(0),
+        tx_len: usize = 0,
+        rx_data: []const u8,
+        rx_off: usize = 0,
+
+        fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+            @memcpy(self.tx_captured[0..data.len], data);
+            self.tx_len = data.len;
+        }
+
+        fn read(ctx_raw: *anyopaque, buf: []u8) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+            if (self.rx_off >= self.rx_data.len) return 0;
+            // Return 7 bytes at a time to exercise incremental head + chunked decoding.
+            const n = @min(@min(buf.len, 7), self.rx_data.len - self.rx_off);
+            @memcpy(buf[0..n], self.rx_data[self.rx_off .. self.rx_off + n]);
+            self.rx_off += n;
+            return n;
+        }
+    };
+
+    var mock = MockTransport{
+        .rx_data = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+    };
+    var wire_scratch: [512]u8 = @splat(0);
+    var resp_buf: [512]u8 = undefined;
+
+    const resp = try executeOnTransport(.{
+        .ctx = &mock,
+        .writeAllFn = MockTransport.writeAll,
+        .readFn = MockTransport.read,
+    }, .{
+        .method = .POST,
+        .path = "/v1/jobs",
+        .host = "api.example.com",
+        .headers = &.{.{ .name = "Authorization", .value = "Bearer super-secret-token" }},
+        .body = "ping",
+    }, &wire_scratch, &resp_buf);
+
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("hello world", resp.body);
+    try std.testing.expect(std.mem.indexOf(u8, mock.tx_captured[0..mock.tx_len], "Bearer super-secret-token") != null);
+    // Verify wire_scratch was wiped with secureZero after writeAllFn!
+    try std.testing.expect(std.mem.allEqual(u8, wire_scratch[0..mock.tx_len], 0));
+}
+
+test "requestHttp1 enforces SsrfPolicy before connect and completes live loopback exchange" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    var wire_scratch: [512]u8 = undefined;
+    var resp_buf: [512]u8 = undefined;
+
+    // Default SsrfPolicy blocks 127.0.0.1 before opening a socket.
+    try std.testing.expectError(error.SsrfBlocked, requestHttp1(
+        io,
+        .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 80 },
+        .{},
+        &wire_scratch,
+        &resp_buf,
+    ));
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(l: *core_io.os_driver.TcpListener, thread_io: std.Io) void {
+            var s = l.accept(thread_io) catch return;
+            defer s.close(thread_io);
+            var rx: [512]u8 = undefined;
+            _ = s.read(thread_io, &rx) catch return;
+            s.writeAll(thread_io, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nclient-ok") catch {};
+        }
+    }.run, .{ &listener, io });
+    defer srv_thread.join();
+
+    const resp = try requestHttp1(
+        io,
+        listener.bound_addr,
+        .{
+            .path = "/status",
+            .ssrf_policy = .{ .allow_loopback = true },
+        },
+        &wire_scratch,
+        &resp_buf,
+    );
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("client-ok", resp.body);
 }

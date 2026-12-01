@@ -1,6 +1,6 @@
-//! Real X.509 v3 parent-CA certificate chain builder, PEM codec & mTLS verifier backed by AWS-LC:
-//! Supports standalone self-signed leaves and Root CA -> Intermediate CA -> Leaf chains
-//! (serverAuth, clientAuth, and mutual TLS peer verification).
+//! Real X.509 v3 parent-CA certificate chain builder, PEM codec, SPKI/cert
+//! SHA-256 pinning, reusable in-process LoopbackMtlsHarness, & mTLS verifier
+//! backed by AWS-LC.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -139,6 +139,143 @@ pub fn issueLeaf(
     return .{ .pkey = pkey, .cert = cert };
 }
 
+/// Computes the SHA-256 digest over the full DER-encoded X.509 certificate.
+pub fn computeCertSha256(cert_raw: *anyopaque) ![32]u8 {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
+    var der_buf: [8192]u8 = undefined;
+    const len_i = c.i2d_X509(cert, null);
+    if (len_i <= 0 or @as(usize, @intCast(len_i)) > der_buf.len) return error.CertEncodeFailed;
+    var ptr: [*c]u8 = &der_buf;
+    const written = c.i2d_X509(cert, &ptr);
+    if (written != len_i) return error.CertEncodeFailed;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(der_buf[0..@intCast(len_i)], &digest, .{});
+    return digest;
+}
+
+/// Computes the SHA-256 digest over the DER-encoded SubjectPublicKeyInfo (SPKI) of `cert`.
+pub fn computeSpkiSha256(cert_raw: *anyopaque) ![32]u8 {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
+    const pkey = c.X509_get_pubkey(cert) orelse return error.SpkiExtractFailed;
+    defer c.EVP_PKEY_free(pkey);
+    var der_buf: [2048]u8 = undefined;
+    const len_i = c.i2d_PUBKEY(pkey, null);
+    if (len_i <= 0 or @as(usize, @intCast(len_i)) > der_buf.len) return error.SpkiEncodeFailed;
+    var ptr: [*c]u8 = &der_buf;
+    const written = c.i2d_PUBKEY(pkey, &ptr);
+    if (written != len_i) return error.SpkiEncodeFailed;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(der_buf[0..@intCast(len_i)], &digest, .{});
+    return digest;
+}
+
+/// Constant-time SPKI SHA-256 pin check against `cert`.
+pub fn verifySpkiPin(cert_raw: *anyopaque, expected_sha256: [32]u8) !bool {
+    const actual = try computeSpkiSha256(cert_raw);
+    return std.crypto.timing_safe.eql([32]u8, actual, expected_sha256);
+}
+
+/// Constant-time full-certificate SHA-256 pin check against `cert`.
+pub fn verifyCertPin(cert_raw: *anyopaque, expected_sha256: [32]u8) !bool {
+    const actual = try computeCertSha256(cert_raw);
+    return std.crypto.timing_safe.eql([32]u8, actual, expected_sha256);
+}
+
+/// Extracts the 64-bit certificate serial number from an `X509` pointer.
+pub fn extractCertSerial(cert_raw: *anyopaque) u64 {
+    if (!build_options.enable_tls) return 0;
+    const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
+    const asn1_serial = c.X509_get_serialNumber(cert) orelse return 0;
+    const val = c.ASN1_INTEGER_get(asn1_serial);
+    return if (val > 0) @intCast(val) else 0;
+}
+
+/// Reusable in-process Root -> Intermediate -> Server Leaf + Client Leaf mTLS test harness.
+/// Eliminates shelling out to `openssl` in downstream integration tests.
+pub const LoopbackMtlsHarness = struct {
+    root_ca: KeyCertPair,
+    inter_ca: KeyCertPair,
+    server_leaf: KeyCertPair,
+    client_leaf: KeyCertPair,
+    server_spki_sha256: [32]u8,
+    client_spki_sha256: [32]u8,
+
+    pub fn init(
+        server_cn: [*:0]const u8,
+        server_san: [*:0]const u8,
+        client_cn: [*:0]const u8,
+        client_san: [*:0]const u8,
+    ) !LoopbackMtlsHarness {
+        if (!build_options.enable_tls) return error.CryptoDisabled;
+        var root_ca = try generateCa("Sluice Loopback Root CA", null, 1, 86400);
+        errdefer root_ca.deinit();
+
+        var inter_ca = try generateCa("Sluice Loopback Intermediate CA", &root_ca, 2, 43200);
+        errdefer inter_ca.deinit();
+
+        var server_leaf = try issueLeaf(&inter_ca, server_cn, server_san, .server_auth, 100, 3600);
+        errdefer server_leaf.deinit();
+
+        var client_leaf = try issueLeaf(&inter_ca, client_cn, client_san, .client_auth, 200, 3600);
+        errdefer client_leaf.deinit();
+
+        return .{
+            .root_ca = root_ca,
+            .inter_ca = inter_ca,
+            .server_leaf = server_leaf,
+            .client_leaf = client_leaf,
+            .server_spki_sha256 = try computeSpkiSha256(server_leaf.cert),
+            .client_spki_sha256 = try computeSpkiSha256(client_leaf.cert),
+        };
+    }
+
+    pub fn deinit(self: *LoopbackMtlsHarness) void {
+        if (!build_options.enable_tls) return;
+        self.client_leaf.deinit();
+        self.server_leaf.deinit();
+        self.inter_ca.deinit();
+        self.root_ca.deinit();
+    }
+
+    /// Installs `[server_leaf, inter_ca]` and `root_ca` trust anchor into `ssl_ctx_raw`.
+    pub fn configureServerSslCtx(self: *const LoopbackMtlsHarness, ssl_ctx_raw: *anyopaque, require_client_cert: bool) !void {
+        if (!build_options.enable_tls) return error.CryptoDisabled;
+        const srv_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
+        if (c.SSL_CTX_use_certificate(srv_ctx, self.server_leaf.cert) != 1) return error.CertLoadFailed;
+        if (c.SSL_CTX_use_PrivateKey(srv_ctx, self.server_leaf.pkey) != 1) return error.KeyLoadFailed;
+        _ = c.X509_up_ref(self.inter_ca.cert);
+        if (c.SSL_CTX_add_extra_chain_cert(srv_ctx, self.inter_ca.cert) != 1) {
+            c.X509_free(self.inter_ca.cert);
+            return error.CertLoadFailed;
+        }
+        const store = c.SSL_CTX_get_cert_store(srv_ctx) orelse return error.StoreInitFailed;
+        _ = c.X509_STORE_add_cert(store, self.root_ca.cert);
+        if (require_client_cert) {
+            c.SSL_CTX_set_verify(srv_ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
+        }
+    }
+
+    /// Installs `root_ca` trust anchor and optional `[client_leaf, inter_ca]` into `ssl_ctx_raw`.
+    pub fn configureClientSslCtx(self: *const LoopbackMtlsHarness, ssl_ctx_raw: *anyopaque, present_client_cert: bool) !void {
+        if (!build_options.enable_tls) return error.CryptoDisabled;
+        const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
+        const store = c.SSL_CTX_get_cert_store(cli_ctx) orelse return error.StoreInitFailed;
+        _ = c.X509_STORE_add_cert(store, self.root_ca.cert);
+        c.SSL_CTX_set_verify(cli_ctx, c.SSL_VERIFY_PEER, null);
+        if (present_client_cert) {
+            if (c.SSL_CTX_use_certificate(cli_ctx, self.client_leaf.cert) != 1) return error.CertLoadFailed;
+            if (c.SSL_CTX_use_PrivateKey(cli_ctx, self.client_leaf.pkey) != 1) return error.KeyLoadFailed;
+            _ = c.X509_up_ref(self.inter_ca.cert);
+            if (c.SSL_CTX_add_extra_chain_cert(cli_ctx, self.inter_ca.cert) != 1) {
+                c.X509_free(self.inter_ca.cert);
+                return error.CertLoadFailed;
+            }
+        }
+    }
+};
+
 /// Serializes an X.509 certificate to PEM into a caller-owned buffer.
 pub fn exportCertPem(cert: *c.X509, out: []u8) ![]const u8 {
     if (!build_options.enable_tls) return error.CryptoDisabled;
@@ -260,43 +397,25 @@ test "X.509 PEM export and import round-trip" {
     try std.testing.expectEqual(@as(c_int, 1), c.X509_check_private_key(reloaded.cert, reloaded.pkey));
 }
 
-test "X.509 v3 Root -> Intermediate -> Server & Client Leaf mTLS TLS 1.3 handshake" {
+test "X.509 v3 LoopbackMtlsHarness and SPKI/cert pinning complete mutual TLS 1.3 handshake" {
     if (!build_options.enable_tls) return;
 
-    // 1. Build Root CA -> Intermediate CA -> Server Leaf & Client Leaf chains.
-    var root_ca = try generateCa("Sluice Root CA", null, 1, 86400);
-    defer root_ca.deinit();
+    var harness = try LoopbackMtlsHarness.init(
+        "localhost",
+        "DNS:localhost,IP:127.0.0.1",
+        "worker-1",
+        "URI:spiffe://myapp/worker-1",
+    );
+    defer harness.deinit();
 
-    var inter_ca = try generateCa("Sluice Intermediate CA", &root_ca, 2, 43200);
-    defer inter_ca.deinit();
-
-    var srv_leaf = try issueLeaf(&inter_ca, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 100, 3600);
-    defer srv_leaf.deinit();
-
-    var cli_leaf = try issueLeaf(&inter_ca, "worker-1", "URI:spiffe://myapp/worker-1", .client_auth, 200, 3600);
-    defer cli_leaf.deinit();
-
-    // 2. Server SSL_CTX: serves [srv_leaf, inter_ca], requires client cert chaining to root_ca.
     const srv_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
     defer c.SSL_CTX_free(srv_ctx);
-    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(srv_ctx, srv_leaf.cert));
-    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_PrivateKey(srv_ctx, srv_leaf.pkey));
-    _ = c.X509_up_ref(inter_ca.cert);
-    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_extra_chain_cert(srv_ctx, inter_ca.cert));
-    try std.testing.expectEqual(@as(c_int, 1), c.X509_STORE_add_cert(c.SSL_CTX_get_cert_store(srv_ctx), root_ca.cert));
-    c.SSL_CTX_set_verify(srv_ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
+    try harness.configureServerSslCtx(srv_ctx, true);
 
-    // 3. Client SSL_CTX: presents [cli_leaf, inter_ca], verifies server against root_ca.
     const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
     defer c.SSL_CTX_free(cli_ctx);
-    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(cli_ctx, cli_leaf.cert));
-    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_PrivateKey(cli_ctx, cli_leaf.pkey));
-    _ = c.X509_up_ref(inter_ca.cert);
-    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_extra_chain_cert(cli_ctx, inter_ca.cert));
-    try std.testing.expectEqual(@as(c_int, 1), c.X509_STORE_add_cert(c.SSL_CTX_get_cert_store(cli_ctx), root_ca.cert));
-    c.SSL_CTX_set_verify(cli_ctx, c.SSL_VERIFY_PEER, null);
+    try harness.configureClientSslCtx(cli_ctx, true);
 
-    // 4. Complete full mutual TLS 1.3 handshake over BIO pairs.
     const srv_ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
     defer c.SSL_free(srv_ssl);
     const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
@@ -327,11 +446,17 @@ test "X.509 v3 Root -> Intermediate -> Server & Client Leaf mTLS TLS 1.3 handsha
     }
     try std.testing.expect(srv_done and cli_done);
 
-    // 5. Verify both sides received and verified the peer certificate!
     const peer_on_srv = c.SSL_get_peer_certificate(srv_ssl) orelse return error.MissingPeerCert;
     defer c.X509_free(peer_on_srv);
+    const peer_on_cli = c.SSL_get_peer_certificate(cli_ssl) orelse return error.MissingPeerCert;
+    defer c.X509_free(peer_on_cli);
+
     try std.testing.expectEqual(@as(c_long, c.X509_V_OK), c.SSL_get_verify_result(srv_ssl));
     try std.testing.expectEqual(@as(c_long, c.X509_V_OK), c.SSL_get_verify_result(cli_ssl));
+    try std.testing.expect(try verifySpkiPin(peer_on_srv, harness.client_spki_sha256));
+    try std.testing.expect(try verifySpkiPin(peer_on_cli, harness.server_spki_sha256));
+    try std.testing.expect(!(try verifySpkiPin(peer_on_cli, harness.client_spki_sha256)));
+    try std.testing.expectEqual(@as(u64, 200), extractCertSerial(peer_on_srv));
 }
 
 /// Generates a fresh ECDSA P-256 keypair and DER-encoded PKCS#10 CSR (RFC 2986) for `cn`.
