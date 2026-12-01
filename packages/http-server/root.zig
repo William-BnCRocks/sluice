@@ -323,11 +323,13 @@ pub fn Server(comptime config: ServerConfig) type {
                 if (!custom_healthz and parsed.method == .GET and std.mem.eql(u8, clean_path, "/healthz")) {
                     return .{ .status = 200, .body = .{ .slice = "ok" } };
                 }
-                if (!custom_readyz and parsed.method == .GET and std.mem.eql(u8, clean_path, "/readyz")) {
+                if (parsed.method == .GET and std.mem.eql(u8, clean_path, "/readyz")) {
                     if (self.draining.load(.acquire)) {
                         return .{ .status = 503, .body = .{ .slice = "draining" }, .retry_after_sec = 5 };
                     }
-                    return .{ .status = 200, .body = .{ .slice = "ready" } };
+                    if (!custom_readyz) {
+                        return .{ .status = 200, .body = .{ .slice = "ready" } };
+                    }
                 }
             }
 

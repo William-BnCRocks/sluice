@@ -266,6 +266,7 @@ fn isLabelIdentContinue(c: u8) bool {
 /// whitespace around `,` and `=`, and valid `\\`, `\"`, `\n` escapes inside quoted values).
 fn isCleanMetricLabels(labels: []const u8) bool {
     if (labels.len == 0 or labels.len > 256) return false;
+    if (!std.unicode.utf8ValidateSlice(labels)) return false;
     for (labels) |c| {
         if (c == '\r' or c == '\n' or c == 0) return false;
     }

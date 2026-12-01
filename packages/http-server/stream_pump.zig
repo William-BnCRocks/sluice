@@ -642,6 +642,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.next_conn_id = 1;
             self.active_conns = 0;
             self.accept_enabled = true;
+            self.draining = false;
             self.ev_head = 0;
             self.ev_count = 0;
             self.events_dropped = 0;
