@@ -347,6 +347,13 @@ pub const RequestOptions = struct {
     enforce_ssrf: bool = true,
     read_timeout_ms: u32 = 5_000,
     write_timeout_ms: u32 = 5_000,
+    /// Overall wall-clock deadline in milliseconds across HTTP/1.1 or TLS 1.3 response head and body reads
+    /// (`0` falls back to `read_timeout_ms`; `0` for both disables the wall-clock deadline).
+    total_timeout_ms: u32 = 0,
+    /// Maximum number of `transport.readFn` calls allowed across a single response head or body phase
+    /// (`0` disables the read-call cap; defaults to `4096` to bound single-byte drip loops — raise or
+    /// disable when increasing `max_body_bytes` into multi-megabyte transfers).
+    max_read_calls: u32 = 4096,
     max_body_bytes: u32 = 48 * 1024,
     keep_alive: bool = false,
 };
@@ -410,6 +417,7 @@ pub fn readResponseHeadOnTransport(
     const interim_responses_max: u32 = 8;
     var interim_count: u32 = 0;
     var interim_bytes_total: usize = 0;
+    var read_calls: u32 = 0;
     var total: usize = 0;
     while (true) {
         while (total > 0) {
@@ -441,6 +449,8 @@ pub fn readResponseHeadOnTransport(
         }
 
         if (total >= head_buf.len or total >= http_wire.header_bytes_max) return error.HeadersTooLarge;
+        if (opts.max_read_calls > 0 and read_calls >= opts.max_read_calls) return error.ReadTimeout;
+        read_calls += 1;
         const n = try transport.readFn(transport.ctx, head_buf[total..]);
         if (n == 0) break;
         total += n;
@@ -492,7 +502,10 @@ pub fn executeOnTransport(
             if (decoded_len > opts.max_body_bytes) return error.PayloadTooLarge;
         }
 
+        var chunk_reads: u32 = 0;
         while (!dec.isDone()) {
+            if (opts.max_read_calls > 0 and chunk_reads >= opts.max_read_calls) return error.ReadTimeout;
+            chunk_reads += 1;
             const n = try transport.readFn(transport.ctx, &raw_chunk_scratch);
             if (n == 0) return error.Incomplete;
             var fed: usize = 0;
@@ -516,7 +529,10 @@ pub fn executeOnTransport(
             return error.PayloadTooLarge;
         }
         const target_total = body_offset + @as(usize, @intCast(cl));
+        var cl_reads: u32 = 0;
         while (total < target_total) {
+            if (opts.max_read_calls > 0 and cl_reads >= opts.max_read_calls) return error.ReadTimeout;
+            cl_reads += 1;
             const n = try transport.readFn(transport.ctx, resp_buf[total..target_total]);
             if (n == 0) return error.Incomplete;
             total += n;
@@ -530,7 +546,10 @@ pub fn executeOnTransport(
 
     // Read until EOF when neither Content-Length nor chunked is present.
     if (total - body_offset > opts.max_body_bytes) return error.PayloadTooLarge;
+    var eof_reads: u32 = 0;
     while (true) {
+        if (opts.max_read_calls > 0 and eof_reads >= opts.max_read_calls) return error.ReadTimeout;
+        eof_reads += 1;
         const body_len = total - body_offset;
         if (body_len >= opts.max_body_bytes or total >= resp_buf.len) {
             var probe: [1]u8 = undefined;
@@ -550,9 +569,34 @@ pub fn executeOnTransport(
     };
 }
 
+fn computeReadDeadlineNs(io: std.Io, opts: RequestOptions) ?i96 {
+    const total_ms: u32 = if (opts.total_timeout_ms > 0) opts.total_timeout_ms else opts.read_timeout_ms;
+    if (total_ms == 0) return null;
+    const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    return now_ns + (@as(i96, total_ms) * std.time.ns_per_ms);
+}
+
+fn armRemainingReadTimeout(
+    io: std.Io,
+    stream: *const core_io.os_driver.TcpStream,
+    per_read_ms: u32,
+    deadline_ns: ?i96,
+) error{ReadTimeout}!void {
+    if (deadline_ns) |dl| {
+        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        if (now_ns >= dl) return error.ReadTimeout;
+        const rem_ms_i96 = @max(@as(i96, 1), @divTrunc(dl - now_ns, std.time.ns_per_ms));
+        const rem_ms: u32 = @intCast(@min(@as(i96, std.math.maxInt(u32)), rem_ms_i96));
+        const eff_ms: u32 = if (per_read_ms > 0) @min(per_read_ms, rem_ms) else rem_ms;
+        stream.setTimeouts(eff_ms, 0);
+    }
+}
+
 const TcpTransportCtx = struct {
     io: std.Io,
     stream: *core_io.os_driver.TcpStream,
+    per_read_ms: u32 = 0,
+    deadline_ns: ?i96 = null,
 
     fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
         const self: *TcpTransportCtx = @ptrCast(@alignCast(ctx_raw));
@@ -561,7 +605,18 @@ const TcpTransportCtx = struct {
 
     fn read(ctx_raw: *anyopaque, buf: []u8) anyerror!usize {
         const self: *TcpTransportCtx = @ptrCast(@alignCast(ctx_raw));
-        return try self.stream.read(self.io, buf);
+        try armRemainingReadTimeout(self.io, self.stream, self.per_read_ms, self.deadline_ns);
+        const n = self.stream.read(self.io, buf) catch |err| {
+            if (err == error.WouldBlock) return error.ReadTimeout;
+            if (self.deadline_ns) |dl| {
+                if (std.Io.Clock.awake.now(self.io).nanoseconds >= dl) return error.ReadTimeout;
+            }
+            return err;
+        };
+        if (self.deadline_ns) |dl| {
+            if (std.Io.Clock.awake.now(self.io).nanoseconds > dl) return error.ReadTimeout;
+        }
+        return n;
     }
 };
 
@@ -574,7 +629,13 @@ pub fn readResponseHead(
     wire_scratch: []u8,
     head_buf: []u8,
 ) !ResponseHead {
-    var tctx = TcpTransportCtx{ .io = io, .stream = stream };
+    defer stream.setTimeouts(opts.read_timeout_ms, opts.write_timeout_ms);
+    var tctx = TcpTransportCtx{
+        .io = io,
+        .stream = stream,
+        .per_read_ms = opts.read_timeout_ms,
+        .deadline_ns = computeReadDeadlineNs(io, opts),
+    };
     return readResponseHeadOnTransport(.{
         .ctx = &tctx,
         .writeAllFn = TcpTransportCtx.writeAll,
@@ -598,7 +659,12 @@ pub fn requestHttp1(
     defer stream.close(io);
     stream.setTimeouts(opts.read_timeout_ms, opts.write_timeout_ms);
 
-    var tctx = TcpTransportCtx{ .io = io, .stream = &stream };
+    var tctx = TcpTransportCtx{
+        .io = io,
+        .stream = &stream,
+        .per_read_ms = opts.read_timeout_ms,
+        .deadline_ns = computeReadDeadlineNs(io, opts),
+    };
     return executeOnTransport(.{
         .ctx = &tctx,
         .writeAllFn = TcpTransportCtx.writeAll,
@@ -607,7 +673,11 @@ pub fn requestHttp1(
 }
 
 const TlsTransportCtx = if (build_options.enable_tls) struct {
+    io: std.Io,
+    stream: *const core_io.os_driver.TcpStream,
     ssl: *c.SSL,
+    per_read_ms: u32 = 0,
+    deadline_ns: ?i96 = null,
 
     fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
@@ -622,11 +692,25 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
 
     fn read(ctx_raw: *anyopaque, buf: []u8) anyerror!usize {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+        try armRemainingReadTimeout(self.io, self.stream, self.per_read_ms, self.deadline_ns);
         const n = c.SSL_read(self.ssl, buf.ptr, @intCast(buf.len));
         if (n <= 0) {
             const ssl_err = c.SSL_get_error(self.ssl, n);
             if (ssl_err == c.SSL_ERROR_ZERO_RETURN) return 0;
+            if (ssl_err == c.SSL_ERROR_WANT_READ) return error.ReadTimeout;
+            if (comptime builtin.os.tag != .windows) {
+                if (ssl_err == c.SSL_ERROR_SYSCALL) {
+                    const err_no = std.c._errno().*;
+                    if (err_no == @backingInt(std.posix.E.AGAIN)) return error.ReadTimeout;
+                }
+            }
+            if (self.deadline_ns) |dl| {
+                if (std.Io.Clock.awake.now(self.io).nanoseconds >= dl) return error.ReadTimeout;
+            }
             return error.TlsReadFailed;
+        }
+        if (self.deadline_ns) |dl| {
+            if (std.Io.Clock.awake.now(self.io).nanoseconds > dl) return error.ReadTimeout;
         }
         return @intCast(n);
     }
@@ -727,7 +811,13 @@ pub fn requestTls13(
         }
     }
 
-    var tctx = TlsTransportCtx{ .ssl = ssl };
+    var tctx = TlsTransportCtx{
+        .io = io,
+        .stream = &stream,
+        .ssl = ssl,
+        .per_read_ms = tls_opts.request.read_timeout_ms,
+        .deadline_ns = computeReadDeadlineNs(io, tls_opts.request),
+    };
     return executeOnTransport(.{
         .ctx = &tctx,
         .writeAllFn = TlsTransportCtx.writeAll,
@@ -929,5 +1019,103 @@ test "requestHttp1 enforces SsrfPolicy before connect and completes live loopbac
             &wire_scratch,
             &resp_buf,
         ));
+    }
+}
+
+test "client readResponseHeadOnTransport and requestHttp1 enforce overall read deadline against single-byte drip peers" {
+    const DripCtx = struct {
+        pos: usize = 0,
+        payload: []const u8 = "HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n0123456789abcdef",
+        fn writeAll(_: *anyopaque, _: []const u8) anyerror!void {}
+        fn readOneByte(ctx_raw: *anyopaque, out: []u8) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+            if (self.pos >= self.payload.len) return 0;
+            out[0] = self.payload[self.pos];
+            self.pos += 1;
+            return 1;
+        }
+    };
+
+    var drip = DripCtx{};
+    var wire_scratch: [512]u8 = undefined;
+    var resp_buf: [512]u8 = undefined;
+
+    // 1. In-memory drip peer exceeding max_read_calls during header read fails with error.ReadTimeout.
+    try std.testing.expectError(
+        error.ReadTimeout,
+        executeOnTransport(
+            .{ .ctx = &drip, .writeAllFn = DripCtx.writeAll, .readFn = DripCtx.readOneByte },
+            .{ .max_read_calls = 10 },
+            &wire_scratch,
+            &resp_buf,
+        ),
+    );
+
+    // 2. In-memory drip peer succeeding on header (1 call) but exceeding max_read_calls = 4 during body read fails with error.ReadTimeout.
+    const BodyDripCtx = struct {
+        calls: u32 = 0,
+        fn writeAll(_: *anyopaque, _: []const u8) anyerror!void {}
+        fn read(ctx_raw: *anyopaque, out: []u8) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+            self.calls += 1;
+            if (self.calls == 1) {
+                const head = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+                @memcpy(out[0..head.len], head);
+                return head.len;
+            }
+            out[0] = 'x';
+            return 1;
+        }
+    };
+    var body_drip = BodyDripCtx{};
+    try std.testing.expectError(
+        error.ReadTimeout,
+        executeOnTransport(
+            .{ .ctx = &body_drip, .writeAllFn = BodyDripCtx.writeAll, .readFn = BodyDripCtx.read },
+            .{ .max_read_calls = 4 },
+            &wire_scratch,
+            &resp_buf,
+        ),
+    );
+
+    // 3. Live loopback socket: peer drips chunks spaced 30 ms apart with per-read timeout 120 ms
+    // and overall total_timeout_ms = 55 ms; requestHttp1 must abort with error.ReadTimeout
+    // rather than hanging across arbitrary reads.
+    if (comptime builtin.os.tag != .windows) {
+        const io = std.testing.io;
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener.close(io);
+
+        const ServerArgs = struct {
+            io: std.Io,
+            listener: *core_io.os_driver.TcpListener,
+        };
+        const srv = try std.Thread.spawn(.{}, struct {
+            fn run(args: ServerArgs) void {
+                var peer = args.listener.accept(args.io) catch return;
+                defer peer.close(args.io);
+                var req_tmp: [256]u8 = undefined;
+                _ = peer.read(args.io, &req_tmp) catch return;
+                peer.writeAll(args.io, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n") catch return;
+                for (0..4) |_| {
+                    args.io.sleep(std.Io.Duration.fromMilliseconds(30), .awake) catch return;
+                    peer.writeAll(args.io, "a") catch return;
+                }
+            }
+        }.run, .{ServerArgs{ .io = io, .listener = &listener }});
+        defer srv.join();
+
+        const res = requestHttp1(
+            io,
+            listener.bound_addr,
+            .{
+                .read_timeout_ms = 120,
+                .total_timeout_ms = 55,
+                .enforce_ssrf = false,
+            },
+            &wire_scratch,
+            &resp_buf,
+        );
+        try std.testing.expectError(error.ReadTimeout, res);
     }
 }
