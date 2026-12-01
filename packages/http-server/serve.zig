@@ -1,10 +1,4 @@
-//! serve: Reusable bounded HTTP/1.1 wire formatter and live TCP / TLS 1.3
-//! listener runners for downstream `sluice.Server(...)` applications. Zero
-//! heap allocation on the request dispatch path, with socket timeouts, body
-//! caps (including caller-supplied `>64 KiB` buffers), `BodySource.stream`
-//! chunked transfer encoding & `BodySource.file_region`, header CRLF validation,
-//! TLS 1.3 minimum enforcement, non-blocking accept readiness handling, and
-//! `secureZero` wiping of per-request scratch RAM.
+//! serve: Reusable HTTP/1.1 and direct-TLS 1.3 listener runners with bounded body/header caps and graceful drain.
 
 const std = @import("std");
 const builtin = @import("builtin");

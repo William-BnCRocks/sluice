@@ -11,6 +11,8 @@ const telemetry = @import("telemetry");
 
 pub const admin_api = @import("admin_api.zig");
 pub const proxy = @import("proxy.zig");
+pub const snapshot = @import("snapshot.zig");
+pub const conn_pipeline = @import("conn_pipeline.zig");
 pub const serve = @import("serve.zig");
 pub const ServeConfig = serve.ServeConfig;
 pub const TlsServeConfig = serve.TlsServeConfig;
@@ -593,4 +595,7 @@ test {
 
 test {
     _ = proxy;
+    _ = snapshot;
+    _ = conn_pipeline;
+    _ = tls_filter;
 }

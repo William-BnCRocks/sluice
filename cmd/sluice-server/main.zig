@@ -1,16 +1,4 @@
-//! sluice-server: Multi-worker single-binary direct-TLS 1.3 HTTP/1.1 (keep-alive)
-//! + HTTP/2 (multi-stream persistent sessions) + AppServer-routed UDP QUIC/HTTP/3
-//! + RFC 6455 WebSocket + SSE + WebRTC WHIP/WHEP (`201 Created`) + TURN REST
-//! HMAC-SHA1 ephemeral credentials + live UDP RFC 8489 STUN media responder
-//! + Zero-allocation streaming `multipart/form-data` upload (`POST /upload`)
-//! + ACME HTTP-01 challenge responder & ARI/lifetime renewal + atomic
-//! `HostTlsPolicy` hot-swap (`/admin/acme/*`) + Cluster coordination
-//! (`/admin/cluster/*` STEK 3-slot ring, ACME lease & monotonic mTLS revocation
-//! delta sync) + Kernel UDP offload & QUIC-LB CID / `SO_REUSEPORT` BPF diagnostics
-//! (`/admin/io/offload`) + Static Files (ETag/304, Range/206, traversal guard)
-//! + `Accept-Encoding` (`zstd`/`br`/`gzip`) negotiation + CORS/CSRF + Rate Limiting
-//! + PROXY protocol v2 + LISTEN_FDS socket activation + Admin plane + OTLP/HTTP
-//! JSON span export (`/admin/spans`) + PEM persistence + mTLS.
+//! sluice-server: Multi-worker direct-TLS 1.3 HTTP/1.1, HTTP/2, HTTP/3, WebSocket/SSE, and reverse-proxy server.
 
 const std = @import("std");
 const builtin = @import("builtin");

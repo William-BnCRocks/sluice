@@ -1,0 +1,540 @@
+//! conn_pipeline: Pure sans-IO connection state machine (`ConnPipeline`) and bounded 16 KiB backpressured `ByteRing` splice.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const core_io = @import("core_io");
+const snapshot = @import("snapshot.zig");
+
+pub const ring_capacity_default: usize = 16 * 1024;
+pub const peek_buf_bytes: usize = 2048;
+
+/// Fixed-capacity power-of-two byte ring buffer with zero heap allocation
+/// and 75% high-water-mark backpressure signaling.
+pub fn ByteRing(comptime capacity: usize) type {
+    comptime {
+        assert(capacity > 0);
+        assert(std.math.isPowerOfTwo(capacity));
+    }
+
+    return struct {
+        const Self = @This();
+        const mask: usize = capacity - 1;
+        pub const high_water_bytes: usize = (capacity * 3) / 4;
+
+        buf: [capacity]u8 = @splat(0),
+        head: usize = 0,
+        len: usize = 0,
+
+        pub fn clear(self: *Self) void {
+            std.crypto.secureZero(u8, &self.buf);
+            self.head = 0;
+            self.len = 0;
+        }
+
+        pub fn availableRead(self: *const Self) usize {
+            return self.len;
+        }
+
+        pub fn availableWrite(self: *const Self) usize {
+            return capacity - self.len;
+        }
+
+        pub fn isBackpressured(self: *const Self) bool {
+            return self.len >= high_water_bytes;
+        }
+
+        pub fn write(self: *Self, src: []const u8) usize {
+            const avail = self.availableWrite();
+            const n = @min(avail, src.len);
+            if (n == 0) return 0;
+
+            const tail = (self.head + self.len) & mask;
+            const first = @min(n, capacity - tail);
+            @memcpy(self.buf[tail .. tail + first], src[0..first]);
+            if (n > first) {
+                @memcpy(self.buf[0 .. n - first], src[first..n]);
+            }
+            self.len += n;
+            return n;
+        }
+
+        pub fn read(self: *Self, dst: []u8) usize {
+            const n = @min(self.len, dst.len);
+            if (n == 0) return 0;
+
+            const first = @min(n, capacity - self.head);
+            @memcpy(dst[0..first], self.buf[self.head .. self.head + first]);
+            if (n > first) {
+                @memcpy(dst[first..n], self.buf[0 .. n - first]);
+            }
+            self.head = (self.head + n) & mask;
+            self.len -= n;
+            return n;
+        }
+    };
+}
+
+pub const SniPeekResult = union(enum) {
+    incomplete,
+    found: []const u8,
+    no_sni,
+    invalid,
+};
+
+/// Pure-Zig zero-allocation TLS ClientHello SNI extension parser (RFC 6066 / 8446).
+/// Peeks the `server_name` (`host_name`, type `0x00`) without consuming the record.
+pub fn parseClientHelloSni(raw: []const u8) SniPeekResult {
+    // TLS record header: type(1) + version(2) + length(2) = 5 bytes.
+    if (raw.len < 5) return .incomplete;
+    if (raw[0] != 0x16) return .invalid; // Handshake record
+    if (raw[1] != 0x03) return .invalid; // TLS 1.x record major version
+    const rec_len: usize = std.mem.readInt(u16, raw[3..5], .big);
+    if (rec_len < 4 or rec_len > 16384) return .invalid;
+    if (raw.len < 5 + rec_len) return .incomplete;
+
+    const hs = raw[5 .. 5 + rec_len];
+    if (hs[0] != 0x01) return .invalid; // ClientHello
+    const hs_len: usize = (@as(usize, hs[1]) << 16) | (@as(usize, hs[2]) << 8) | @as(usize, hs[3]);
+    if (4 + hs_len > hs.len) return .incomplete;
+
+    var pos: usize = 4;
+    const end: usize = 4 + hs_len;
+
+    // client_version(2) + random(32)
+    if (pos + 34 > end) return .invalid;
+    pos += 34;
+
+    // session_id
+    if (pos + 1 > end) return .invalid;
+    const sid_len: usize = hs[pos];
+    pos += 1;
+    if (pos + sid_len > end) return .invalid;
+    pos += sid_len;
+
+    // cipher_suites
+    if (pos + 2 > end) return .invalid;
+    const cs_len: usize = std.mem.readInt(u16, hs[pos..][0..2], .big);
+    pos += 2;
+    if (cs_len == 0 or (cs_len & 1) != 0 or pos + cs_len > end) return .invalid;
+    pos += cs_len;
+
+    // compression_methods
+    if (pos + 1 > end) return .invalid;
+    const comp_len: usize = hs[pos];
+    pos += 1;
+    if (comp_len == 0 or pos + comp_len > end) return .invalid;
+    pos += comp_len;
+
+    // extensions (optional)
+    if (pos == end) return .no_sni;
+    if (pos + 2 > end) return .invalid;
+    const ext_total: usize = std.mem.readInt(u16, hs[pos..][0..2], .big);
+    pos += 2;
+    if (pos + ext_total > end) return .invalid;
+    const ext_end = pos + ext_total;
+
+    while (pos + 4 <= ext_end) {
+        const ext_type: u16 = std.mem.readInt(u16, hs[pos..][0..2], .big);
+        const ext_len: usize = std.mem.readInt(u16, hs[pos + 2 ..][0..2], .big);
+        pos += 4;
+        if (pos + ext_len > ext_end) return .invalid;
+
+        if (ext_type == 0x0000) {
+            // server_name list: list_len(2) + (name_type(1) + name_len(2) + name)*
+            if (ext_len < 2) return .invalid;
+            const list_len: usize = std.mem.readInt(u16, hs[pos..][0..2], .big);
+            if (2 + list_len > ext_len) return .invalid;
+            var p: usize = pos + 2;
+            const list_end = p + list_len;
+            while (p + 3 <= list_end) {
+                const name_type = hs[p];
+                const name_len: usize = std.mem.readInt(u16, hs[p + 1 ..][0..2], .big);
+                p += 3;
+                if (p + name_len > list_end) return .invalid;
+                if (name_type == 0x00 and name_len > 0 and name_len <= snapshot.host_bytes_max) {
+                    return .{ .found = hs[p .. p + name_len] };
+                }
+                p += name_len;
+            }
+            return .no_sni;
+        }
+        pos += ext_len;
+    }
+    return .no_sni;
+}
+
+pub const Stage = enum(u8) {
+    proxy_v2_peek,
+    sni_peek,
+    l4_splice,
+    tls_ready,
+    closed,
+};
+
+pub const CloseCause = enum(u8) {
+    none,
+    invalid_proxy_v2,
+    unknown_sni,
+    invalid_client_hello,
+    peek_overflow,
+    peer_eof,
+    app_closed,
+};
+
+/// Pure sans-IO connection pipeline state machine pinning an `IngressSnapshot`
+/// generation for its lifetime and multiplexing PROXY v2, SNI peek, and
+/// bounded-memory full-duplex byte splicing.
+pub const ConnPipeline = struct {
+    handle: ?snapshot.SnapshotHandle = null,
+    stage: Stage = .closed,
+    close_cause: CloseCause = .none,
+    client_endpoint: core_io.proxy_v2.Endpoint = .unspec,
+    matched_route: ?*const snapshot.IngressRoute = null,
+
+    peek_buf: [peek_buf_bytes]u8 = @splat(0),
+    peek_len: usize = 0,
+
+    sni_buf: [snapshot.host_bytes_max]u8 = @splat(0),
+    sni_len: u16 = 0,
+
+    d2u: ByteRing(ring_capacity_default) = .{},
+    u2d: ByteRing(ring_capacity_default) = .{},
+
+    pub fn init(
+        store: *snapshot.SnapshotStore,
+        initial_endpoint: core_io.proxy_v2.Endpoint,
+    ) ConnPipeline {
+        const h = store.acquire();
+        const start_stage: Stage = if (h.snapshot.proxy_v2_mode == .off) .sni_peek else .proxy_v2_peek;
+        return .{
+            .handle = h,
+            .stage = start_stage,
+            .client_endpoint = initial_endpoint,
+        };
+    }
+
+    pub fn deinit(self: *ConnPipeline, store: *snapshot.SnapshotStore) void {
+        if (self.handle) |h| {
+            store.release(h);
+            self.handle = null;
+        }
+        std.crypto.secureZero(u8, &self.peek_buf);
+        self.d2u.clear();
+        self.u2d.clear();
+        self.stage = .closed;
+    }
+
+    pub fn sniHost(self: *const ConnPipeline) []const u8 {
+        return self.sni_buf[0..self.sni_len];
+    }
+
+    pub fn pauseDownstreamRead(self: *const ConnPipeline) bool {
+        return self.stage == .l4_splice and self.d2u.isBackpressured();
+    }
+
+    pub fn pauseUpstreamRead(self: *const ConnPipeline) bool {
+        return self.stage == .l4_splice and self.u2d.isBackpressured();
+    }
+
+    /// Feeds raw bytes received from the downstream client socket.
+    /// Returns the number of bytes accepted (callers respect backpressure when `< raw.len`).
+    pub fn feedDownstream(self: *ConnPipeline, raw: []const u8) usize {
+        if (self.stage == .closed or raw.len == 0) return 0;
+
+        if (self.stage == .l4_splice) {
+            return self.d2u.write(raw);
+        }
+
+        const avail = self.peek_buf.len - self.peek_len;
+        if (avail == 0) {
+            self.closeWith(.peek_overflow);
+            return 0;
+        }
+        const take = @min(avail, raw.len);
+        @memcpy(self.peek_buf[self.peek_len .. self.peek_len + take], raw[0..take]);
+        self.peek_len += take;
+
+        self.advancePreStages();
+        return take;
+    }
+
+    /// Feeds raw bytes received from the upstream backend socket.
+    pub fn feedUpstream(self: *ConnPipeline, raw: []const u8) usize {
+        if (self.stage != .l4_splice or raw.len == 0) return 0;
+        return self.u2d.write(raw);
+    }
+
+    /// Drains bytes queued for the upstream backend socket.
+    pub fn drainToUpstream(self: *ConnPipeline, out: []u8) usize {
+        return self.d2u.read(out);
+    }
+
+    /// Drains bytes queued for the downstream client socket.
+    pub fn drainToDownstream(self: *ConnPipeline, out: []u8) usize {
+        return self.u2d.read(out);
+    }
+
+    fn closeWith(self: *ConnPipeline, cause: CloseCause) void {
+        self.stage = .closed;
+        self.close_cause = cause;
+    }
+
+    fn consumePeekPrefix(self: *ConnPipeline, n: usize) void {
+        assert(n <= self.peek_len);
+        const rem = self.peek_len - n;
+        if (rem > 0) {
+            std.mem.copyForwards(u8, self.peek_buf[0..rem], self.peek_buf[n..self.peek_len]);
+        }
+        self.peek_len = rem;
+    }
+
+    fn advancePreStages(self: *ConnPipeline) void {
+        const h = self.handle orelse {
+            self.closeWith(.app_closed);
+            return;
+        };
+
+        if (self.stage == .proxy_v2_peek) {
+            const slice = self.peek_buf[0..self.peek_len];
+            // In optional mode, if the first bytes cannot match the 12-byte PROXY v2 signature,
+            // bypass directly to SNI peek without consuming any bytes.
+            if (h.snapshot.proxy_v2_mode == .optional) {
+                const cmp_len = @min(slice.len, core_io.proxy_v2.signature.len);
+                if (!std.mem.eql(u8, slice[0..cmp_len], core_io.proxy_v2.signature[0..cmp_len])) {
+                    self.stage = .sni_peek;
+                }
+            }
+            if (self.stage == .proxy_v2_peek) {
+                const hdr = core_io.proxy_v2.parse(slice) catch |err| switch (err) {
+                    error.Incomplete => return,
+                    else => {
+                        self.closeWith(.invalid_proxy_v2);
+                        return;
+                    },
+                };
+                if (hdr.command == .proxy and hdr.endpoint != .unspec) {
+                    self.client_endpoint = hdr.endpoint;
+                }
+                self.consumePeekPrefix(hdr.consumed_bytes);
+                self.stage = .sni_peek;
+            }
+        }
+
+        if (self.stage == .sni_peek) {
+            const slice = self.peek_buf[0..self.peek_len];
+            switch (parseClientHelloSni(slice)) {
+                .incomplete => return,
+                .invalid => {
+                    self.closeWith(.invalid_client_hello);
+                    return;
+                },
+                .no_sni => {
+                    self.closeWith(.unknown_sni);
+                    return;
+                },
+                .found => |host| {
+                    @memcpy(self.sni_buf[0..host.len], host);
+                    self.sni_len = @intCast(host.len);
+                    const route = h.snapshot.matchSni(host) orelse {
+                        self.closeWith(.unknown_sni);
+                        return;
+                    };
+                    self.matched_route = route;
+                    if (route.l4_passthrough) {
+                        if (route.proxy_v2_write) {
+                            var pv2_buf: [core_io.proxy_v2.inet6_header_bytes]u8 = undefined;
+                            const pv2 = core_io.proxy_v2.encode(.proxy, .stream, self.client_endpoint, &pv2_buf) catch {
+                                self.closeWith(.invalid_proxy_v2);
+                                return;
+                            };
+                            _ = self.d2u.write(pv2);
+                        }
+                        // Forward the intact ClientHello (and any buffered bytes) to upstream.
+                        const pushed = self.d2u.write(self.peek_buf[0..self.peek_len]);
+                        assert(pushed == self.peek_len);
+                        self.peek_len = 0;
+                        self.stage = .l4_splice;
+                    } else {
+                        self.stage = .tls_ready;
+                    }
+                },
+            }
+        }
+    }
+};
+
+fn buildTestClientHello(sni: []const u8, out: []u8) []const u8 {
+    // Construct a minimal valid TLS 1.3 ClientHello record containing the SNI extension.
+    var hs: [512]u8 = @splat(0);
+    var p: usize = 4; // reserve 4-byte TLS Handshake header
+    // legacy_version = TLS 1.2 (0x0303)
+    hs[p] = 0x03;
+    hs[p + 1] = 0x03;
+    p += 2;
+    // random (32 bytes)
+    p += 32;
+    // session_id_len = 0
+    hs[p] = 0;
+    p += 1;
+    // cipher_suites (2 bytes len + 1 suite = TLS_AES_128_GCM_SHA256)
+    std.mem.writeInt(u16, hs[p..][0..2], 2, .big);
+    p += 2;
+    hs[p] = 0x13;
+    hs[p + 1] = 0x01;
+    p += 2;
+    // compression_methods (1 byte len + null)
+    hs[p] = 1;
+    hs[p + 1] = 0;
+    p += 2;
+    // extensions: SNI (0x0000)
+    const sni_ext_len: u16 = @intCast(2 + 1 + 2 + sni.len);
+    const total_ext_len: u16 = 4 + sni_ext_len;
+    std.mem.writeInt(u16, hs[p..][0..2], total_ext_len, .big);
+    p += 2;
+    std.mem.writeInt(u16, hs[p..][0..2], 0x0000, .big);
+    std.mem.writeInt(u16, hs[p + 2 ..][0..2], sni_ext_len, .big);
+    p += 4;
+    std.mem.writeInt(u16, hs[p..][0..2], @intCast(1 + 2 + sni.len), .big);
+    p += 2;
+    hs[p] = 0x00; // host_name
+    p += 1;
+    std.mem.writeInt(u16, hs[p..][0..2], @intCast(sni.len), .big);
+    p += 2;
+    @memcpy(hs[p .. p + sni.len], sni);
+    p += sni.len;
+
+    const hs_body_len = p - 4;
+    hs[0] = 0x01; // ClientHello
+    hs[1] = @intCast((hs_body_len >> 16) & 0xFF);
+    hs[2] = @intCast((hs_body_len >> 8) & 0xFF);
+    hs[3] = @intCast(hs_body_len & 0xFF);
+
+    out[0] = 0x16;
+    out[1] = 0x03;
+    out[2] = 0x01;
+    std.mem.writeInt(u16, out[3..5], @intCast(p), .big);
+    @memcpy(out[5 .. 5 + p], hs[0..p]);
+    return out[0 .. 5 + p];
+}
+
+test "ConnPipeline parses PROXY v2 + ClientHello SNI, writes upstream PROXY v2, and rejects v1 or unknown SNI" {
+    const alloc = std.testing.allocator;
+    const store = try alloc.create(snapshot.SnapshotStore);
+    defer alloc.destroy(store);
+    store.initInPlace();
+
+    const specs = [_]snapshot.RouteSpec{
+        .{
+            .host = "app.example.com",
+            .upstream_host = "127.0.0.1",
+            .upstream_port = 10443,
+            .l4_passthrough = true,
+            .proxy_v2_write = true,
+        },
+    };
+    try std.testing.expectEqual(@as(u64, 1), store.apply(&specs, .required, .overwrite_and_strip).applied);
+
+    // 1. Valid PROXY v2 + ClientHello for app.example.com -> L4 splice with PROXY v2 header prepended.
+    var pipe = ConnPipeline.init(store, .unspec);
+    defer pipe.deinit(store);
+
+    var pv2_in: [core_io.proxy_v2.inet4_header_bytes]u8 = undefined;
+    const pv2_wire = try core_io.proxy_v2.encode(.proxy, .stream, .{
+        .inet4 = .{ .src_ip = .{ 198, 51, 100, 42 }, .dst_ip = .{ 10, 0, 0, 1 }, .src_port = 51234, .dst_port = 443 },
+    }, &pv2_in);
+    var ch_buf: [512]u8 = undefined;
+    const ch_wire = buildTestClientHello("app.example.com", &ch_buf);
+
+    // Feed incrementally across split segments.
+    _ = pipe.feedDownstream(pv2_wire[0..10]);
+    try std.testing.expectEqual(Stage.proxy_v2_peek, pipe.stage);
+    _ = pipe.feedDownstream(pv2_wire[10..]);
+    try std.testing.expectEqual(Stage.sni_peek, pipe.stage);
+    _ = pipe.feedDownstream(ch_wire);
+    try std.testing.expectEqual(Stage.l4_splice, pipe.stage);
+    try std.testing.expectEqualStrings("app.example.com", pipe.sniHost());
+    try std.testing.expectEqual(@as(u16, 10443), pipe.matched_route.?.upstream_port);
+
+    // Verify upstream receives PROXY v2 header carrying 198.51.100.42 followed by intact ClientHello.
+    var up_out: [1024]u8 = undefined;
+    const up_n = pipe.drainToUpstream(&up_out);
+    const up_pv2 = try core_io.proxy_v2.parse(up_out[0..up_n]);
+    try std.testing.expectEqualSlices(u8, &.{ 198, 51, 100, 42 }, &up_pv2.endpoint.inet4.src_ip);
+    try std.testing.expectEqualSlices(u8, ch_wire, up_out[up_pv2.consumed_bytes..up_n]);
+
+    // 2. PROXY v1 text header must be rejected when mode = .required.
+    var bad_v1 = ConnPipeline.init(store, .unspec);
+    defer bad_v1.deinit(store);
+    _ = bad_v1.feedDownstream("PROXY TCP4 1.2.3.4 5.6.7.8 1234 443\r\n");
+    try std.testing.expectEqual(Stage.closed, bad_v1.stage);
+    try std.testing.expectEqual(CloseCause.invalid_proxy_v2, bad_v1.close_cause);
+
+    // 3. Unknown SNI must be closed cleanly.
+    var bad_sni = ConnPipeline.init(store, .unspec);
+    defer bad_sni.deinit(store);
+    _ = bad_sni.feedDownstream(pv2_wire);
+    const ch_unknown = buildTestClientHello("evil.example.com", &ch_buf);
+    _ = bad_sni.feedDownstream(ch_unknown);
+    try std.testing.expectEqual(Stage.closed, bad_sni.stage);
+    try std.testing.expectEqual(CloseCause.unknown_sni, bad_sni.close_cause);
+}
+
+test "ConnPipeline streams 16 MiB through a 16 KiB ring buffer under asymmetric stalls with zero data loss" {
+    const alloc = std.testing.allocator;
+    const store = try alloc.create(snapshot.SnapshotStore);
+    defer alloc.destroy(store);
+    store.initInPlace();
+
+    const specs = [_]snapshot.RouteSpec{
+        .{ .host = "stream.example.com", .upstream_host = "127.0.0.1", .upstream_port = 9000, .l4_passthrough = true },
+    };
+    _ = store.apply(&specs, .off, .overwrite_and_strip);
+
+    var pipe = ConnPipeline.init(store, .unspec);
+    defer pipe.deinit(store);
+
+    var ch_buf: [512]u8 = undefined;
+    const ch_wire = buildTestClientHello("stream.example.com", &ch_buf);
+    _ = pipe.feedDownstream(ch_wire);
+    try std.testing.expectEqual(Stage.l4_splice, pipe.stage);
+
+    // Drain initial ClientHello from upstream ring.
+    var discard: [512]u8 = undefined;
+    try std.testing.expectEqual(ch_wire.len, pipe.drainToUpstream(&discard));
+
+    const total_bytes: usize = 16 * 1024 * 1024;
+    var tx_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var rx_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+
+    var tx_chunk: [4096]u8 = undefined;
+    var rx_chunk: [137]u8 = undefined; // Asymmetric prime drain size to stress wrap-around + backpressure
+    var sent: usize = 0;
+    var received: usize = 0;
+    var saw_backpressure = false;
+
+    while (received < total_bytes) {
+        if (sent < total_bytes and !pipe.pauseDownstreamRead()) {
+            const want = @min(tx_chunk.len, total_bytes - sent);
+            for (0..want) |i| {
+                tx_chunk[i] = @truncate((sent + i) *% 31 +% 7);
+            }
+            const accepted = pipe.feedDownstream(tx_chunk[0..want]);
+            tx_hasher.update(tx_chunk[0..accepted]);
+            sent += accepted;
+        }
+        if (pipe.pauseDownstreamRead()) saw_backpressure = true;
+
+        const drained = pipe.drainToUpstream(&rx_chunk);
+        if (drained > 0) {
+            rx_hasher.update(rx_chunk[0..drained]);
+            received += drained;
+        }
+    }
+
+    var tx_digest: [32]u8 = undefined;
+    var rx_digest: [32]u8 = undefined;
+    tx_hasher.final(&tx_digest);
+    rx_hasher.final(&rx_digest);
+    try std.testing.expect(saw_backpressure);
+    try std.testing.expectEqualSlices(u8, &tx_digest, &rx_digest);
+}
