@@ -195,16 +195,37 @@ pub const WebRtcSession = struct {
     }
 
     /// Explicitly binds or updates the nominated remote peer address (e.g. from ICE nomination).
+    /// Advances `.new` to `.ice_checking`. If called on an already `.connected` session with a
+    /// different peer address, clears `dtls_verified` and demotes `.connected` to
+    /// `.dtls_handshaking` so the new peer must complete DTLS verification before media is accepted.
     pub fn bindRemotePeer(self: *WebRtcSession, peer: core_io.Address) void {
         if (self.state == .closed) return;
+        if (self.remote_peer) |existing| {
+            if (existing.eql(peer)) {
+                if (self.state == .new) self.state = .ice_checking;
+                return;
+            }
+        }
         self.remote_peer = peer;
+        self.dtls_verified = false;
+        if (self.state == .new) {
+            self.state = .ice_checking;
+        } else if (self.state == .connected) {
+            self.state = .dtls_handshaking;
+        }
     }
 
     /// Pins the expected peer DTLS certificate SHA-256 digest (from SDP `a=fingerprint:sha-256`).
-    /// If the session was already `.connected`, resets `dtls_verified` and demotes to
-    /// `.dtls_handshaking` so the new certificate fingerprint must be verified before accepting media.
+    /// If the digest is unchanged from the currently pinned value, returns without disturbing
+    /// an active `.connected` session (e.g. during SDP renegotiation). If changed while `.connected`,
+    /// resets `dtls_verified` and demotes to `.dtls_handshaking`.
     pub fn setExpectedPeerFingerprint(self: *WebRtcSession, sha256_digest: [32]u8) void {
         if (self.state == .closed) return;
+        if (self.expected_peer_sha256) |existing| {
+            if (std.crypto.timing_safe.eql([32]u8, existing, sha256_digest)) {
+                return;
+            }
+        }
         self.expected_peer_sha256 = sha256_digest;
         self.dtls_verified = false;
         if (self.state == .connected) {
@@ -268,11 +289,9 @@ pub const WebRtcSession = struct {
         if (b0 <= 3) {
             const hdr = parseStunHeader(payload) catch return null;
             if (hdr.msg_type == stun_binding_request) {
-                if (self.remote_peer) |peer| {
-                    if (!peer.eql(from)) return null;
-                } else {
-                    self.remote_peer = from;
-                }
+                // Answer STUN Binding Requests from any source without latching `remote_peer`
+                // from an unauthenticated request; peer binding is performed explicitly via
+                // `bindRemotePeer` after authenticated ICE nomination.
                 self.stun_checks_passed +|= 1;
                 if (self.state == .new) self.state = .ice_checking;
                 return encodeStunBindingResponse(hdr.transaction_id, from, out_reply) catch null;
@@ -284,10 +303,10 @@ pub const WebRtcSession = struct {
         if (!peer.eql(from)) return null;
 
         if (b0 >= 20 and b0 <= 63) {
-            // DTLS record from the ICE-verified peer advances ICE -> DTLS handshaking,
+            // DTLS record from the nominated peer advances ICE -> DTLS handshaking,
             // but never marks the session `.connected` without `completeVerifiedDtlsHandshake`
             // / `verifyDtlsFingerprint`.
-            if (self.state == .ice_checking) {
+            if (self.state == .ice_checking or self.state == .new) {
                 self.state = .dtls_handshaking;
             }
             return null;
@@ -316,6 +335,7 @@ test "STUN Binding codec, TURN HMAC-SHA1 credentials, and WebRtcSession verified
 
     const peer_addr = core_io.Address{ .ip_v4 = .{ 198, 51, 100, 7 }, .port = 51_234 };
     const spoof_addr = core_io.Address{ .ip_v4 = .{ 203, 0, 113, 99 }, .port = 40_000 };
+    const migrated_addr = core_io.Address{ .ip_v4 = .{ 198, 51, 100, 8 }, .port = 51_235 };
     const media_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 2 }, .port = session.local_port };
 
     // Build a valid 20-byte STUN Binding Request.
@@ -325,11 +345,17 @@ test "STUN Binding codec, TURN HMAC-SHA1 credentials, and WebRtcSession verified
     std.mem.writeInt(u32, stun_req[4..8], stun_magic_cookie, .big);
     @memcpy(stun_req[8..20], "txid-1234567");
 
+    // 1. An unauthenticated STUN Binding Request from an off-path sender is answered
+    // without latching `remote_peer` or blocking subsequent STUN clients.
+    var rx_buf: [256]u8 = undefined;
+    var reply_buf: [256]u8 = undefined;
+    try std.testing.expect(session.onDatagram(spoof_addr, &stun_req, &reply_buf) != null);
+    try std.testing.expect(session.remote_peer == null);
+
+    // 2. Legitimate peer's STUN Binding Request over SimNet is also answered cleanly.
     try sim.send(peer_addr, media_addr, &stun_req);
     sim.advanceClock(1_000_000);
 
-    var rx_buf: [256]u8 = undefined;
-    var reply_buf: [256]u8 = undefined;
     const pkt = sim.recvFor(media_addr, &rx_buf) orelse return error.TestUnexpectedResult;
     const reply = session.onDatagram(pkt.from, rx_buf[0..pkt.len], &reply_buf) orelse return error.TestUnexpectedResult;
 
@@ -337,9 +363,10 @@ test "STUN Binding codec, TURN HMAC-SHA1 credentials, and WebRtcSession verified
     try std.testing.expectEqual(stun_binding_response, resp_hdr.msg_type);
     try std.testing.expectEqualStrings("txid-1234567", &resp_hdr.transaction_id);
     try std.testing.expectEqual(SessionState.ice_checking, session.state);
+    try std.testing.expectEqual(@as(u32, 2), session.stun_checks_passed);
 
-    // Off-path STUN Binding Request during .ice_checking cannot hijack remote_peer.
-    try std.testing.expect(session.onDatagram(spoof_addr, &stun_req, &reply_buf) == null);
+    // Nominate the legitimate peer after ICE checks.
+    session.bindRemotePeer(peer_addr);
     try std.testing.expect(session.remote_peer.?.eql(peer_addr));
 
     // An unauthenticated wire datagram with "OK!" must NOT mark the session connected or verified.
@@ -404,9 +431,39 @@ test "STUN Binding codec, TURN HMAC-SHA1 credentials, and WebRtcSession verified
     try std.testing.expectEqual(SessionState.connected, session.state);
     try std.testing.expect(session.dtls_verified);
 
+    // Re-pinning the exact same fingerprint (e.g. SDP renegotiation) preserves .connected state.
+    try session.setExpectedPeerFingerprintFromSdp(sdp_fp_buf[0..pos]);
+    try std.testing.expectEqual(SessionState.connected, session.state);
+    try std.testing.expect(session.dtls_verified);
+
     // Off-path spoofed DataChannel packet is ignored; verified peer DataChannel packet is counted.
     _ = session.onDatagram(spoof_addr, &.{ 128, 9, 9, 9 }, &reply_buf);
     try std.testing.expectEqual(@as(u64, 0), session.datachannel_rx_count);
     _ = session.onDatagram(peer_addr, &.{ 128, 1, 2, 3 }, &reply_buf);
     try std.testing.expectEqual(@as(u64, 1), session.datachannel_rx_count);
+
+    // Re-binding a connected session to a new address demotes it to .dtls_handshaking
+    // and clears dtls_verified until the new peer completes DTLS verification.
+    session.bindRemotePeer(migrated_addr);
+    try std.testing.expectEqual(SessionState.dtls_handshaking, session.state);
+    try std.testing.expect(!session.dtls_verified);
+    _ = session.onDatagram(migrated_addr, &.{ 128, 1, 2, 3 }, &reply_buf);
+    try std.testing.expectEqual(@as(u64, 1), session.datachannel_rx_count);
+    try session.completeVerifiedDtlsHandshake(migrated_addr, peer_cert_der);
+    try std.testing.expectEqual(SessionState.connected, session.state);
+    _ = session.onDatagram(migrated_addr, &.{ 128, 1, 2, 3 }, &reply_buf);
+    try std.testing.expectEqual(@as(u64, 2), session.datachannel_rx_count);
+
+    // Direct bindRemotePeer + setExpectedPeerFingerprint on a fresh .new session
+    // without prior inbound STUN packet transitions to .ice_checking and completes DTLS cleanly.
+    var direct_sess = WebRtcSession.init(4);
+    direct_sess.bindRemotePeer(peer_addr);
+    try std.testing.expectEqual(SessionState.ice_checking, direct_sess.state);
+    direct_sess.setExpectedPeerFingerprint(expected_digest);
+    try session_verify_direct: {
+        try direct_sess.completeVerifiedDtlsHandshake(peer_addr, peer_cert_der);
+        break :session_verify_direct;
+    };
+    try std.testing.expectEqual(SessionState.connected, direct_sess.state);
+    try std.testing.expect(direct_sess.dtls_verified);
 }
