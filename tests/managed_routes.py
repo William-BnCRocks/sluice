@@ -136,6 +136,7 @@ def run(binary, check_http2=False):
         bad = json.dumps({"routes": [exact, exact]}).encode()
         publication = dict(auth, **{"If-Match": tag, "Idempotency-Key": "publish-1"})
         assert request(apply, "POST", candidate, auth)[0] == 428
+        assert request(apply, "POST", candidate, {**publication, "Sec-Fetch-Site": "cross-site"})[0] == 403
         assert request(apply, "POST", candidate, {**publication, "Early-Data": "1"})[0] == 425
         assert request(apply, "POST", candidate, {**publication, "Origin": "https://other.example.test"})[0] == 403
         assert request("/admin/routes", headers=auth)[1]["ETag"] == tag
@@ -207,6 +208,11 @@ def run(binary, check_http2=False):
         time.sleep(1.1)
         status, headers, live = request("/admin/routes", headers=auth)
         assert status == 200 and headers["ETag"] == limited_tag and live == initial
+        stop()
+        args[:] = [binary, "--port", str(port), "--admin-token", "local-test"]
+        stop = start()
+        assert request("/metrics?view=app")[0] == 401
+        assert request("/metrics?view=app", headers=auth)[0] == 200
         stop()
         args[:] = [binary, "--upstream", f"127.0.0.1:{first}", "--port", str(port),
                    "--admin-token", "local-test"]

@@ -144,6 +144,36 @@ pub const Control = struct {
     }
 };
 
+test "control validation and publication preserve the confirmed generation across errors and retries" {
+    const io = std.testing.io;
+    const empty = "{\"routes\":[]}";
+    const candidate = "{\"routes\":[{\"host\":\"test.example\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":8042}]}";
+    var why: ?preview.Diagnostic = null;
+    var control = try Control.init(std.testing.allocator, io, "", empty, &why);
+    defer control.deinit();
+    const base = control.tag;
+    var scratch: [192]u8 = undefined;
+    const headers: PublicationHeaders = .{ .file_digest = null, .base = &base, .operation_id = "first" };
+    const validate = control.handle(io, "POST", "/admin/routes/validate", candidate, headers, &scratch);
+    try std.testing.expectEqual(@as(u16, 200), validate.status);
+    try std.testing.expectEqual(base, control.tag);
+    try std.testing.expectEqualStrings(empty, control.active.raw);
+    const invalid = control.handle(io, "POST", "/admin/routes/apply", "{}", headers, &scratch);
+    try std.testing.expectEqual(@as(u16, 400), invalid.status);
+    try std.testing.expectEqual(base, control.tag);
+    const apply = control.handle(io, "POST", "/admin/routes/apply", candidate, headers, &scratch);
+    try std.testing.expectEqual(@as(u16, 200), apply.status);
+    const confirmed = control.tag;
+    try std.testing.expect(!std.mem.eql(u8, &base, &confirmed));
+    const retry = control.handle(io, "POST", "/admin/routes/apply", candidate, headers, &scratch);
+    try std.testing.expectEqual(@as(u16, 200), retry.status);
+    const conflict = control.handle(io, "POST", "/admin/routes/apply", empty, headers, &scratch);
+    try std.testing.expectEqual(@as(u16, 409), conflict.status);
+    const readback = control.handle(io, "GET", "/admin/routes", "", headers, &scratch);
+    try std.testing.expectEqualStrings(candidate, readback.body);
+    try std.testing.expectEqual(confirmed, control.tag);
+}
+
 fn validStagedDigest(digest: []const u8) bool {
     if (digest.len != 64) return false;
     for (digest) |ch| {

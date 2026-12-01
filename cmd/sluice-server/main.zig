@@ -1224,7 +1224,7 @@ fn dispatchPumpRequest(
     if (managed_routes) |*control| {
         if (std.mem.eql(u8, request_path, "/admin/routes") or std.mem.startsWith(u8, request_path, "/admin/routes/")) {
             const start = std.Io.Clock.awake.now(io);
-            if (admin_token == null or !pump.transportIsLoopback(ev.conn_id) or ev.peer_addr.ip_v4[0] != 127 or
+            if (admin_token == null or !pump.isLocalControlPeer(ev.conn_id) or
                 !http_middleware.checkCsrf(parsed_head.method, findHeaderValue(req_slice, "Sec-Fetch-Site")))
             {
                 recordTelemetrySince(io, start, req_slice, 403);
