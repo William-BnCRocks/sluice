@@ -858,7 +858,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         }
                     }
                 }
-                slot.retained_for_drain = (slot.mode == .http1 and !slot.request_dispatched and slot.req_len > 0);
+                slot.retained_for_drain = (slot.mode == .http1 and !slot.peer_read_eof and !slot.request_dispatched and slot.req_len > 0);
                 const has_in_flight = slot.request_dispatched or slot.retained_for_drain or slot.hasDispatchedH2Stream();
                 if (!has_in_flight and !slot.hasPendingTx()) {
                     self.releaseSlot(slot, true, if (slot.close_after_flush) slot.close_reason else .app_closed);
@@ -1331,6 +1331,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 "Connection: keep-alive\r\n\r\n";
             slot.body_stream.clear();
             slot.filter.writePlain(hdr);
+            std.crypto.secureZero(u8, &slot.req_buf);
+            slot.req_len = 0;
+            slot.expected_req_len = null;
+            slot.req_chunked = false;
+            slot.request_dispatched = false;
+            slot.retained_for_drain = false;
             slot.close_after_flush = false;
             slot.mode = .sse;
             self.drainFilterIntoTx(slot);
@@ -2234,7 +2240,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                             },
                             .eof => {
                                 slot.peer_read_eof = true;
-                                if (!slot.hasPendingTx() and !slot.retained_for_drain and !slot.request_dispatched and !slot.hasDispatchedH2Stream()) {
+                                slot.retained_for_drain = false;
+                                if (!slot.hasPendingTx() and !slot.request_dispatched and !slot.hasDispatchedH2Stream()) {
                                     const reason: CloseReason = if (slot.close_after_flush) slot.close_reason else .peer_eof;
                                     self.releaseSlot(slot, true, reason);
                                     continue;
@@ -2799,6 +2806,34 @@ test "HttpPump stepPoll aborts failing stream over live socket and preserves res
     try std.testing.expectEqual(@as(?CloseReason, .response_sent), closed_b);
     try std.testing.expect(std.mem.indexOf(u8, wire_b, "200 OK") != null);
     try std.testing.expect(std.mem.endsWith(u8, wire_b, "\r\n\r\nhalf-close-ok"));
+
+    // Part C: SSE client disconnects after beginSse; slot must release immediately on peer EOF.
+    var client_c = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    try client_c.writeAll(io, "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var sse_started = false;
+    var closed_c: ?CloseReason = null;
+    step_i = 0;
+    while (step_i < 200 and closed_c == null) : (step_i += 1) {
+        pump.stepPoll(io, &listener, 5, 2_000_000_000 + @as(i64, step_i) * 1_000_000);
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .http_request => |req_ev| {
+                    try pump.beginSse(req_ev.conn_id);
+                    sse_started = true;
+                },
+                .closed => |ce| closed_c = ce.reason,
+                else => {},
+            }
+        }
+        if (sse_started) {
+            var sse_rx: [256]u8 = undefined;
+            _ = core_io.poller.recvNonBlocking(client_c.handle(), &sse_rx);
+            client_c.close(io);
+            sse_started = false;
+        }
+    }
+    try std.testing.expectEqual(@as(?CloseReason, .peer_eof), closed_c);
+    try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
 }
 
 test "h2DataReadCb returns temporal callback failure on producer error and short file_region" {
