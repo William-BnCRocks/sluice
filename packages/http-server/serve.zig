@@ -16,25 +16,72 @@ const http_server = @import("root.zig");
 const c = http_wire.c_cores.c;
 
 var global_serve_signal_draining: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+var global_signal_reg_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+var global_signal_active_listeners: u32 = 0;
+var global_prev_sigterm: if (builtin.os.tag == .windows) void else std.posix.Sigaction = undefined;
+var global_prev_sigint: if (builtin.os.tag == .windows) void else std.posix.Sigaction = undefined;
+
+fn lockSignalReg() void {
+    while (global_signal_reg_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn unlockSignalReg() void {
+    global_signal_reg_lock.store(0, .release);
+}
 
 fn handleServeShutdownSignal(_: std.posix.SIG) callconv(.c) void {
     global_serve_signal_draining.store(true, .release);
 }
 
-fn installServeShutdownSignals() void {
-    if (comptime builtin.os.tag == .windows) return;
-    const act = std.posix.Sigaction{
-        .handler = .{ .handler = handleServeShutdownSignal },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(std.posix.SIG.TERM, &act, null);
-    std.posix.sigaction(std.posix.SIG.INT, &act, null);
+fn acquireServeShutdownSignals() void {
+    lockSignalReg();
+    defer unlockSignalReg();
+
+    if (global_signal_active_listeners == 0) {
+        global_serve_signal_draining.store(false, .release);
+        if (comptime builtin.os.tag != .windows) {
+            const act = std.posix.Sigaction{
+                .handler = .{ .handler = handleServeShutdownSignal },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
+            std.posix.sigaction(std.posix.SIG.TERM, &act, &global_prev_sigterm);
+            std.posix.sigaction(std.posix.SIG.INT, &act, &global_prev_sigint);
+        }
+    }
+    global_signal_active_listeners += 1;
+}
+
+fn releaseServeShutdownSignals() void {
+    lockSignalReg();
+    defer unlockSignalReg();
+
+    assert(global_signal_active_listeners > 0);
+    global_signal_active_listeners -= 1;
+    if (global_signal_active_listeners == 0) {
+        if (comptime builtin.os.tag != .windows) {
+            std.posix.sigaction(std.posix.SIG.TERM, &global_prev_sigterm, null);
+            std.posix.sigaction(std.posix.SIG.INT, &global_prev_sigint, null);
+        }
+    }
 }
 
 /// Triggers the global `serveHttpPump` / `serveTlsPump` signal-drain flag (for tests or signal hooks).
 pub fn triggerSignalDrain() void {
     global_serve_signal_draining.store(true, .release);
+}
+
+/// Waits up to `poll_ms` for `listener` to become readable so blocking accept loops
+/// can periodically re-check `app.draining` and `global_serve_signal_draining`.
+fn waitListenerReadable(listener: *const core_io.os_driver.TcpListener, poll_ms: i32) bool {
+    var p = core_io.poller.Poller(1){};
+    if (!p.add(listener.handle(), 0, true, false)) return false;
+    const ready = p.wait(poll_ms);
+    if (ready <= 0) return false;
+    const ev = p.entry(0);
+    return ev.readable and !ev.err;
 }
 
 /// Parses an IPv4 dotted-quad (`"0.0.0.0"`, `"127.0.0.1"`, `"localhost"`, `"*"`, `"::"`)
@@ -304,9 +351,11 @@ pub fn serveHttp1Listener(
     assert(cfg.scratch_buf_bytes <= 256 * 1024);
 
     if (cfg.handle_signals) {
-        global_serve_signal_draining.store(false, .release);
-        installServeShutdownSignals();
+        acquireServeShutdownSignals();
     }
+    defer if (cfg.handle_signals) {
+        releaseServeShutdownSignals();
+    };
 
     var read_buf: [64 * 1024]u8 = undefined;
     var write_buf: [64 * 1024]u8 = undefined;
@@ -317,7 +366,13 @@ pub fn serveHttp1Listener(
     const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.scratch_buf_bytes)];
 
     var handled: u32 = 0;
-    while (cfg.max_requests == 0 or handled < cfg.max_requests) : (handled += 1) {
+    while (cfg.max_requests == 0 or handled < cfg.max_requests) {
+        if (cfg.handle_signals and global_serve_signal_draining.load(.acquire)) {
+            app.beginDrain();
+        }
+        if (app.draining.load(.acquire)) break;
+
+        if (!waitListenerReadable(listener, 25)) continue;
         if (cfg.handle_signals and global_serve_signal_draining.load(.acquire)) {
             app.beginDrain();
         }
@@ -325,6 +380,7 @@ pub fn serveHttp1Listener(
 
         var stream = try listener.accept(io);
         defer stream.close(io);
+        handled += 1;
         stream.setTimeouts(cfg.read_timeout_ms, cfg.write_timeout_ms);
 
         // Zero request and per-request scratch memory after every connection so
@@ -387,9 +443,11 @@ pub fn serveTlsListener(
     assert(cfg.serve.scratch_buf_bytes <= 256 * 1024);
 
     if (cfg.serve.handle_signals) {
-        global_serve_signal_draining.store(false, .release);
-        installServeShutdownSignals();
+        acquireServeShutdownSignals();
     }
+    defer if (cfg.serve.handle_signals) {
+        releaseServeShutdownSignals();
+    };
 
     const ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
     defer c.SSL_CTX_free(ssl_ctx);
@@ -416,7 +474,13 @@ pub fn serveTlsListener(
     const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.serve.scratch_buf_bytes)];
 
     var handled: u32 = 0;
-    while (cfg.serve.max_requests == 0 or handled < cfg.serve.max_requests) : (handled += 1) {
+    while (cfg.serve.max_requests == 0 or handled < cfg.serve.max_requests) {
+        if (cfg.serve.handle_signals and global_serve_signal_draining.load(.acquire)) {
+            app.beginDrain();
+        }
+        if (app.draining.load(.acquire)) break;
+
+        if (!waitListenerReadable(listener, 25)) continue;
         if (cfg.serve.handle_signals and global_serve_signal_draining.load(.acquire)) {
             app.beginDrain();
         }
@@ -424,6 +488,7 @@ pub fn serveTlsListener(
 
         var stream = try listener.accept(io);
         defer stream.close(io);
+        handled += 1;
         stream.setTimeouts(cfg.serve.read_timeout_ms, cfg.serve.write_timeout_ms);
 
         defer {
@@ -485,9 +550,11 @@ pub fn serveHttpPumpListener(
     const grace_ns: i64 = @as(i64, cfg.drain_grace_ms) * 1_000_000;
 
     if (cfg.handle_signals) {
-        global_serve_signal_draining.store(false, .release);
-        installServeShutdownSignals();
+        acquireServeShutdownSignals();
     }
+    defer if (cfg.handle_signals) {
+        releaseServeShutdownSignals();
+    };
 
     var pump = try http_server.HttpPump(32, 64).init(io, .{
         .idle_timeout_ns = idle_ns,
@@ -567,9 +634,11 @@ pub fn serveTlsPumpListener(
     const grace_ns: i64 = @as(i64, cfg.serve.drain_grace_ms) * 1_000_000;
 
     if (cfg.serve.handle_signals) {
-        global_serve_signal_draining.store(false, .release);
-        installServeShutdownSignals();
+        acquireServeShutdownSignals();
     }
+    defer if (cfg.serve.handle_signals) {
+        releaseServeShutdownSignals();
+    };
 
     var pump = try http_server.TlsPump(32, 64).init(io, .{
         .cacert_pem_path = cfg.cacert_pem_path,

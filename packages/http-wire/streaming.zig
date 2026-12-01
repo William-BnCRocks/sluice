@@ -178,8 +178,9 @@ pub const SseEvent = struct {
 };
 
 /// Bounded sans-IO Server-Sent Events (`text/event-stream`) incremental decoder.
-/// Handles `\n`, `\r\n`, and `\r` line endings, multi-line `data:` concatenation,
-/// `event:`, `id:`, `retry:`, comments (`:`), and `[DONE]` sentinel detection.
+/// Handles `\n`, `\r\n`, and `\r` line endings, one optional leading UTF-8 BOM
+/// (`\xEF\xBB\xBF`) across split reads, multi-line `data:` concatenation,
+/// `event:`, `id:`, persistent stream `retry:`, comments (`:`), and `[DONE]` sentinel detection.
 pub fn SseDecoder(comptime max_data_bytes: usize) type {
     comptime {
         assert(max_data_bytes >= 64);
@@ -187,10 +188,12 @@ pub fn SseDecoder(comptime max_data_bytes: usize) type {
 
     return struct {
         const Self = @This();
+        const utf8_bom = [3]u8{ 0xEF, 0xBB, 0xBF };
 
         line_buf: [max_data_bytes]u8 = @splat(0),
         line_len: usize = 0,
         saw_cr: bool = false,
+        bom_state: u8 = 0, // 0..2: matching leading BOM prefix; 3: past stream start
 
         data_buf: [max_data_bytes]u8 = @splat(0),
         data_len: usize = 0,
@@ -204,11 +207,47 @@ pub fn SseDecoder(comptime max_data_bytes: usize) type {
 
         retry_ms: ?u32 = null,
 
+        /// Resets the current in-progress event fields (`data` and `event`),
+        /// preserving stream-level `id` and `retry_ms` reconnection state per WHATWG SSE.
         pub fn resetEvent(self: *Self) void {
             self.data_len = 0;
             self.has_data = false;
             self.event_len = 0;
+        }
+
+        /// Resets the entire SSE stream state (including `id`, `retry_ms`, and leading-BOM state).
+        pub fn resetStream(self: *Self) void {
+            self.line_len = 0;
+            self.saw_cr = false;
+            self.bom_state = 0;
+            self.data_len = 0;
+            self.has_data = false;
+            self.event_len = 0;
+            self.id_len = 0;
             self.retry_ms = null;
+        }
+
+        fn appendLineByte(self: *Self, b: u8) SseError!void {
+            if (self.line_len >= self.line_buf.len) return error.LineTooLong;
+            self.line_buf[self.line_len] = b;
+            self.line_len += 1;
+        }
+
+        fn feedByte(self: *Self, b: u8) SseError!?SseEvent {
+            if (self.saw_cr) {
+                self.saw_cr = false;
+                if (b == '\n') return null;
+            }
+
+            if (b == '\r') {
+                self.saw_cr = true;
+                return try self.processLine();
+            } else if (b == '\n') {
+                return try self.processLine();
+            } else {
+                try self.appendLineByte(b);
+                return null;
+            }
         }
 
         /// Feeds `input` starting at `cursor.*`, returning the next complete `SseEvent`
@@ -219,21 +258,19 @@ pub fn SseDecoder(comptime max_data_bytes: usize) type {
                 const b = input[cursor.*];
                 cursor.* += 1;
 
-                if (self.saw_cr) {
-                    self.saw_cr = false;
-                    if (b == '\n') continue;
+                if (self.bom_state < 3) {
+                    if (b == utf8_bom[self.bom_state]) {
+                        self.bom_state += 1;
+                        continue;
+                    }
+                    const prefix_len = self.bom_state;
+                    self.bom_state = 3;
+                    for (utf8_bom[0..prefix_len]) |pb| {
+                        try self.appendLineByte(pb);
+                    }
                 }
 
-                if (b == '\r') {
-                    self.saw_cr = true;
-                    if (try self.processLine()) |ev| return ev;
-                } else if (b == '\n') {
-                    if (try self.processLine()) |ev| return ev;
-                } else {
-                    if (self.line_len >= self.line_buf.len) return error.LineTooLong;
-                    self.line_buf[self.line_len] = b;
-                    self.line_len += 1;
-                }
+                if (try self.feedByte(b)) |ev| return ev;
             }
             return null;
         }
@@ -245,7 +282,6 @@ pub fn SseDecoder(comptime max_data_bytes: usize) type {
             if (line.len == 0) {
                 if (!self.has_data) {
                     self.event_len = 0;
-                    self.retry_ms = null;
                     return null;
                 }
                 const data_slice = self.data_buf[0..self.data_len];
@@ -259,7 +295,6 @@ pub fn SseDecoder(comptime max_data_bytes: usize) type {
                 self.data_len = 0;
                 self.has_data = false;
                 self.event_len = 0;
-                self.retry_ms = null;
                 return ev;
             }
 
@@ -293,13 +328,22 @@ pub fn SseDecoder(comptime max_data_bytes: usize) type {
                     self.id_len = value.len;
                 }
             } else if (std.mem.eql(u8, field, "retry")) {
-                if (std.fmt.parseInt(u32, value, 10)) |ms| {
-                    self.retry_ms = ms;
-                } else |_| {}
+                if (value.len > 0 and isAllAsciiDigits(value)) {
+                    if (std.fmt.parseInt(u32, value, 10)) |ms| {
+                        self.retry_ms = ms;
+                    } else |_| {}
+                }
             }
             return null;
         }
     };
+}
+
+fn isAllAsciiDigits(s: []const u8) bool {
+    for (s) |c| {
+        if (c < '0' or c > '9') return false;
+    }
+    return true;
 }
 
 test "ChunkedDecoder decodes split chunk boundaries and trailers" {
@@ -329,14 +373,15 @@ test "ChunkedDecoder handles empty 0-chunk and rejects malformed framing" {
     try std.testing.expectError(error.MalformedChunked, bad.feed("ZZ\r\n", &out));
 }
 
-test "SseDecoder parses split multi-line events, id, retry, and [DONE]" {
+test "SseDecoder parses split leading UTF-8 BOM, persistent retry_ms, multi-line events, and [DONE]" {
     const stream =
+        "\xEF\xBB\xBF" ++
+        "retry: 1500\n\n" ++
         ": keepalive\n" ++
         "id: 42\r\n" ++
         "event: delta\n" ++
-        "retry: 1500\n" ++
         "data: hello\n" ++
-        "data: world\n\n" ++
+        "data: \xEF\xBB\xBFworld\n\n" ++
         "data: [DONE]\r\n\r\n";
 
     var sse = SseDecoder(1024){};
@@ -344,13 +389,10 @@ test "SseDecoder parses split multi-line events, id, retry, and [DONE]" {
     var seen_first = false;
     var seen_done = false;
 
-    // Split across arbitrary 7-byte TCP chunks.
+    // Split across 1-byte reads to exercise split leading BOM and line state.
     var off: usize = 0;
-    while (off < stream.len) {
-        const end = @min(off + 7, stream.len);
-        const chunk = stream[off..end];
-        off = end;
-
+    while (off < stream.len) : (off += 1) {
+        const chunk = stream[off .. off + 1];
         var cur: usize = 0;
         while (try sse.nextEvent(chunk, &cur)) |ev| {
             count += 1;
@@ -359,14 +401,18 @@ test "SseDecoder parses split multi-line events, id, retry, and [DONE]" {
                 try std.testing.expectEqualStrings("delta", ev.event);
                 try std.testing.expectEqualStrings("42", ev.id);
                 try std.testing.expectEqual(@as(?u32, 1500), ev.retry_ms);
-                try std.testing.expectEqualStrings("hello\nworld", ev.data);
+                try std.testing.expectEqualStrings("hello\n\xEF\xBB\xBFworld", ev.data);
             } else {
                 seen_done = true;
                 try std.testing.expectEqualStrings("message", ev.event);
+                try std.testing.expectEqual(@as(?u32, 1500), ev.retry_ms);
                 try std.testing.expectEqualStrings("[DONE]", ev.data);
             }
         }
     }
     try std.testing.expectEqual(@as(usize, 2), count);
     try std.testing.expect(seen_first and seen_done);
+
+    sse.resetStream();
+    try std.testing.expectEqual(@as(?u32, null), sse.retry_ms);
 }
