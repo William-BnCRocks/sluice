@@ -912,6 +912,8 @@ fn flushPeerToUdp(
     }
 }
 
+pub const quic_min_initial_datagram_bytes: usize = 1200;
+
 pub const DecodedQuicV1Cids = if (build_options.enable_c_cores) struct {
     dcid: c.ngtcp2_cid,
     scid: c.ngtcp2_cid,
@@ -929,12 +931,12 @@ pub fn decodeCheckedQuicV1Cids(pkt: []const u8) ?DecodedQuicV1Cids {
 
     var vc: c.ngtcp2_version_cid = undefined;
     if (c.ngtcp2_pkt_decode_version_cid(&vc, pkt.ptr, pkt.len, 8) != 0) return null;
-    if (vc.version != c.NGTCP2_PROTO_VER_V1) return null;
 
     var dcid = c.ngtcp2_cid{ .datalen = 0, .data = @splat(0) };
     var scid = c.ngtcp2_cid{ .datalen = 0, .data = @splat(0) };
     if (vc.dcidlen < c.NGTCP2_MIN_INITIAL_DCIDLEN or vc.dcidlen > dcid.data.len) return null;
     if (vc.scidlen > scid.data.len) return null;
+    if (vc.version != c.NGTCP2_PROTO_VER_V1) return null;
     if (vc.dcid == null) return null;
     if (vc.scidlen > 0 and vc.scid == null) return null;
 
@@ -945,6 +947,17 @@ pub fn decodeCheckedQuicV1Cids(pkt: []const u8) ?DecodedQuicV1Cids {
         @memcpy(scid.data[0..vc.scidlen], vc.scid[0..vc.scidlen]);
     }
     return .{ .dcid = dcid, .scid = scid };
+}
+
+/// Validates that `pkt` is a full RFC 9000 QUIC v1 Initial UDP datagram (`>= 1200` bytes)
+/// accepted by `ngtcp2_accept` with bounded v1 Connection IDs.
+pub fn acceptCheckedQuicV1Initial(pkt: []const u8) ?DecodedQuicV1Cids {
+    if (comptime !build_options.enable_c_cores) return null;
+    if (pkt.len < quic_min_initial_datagram_bytes) return null;
+    const cids = decodeCheckedQuicV1Cids(pkt) orelse return null;
+    var hd: c.ngtcp2_pkt_hd = undefined;
+    if (c.ngtcp2_accept(&hd, pkt.ptr, pkt.len) != 0) return null;
+    return cids;
 }
 
 /// Serves one live QUIC v1 + HTTP/3 connection on an already-bound `UdpSocket`
@@ -968,23 +981,6 @@ pub fn serveOneH3Routed(
 ) !void {
     if (!build_options.enable_c_cores) return error.CryptoDisabled;
 
-    var rx_buf: [2048]u8 = undefined;
-    var decoded_cids: DecodedQuicV1Cids = undefined;
-    var first: @import("core_io").os_driver.UdpSocket.RecvPacket = undefined;
-    // Skip any trailing 1-RTT short-header ACKs from prior closed connections.
-    for (0..32) |_| {
-        first = try srv_sock.receiveOne(io, &rx_buf);
-        if (decodeCheckedQuicV1Cids(rx_buf[0..first.len])) |cids| {
-            decoded_cids = cids;
-            break;
-        }
-    } else return error.InvalidQuicInitial;
-
-    const orig_dcid = decoded_cids.dcid;
-    const cli_scid = decoded_cids.scid;
-    var srv_scid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
-    @memcpy(srv_scid.data[0..8], "SLUICEH3");
-
     const srv_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
     defer c.SSL_CTX_free(srv_ctx);
     if (c.ngtcp2_crypto_boringssl_configure_server_context(srv_ctx) != 0) return error.SslCtxInitFailed;
@@ -992,28 +988,14 @@ pub fn serveOneH3Routed(
     if (c.SSL_CTX_use_PrivateKey(srv_ctx, @ptrCast(pkey_ptr)) != 1) return error.KeyLoadFailed;
     c.SSL_CTX_set_alpn_select_cb(srv_ctx, alpnSelectH3, null);
 
-    var srv_peer = PeerCtx{ .is_server = true, .dispatch_fn = dispatch_fn, .dispatch_ctx = dispatch_ctx };
-    srv_peer.ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
-    defer c.SSL_free(srv_peer.ssl);
-    c.SSL_set_accept_state(srv_peer.ssl);
-    srv_peer.conn_ref = .{ .get_conn = getConnRef, .user_data = &srv_peer };
-    _ = c.SSL_set_app_data(srv_peer.ssl, &srv_peer.conn_ref);
+    var rx_buf: [2048]u8 = undefined;
+    var srv_scid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+    @memcpy(srv_scid.data[0..8], "SLUICEH3");
 
     var srv_sa = std.mem.zeroes(c.sockaddr_in);
     srv_sa.sin_family = c.AF_INET;
     srv_sa.sin_port = std.mem.nativeToBig(u16, srv_sock.bound_addr.port);
     srv_sa.sin_addr.s_addr = @bitCast(srv_sock.bound_addr.ip_v4);
-
-    var cli_sa = std.mem.zeroes(c.sockaddr_in);
-    cli_sa.sin_family = c.AF_INET;
-    cli_sa.sin_port = std.mem.nativeToBig(u16, first.peer.port);
-    cli_sa.sin_addr.s_addr = @bitCast(first.peer.ip_v4);
-
-    const srv_path = c.ngtcp2_path{
-        .local = .{ .addr = @ptrCast(&srv_sa), .addrlen = @sizeOf(c.sockaddr_in) },
-        .remote = .{ .addr = @ptrCast(&cli_sa), .addrlen = @sizeOf(c.sockaddr_in) },
-        .user_data = null,
-    };
 
     var srv_cbs = std.mem.zeroes(c.ngtcp2_callbacks);
     srv_cbs.recv_client_initial = c.ngtcp2_crypto_recv_client_initial_cb;
@@ -1030,72 +1012,103 @@ pub fn serveOneH3Routed(
     srv_cbs.recv_stream_data = quicRecvStreamData;
     srv_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
 
-    var settings = std.mem.zeroes(c.ngtcp2_settings);
-    c.ngtcp2_settings_default(&settings);
-    settings.initial_ts = 1_000_000;
+    // Ignore trailing 1-RTT packets, short/spoofed UDP datagrams (< 1200 bytes), or
+    // malformed Initial packets without terminating the listener worker.
+    for (0..4096) |_| {
+        const first = try srv_sock.receiveOne(io, &rx_buf);
+        const decoded_cids = acceptCheckedQuicV1Initial(rx_buf[0..first.len]) orelse continue;
 
-    var tparams = std.mem.zeroes(c.ngtcp2_transport_params);
-    c.ngtcp2_transport_params_default(&tparams);
-    tparams.initial_max_streams_bidi = 100;
-    tparams.initial_max_streams_uni = 10;
-    tparams.initial_max_data = 1024 * 1024;
-    tparams.initial_max_stream_data_bidi_local = 256 * 1024;
-    tparams.initial_max_stream_data_bidi_remote = 256 * 1024;
-    tparams.initial_max_stream_data_uni = 64 * 1024;
-    tparams.active_connection_id_limit = 4;
-    tparams.max_idle_timeout = 30 * c.NGTCP2_SECONDS;
-    tparams.original_dcid = orig_dcid;
-    tparams.original_dcid_present = 1;
+        const orig_dcid = decoded_cids.dcid;
+        const cli_scid = decoded_cids.scid;
 
-    if (c.ngtcp2_conn_server_new(
-        &srv_peer.conn,
-        &cli_scid,
-        &srv_scid,
-        &srv_path,
-        c.NGTCP2_PROTO_VER_V1,
-        &srv_cbs,
-        &settings,
-        &tparams,
-        null,
-        &srv_peer,
-    ) != 0) return error.QuicServerInitFailed;
-    defer c.ngtcp2_conn_del(srv_peer.conn);
-    c.ngtcp2_conn_set_tls_native_handle(srv_peer.conn, srv_peer.ssl);
+        var srv_peer = PeerCtx{ .is_server = true, .dispatch_fn = dispatch_fn, .dispatch_ctx = dispatch_ctx };
+        srv_peer.ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(srv_peer.ssl);
+        c.SSL_set_accept_state(srv_peer.ssl);
+        srv_peer.conn_ref = .{ .get_conn = getConnRef, .user_data = &srv_peer };
+        _ = c.SSL_set_app_data(srv_peer.ssl, &srv_peer.conn_ref);
 
-    var h3_settings: c.nghttp3_settings = undefined;
-    c.nghttp3_settings_default(&h3_settings);
-    var h3_cbs = std.mem.zeroes(c.nghttp3_callbacks);
-    h3_cbs.recv_header = h3SrvRecvHeader;
-    h3_cbs.end_stream = h3SrvEndStream;
-    if (c.nghttp3_conn_server_new(&srv_peer.h3, &h3_cbs, &h3_settings, null, &srv_peer) != 0) {
-        return error.H3InitFailed;
-    }
-    defer c.nghttp3_conn_del(srv_peer.h3);
+        var cli_sa = std.mem.zeroes(c.sockaddr_in);
+        cli_sa.sin_family = c.AF_INET;
+        cli_sa.sin_port = std.mem.nativeToBig(u16, first.peer.port);
+        cli_sa.sin_addr.s_addr = @bitCast(first.peer.ip_v4);
 
-    var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
-    var ts: u64 = 2_000_000;
-    if (c.ngtcp2_conn_read_pkt(srv_peer.conn, &srv_path, &pi, &rx_buf, first.len, ts) != 0) {
-        return error.QuicReadFailed;
-    }
-    try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts);
+        const srv_path = c.ngtcp2_path{
+            .local = .{ .addr = @ptrCast(&srv_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+            .remote = .{ .addr = @ptrCast(&cli_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+            .user_data = null,
+        };
 
-    for (0..32) |_| {
-        const pkt = try srv_sock.receiveOne(io, &rx_buf);
-        ts += 1_000_000;
-        const rrc = c.ngtcp2_conn_read_pkt(srv_peer.conn, &srv_path, &pi, &rx_buf, pkt.len, ts);
-        if (rrc == c.NGTCP2_ERR_DRAINING or rrc == c.NGTCP2_ERR_CLOSING) break;
-        if (rrc != 0) return error.QuicReadFailed;
+        var settings = std.mem.zeroes(c.ngtcp2_settings);
+        c.ngtcp2_settings_default(&settings);
+        settings.initial_ts = 1_000_000;
 
-        if (!srv_peer.h3_bound and c.ngtcp2_conn_get_handshake_completed(srv_peer.conn) != 0) {
-            try bindH3ControlStreams(&srv_peer);
+        var tparams = std.mem.zeroes(c.ngtcp2_transport_params);
+        c.ngtcp2_transport_params_default(&tparams);
+        tparams.initial_max_streams_bidi = 100;
+        tparams.initial_max_streams_uni = 10;
+        tparams.initial_max_data = 1024 * 1024;
+        tparams.initial_max_stream_data_bidi_local = 256 * 1024;
+        tparams.initial_max_stream_data_bidi_remote = 256 * 1024;
+        tparams.initial_max_stream_data_uni = 64 * 1024;
+        tparams.active_connection_id_limit = 4;
+        tparams.max_idle_timeout = 30 * c.NGTCP2_SECONDS;
+        tparams.original_dcid = orig_dcid;
+        tparams.original_dcid_present = 1;
+
+        if (c.ngtcp2_conn_server_new(
+            &srv_peer.conn,
+            &cli_scid,
+            &srv_scid,
+            &srv_path,
+            c.NGTCP2_PROTO_VER_V1,
+            &srv_cbs,
+            &settings,
+            &tparams,
+            null,
+            &srv_peer,
+        ) != 0) return error.QuicServerInitFailed;
+        defer c.ngtcp2_conn_del(srv_peer.conn);
+        c.ngtcp2_conn_set_tls_native_handle(srv_peer.conn, srv_peer.ssl);
+
+        var h3_settings: c.nghttp3_settings = undefined;
+        c.nghttp3_settings_default(&h3_settings);
+        var h3_cbs = std.mem.zeroes(c.nghttp3_callbacks);
+        h3_cbs.recv_header = h3SrvRecvHeader;
+        h3_cbs.end_stream = h3SrvEndStream;
+        if (c.nghttp3_conn_server_new(&srv_peer.h3, &h3_cbs, &h3_settings, null, &srv_peer) != 0) {
+            return error.H3InitFailed;
+        }
+        defer c.nghttp3_conn_del(srv_peer.h3);
+
+        var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
+        var ts: u64 = 2_000_000;
+        if (c.ngtcp2_conn_read_pkt(srv_peer.conn, &srv_path, &pi, &rx_buf, first.len, ts) != 0) {
+            continue;
         }
         try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts);
-        if (srv_peer.req_path_len > 0) {
-            // One extra flush ensures the H3 response DATA+FIN packet is on the wire.
-            try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts + 100_000);
-            break;
+
+        for (0..64) |_| {
+            const pkt = try srv_sock.receiveOne(io, &rx_buf);
+            if (!pkt.peer.eql(first.peer)) continue;
+            ts += 1_000_000;
+            const rrc = c.ngtcp2_conn_read_pkt(srv_peer.conn, &srv_path, &pi, &rx_buf, pkt.len, ts);
+            if (rrc == c.NGTCP2_ERR_DRAINING or rrc == c.NGTCP2_ERR_CLOSING) break;
+            if (rrc != 0) continue;
+
+            if (!srv_peer.h3_bound and c.ngtcp2_conn_get_handshake_completed(srv_peer.conn) != 0) {
+                try bindH3ControlStreams(&srv_peer);
+            }
+            try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts);
+            if (srv_peer.req_path_len > 0) {
+                // One extra flush ensures the H3 response DATA+FIN packet is on the wire.
+                try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts + 100_000);
+                break;
+            }
         }
+        return;
     }
+    return error.InvalidQuicInitial;
 }
 
 pub const H3Response = struct {
@@ -1250,44 +1263,47 @@ pub fn h3GetOverUdp(io: std.Io, server_port: u16, path: []const u8) !H3Response 
     };
 }
 
-test "decodeCheckedQuicV1Cids rejects oversized CIDs and non-v1 versions without overrunning" {
+test "decodeCheckedQuicV1Cids and acceptCheckedQuicV1Initial reject oversized CIDs, version 0, and short Initial datagrams" {
     if (!build_options.enable_c_cores) return;
 
-    // Crafted long-header packet with QUIC v1 version (0x00000001) and 21-byte DCID (> NGTCP2_MAX_CIDLEN=20).
-    var bad_dcid: [64]u8 = @splat(0xAA);
-    bad_dcid[0] = 0xC0;
-    bad_dcid[1] = 0x00;
-    bad_dcid[2] = 0x00;
-    bad_dcid[3] = 0x00;
-    bad_dcid[4] = 0x01;
-    bad_dcid[5] = 21; // DCID len > 20
-    bad_dcid[6 + 21] = 8; // SCID len
-    try std.testing.expect(decodeCheckedQuicV1Cids(&bad_dcid) == null);
+    // 1. Version 0 (Version Negotiation / 0x00000000) packets pass ngtcp2_pkt_decode_version_cid
+    // even with CIDs > 20 bytes, directly exercising our dcidlen/scidlen upper-bound checks
+    // and our version == NGTCP2_PROTO_VER_V1 check.
+    var v0_bad_dcid: [64]u8 = @splat(0xAA);
+    v0_bad_dcid[0] = 0xC0;
+    v0_bad_dcid[1] = 0x00;
+    v0_bad_dcid[2] = 0x00;
+    v0_bad_dcid[3] = 0x00;
+    v0_bad_dcid[4] = 0x00; // version 0
+    v0_bad_dcid[5] = 21; // DCID len > 20
+    v0_bad_dcid[6 + 21] = 8;
+    try std.testing.expect(decodeCheckedQuicV1Cids(&v0_bad_dcid) == null);
 
-    // Crafted long-header packet with 8-byte DCID and 21-byte SCID (> NGTCP2_MAX_CIDLEN=20).
-    var bad_scid: [64]u8 = @splat(0xBB);
-    bad_scid[0] = 0xC0;
-    bad_scid[1] = 0x00;
-    bad_scid[2] = 0x00;
-    bad_scid[3] = 0x00;
-    bad_scid[4] = 0x01;
-    bad_scid[5] = 8;
-    bad_scid[6 + 8] = 21; // SCID len > 20
-    try std.testing.expect(decodeCheckedQuicV1Cids(&bad_scid) == null);
+    var v0_bad_scid: [64]u8 = @splat(0xBB);
+    v0_bad_scid[0] = 0xC0;
+    v0_bad_scid[1] = 0x00;
+    v0_bad_scid[2] = 0x00;
+    v0_bad_scid[3] = 0x00;
+    v0_bad_scid[4] = 0x00; // version 0
+    v0_bad_scid[5] = 8;
+    v0_bad_scid[6 + 8] = 21; // SCID len > 20
+    try std.testing.expect(decodeCheckedQuicV1Cids(&v0_bad_scid) == null);
 
-    // Crafted unknown-version long-header packet with 32-byte DCID (accepted by ngtcp2_pkt_decode_version_cid).
-    var bad_ver: [80]u8 = @splat(0xCC);
-    bad_ver[0] = 0xC0;
-    bad_ver[1] = 0x1A;
-    bad_ver[2] = 0x2A;
-    bad_ver[3] = 0x3A;
-    bad_ver[4] = 0x4A;
-    bad_ver[5] = 32;
-    bad_ver[6 + 32] = 8;
-    try std.testing.expect(decodeCheckedQuicV1Cids(&bad_ver) == null);
+    var v0_in_range: [32]u8 = @splat(0xCC);
+    v0_in_range[0] = 0xC0;
+    v0_in_range[1] = 0x00;
+    v0_in_range[2] = 0x00;
+    v0_in_range[3] = 0x00;
+    v0_in_range[4] = 0x00; // version 0 with valid 8-byte CIDs -> reaches version != V1 check
+    v0_in_range[5] = 8;
+    v0_in_range[14] = 8;
+    try std.testing.expect(decodeCheckedQuicV1Cids(&v0_in_range) == null);
 
-    // Non-Initial QUIC v1 long-header packets (Handshake 0xE0, 0-RTT 0xD0, fixed-bit-0 0x80)
-    // and Initial packets with DCID < 8 bytes (RFC 9000 §7.2) must be rejected.
+    // 2. QUIC v1 packets with oversized CIDs or non-Initial types are rejected.
+    var v1_bad_dcid = v0_bad_dcid;
+    v1_bad_dcid[4] = 0x01;
+    try std.testing.expect(decodeCheckedQuicV1Cids(&v1_bad_dcid) == null);
+
     var non_init: [32]u8 = @splat(0);
     non_init[0] = 0xE0; // Handshake
     non_init[4] = 0x01;
@@ -1301,12 +1317,10 @@ test "decodeCheckedQuicV1Cids rejects oversized CIDs and non-v1 versions without
     non_init[10] = 8;
     try std.testing.expect(decodeCheckedQuicV1Cids(&non_init) == null);
 
-    // Valid QUIC v1 long-header packet with 8-byte DCID and 8-byte SCID.
-    var valid: [32]u8 = @splat(0);
+    // 3. Valid QUIC v1 long-header prefix decodes CIDs via decodeCheckedQuicV1Cids,
+    // but a short 23-byte datagram (< 1200 bytes) is rejected by acceptCheckedQuicV1Initial.
+    var valid: [23]u8 = @splat(0);
     valid[0] = 0xC0;
-    valid[1] = 0x00;
-    valid[2] = 0x00;
-    valid[3] = 0x00;
     valid[4] = 0x01;
     valid[5] = 8;
     @memcpy(valid[6..14], "DCID1234");
@@ -1317,13 +1331,11 @@ test "decodeCheckedQuicV1Cids rejects oversized CIDs and non-v1 versions without
     try std.testing.expectEqualStrings("DCID1234", cids.dcid.data[0..8]);
     try std.testing.expectEqual(@as(usize, 8), cids.scid.datalen);
     try std.testing.expectEqualStrings("SCID5678", cids.scid.data[0..8]);
+    try std.testing.expect(acceptCheckedQuicV1Initial(&valid) == null);
 
-    // Valid QUIC v1 long-header packet with 0-byte SCID (permitted by RFC 9000).
+    // 4. Valid QUIC v1 long-header packet with 0-byte SCID (permitted by RFC 9000).
     var zero_scid: [24]u8 = @splat(0);
     zero_scid[0] = 0xC0;
-    zero_scid[1] = 0x00;
-    zero_scid[2] = 0x00;
-    zero_scid[3] = 0x00;
     zero_scid[4] = 0x01;
     zero_scid[5] = 8;
     @memcpy(zero_scid[6..14], "DCIDZERO");
