@@ -516,6 +516,181 @@ fn encodeLowerHex(bytes: []const u8, out: []u8) void {
     }
 }
 
+pub const AccessLogEntry = struct {
+    timestamp_ns: i64 = 0,
+    method: []const u8,
+    path: []const u8,
+    host: []const u8 = "",
+    route_id: []const u8 = "",
+    upstream: []const u8 = "",
+    status_code: u16,
+    duration_ns: u64,
+    upstream_duration_ns: ?u64 = null,
+    request_bytes: u64 = 0,
+    response_bytes: u64 = 0,
+    peer_ip: []const u8 = "",
+    protocol: []const u8 = "HTTP/1.1",
+    trace_id: ?[16]u8 = null,
+    span_id: ?[8]u8 = null,
+};
+
+pub const AccessLogHook = struct {
+    ctx: ?*anyopaque = null,
+    emit_fn: *const fn (ctx: ?*anyopaque, entry: *const AccessLogEntry) void,
+
+    pub fn emit(self: AccessLogHook, entry: *const AccessLogEntry) void {
+        self.emit_fn(self.ctx, entry);
+    }
+};
+
+fn appendSlice(out: []u8, pos: *usize, slice: []const u8) error{NoSpaceLeft}!void {
+    if (slice.len > out.len - pos.*) return error.NoSpaceLeft;
+    @memcpy(out[pos.* .. pos.* + slice.len], slice);
+    pos.* += slice.len;
+}
+
+/// Writes `raw` as a strictly escaped RFC 8259 JSON string (including surrounding quotes).
+/// Escapes quotes, backslashes, all ASCII control characters (< 0x20), and replaces invalid
+/// UTF-8 byte sequences with `\ufffd` so untrusted HTTP fields never produce malformed JSON.
+fn appendJsonString(out: []u8, pos: *usize, raw: []const u8) error{NoSpaceLeft}!void {
+    const hex = "0123456789abcdef";
+    try appendSlice(out, pos, "\"");
+
+    var i: usize = 0;
+    while (i < raw.len) {
+        const b = raw[i];
+        switch (b) {
+            '"' => {
+                try appendSlice(out, pos, "\\\"");
+                i += 1;
+            },
+            '\\' => {
+                try appendSlice(out, pos, "\\\\");
+                i += 1;
+            },
+            0x08 => {
+                try appendSlice(out, pos, "\\b");
+                i += 1;
+            },
+            0x0C => {
+                try appendSlice(out, pos, "\\f");
+                i += 1;
+            },
+            '\n' => {
+                try appendSlice(out, pos, "\\n");
+                i += 1;
+            },
+            '\r' => {
+                try appendSlice(out, pos, "\\r");
+                i += 1;
+            },
+            '\t' => {
+                try appendSlice(out, pos, "\\t");
+                i += 1;
+            },
+            0x00...0x07, 0x0B, 0x0E...0x1F => {
+                const esc = [_]u8{ '\\', 'u', '0', '0', hex[b >> 4], hex[b & 0x0F] };
+                try appendSlice(out, pos, &esc);
+                i += 1;
+            },
+            0x20...0x21, 0x23...0x5B, 0x5D...0x7F => {
+                try appendSlice(out, pos, raw[i .. i + 1]);
+                i += 1;
+            },
+            else => {
+                const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
+                    try appendSlice(out, pos, "\\ufffd");
+                    i += 1;
+                    continue;
+                };
+                if (seq_len <= raw.len - i and std.unicode.utf8ValidateSlice(raw[i .. i + seq_len])) {
+                    try appendSlice(out, pos, raw[i .. i + seq_len]);
+                    i += seq_len;
+                } else {
+                    try appendSlice(out, pos, "\\ufffd");
+                    i += 1;
+                }
+            },
+        }
+    }
+
+    try appendSlice(out, pos, "\"");
+}
+
+/// Formats a single `AccessLogEntry` as an RFC 8259 JSON object into `out` with
+/// zero heap allocation.
+pub fn formatAccessLogJson(
+    entry: *const AccessLogEntry,
+    out: []u8,
+) error{NoSpaceLeft}![]const u8 {
+    var pos: usize = 0;
+
+    const ts_part = try std.fmt.bufPrint(out[pos..], "{{\"timestamp_ns\":{d},\"method\":", .{entry.timestamp_ns});
+    pos += ts_part.len;
+    try appendJsonString(out, &pos, entry.method);
+
+    try appendSlice(out, &pos, ",\"path\":");
+    try appendJsonString(out, &pos, entry.path);
+
+    try appendSlice(out, &pos, ",\"host\":");
+    try appendJsonString(out, &pos, entry.host);
+
+    try appendSlice(out, &pos, ",\"route_id\":");
+    try appendJsonString(out, &pos, entry.route_id);
+
+    try appendSlice(out, &pos, ",\"upstream\":");
+    try appendJsonString(out, &pos, entry.upstream);
+
+    const metrics_part = try std.fmt.bufPrint(
+        out[pos..],
+        ",\"status_code\":{d},\"duration_ns\":{d},\"upstream_duration_ns\":",
+        .{ entry.status_code, entry.duration_ns },
+    );
+    pos += metrics_part.len;
+    if (entry.upstream_duration_ns) |up_ns| {
+        const up_part = try std.fmt.bufPrint(out[pos..], "{d}", .{up_ns});
+        pos += up_part.len;
+    } else {
+        try appendSlice(out, &pos, "null");
+    }
+
+    const bytes_part = try std.fmt.bufPrint(
+        out[pos..],
+        ",\"request_bytes\":{d},\"response_bytes\":{d},\"peer_ip\":",
+        .{ entry.request_bytes, entry.response_bytes },
+    );
+    pos += bytes_part.len;
+    try appendJsonString(out, &pos, entry.peer_ip);
+
+    try appendSlice(out, &pos, ",\"protocol\":");
+    try appendJsonString(out, &pos, entry.protocol);
+
+    try appendSlice(out, &pos, ",\"trace_id\":");
+    if (entry.trace_id) |tid| {
+        var trace_hex: [32]u8 = undefined;
+        encodeLowerHex(&tid, &trace_hex);
+        try appendSlice(out, &pos, "\"");
+        try appendSlice(out, &pos, &trace_hex);
+        try appendSlice(out, &pos, "\"");
+    } else {
+        try appendSlice(out, &pos, "null");
+    }
+
+    try appendSlice(out, &pos, ",\"span_id\":");
+    if (entry.span_id) |sid| {
+        var span_hex: [16]u8 = undefined;
+        encodeLowerHex(&sid, &span_hex);
+        try appendSlice(out, &pos, "\"");
+        try appendSlice(out, &pos, &span_hex);
+        try appendSlice(out, &pos, "\"");
+    } else {
+        try appendSlice(out, &pos, "null");
+    }
+
+    try appendSlice(out, &pos, "}");
+    return out[0..pos];
+}
+
 test "TraceContext parses and round-trips valid W3C traceparent" {
     const sample = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
     const parsed = TraceContext.parseTraceparent(sample) orelse return error.TestUnexpectedResult;
@@ -631,4 +806,112 @@ test "AtomicLatencyHistogram and formatPrometheusWithMetrics validate label gram
     // Saturating sum_ns under lock does not wrap on u64 overflow
     atomic_hist.record(std.math.maxInt(u64));
     try std.testing.expectEqual(std.math.maxInt(u64), atomic_hist.snapshot().sum_ns);
+}
+
+test "formatAccessLogJson emits valid RFC 8259 JSON with route metadata and escaping" {
+    const entry = AccessLogEntry{
+        .timestamp_ns = 1_700_000_000_123_456_789,
+        .method = "POST",
+        .path = "/api/v1/caf\xc3\xa9?q=\"a\\b\"\x08\x0c\r\n\t\x01\xed\xa0\x80\xff",
+        .host = "api.example.com",
+        .route_id = "route-api-v1",
+        .upstream = "10.0.0.12:8080",
+        .status_code = 201,
+        .duration_ns = 4_250_000,
+        .upstream_duration_ns = 3_900_000,
+        .request_bytes = 512,
+        .response_bytes = 2048,
+        .peer_ip = "203.0.113.42",
+        .protocol = "HTTP/2",
+        .trace_id = .{ 0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e, 0x47, 0x36 },
+        .span_id = .{ 0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7 },
+    };
+
+    var buf: [1024]u8 = undefined;
+    const json = try formatAccessLogJson(&entry, &buf);
+
+    const ParsedLog = struct {
+        timestamp_ns: i64,
+        method: []const u8,
+        path: []const u8,
+        host: []const u8,
+        route_id: []const u8,
+        upstream: []const u8,
+        status_code: u16,
+        duration_ns: u64,
+        upstream_duration_ns: ?u64,
+        request_bytes: u64,
+        response_bytes: u64,
+        peer_ip: []const u8,
+        protocol: []const u8,
+        trace_id: ?[]const u8,
+        span_id: ?[]const u8,
+    };
+
+    var parsed = try std.json.parseFromSlice(ParsedLog, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 1_700_000_000_123_456_789), parsed.value.timestamp_ns);
+    try std.testing.expectEqualStrings("POST", parsed.value.method);
+    try std.testing.expectEqualStrings("/api/v1/caf\xc3\xa9?q=\"a\\b\"\x08\x0c\r\n\t\x01\u{fffd}\u{fffd}\u{fffd}\u{fffd}", parsed.value.path);
+    try std.testing.expectEqualStrings("api.example.com", parsed.value.host);
+    try std.testing.expectEqualStrings("route-api-v1", parsed.value.route_id);
+    try std.testing.expectEqualStrings("10.0.0.12:8080", parsed.value.upstream);
+    try std.testing.expectEqual(@as(u16, 201), parsed.value.status_code);
+    try std.testing.expectEqual(@as(u64, 4_250_000), parsed.value.duration_ns);
+    try std.testing.expectEqual(@as(?u64, 3_900_000), parsed.value.upstream_duration_ns);
+    try std.testing.expectEqual(@as(u64, 512), parsed.value.request_bytes);
+    try std.testing.expectEqual(@as(u64, 2048), parsed.value.response_bytes);
+    try std.testing.expectEqualStrings("203.0.113.42", parsed.value.peer_ip);
+    try std.testing.expectEqualStrings("HTTP/2", parsed.value.protocol);
+    try std.testing.expectEqualStrings("4bf92f3577b34da6a3ce929d0e0e4736", parsed.value.trace_id.?);
+    try std.testing.expectEqualStrings("00f067aa0ba902b7", parsed.value.span_id.?);
+
+    // Optional fields serialize as JSON null when absent, and undersized buffers fail cleanly.
+    const minimal = AccessLogEntry{
+        .method = "GET",
+        .path = "/healthz",
+        .status_code = 200,
+        .duration_ns = 100,
+    };
+    const min_json = try formatAccessLogJson(&minimal, &buf);
+    var parsed_min = try std.json.parseFromSlice(ParsedLog, std.testing.allocator, min_json, .{});
+    defer parsed_min.deinit();
+    try std.testing.expect(parsed_min.value.upstream_duration_ns == null);
+    try std.testing.expect(parsed_min.value.trace_id == null);
+    try std.testing.expect(parsed_min.value.span_id == null);
+
+    var tiny: [32]u8 = undefined;
+    try std.testing.expectError(error.NoSpaceLeft, formatAccessLogJson(&entry, &tiny));
+}
+
+test "AccessLogHook dispatches per-request completion metadata" {
+    const Capture = struct {
+        count: u32 = 0,
+        last_status: u16 = 0,
+        last_route_len: usize = 0,
+
+        fn onLog(ctx: ?*anyopaque, entry: *const AccessLogEntry) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+            self.last_status = entry.status_code;
+            self.last_route_len = entry.route_id.len;
+        }
+    };
+
+    var cap = Capture{};
+    const hook = AccessLogHook{
+        .ctx = &cap,
+        .emit_fn = Capture.onLog,
+    };
+    const entry = AccessLogEntry{
+        .method = "GET",
+        .path = "/v1/status",
+        .route_id = "status-route",
+        .status_code = 200,
+        .duration_ns = 50_000,
+    };
+    hook.emit(&entry);
+    try std.testing.expectEqual(@as(u32, 1), cap.count);
+    try std.testing.expectEqual(@as(u16, 200), cap.last_status);
+    try std.testing.expectEqual(@as(usize, 12), cap.last_route_len);
 }
