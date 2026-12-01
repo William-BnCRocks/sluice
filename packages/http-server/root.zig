@@ -519,6 +519,19 @@ test "Server supports custom /healthz & /readyz handlers, pre_route hook, and Re
                 }.handle,
             },
             .{
+                .method = .GET,
+                .path = "/readyz",
+                .handler = struct {
+                    fn handle(_: *const RequestContext) Response {
+                        return .{
+                            .status = 200,
+                            .content_type = "application/json",
+                            .body = .{ .slice = "{\"ready\":true}" },
+                        };
+                    }
+                }.handle,
+            },
+            .{
                 .method = .POST,
                 .path = "/mcp",
                 .handler = struct {
@@ -536,6 +549,10 @@ test "Server supports custom /healthz & /readyz handlers, pre_route hook, and Re
     try std.testing.expectEqualStrings("{\"status\":\"healthy\"}", hz.body.slice);
     try std.testing.expectEqual(@as(u32, 2), hz.header_count);
 
+    const rz_ok = srv.dispatchRaw("GET /readyz HTTP/1.1\r\nHost: local\r\n\r\n", null, 15);
+    try std.testing.expectEqual(@as(u16, 200), rz_ok.status);
+    try std.testing.expectEqualStrings("{\"ready\":true}", rz_ok.body.slice);
+
     const bad_mcp = srv.dispatchRaw("POST /mcp?session=1 HTTP/1.1\r\nHost: local\r\n\r\n", null, 20);
     try std.testing.expectEqual(@as(u16, 400), bad_mcp.status);
     try std.testing.expectEqualStrings("missing protocol version", bad_mcp.body.slice);
@@ -543,6 +560,12 @@ test "Server supports custom /healthz & /readyz handlers, pre_route hook, and Re
     const ok_mcp = srv.dispatchRaw("POST /mcp?session=1 HTTP/1.1\r\nHost: local\r\nMCP-Protocol-Version: 2025-06-18\r\n\r\n", null, 30);
     try std.testing.expectEqual(@as(u16, 200), ok_mcp.status);
     try std.testing.expectEqualStrings("session=1", ok_mcp.body.slice);
+
+    srv.beginDrain();
+    const rz_drain = srv.dispatchRaw("GET /readyz HTTP/1.1\r\nHost: local\r\n\r\n", null, 40);
+    try std.testing.expectEqual(@as(u16, 503), rz_drain.status);
+    try std.testing.expectEqual(@as(?u32, 5), rz_drain.retry_after_sec);
+    try std.testing.expectEqualStrings("draining", rz_drain.body.slice);
 }
 
 test "Response.sandboxedHtml and setCookie enforce fail-closed security invariants" {

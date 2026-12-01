@@ -901,3 +901,218 @@ test "TlsPump streams 128 KB BodySource.stream over ALPN HTTP/2 inside SimNet (z
     try std.testing.expectEqual(@as(usize, 131_072), cli_state.total_bytes);
     try std.testing.expectEqual(@as(usize, 131_072), cli_state.total_q);
 }
+
+test "TlsPump beginDrain refuses new HTTP/2 streams while flushing in-flight stream responses" {
+    if (!build_options.enable_tls or !build_options.enable_h2) return;
+    const io = std.testing.io;
+
+    const H2DrainApp = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/alpha",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .content_type = "text/plain", .body = .{ .slice = "alpha-ok" } };
+                    }
+                }.handle,
+            },
+            .{
+                .method = .GET,
+                .path = "/beta",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .content_type = "text/plain", .body = .{ .slice = "beta-ok" } };
+                    }
+                }.handle,
+            },
+        },
+    });
+
+    var app: H2DrainApp = .{};
+    var pump = try TlsPump(4, 32).init(io, .{ .idle_timeout_ns = 10_000_000_000, .enable_h2 = true });
+    defer pump.deinit();
+
+    var sim = core_io.SimNet(256).init(0x51C3_0077, .{
+        .drop_pct = 0,
+        .min_delay_ns = 1_000_000,
+        .max_jitter_ns = 0,
+    });
+    const cli_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 2 }, .port = 50077 };
+    const srv_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 1 }, .port = 443 };
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_ssl);
+    const h2_alpn = "\x02h2";
+    try std.testing.expectEqual(@as(c_int, 0), c.SSL_set_alpn_protos(cli_ssl, h2_alpn.ptr, h2_alpn.len));
+    var cli_int: ?*c.BIO = null;
+    var cli_net: ?*c.BIO = null;
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, bio_buf_bytes, &cli_net, bio_buf_bytes));
+    defer _ = c.BIO_free(cli_net);
+    c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+    c.SSL_set_connect_state(cli_ssl);
+
+    const CliDrainState = struct {
+        s1_body: [64]u8 = @splat(0),
+        s1_len: usize = 0,
+        s1_closed: bool = false,
+        s1_err: u32 = 0,
+        s3_len: usize = 0,
+        s3_closed: bool = false,
+        s3_err: u32 = 0,
+        fn onData(_: ?*c.nghttp2_session, _: u8, stream_id: i32, data: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            if (stream_id == 1 and st.s1_len + len <= st.s1_body.len) {
+                @memcpy(st.s1_body[st.s1_len .. st.s1_len + len], data[0..len]);
+                st.s1_len += len;
+            } else if (stream_id == 3) {
+                st.s3_len += len;
+            }
+            return 0;
+        }
+        fn onClose(_: ?*c.nghttp2_session, stream_id: i32, err_code: u32, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            if (stream_id == 1) {
+                st.s1_closed = true;
+                st.s1_err = err_code;
+            } else if (stream_id == 3) {
+                st.s3_closed = true;
+                st.s3_err = err_code;
+            }
+            return 0;
+        }
+    };
+
+    var cli_state = CliDrainState{};
+    var cli_cbs: ?*c.nghttp2_session_callbacks = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cli_cbs));
+    defer c.nghttp2_session_callbacks_del(cli_cbs);
+    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cli_cbs, CliDrainState.onData);
+    c.nghttp2_session_callbacks_set_on_stream_close_callback(cli_cbs, CliDrainState.onClose);
+
+    var cli_sess: ?*c.nghttp2_session = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&cli_sess, cli_cbs, &cli_state));
+    defer c.nghttp2_session_del(cli_sess);
+
+    const conn_id = try pump.openConn(0);
+    var h2_started = false;
+    var pending_s1: ?HttpRequestEvent = null;
+    var drain_started = false;
+    var s1_dispatched = false;
+    var dispatched_requests: u32 = 0;
+    var scratch: [1024]u8 = undefined;
+    var pkt_buf: [core_io.datagram_bytes_max]u8 = undefined;
+    var chunk_buf: [1024]u8 = undefined;
+    var ssl_rx: [8192]u8 = undefined;
+
+    for (0..120) |_| {
+        if (!h2_started) {
+            if (c.SSL_do_handshake(cli_ssl) == 1) {
+                try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(cli_sess, c.NGHTTP2_FLAG_NONE, null, 0));
+                var req1 = [_]c.nghttp2_nv{
+                    testMakeNv(":method", "GET"),
+                    testMakeNv(":scheme", "https"),
+                    testMakeNv(":authority", "sim.local"),
+                    testMakeNv(":path", "/alpha"),
+                };
+                try std.testing.expectEqual(@as(i32, 1), c.nghttp2_submit_request2(cli_sess, null, &req1, req1.len, null, null));
+                h2_started = true;
+            }
+        }
+
+        if (h2_started) {
+            for (0..16) |_| {
+                var out_ptr: [*c]const u8 = null;
+                const n = c.nghttp2_session_mem_send2(cli_sess, &out_ptr);
+                if (n <= 0) break;
+                _ = c.SSL_write(cli_ssl, out_ptr, @intCast(n));
+            }
+            for (0..16) |_| {
+                const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
+                if (rn <= 0) break;
+                _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+            }
+        }
+
+        while (true) {
+            const n = c.BIO_read(cli_net.?, &chunk_buf, chunk_buf.len);
+            if (n <= 0) break;
+            try sim.send(cli_addr, srv_addr, chunk_buf[0..@intCast(n)]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(srv_addr, &pkt_buf)) |pkt| {
+            if (pump.activeCount() > 0) {
+                _ = try pump.feedCiphertext(conn_id, pkt_buf[0..pkt.len], sim.now_ns);
+            }
+        }
+
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .http_request => |req_ev| {
+                    dispatched_requests += 1;
+                    pending_s1 = req_ev;
+                },
+                else => {},
+            }
+        }
+
+        // Once stream 1 is queued in-flight, beginDrain() and immediately send stream 3 from client
+        // before dispatching stream 1's response.
+        if (pending_s1 != null and !drain_started) {
+            pump.beginDrain();
+            drain_started = true;
+            var req3 = [_]c.nghttp2_nv{
+                testMakeNv(":method", "GET"),
+                testMakeNv(":scheme", "https"),
+                testMakeNv(":authority", "sim.local"),
+                testMakeNv(":path", "/beta"),
+            };
+            try std.testing.expectEqual(@as(i32, 3), c.nghttp2_submit_request2(cli_sess, null, &req3, req3.len, null, null));
+            continue;
+        }
+
+        // After stream 3 has been refused during drain, dispatch the in-flight response for stream 1.
+        if (drain_started and cli_state.s3_closed and !s1_dispatched) {
+            try pump.dispatchApp(H2DrainApp, &app, null, pending_s1.?, &scratch);
+            s1_dispatched = true;
+        }
+
+        for (0..8) |_| {
+            const n = pump.drainCiphertext(conn_id, &chunk_buf);
+            if (n == 0) break;
+            try sim.send(srv_addr, cli_addr, chunk_buf[0..n]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(cli_addr, &pkt_buf)) |pkt| {
+            var off: usize = 0;
+            while (off < pkt.len) {
+                const w = c.BIO_write(cli_net.?, pkt_buf[off..pkt.len].ptr, @intCast(pkt.len - off));
+                if (w > 0) {
+                    off += @intCast(w);
+                } else {
+                    const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
+                    if (rn > 0 and h2_started) {
+                        _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                    } else if (rn <= 0) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (cli_state.s1_closed and cli_state.s3_closed and pump.activeCount() == 0) break;
+    }
+
+    try std.testing.expectEqual(@as(u32, 1), dispatched_requests);
+    try std.testing.expect(cli_state.s3_closed);
+    try std.testing.expectEqual(@as(u32, c.NGHTTP2_REFUSED_STREAM), cli_state.s3_err);
+    try std.testing.expectEqual(@as(usize, 0), cli_state.s3_len);
+    try std.testing.expect(cli_state.s1_closed);
+    try std.testing.expectEqual(@as(u32, c.NGHTTP2_NO_ERROR), cli_state.s1_err);
+    try std.testing.expectEqualStrings("alpha-ok", cli_state.s1_body[0..cli_state.s1_len]);
+    try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
+}
