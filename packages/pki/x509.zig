@@ -183,37 +183,35 @@ pub fn verifyCertPin(cert_raw: *anyopaque, expected_sha256: [32]u8) !bool {
     return std.crypto.timing_safe.eql([32]u8, actual, expected_sha256);
 }
 
-/// Extracts the unsigned 64-bit certificate serial number from an `X509` pointer.
-/// Fails closed with `error.InvalidSerial` if the serial is missing, zero, negative,
-/// or exceeds `u64`.
+/// Extracts a 64-bit certificate serial identifier from an `X509` pointer.
+/// Supports both `<= 64-bit` positive integers directly and standard 9–20 byte
+/// positive RFC 5280 serial numbers (folded deterministically via SHA-256 into a
+/// non-zero `u64`). Fails closed with `error.InvalidSerial` if the serial is
+/// missing, zero, negative, or exceeds 20 octets.
 pub fn extractCertSerial(cert_raw: *anyopaque) error{ CryptoDisabled, InvalidSerial }!u64 {
     if (!build_options.enable_tls) return error.CryptoDisabled;
     const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
     const asn1_serial = c.X509_get_serialNumber(cert) orelse return error.InvalidSerial;
-    var val: u64 = 0;
-    if (c.ASN1_INTEGER_get_uint64(&val, asn1_serial) != 1 or val == 0) {
-        return error.InvalidSerial;
-    }
-    return val;
-}
-
-/// Extracts a 64-bit certificate serial identifier for `PeerCert`, supporting both
-/// `<= 64-bit` integers and standard 16–20 byte (RFC 5280) positive serial numbers
-/// (using the low 64 bits or SHA-256 fold when wider than 8 bytes, never returning 0).
-pub fn extractCertSerialForPeer(cert_raw: *anyopaque) error{ CryptoDisabled, InvalidSerial }!u64 {
-    if (!build_options.enable_tls) return error.CryptoDisabled;
-    if (extractCertSerial(cert_raw)) |s| return s else |_| {}
-    const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
-    const asn1_serial = c.X509_get_serialNumber(cert) orelse return error.InvalidSerial;
     if (asn1_serial.*.type == c.V_ASN1_NEG_INTEGER) return error.InvalidSerial;
+    var val: u64 = 0;
+    if (c.ASN1_INTEGER_get_uint64(&val, asn1_serial) == 1) {
+        if (val == 0) return error.InvalidSerial;
+        return val;
+    }
     const data_ptr = c.ASN1_STRING_get0_data(@ptrCast(asn1_serial)) orelse return error.InvalidSerial;
     const len_i = c.ASN1_STRING_length(@ptrCast(asn1_serial));
     if (len_i <= 0 or len_i > 20) return error.InvalidSerial;
     const raw = data_ptr[0..@intCast(len_i)];
+    if (std.mem.allEqual(u8, raw, 0)) return error.InvalidSerial;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
     const folded = std.mem.readInt(u64, digest[0..8], .big);
     return if (folded == 0) 1 else folded;
+}
+
+/// Alias for `extractCertSerial` supporting 1..20 byte positive RFC 5280 certificate serials.
+pub fn extractCertSerialForPeer(cert_raw: *anyopaque) error{ CryptoDisabled, InvalidSerial }!u64 {
+    return extractCertSerial(cert_raw);
 }
 
 fn parseTwoDigits(s: []const u8) ?u8 {
@@ -455,7 +453,7 @@ fn pumpBio(src_net: *c.BIO, dst_net: *c.BIO) void {
     }
 }
 
-test "X.509 PEM export and import round-trip" {
+test "X.509 PEM export and import round-trip and 16-byte serial folding" {
     if (!build_options.enable_tls) return;
     var leaf = try issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 7, 3600);
     defer leaf.deinit();
@@ -473,6 +471,14 @@ test "X.509 PEM export and import round-trip" {
     defer reloaded.deinit();
     try std.testing.expectEqual(@as(c_int, 1), c.X509_check_private_key(reloaded.cert, reloaded.pkey));
     try std.testing.expect((try extractCertNotAfterEpoch(reloaded.cert)) > 1_700_000_000);
+
+    // 16-byte positive serial succeeds via deterministic SHA-256 fold in extractCertSerial.
+    const asn1_s = c.X509_get_serialNumber(reloaded.cert).?;
+    const s16 = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10 };
+    try std.testing.expectEqual(@as(c_int, 1), c.ASN1_STRING_set(@ptrCast(asn1_s), &s16, s16.len));
+    asn1_s.*.type = c.V_ASN1_INTEGER;
+    const folded = try extractCertSerial(reloaded.cert);
+    try std.testing.expect(folded != 0);
 }
 
 test "X.509 v3 LoopbackMtlsHarness and SPKI/cert pinning complete mutual TLS 1.3 handshake" {

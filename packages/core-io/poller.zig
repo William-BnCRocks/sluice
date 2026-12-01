@@ -25,10 +25,14 @@ const win_poll_nval: i16 = 0x0004;
 const win_fionbio: i32 = @bitCast(@as(u32, 0x8004667E));
 const win_wsaewouldblock: i32 = 10035;
 const win_wsaeconnreset: i32 = 10054;
+const win_sol_socket: i32 = 0xffff;
+const win_so_sndtimeo: i32 = 0x1005;
+const win_so_rcvtimeo: i32 = 0x1006;
 
 const ws2 = if (is_windows) struct {
     extern "ws2_32" fn WSAPoll(fdArray: [*]WsaPollFd, fds: u32, timeout: i32) callconv(.winapi) i32;
     extern "ws2_32" fn ioctlsocket(s: SocketHandle, cmd: i32, argp: *u32) callconv(.winapi) i32;
+    extern "ws2_32" fn setsockopt(s: SocketHandle, level: i32, optname: i32, optval: [*]const u8, optlen: i32) callconv(.winapi) i32;
     extern "ws2_32" fn closesocket(s: SocketHandle) callconv(.winapi) i32;
     extern "ws2_32" fn accept(s: SocketHandle, addr: ?*anyopaque, addrlen: ?*i32) callconv(.winapi) SocketHandle;
     extern "ws2_32" fn recv(s: SocketHandle, buf: [*]u8, len: i32, flags: i32) callconv(.winapi) i32;
@@ -46,6 +50,31 @@ pub fn isValid(sock: SocketHandle) bool {
         return sock != invalid_socket;
     } else {
         return sock >= 0;
+    }
+}
+
+pub fn setCloseOnExec(sock: SocketHandle) void {
+    if (!isValid(sock)) return;
+    if (comptime is_windows) return;
+    const fd_flags = std.posix.system.fcntl(sock, std.posix.F.GETFD, @as(usize, 0));
+    if (std.posix.errno(fd_flags) != .SUCCESS) return;
+    const cur_fd: usize = if (@typeInfo(@TypeOf(fd_flags)).int.signedness == .signed)
+        @intCast(fd_flags)
+    else
+        fd_flags;
+    _ = std.posix.system.fcntl(sock, std.posix.F.SETFD, cur_fd | @as(usize, std.posix.FD_CLOEXEC));
+}
+
+pub fn setWindowsTimeouts(sock: SocketHandle, recv_ms: u32, send_ms: u32) void {
+    if (!isValid(sock)) return;
+    if (comptime !is_windows) return;
+    if (recv_ms > 0) {
+        const val = std.mem.toBytes(recv_ms);
+        _ = ws2.setsockopt(sock, win_sol_socket, win_so_rcvtimeo, &val, @intCast(val.len));
+    }
+    if (send_ms > 0) {
+        const val = std.mem.toBytes(send_ms);
+        _ = ws2.setsockopt(sock, win_sol_socket, win_so_sndtimeo, &val, @intCast(val.len));
     }
 }
 
@@ -121,49 +150,86 @@ fn decodeIpv4Sockaddr(storage: *const [128]u8, len: usize) struct { ip_v4: [4]u8
     return .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 };
 }
 
-/// Non-blocking accept on a listener socket returning a non-blocking client socket.
-/// Ensures the listener is in non-blocking mode and never panics on `EAGAIN`/`WSAEWOULDBLOCK`
-/// when a queued client resets before `accept` runs.
-pub fn acceptNonBlocking(listen_sock: SocketHandle) AcceptOutcome {
+/// Non-blocking accept on a listener socket returning a non-blocking client socket with peer IPv4 address.
+pub fn acceptPeerNonBlocking(listen_sock: SocketHandle) AcceptPeerOutcome {
     if (!isValid(listen_sock)) return .err;
     if (!setNonBlocking(listen_sock)) return .err;
+    var addr_storage: [128]u8 align(8) = @splat(0);
     if (comptime is_windows) {
-        const client = ws2.accept(listen_sock, null, null);
+        var addr_len: i32 = @intCast(addr_storage.len);
+        const client = ws2.accept(listen_sock, @ptrCast(&addr_storage), &addr_len);
         if (isValid(client)) {
             if (!setNonBlocking(client)) {
                 closeSocket(client);
                 return .err;
             }
-            return .{ .accepted = client };
+            const peer = decodeIpv4Sockaddr(&addr_storage, if (addr_len > 0) @intCast(addr_len) else 0);
+            return .{ .accepted = .{
+                .handle = client,
+                .ip_v4 = peer.ip_v4,
+                .port = peer.port,
+            } };
         }
         const werr = ws2.WSAGetLastError();
         if (werr == win_wsaewouldblock or werr == win_wsaeconnreset) return .would_block;
         return .err;
     } else {
-        const rc = std.posix.system.accept(listen_sock, null, null);
+        var addr_len: std.posix.socklen_t = @intCast(addr_storage.len);
+        const rc = std.posix.system.accept(listen_sock, @ptrCast(&addr_storage), &addr_len);
         const err = std.posix.errno(rc);
         if (err == .SUCCESS) {
             const client: SocketHandle = @intCast(rc);
+            setCloseOnExec(client);
             const one: c_int = 1;
             std.posix.setsockopt(client, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(one)) catch {};
             if (!setNonBlocking(client)) {
                 closeSocket(client);
                 return .err;
             }
-            return .{ .accepted = client };
+            const peer = decodeIpv4Sockaddr(&addr_storage, @intCast(addr_len));
+            return .{ .accepted = .{
+                .handle = client,
+                .ip_v4 = peer.ip_v4,
+                .port = peer.port,
+            } };
         }
         if (err == .AGAIN or err == .INTR or err == .CONNABORTED) return .would_block;
         return .err;
     }
 }
 
+/// Non-blocking accept on a listener socket returning a non-blocking client socket.
+/// Ensures the listener is in non-blocking mode and never panics on `EAGAIN`/`WSAEWOULDBLOCK`
+/// when a queued client resets before `accept` runs.
+pub fn acceptNonBlocking(listen_sock: SocketHandle) AcceptOutcome {
+    return switch (acceptPeerNonBlocking(listen_sock)) {
+        .accepted => |peer| .{ .accepted = peer.handle },
+        .would_block => .would_block,
+        .err => .err,
+    };
+}
+
 /// Non-blocking accept on a listener socket that ensures the accepted client socket
-/// is placed in blocking mode (`O_NONBLOCK` cleared), preserving `SO_RCVTIMEO`/`SO_SNDTIMEO`
-/// and blocking `read`/`write` semantics while preventing `accept()` from hanging if
-/// readiness disappears between `poll` and `accept`.
+/// is placed in blocking mode (`O_NONBLOCK` cleared, `FD_CLOEXEC` set) and restores the
+/// listener socket's original blocking flags before returning.
 pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutcome {
     if (!isValid(listen_sock)) return .err;
+    const orig_flags = if (comptime !is_windows)
+        std.posix.system.fcntl(listen_sock, std.posix.F.GETFL, @as(usize, 0))
+    else
+        0;
     if (!setNonBlocking(listen_sock)) return .err;
+    defer {
+        if (comptime is_windows) {
+            _ = setBlocking(listen_sock);
+        } else if (std.posix.errno(orig_flags) == .SUCCESS) {
+            const raw_orig: usize = if (@typeInfo(@TypeOf(orig_flags)).int.signedness == .signed)
+                @intCast(orig_flags)
+            else
+                orig_flags;
+            _ = std.posix.system.fcntl(listen_sock, std.posix.F.SETFL, raw_orig);
+        }
+    }
     var addr_storage: [128]u8 align(8) = @splat(0);
     if (comptime is_windows) {
         var addr_len: i32 = @intCast(addr_storage.len);
@@ -189,6 +255,7 @@ pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutc
         const err = std.posix.errno(rc);
         if (err == .SUCCESS) {
             const client: SocketHandle = @intCast(rc);
+            setCloseOnExec(client);
             const one: c_int = 1;
             std.posix.setsockopt(client, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(one)) catch {};
             if (!setBlocking(client)) {

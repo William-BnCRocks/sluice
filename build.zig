@@ -13,7 +13,10 @@ pub fn build(b: *std.Build) void {
         .core
     else
         default_profile;
-    const enable_c_cores = explicit_c_cores orelse (profile_opt == .full);
+    const enable_c_cores = if (explicit_profile != null)
+        (profile_opt == .full)
+    else
+        (explicit_c_cores orelse (profile_opt == .full));
     const default_tls = (profile_opt != .core) or enable_c_cores;
     const default_h2 = (profile_opt == .h2 or profile_opt == .full) or (default_tls and enable_c_cores);
     const default_quic = (profile_opt == .full) or (default_tls and enable_c_cores);
@@ -437,7 +440,7 @@ fn buildNghttp2(
     b: *std.Build,
     dep: *std.Build.Dependency,
     target: std.Build.ResolvedTarget,
-    optimize: std.lang.Optimize,
+    optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
     const mod = b.createModule(.{
         .target = target,
@@ -490,7 +493,7 @@ fn buildNghttp3(
     b: *std.Build,
     dep: *std.Build.Dependency,
     target: std.Build.ResolvedTarget,
-    optimize: std.lang.Optimize,
+    optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
     const mod = b.createModule(.{
         .target = target,
@@ -548,7 +551,7 @@ fn buildNgtcp2(
     b: *std.Build,
     dep: *std.Build.Dependency,
     target: std.Build.ResolvedTarget,
-    optimize: std.lang.Optimize,
+    optimize: std.builtin.OptimizeMode,
     libcrypto: *std.Build.Step.Compile,
     libssl: *std.Build.Step.Compile,
 ) *std.Build.Step.Compile {

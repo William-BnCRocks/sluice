@@ -20,6 +20,36 @@ pub const ChunkFeedResult = struct {
     done: bool,
 };
 
+fn isStrictHexChunkSize(hex_str: []const u8) ?usize {
+    if (hex_str.len == 0 or hex_str.len > 16) return null;
+    var acc: usize = 0;
+    for (hex_str) |hc| {
+        const d: usize = if (hc >= '0' and hc <= '9')
+            hc - '0'
+        else if (hc >= 'a' and hc <= 'f')
+            10 + (hc - 'a')
+        else if (hc >= 'A' and hc <= 'F')
+            10 + (hc - 'A')
+        else
+            return null;
+        acc = std.math.mul(usize, acc, 16) catch return null;
+        acc = std.math.add(usize, acc, d) catch return null;
+    }
+    return acc;
+}
+
+fn isValidTrailerLine(tline: []const u8) bool {
+    const colon = std.mem.indexOfScalar(u8, tline, ':') orelse return false;
+    if (colon == 0) return false;
+    for (tline[0..colon]) |tc| {
+        if (tc <= 0x20 or tc >= 0x7F or tc == ':') return false;
+    }
+    for (tline[colon + 1 ..]) |vc| {
+        if (vc == '\r' or vc == '\n' or vc == 0) return false;
+    }
+    return true;
+}
+
 /// Sans-IO incremental HTTP/1.1 `Transfer-Encoding: chunked` decoder.
 /// Handles arbitrary TCP read splits across chunk-size hex lines, `\r\n`
 /// boundaries, chunk payloads, and trailing headers (`0\r\n...\r\n`).
@@ -39,8 +69,6 @@ pub const ChunkedDecoder = struct {
     line_len: usize = 0,
     chunk_remaining: usize = 0,
     trailer_len: usize = 0,
-    trailer_tail: [4]u8 = @splat(0),
-    trailer_tail_len: u8 = 0,
 
     pub fn isDone(self: *const ChunkedDecoder) bool {
         return self.state == .done;
@@ -67,19 +95,28 @@ pub const ChunkedDecoder = struct {
                         const size_line = self.line_buf[0 .. self.line_len - 1];
                         self.line_len = 0;
                         const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
-                        const hex_str = std.mem.trim(u8, size_line[0..semi], " \t");
-                        if (hex_str.len == 0) {
-                            self.state = .malformed;
-                            return error.MalformedChunked;
-                        }
-                        const chunk_len = std.fmt.parseInt(usize, hex_str, 16) catch {
+                        const hex_str = size_line[0..semi];
+                        const chunk_len = isStrictHexChunkSize(hex_str) orelse {
                             self.state = .malformed;
                             return error.MalformedChunked;
                         };
+                        if (semi < size_line.len) {
+                            const ext = size_line[semi + 1 ..];
+                            if (ext.len == 0) {
+                                self.state = .malformed;
+                                return error.MalformedChunked;
+                            }
+                            for (ext) |ec| {
+                                if (ec == '\r' or ec == '\n' or ec == 0) {
+                                    self.state = .malformed;
+                                    return error.MalformedChunked;
+                                }
+                            }
+                        }
                         if (chunk_len == 0) {
                             self.state = .trailers;
                             self.trailer_len = 0;
-                            self.trailer_tail_len = 0;
+                            self.line_len = 0;
                         } else {
                             self.chunk_remaining = chunk_len;
                             self.state = .chunk_data;
@@ -131,24 +168,28 @@ pub const ChunkedDecoder = struct {
                         self.state = .malformed;
                         return error.TrailersTooLarge;
                     }
-                    if (self.trailer_tail_len < 4) {
-                        self.trailer_tail[self.trailer_tail_len] = b;
-                        self.trailer_tail_len += 1;
+                    if (b == '\n') {
+                        if (self.line_len == 0 or self.line_buf[self.line_len - 1] != '\r') {
+                            self.state = .malformed;
+                            return error.MalformedChunked;
+                        }
+                        const tline = self.line_buf[0 .. self.line_len - 1];
+                        self.line_len = 0;
+                        if (tline.len == 0) {
+                            self.state = .done;
+                            break;
+                        }
+                        if (!isValidTrailerLine(tline)) {
+                            self.state = .malformed;
+                            return error.MalformedChunked;
+                        }
                     } else {
-                        self.trailer_tail[0] = self.trailer_tail[1];
-                        self.trailer_tail[1] = self.trailer_tail[2];
-                        self.trailer_tail[2] = self.trailer_tail[3];
-                        self.trailer_tail[3] = b;
-                    }
-                    // Immediate `\r\n` with no trailer headers terminates `0\r\n\r\n`.
-                    if (self.trailer_len == 2 and self.trailer_tail[0] == '\r' and self.trailer_tail[1] == '\n') {
-                        self.state = .done;
-                        break;
-                    }
-                    // Trailer headers terminate with `\r\n\r\n`.
-                    if (self.trailer_tail_len == 4 and std.mem.eql(u8, &self.trailer_tail, "\r\n\r\n")) {
-                        self.state = .done;
-                        break;
+                        if (self.line_len >= self.line_buf.len) {
+                            self.state = .malformed;
+                            return error.TrailersTooLarge;
+                        }
+                        self.line_buf[self.line_len] = b;
+                        self.line_len += 1;
                     }
                 },
             }
@@ -362,15 +403,27 @@ test "ChunkedDecoder decodes split chunk boundaries and trailers" {
     try std.testing.expectEqualStrings("hello world", out[0..out_len]);
 }
 
-test "ChunkedDecoder handles empty 0-chunk and rejects malformed framing" {
+test "ChunkedDecoder handles empty 0-chunk and rejects non-hex sizes or invalid trailers" {
     var dec = ChunkedDecoder{};
     var out: [16]u8 = undefined;
     const res = try dec.feed("0\r\n\r\n", &out);
     try std.testing.expect(res.done);
     try std.testing.expectEqual(@as(usize, 0), res.written);
 
-    var bad = ChunkedDecoder{};
-    try std.testing.expectError(error.MalformedChunked, bad.feed("ZZ\r\n", &out));
+    var bad1 = ChunkedDecoder{};
+    try std.testing.expectError(error.MalformedChunked, bad1.feed("ZZ\r\n", &out));
+
+    var bad2 = ChunkedDecoder{};
+    try std.testing.expectError(error.MalformedChunked, bad2.feed("+5\r\nhello\r\n0\r\n\r\n", &out));
+
+    var bad3 = ChunkedDecoder{};
+    try std.testing.expectError(error.MalformedChunked, bad3.feed("1_0\r\n", &out));
+
+    var bad4 = ChunkedDecoder{};
+    try std.testing.expectError(error.MalformedChunked, bad4.feed(" 5\r\nhello\r\n0\r\n\r\n", &out));
+
+    var bad5 = ChunkedDecoder{};
+    try std.testing.expectError(error.MalformedChunked, bad5.feed("0\r\nnot-a-valid-trailer\r\n\r\n", &out));
 }
 
 test "SseDecoder parses split leading UTF-8 BOM, persistent retry_ms, multi-line events, and [DONE]" {

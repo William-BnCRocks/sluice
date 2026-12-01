@@ -202,6 +202,26 @@ fn isCleanTargetOrHost(s: []const u8) bool {
     return true;
 }
 
+/// Validates a `Transfer-Encoding` header value as an ordered comma-separated token list.
+/// Requires `"chunked"` as the sole supported transfer-coding and rejects duplicate or
+/// non-chunked transfer-codings (such as `"xchunked"`, `"gzip"`, or `"chunked, gzip"`).
+fn parseTransferEncodingValue(value: []const u8, chunked_out: *bool) error{ InvalidHeader, AmbiguousFraming }!void {
+    var it = std.mem.splitScalar(u8, value, ',');
+    var saw_token = false;
+    while (it.next()) |raw_tok| {
+        const tok = std.mem.trim(u8, raw_tok, " \t");
+        if (tok.len == 0) return error.InvalidHeader;
+        saw_token = true;
+        if (chunked_out.*) return error.AmbiguousFraming;
+        if (std.ascii.eqlIgnoreCase(tok, "chunked")) {
+            chunked_out.* = true;
+        } else {
+            return error.AmbiguousFraming;
+        }
+    }
+    if (!saw_token) return error.InvalidHeader;
+}
+
 /// Zero-allocation sans-IO HTTP/1.1 outbound request encoder with strict header
 /// token and CR/LF/NUL injection rejection.
 pub fn encodeHttp1Request(req: OutboundRequest, out: []u8) EncodeError![]const u8 {
@@ -292,6 +312,7 @@ pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse
     const head = raw[0..head_end];
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     const status_line = lines.next() orelse return error.InvalidStatusLine;
+    if (!isCleanValue(status_line)) return error.InvalidStatusLine;
 
     if (!std.mem.startsWith(u8, status_line, "HTTP/1.1 ") and !std.mem.startsWith(u8, status_line, "HTTP/1.0 ")) {
         return error.InvalidStatusLine;
@@ -309,6 +330,7 @@ pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse
     };
 
     var has_content_length = false;
+    var has_transfer_encoding = false;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         if (line[0] == ' ' or line[0] == '\t') return error.ObsoleteLineFolding;
@@ -321,7 +343,9 @@ pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse
         for (name) |c| {
             if (c <= 0x20 or c >= 0x7F) return error.InvalidHeader;
         }
-        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        const raw_val = line[colon + 1 ..];
+        if (!isCleanValue(raw_val)) return error.InvalidHeader;
+        const value = std.mem.trim(u8, raw_val, " \t");
 
         if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
             if (has_content_length) return error.DuplicateContentLength;
@@ -332,29 +356,16 @@ pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse
             }
             resp.content_length = std.fmt.parseInt(u64, value, 10) catch return error.InvalidContentLength;
         } else if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
-            if (containsIgnoreCase(value, "chunked")) {
-                resp.chunked = true;
-            }
+            has_transfer_encoding = true;
+            try parseTransferEncodingValue(value, &resp.chunked);
         }
 
         resp.headers[resp.header_count] = .{ .name = name, .value = value };
         resp.header_count += 1;
     }
 
-    if (has_content_length and resp.chunked) return error.AmbiguousFraming;
+    if (has_content_length and has_transfer_encoding) return error.AmbiguousFraming;
     return resp;
-}
-
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    assert(needle.len > 0);
-    if (haystack.len < needle.len) return false;
-    const end = haystack.len - needle.len + 1;
-    for (0..end) |i| {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) {
-            return true;
-        }
-    }
-    return false;
 }
 
 fn sliceToSpan(base_ptr: [*]const u8, sub: []const u8) ByteSpan {
@@ -399,6 +410,7 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
     const head = raw[0..head_end];
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     const req_line = lines.next() orelse return error.InvalidRequestLine;
+    if (!isCleanValue(req_line)) return error.InvalidRequestLine;
 
     var parts = std.mem.splitScalar(u8, req_line, ' ');
     const method_str = parts.next() orelse return error.InvalidRequestLine;
@@ -409,6 +421,9 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
         return error.InvalidRequestLine;
     }
     if (path.len == 0) return error.InvalidRequestLine;
+    for (path) |pc| {
+        if (pc <= 0x20 or pc >= 0x7F) return error.InvalidRequestLine;
+    }
 
     const method = Method.parse(method_str) orelse return error.UnsupportedMethod;
 
@@ -419,6 +434,7 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
     };
 
     var has_content_length = false;
+    var has_transfer_encoding = false;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         if (line[0] == ' ' or line[0] == '\t') return error.ObsoleteLineFolding;
@@ -431,7 +447,9 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
         for (name) |c| {
             if (c <= 0x20 or c >= 0x7F) return error.InvalidHeader;
         }
-        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        const raw_val = line[colon + 1 ..];
+        if (!isCleanValue(raw_val)) return error.InvalidHeader;
+        const value = std.mem.trim(u8, raw_val, " \t");
 
         if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
             if (has_content_length) return error.DuplicateContentLength;
@@ -442,9 +460,8 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
             }
             req.content_length = std.fmt.parseInt(u64, value, 10) catch return error.InvalidContentLength;
         } else if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
-            if (containsIgnoreCase(value, "chunked")) {
-                req.chunked = true;
-            }
+            has_transfer_encoding = true;
+            try parseTransferEncodingValue(value, &req.chunked);
         } else if (std.ascii.eqlIgnoreCase(name, "Early-Data")) {
             if (std.mem.eql(u8, value, "1")) req.early_data = true;
         }
@@ -453,13 +470,12 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
         req.header_count += 1;
     }
 
-    // Hard smuggling guard: reject simultaneous Content-Length and Transfer-Encoding.
-    if (has_content_length and req.chunked) return error.AmbiguousFraming;
+    if (has_content_length and has_transfer_encoding) return error.AmbiguousFraming;
 
     return req;
 }
 
-test "parseHttp1Head and parseHttp1HeadSpans survive buffer reallocation" {
+test "parseHttp1Head and parseHttp1HeadSpans survive buffer reallocation and reject ambiguous Transfer-Encoding" {
     const ok_raw = "GET /healthz HTTP/1.1\r\nHost: example.com\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n\r\n";
     const req = try parseHttp1Head(ok_raw);
     try std.testing.expectEqual(Method.GET, req.method);
@@ -477,6 +493,10 @@ test "parseHttp1Head and parseHttp1HeadSpans survive buffer reallocation" {
 
     const smuggle_raw = "POST /api HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n";
     try std.testing.expectError(error.AmbiguousFraming, parseHttp1Head(smuggle_raw));
+    try std.testing.expectError(error.AmbiguousFraming, parseHttp1Head("POST /api HTTP/1.1\r\nTransfer-Encoding: xchunked\r\n\r\n"));
+    try std.testing.expectError(error.AmbiguousFraming, parseHttp1Head("POST /api HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"));
+    try std.testing.expectError(error.AmbiguousFraming, parseHttp1Head("POST /api HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: gzip\r\n\r\n"));
+    try std.testing.expectError(error.InvalidHeader, parseHttp1Head("GET / HTTP/1.1\r\nX-Test: a\nb\r\n\r\n"));
 
     const fold_raw = "GET / HTTP/1.1\r\nX-Test: a\r\n continued\r\n\r\n";
     try std.testing.expectError(error.ObsoleteLineFolding, parseHttp1Head(fold_raw));
@@ -516,6 +536,9 @@ test "encodeHttp1Request and parseHttp1ResponseHead round-trip and reject header
 
     const bad_resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n";
     try std.testing.expectError(error.AmbiguousFraming, parseHttp1ResponseHead(bad_resp));
+    try std.testing.expectError(error.AmbiguousFraming, parseHttp1ResponseHead("HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\n"));
+    try std.testing.expectError(error.AmbiguousFraming, parseHttp1ResponseHead("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"));
+    try std.testing.expectError(error.InvalidHeader, parseHttp1ResponseHead("HTTP/1.1 200 OK\r\nX-Bad: val\x00ue\r\n\r\n"));
 }
 
 test "fuzz parseHttp1Head never crashes" {
