@@ -311,7 +311,8 @@ const H2StreamSlot = struct {
     method_len: u8 = 0,
     path: [256]u8 = @splat(0),
     path_len: u16 = 0,
-    authority: [128]u8 = @splat(0),
+    // A full DNS hostname, optional trailing dot, colon and five-digit port.
+    authority: [http_server.snapshot.host_bytes_max + 7]u8 = @splat(0),
     authority_len: u16 = 0,
     extra_hdrs: [512]u8 = @splat(0),
     extra_hdrs_len: u16 = 0,
@@ -1703,9 +1704,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 @memcpy(st.path[0..n], v[0..n]);
                 st.path_len = @intCast(n);
             } else if (std.mem.eql(u8, k, ":authority")) {
-                const n = @min(v.len, st.authority.len);
-                @memcpy(st.authority[0..n], v[0..n]);
-                st.authority_len = @intCast(n);
+                if (v.len > st.authority.len) {
+                    st.framing_error = true;
+                    return 0;
+                }
+                @memcpy(st.authority[0..v.len], v);
+                st.authority_len = @intCast(v.len);
             } else if (k.len > 0 and k[0] != ':') {
                 if (std.ascii.eqlIgnoreCase(k, "content-length")) {
                     const trimmed = std.mem.trim(u8, v, " \t");

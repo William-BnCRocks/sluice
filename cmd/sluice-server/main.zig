@@ -1150,9 +1150,10 @@ fn dispatchPumpRequest(
         return;
     };
 
+    const request_path = http_server.route_preview.pathWithoutQuery(parsed_head.path);
     // Constant-time Bearer auth gate on /admin/* and /metrics.
     if (admin_token) |tok| {
-        if (std.mem.startsWith(u8, parsed_head.path, "/admin/") or std.mem.eql(u8, parsed_head.path, "/metrics")) {
+        if (std.mem.startsWith(u8, request_path, "/admin/") or std.mem.eql(u8, request_path, "/metrics")) {
             var authorized = false;
             if (findHeaderValue(req_slice, "Authorization")) |auth_hdr| {
                 if (std.mem.startsWith(u8, auth_hdr, "Bearer ")) {
@@ -1171,41 +1172,6 @@ fn dispatchPumpRequest(
                 recordTelemetry(req_slice, 401, 100_000);
                 return;
             }
-        }
-    }
-
-    if (managed_routes) |*control| {
-        if (std.mem.eql(u8, parsed_head.path, "/admin/routes") or std.mem.startsWith(u8, parsed_head.path, "/admin/routes/")) {
-            if (admin_token == null or !pump.transportIsLoopback(ev.conn_id) or ev.peer_addr.ip_v4[0] != 127 or
-                !http_middleware.checkCsrf(parsed_head.method, findHeaderValue(req_slice, "Sec-Fetch-Site")))
-            {
-                pump.respondStream(ev.conn_id, ev.stream_id, &.{ .status = 403 }) catch {};
-                return;
-            }
-            const slot = acquireStaticBufSlot() orelse {
-                pump.respondStream(ev.conn_id, ev.stream_id, &.{ .status = 503 }) catch {};
-                return;
-            };
-            var diagnostic: [192]u8 = undefined;
-            const reply = control.handle(io, @tagName(parsed_head.method), parsed_head.path, req_slice[parsed_head.body_offset..], .{
-                .file_digest = findHeaderValue(req_slice, "Sluice-Route-File-SHA256"),
-                .base = findHeaderValue(req_slice, "If-Match"),
-                .operation_id = findHeaderValue(req_slice, "Idempotency-Key"),
-            }, &diagnostic);
-            @memcpy(slot.data[0..reply.body.len], reply.body);
-            slot.len = reply.body.len;
-            var response = http_server.Response{
-                .status = reply.status,
-                .content_type = "application/json",
-                .body = .{ .stream = .{ .ctx = slot, .nextFn = StaticBufSlot.nextFn, .releaseFn = StaticBufSlot.releaseFn } },
-            };
-            _ = response.addHeader("ETag", &control.tag);
-            _ = response.addHeader("Cache-Control", "no-store");
-            if (control.operation_len != 0) _ = response.addHeader("Idempotency-Key", control.operation());
-            pump.respondStream(ev.conn_id, ev.stream_id, &response) catch {
-                StaticBufSlot.releaseFn(slot);
-            };
-            return;
         }
     }
 
@@ -1244,9 +1210,49 @@ fn dispatchPumpRequest(
         return;
     }
 
+    if (managed_routes) |*control| {
+        if (std.mem.eql(u8, request_path, "/admin/routes") or std.mem.startsWith(u8, request_path, "/admin/routes/")) {
+            if (admin_token == null or !pump.transportIsLoopback(ev.conn_id) or ev.peer_addr.ip_v4[0] != 127 or
+                !http_middleware.checkCsrf(parsed_head.method, findHeaderValue(req_slice, "Sec-Fetch-Site")))
+            {
+                pump.respondStream(ev.conn_id, ev.stream_id, &.{ .status = 403 }) catch {};
+                return;
+            }
+            if (parsed_head.early_data and !parsed_head.method.isIdempotent()) {
+                pump.respondStream(ev.conn_id, ev.stream_id, &.{ .status = 425 }) catch {};
+                return;
+            }
+            const slot = acquireStaticBufSlot() orelse {
+                pump.respondStream(ev.conn_id, ev.stream_id, &.{ .status = 503 }) catch {};
+                return;
+            };
+            var diagnostic: [192]u8 = undefined;
+            const reply = control.handle(io, @tagName(parsed_head.method), request_path, req_slice[parsed_head.body_offset..], .{
+                .file_digest = findHeaderValue(req_slice, "Sluice-Route-File-SHA256"),
+                .base = findHeaderValue(req_slice, "If-Match"),
+                .operation_id = findHeaderValue(req_slice, "Idempotency-Key"),
+            }, &diagnostic);
+            @memcpy(slot.data[0..reply.body.len], reply.body);
+            slot.len = reply.body.len;
+            var response = http_server.Response{
+                .status = reply.status,
+                .content_type = "application/json",
+                .body = .{ .stream = .{ .ctx = slot, .nextFn = StaticBufSlot.nextFn, .releaseFn = StaticBufSlot.releaseFn } },
+            };
+            if (allow_origin) |origin| _ = response.addHeader("Access-Control-Allow-Origin", origin);
+            _ = response.addHeader("ETag", &control.tag);
+            _ = response.addHeader("Cache-Control", "no-store");
+            if (control.operation_len != 0) _ = response.addHeader("Idempotency-Key", control.operation());
+            pump.respondStream(ev.conn_id, ev.stream_id, &response) catch {
+                StaticBufSlot.releaseFn(slot);
+            };
+            return;
+        }
+    }
+
     // Reverse proxy traffic is dispatched BEFORE Sluice's own CSRF check (SF-011) so upstream apps
     // manage their own CSRF policies while receiving verified client IP and original Host headers.
-    const is_proxy_path = if (managed_routes != null) !http_server.route_preview.isReserved(parsed_head.path) else !http_server.route_preview.isBuiltinPath(parsed_head.path);
+    const is_proxy_path = if (managed_routes != null) !http_server.route_preview.isBuiltinPath(request_path) else !http_server.route_preview.isBuiltinPath(parsed_head.path);
     if ((managed_routes != null or global_proxy_config.route_count > 0) and is_proxy_path) {
         const req_host = findHeaderValue(req_slice, "Host");
         const selected = if (managed_routes) |*control| control.match(req_host, parsed_head.path) else if (global_proxy_config.matchRoute(req_host, parsed_head.path)) |route| route.* else null;

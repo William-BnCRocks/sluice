@@ -37,7 +37,7 @@ def upstream(name):
             worker.join()
 
 
-def run(binary):
+def run(binary, check_http2=False):
     with ExitStack() as stack:
         first = stack.enter_context(upstream("first"))
         second = stack.enter_context(upstream("second"))
@@ -53,7 +53,8 @@ def run(binary):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
 
-        args = [binary, "--routes-file", str(old), "--admin-token", "local-test", "--port", str(port)]
+        args = [binary, "--routes-file", str(old), "--admin-token", "local-test", "--port", str(port),
+                "--cors-origin", "https://allowed.example.test"]
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         tls.check_hostname = False
         tls.verify_mode = ssl.CERT_NONE  # isolated fixture uses a new ephemeral certificate
@@ -89,7 +90,9 @@ def run(binary):
             raise RuntimeError("server did not become ready")
 
         stop = start()
-        assert request("/admin/routes")[0] == 401
+        for protected in ("/metrics", "/metrics?format=text", "/admin/routes", "/admin/routes?readback"):
+            assert request(protected)[0] == 401
+            assert request(protected, headers=auth)[0] == 200
         status, headers, live = request("/admin/routes", headers=auth)
         assert status == 200 and live == initial
         tag = headers["ETag"]
@@ -118,6 +121,9 @@ def run(binary):
         bad = json.dumps({"routes": [exact, exact]}).encode()
         publication = dict(auth, **{"If-Match": tag, "Idempotency-Key": "publish-1"})
         assert request(apply, "POST", candidate, auth)[0] == 428
+        assert request(apply, "POST", candidate, {**publication, "Early-Data": "1"})[0] == 425
+        assert request(apply, "POST", candidate, {**publication, "Origin": "https://other.example.test"})[0] == 403
+        assert request("/admin/routes", headers=auth)[1]["ETag"] == tag
         status, _, detail = request(apply, "POST", bad, publication)
         assert status == 400 and json.loads(detail)["route_index"] == 1
         assert request("/admin/routes", headers=auth)[1]["ETag"] == tag
@@ -137,7 +143,9 @@ def run(binary):
         assert request("/admin/routes", headers=auth)[2] == candidate
         # A full table exceeds the pump's inline request slab. Its digest pins
         # the local file read during validation/publication to the previewed bytes.
+        long_host = ".".join(["a" * 55, "b" * 55, "c" * 45, "example", "test"])
         many = [dict(exact, host=f"app{i}.example.test") for i in range(256)]
+        many[0]["host"] = long_host
         large = json.dumps({"routes": many}).encode()
         assert len(large) > 16384
         old.write_bytes(large)
@@ -150,16 +158,38 @@ def run(binary):
         assert request(apply, "POST", b"", staged)[0] == 200
         assert request("/admin/routes", headers=auth)[2] == large
         assert request("/api", headers={"Host": "app255.example.test"})[2] == b"second"
+        if check_http2:
+            def http2_host(host):
+                result = subprocess.check_output([
+                    "curl", "--http2", "--insecure", "--silent", "--show-error", "--max-time", "5",
+                    "--header", "Host: " + host, "--write-out", "\\n%{http_version} %{http_code}",
+                    f"https://127.0.0.1:{port}/api"])
+                body, status = result.rsplit(b"\n", 1)
+                return body, status
+            assert http2_host(f"{long_host}:{port}") == (b"second", b"2 200")
+            assert http2_host("a" * 261)[1] == b"2 400"
         old.write_bytes(initial)
         assert request(apply, "POST", b"", staged)[0] == 200
         assert request("/admin/routes", headers=auth)[2] == large
         stop()
-        start()
+        stop = start()
         status, headers, live = request("/admin/routes", headers=auth)
         assert status == 200 and live == initial and headers["ETag"] not in (tag, new_tag)
         assert request(apply, "POST", candidate, publication)[0] == 412
+        stop()
+        args.extend(["--rate-limit", "1"])
+        start()
+        time.sleep(1.1)
+        status, headers, _ = request("/admin/routes", headers=auth)
+        assert status == 200
+        limited_tag = headers["ETag"]
+        limited = dict(publication, **{"If-Match": limited_tag})
+        assert request(apply, "POST", candidate, limited)[0] == 429
+        time.sleep(1.1)
+        status, headers, live = request("/admin/routes", headers=auth)
+        assert status == 200 and headers["ETag"] == limited_tag and live == initial
         print("Managed route preview, live forwarding, conditional apply, retry, and restart passed.")
 
 
 if __name__ == "__main__":
-    run(str(Path(sys.argv[1]).resolve()))
+    run(str(Path(sys.argv[1]).resolve()), check_http2="--http2" in sys.argv[2:])

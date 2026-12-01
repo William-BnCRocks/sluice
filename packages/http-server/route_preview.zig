@@ -49,10 +49,8 @@ pub fn compile(gpa: Allocator, raw: []const u8, table: *Table, diagnostic: *?Dia
     }
 }
 
-/// Built-in endpoints take precedence over the managed proxy.
-pub fn isReserved(target: []const u8) bool {
-    const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
-    return isBuiltinPath(path);
+pub fn pathWithoutQuery(target: []const u8) []const u8 {
+    return target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
 }
 
 pub fn isBuiltinPath(path: []const u8) bool {
@@ -129,7 +127,7 @@ pub fn diff(gpa: Allocator, old: *const Table, new: *const Table, out: *std.Io.W
         }
         sortStrings(&paths);
         for (paths.keys()) |path| {
-            if (isReserved(path)) continue;
+            if (isBuiltinPath(path)) continue;
             const before = destination(old.matchHttp(host, path));
             const after = destination(new.matchHttp(host, path));
             if (same(before, after)) continue;
