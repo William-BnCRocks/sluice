@@ -848,7 +848,7 @@ fn handleReverseProxy(
                     .status = 502,
                     .valid_upstream = false,
                 };
-            };
+            }
             if (step.consumed == 0 and step.written == 0 and !dec.isDone()) {
                 return .{
                     .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
@@ -1153,7 +1153,7 @@ fn dispatchPumpRequest(
         pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
         recordTelemetry(req_slice, 400, 100_000);
         return;
-    };
+    }
 
     // Constant-time Bearer auth gate on /admin/* and /metrics.
     if (admin_token) |tok| {
@@ -1494,7 +1494,7 @@ fn dispatchPumpRequest(
             pump.respondStream(ev.conn_id, ev.stream_id, &too_large) catch {};
             recordTelemetry(req_slice, 500, 100_000);
             return;
-        }
+        };
         @memcpy(slot.data[0..sl.len], sl);
         slot.start = 0;
         slot.len = sl.len;
@@ -1694,15 +1694,9 @@ pub fn main(init: std.process.Init) !void {
         const reloaded = try ensureCertDirPemFiles(io, cdir);
         var dir = try openSecureKeyDir(io, cdir);
         defer dir.close(io);
-        const has_current = if (dir.openDir(io, "current", .{})) |opened| blk: {
-            var d = opened;
-            d.close(io);
-            break :blk true;
-        } else |_| false;
-        const cert_rel = if (has_current) acme.storage.active_cert_subpath else "fullchain.pem";
-        const key_rel = if (has_current) acme.storage.active_key_subpath else "privkey.pem";
-        cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/{s}", .{ cdir, cert_rel });
-        key_pem_path = try std.fmt.bufPrint(&key_path_buf, "{s}/{s}", .{ cdir, key_rel });
+        const resolved = try acme.storage.resolveActiveCertPaths(io, dir, cdir, &cert_path_buf, &key_path_buf);
+        cert_pem_path = resolved.cert_path;
+        key_pem_path = resolved.key_path;
         cert_status = if (reloaded) "reloaded-pem" else "generated+saved-pem";
     }
 
@@ -1783,8 +1777,6 @@ pub fn main(init: std.process.Init) !void {
     var acme_cert_path_buf: [512]u8 = undefined;
     var acme_key_path_buf: [512]u8 = undefined;
     const effective_acme_dir = cert_dir orelse ".sluice-acme";
-    const acme_cert_path = try std.fmt.bufPrint(&acme_cert_path_buf, "{s}/{s}", .{ effective_acme_dir, acme.storage.active_cert_subpath });
-    const acme_key_path = try std.fmt.bufPrint(&acme_key_path_buf, "{s}/{s}", .{ effective_acme_dir, acme.storage.active_key_subpath });
 
     var acme_thread: ?std.Thread = null;
     if (acme_server) |aspec| {
@@ -1826,14 +1818,34 @@ pub fn main(init: std.process.Init) !void {
 
         // Race-free live ACME PEM hot-swap on the pump's own thread.
         if (global_acme_reload_pending.swap(false, .acq_rel)) {
-            if (pump.reloadPemFiles(io, cacert_pem_path, acme_cert_path, acme_key_path)) |gen| {
-                lockState();
-                global_acme_generation = @intCast(gen);
-                unlockState();
+            if (openSecureKeyDir(io, effective_acme_dir)) |opened| {
+                var adir = opened;
+                defer adir.close(io);
+                if (acme.storage.resolveActiveCertPaths(io, adir, effective_acme_dir, &acme_cert_path_buf, &acme_key_path_buf)) |paths| {
+                    if (pump.reloadPemFiles(io, cacert_pem_path, paths.cert_path, paths.key_path)) |gen| {
+                        lockState();
+                        global_acme_generation = @intCast(gen);
+                        unlockState();
+                    } else |_| {}
+                } else |_| {}
             } else |_| {}
         }
         if (global_ephemeral_rotate_pending.swap(false, .acq_rel)) {
-            if (cert_pem_path != null and key_pem_path != null) {
+            if (cert_dir) |cdir| {
+                if (openSecureKeyDir(io, cdir)) |opened| {
+                    var cdir_handle = opened;
+                    defer cdir_handle.close(io);
+                    if (acme.storage.resolveActiveCertPaths(io, cdir_handle, cdir, &cert_path_buf, &key_path_buf)) |paths| {
+                        cert_pem_path = paths.cert_path;
+                        key_pem_path = paths.key_path;
+                        if (pump.reloadPemFiles(io, cacert_pem_path, paths.cert_path, paths.key_path)) |gen| {
+                            lockState();
+                            global_acme_generation = @intCast(gen);
+                            unlockState();
+                        } else |_| {}
+                    } else |_| {}
+                } else |_| {}
+            } else if (cert_pem_path != null and key_pem_path != null) {
                 if (pump.reloadPemFiles(io, cacert_pem_path, cert_pem_path.?, key_pem_path.?)) |gen| {
                     lockState();
                     global_acme_generation = @intCast(gen);

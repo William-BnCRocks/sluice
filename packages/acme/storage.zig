@@ -9,8 +9,6 @@ const Dir = Io.Dir;
 const assert = std.debug.assert;
 
 pub const pem_bytes_max: usize = 32 * 1024;
-pub const active_cert_subpath = if (builtin.os.tag == .windows) "fullchain.pem" else "current/fullchain.pem";
-pub const active_key_subpath = if (builtin.os.tag == .windows) "privkey.pem" else "current/privkey.pem";
 
 const current_link_name = "current";
 const current_tmp_prefix = "current.tmp-";
@@ -18,6 +16,8 @@ const current_marker_name = "current.gen";
 const current_marker_tmp_prefix = "current.gen.tmp-";
 const gen_prefix = "gen-";
 const gen_name_len: usize = gen_prefix.len + 16;
+
+var atomic_tmp_seq = std.atomic.Value(u32).init(1);
 
 pub const StorageError = error{
     PayloadTooLarge,
@@ -28,6 +28,11 @@ pub const StorageError = error{
 pub const LoadedCertPair = struct {
     cert_len: usize,
     key_len: usize,
+};
+
+pub const ResolvedCertPaths = struct {
+    cert_path: []const u8,
+    key_path: []const u8,
 };
 
 fn isSafeSingleFilename(filename: []const u8, max_len: usize) bool {
@@ -60,12 +65,9 @@ fn writeFileDurableWithPermissions(
     explicit_permissions: ?Io.File.Permissions,
     exclusive: bool,
 ) !void {
-    if (!isSafeSingleFilename(filename, 124)) return error.InvalidPath;
+    if (!isSafeSingleFilename(filename, 136)) return error.InvalidPath;
     if (data.len > pem_bytes_max) return error.PayloadTooLarge;
 
-    if (exclusive) {
-        dir.deleteFile(io, filename) catch {};
-    }
     var file = try dir.createFile(io, filename, .{
         .truncate = true,
         .exclusive = exclusive,
@@ -98,10 +100,20 @@ fn writeFileAtomicWithPermissions(
     if (!isSafeSingleFilename(filename, 120)) return error.InvalidPath;
     if (data.len > pem_bytes_max) return error.PayloadTooLarge;
 
-    var tmp_name_buf: [128]u8 = undefined;
-    const tmp_name = std.fmt.bufPrint(&tmp_name_buf, "{s}.tmp", .{filename}) catch return error.InvalidPath;
-
-    try writeFileDurableWithPermissions(io, dir, tmp_name, data, explicit_permissions, true);
+    var tmp_name_buf: [140]u8 = undefined;
+    var tmp_name: []const u8 = "";
+    var wrote = false;
+    for (0..16) |_| {
+        const seq = atomic_tmp_seq.fetchAdd(1, .monotonic);
+        tmp_name = std.fmt.bufPrint(&tmp_name_buf, "{s}.tmp-{x:0>8}", .{ filename, seq }) catch return error.InvalidPath;
+        writeFileDurableWithPermissions(io, dir, tmp_name, data, explicit_permissions, true) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        wrote = true;
+        break;
+    }
+    if (!wrote) return error.PathAlreadyExists;
     errdefer dir.deleteFile(io, tmp_name) catch {};
 
     try dir.rename(tmp_name, dir, filename, io);
@@ -181,52 +193,68 @@ fn scanMaxExistingGenSeq(io: Io, dir: Dir) u64 {
 }
 
 fn pruneStaleGenerations(io: Io, dir: Dir, keep_current: []const u8, keep_previous: ?[]const u8) void {
-    var iter_dir = dir.openDir(io, ".", .{ .iterate = true }) catch return;
-    defer iter_dir.close(io);
+    const keep_seq = parseGenSeq(keep_current) orelse return;
 
-    // Collect up to 16 stale entries per pass to avoid mutating the directory while iterating.
-    var stale_names: [16][32]u8 = undefined;
+    // Drain up to 8 bounded batches of 16 stale entries (128 total) with sequence < keep_seq
+    // so concurrent higher-numbered writers are never touched and directory iteration is not mutated in place.
+    var stale_names: [16][64]u8 = undefined;
     var stale_lens: [16]usize = @splat(0);
     var stale_is_dir: [16]bool = @splat(false);
-    var stale_count: usize = 0;
 
-    var it = iter_dir.iterateAssumeFirstIteration();
-    while (it.next(io) catch null) |entry| {
-        if (stale_count >= stale_names.len) break;
-        if (parseGenSeq(entry.name) != null) {
-            if (std.mem.eql(u8, entry.name, keep_current)) continue;
-            if (keep_previous) |prev| {
-                if (std.mem.eql(u8, entry.name, prev)) continue;
-            }
-            @memcpy(stale_names[stale_count][0..entry.name.len], entry.name);
-            stale_lens[stale_count] = entry.name.len;
-            stale_is_dir[stale_count] = true;
-            stale_count += 1;
-        } else if (std.mem.startsWith(u8, entry.name, current_tmp_prefix) or
-            std.mem.startsWith(u8, entry.name, current_marker_tmp_prefix))
+    for (0..8) |_| {
+        var stale_count: usize = 0;
         {
-            if (entry.name.len <= 32) {
-                @memcpy(stale_names[stale_count][0..entry.name.len], entry.name);
-                stale_lens[stale_count] = entry.name.len;
-                stale_is_dir[stale_count] = false;
-                stale_count += 1;
+            var iter_dir = dir.openDir(io, ".", .{ .iterate = true }) catch return;
+            defer iter_dir.close(io);
+            var it = iter_dir.iterateAssumeFirstIteration();
+            while (it.next(io) catch null) |entry| {
+                if (stale_count >= stale_names.len) break;
+                if (parseGenSeq(entry.name)) |seq| {
+                    if (seq >= keep_seq) continue;
+                    if (keep_previous) |prev| {
+                        if (std.mem.eql(u8, entry.name, prev)) continue;
+                    }
+                    @memcpy(stale_names[stale_count][0..entry.name.len], entry.name);
+                    stale_lens[stale_count] = entry.name.len;
+                    stale_is_dir[stale_count] = true;
+                    stale_count += 1;
+                } else if (std.mem.startsWith(u8, entry.name, current_tmp_prefix) or
+                    std.mem.startsWith(u8, entry.name, current_marker_tmp_prefix))
+                {
+                    if (entry.name.len <= 64) {
+                        const prefix_len = if (std.mem.startsWith(u8, entry.name, current_marker_tmp_prefix))
+                            current_marker_tmp_prefix.len
+                        else
+                            current_tmp_prefix.len;
+                        const suffix = entry.name[prefix_len..];
+                        if (parseGenSeq(suffix)) |tmp_seq| {
+                            if (tmp_seq >= keep_seq) continue;
+                        }
+                        @memcpy(stale_names[stale_count][0..entry.name.len], entry.name);
+                        stale_lens[stale_count] = entry.name.len;
+                        stale_is_dir[stale_count] = false;
+                        stale_count += 1;
+                    }
+                }
             }
         }
-    }
-
-    for (0..stale_count) |i| {
-        const name = stale_names[i][0..stale_lens[i]];
-        if (stale_is_dir[i]) {
-            dir.deleteTree(io, name) catch {};
-        } else {
-            dir.deleteFile(io, name) catch {};
+        if (stale_count == 0) break;
+        for (0..stale_count) |i| {
+            const name = stale_names[i][0..stale_lens[i]];
+            if (stale_is_dir[i]) {
+                dir.deleteTree(io, name) catch {};
+            } else {
+                dir.deleteFile(io, name) catch {};
+            }
         }
+        if (stale_count < stale_names.len) break;
     }
 }
 
-/// Atomically writes `data` to `filename` inside `dir` by writing `<filename>.tmp`
-/// with exclusive creation, fsyncing the file, renaming it into place, and fsyncing
-/// `dir` so concurrent readers never observe partial files.
+/// Atomically writes `data` to `filename` inside `dir` by writing a unique
+/// `<filename>.tmp-<seq>` with exclusive creation, fsyncing the file, renaming
+/// it into place, and fsyncing `dir` so concurrent readers and writers never
+/// observe or publish partial files.
 pub fn writeFileAtomic(io: Io, dir: Dir, filename: []const u8, data: []const u8) !void {
     return writeFileAtomicWithPermissions(io, dir, filename, data, null);
 }
@@ -247,8 +275,8 @@ pub fn writeKeyFileAtomic(io: Io, dir: Dir, filename: []const u8, data: []const 
 /// pair via a single atomic pointer swap (`current` symlink on POSIX, `current.gen`
 /// marker on Windows) followed by a parent directory fsync so readers never observe
 /// a torn or mismatched cert/key pair. Retains the immediate previous generation
-/// (`N-1`) and prunes older generations (`<= N-2`) so in-flight concurrent readers
-/// never hit `FileNotFound` mid-rotation.
+/// (`N-1`) and prunes older generations (`< N` excluding `N-1`) so in-flight
+/// concurrent readers and writers remain race-free.
 pub fn saveCertPairAtomic(
     io: Io,
     dir: Dir,
@@ -260,8 +288,8 @@ pub fn saveCertPairAtomic(
     }
 
     var prev_buf: [64]u8 = undefined;
-    const prev_gen: ?[]const u8 = readActiveGenName(io, dir, &prev_buf) catch |err| switch (err) {
-        error.InvalidPath => blk: {
+    const prev_gen: ?[]const u8 = readActiveGenName(io, dir, &prev_buf) catch |err| blk: {
+        if (err == error.InvalidPath) {
             // If `current` was corrupted into a non-symlink or invalid target (e.g. `cp -rL`),
             // remove the broken entry so saveCertPairAtomic can self-heal.
             if (comptime builtin.os.tag == .windows) {
@@ -272,7 +300,8 @@ pub fn saveCertPairAtomic(
                 };
             }
             break :blk null;
-        },
+        }
+        return err;
     };
 
     const prev_seq: u64 = if (prev_gen) |name| (parseGenSeq(name) orelse 0) else 0;
@@ -326,6 +355,7 @@ pub fn saveCertPairAtomic(
     if (comptime builtin.os.tag == .windows) {
         var tmp_marker_buf: [current_marker_tmp_prefix.len + gen_name_len]u8 = undefined;
         const tmp_marker = std.fmt.bufPrint(&tmp_marker_buf, "{s}{s}", .{ current_marker_tmp_prefix, gen_name }) catch unreachable;
+        dir.deleteFile(io, tmp_marker) catch {};
         try writeFileDurableWithPermissions(io, dir, tmp_marker, gen_name, null, true);
         errdefer if (!committed) dir.deleteFile(io, tmp_marker) catch {};
         try dir.rename(tmp_marker, dir, current_marker_name, io);
@@ -398,6 +428,47 @@ pub fn loadCertPair(
     return error.FileNotFound;
 }
 
+/// Snapshots the active generation directory name (`gen-<seq>`) in a single atomic read
+/// on both POSIX (`current` symlink) and Windows (`current.gen` marker) and formats
+/// matched `{cert_dir_path}/{gen_name}/fullchain.pem` and `{cert_dir_path}/{gen_name}/privkey.pem`
+/// paths into `out_cert_path` and `out_key_path` (falling back to legacy root files only
+/// when no generation pointer exists). Because both paths resolve inside the same immutable
+/// `gen-<seq>` directory, callers passing the pair to file-based TLS loaders cannot straddle
+/// a concurrent generation swap.
+pub fn resolveActiveCertPaths(
+    io: Io,
+    dir: Dir,
+    cert_dir_path: []const u8,
+    out_cert_path: []u8,
+    out_key_path: []u8,
+) !ResolvedCertPaths {
+    var attempt: u8 = 0;
+    while (attempt < 2) : (attempt += 1) {
+        var gen_buf: [64]u8 = undefined;
+        if (try readActiveGenName(io, dir, &gen_buf)) |gen_name| {
+            var gen_dir = dir.openDir(io, gen_name, .{}) catch |err| switch (err) {
+                error.FileNotFound => {
+                    if (attempt == 0) continue;
+                    return error.FileNotFound;
+                },
+                else => return err,
+            };
+            gen_dir.close(io);
+            const cert_path = std.fmt.bufPrint(out_cert_path, "{s}/{s}/fullchain.pem", .{ cert_dir_path, gen_name }) catch
+                return error.BufferTooSmall;
+            const key_path = std.fmt.bufPrint(out_key_path, "{s}/{s}/privkey.pem", .{ cert_dir_path, gen_name }) catch
+                return error.BufferTooSmall;
+            return .{ .cert_path = cert_path, .key_path = key_path };
+        }
+        const cert_path = std.fmt.bufPrint(out_cert_path, "{s}/fullchain.pem", .{cert_dir_path}) catch
+            return error.BufferTooSmall;
+        const key_path = std.fmt.bufPrint(out_key_path, "{s}/privkey.pem", .{cert_dir_path}) catch
+            return error.BufferTooSmall;
+        return .{ .cert_path = cert_path, .key_path = key_path };
+    }
+    return error.FileNotFound;
+}
+
 test "M12 atomic PEM save, reload, overwrite, and secureZero wipe" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -413,6 +484,12 @@ test "M12 atomic PEM save, reload, overwrite, and secureZero wipe" {
     const loaded1 = try loadCertPair(io, tmp.dir, &cert_buf, &key_buf);
     try std.testing.expectEqualStrings(cert_v1, cert_buf[0..loaded1.cert_len]);
     try std.testing.expectEqualStrings(&key_v1, key_buf[0..loaded1.key_len]);
+
+    var cpath_buf: [256]u8 = undefined;
+    var kpath_buf: [256]u8 = undefined;
+    const paths1 = try resolveActiveCertPaths(io, tmp.dir, "/etc/certs", &cpath_buf, &kpath_buf);
+    try std.testing.expectEqualStrings("/etc/certs/gen-0000000000000001/fullchain.pem", paths1.cert_path);
+    try std.testing.expectEqualStrings("/etc/certs/gen-0000000000000001/privkey.pem", paths1.key_path);
 
     // Undersized cert or key output buffers must return error.BufferTooSmall rather than truncating.
     var tiny_buf: [8]u8 = @splat(0);
@@ -440,7 +517,7 @@ test "M12 atomic PEM save, reload, overwrite, and secureZero wipe" {
     std.crypto.secureZero(u8, key_buf[0..loaded2.key_len]);
 }
 
-test "saveCertPairAtomic retains N-1 generation, prunes <= N-2 and orphaned directories, and preserves prior pair on failure" {
+test "saveCertPairAtomic retains N-1 generation, prunes < N-1 and stale temp markers without deleting higher concurrent generations" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -465,14 +542,15 @@ test "saveCertPairAtomic retains N-1 generation, prunes <= N-2 and orphaned dire
     try std.testing.expectEqualStrings(cert_v1, cert_buf[0..still_v1.cert_len]);
     try std.testing.expectEqualStrings(key_v1, key_buf[0..still_v1.key_len]);
 
-    // Simulate 20 orphaned gen-* directories left by prior crashed saves ahead of gen1.
+    // Simulate 20 orphaned gen-* directories and a 36-byte Windows temp marker left by prior crashed saves ahead of gen1.
     for (2..22) |seq| {
         var orphan_buf: [gen_name_len]u8 = undefined;
         const orphan_name = formatGenName(seq, &orphan_buf);
         try tmp.dir.createDir(io, orphan_name, .default_dir);
     }
+    try writeFileDurableWithPermissions(io, tmp.dir, "current.gen.tmp-gen-0000000000000002", "gen-0000000000000002", null, true);
 
-    // Rotating to v2 scans past all 20 orphans, retains gen1 (N-1), and prunes the orphans.
+    // Rotating to v2 scans past all 20 orphans, retains gen1 (N-1), and prunes the older orphans and 36-byte temp marker.
     const cert_v2 = "-----BEGIN CERTIFICATE-----\nGEN2\n-----END CERTIFICATE-----\n";
     const key_v2 = "-----BEGIN PRIVATE KEY-----\nKEY2\n-----END PRIVATE KEY-----\n";
     try saveCertPairAtomic(io, tmp.dir, cert_v2, key_v2);
@@ -480,6 +558,18 @@ test "saveCertPairAtomic retains N-1 generation, prunes <= N-2 and orphaned dire
     var gen2_buf: [64]u8 = undefined;
     const gen2 = (try readActiveGenName(io, tmp.dir, &gen2_buf)).?;
     try std.testing.expect(!std.mem.eql(u8, gen1, gen2));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, "current.gen.tmp-gen-0000000000000002", .{}));
+
+    // Verify a concurrent writer's higher-numbered generation (seq > keep_seq) is never deleted by pruneStaleGenerations.
+    var higher_buf: [gen_name_len]u8 = undefined;
+    const higher_name = formatGenName(999, &higher_buf);
+    try tmp.dir.createDir(io, higher_name, .default_dir);
+    pruneStaleGenerations(io, tmp.dir, gen2, gen1);
+    {
+        var higher_dir = try tmp.dir.openDir(io, higher_name, .{});
+        higher_dir.close(io);
+    }
+    try tmp.dir.deleteTree(io, higher_name);
 
     // N-1 (gen1) is retained for concurrent reader safety; rotating to v3 prunes gen1.
     {
