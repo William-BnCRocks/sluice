@@ -1,12 +1,12 @@
-//! conn_pipeline: Pure sans-IO connection state machine (`ConnPipeline`) and bounded 16 KiB backpressured `ByteRing` splice.
+//! conn_pipeline: Pure sans-IO connection state machine (`ConnPipeline`) and bounded backpressured `ByteRing` splice.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const core_io = @import("core_io");
 const snapshot = @import("snapshot.zig");
 
-pub const ring_capacity_default: usize = 16 * 1024;
-pub const peek_buf_bytes: usize = 8 * 1024;
+pub const ring_capacity_default: usize = 32 * 1024;
+pub const peek_buf_bytes: usize = 16 * 1024 + core_io.proxy_v2.inet6_header_bytes;
 
 /// Fixed-capacity power-of-two byte ring buffer with zero heap allocation
 /// and 75% high-water-mark backpressure signaling.
@@ -92,15 +92,13 @@ pub fn parseClientHelloSniInto(raw: []const u8, host_out: *[snapshot.host_bytes_
     var hs_buf: [16384]u8 = undefined;
     var hs_avail: usize = 0;
     var rec_off: usize = 0;
-    var partial_record = false;
+    var saw_non_handshake_record = false;
 
     while (rec_off < raw.len) {
-        if (raw.len - rec_off < 5) {
-            partial_record = true;
-            break;
-        }
+        if (raw.len - rec_off < 5) break;
         if (raw[rec_off] != 0x16 or raw[rec_off + 1] != 0x03 or raw[rec_off + 2] > 0x04) {
             if (rec_off == 0) return .invalid;
+            saw_non_handshake_record = true;
             break;
         }
         const rec_len: usize = std.mem.readInt(u16, raw[rec_off + 3 ..][0..2], .big);
@@ -111,17 +109,15 @@ pub fn parseClientHelloSniInto(raw: []const u8, host_out: *[snapshot.host_bytes_
         @memcpy(hs_buf[hs_avail .. hs_avail + copy_len], raw[rec_off + 5 .. rec_off + 5 + copy_len]);
         hs_avail += copy_len;
 
-        if (avail_in_rec < rec_len) {
-            partial_record = true;
-            break;
-        }
+        if (avail_in_rec < rec_len) break;
         rec_off += 5 + rec_len;
     }
 
+    const wait_or_invalid: SniPeekResult = if (saw_non_handshake_record) .invalid else .incomplete;
     const hs = hs_buf[0..hs_avail];
-    if (hs.len == 0) return .incomplete;
+    if (hs.len == 0) return wait_or_invalid;
     if (hs[0] != 0x01) return .invalid; // ClientHello
-    if (hs.len < 4) return .incomplete;
+    if (hs.len < 4) return wait_or_invalid;
 
     const hs_len: usize = (@as(usize, hs[1]) << 16) | (@as(usize, hs[2]) << 8) | @as(usize, hs[3]);
     const end: usize = 4 + hs_len;
@@ -131,40 +127,40 @@ pub fn parseClientHelloSniInto(raw: []const u8, host_out: *[snapshot.host_bytes_
 
     // client_version(2) + random(32)
     if (pos + 34 > end) return .invalid;
-    if (pos + 34 > hs.len) return .incomplete;
+    if (pos + 34 > hs.len) return wait_or_invalid;
     pos += 34;
 
     // session_id
     if (pos + 1 > end) return .invalid;
-    if (pos + 1 > hs.len) return .incomplete;
+    if (pos + 1 > hs.len) return wait_or_invalid;
     const sid_len: usize = hs[pos];
     pos += 1;
     if (sid_len > 32 or pos + sid_len > end) return .invalid;
-    if (pos + sid_len > hs.len) return .incomplete;
+    if (pos + sid_len > hs.len) return wait_or_invalid;
     pos += sid_len;
 
     // cipher_suites
     if (pos + 2 > end) return .invalid;
-    if (pos + 2 > hs.len) return .incomplete;
+    if (pos + 2 > hs.len) return wait_or_invalid;
     const cs_len: usize = std.mem.readInt(u16, hs[pos..][0..2], .big);
     pos += 2;
     if (cs_len == 0 or (cs_len & 1) != 0 or pos + cs_len > end) return .invalid;
-    if (pos + cs_len > hs.len) return .incomplete;
+    if (pos + cs_len > hs.len) return wait_or_invalid;
     pos += cs_len;
 
     // compression_methods
     if (pos + 1 > end) return .invalid;
-    if (pos + 1 > hs.len) return .incomplete;
+    if (pos + 1 > hs.len) return wait_or_invalid;
     const comp_len: usize = hs[pos];
     pos += 1;
     if (comp_len == 0 or pos + comp_len > end) return .invalid;
-    if (pos + comp_len > hs.len) return .incomplete;
+    if (pos + comp_len > hs.len) return wait_or_invalid;
     pos += comp_len;
 
     // extensions (optional)
     if (pos == end) return .no_sni;
     if (pos + 2 > end) return .invalid;
-    if (pos + 2 > hs.len) return .incomplete;
+    if (pos + 2 > hs.len) return wait_or_invalid;
     const ext_total: usize = std.mem.readInt(u16, hs[pos..][0..2], .big);
     pos += 2;
     if (pos + ext_total != end) return .invalid;
@@ -172,12 +168,12 @@ pub fn parseClientHelloSniInto(raw: []const u8, host_out: *[snapshot.host_bytes_
 
     while (pos < ext_end) {
         if (pos + 4 > ext_end) return .invalid;
-        if (pos + 4 > hs.len) return .incomplete;
+        if (pos + 4 > hs.len) return wait_or_invalid;
         const ext_type: u16 = std.mem.readInt(u16, hs[pos..][0..2], .big);
         const ext_len: usize = std.mem.readInt(u16, hs[pos + 2 ..][0..2], .big);
         pos += 4;
         if (pos + ext_len > ext_end) return .invalid;
-        if (pos + ext_len > hs.len) return .incomplete;
+        if (pos + ext_len > hs.len) return wait_or_invalid;
 
         if (ext_type == 0x0000) {
             if (ext_len < 2) return .invalid;
@@ -228,6 +224,7 @@ pub const ConnPipeline = struct {
     handle: ?snapshot.SnapshotHandle = null,
     stage: Stage = .closed,
     close_cause: CloseCause = .none,
+    peer_is_trusted_proxy: bool = true,
     client_endpoint: core_io.proxy_v2.Endpoint = .unspec,
     matched_route: ?*const snapshot.IngressRoute = null,
 
@@ -244,11 +241,36 @@ pub const ConnPipeline = struct {
         store: *snapshot.SnapshotStore,
         initial_endpoint: core_io.proxy_v2.Endpoint,
     ) ConnPipeline {
+        return initWithTrust(store, initial_endpoint, true);
+    }
+
+    /// Initializes a connection pipeline with an explicit `peer_is_trusted_proxy` flag.
+    /// When `peer_is_trusted_proxy == false`, PROXY v2 headers are never accepted from the peer:
+    /// `.required` mode closes immediately with `.invalid_proxy_v2`, and `.optional` mode
+    /// skips PROXY v2 parsing directly to `.sni_peek` so untrusted peers cannot spoof `client_endpoint`.
+    pub fn initWithTrust(
+        store: *snapshot.SnapshotStore,
+        initial_endpoint: core_io.proxy_v2.Endpoint,
+        peer_is_trusted_proxy: bool,
+    ) ConnPipeline {
         const h = store.acquire();
-        const start_stage: Stage = if (h.snapshot.proxy_v2_mode == .off) .sni_peek else .proxy_v2_peek;
+        if (h.snapshot.proxy_v2_mode == .required and !peer_is_trusted_proxy) {
+            return .{
+                .handle = h,
+                .stage = .closed,
+                .close_cause = .invalid_proxy_v2,
+                .peer_is_trusted_proxy = false,
+                .client_endpoint = initial_endpoint,
+            };
+        }
+        const start_stage: Stage = if (h.snapshot.proxy_v2_mode == .off or !peer_is_trusted_proxy)
+            .sni_peek
+        else
+            .proxy_v2_peek;
         return .{
             .handle = h,
             .stage = start_stage,
+            .peer_is_trusted_proxy = peer_is_trusted_proxy,
             .client_endpoint = initial_endpoint,
         };
     }
@@ -278,8 +300,11 @@ pub const ConnPipeline = struct {
 
     /// Feeds raw bytes received from the downstream client socket.
     /// Returns the number of bytes accepted (callers respect backpressure when `< raw.len`).
+    /// Once `.tls_ready` is reached for a TLS-terminating route, callers drain the peeked
+    /// ClientHello via `drainPeekedTls` into the TLS engine and feed subsequent bytes directly
+    /// to TLS (`feedDownstream` returns `0` in `.tls_ready`).
     pub fn feedDownstream(self: *ConnPipeline, raw: []const u8) usize {
-        if (self.stage == .closed or raw.len == 0) return 0;
+        if (self.stage == .closed or self.stage == .tls_ready or raw.len == 0) return 0;
 
         if (self.stage == .l4_splice) {
             return self.d2u.write(raw);
@@ -300,6 +325,16 @@ pub const ConnPipeline = struct {
             return take + extra;
         }
         return take;
+    }
+
+    /// Drains the peeked ClientHello bytes buffered during `.sni_peek` after the pipeline
+    /// reaches `.tls_ready`, handing them off to the TLS termination layer (`Tls13BioFilter`).
+    pub fn drainPeekedTls(self: *ConnPipeline, out: []u8) usize {
+        if (self.stage != .tls_ready or self.peek_len == 0 or out.len == 0) return 0;
+        const n = @min(self.peek_len, out.len);
+        @memcpy(out[0..n], self.peek_buf[0..n]);
+        self.consumePeekPrefix(n);
+        return n;
     }
 
     /// Feeds raw bytes received from the upstream backend socket.
@@ -356,7 +391,7 @@ pub const ConnPipeline = struct {
                         return;
                     },
                 };
-                if (hdr.command == .proxy and hdr.endpoint != .unspec) {
+                if (self.peer_is_trusted_proxy and hdr.command == .proxy and hdr.endpoint != .unspec) {
                     self.client_endpoint = hdr.endpoint;
                 }
                 self.consumePeekPrefix(hdr.consumed_bytes);
@@ -409,10 +444,15 @@ pub const ConnPipeline = struct {
 };
 
 fn buildTestClientHello(sni: []const u8, out: []u8) []const u8 {
-    return buildTestClientHelloWithPadding(sni, 0, out);
+    return buildTestClientHelloWithPadding(sni, 0, false, out);
 }
 
-fn buildTestClientHelloWithPadding(sni: []const u8, trailing_pad_len: u16, out: []u8) []const u8 {
+fn buildTestClientHelloWithPadding(
+    sni: []const u8,
+    pad_len: u16,
+    pad_before_sni: bool,
+    out: []u8,
+) []const u8 {
     // Construct a valid TLS 1.3 ClientHello record containing SNI + optional RFC 7685 padding extension (0x0015).
     var hs: [16384]u8 = @splat(0);
     var p: usize = 4; // reserve 4-byte TLS Handshake header
@@ -437,10 +477,17 @@ fn buildTestClientHelloWithPadding(sni: []const u8, trailing_pad_len: u16, out: 
     p += 2;
     // extensions: SNI (0x0000) + optional padding (0x0015)
     const sni_ext_len: u16 = @intCast(2 + 1 + 2 + sni.len);
-    const pad_ext_total: u16 = if (trailing_pad_len > 0) 4 + trailing_pad_len else 0;
+    const pad_ext_total: u16 = if (pad_len > 0) 4 + pad_len else 0;
     const total_ext_len: u16 = 4 + sni_ext_len + pad_ext_total;
     std.mem.writeInt(u16, hs[p..][0..2], total_ext_len, .big);
     p += 2;
+
+    if (pad_len > 0 and pad_before_sni) {
+        std.mem.writeInt(u16, hs[p..][0..2], 0x0015, .big);
+        std.mem.writeInt(u16, hs[p + 2 ..][0..2], pad_len, .big);
+        p += 4 + pad_len;
+    }
+
     std.mem.writeInt(u16, hs[p..][0..2], 0x0000, .big);
     std.mem.writeInt(u16, hs[p + 2 ..][0..2], sni_ext_len, .big);
     p += 4;
@@ -453,10 +500,10 @@ fn buildTestClientHelloWithPadding(sni: []const u8, trailing_pad_len: u16, out: 
     @memcpy(hs[p .. p + sni.len], sni);
     p += sni.len;
 
-    if (trailing_pad_len > 0) {
+    if (pad_len > 0 and !pad_before_sni) {
         std.mem.writeInt(u16, hs[p..][0..2], 0x0015, .big);
-        std.mem.writeInt(u16, hs[p + 2 ..][0..2], trailing_pad_len, .big);
-        p += 4 + trailing_pad_len;
+        std.mem.writeInt(u16, hs[p + 2 ..][0..2], pad_len, .big);
+        p += 4 + pad_len;
     }
 
     const hs_body_len = p - 4;
@@ -488,6 +535,12 @@ test "ConnPipeline parses PROXY v2 + ClientHello SNI, multi-record and oversized
             .upstream_port = 10443,
             .l4_passthrough = true,
             .proxy_v2_write = true,
+        },
+        .{
+            .host = "term.example.com",
+            .upstream_host = "127.0.0.1",
+            .upstream_port = 8080,
+            .l4_passthrough = false,
         },
     };
     try std.testing.expectEqual(@as(u64, 1), store.apply(&specs, .required, .overwrite_and_strip).applied);
@@ -549,11 +602,10 @@ test "ConnPipeline parses PROXY v2 + ClientHello SNI, multi-record and oversized
         try std.testing.expectEqualStrings("app.example.com", mp.sniHost());
     }
 
-    // 3. Oversized single-record ClientHello (10 KiB with RFC 7685 padding) routes as soon as SNI arrives
-    // and streams the entire 10 KiB record intact to upstream.
+    // 3. Oversized single-record ClientHello (10 KiB padding BEFORE SNI) routes cleanly and streams intact.
     {
         var big_ch_buf: [12 * 1024]u8 = undefined;
-        const big_ch = buildTestClientHelloWithPadding("app.example.com", 10 * 1024, &big_ch_buf);
+        const big_ch = buildTestClientHelloWithPadding("app.example.com", 10 * 1024, true, &big_ch_buf);
         var bp = ConnPipeline.init(store, .unspec);
         defer bp.deinit(store);
         _ = bp.feedDownstream(pv2_wire);
@@ -568,14 +620,36 @@ test "ConnPipeline parses PROXY v2 + ClientHello SNI, multi-record and oversized
         try std.testing.expectEqualSlices(u8, big_ch, big_out[big_pv2.consumed_bytes..big_n]);
     }
 
-    // 4. PROXY v1 text header must be rejected when mode = .required.
+    // 4. TLS-terminating route (term.example.com) reaches .tls_ready and drains ClientHello via drainPeekedTls.
+    {
+        var tp = ConnPipeline.init(store, .unspec);
+        defer tp.deinit(store);
+        _ = tp.feedDownstream(pv2_wire);
+        const ch_term = buildTestClientHello("term.example.com", &ch_buf);
+        _ = tp.feedDownstream(ch_term);
+        try std.testing.expectEqual(Stage.tls_ready, tp.stage);
+        try std.testing.expectEqual(@as(usize, 0), tp.feedDownstream("extra-bytes"));
+        var tls_in: [512]u8 = undefined;
+        const drained_tls = tp.drainPeekedTls(&tls_in);
+        try std.testing.expectEqualSlices(u8, ch_term, tls_in[0..drained_tls]);
+    }
+
+    // 5. Untrusted peer on .required mode is rejected immediately with .invalid_proxy_v2.
+    {
+        var untrusted = ConnPipeline.initWithTrust(store, .unspec, false);
+        defer untrusted.deinit(store);
+        try std.testing.expectEqual(Stage.closed, untrusted.stage);
+        try std.testing.expectEqual(CloseCause.invalid_proxy_v2, untrusted.close_cause);
+    }
+
+    // 6. PROXY v1 text header must be rejected when mode = .required.
     var bad_v1 = ConnPipeline.init(store, .unspec);
     defer bad_v1.deinit(store);
     _ = bad_v1.feedDownstream("PROXY TCP4 1.2.3.4 5.6.7.8 1234 443\r\n");
     try std.testing.expectEqual(Stage.closed, bad_v1.stage);
     try std.testing.expectEqual(CloseCause.invalid_proxy_v2, bad_v1.close_cause);
 
-    // 5. Unknown SNI must be closed cleanly.
+    // 7. Unknown SNI must be closed cleanly.
     var bad_sni = ConnPipeline.init(store, .unspec);
     defer bad_sni.deinit(store);
     _ = bad_sni.feedDownstream(pv2_wire);
@@ -585,7 +659,7 @@ test "ConnPipeline parses PROXY v2 + ClientHello SNI, multi-record and oversized
     try std.testing.expectEqual(CloseCause.unknown_sni, bad_sni.close_cause);
 }
 
-test "ConnPipeline streams 16 MiB through a 16 KiB ring buffer under asymmetric stalls with zero data loss" {
+test "ConnPipeline streams 16 MiB through a 32 KiB ring buffer under asymmetric stalls with zero data loss" {
     const alloc = std.testing.allocator;
     const store = try alloc.create(snapshot.SnapshotStore);
     defer alloc.destroy(store);

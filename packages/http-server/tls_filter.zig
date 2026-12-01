@@ -9,6 +9,7 @@ const build_options = @import("build_options");
 const http_wire = @import("http_wire");
 const pki = @import("pki");
 const tls = @import("tls");
+const snapshot = @import("snapshot.zig");
 const stream_pump = @import("stream_pump.zig");
 
 const c = if (build_options.enable_tls) http_wire.c_cores.c else struct {};
@@ -67,10 +68,25 @@ fn alpnSelectH2OrHttp1(
     return c.SSL_TLSEXT_ERR_NOACK;
 }
 
+fn stripTrailingDot(s: []const u8) []const u8 {
+    if (s.len > 1 and s[s.len - 1] == '.') return s[0 .. s.len - 1];
+    return s;
+}
+
+fn computeSessionIdCtx(hostname: []const u8, generation: u64, out: *[32]u8) void {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(hostname);
+    var gen_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &gen_bytes, generation, .big);
+    h.update(&gen_bytes);
+    h.final(out);
+}
+
 pub const SniEntry = struct {
     occupied: bool = false,
     host_buf: [sni_name_bytes_max]u8 = @splat(0),
     host_len: u16 = 0,
+    sid_ctx: [32]u8 = @splat(0),
     ssl_ctx: if (build_options.enable_tls) ?*c.SSL_CTX else void = if (build_options.enable_tls) null else {},
     ephemeral_leaf: ?pki.x509.KeyCertPair = null,
 
@@ -93,6 +109,21 @@ pub const SniEntry = struct {
     }
 };
 
+fn applySelectedSniEntry(s: *c.SSL, entry: *const SniEntry) c_int {
+    if (comptime !build_options.enable_tls) return c.SSL_TLSEXT_ERR_NOACK;
+    if (entry.ssl_ctx) |target_ctx| {
+        _ = c.SSL_set_SSL_CTX(s, target_ctx);
+        c.SSL_set_verify(
+            s,
+            c.SSL_CTX_get_verify_mode(target_ctx),
+            c.SSL_CTX_get_verify_callback(target_ctx),
+        );
+        _ = c.SSL_set_session_id_context(s, &entry.sid_ctx, entry.sid_ctx.len);
+        return c.SSL_TLSEXT_ERR_OK;
+    }
+    return c.SSL_TLSEXT_ERR_NOACK;
+}
+
 fn sniSelectCallback(ssl: ?*c.SSL, _: [*c]c_int, arg: ?*anyopaque) callconv(.c) c_int {
     if (comptime !build_options.enable_tls) return c.SSL_TLSEXT_ERR_NOACK;
     const s = ssl orelse return c.SSL_TLSEXT_ERR_ALERT_FATAL;
@@ -102,19 +133,22 @@ fn sniSelectCallback(ssl: ?*c.SSL, _: [*c]c_int, arg: ?*anyopaque) callconv(.c) 
     if (name_c == null) {
         return if (ctx.reject_unknown_sni) c.SSL_TLSEXT_ERR_ALERT_FATAL else c.SSL_TLSEXT_ERR_NOACK;
     }
-    const sni_name = std.mem.span(name_c);
+    const sni_name = stripTrailingDot(std.mem.span(name_c));
+    // Pass 1: exact hostname match.
     for (&ctx.sni_entries) |*entry| {
         if (!entry.occupied) continue;
-        if (std.ascii.eqlIgnoreCase(entry.hostSlice(), sni_name)) {
-            if (entry.ssl_ctx) |target_ctx| {
-                _ = c.SSL_set_SSL_CTX(s, target_ctx);
-                c.SSL_set_verify(
-                    s,
-                    c.SSL_CTX_get_verify_mode(target_ctx),
-                    c.SSL_CTX_get_verify_callback(target_ctx),
-                );
-                return c.SSL_TLSEXT_ERR_OK;
-            }
+        const h = entry.hostSlice();
+        if (std.mem.startsWith(u8, h, "*.")) continue;
+        if (std.ascii.eqlIgnoreCase(h, sni_name)) {
+            return applySelectedSniEntry(s, entry);
+        }
+    }
+    // Pass 2: one-label wildcard match ("*.example.com").
+    for (&ctx.sni_entries) |*entry| {
+        if (!entry.occupied) continue;
+        const h = entry.hostSlice();
+        if (std.mem.startsWith(u8, h, "*.") and snapshot.matchesOneLabelWildcard(h, sni_name)) {
+            return applySelectedSniEntry(s, entry);
         }
     }
     return if (ctx.reject_unknown_sni) c.SSL_TLSEXT_ERR_ALERT_FATAL else c.SSL_TLSEXT_ERR_NOACK;
@@ -123,6 +157,7 @@ fn sniSelectCallback(ssl: ?*c.SSL, _: [*c]c_int, arg: ?*anyopaque) callconv(.c) 
 pub const Tls13BioFilter = struct {
     pub const Config = TlsPumpConfig;
 
+    /// Single-thread-owned TLS context table (bound to the pump thread).
     pub const Context = struct {
         ssl_ctx: if (build_options.enable_tls) ?*c.SSL_CTX else void = if (build_options.enable_tls) null else {},
         ephemeral_leaf: ?pki.x509.KeyCertPair = null,
@@ -155,6 +190,10 @@ pub const Tls13BioFilter = struct {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
             const ssl_ctx = try buildBaseSslCtx(cfg.enable_h2, cfg.min_version, cfg.tls12_cipher_list);
             errdefer c.SSL_CTX_free(ssl_ctx);
+
+            var default_sid: [32]u8 = undefined;
+            computeSessionIdCtx("__default__", 1, &default_sid);
+            _ = c.SSL_CTX_set_session_id_context(ssl_ctx, &default_sid, default_sid.len);
 
             var leaf: ?pki.x509.KeyCertPair = null;
             errdefer if (leaf) |*l| l.deinit();
@@ -215,7 +254,8 @@ pub const Tls13BioFilter = struct {
             key_pem_path: []const u8,
         ) !u64 {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
-            if (hostname.len == 0 or hostname.len > sni_name_bytes_max) return error.InvalidHost;
+            const clean_host = stripTrailingDot(hostname);
+            if (clean_host.len == 0 or clean_host.len > sni_name_bytes_max) return error.InvalidHost;
 
             const new_ctx = try buildBaseSslCtx(self.enable_h2, self.min_version, self.tls12_cipher_list);
             errdefer c.SSL_CTX_free(new_ctx);
@@ -224,7 +264,7 @@ pub const Tls13BioFilter = struct {
                 c.SSL_CTX_set_verify(new_ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
             }
 
-            return self.installSniSlot(hostname, new_ctx, null);
+            return self.installSniSlot(clean_host, new_ctx, null);
         }
 
         /// Registers or replaces a per-hostname SNI certificate using an in-memory ephemeral leaf.
@@ -236,7 +276,8 @@ pub const Tls13BioFilter = struct {
             serial: c_long,
         ) !u64 {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
-            if (hostname.len == 0 or hostname.len > sni_name_bytes_max) return error.InvalidHost;
+            const clean_host = stripTrailingDot(hostname);
+            if (clean_host.len == 0 or clean_host.len > sni_name_bytes_max) return error.InvalidHost;
 
             const new_ctx = try buildBaseSslCtx(self.enable_h2, self.min_version, self.tls12_cipher_list);
             errdefer c.SSL_CTX_free(new_ctx);
@@ -245,7 +286,7 @@ pub const Tls13BioFilter = struct {
             if (c.SSL_CTX_use_certificate(new_ctx, @ptrCast(leaf.cert)) != 1) return error.CertLoadFailed;
             if (c.SSL_CTX_use_PrivateKey(new_ctx, @ptrCast(leaf.pkey)) != 1) return error.KeyLoadFailed;
 
-            return self.installSniSlot(hostname, new_ctx, leaf);
+            return self.installSniSlot(clean_host, new_ctx, leaf);
         }
 
         fn installSniSlot(
@@ -254,9 +295,10 @@ pub const Tls13BioFilter = struct {
             new_ctx: *c.SSL_CTX,
             new_leaf: ?pki.x509.KeyCertPair,
         ) !u64 {
+            const clean_host = stripTrailingDot(hostname);
             var target: ?*SniEntry = null;
             for (&self.sni_entries) |*entry| {
-                if (entry.occupied and std.ascii.eqlIgnoreCase(entry.hostSlice(), hostname)) {
+                if (entry.occupied and std.ascii.eqlIgnoreCase(entry.hostSlice(), clean_host)) {
                     target = entry;
                     break;
                 }
@@ -271,20 +313,23 @@ pub const Tls13BioFilter = struct {
             }
             const slot = target orelse return error.SniTableFull;
             if (slot.occupied) slot.deinit();
-            @memcpy(slot.host_buf[0..hostname.len], hostname);
-            slot.host_len = @intCast(hostname.len);
+            self.cert_generation += 1;
+            @memcpy(slot.host_buf[0..clean_host.len], clean_host);
+            slot.host_len = @intCast(clean_host.len);
+            computeSessionIdCtx(clean_host, self.cert_generation, &slot.sid_ctx);
+            _ = c.SSL_CTX_set_session_id_context(new_ctx, &slot.sid_ctx, slot.sid_ctx.len);
             slot.ssl_ctx = new_ctx;
             slot.ephemeral_leaf = new_leaf;
             slot.occupied = true;
-            self.cert_generation += 1;
             return self.cert_generation;
         }
 
         /// Removes a per-hostname SNI entry.
         pub fn removeSniHost(self: *Context, hostname: []const u8) bool {
             if (comptime !build_options.enable_tls) return false;
+            const clean_host = stripTrailingDot(hostname);
             for (&self.sni_entries) |*entry| {
-                if (entry.occupied and std.ascii.eqlIgnoreCase(entry.hostSlice(), hostname)) {
+                if (entry.occupied and std.ascii.eqlIgnoreCase(entry.hostSlice(), clean_host)) {
                     entry.deinit();
                     self.cert_generation += 1;
                     return true;
@@ -314,8 +359,11 @@ pub const Tls13BioFilter = struct {
                 old_leaf.deinit();
                 self.ephemeral_leaf = null;
             }
-            self.ssl_ctx = new_ctx;
             self.cert_generation += 1;
+            var default_sid: [32]u8 = undefined;
+            computeSessionIdCtx("__default__", self.cert_generation, &default_sid);
+            _ = c.SSL_CTX_set_session_id_context(new_ctx, &default_sid, default_sid.len);
+            self.ssl_ctx = new_ctx;
             return self.cert_generation;
         }
 
@@ -332,9 +380,12 @@ pub const Tls13BioFilter = struct {
 
             if (self.ssl_ctx) |old_ctx| c.SSL_CTX_free(old_ctx);
             if (self.ephemeral_leaf) |*old_leaf| old_leaf.deinit();
+            self.cert_generation += 1;
+            var default_sid: [32]u8 = undefined;
+            computeSessionIdCtx("__default__", self.cert_generation, &default_sid);
+            _ = c.SSL_CTX_set_session_id_context(new_ctx, &default_sid, default_sid.len);
             self.ssl_ctx = new_ctx;
             self.ephemeral_leaf = new_leaf;
-            self.cert_generation += 1;
             return self.cert_generation;
         }
     };
@@ -411,7 +462,7 @@ pub const Tls13BioFilter = struct {
             const peer = c.SSL_get_peer_certificate(ssl) orelse return null;
             defer c.X509_free(peer);
 
-            const serial = pki.x509.extractCertSerial(peer) catch return null;
+            const serial = pki.x509.extractCertSerialForPeer(peer) catch return null;
             const sha256 = pki.x509.computeCertSha256(peer) catch return null;
             const not_after_epoch = pki.x509.extractCertNotAfterEpoch(peer) catch return null;
 
@@ -434,7 +485,7 @@ pub const Tls13BioFilter = struct {
                 var i: usize = 0;
                 while (i < count) : (i += 1) {
                     const gn = c.sk_GENERAL_NAME_value(sans, i) orelse continue;
-                    if (gn.*.type == c.GEN_URI or gn.*.type == c.GEN_DNS) {
+                    if (gn.*.type == c.GEN_URI) {
                         const ia5 = gn.*.d.uniformResourceIdentifier orelse continue;
                         const data_ptr = c.ASN1_STRING_get0_data(ia5) orelse continue;
                         const data_len_i = c.ASN1_STRING_length(ia5);
@@ -444,7 +495,7 @@ pub const Tls13BioFilter = struct {
                             if (data_len > san_buf.len) return null;
                             @memcpy(san_buf[0..data_len], data_ptr[0..data_len]);
                             san_len = data_len;
-                            if (gn.*.type == c.GEN_URI) break;
+                            break;
                         }
                     }
                 }
@@ -562,7 +613,7 @@ test "Tls13BioFilter selects per-name SNI cert, propagates per-SNI mTLS verify m
     defer ctx.deinit();
 
     _ = try ctx.setSniEphemeralLeaf("alpha.test", "alpha.test", "DNS:alpha.test", 101);
-    _ = try ctx.setSniEphemeralLeaf("beta.test", "beta.test", "DNS:beta.test", 202);
+    _ = try ctx.setSniEphemeralLeaf("*.wild.test", "wild.test", "DNS:*.wild.test", 202);
 
     // Install a per-SNI entry ("mtls.test") requiring client certificates while default ctx does not.
     var mtls_harness = try pki.x509.LoopbackMtlsHarness.init(
@@ -576,7 +627,7 @@ test "Tls13BioFilter selects per-name SNI cert, propagates per-SNI mTLS verify m
     try mtls_harness.configureServerSslCtx(mtls_sni_ctx, true);
     _ = try ctx.installSniSlot("mtls.test", mtls_sni_ctx, null);
 
-    // 1. Handshake for alpha.test selects serial 101 (even over TLS 1.2).
+    // 1. Handshake for alpha.test. (with trailing dot) selects serial 101 (even over TLS 1.2) and wildcard *.wild.test selects 202.
     {
         var srv = try Tls13BioFilter.ConnState.init(&ctx);
         defer srv.deinit();
@@ -585,7 +636,7 @@ test "Tls13BioFilter selects per-name SNI cert, propagates per-SNI mTLS verify m
         _ = c.SSL_CTX_set_max_proto_version(cli_ctx, c.TLS1_2_VERSION);
         const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
         defer c.SSL_free(cli_ssl);
-        _ = c.SSL_set_tlsext_host_name(cli_ssl, "alpha.test");
+        _ = c.SSL_set_tlsext_host_name(cli_ssl, "alpha.test.");
         var cli_int: ?*c.BIO = null;
         var cli_net: ?*c.BIO = null;
         try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384));
@@ -597,6 +648,26 @@ test "Tls13BioFilter selects per-name SNI cert, propagates per-SNI mTLS verify m
         const peer = c.SSL_get_peer_certificate(cli_ssl) orelse return error.MissingPeerCert;
         defer c.X509_free(peer);
         try std.testing.expectEqual(@as(u64, 101), try pki.x509.extractCertSerial(peer));
+    }
+    {
+        var srv = try Tls13BioFilter.ConnState.init(&ctx);
+        defer srv.deinit();
+        const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+        defer c.SSL_CTX_free(cli_ctx);
+        const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(cli_ssl);
+        _ = c.SSL_set_tlsext_host_name(cli_ssl, "app.wild.test");
+        var cli_int: ?*c.BIO = null;
+        var cli_net: ?*c.BIO = null;
+        try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384));
+        defer _ = c.BIO_free(cli_net);
+        c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+        c.SSL_set_connect_state(cli_ssl);
+
+        try std.testing.expect(runMemoryBioHandshake(&srv, cli_ssl, cli_net.?));
+        const peer = c.SSL_get_peer_certificate(cli_ssl) orelse return error.MissingPeerCert;
+        defer c.X509_free(peer);
+        try std.testing.expectEqual(@as(u64, 202), try pki.x509.extractCertSerial(peer));
     }
 
     // 2. Handshake for mtls.test without a client cert fails because sniSelectCallback propagates SSL_VERIFY_FAIL_IF_NO_PEER_CERT.

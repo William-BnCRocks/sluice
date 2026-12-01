@@ -197,6 +197,25 @@ pub fn extractCertSerial(cert_raw: *anyopaque) error{ CryptoDisabled, InvalidSer
     return val;
 }
 
+/// Extracts a 64-bit certificate serial identifier for `PeerCert`, supporting both
+/// `<= 64-bit` integers and standard 16–20 byte (RFC 5280) positive serial numbers
+/// (using the low 64 bits or SHA-256 fold when wider than 8 bytes, never returning 0).
+pub fn extractCertSerialForPeer(cert_raw: *anyopaque) error{ CryptoDisabled, InvalidSerial }!u64 {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    if (extractCertSerial(cert_raw)) |s| return s else |_| {}
+    const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
+    const asn1_serial = c.X509_get_serialNumber(cert) orelse return error.InvalidSerial;
+    if (asn1_serial.*.type == c.V_ASN1_NEG_INTEGER) return error.InvalidSerial;
+    const data_ptr = c.ASN1_STRING_get0_data(@ptrCast(asn1_serial)) orelse return error.InvalidSerial;
+    const len_i = c.ASN1_STRING_length(@ptrCast(asn1_serial));
+    if (len_i <= 0 or len_i > 20) return error.InvalidSerial;
+    const raw = data_ptr[0..@intCast(len_i)];
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+    const folded = std.mem.readInt(u64, digest[0..8], .big);
+    return if (folded == 0) 1 else folded;
+}
+
 fn parseTwoDigits(s: []const u8) ?u8 {
     if (s.len != 2) return null;
     if (s[0] < '0' or s[0] > '9' or s[1] < '0' or s[1] > '9') return null;

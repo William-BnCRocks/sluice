@@ -121,9 +121,14 @@ pub const IngressRoute = struct {
     proxy_v2_write: bool = false,
 };
 
-/// Parses a `Host` header value into its lower-case-comparable hostname without port,
+fn stripTrailingDot(s: []const u8) []const u8 {
+    if (s.len > 1 and s[s.len - 1] == '.') return s[0 .. s.len - 1];
+    return s;
+}
+
+/// Parses a `Host` header value into its lower-case-comparable hostname without port or trailing FQDN dot,
 /// supporting bracketed IPv6 literals (`[::1]:8443` -> `::1`), IPv4 (`127.0.0.1:80` -> `127.0.0.1`),
-/// and DNS names (`Example.COM:443` -> `Example.COM`).
+/// and DNS names (`Example.COM.:443` -> `Example.COM`).
 pub fn extractHostWithoutPort(raw_host: []const u8) []const u8 {
     const trimmed = std.mem.trim(u8, raw_host, " \t");
     if (trimmed.len == 0) return "";
@@ -132,9 +137,9 @@ pub fn extractHostWithoutPort(raw_host: []const u8) []const u8 {
         return trimmed[1..close];
     }
     if (std.mem.indexOfScalar(u8, trimmed, ':')) |colon| {
-        return trimmed[0..colon];
+        return stripTrailingDot(trimmed[0..colon]);
     }
-    return trimmed;
+    return stripTrailingDot(trimmed);
 }
 
 /// Segment-aware path prefix check: `"/api"` matches `"/api"` and `"/api/v1"`,
@@ -174,8 +179,51 @@ fn isCleanDnsChars(s: []const u8) bool {
     return true;
 }
 
+/// Pure-Zig RFC 4291 bare IPv6 literal validator (1..8 16-bit hex groups, at most one `"::"`).
+fn isValidBareIpv6(s: []const u8) bool {
+    if (s.len < 2 or s.len > 45) return false;
+    var groups: usize = 0;
+    var saw_double_colon = false;
+    var i: usize = 0;
+
+    if (s[0] == ':') {
+        if (s[1] != ':') return false;
+        saw_double_colon = true;
+        i = 2;
+        if (i == s.len) return true; // "::"
+    }
+
+    while (i < s.len) {
+        var digits: usize = 0;
+        while (i < s.len and s[i] != ':') : (i += 1) {
+            const ch = s[i];
+            const is_hex = (ch >= '0' and ch <= '9') or
+                (ch >= 'a' and ch <= 'f') or
+                (ch >= 'A' and ch <= 'F');
+            if (!is_hex) return false;
+            digits += 1;
+            if (digits > 4) return false;
+        }
+        if (digits == 0) return false;
+        groups += 1;
+        if (i == s.len) break;
+
+        // s[i] == ':'
+        i += 1;
+        if (i == s.len) return false; // trailing single ':'
+        if (s[i] == ':') {
+            if (saw_double_colon) return false;
+            saw_double_colon = true;
+            i += 1;
+            if (i == s.len) break;
+        }
+    }
+
+    return if (saw_double_colon) (groups < 8) else (groups == 8);
+}
+
 /// Accepts DNS hostnames, IPv4 literals, and bare IPv6 literals (`::1`, `2001:db8::1`),
-/// while rejecting `host:port` suffixes (single colon) and bracketed `[...]` forms.
+/// while rejecting `host:port` suffixes (single colon), malformed IPv6, and bracketed `[...]` forms.
 fn isCleanHostOrBareIpv6(s: []const u8) bool {
     if (s.len == 0 or s.len > host_bytes_max) return false;
     var colons: usize = 0;
@@ -184,14 +232,7 @@ fn isCleanHostOrBareIpv6(s: []const u8) bool {
     }
     if (colons == 0) return isCleanDnsChars(s);
     if (colons < 2) return false;
-    for (s) |ch| {
-        const ok = (ch >= '0' and ch <= '9') or
-            (ch >= 'a' and ch <= 'f') or
-            (ch >= 'A' and ch <= 'F') or
-            ch == ':' or ch == '.';
-        if (!ok) return false;
-    }
-    return true;
+    return isValidBareIpv6(s);
 }
 
 fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
@@ -311,7 +352,7 @@ pub const IngressSnapshot = struct {
                 .l4_passthrough = spec.l4_passthrough,
                 .proxy_v2_write = spec.proxy_v2_write,
             };
-            dst.host.setLower(spec.host) catch unreachable;
+            dst.host.setLower(stripTrailingDot(spec.host)) catch unreachable;
             dst.path_prefix.set(spec.path_prefix) catch unreachable;
             dst.upstream_host.set(spec.upstream_host) catch unreachable;
 
@@ -335,8 +376,10 @@ pub const IngressSnapshot = struct {
 
         var best: ?*const IngressRoute = null;
         var best_len: usize = 0;
+        var host_matched_exact = false;
         for (self.exact_routes[0..self.exact_count]) |*r| {
             if (!std.ascii.eqlIgnoreCase(r.host.slice(), host)) continue;
+            host_matched_exact = true;
             const prefix = r.path_prefix.slice();
             if (!matchesPathPrefix(clean_path, prefix)) continue;
             if (best == null or prefix.len > best_len) {
@@ -344,7 +387,7 @@ pub const IngressSnapshot = struct {
                 best_len = prefix.len;
             }
         }
-        if (best != null) return best;
+        if (best != null or host_matched_exact) return best;
 
         if (self.has_wildcard) {
             const wc = &self.wildcard_route;
@@ -358,8 +401,9 @@ pub const IngressSnapshot = struct {
     }
 
     /// Matches an L4 SNI hostname (exact name first, then one-label wildcard).
-    pub fn matchSni(self: *const IngressSnapshot, sni_host: []const u8) ?*const IngressRoute {
+    pub fn matchSni(self: *const IngressSnapshot, raw_sni_host: []const u8) ?*const IngressRoute {
         assert(self.exact_count <= exact_routes_max);
+        const sni_host = stripTrailingDot(raw_sni_host);
         if (sni_host.len == 0) return null;
         for (self.exact_routes[0..self.exact_count]) |*r| {
             if (std.ascii.eqlIgnoreCase(r.host.slice(), sni_host)) return r;
@@ -377,9 +421,10 @@ pub const SnapshotHandle = struct {
     snapshot: *const IngressSnapshot,
 };
 
-/// Double-buffered, refcounted store for atomic zero-downtime `IngressSnapshot` swaps.
-/// In-flight connections hold a `SnapshotHandle` on their generation while new
-/// connections immediately see the newly applied generation.
+/// Single-thread-owned, double-buffered, refcounted store for atomic zero-downtime
+/// `IngressSnapshot` swaps on the event-loop thread. In-flight connections hold a
+/// `SnapshotHandle` on their generation while new connections immediately see the
+/// newly applied generation.
 pub const SnapshotStore = struct {
     slots: [2]IngressSnapshot = .{ .{}, .{} },
     refcounts: [2]u32 = .{ 0, 0 },
@@ -470,11 +515,11 @@ test "SnapshotStore applies atomic 256-route + 1-wildcard table, refuses invalid
 
     // Segment-aware prefix matching: /api/v2 wins over /api, and /apiv2 does NOT match /api.
     try std.testing.expectEqual(@as(u16, 8081), h1.snapshot.matchHttp("api.example.com:443", "/api/v2/items?k=1").?.upstream_port);
-    try std.testing.expectEqual(@as(u16, 8080), h1.snapshot.matchHttp("API.EXAMPLE.COM", "/api").?.upstream_port);
+    try std.testing.expectEqual(@as(u16, 8080), h1.snapshot.matchHttp("API.EXAMPLE.COM.", "/api").?.upstream_port);
     try std.testing.expect(h1.snapshot.matchHttp("api.example.com", "/apiv2") == null);
 
     // One-label wildcard matches single label only, not nested subdomains or apex.
-    try std.testing.expectEqual(@as(u16, 9000), h1.snapshot.matchHttp("shop.apps.example.com", "/").?.upstream_port);
+    try std.testing.expectEqual(@as(u16, 9000), h1.snapshot.matchHttp("shop.apps.example.com.", "/").?.upstream_port);
     try std.testing.expect(h1.snapshot.matchHttp("a.b.apps.example.com", "/") == null);
     try std.testing.expect(h1.snapshot.matchHttp("apps.example.com", "/") == null);
 
@@ -482,7 +527,7 @@ test "SnapshotStore applies atomic 256-route + 1-wildcard table, refuses invalid
     try std.testing.expectEqualStrings("::1", extractHostWithoutPort("[::1]:8443"));
     try std.testing.expectEqual(@as(u16, 8082), h1.snapshot.matchHttp("[::1]:8443", "/").?.upstream_port);
 
-    // 2. Refuse invalid route (port 0, host:port suffix, or mixed l4_passthrough) naming exact route_index.
+    // 2. Refuse invalid route (port 0, host:port suffix, malformed IPv6, or mixed l4_passthrough) naming exact route_index.
     const bad_specs = [_]RouteSpec{
         .{ .host = "ok.example.com", .upstream_host = "127.0.0.1", .upstream_port = 8080 },
         .{ .host = "bad.example.com", .upstream_host = "127.0.0.1", .upstream_port = 0 },
@@ -495,6 +540,11 @@ test "SnapshotStore applies atomic 256-route + 1-wildcard table, refuses invalid
         .{ .host = "api.example.com:443", .upstream_host = "127.0.0.1", .upstream_port = 8080 },
     };
     try std.testing.expectEqual(RefuseReason.invalid_host, store.apply(&bad_host_port, .off, .overwrite_and_strip).refused.reason);
+
+    const bad_ipv6 = [_]RouteSpec{
+        .{ .host = "dead::beef::1", .upstream_host = "127.0.0.1", .upstream_port = 8080 },
+    };
+    try std.testing.expectEqual(RefuseReason.invalid_host, store.apply(&bad_ipv6, .off, .overwrite_and_strip).refused.reason);
 
     const bad_mixed_l4 = [_]RouteSpec{
         .{ .host = "mix.example.com", .path_prefix = "/", .upstream_host = "127.0.0.1", .upstream_port = 8080, .l4_passthrough = true },

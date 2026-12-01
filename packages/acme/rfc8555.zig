@@ -94,6 +94,30 @@ const BoundedStr = struct {
     }
 };
 
+/// Validates that an ACME endpoint URL uses `https://` and contains no control characters,
+/// whitespace, quotes, or backslashes (preventing JWS protected-header JSON injection).
+pub fn isValidHttpsUrl(u: []const u8) bool {
+    if (u.len <= "https://".len or u.len > url_bytes_max) return false;
+    if (!std.mem.startsWith(u8, u, "https://")) return false;
+    for (u) |ch| {
+        if (ch <= 0x20 or ch >= 0x7F or ch == '"' or ch == '\\') return false;
+    }
+    return true;
+}
+
+/// Validates RFC 8555 base64url tokens and Replay-Nonce values (`[A-Za-z0-9_-]+`).
+pub fn isValidBase64UrlToken(s: []const u8, max_len: usize) bool {
+    if (s.len == 0 or s.len > max_len) return false;
+    for (s) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or
+            (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or
+            ch == '-' or ch == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 /// Parses a `Retry-After` header value as non-negative integer seconds (RFC 9110 §10.2.3).
 /// Returns `null` for non-digit or empty values and clamps to `retry_after_sec_max`.
 pub fn parseRetryAfterSeconds(raw: []const u8) ?u32 {
@@ -205,6 +229,8 @@ pub const Rfc8555Session = struct {
 
     domain_buf: [domain_bytes_max]u8 = @splat(0),
     domain_len: u16 = 0,
+    authz_domain_buf: [domain_bytes_max]u8 = @splat(0),
+    authz_domain_len: u16 = 0,
 
     directory_url_buf: [url_bytes_max]u8 = @splat(0),
     directory_url_len: u16 = 0,
@@ -272,7 +298,7 @@ pub const Rfc8555Session = struct {
         if (host_domain.len > domain_bytes_max or directory_url.len > url_bytes_max or csr_der.len > csr_der_bytes_max) {
             return error.InputTooLong;
         }
-        // Reject control characters or quotes in domain so JSON serialization is always safe.
+        if (!isValidHttpsUrl(directory_url)) return error.InvalidInput;
         for (host_domain) |ch| {
             if (ch <= 0x20 or ch >= 0x7F or ch == '"' or ch == '\\') return error.InvalidInput;
         }
@@ -284,6 +310,7 @@ pub const Rfc8555Session = struct {
         };
         _ = account_key.jwkThumbprint(&sess.thumbprint_buf) catch return error.InvalidInput;
         _ = BoundedStr.copy(&sess.domain_buf, &sess.domain_len, host_domain);
+        _ = BoundedStr.copy(&sess.authz_domain_buf, &sess.authz_domain_len, host_domain);
         _ = BoundedStr.copy(&sess.directory_url_buf, &sess.directory_url_len, directory_url);
         @memcpy(sess.csr_der_buf[0..csr_der.len], csr_der);
         sess.csr_der_len = @intCast(csr_der.len);
@@ -291,14 +318,20 @@ pub const Rfc8555Session = struct {
     }
 
     /// Optional: seed an already-registered account `kid` URL to skip `newAccount` registration.
-    pub fn setExistingAccountKid(self: *Rfc8555Session, kid: []const u8) error{InputTooLong}!void {
-        if (!BoundedStr.copy(&self.account_kid_buf, &self.account_kid_len, kid)) {
-            return error.InputTooLong;
-        }
+    pub fn setExistingAccountKid(self: *Rfc8555Session, kid: []const u8) error{ InputTooLong, InvalidInput }!void {
+        if (kid.len > url_bytes_max) return error.InputTooLong;
+        if (!isValidHttpsUrl(kid)) return error.InvalidInput;
+        _ = BoundedStr.copy(&self.account_kid_buf, &self.account_kid_len, kid);
     }
 
     pub fn domain(self: *const Rfc8555Session) []const u8 {
         return self.domain_buf[0..self.domain_len];
+    }
+
+    /// Returns the identifier domain of the active authorization (falling back to the order domain).
+    pub fn authzDomain(self: *const Rfc8555Session) []const u8 {
+        if (self.authz_domain_len > 0) return self.authz_domain_buf[0..self.authz_domain_len];
+        return self.domain();
     }
 
     pub fn challengeToken(self: *const Rfc8555Session) []const u8 {
@@ -438,6 +471,8 @@ pub const Rfc8555Session = struct {
             self.fail(.signing_failed);
             return null;
         };
+        // Consume the single-use anti-replay nonce upon signing so it is never reused.
+        self.nonce_len = 0;
         return .{
             .method = .POST,
             .url = url,
@@ -483,13 +518,20 @@ pub const Rfc8555Session = struct {
             }
         }
 
+        var got_fresh_nonce = false;
         if (resp.replay_nonce) |n| {
             const trimmed = std.mem.trim(u8, n, " \t");
             if (trimmed.len > 0) {
-                if (!BoundedStr.copy(&self.nonce_buf, &self.nonce_len, trimmed)) {
+                if (trimmed.len > nonce_bytes_max) {
                     self.fail(.buffer_too_small);
                     return;
                 }
+                if (!isValidBase64UrlToken(trimmed, nonce_bytes_max)) {
+                    self.fail(.malformed_json);
+                    return;
+                }
+                _ = BoundedStr.copy(&self.nonce_buf, &self.nonce_len, trimmed);
+                got_fresh_nonce = true;
             }
         }
 
@@ -497,11 +539,23 @@ pub const Rfc8555Session = struct {
         if (resp.status == 400 and self.isPostState() and
             std.mem.indexOf(u8, resp.body, "urn:ietf:params:acme:error:badNonce") != null)
         {
-            if (resp.replay_nonce != null and self.bad_nonce_retries < max_bad_nonce_retries) {
+            if (got_fresh_nonce and self.bad_nonce_retries < max_bad_nonce_retries) {
                 self.bad_nonce_retries += 1;
                 return;
             }
             self.fail(.bad_nonce_exhausted);
+            return;
+        }
+
+        // Transient 429 / 503 with Retry-After keeps the current state for bounded backoff retry.
+        if ((resp.status == 429 or resp.status == 503) and
+            (self.retry_after_sec > 0 or self.retry_after_http_date_epoch != null) and
+            (!self.isPostState() or got_fresh_nonce))
+        {
+            self.poll_attempts += 1;
+            if (self.poll_attempts >= self.poll_attempts_max) {
+                self.fail(.poll_limit_exceeded);
+            }
             return;
         }
 
@@ -526,10 +580,15 @@ pub const Rfc8555Session = struct {
                     self.fail(.missing_location);
                     return;
                 };
-                if (!BoundedStr.copy(&self.account_kid_buf, &self.account_kid_len, loc)) {
+                if (loc.len > url_bytes_max) {
                     self.fail(.buffer_too_small);
                     return;
                 }
+                if (!isValidHttpsUrl(loc)) {
+                    self.fail(.malformed_json);
+                    return;
+                }
+                _ = BoundedStr.copy(&self.account_kid_buf, &self.account_kid_len, loc);
                 self.state = .create_order;
             },
             .create_order => self.handleOrderCreated(resp.location, resp.body),
@@ -586,6 +645,13 @@ pub const Rfc8555Session = struct {
             self.fail(.buffer_too_small);
             return;
         }
+        if (!isValidHttpsUrl(parsed.value.newNonce) or
+            !isValidHttpsUrl(parsed.value.newAccount) or
+            !isValidHttpsUrl(parsed.value.newOrder))
+        {
+            self.fail(.malformed_json);
+            return;
+        }
         self.state = .fetch_nonce;
     }
 
@@ -596,6 +662,10 @@ pub const Rfc8555Session = struct {
         };
         if (!BoundedStr.copy(&self.order_url_buf, &self.order_url_len, loc)) {
             self.fail(.buffer_too_small);
+            return;
+        }
+        if (!isValidHttpsUrl(loc)) {
+            self.fail(.malformed_json);
             return;
         }
 
@@ -618,6 +688,10 @@ pub const Rfc8555Session = struct {
                 self.fail(.buffer_too_small);
                 return;
             }
+            if (!isValidHttpsUrl(parsed.value.finalize)) {
+                self.fail(.malformed_json);
+                return;
+            }
         }
         if (std.mem.eql(u8, parsed.value.status, "valid")) {
             const cert_u = parsed.value.certificate orelse {
@@ -626,6 +700,10 @@ pub const Rfc8555Session = struct {
             };
             if (!BoundedStr.copy(&self.cert_url_buf, &self.cert_url_len, cert_u)) {
                 self.fail(.buffer_too_small);
+                return;
+            }
+            if (!isValidHttpsUrl(cert_u)) {
+                self.fail(.malformed_json);
                 return;
             }
             self.state = .download_cert;
@@ -652,12 +730,12 @@ pub const Rfc8555Session = struct {
             return;
         }
         for (parsed.value.authorizations, 0..) |authz_u, idx| {
-            if (authz_u.len == 0) {
-                self.fail(.malformed_json);
-                return;
-            }
             if (!BoundedStr.copy(&self.pending_authz_urls_buf[idx], &self.pending_authz_urls_len[idx], authz_u)) {
                 self.fail(.buffer_too_small);
+                return;
+            }
+            if (!isValidHttpsUrl(authz_u)) {
+                self.fail(.malformed_json);
                 return;
             }
         }
@@ -668,6 +746,10 @@ pub const Rfc8555Session = struct {
     }
 
     fn handleAuthz(self: *Rfc8555Session, body: []const u8) void {
+        const IdentifierDoc = struct {
+            type: []const u8 = "dns",
+            value: []const u8,
+        };
         const ChallengeEntry = struct {
             type: []const u8,
             url: []const u8,
@@ -676,6 +758,7 @@ pub const Rfc8555Session = struct {
         };
         const AuthzDoc = struct {
             status: []const u8,
+            identifier: ?IdentifierDoc = null,
             challenges: []const ChallengeEntry = &.{},
         };
         var mem: [8192]u8 = undefined;
@@ -685,6 +768,22 @@ pub const Rfc8555Session = struct {
             return;
         };
         defer parsed.deinit();
+
+        if (parsed.value.identifier) |id_doc| {
+            if (id_doc.value.len == 0 or id_doc.value.len > domain_bytes_max) {
+                self.fail(.malformed_json);
+                return;
+            }
+            for (id_doc.value) |ch| {
+                if (ch <= 0x20 or ch >= 0x7F or ch == '"' or ch == '\\') {
+                    self.fail(.malformed_json);
+                    return;
+                }
+            }
+            _ = BoundedStr.copy(&self.authz_domain_buf, &self.authz_domain_len, id_doc.value);
+        } else {
+            _ = BoundedStr.copy(&self.authz_domain_buf, &self.authz_domain_len, self.domain());
+        }
 
         if (std.mem.eql(u8, parsed.value.status, "valid")) {
             self.advanceNextAuthzOrPollOrder();
@@ -702,7 +801,7 @@ pub const Rfc8555Session = struct {
                     self.fail(.malformed_json);
                     return;
                 };
-                if (tok.len == 0 or tok.len > token_bytes_max) {
+                if (!isValidBase64UrlToken(tok, token_bytes_max) or !isValidHttpsUrl(ch.url)) {
                     self.fail(.malformed_json);
                     return;
                 }
@@ -739,9 +838,15 @@ pub const Rfc8555Session = struct {
         defer parsed.deinit();
 
         if (parsed.value.finalize) |fin| {
-            if (fin.len > 0 and !BoundedStr.copy(&self.finalize_url_buf, &self.finalize_url_len, fin)) {
-                self.fail(.buffer_too_small);
-                return;
+            if (fin.len > 0) {
+                if (!BoundedStr.copy(&self.finalize_url_buf, &self.finalize_url_len, fin)) {
+                    self.fail(.buffer_too_small);
+                    return;
+                }
+                if (!isValidHttpsUrl(fin)) {
+                    self.fail(.malformed_json);
+                    return;
+                }
             }
         }
 
@@ -752,6 +857,10 @@ pub const Rfc8555Session = struct {
             };
             if (!BoundedStr.copy(&self.cert_url_buf, &self.cert_url_len, cert_u)) {
                 self.fail(.buffer_too_small);
+                return;
+            }
+            if (!isValidHttpsUrl(cert_u)) {
+                self.fail(.malformed_json);
                 return;
             }
             self.state = .download_cert;
@@ -798,11 +907,20 @@ pub const Rfc8555Session = struct {
                 self.fail(.buffer_too_small);
                 return;
             }
+            if (!isValidHttpsUrl(cert_u)) {
+                self.fail(.malformed_json);
+                return;
+            }
             self.state = .download_cert;
             return;
         }
         if (std.mem.eql(u8, parsed.value.status, "invalid")) {
             self.fail(.order_invalid);
+            return;
+        }
+        self.poll_attempts += 1;
+        if (self.poll_attempts >= self.poll_attempts_max) {
+            self.fail(.poll_limit_exceeded);
             return;
         }
         // RFC 8555: "processing" transitions back to polling the order URL until "valid".
@@ -864,7 +982,7 @@ pub const Http01Responder = struct {
         deadline_ns: i64,
     ) error{ InvalidInput, TokenCollision, TableFull }!void {
         if (host_domain.len == 0 or token.len == 0 or key_authorization.len == 0) return error.InvalidInput;
-        if (token.len > token_bytes_max or key_authorization.len > key_auth_bytes_max) return error.InvalidInput;
+        if (!isValidBase64UrlToken(token, token_bytes_max) or key_authorization.len > key_auth_bytes_max) return error.InvalidInput;
 
         var norm_buf: [domain_bytes_max]u8 = undefined;
         const norm_domain = normalizeHost(host_domain, &norm_buf) orelse return error.InvalidInput;
@@ -976,7 +1094,7 @@ test "Rfc8555Session completes full RFC 8555 transcript with JWS verification, b
     while (sess.state != .complete and sess.state != .failed and steps < 32) : (steps += 1) {
         if (sess.state == .waiting_challenge_ready) {
             try responder.install(
-                sess.domain(),
+                sess.authzDomain(),
                 sess.challengeToken(),
                 sess.keyAuthorization(),
                 1001,
@@ -995,6 +1113,7 @@ test "Rfc8555Session completes full RFC 8555 transcript with JWS verification, b
             try std.testing.expectEqual(@as(u16, 404), responder.serve(.GET, "/.well-known/acme-challenge/tok-pebble-01", "other.example.com", 5_000).status);
             try std.testing.expectEqual(@as(u16, 404), responder.serve(.GET, "/.well-known/acme-challenge/tok-pebble-01", "app.example.com", 10_001).status);
             try std.testing.expectError(error.TokenCollision, responder.install("app.example.com", "tok-pebble-01", "other-ka", 1002, 10_000));
+            try std.testing.expectError(error.InvalidInput, responder.install("app.example.com", "../bad", "other-ka", 1003, 10_000));
 
             sess.markChallengeLive();
             continue;
@@ -1042,13 +1161,13 @@ test "Rfc8555Session completes full RFC 8555 transcript with JWS verification, b
             sess.onResponse(.{
                 .status = 200,
                 .replay_nonce = "nonce-3b",
-                .body = "{\"status\":\"valid\",\"challenges\":[]}",
+                .body = "{\"status\":\"valid\",\"identifier\":{\"type\":\"dns\",\"value\":\"example.com\"},\"challenges\":[]}",
             });
         } else if (std.mem.eql(u8, req.url, "https://ca.test/authz/99")) {
             sess.onResponse(.{
                 .status = 200,
                 .replay_nonce = "nonce-4",
-                .body = "{\"status\":\"pending\",\"challenges\":[{\"type\":\"ext-no-token\",\"url\":\"https://ca.test/ch/ext\"},{\"type\":\"dns-01\",\"url\":\"https://ca.test/ch/dns\",\"token\":\"tok-dns\"},{\"type\":\"http-01\",\"url\":\"https://ca.test/ch/http\",\"token\":\"tok-pebble-01\"}]}",
+                .body = "{\"status\":\"pending\",\"identifier\":{\"type\":\"dns\",\"value\":\"app.example.com\"},\"challenges\":[{\"type\":\"ext-no-token\",\"url\":\"https://ca.test/ch/ext\"},{\"type\":\"dns-01\",\"url\":\"https://ca.test/ch/dns\",\"token\":\"tok-dns\"},{\"type\":\"http-01\",\"url\":\"https://ca.test/ch/http\",\"token\":\"tok-pebble-01\"}]}",
             });
         } else if (std.mem.eql(u8, req.url, "https://ca.test/ch/http")) {
             if (!injected_bad_nonce) {
