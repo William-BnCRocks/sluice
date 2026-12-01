@@ -1,4 +1,4 @@
-//! HAProxy PROXY protocol v2 binary header parser.
+//! HAProxy PROXY protocol v2 binary header parser and encoder.
 //! Zero dynamic allocation, explicit upper bounds, fixed-width fields.
 
 const std = @import("std");
@@ -7,6 +7,8 @@ const assert = std.debug.assert;
 pub const signature = [12]u8{ 0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A };
 pub const header_fixed_bytes: u32 = 16;
 pub const payload_bytes_max: u32 = 1024;
+pub const inet4_header_bytes: usize = 28;
+pub const inet6_header_bytes: usize = 52;
 
 pub const Command = enum(u4) {
     local = 0x0,
@@ -48,6 +50,55 @@ pub const ParseError = error{
     PayloadTooLarge,
     TruncatedAddress,
 };
+
+pub const EncodeError = error{
+    BufferTooSmall,
+};
+
+/// Encodes a PROXY protocol v2 binary header into caller-owned `out` (zero heap allocation).
+pub fn encode(
+    command: Command,
+    transport: Transport,
+    endpoint: Endpoint,
+    out: []u8,
+) EncodeError![]const u8 {
+    if (command == .local or endpoint == .unspec) {
+        if (out.len < header_fixed_bytes) return error.BufferTooSmall;
+        @memcpy(out[0..12], &signature);
+        out[12] = (0x2 << 4) | @as(u8, @backingInt(command));
+        out[13] = 0x00;
+        std.mem.writeInt(u16, out[14..16], 0, .big);
+        return out[0..header_fixed_bytes];
+    }
+
+    switch (endpoint) {
+        .unspec => unreachable,
+        .inet4 => |v4| {
+            if (out.len < inet4_header_bytes) return error.BufferTooSmall;
+            @memcpy(out[0..12], &signature);
+            out[12] = (0x2 << 4) | @as(u8, @backingInt(command));
+            out[13] = (@as(u8, @backingInt(Family.inet4)) << 4) | @as(u8, @backingInt(transport));
+            std.mem.writeInt(u16, out[14..16], 12, .big);
+            out[16..20].* = v4.src_ip;
+            out[20..24].* = v4.dst_ip;
+            std.mem.writeInt(u16, out[24..26], v4.src_port, .big);
+            std.mem.writeInt(u16, out[26..28], v4.dst_port, .big);
+            return out[0..inet4_header_bytes];
+        },
+        .inet6 => |v6| {
+            if (out.len < inet6_header_bytes) return error.BufferTooSmall;
+            @memcpy(out[0..12], &signature);
+            out[12] = (0x2 << 4) | @as(u8, @backingInt(command));
+            out[13] = (@as(u8, @backingInt(Family.inet6)) << 4) | @as(u8, @backingInt(transport));
+            std.mem.writeInt(u16, out[14..16], 36, .big);
+            out[16..32].* = v6.src_ip;
+            out[32..48].* = v6.dst_ip;
+            std.mem.writeInt(u16, out[48..50], v6.src_port, .big);
+            std.mem.writeInt(u16, out[50..52], v6.dst_port, .big);
+            return out[0..inet6_header_bytes];
+        },
+    }
+}
 
 pub fn parse(raw: []const u8) ParseError!ProxyHeader {
     if (raw.len < header_fixed_bytes) return error.Incomplete;
@@ -143,30 +194,47 @@ pub fn parse(raw: []const u8) ParseError!ProxyHeader {
     }
 }
 
-test "PROXY v2 parses valid IPv4 TCP header and rejects invalid frames" {
-    var pkt: [28]u8 = undefined;
-    @memcpy(pkt[0..12], &signature);
-    pkt[12] = 0x21; // v2 + PROXY
-    pkt[13] = 0x11; // AF_INET + STREAM
-    std.mem.writeInt(u16, pkt[14..16], 12, .big);
-    pkt[16..20].* = .{ 203, 0, 113, 9 };
-    pkt[20..24].* = .{ 10, 0, 0, 1 };
-    std.mem.writeInt(u16, pkt[24..26], 54321, .big);
-    std.mem.writeInt(u16, pkt[26..28], 443, .big);
+test "PROXY v2 encodes and parses IPv4, IPv6, and LOCAL headers and rejects invalid frames" {
+    var buf4: [inet4_header_bytes]u8 = undefined;
+    const wire4 = try encode(.proxy, .stream, .{
+        .inet4 = .{
+            .src_ip = .{ 203, 0, 113, 9 },
+            .dst_ip = .{ 10, 0, 0, 1 },
+            .src_port = 54321,
+            .dst_port = 443,
+        },
+    }, &buf4);
 
-    const hdr = try parse(&pkt);
-    try std.testing.expectEqual(Command.proxy, hdr.command);
-    try std.testing.expectEqual(Transport.stream, hdr.transport);
-    try std.testing.expectEqual(@as(u32, 28), hdr.consumed_bytes);
-    try std.testing.expectEqualSlices(u8, &.{ 203, 0, 113, 9 }, &hdr.endpoint.inet4.src_ip);
-    try std.testing.expectEqual(@as(u16, 54321), hdr.endpoint.inet4.src_port);
-    try std.testing.expectEqual(@as(u16, 443), hdr.endpoint.inet4.dst_port);
+    const hdr4 = try parse(wire4);
+    try std.testing.expectEqual(Command.proxy, hdr4.command);
+    try std.testing.expectEqual(Transport.stream, hdr4.transport);
+    try std.testing.expectEqual(@as(u32, 28), hdr4.consumed_bytes);
+    try std.testing.expectEqualSlices(u8, &.{ 203, 0, 113, 9 }, &hdr4.endpoint.inet4.src_ip);
+    try std.testing.expectEqual(@as(u16, 54321), hdr4.endpoint.inet4.src_port);
+    try std.testing.expectEqual(@as(u16, 443), hdr4.endpoint.inet4.dst_port);
 
-    var bad = pkt;
+    var buf6: [inet6_header_bytes]u8 = undefined;
+    const src6 = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7 };
+    const dst6 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const wire6 = try encode(.proxy, .stream, .{
+        .inet6 = .{ .src_ip = src6, .dst_ip = dst6, .src_port = 44444, .dst_port = 8443 },
+    }, &buf6);
+    const hdr6 = try parse(wire6);
+    try std.testing.expectEqual(@as(u32, 52), hdr6.consumed_bytes);
+    try std.testing.expectEqualSlices(u8, &src6, &hdr6.endpoint.inet6.src_ip);
+    try std.testing.expectEqual(@as(u16, 44444), hdr6.endpoint.inet6.src_port);
+
+    var local_buf: [header_fixed_bytes]u8 = undefined;
+    const wire_local = try encode(.local, .unspec, .unspec, &local_buf);
+    const hdr_local = try parse(wire_local);
+    try std.testing.expectEqual(Command.local, hdr_local.command);
+
+    // Reject bad signature and oversized payload.
+    var bad = buf4;
     bad[0] = 0xFF;
     try std.testing.expectError(error.InvalidSignature, parse(&bad));
 
-    var huge = pkt;
+    var huge = buf4;
     std.mem.writeInt(u16, huge[14..16], 2048, .big);
     try std.testing.expectError(error.PayloadTooLarge, parse(&huge));
 }

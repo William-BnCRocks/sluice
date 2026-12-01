@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1. Whitespace & conflict-marker hygiene
+git diff --cached --check
+
+# 2. Block secrets and local build caches
+staged_files="$(git diff --cached --name-only --diff-filter=ACMR)"
+[ -z "$staged_files" ] && exit 0
+
+while IFS= read -r path; do
+  case "$path" in
+    .env|.env.*|*.pem|*.key|*.p12|*.pfx|.zig-cache/*|zig-out/*|zig-pkg/*|target/*)
+      echo "pre-commit: blocked path: $path" >&2
+      exit 1
+      ;;
+  esac
+done <<< "$staged_files"
+
+# 3. Fast repo-native formatter check
+if [ -f "build.zig" ] && command -v zig >/dev/null 2>&1; then
+  zig fmt --check build.zig build.zig.zon packages cmd examples
+fi
+
+# 4. Block workaround/rationalization comments in added lines
+if git diff --cached -U0 -- ':!.githooks/*' | grep -Ei '^\+.*(//|/\*)[[:space:]]*(hack|workaround|release later|temporary([[:space:]]+(fix|hack|workaround)|:|!|$))' >/dev/null 2>&1; then
+  echo "pre-commit: blocked workaround comment (fix root cause or document a real invariant)" >&2
+  exit 1
+fi

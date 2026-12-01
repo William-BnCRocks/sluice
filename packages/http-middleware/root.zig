@@ -1,12 +1,4 @@
-//! http-middleware: Opt-in comptime-friendly HTTP middleware plugins:
-//! - Traversal-safe static path canonicalizer
-//! - ETag / If-None-Match matcher and HTTP Range (206) parser
-//! - Accept-Encoding (zstd / br / gzip / identity) negotiator
-//! - CORS preflight evaluator
-//! - CSRF Sec-Fetch-Site guard
-//! - Constant-time HMAC-SHA256 webhook signature verifier (single or dual-key rotation)
-//! - Security headers (HSTS, Alt-Svc, nosniff, Referrer-Policy)
-//! - Fixed-capacity per-key token-bucket rate limiter
+//! http-middleware: Comptime HTTP middleware primitives (static paths, ETag/Range, gzip, CORS, CSRF, HMAC-SHA256, security headers, rate limiting).
 
 const std = @import("std");
 const assert = std.debug.assert;
