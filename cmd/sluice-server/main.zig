@@ -782,16 +782,43 @@ fn handleReverseProxy(
         };
     }
 
-    // Validate HTTP/1.1 response framing from upstream before relaying (SF-013: no smuggling either direction).
-    const head_check = raw_out[0..@min(total, http_wire.header_bytes_max)];
-    const parsed_resp = http_wire.parseHttp1ResponseHead(head_check) catch {
-        return .{
-            .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
-            .status = 502,
-            .valid_upstream = false,
+    // Validate HTTP/1.1 response framing from upstream before relaying (SF-013: no smuggling either direction),
+    // skipping up to 8 1xx interim response heads (except 101 Switching Protocols).
+    var resp_start: usize = 0;
+    var parsed_resp: http_wire.ParsedHttp1Response = undefined;
+    var interim_seen: u32 = 0;
+    while (true) {
+        if (resp_start >= total) {
+            return .{
+                .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
+                .status = 502,
+                .valid_upstream = false,
+            };
+        }
+        const rem_len = total - resp_start;
+        const head_check = raw_out[resp_start .. resp_start + @min(rem_len, http_wire.header_bytes_max)];
+        parsed_resp = http_wire.parseHttp1ResponseHead(head_check) catch {
+            return .{
+                .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
+                .status = 502,
+                .valid_upstream = false,
+            };
         };
-    };
-    const body_start: usize = parsed_resp.body_offset;
+        if (parsed_resp.status >= 100 and parsed_resp.status < 200 and parsed_resp.status != 101) {
+            interim_seen += 1;
+            if (interim_seen > 8) {
+                return .{
+                    .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
+                    .status = 502,
+                    .valid_upstream = false,
+                };
+            }
+            resp_start += parsed_resp.body_offset;
+            continue;
+        }
+        break;
+    }
+    const body_start: usize = resp_start + parsed_resp.body_offset;
     const raw_body_len: usize = total - body_start;
     const is_bodyless = (req_method == .HEAD or (parsed_resp.status >= 100 and parsed_resp.status < 200) or parsed_resp.status == 204 or parsed_resp.status == 304);
     if (is_bodyless) {
@@ -849,7 +876,7 @@ fn handleReverseProxy(
     }
 
     _ = global_proxy_forwarded.fetchAdd(1, .monotonic);
-    return .{ .wire = raw_out[0..total], .status = parsed_resp.status, .valid_upstream = true };
+    return .{ .wire = raw_out[resp_start..total], .status = parsed_resp.status, .valid_upstream = true };
 }
 
 fn acmeHttpExchange(
@@ -1680,6 +1707,8 @@ pub fn main(init: std.process.Init) !void {
     defer pump.deinit();
     if (proxy_v2) {
         pump.setProxyV2Mode(.required);
+        // Trust loopback proxy peers (127.0.0.0/8) on the local listener by default.
+        try pump.allowTrustedProxyIpv4(.{ 127, 0, 0, 1 }, 8);
     }
 
     const inherited_fd = detectInheritedListenFd();

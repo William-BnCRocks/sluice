@@ -87,14 +87,18 @@ pub const ProxyConfig = struct {
     /// Selects the most specific matching route (exact host + longest segment-aware path_prefix) for `(host, path)`.
     pub fn matchRoute(self: *const ProxyConfig, host: ?[]const u8, path: []const u8) ?*const ProxyRoute {
         assert(self.route_count <= routes_max);
-        const clean_host = if (host) |h| snapshot.extractHostWithoutPort(h) else "";
+        const clean_host = if (host) |h| blk: {
+            const trimmed = snapshot.stripTrailingDot(std.mem.trim(u8, h, " \t"));
+            break :blk if (snapshot.isValidBareIpv6(trimmed)) trimmed else snapshot.extractHostWithoutPort(h);
+        } else "";
         const clean_path = if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path;
 
         var best: ?*const ProxyRoute = null;
         var best_score: usize = 0;
 
         for (self.routes[0..self.route_count]) |*r| {
-            const rh = snapshot.extractHostWithoutPort(r.host.slice());
+            const raw_rh = snapshot.stripTrailingDot(std.mem.trim(u8, r.host.slice(), " \t"));
+            const rh = if (snapshot.isValidBareIpv6(raw_rh)) raw_rh else snapshot.extractHostWithoutPort(raw_rh);
             const is_wc_all = rh.len == 0 or std.mem.eql(u8, rh, "*");
             const is_wc_label = std.mem.startsWith(u8, rh, "*.");
             const host_ok = if (is_wc_all)
@@ -194,15 +198,18 @@ pub fn isHopByHopHeader(name: []const u8) bool {
 }
 
 pub fn isSpoofableForwardedHeader(name: []const u8) bool {
+    const x_fwd_prefix = "x-forwarded-";
+    if (name.len >= x_fwd_prefix.len and std.ascii.eqlIgnoreCase(name[0..x_fwd_prefix.len], x_fwd_prefix)) {
+        return true;
+    }
     const fwd_headers = [_][]const u8{
         "forwarded",
-        "x-forwarded-for",
-        "x-forwarded-proto",
-        "x-forwarded-host",
-        "x-forwarded-port",
         "x-real-ip",
         "fly-client-ip",
         "x-envoy-external-address",
+        "x-client-ip",
+        "true-client-ip",
+        "cf-connecting-ip",
     };
     for (fwd_headers) |h| {
         if (std.ascii.eqlIgnoreCase(name, h)) return true;
@@ -210,12 +217,20 @@ pub fn isSpoofableForwardedHeader(name: []const u8) bool {
     return false;
 }
 
-fn isNamedInConnectionHeader(conn_hdr: ?[]const u8, name: []const u8) bool {
-    const raw = conn_hdr orelse return false;
-    var it = std.mem.splitScalar(u8, raw, ',');
-    while (it.next()) |part| {
-        const tok = std.mem.trim(u8, part, " \t");
-        if (tok.len > 0 and std.ascii.eqlIgnoreCase(tok, name)) return true;
+fn isNamedInAnyConnectionHeader(head: []const u8, name: []const u8) bool {
+    var scan_lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = scan_lines.next();
+    while (scan_lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const hname = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(hname, "connection")) continue;
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        var it = std.mem.splitScalar(u8, val, ',');
+        while (it.next()) |part| {
+            const tok = std.mem.trim(u8, part, " \t");
+            if (tok.len > 0 and std.ascii.eqlIgnoreCase(tok, name)) return true;
+        }
     }
     return false;
 }
@@ -260,7 +275,6 @@ pub fn formatUpstreamRequest(
 
     var orig_host: ?[]const u8 = null;
     var existing_xff: ?[]const u8 = null;
-    var conn_hdr: ?[]const u8 = null;
 
     var scan_lines = std.mem.splitSequence(u8, head, "\r\n");
     _ = scan_lines.next();
@@ -273,8 +287,6 @@ pub fn formatUpstreamRequest(
             orig_host = val;
         } else if (std.ascii.eqlIgnoreCase(name, "x-forwarded-for")) {
             existing_xff = val;
-        } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
-            conn_hdr = val;
         }
     }
 
@@ -302,7 +314,7 @@ pub fn formatUpstreamRequest(
         const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
 
         if (std.ascii.eqlIgnoreCase(name, "host")) continue;
-        if (isHopByHopHeader(name) or isNamedInConnectionHeader(conn_hdr, name)) continue;
+        if (isHopByHopHeader(name) or isNamedInAnyConnectionHeader(head, name)) continue;
         if (isSpoofableForwardedHeader(name)) continue;
 
         const copied = try std.fmt.bufPrint(out[pos..], "{s}: {s}\r\n", .{ name, val });
@@ -410,4 +422,32 @@ test "formatUpstreamRequest preserves original Host by default, overwrites spoof
     rewrite_route.preserve_host = false;
     const wire_rewritten = try formatUpstreamRequest(raw, &rewrite_route, "203.0.113.7", &out);
     try std.testing.expect(std.mem.startsWith(u8, wire_rewritten, "POST /hello HTTP/1.1\r\nHost: 127.0.0.1:8081\r\n"));
+}
+
+test "ProxyConfig preserves bare IPv6 route host and formatUpstreamRequest strips multi-line Connection tokens and X-Forwarded-* headers" {
+    var cfg = ProxyConfig{};
+    try cfg.addRoute("::1", "/v6", "127.0.0.1", 9006, false);
+    try std.testing.expect(cfg.matchRoute("example.com", "/v6/test") == null);
+    const matched_v6 = cfg.matchRoute("[::1]:8443", "/v6/test") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 9006), matched_v6.upstream_port);
+
+    const raw_req =
+        "GET /v6/items HTTP/1.1\r\n" ++
+        "Host: [::1]:8443\r\n" ++
+        "Connection: X-Drop-First\r\n" ++
+        "Connection: keep-alive, X-Drop-Second\r\n" ++
+        "X-Drop-First: secret1\r\n" ++
+        "X-Drop-Second: secret2\r\n" ++
+        "X-Forwarded-Server: spoof-srv\r\n" ++
+        "True-Client-IP: 1.2.3.4\r\n" ++
+        "CF-Connecting-IP: 1.2.3.4\r\n" ++
+        "X-Keep-Me: ok\r\n\r\n";
+    var out: [2048]u8 = undefined;
+    const formatted = try formatUpstreamRequest(raw_req, matched_v6, "192.0.2.55", &out);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "X-Drop-First") == null);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "X-Drop-Second") == null);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "X-Forwarded-Server") == null);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "True-Client-IP") == null);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "CF-Connecting-IP") == null);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "X-Keep-Me: ok\r\n") != null);
 }

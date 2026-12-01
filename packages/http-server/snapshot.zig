@@ -121,7 +121,7 @@ pub const IngressRoute = struct {
     proxy_v2_write: bool = false,
 };
 
-fn stripTrailingDot(s: []const u8) []const u8 {
+pub fn stripTrailingDot(s: []const u8) []const u8 {
     if (s.len > 1 and s[s.len - 1] == '.') return s[0 .. s.len - 1];
     return s;
 }
@@ -136,10 +136,12 @@ pub fn extractHostWithoutPort(raw_host: []const u8) []const u8 {
         const close = std.mem.indexOfScalar(u8, trimmed, ']') orelse return trimmed;
         return trimmed[1..close];
     }
+    const stripped = stripTrailingDot(trimmed);
+    if (isValidBareIpv6(stripped)) return stripped;
     if (std.mem.indexOfScalar(u8, trimmed, ':')) |colon| {
         return stripTrailingDot(trimmed[0..colon]);
     }
-    return stripTrailingDot(trimmed);
+    return stripped;
 }
 
 /// Segment-aware path prefix check: `"/api"` matches `"/api"` and `"/api/v1"`,
@@ -196,7 +198,7 @@ fn isValidIpv4Tail(s: []const u8) bool {
 
 /// Pure-Zig RFC 4291 bare IPv6 literal validator (1..8 16-bit hex groups, at most one `"::"`,
 /// plus optional trailing dotted-quad IPv4 tail such as `"::ffff:192.0.2.1"`).
-fn isValidBareIpv6(s: []const u8) bool {
+pub fn isValidBareIpv6(s: []const u8) bool {
     if (s.len < 2 or s.len > 45) return false;
     var groups: usize = 0;
     var saw_double_colon = false;
@@ -266,21 +268,24 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
     {
         return .input_too_long;
     }
+    const clean_host = stripTrailingDot(spec.host);
+    if (clean_host.len == 0) return .invalid_host;
 
-    if (std.mem.indexOfScalar(u8, spec.host, '*') != null) {
+    if (std.mem.indexOfScalar(u8, clean_host, '*') != null) {
         // Only a single leading one-label wildcard "*.domain.tld" is allowed.
-        if (!std.mem.startsWith(u8, spec.host, "*.")) return .invalid_wildcard;
-        const rest = spec.host[2..];
+        if (!std.mem.startsWith(u8, clean_host, "*.")) return .invalid_wildcard;
+        const rest = clean_host[2..];
         if (rest.len < 3 or std.mem.indexOfScalar(u8, rest, '*') != null) return .invalid_wildcard;
         if (std.mem.indexOfScalar(u8, rest, '.') == null) return .invalid_wildcard;
         if (!isCleanDnsChars(rest)) return .invalid_wildcard;
     } else {
-        if (!isCleanHostOrBareIpv6(spec.host)) return .invalid_host;
+        if (!isCleanHostOrBareIpv6(clean_host)) return .invalid_host;
     }
 
     if (spec.path_prefix.len == 0 or spec.path_prefix[0] != '/') return .invalid_path_prefix;
     if (spec.l4_passthrough and !std.mem.eql(u8, spec.path_prefix, "/")) return .invalid_path_prefix;
-    if (spec.upstream_host.len == 0 or !isCleanHostOrBareIpv6(spec.upstream_host)) return .invalid_upstream_host;
+    const clean_upstream = stripTrailingDot(spec.upstream_host);
+    if (clean_upstream.len == 0 or !isCleanHostOrBareIpv6(clean_upstream)) return .invalid_upstream_host;
     if (spec.upstream_port == 0) return .invalid_upstream_port;
     if (spec.connect_timeout_ms < connect_timeout_ms_min or spec.connect_timeout_ms > connect_timeout_ms_max) {
         return .invalid_timeout;
@@ -339,8 +344,9 @@ pub const IngressSnapshot = struct {
                 if (exact_n >= exact_routes_max) {
                     return .{ .refused = .{ .route_index = @intCast(i), .reason = .too_many_routes } };
                 }
+                const clean_spec_host = stripTrailingDot(spec.host);
                 for (specs[0..i]) |prev| {
-                    if (std.ascii.eqlIgnoreCase(prev.host, spec.host)) {
+                    if (std.ascii.eqlIgnoreCase(stripTrailingDot(prev.host), clean_spec_host)) {
                         if (prev.l4_passthrough != spec.l4_passthrough) {
                             return .{ .refused = .{ .route_index = @intCast(i), .reason = .conflicting_passthrough } };
                         }
@@ -377,7 +383,7 @@ pub const IngressSnapshot = struct {
             };
             dst.host.setLower(stripTrailingDot(spec.host)) catch unreachable;
             dst.path_prefix.set(spec.path_prefix) catch unreachable;
-            dst.upstream_host.set(spec.upstream_host) catch unreachable;
+            dst.upstream_host.set(stripTrailingDot(spec.upstream_host)) catch unreachable;
 
             if (is_wc) {
                 self.has_wildcard = true;
@@ -603,4 +609,27 @@ test "SnapshotStore applies atomic 256-route + 1-wildcard table, refuses invalid
     store.release(h1);
     const r3_ok = store.apply(&gen2_specs, .optional, .overwrite_and_strip);
     try std.testing.expectEqual(@as(u64, 3), r3_ok.applied);
+}
+
+test "IngressSnapshot normalizes trailing dot before wildcard validation and duplicate/passthrough conflict checks" {
+    var snap = IngressSnapshot{};
+    const bad_wc = [_]RouteSpec{
+        .{ .host = "*.com.", .path_prefix = "/", .upstream_host = "127.0.0.1", .upstream_port = 8080 },
+    };
+    const r_wc = snap.buildFromSpecs(1, &bad_wc, .off, .overwrite_and_strip);
+    try std.testing.expectEqual(RefuseReason.invalid_wildcard, r_wc.refused.reason);
+
+    const dup_dot = [_]RouteSpec{
+        .{ .host = "mix.example.com", .path_prefix = "/api", .upstream_host = "127.0.0.1", .upstream_port = 8080 },
+        .{ .host = "mix.example.com.", .path_prefix = "/api", .upstream_host = "127.0.0.1", .upstream_port = 8081 },
+    };
+    const r_dup = snap.buildFromSpecs(2, &dup_dot, .off, .overwrite_and_strip);
+    try std.testing.expectEqual(RefuseReason.duplicate_route, r_dup.refused.reason);
+
+    const conflict_dot = [_]RouteSpec{
+        .{ .host = "mix.example.com", .path_prefix = "/", .upstream_host = "127.0.0.1", .upstream_port = 8080, .l4_passthrough = false },
+        .{ .host = "mix.example.com.", .path_prefix = "/", .upstream_host = "127.0.0.1", .upstream_port = 8443, .l4_passthrough = true },
+    };
+    const r_conf = snap.buildFromSpecs(3, &conflict_dot, .off, .overwrite_and_strip);
+    try std.testing.expectEqual(RefuseReason.conflicting_passthrough, r_conf.refused.reason);
 }
