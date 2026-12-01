@@ -576,6 +576,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             req_chunked: bool = false,
             retained_for_drain: bool = false,
             close_after_flush: bool = false,
+            peer_read_eof: bool = false,
             close_reason: CloseReason = .response_sent,
             last_activity_ns: i64 = 0,
             body_stream: BodyStreamState = .none,
@@ -945,7 +946,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         fn releaseSlot(self: *Self, slot: *ConnSlot, emit_event: bool, reason: CloseReason) void {
+            if (!slot.active) return;
             const cid = slot.conn_id;
+            var bs = slot.body_stream;
+            slot.body_stream = .none;
+            slot.active = false;
+            if (self.active_conns > 0) self.active_conns -= 1;
             if (comptime use_h2) {
                 if (slot.h2_sess) |hs| {
                     c.nghttp2_session_del(hs);
@@ -969,14 +975,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.proxy_v2_len = 0;
             slot.tx_off = 0;
             slot.tx_len = 0;
-            slot.body_stream.clear();
             slot.mode = .http1;
             slot.handshake_done = false;
             slot.request_dispatched = false;
             slot.retained_for_drain = false;
             slot.close_after_flush = false;
-            slot.active = false;
-            if (self.active_conns > 0) self.active_conns -= 1;
+            slot.peer_read_eof = false;
+            bs.clear();
 
             if (emit_event) {
                 self.pushEvent(.{ .closed = .{ .conn_id = cid, .reason = reason } });
@@ -1134,7 +1139,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const idx = self.findSlotIndex(conn_id) orelse return 0;
             const slot = &self.slots[idx];
             if (slot.mode == .http2) self.flushH2Tx(slot);
+            if (!slot.active) return 0;
             self.pumpBodyStream(slot);
+            if (!slot.active) return 0;
             self.drainFilterIntoTx(slot);
             if (slot.tx_off >= slot.tx_len) {
                 if (slot.close_after_flush and !slot.retained_for_drain and !slot.request_dispatched and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
@@ -1150,7 +1157,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.tx_off = 0;
                 slot.tx_len = 0;
                 if (slot.mode == .http2) self.flushH2Tx(slot);
+                if (!slot.active) return n;
                 self.pumpBodyStream(slot);
+                if (!slot.active) return n;
                 self.drainFilterIntoTx(slot);
                 if (slot.close_after_flush and !slot.retained_for_drain and !slot.request_dispatched and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
                     self.releaseSlot(slot, true, slot.close_reason);
@@ -1205,7 +1214,14 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 },
                 .file_region => |fr| {
                     if (comptime builtin.os.tag == .windows) {
-                        if (fr.len > 0) return error.UnsupportedBodySource;
+                        if (fr.len > 0) {
+                            self.sendImmediateError(
+                                slot,
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 23\r\nConnection: close\r\n\r\nunsupported body source",
+                                .body_stream_error,
+                            );
+                            return error.UnsupportedBodySource;
+                        }
                     }
                     slot.filter.writePlain(head);
                     slot.body_stream = .{ .file_region = .{ .fd = fr.fd, .offset = fr.offset, .remaining = fr.len } };
@@ -1227,6 +1243,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.request_dispatched = false;
             }
             self.pumpBodyStream(slot);
+            if (!slot.active) return;
             self.drainFilterIntoTx(slot);
         }
 
@@ -1415,7 +1432,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 },
                 .file_region => |fr| {
                     if (comptime builtin.os.tag == .windows) {
-                        if (fr.len > 0) return error.UnsupportedBodySource;
+                        if (fr.len > 0) {
+                            st.request_dispatched = false;
+                            _ = c.nghttp2_submit_rst_stream(h2_sess, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_INTERNAL_ERROR);
+                            if (flush_now) {
+                                self.flushH2Tx(slot);
+                                self.drainFilterIntoTx(slot);
+                            }
+                            return error.UnsupportedBodySource;
+                        }
                     }
                     st.body_stream = .{ .file_region = .{ .fd = fr.fd, .offset = fr.offset, .remaining = fr.len } };
                 },
@@ -1490,7 +1515,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         fn finishBodyStream(slot: *ConnSlot) void {
-            slot.body_stream.clear();
+            var bs = slot.body_stream;
+            slot.body_stream = .none;
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
@@ -1499,10 +1525,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.retained_for_drain = false;
             slot.filter.shutdown();
             slot.close_after_flush = true;
+            bs.clear();
         }
 
         fn abortBodyStream(self: *Self, slot: *ConnSlot) void {
-            slot.body_stream.clear();
+            var bs = slot.body_stream;
+            slot.body_stream = .none;
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
@@ -1513,6 +1541,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.close_reason = .body_stream_error;
             slot.close_after_flush = true;
             slot.filter.shutdown();
+            bs.clear();
         }
 
         fn pumpBodyStream(self: *Self, slot: *ConnSlot) void {
@@ -1612,7 +1641,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         fn sendImmediateError(self: *Self, slot: *ConnSlot, wire: []const u8, reason: CloseReason) void {
-            slot.body_stream.clear();
+            var bs = slot.body_stream;
+            slot.body_stream = .none;
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
@@ -1624,6 +1654,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.close_after_flush = true;
             slot.close_reason = reason;
             self.drainFilterIntoTx(slot);
+            bs.clear();
         }
 
         fn stepSlotWebSocket(self: *Self, slot: *ConnSlot, now_ns: i64) void {
@@ -2134,6 +2165,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
 
             self.pumpBodyStream(slot);
+            if (!slot.active) return;
             self.drainFilterIntoTx(slot);
         }
 
@@ -2158,12 +2190,14 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     if (!slot.active) continue;
                 }
                 self.pumpBodyStream(slot);
+                if (!slot.active) continue;
                 self.drainFilterIntoTx(slot);
-                if (slot.close_after_flush and !slot.retained_for_drain and !slot.request_dispatched and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
-                    self.releaseSlot(slot, true, slot.close_reason);
+                if ((slot.close_after_flush or slot.peer_read_eof) and !slot.retained_for_drain and !slot.request_dispatched and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
+                    const reason: CloseReason = if (slot.close_after_flush) slot.close_reason else .peer_eof;
+                    self.releaseSlot(slot, true, reason);
                     continue;
                 }
-                _ = p.add(slot.fd, idx, true, slot.wantsSocketWrite());
+                _ = p.add(slot.fd, idx, !slot.peer_read_eof, slot.wantsSocketWrite());
             }
 
             const ready = p.wait(poll_timeout_ms);
@@ -2198,7 +2232,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                             .bytes => |n| {
                                 _ = self.feedRaw(slot.conn_id, rx_buf[0..n], now_ns) catch {};
                             },
-                            .eof, .err => {
+                            .eof => {
+                                slot.peer_read_eof = true;
+                                if (!slot.hasPendingTx() and !slot.retained_for_drain and !slot.request_dispatched and !slot.hasDispatchedH2Stream()) {
+                                    const reason: CloseReason = if (slot.close_after_flush) slot.close_reason else .peer_eof;
+                                    self.releaseSlot(slot, true, reason);
+                                    continue;
+                                }
+                            },
+                            .err => {
                                 self.releaseSlot(slot, true, .peer_eof);
                                 continue;
                             },
@@ -2207,8 +2249,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     }
 
                     if (slot.active) {
-                        if (slot.mode == .http2) self.flushH2Tx(slot);
+                        if (slot.mode == .http2) {
+                            self.flushH2Tx(slot);
+                            if (!slot.active) continue;
+                        }
                         self.pumpBodyStream(slot);
+                        if (!slot.active) continue;
                         self.drainFilterIntoTx(slot);
                         if (slot.tx_off < slot.tx_len) {
                             const rem = slot.tx_len - slot.tx_off;
@@ -2220,14 +2266,20 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                                         slot.tx_off = 0;
                                         slot.tx_len = 0;
                                         self.pumpBodyStream(slot);
+                                        if (!slot.active) continue;
                                         self.drainFilterIntoTx(slot);
                                     }
                                 },
-                                .would_block, .err => {},
+                                .would_block => {},
+                                .err => {
+                                    self.releaseSlot(slot, true, .peer_eof);
+                                    continue;
+                                },
                             }
                         }
-                        if (slot.close_after_flush and !slot.retained_for_drain and !slot.request_dispatched and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
-                            self.releaseSlot(slot, true, slot.close_reason);
+                        if ((slot.close_after_flush or slot.peer_read_eof) and !slot.retained_for_drain and !slot.request_dispatched and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
+                            const reason: CloseReason = if (slot.close_after_flush) slot.close_reason else .peer_eof;
+                            self.releaseSlot(slot, true, reason);
                         }
                     }
                 }
@@ -2478,4 +2530,327 @@ test "HttpPump aborts HTTP/1.1 chunked response without 0-chunk terminator when 
     const close_ev2 = pump.pollEvent() orelse return error.TestUnexpectedResult;
     try std.testing.expect(close_ev2 == .closed);
     try std.testing.expectEqual(CloseReason.response_sent, close_ev2.closed.reason);
+}
+
+test "HttpPump handles first-call producer failure and reentrant releaseFn calling closeConn" {
+    const Pump = HttpPump(4, 16);
+    var pump = try Pump.init(std.testing.io, .{});
+    defer pump.deinit();
+
+    const FirstFailCtx = struct {
+        released_count: u32 = 0,
+        fn next(_: *anyopaque, _: []u8) anyerror!?u32 {
+            return error.StreamBroken;
+        }
+        fn release(ctx_ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.released_count += 1;
+        }
+    };
+
+    const raw_req = "GET /fail-first HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    // 1. Producer fails on first call before emitting any body chunk.
+    var first_fail = FirstFailCtx{};
+    const cid1 = try pump.openConn(100);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(cid1, raw_req, 110);
+    _ = pump.pollEvent();
+
+    var resp1 = http_server.Response{
+        .status = 200,
+        .content_type = "text/plain",
+        .body = .{ .stream = .{
+            .ctx = &first_fail,
+            .nextFn = FirstFailCtx.next,
+            .releaseFn = FirstFailCtx.release,
+        } },
+    };
+    try pump.respond(cid1, &resp1);
+
+    var wire_buf1: [2048]u8 = undefined;
+    var total1: usize = 0;
+    while (true) {
+        const n = pump.drainRaw(cid1, wire_buf1[total1..]);
+        if (n == 0) break;
+        total1 += n;
+    }
+    const wire1 = wire_buf1[0..total1];
+    try std.testing.expect(std.mem.indexOf(u8, wire1, "Transfer-Encoding: chunked") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire1, "0\r\n\r\n") == null);
+    try std.testing.expectEqual(@as(u32, 1), first_fail.released_count);
+    try std.testing.expectEqual(@as(u64, 1), pump.body_stream_errors);
+    const close_ev1 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(close_ev1 == .closed);
+    try std.testing.expectEqual(CloseReason.body_stream_error, close_ev1.closed.reason);
+
+    // 2. Reentrant releaseFn calling pump.closeConn(conn_id) must not double-release or underflow active_conns.
+    const ReentrantCtx = struct {
+        pump_ptr: *Pump,
+        conn_id: ConnId,
+        released_count: u32 = 0,
+        fn next(_: *anyopaque, _: []u8) anyerror!?u32 {
+            return error.StreamBroken;
+        }
+        fn release(ctx_ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.released_count += 1;
+            self.pump_ptr.closeConn(self.conn_id);
+        }
+    };
+
+    const cid2 = try pump.openConn(200);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(cid2, raw_req, 210);
+    _ = pump.pollEvent();
+
+    var reentrant_ctx = ReentrantCtx{ .pump_ptr = &pump, .conn_id = cid2 };
+    var resp2 = http_server.Response{
+        .status = 200,
+        .content_type = "text/plain",
+        .body = .{ .stream = .{
+            .ctx = &reentrant_ctx,
+            .nextFn = ReentrantCtx.next,
+            .releaseFn = ReentrantCtx.release,
+        } },
+    };
+    try pump.respond(cid2, &resp2);
+
+    try std.testing.expectEqual(@as(u32, 1), reentrant_ctx.released_count);
+    try std.testing.expectEqual(@as(u32, 0), pump.active_conns);
+    try std.testing.expectEqual(@as(u64, 2), pump.body_stream_errors);
+    const close_ev2 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(close_ev2 == .closed);
+    try std.testing.expectEqual(CloseReason.app_closed, close_ev2.closed.reason);
+    try std.testing.expect(pump.pollEvent() == null);
+}
+
+test "HttpPump aborts short file_region read without hanging" {
+    if (comptime builtin.os.tag == .windows) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "short.bin", .data = "abcd" });
+    var file = try tmp.dir.openFile(io, "short.bin", .{});
+    defer file.close(io);
+
+    const Pump = HttpPump(4, 16);
+    var pump = try Pump.init(std.testing.io, .{});
+    defer pump.deinit();
+
+    const cid = try pump.openConn(100);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(cid, "GET /file HTTP/1.1\r\nHost: localhost\r\n\r\n", 110);
+    _ = pump.pollEvent();
+
+    var resp = http_server.Response{
+        .status = 200,
+        .content_type = "application/octet-stream",
+        .body = .{ .file_region = .{ .fd = file.handle, .offset = 0, .len = 16 } },
+    };
+    try pump.respond(cid, &resp);
+
+    var wire_buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = pump.drainRaw(cid, wire_buf[total..]);
+        if (n == 0) break;
+        total += n;
+    }
+    const wire = wire_buf[0..total];
+    try std.testing.expect(std.mem.indexOf(u8, wire, "Content-Length: 16\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\nabcd"));
+    try std.testing.expectEqual(@as(u64, 1), pump.body_stream_errors);
+    const close_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(close_ev == .closed);
+    try std.testing.expectEqual(CloseReason.body_stream_error, close_ev.closed.reason);
+}
+
+test "HttpPump stepPoll aborts failing stream over live socket and preserves response across peer write half-close" {
+    if (comptime builtin.os.tag == .windows) return;
+
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
+    defer listener.close(io);
+    _ = listener.setListenerNonBlocking();
+
+    const Pump = HttpPump(4, 32);
+    var pump = try Pump.init(std.testing.io, .{});
+    defer pump.deinit();
+
+    // Part A: Live-socket failing streaming producer omits "0\r\n\r\n" and closes cleanly with body_stream_error.
+    const FailProducer = struct {
+        calls: u32 = 0,
+        released: u32 = 0,
+        fn next(ctx_ptr: *anyopaque, out: []u8) anyerror!?u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.calls += 1;
+            if (self.calls == 1) {
+                @memcpy(out[0..4], "abcd");
+                return 4;
+            }
+            return error.StreamBroken;
+        }
+        fn release(ctx_ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.released += 1;
+        }
+    };
+
+    var client_a = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer client_a.close(io);
+    try client_a.writeAll(io, "GET /fail HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+    var producer_a = FailProducer{};
+    var responded_a = false;
+    var closed_a: ?CloseReason = null;
+    var client_buf_a: [2048]u8 = undefined;
+    var client_len_a: usize = 0;
+
+    var step_i: u32 = 0;
+    while (step_i < 200 and closed_a == null) : (step_i += 1) {
+        pump.stepPoll(io, &listener, 5, @as(i64, step_i) * 1_000_000);
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .http_request => |req_ev| {
+                    if (!responded_a) {
+                        var resp = http_server.Response{
+                            .status = 200,
+                            .content_type = "text/plain",
+                            .body = .{ .stream = .{
+                                .ctx = &producer_a,
+                                .nextFn = FailProducer.next,
+                                .releaseFn = FailProducer.release,
+                            } },
+                        };
+                        try pump.respond(req_ev.conn_id, &resp);
+                        responded_a = true;
+                    }
+                },
+                .closed => |ce| closed_a = ce.reason,
+                else => {},
+            }
+        }
+        if (responded_a and client_len_a < client_buf_a.len) {
+            switch (core_io.poller.recvNonBlocking(client_a.handle(), client_buf_a[client_len_a..])) {
+                .bytes => |n| client_len_a += n,
+                else => {},
+            }
+        }
+    }
+    while (client_len_a < client_buf_a.len) {
+        const n = client_a.read(io, client_buf_a[client_len_a..]) catch 0;
+        if (n == 0) break;
+        client_len_a += n;
+    }
+    const wire_a = client_buf_a[0..client_len_a];
+    try std.testing.expectEqual(@as(?CloseReason, .body_stream_error), closed_a);
+    try std.testing.expectEqual(@as(u32, 1), producer_a.released);
+    try std.testing.expect(std.mem.indexOf(u8, wire_a, "4\r\nabcd\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire_a, "0\r\n\r\n") == null);
+
+    // Part B: Peer sends a complete HTTP/1.1 request and immediately shuts down its write half (FIN).
+    // Server must still flush the full queued response before closing.
+    var client_b = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer client_b.close(io);
+    try client_b.writeAll(io, "GET /halfclose HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    _ = std.posix.system.shutdown(client_b.handle(), std.posix.SHUT.WR);
+
+    var responded_b = false;
+    var closed_b: ?CloseReason = null;
+    var client_buf_b: [2048]u8 = undefined;
+    var client_len_b: usize = 0;
+
+    step_i = 0;
+    while (step_i < 200 and closed_b == null) : (step_i += 1) {
+        pump.stepPoll(io, &listener, 5, 1_000_000_000 + @as(i64, step_i) * 1_000_000);
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .http_request => |req_ev| {
+                    if (!responded_b) {
+                        var resp = http_server.Response{
+                            .status = 200,
+                            .content_type = "text/plain",
+                            .body = .{ .slice = "half-close-ok" },
+                        };
+                        try pump.respond(req_ev.conn_id, &resp);
+                        responded_b = true;
+                    }
+                },
+                .closed => |ce| closed_b = ce.reason,
+                else => {},
+            }
+        }
+        if (responded_b and client_len_b < client_buf_b.len) {
+            switch (core_io.poller.recvNonBlocking(client_b.handle(), client_buf_b[client_len_b..])) {
+                .bytes => |n| client_len_b += n,
+                else => {},
+            }
+        }
+    }
+    while (client_len_b < client_buf_b.len) {
+        const n = client_b.read(io, client_buf_b[client_len_b..]) catch 0;
+        if (n == 0) break;
+        client_len_b += n;
+    }
+    const wire_b = client_buf_b[0..client_len_b];
+    try std.testing.expect(responded_b);
+    try std.testing.expectEqual(@as(?CloseReason, .response_sent), closed_b);
+    try std.testing.expect(std.mem.indexOf(u8, wire_b, "200 OK") != null);
+    try std.testing.expect(std.mem.endsWith(u8, wire_b, "\r\n\r\nhalf-close-ok"));
+}
+
+test "h2DataReadCb returns temporal callback failure on producer error and short file_region" {
+    if (comptime !build_options.enable_h2) return;
+
+    const FailCtx = struct {
+        released: u32 = 0,
+        fn next(_: *anyopaque, _: []u8) anyerror!?u32 {
+            return error.StreamBroken;
+        }
+        fn release(ctx_ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.released += 1;
+        }
+    };
+
+    var ctx = FailCtx{};
+    var st = H2StreamSlot{
+        .active = true,
+        .stream_id = 1,
+        .body_stream = .{ .stream = .{
+            .ctx = &ctx,
+            .nextFn = FailCtx.next,
+            .releaseFn = FailCtx.release,
+        } },
+    };
+    var out_buf: [64]u8 = undefined;
+    var flags: u32 = 0;
+    var data_src = c.nghttp2_data_source{ .ptr = &st };
+    const rc = h2DataReadCb(null, 1, &out_buf, out_buf.len, &flags, &data_src, null);
+    try std.testing.expectEqual(@as(isize, c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE), rc);
+    try std.testing.expectEqual(@as(u32, 1), ctx.released);
+    try std.testing.expect(st.body_stream == .none);
+
+    if (comptime builtin.os.tag != .windows) {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const io = std.testing.io;
+        try tmp.dir.writeFile(io, .{ .sub_path = "short_h2.bin", .data = "xy" });
+        var file = try tmp.dir.openFile(io, "short_h2.bin", .{});
+        defer file.close(io);
+
+        var st_file = H2StreamSlot{
+            .active = true,
+            .stream_id = 3,
+            .body_stream = .{ .file_region = .{ .fd = file.handle, .offset = 0, .remaining = 10 } },
+        };
+        var file_src = c.nghttp2_data_source{ .ptr = &st_file };
+        const r1 = h2DataReadCb(null, 3, &out_buf, out_buf.len, &flags, &file_src, null);
+        try std.testing.expectEqual(@as(isize, 2), r1);
+        const r2 = h2DataReadCb(null, 3, &out_buf, out_buf.len, &flags, &file_src, null);
+        try std.testing.expectEqual(@as(isize, c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE), r2);
+        try std.testing.expect(st_file.body_stream == .none);
+    }
 }
