@@ -6,6 +6,27 @@ const assert = std.debug.assert;
 
 pub const revocations_max: u32 = 1024;
 pub const hosts_max: u32 = 64;
+pub const serial_bytes_max: usize = 20;
+
+/// Strips leading zero octets from a positive big-endian RFC 5280 certificate serial number
+/// (1..20 octets). Fails closed with `error.InvalidSerial` if empty, all-zero, or `> 20` octets.
+pub fn normalizeSerialBytes(raw: []const u8) error{InvalidSerial}![]const u8 {
+    var s = raw;
+    while (s.len > 0 and s[0] == 0) {
+        s = s[1..];
+    }
+    if (s.len == 0 or s.len > serial_bytes_max) return error.InvalidSerial;
+    return s;
+}
+
+/// Encodes a non-zero `u64` serial into canonical big-endian bytes without leading zero octets.
+pub fn encodeU64SerialBytes(serial: u64, out: *[8]u8) []const u8 {
+    assert(serial > 0);
+    std.mem.writeInt(u64, out, serial, .big);
+    var start: usize = 0;
+    while (start < 7 and out[start] == 0) : (start += 1) {}
+    return out[start..8];
+}
 
 pub const ClientAuthMode = enum(u8) {
     none = 0,
@@ -45,34 +66,122 @@ pub const PeerCert = struct {
     subject_cn: []const u8,
     san_uri: []const u8, // e.g. "spiffe://myapp/worker-1"
     serial: u64,
+    serial_bytes: [serial_bytes_max]u8 = @splat(0),
+    serial_len: u8 = 0,
     sha256: [32]u8,
     not_after_epoch: i64,
 
     pub fn isExpired(self: *const PeerCert, now_epoch: i64) bool {
         return now_epoch >= self.not_after_epoch;
     }
+
+    pub fn canonicalSerialBytes(self: *const PeerCert, tmp: *[8]u8) []const u8 {
+        if (self.serial_len > 0) {
+            return normalizeSerialBytes(self.serial_bytes[0..self.serial_len]) catch &.{};
+        }
+        if (self.serial == 0) return &.{};
+        return encodeU64SerialBytes(self.serial, tmp);
+    }
 };
 
-/// Fixed-capacity mTLS revocation deny-list (serial + SHA-256).
+/// Fixed-capacity mTLS revocation deny-list storing both canonical 1..20 byte RFC 5280
+/// serial numbers and 64-bit integer serial representations.
 pub const RevocationList = struct {
     serials: [revocations_max]u64 = @splat(0),
+    serial_bytes: [revocations_max][serial_bytes_max]u8 = @splat(@splat(0)),
+    serial_lens: [revocations_max]u8 = @splat(0),
     count: u32 = 0,
 
-    pub fn revoke(self: *RevocationList, serial: u64) error{RevocationListFull}!void {
-        assert(serial > 0);
-        if (self.isRevoked(serial)) return;
+    pub fn revokeBytes(self: *RevocationList, raw_serial: []const u8) error{ InvalidSerial, RevocationListFull }!void {
+        const norm = try normalizeSerialBytes(raw_serial);
+        if (self.isRevokedBytes(norm)) return;
         if (self.count >= revocations_max) return error.RevocationListFull;
-        self.serials[self.count] = serial;
+        const idx = self.count;
+        @memset(&self.serial_bytes[idx], 0);
+        @memcpy(self.serial_bytes[idx][0..norm.len], norm);
+        self.serial_lens[idx] = @intCast(norm.len);
+        if (norm.len <= 8) {
+            var v: u64 = 0;
+            for (norm) |b| v = (v << 8) | b;
+            self.serials[idx] = v;
+        } else {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(norm, &digest, .{});
+            const folded = std.mem.readInt(u64, digest[0..8], .big);
+            self.serials[idx] = if (folded == 0) 1 else folded;
+        }
         self.count += 1;
         assert(self.count <= revocations_max);
     }
 
-    pub fn isRevoked(self: *const RevocationList, serial: u64) bool {
+    pub fn isRevokedBytes(self: *const RevocationList, raw_serial: []const u8) bool {
         assert(self.count <= revocations_max);
-        for (self.serials[0..self.count]) |s| {
-            if (s == serial) return true;
+        const norm = normalizeSerialBytes(raw_serial) catch return false;
+        for (0..self.count) |i| {
+            const len = self.serial_lens[i];
+            if (len == norm.len and std.mem.eql(u8, self.serial_bytes[i][0..len], norm)) {
+                return true;
+            }
         }
         return false;
+    }
+
+    pub fn revoke(self: *RevocationList, serial: u64) error{RevocationListFull}!void {
+        assert(serial > 0);
+        var buf: [8]u8 = undefined;
+        const norm = encodeU64SerialBytes(serial, &buf);
+        self.revokeBytes(norm) catch |err| switch (err) {
+            error.RevocationListFull => return error.RevocationListFull,
+            error.InvalidSerial => unreachable,
+        };
+    }
+
+    pub fn isRevoked(self: *const RevocationList, serial: u64) bool {
+        if (serial == 0) return false;
+        var buf: [8]u8 = undefined;
+        const norm = encodeU64SerialBytes(serial, &buf);
+        if (self.isRevokedBytes(norm)) return true;
+        for (self.serials[0..self.count], self.serial_lens[0..self.count]) |s, len| {
+            if (len == 0 and s == serial) return true;
+        }
+        return false;
+    }
+
+    pub fn isPeerRevoked(self: *const RevocationList, peer: *const PeerCert) bool {
+        var tmp: [8]u8 = undefined;
+        const norm = peer.canonicalSerialBytes(&tmp);
+        if (norm.len > 0 and self.isRevokedBytes(norm)) return true;
+        return self.isRevoked(peer.serial);
+    }
+
+    /// Parses a `0x`/`0X`-prefixed 1..40 hex-digit RFC 5280 serial or an unprefixed decimal `u64` serial
+    /// into canonical big-endian serial bytes in `out`. Unprefixed values never silently fall back to hex.
+    pub fn parseSerialText(serial_str: []const u8, out: *[serial_bytes_max]u8) error{InvalidSerial}![]const u8 {
+        if (serial_str.len == 0) return error.InvalidSerial;
+        const has_hex_prefix = serial_str.len >= 2 and serial_str[0] == '0' and (serial_str[1] == 'x' or serial_str[1] == 'X');
+        if (!has_hex_prefix) {
+            const dec_val = std.fmt.parseInt(u64, serial_str, 10) catch return error.InvalidSerial;
+            if (dec_val == 0) return error.InvalidSerial;
+            var tmp8: [8]u8 = undefined;
+            const s8 = encodeU64SerialBytes(dec_val, &tmp8);
+            @memcpy(out[0..s8.len], s8);
+            return out[0..s8.len];
+        }
+        const hex_raw = serial_str[2..];
+        if (hex_raw.len == 0 or hex_raw.len > serial_bytes_max * 2) return error.InvalidSerial;
+        for (hex_raw) |ch| {
+            const is_hex = (ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f') or (ch >= 'A' and ch <= 'F');
+            if (!is_hex) return error.InvalidSerial;
+        }
+        var padded_hex: [serial_bytes_max * 2]u8 = @splat('0');
+        const start = padded_hex.len - hex_raw.len;
+        @memcpy(padded_hex[start..], hex_raw);
+        for (0..serial_bytes_max) |bi| {
+            const hi = std.fmt.charToDigit(padded_hex[bi * 2], 16) catch return error.InvalidSerial;
+            const lo = std.fmt.charToDigit(padded_hex[bi * 2 + 1], 16) catch return error.InvalidSerial;
+            out[bi] = (hi << 4) | lo;
+        }
+        return normalizeSerialBytes(out[0..serial_bytes_max]);
     }
 };
 
@@ -134,4 +243,15 @@ test "RevocationList blocks revoked serials" {
     try rev.revoke(9901);
     try std.testing.expect(rev.isRevoked(9901));
     try std.testing.expect(!rev.isRevoked(9902));
+}
+
+test "RevocationList stores and matches full 16-byte RFC 5280 certificate serials without truncation" {
+    var rev = RevocationList{};
+    const s16_a = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10 };
+    const s16_b = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x11 };
+    var parsed_buf: [serial_bytes_max]u8 = undefined;
+    const parsed = try RevocationList.parseSerialText("0x0102030405060708090a0b0c0d0e0f10", &parsed_buf);
+    try rev.revokeBytes(parsed);
+    try std.testing.expect(rev.isRevokedBytes(&s16_a));
+    try std.testing.expect(!rev.isRevokedBytes(&s16_b));
 }

@@ -45,11 +45,13 @@ pub fn dispatchAdmin(
     const rev_prefix = "/admin/revocations/add?serial=";
     if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, path, rev_prefix)) {
         const serial_str = path[rev_prefix.len..];
-        const serial = std.fmt.parseInt(u64, serial_str, 10) catch
+        var serial_buf: [tls.serial_bytes_max]u8 = undefined;
+        const norm_serial = tls.RevocationList.parseSerialText(serial_str, &serial_buf) catch
             return .{ .status = 400, .body = "invalid serial" };
-        if (serial == 0) return .{ .status = 400, .body = "invalid serial" };
-        state.revocations.revoke(serial) catch
-            return .{ .status = 507, .body = "revocation list full" };
+        state.revocations.revokeBytes(norm_serial) catch |err| switch (err) {
+            error.InvalidSerial => return .{ .status = 400, .body = "invalid serial" },
+            error.RevocationListFull => return .{ .status = 507, .body = "revocation list full" },
+        };
         return .{ .status = 200, .body = "{\"revoked\":true}" };
     }
 
@@ -88,4 +90,9 @@ test "admin_api handles health, drain, metrics, and runtime mTLS revocation" {
     const r = dispatchAdmin(&state, "POST", "/admin/revocations/add?serial=778899", &buf);
     try std.testing.expectEqual(@as(u16, 200), r.status);
     try std.testing.expect(rev.isRevoked(778899));
+
+    const r16 = dispatchAdmin(&state, "POST", "/admin/revocations/add?serial=0x0102030405060708090a0b0c0d0e0f10", &buf);
+    try std.testing.expectEqual(@as(u16, 200), r16.status);
+    const s16 = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10 };
+    try std.testing.expect(rev.isRevokedBytes(&s16));
 }

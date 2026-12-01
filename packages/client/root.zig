@@ -91,10 +91,13 @@ fn isIpv6Blocked(b: [16]u8, policy: SsrfPolicy) bool {
 
     // NAT64 well-known prefix (64:ff9b::/96, RFC 6052) and local-use prefix (64:ff9b:1::/48, RFC 8215).
     if (b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xFF and b[3] == 0x9B) {
-        const is_wkp = std.mem.allEqual(u8, b[4..12], 0);
-        const is_local_nat64 = (b[4] == 0x00 and b[5] == 0x01);
-        if (is_wkp or is_local_nat64) {
+        if (std.mem.allEqual(u8, b[4..12], 0)) {
             return isIpv4Blocked(.{ b[12], b[13], b[14], b[15] }, policy);
+        }
+        // RFC 8215 local-use NAT64 prefix (64:ff9b:1::/48) can embed IPv4 across /48, /56, /64, /72, or /96
+        // suffix layouts; block the entire local-use prefix unconditionally so metadata/loopback cannot hide in non-/96 offsets.
+        if (b[4] == 0x00 and b[5] == 0x01) {
+            return true;
         }
     }
 
@@ -404,6 +407,9 @@ pub fn readResponseHeadOnTransport(
     try transport.writeAllFn(transport.ctx, req_wire);
     std.crypto.secureZero(u8, wire_scratch[0..req_wire.len]);
 
+    const interim_responses_max: u32 = 8;
+    var interim_count: u32 = 0;
+    var interim_bytes_total: usize = 0;
     var total: usize = 0;
     while (true) {
         while (total > 0) {
@@ -413,8 +419,13 @@ pub fn readResponseHeadOnTransport(
                 else => return err,
             };
             // Skip 1xx interim responses (100 Continue, 102 Processing, 103 Early Hints),
-            // except 101 Switching Protocols.
+            // except 101 Switching Protocols, bounded by count and cumulative header bytes.
             if (parsed.status >= 100 and parsed.status < 200 and parsed.status != 101) {
+                interim_count += 1;
+                interim_bytes_total += parsed.body_offset;
+                if (interim_count > interim_responses_max or interim_bytes_total > http_wire.header_bytes_max) {
+                    return error.HeadersTooLarge;
+                }
                 const rem = total - parsed.body_offset;
                 if (rem > 0) {
                     std.mem.copyForwards(u8, head_buf[0..rem], head_buf[parsed.body_offset..total]);
@@ -711,8 +722,8 @@ pub fn requestTls13(
             if (!(try pki.x509.verifySpkiPin(peer_cert, pin))) return error.SpkiPinMismatch;
         }
         if (tls_opts.revocations) |rev| {
-            const serial = try pki.x509.extractCertSerial(peer_cert);
-            if (rev.isRevoked(serial)) return error.PeerCertificateRevoked;
+            const raw_serial = try pki.x509.extractCertSerialBytes(peer_cert);
+            if (rev.isRevokedBytes(raw_serial.slice())) return error.PeerCertificateRevoked;
         }
     }
 

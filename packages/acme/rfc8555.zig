@@ -515,6 +515,9 @@ pub const Rfc8555Session = struct {
     pub fn onResponse(self: *Rfc8555Session, resp: ResponseInput) void {
         if (self.state == .complete or self.state == .failed or self.state == .waiting_challenge_ready) return;
 
+        const was_fetching_nonce = self.fetching_fresh_nonce;
+        self.fetching_fresh_nonce = false;
+
         self.retry_after_sec = 0;
         self.retry_after_http_date_epoch = null;
         var parsed_retry_after = false;
@@ -552,7 +555,7 @@ pub const Rfc8555Session = struct {
         }
 
         // RFC 8555 §6.5: automatic retry on badNonce when a fresh Replay-Nonce was supplied.
-        if (resp.status == 400 and self.isPostState() and
+        if (resp.status == 400 and !was_fetching_nonce and self.isPostState() and
             std.mem.indexOf(u8, resp.body, "urn:ietf:params:acme:error:badNonce") != null)
         {
             if (got_fresh_nonce and self.bad_nonce_retries < max_bad_nonce_retries) {
@@ -576,14 +579,12 @@ pub const Rfc8555Session = struct {
         }
 
         if (resp.status < 200 or resp.status >= 300) {
-            self.fetching_fresh_nonce = false;
             self.fail(.http_error);
             return;
         }
 
         self.bad_nonce_retries = 0;
-        if (self.fetching_fresh_nonce) {
-            self.fetching_fresh_nonce = false;
+        if (was_fetching_nonce) {
             if (self.nonce_len == 0) {
                 self.fail(.missing_nonce);
             }
@@ -607,7 +608,7 @@ pub const Rfc8555Session = struct {
                 if (loc.len > url_bytes_max) {
                     self.fail(.buffer_too_small);
                     return;
-                }
+                };
                 if (!isValidHttpsUrl(loc)) {
                     self.fail(.malformed_json);
                     return;

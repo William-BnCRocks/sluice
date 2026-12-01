@@ -61,6 +61,7 @@ pub fn extractPeerCertFromSsl(
     defer c.X509_free(peer);
 
     const serial = pki.x509.extractCertSerialForPeer(peer) catch return null;
+    const raw_serial = pki.x509.extractCertSerialBytes(peer) catch return null;
     const sha256 = pki.x509.computeCertSha256(peer) catch return null;
     const not_after_epoch = pki.x509.extractCertNotAfterEpoch(peer) catch return null;
 
@@ -103,6 +104,8 @@ pub fn extractPeerCertFromSsl(
         .subject_cn = cn_buf[0..cn_len],
         .san_uri = san_buf[0..san_len],
         .serial = serial,
+        .serial_bytes = raw_serial.bytes,
+        .serial_len = raw_serial.len,
         .sha256 = sha256,
         .not_after_epoch = not_after_epoch,
     };

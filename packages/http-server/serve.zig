@@ -461,8 +461,9 @@ fn readHttp1Request(
 ) ReadOutcome {
     assert(read_buf.len >= http_wire.header_bytes_max);
 
+    const effective_timeout_ms: u32 = @max(100, read_timeout_ms);
     const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
-    const timeout_ns: i96 = @as(i96, @max(100, read_timeout_ms)) * std.time.ns_per_ms;
+    const timeout_ns: i96 = @as(i96, effective_timeout_ms) * std.time.ns_per_ms;
     const deadline_ns = start_ns + timeout_ns;
 
     var total: usize = 0;
@@ -478,10 +479,10 @@ fn readHttp1Request(
         if (now_before >= deadline_ns) break;
         if (total >= read_buf.len) break;
         const rem_ms: u32 = @intCast(@min(
-            @as(i96, read_timeout_ms),
+            @as(i96, effective_timeout_ms),
             @max(@as(i96, 1), @divTrunc(deadline_ns - now_before, std.time.ns_per_ms)),
         ));
-        stream.setTimeouts(rem_ms, rem_ms);
+        stream.setTimeouts(rem_ms, 0);
 
         const n = stream.read(io, read_buf[total..]) catch return .bad_request;
         if (std.Io.Clock.awake.now(io).nanoseconds > deadline_ns) return .bad_request;
@@ -553,6 +554,7 @@ fn readHttp1Request(
 
 fn readTlsHttp1Request(
     io: std.Io,
+    stream: *const core_io.os_driver.TcpStream,
     ssl: *c.SSL,
     read_buf: []u8,
     max_body_bytes: u32,
@@ -560,8 +562,9 @@ fn readTlsHttp1Request(
 ) ReadOutcome {
     assert(read_buf.len >= http_wire.header_bytes_max);
 
+    const effective_timeout_ms: u32 = @max(100, read_timeout_ms);
     const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
-    const timeout_ns: i96 = @as(i96, @max(100, read_timeout_ms)) * std.time.ns_per_ms;
+    const timeout_ns: i96 = @as(i96, effective_timeout_ms) * std.time.ns_per_ms;
     const deadline_ns = start_ns + timeout_ns;
 
     var total: usize = 0;
@@ -572,8 +575,15 @@ fn readTlsHttp1Request(
     var chunk_raw_offset: usize = 0;
     var chunk_write_len: usize = 0;
 
-    while (std.Io.Clock.awake.now(io).nanoseconds < deadline_ns) {
+    while (true) {
+        const now_before = std.Io.Clock.awake.now(io).nanoseconds;
+        if (now_before >= deadline_ns) break;
         if (total >= read_buf.len) break;
+        const rem_ms: u32 = @intCast(@min(
+            @as(i96, effective_timeout_ms),
+            @max(@as(i96, 1), @divTrunc(deadline_ns - now_before, std.time.ns_per_ms)),
+        ));
+        stream.setTimeouts(rem_ms, 0);
         const rem = @min(read_buf.len - total, 16384);
         const n = c.SSL_read(ssl, read_buf.ptr + total, @intCast(rem));
         if (std.Io.Clock.awake.now(io).nanoseconds > deadline_ns) return .bad_request;
@@ -915,7 +925,7 @@ pub fn serveTlsListener(
         const maybe_peer_cert = http_server.tls_filter.extractPeerCertFromSsl(ssl, &peer_cn_buf, &peer_san_buf);
         const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
 
-        const outcome = readTlsHttp1Request(io, ssl, read_slice, cfg.serve.max_body_bytes, cfg.serve.read_timeout_ms);
+        const outcome = readTlsHttp1Request(io, &stream, ssl, read_slice, cfg.serve.max_body_bytes, cfg.serve.read_timeout_ms);
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
 
         const resp: http_server.Response = switch (outcome) {

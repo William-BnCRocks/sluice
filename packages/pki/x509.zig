@@ -189,20 +189,13 @@ pub fn verifyCertPin(cert_raw: *anyopaque, expected_sha256: [32]u8) !bool {
 /// non-zero `u64`). Fails closed with `error.InvalidSerial` if the serial is
 /// missing, zero, negative, or exceeds 20 octets.
 pub fn extractCertSerial(cert_raw: *anyopaque) error{ CryptoDisabled, InvalidSerial }!u64 {
-    if (!build_options.enable_tls) return error.CryptoDisabled;
-    const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
-    const asn1_serial = c.X509_get_serialNumber(cert) orelse return error.InvalidSerial;
-    if (asn1_serial.*.type == c.V_ASN1_NEG_INTEGER) return error.InvalidSerial;
-    var val: u64 = 0;
-    if (c.ASN1_INTEGER_get_uint64(&val, asn1_serial) == 1) {
-        if (val == 0) return error.InvalidSerial;
+    const raw_serial = try extractCertSerialBytes(cert_raw);
+    const raw = raw_serial.slice();
+    if (raw.len <= 8) {
+        var val: u64 = 0;
+        for (raw) |b| val = (val << 8) | b;
         return val;
     }
-    const data_ptr = c.ASN1_STRING_get0_data(@ptrCast(asn1_serial)) orelse return error.InvalidSerial;
-    const len_i = c.ASN1_STRING_length(@ptrCast(asn1_serial));
-    if (len_i <= 0 or len_i > 20) return error.InvalidSerial;
-    const raw = data_ptr[0..@intCast(len_i)];
-    if (std.mem.allEqual(u8, raw, 0)) return error.InvalidSerial;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
     const folded = std.mem.readInt(u64, digest[0..8], .big);
@@ -212,6 +205,36 @@ pub fn extractCertSerial(cert_raw: *anyopaque) error{ CryptoDisabled, InvalidSer
 /// Alias for `extractCertSerial` supporting 1..20 byte positive RFC 5280 certificate serials.
 pub fn extractCertSerialForPeer(cert_raw: *anyopaque) error{ CryptoDisabled, InvalidSerial }!u64 {
     return extractCertSerial(cert_raw);
+}
+
+pub const RawCertSerial = struct {
+    bytes: [20]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn slice(self: *const RawCertSerial) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+/// Extracts the canonical positive big-endian RFC 5280 certificate serial bytes (1..20 octets,
+/// stripped of leading zero octets) from an `X509` pointer. Fails closed with `error.InvalidSerial`
+/// if missing, zero, negative, or longer than 20 octets.
+pub fn extractCertSerialBytes(cert_raw: *anyopaque) error{ CryptoDisabled, InvalidSerial }!RawCertSerial {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
+    const asn1_serial = c.X509_get_serialNumber(cert) orelse return error.InvalidSerial;
+    if (asn1_serial.*.type == c.V_ASN1_NEG_INTEGER) return error.InvalidSerial;
+    const data_ptr = c.ASN1_STRING_get0_data(@ptrCast(asn1_serial)) orelse return error.InvalidSerial;
+    const len_i = c.ASN1_STRING_length(@ptrCast(asn1_serial));
+    if (len_i <= 0) return error.InvalidSerial;
+    var raw = data_ptr[0..@intCast(len_i)];
+    while (raw.len > 0 and raw[0] == 0) {
+        raw = raw[1..];
+    }
+    if (raw.len == 0 or raw.len > 20) return error.InvalidSerial;
+    var out = RawCertSerial{ .len = @intCast(raw.len) };
+    @memcpy(out.bytes[0..raw.len], raw);
+    return out;
 }
 
 fn parseTwoDigits(s: []const u8) ?u8 {
@@ -479,6 +502,8 @@ test "X.509 PEM export and import round-trip and 16-byte serial folding" {
     asn1_s.*.type = c.V_ASN1_INTEGER;
     const folded = try extractCertSerial(reloaded.cert);
     try std.testing.expect(folded != 0);
+    const raw_serial = try extractCertSerialBytes(reloaded.cert);
+    try std.testing.expectEqualSlices(u8, &s16, raw_serial.slice());
 }
 
 test "X.509 v3 LoopbackMtlsHarness and SPKI/cert pinning complete mutual TLS 1.3 handshake" {
