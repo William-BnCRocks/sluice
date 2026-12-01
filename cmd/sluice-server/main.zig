@@ -1151,9 +1151,15 @@ fn dispatchPumpRequest(
     };
 
     const request_path = http_server.route_preview.pathWithoutQuery(parsed_head.path);
-    // Constant-time Bearer auth gate on /admin/* and /metrics.
+    // Legacy proxy tables match the raw target. Managed tables and the app
+    // router strip the query before reserving a built-in endpoint.
+    const proxy_dispatch = if (managed_routes != null)
+        !http_server.route_preview.isBuiltinPath(request_path)
+    else
+        global_proxy_config.route_count != 0 and !http_server.route_preview.isBuiltinPath(parsed_head.path);
+    // Authorize the built-in handler only when it actually owns this request.
     if (admin_token) |tok| {
-        if (std.mem.startsWith(u8, request_path, "/admin/") or std.mem.eql(u8, request_path, "/metrics")) {
+        if (!proxy_dispatch and (std.mem.startsWith(u8, request_path, "/admin/") or std.mem.eql(u8, request_path, "/metrics"))) {
             var authorized = false;
             if (findHeaderValue(req_slice, "Authorization")) |auth_hdr| {
                 if (std.mem.startsWith(u8, auth_hdr, "Bearer ")) {
@@ -1252,8 +1258,7 @@ fn dispatchPumpRequest(
 
     // Reverse proxy traffic is dispatched BEFORE Sluice's own CSRF check (SF-011) so upstream apps
     // manage their own CSRF policies while receiving verified client IP and original Host headers.
-    const is_proxy_path = if (managed_routes != null) !http_server.route_preview.isBuiltinPath(request_path) else !http_server.route_preview.isBuiltinPath(parsed_head.path);
-    if ((managed_routes != null or global_proxy_config.route_count > 0) and is_proxy_path) {
+    if (proxy_dispatch) {
         const req_host = findHeaderValue(req_slice, "Host");
         const selected = if (managed_routes) |*control| control.match(req_host, parsed_head.path) else if (global_proxy_config.matchRoute(req_host, parsed_head.path)) |route| route.* else null;
         if (selected) |*proxy_route| {

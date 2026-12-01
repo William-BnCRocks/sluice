@@ -178,7 +178,7 @@ def run(binary, check_http2=False):
         assert request(apply, "POST", candidate, publication)[0] == 412
         stop()
         args.extend(["--rate-limit", "1"])
-        start()
+        stop = start()
         time.sleep(1.1)
         status, headers, _ = request("/admin/routes", headers=auth)
         assert status == 200
@@ -188,6 +188,12 @@ def run(binary, check_http2=False):
         time.sleep(1.1)
         status, headers, live = request("/admin/routes", headers=auth)
         assert status == 200 and headers["ETag"] == limited_tag and live == initial
+        stop()
+        args[:] = [binary, "--upstream", f"127.0.0.1:{first}", "--port", str(port),
+                   "--admin-token", "local-test"]
+        start()
+        assert request("/metrics")[0] == 401
+        assert request("/metrics?view=app")[2] == b"first"
         print("Managed route preview, live forwarding, conditional apply, retry, and restart passed.")
 
 
