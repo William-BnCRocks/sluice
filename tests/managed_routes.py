@@ -1,0 +1,226 @@
+"""Run against a built TLS-enabled sluice-server. Uses only Python's standard library."""
+from contextlib import ExitStack, contextmanager
+from http.client import HTTPSConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+import hashlib
+import json
+import socket
+import ssl
+import subprocess
+import sys
+import time
+
+
+@contextmanager
+def upstream(name):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            payload = name.encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def run(binary, check_http2=False):
+    with ExitStack() as stack:
+        first = stack.enter_context(upstream("first"))
+        second = stack.enter_context(upstream("second"))
+        directory = Path(stack.enter_context(TemporaryDirectory()))
+        wildcard = dict(host="*.example.test", upstream_host="127.0.0.1", upstream_port=first)
+        exact = dict(host="app.example.test", path_prefix="/api", upstream_host="127.0.0.1", upstream_port=second)
+        initial = json.dumps(dict(routes=[wildcard])).encode()
+        candidate = json.dumps(dict(routes=[exact, wildcard])).encode()
+        old, new = directory / "confirmed.json", directory / "candidate.json"
+        old.write_bytes(initial)
+        new.write_bytes(candidate)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        args = [binary, "--routes-file", str(old), "--admin-token", "local-test", "--port", str(port),
+                "--cors-origin", "https://allowed.example.test"]
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.check_hostname = False
+        tls.verify_mode = ssl.CERT_NONE  # isolated fixture uses a new ephemeral certificate
+        auth = {"Authorization": "Bearer local-test"}
+
+        def request(path, method="GET", body=None, headers=None):
+            conn = HTTPSConnection("127.0.0.1", port, context=tls, timeout=4)
+            try:
+                conn.request(method, path, body=body, headers=headers or {})
+                result = conn.getresponse()
+                return result.status, result.headers, result.read()
+            finally:
+                conn.close()
+
+        def start():
+            proc = subprocess.Popen(args, stderr=subprocess.DEVNULL)
+            def stop():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            stack.callback(stop)
+            for _ in range(100):
+                if proc.poll() is not None:
+                    raise RuntimeError(f"server exited with {proc.returncode}")
+                try:
+                    if request("/readyz")[0] == 200:
+                        return stop
+                except OSError:
+                    time.sleep(0.05)
+            raise RuntimeError("server did not become ready")
+
+        stop = start()
+        for protected in ("/metrics", "/metrics?format=text", "/admin/routes", "/admin/routes?readback"):
+            assert request(protected)[0] == 401
+            assert request(protected, headers=auth)[0] == 200
+        status, headers, live = request("/admin/routes", headers=auth)
+        assert status == 200 and live == initial
+        tag = headers["ETag"]
+        assert tag
+        old.write_bytes(live)
+        output = subprocess.check_output([binary, "routes", "diff", str(old), str(new)])
+        scope, *changes = map(json.loads, output.splitlines())
+        assert scope == {"scope": "http_proxy_upstream_selection"}
+        assert [(row["host"], row["path"]) for row in changes] == [
+            ("app.example.test", "/"), ("app.example.test", "/api")]
+        names = {first: b"first", second: b"second"}
+
+        def check_traffic(side):
+            for row in changes:
+                status, _, body = request(row["path"], headers={"Host": row["host"]})
+                destination = row[side]
+                if destination is None:
+                    assert status == 404
+                else:
+                    assert status == 200 and body == names[destination["port"]]
+
+        check_traffic("before")
+        validate = "/admin/routes/validate"
+        apply = "/admin/routes/apply"
+        def histogram_count():
+            status, _, metrics = request("/metrics", headers=auth)
+            assert status == 200
+            return int(next(line.split()[1] for line in metrics.splitlines()
+                            if line.startswith(b"sluice_http_request_duration_seconds_count ")))
+
+        before_count = histogram_count()
+        assert request(validate, "POST", candidate, auth)[0] == 200
+        assert histogram_count() == before_count + 2  # the preceding scrape and validation
+        for prefix in ("/admin/", "/admin/releases", "/.well-known/acme-challenge/token"):
+            reserved = json.dumps({"routes": [wildcard, dict(exact, path_prefix=prefix)]}).encode()
+            status, _, detail = request(validate, "POST", reserved, auth)
+            assert status == 400 and json.loads(detail) == {"route_index": 1, "error": "reserved_builtin_path_prefix"}
+        for prefix in ("/admin", "/.well-known/acme-challenge", "/healthz", "/readyz", "/metrics"):
+            reachable = json.dumps({"routes": [dict(exact, path_prefix=prefix)]}).encode()
+            assert request(validate, "POST", reachable, auth)[0] == 200
+        bad = json.dumps({"routes": [exact, exact]}).encode()
+        publication = dict(auth, **{"If-Match": tag, "Idempotency-Key": "publish-1"})
+        assert request(apply, "POST", candidate, auth)[0] == 428
+        assert request(apply, "POST", candidate, {**publication, "Sec-Fetch-Site": "cross-site"})[0] == 403
+        assert request(apply, "POST", candidate, {**publication, "Early-Data": "1"})[0] == 425
+        assert request(apply, "POST", candidate, {**publication, "Origin": "https://other.example.test"})[0] == 403
+        assert request("/admin/routes", headers=auth)[1]["ETag"] == tag
+        status, _, detail = request(apply, "POST", bad, publication)
+        assert status == 400 and json.loads(detail)["route_index"] == 1
+        assert request("/admin/routes", headers=auth)[1]["ETag"] == tag
+        check_traffic("before")
+        # Discard the first receipt. Reconcile from a new connection.
+        assert request(apply, "POST", candidate, publication)[0] == 200
+        status, headers, live = request("/admin/routes", headers=auth)
+        new_tag = headers["ETag"]
+        assert status == 200 and live == candidate and new_tag != tag
+        assert headers["Idempotency-Key"] == "publish-1"
+        check_traffic("after")
+        status, headers, _ = request(apply, "POST", candidate, publication)
+        assert status == 200 and headers["ETag"] == new_tag
+        assert request(apply, "POST", initial, publication)[0] == 409
+        stale = dict(publication, **{"Idempotency-Key": "publish-2"})
+        assert request(apply, "POST", initial, stale)[0] == 412
+        assert request("/admin/routes", headers=auth)[2] == candidate
+        # A full table exceeds the pump's inline request slab. Its digest pins
+        # the local file read during validation/publication to the previewed bytes.
+        long_host = ".".join(["a" * 55, "b" * 55, "c" * 45, "example", "test"])
+        many = [dict(exact, host=f"app{i}.example.test") for i in range(256)]
+        many[0]["host"] = long_host
+        large = json.dumps({"routes": many}).encode()
+        assert len(large) > 16384
+        old.write_bytes(large)
+        staged = dict(auth, **{"Sluice-Route-File-SHA256": hashlib.sha256(large).hexdigest(),
+                               "If-Match": new_tag, "Idempotency-Key": "publish-full-table"})
+        wrong = dict(staged, **{"Sluice-Route-File-SHA256": "0" * 64})
+        for malformed in ("A" * 64, "g" * 64, "a" * 63):
+            invalid = dict(staged, **{"Sluice-Route-File-SHA256": malformed})
+            status, _, detail = request(apply, "POST", b"", invalid)
+            assert status == 400 and json.loads(detail)["error"] == "invalid_staged_digest"
+        assert request(apply, "POST", b"", wrong)[0] == 409
+        assert request(validate, "POST", b"", staged)[0] == 200
+        assert request("/admin/routes", headers=auth)[2] == candidate
+        assert request(apply, "POST", b"", staged)[0] == 200
+        assert request("/admin/routes", headers=auth)[2] == large
+        assert request("/api", headers={"Host": "app255.example.test"})[2] == b"second"
+        if check_http2:
+            def http2_host(host):
+                result = subprocess.check_output([
+                    "curl", "--http2", "--insecure", "--silent", "--show-error", "--max-time", "5",
+                    "--header", "Host: " + host, "--write-out", "\\n%{http_version} %{http_code}",
+                    f"https://127.0.0.1:{port}/api"])
+                body, status = result.rsplit(b"\n", 1)
+                return body, status
+            assert http2_host(f"{long_host}:{port}") == (b"second", b"2 200")
+            assert http2_host("a" * 261)[1] == b"2 400"
+        old.write_bytes(initial)
+        assert request(apply, "POST", b"", staged)[0] == 200
+        assert request("/admin/routes", headers=auth)[2] == large
+        stop()
+        stop = start()
+        status, headers, live = request("/admin/routes", headers=auth)
+        assert status == 200 and live == initial and headers["ETag"] not in (tag, new_tag)
+        assert request(apply, "POST", candidate, publication)[0] == 412
+        stop()
+        args.extend(["--rate-limit", "1"])
+        stop = start()
+        time.sleep(1.1)
+        status, headers, _ = request("/admin/routes", headers=auth)
+        assert status == 200
+        limited_tag = headers["ETag"]
+        limited = dict(publication, **{"If-Match": limited_tag})
+        assert request(apply, "POST", candidate, limited)[0] == 429
+        time.sleep(1.1)
+        status, headers, live = request("/admin/routes", headers=auth)
+        assert status == 200 and headers["ETag"] == limited_tag and live == initial
+        stop()
+        args[:] = [binary, "--port", str(port), "--admin-token", "local-test"]
+        stop = start()
+        assert request("/metrics?view=app")[0] == 401
+        assert request("/metrics?view=app", headers=auth)[0] == 200
+        stop()
+        args[:] = [binary, "--upstream", f"127.0.0.1:{first}", "--port", str(port),
+                   "--admin-token", "local-test"]
+        start()
+        assert request("/metrics")[0] == 401
+        assert request("/metrics?view=app")[2] == b"first"
+        print("Managed route preview, live forwarding, conditional apply, retry, and restart passed.")
+
+
+if __name__ == "__main__":
+    run(str(Path(sys.argv[1]).resolve()), check_http2="--http2" in sys.argv[2:])

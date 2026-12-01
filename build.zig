@@ -404,6 +404,12 @@ pub fn build(b: *std.Build) void {
         cluster_mod,
         http_server_mod,
         sluice_mod,
+        b.createModule(.{
+            .root_source_file = b.path("cmd/sluice-server/route_control.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "http_server", .module = http_server_mod }},
+        }),
     };
     for (modules) |mod| {
         const unit_tests = b.addTest(.{ .root_module = mod });

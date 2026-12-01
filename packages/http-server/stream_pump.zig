@@ -19,7 +19,14 @@ pub const req_buf_bytes: u32 = http_wire.header_bytes_max;
 pub const tx_buf_bytes: u32 = 32 * 1024;
 pub const ws_payload_bytes_max: u32 = 4096;
 pub const h2_streams_max: u32 = 8;
-pub const h2_raw_req_bytes: u32 = 2048;
+const h2_method_bytes = 16;
+const h2_path_bytes = 256;
+// A full DNS hostname, optional trailing dot, colon and five-digit port.
+const h2_authority_bytes = http_server.snapshot.host_bytes_max + 7;
+const h2_extra_header_bytes = 512;
+const h2_body_bytes = 1024;
+pub const h2_raw_req_bytes: u32 = h2_method_bytes + h2_path_bytes + h2_authority_bytes +
+    h2_extra_header_bytes + h2_body_bytes + "  HTTP/1.1\r\nHost: \r\nContent-Length: 65535\r\n\r\n".len;
 pub const h2_resp_buf_bytes: u32 = 4096;
 
 pub const HandshakeResult = enum(u8) {
@@ -238,9 +245,12 @@ fn statusReason(status: u16) []const u8 {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
+        412 => "Precondition Failed",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         425 => "Too Early",
+        428 => "Precondition Required",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -300,22 +310,62 @@ fn formatResponseHead(resp: *const http_server.Response, out_buf: []u8) ![]const
     return out_buf[0..pos];
 }
 
+// The pump exposes an IPv4 peer address. Preserve representable client
+// addresses and use the unspecified address for other PROXY sources.
+fn proxyClientAddress(endpoint: core_io.proxy_v2.Endpoint) core_io.Address {
+    return switch (endpoint) {
+        .unspec => .{ .ip_v4 = @splat(0), .port = 0 },
+        .inet4 => |ep| .{ .ip_v4 = ep.src_ip, .port = ep.src_port },
+        .inet6 => |ep| .{
+            .ip_v4 = if (std.mem.allEqual(u8, ep.src_ip[0..15], 0) and ep.src_ip[15] == 1)
+                .{ 127, 0, 0, 1 }
+            else if (std.mem.allEqual(u8, ep.src_ip[0..10], 0) and std.mem.eql(u8, ep.src_ip[10..12], &.{ 0xff, 0xff }))
+                ep.src_ip[12..16].*
+            else
+                @splat(0),
+            .port = ep.src_port,
+        },
+    };
+}
+
+const AuthorityParts = struct { host: []const u8, port: ?u16 };
+
+fn splitAuthority(value: []const u8, default_port: ?u16) ?AuthorityParts {
+    // Only a colon outside an IPv6 literal separates the port.
+    const start = if (std.mem.startsWith(u8, value, "[")) (std.mem.indexOfScalar(u8, value, ']') orelse return null) + 1 else 0;
+    const colon = std.mem.indexOfScalarPos(u8, value, start, ':') orelse
+        return .{ .host = value, .port = default_port };
+    const digits = value[colon + 1 ..];
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return .{ .host = value[0..colon], .port = if (digits.len == 0) default_port else std.fmt.parseInt(u16, digits, 10) catch return null };
+}
+
+fn sameAuthority(a: []const u8, b: []const u8, default_port: ?u16) bool {
+    if (std.ascii.eqlIgnoreCase(a, b)) return true;
+    const left = splitAuthority(a, default_port) orelse return false;
+    const right = splitAuthority(b, default_port) orelse return false;
+    return left.port == right.port and std.ascii.eqlIgnoreCase(left.host, right.host);
+}
+
 const H2StreamSlot = struct {
     active: bool = false,
     request_dispatched: bool = false,
     stream_id: i32 = 0,
-    method: [16]u8 = @splat(0),
+    method: [h2_method_bytes]u8 = @splat(0),
     method_len: u8 = 0,
-    path: [256]u8 = @splat(0),
+    path: [h2_path_bytes]u8 = @splat(0),
     path_len: u16 = 0,
-    authority: [128]u8 = @splat(0),
+    default_port: ?u16 = null,
+    saw_authority: bool = false,
+    saw_host: bool = false,
+    authority: [h2_authority_bytes]u8 = @splat(0),
     authority_len: u16 = 0,
-    extra_hdrs: [512]u8 = @splat(0),
+    extra_hdrs: [h2_extra_header_bytes]u8 = @splat(0),
     extra_hdrs_len: u16 = 0,
     content_length_hdr: ?u32 = null,
     framing_error: bool = false,
     body_overflow: bool = false,
-    body_buf: [1024]u8 = @splat(0),
+    body_buf: [h2_body_bytes]u8 = @splat(0),
     body_len: u16 = 0,
     raw_req_buf: [h2_raw_req_bytes]u8 = @splat(0),
     raw_req_len: u16 = 0,
@@ -332,6 +382,9 @@ const H2StreamSlot = struct {
         self.stream_id = 0;
         self.method_len = 0;
         self.path_len = 0;
+        self.default_port = null;
+        self.saw_authority = false;
+        self.saw_host = false;
         self.authority_len = 0;
         self.extra_hdrs_len = 0;
         self.content_length_hdr = null;
@@ -342,6 +395,21 @@ const H2StreamSlot = struct {
         self.resp_len = 0;
         self.resp_off = 0;
         self.body_stream.clear();
+    }
+
+    fn recordAuthority(self: *H2StreamSlot, value: []const u8, source: enum { pseudo, host }) void {
+        const seen = if (source == .pseudo) &self.saw_authority else &self.saw_host;
+        if (seen.* or value.len == 0 or value.len > self.authority.len or
+            (self.authority_len != 0 and !sameAuthority(self.authority[0..self.authority_len], value, self.default_port)))
+        {
+            self.framing_error = true;
+            return;
+        }
+        seen.* = true;
+        if (self.authority_len == 0 or source == .pseudo) {
+            @memcpy(self.authority[0..value.len], value);
+            self.authority_len = @intCast(value.len);
+        }
     }
 
     fn buildRawHttp1(self: *H2StreamSlot) u16 {
@@ -356,10 +424,9 @@ const H2StreamSlot = struct {
         ) catch return 0;
         pos += head.len;
 
-        if (self.extra_hdrs_len > 0 and pos + self.extra_hdrs_len <= self.raw_req_buf.len) {
-            @memcpy(self.raw_req_buf[pos .. pos + self.extra_hdrs_len], self.extra_hdrs[0..self.extra_hdrs_len]);
-            pos += self.extra_hdrs_len;
-        }
+        if (pos + self.extra_hdrs_len > self.raw_req_buf.len) return 0;
+        @memcpy(self.raw_req_buf[pos .. pos + self.extra_hdrs_len], self.extra_hdrs[0..self.extra_hdrs_len]);
+        pos += self.extra_hdrs_len;
         if (self.body_len > 0 or self.content_length_hdr != null) {
             const cl = std.fmt.bufPrint(self.raw_req_buf[pos..], "Content-Length: {d}\r\n", .{self.body_len}) catch return 0;
             pos += cl.len;
@@ -376,6 +443,87 @@ const H2StreamSlot = struct {
         return self.raw_req_len;
     }
 };
+
+test "PROXY client address projection distinguishes loopback, mapped, remote and unspecified sources" {
+    const cases = .{
+        .{ "::1", [4]u8{ 127, 0, 0, 1 } },
+        .{ "::ffff:127.0.0.2", [4]u8{ 127, 0, 0, 2 } },
+        .{ "::ffff:192.0.2.1", [4]u8{ 192, 0, 2, 1 } },
+        .{ "2001:db8::1", [4]u8{ 0, 0, 0, 0 } },
+        .{ "::", [4]u8{ 0, 0, 0, 0 } },
+    };
+    var slot: HttpPump(1, 4).ConnSlot = .{};
+    inline for (cases) |case| {
+        const source = try std.Io.net.Ip6Address.parse(case[0], 1234);
+        slot.applyProxyIdentity(.proxy, .{ .inet6 = .{ .src_ip = source.bytes, .src_port = 1234, .dst_ip = @splat(0), .dst_port = 443 } });
+        try std.testing.expectEqual(case[1], slot.peer_addr.ip_v4);
+        try std.testing.expectEqual(@as(u16, 1234), slot.peer_addr.port);
+        try std.testing.expectEqual(case[1][0] == 127, slot.client_is_loopback);
+    }
+    slot.applyProxyIdentity(.proxy, .{ .inet4 = .{ .src_ip = .{ 127, 0, 0, 2 }, .src_port = 1234, .dst_ip = @splat(0), .dst_port = 443 } });
+    try std.testing.expect(slot.client_is_loopback);
+    slot.applyProxyIdentity(.local, .unspec);
+    try std.testing.expect(!slot.client_is_loopback);
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 2 }, slot.peer_addr.ip_v4);
+    slot.applyProxyIdentity(.proxy, .unspec);
+    try std.testing.expect(!slot.client_is_loopback);
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, slot.peer_addr.ip_v4);
+}
+
+test "HTTP/2 translation preserves a full set of bounded request fields" {
+    var st: H2StreamSlot = .{};
+    @memset(&st.method, 'M');
+    st.method_len = st.method.len;
+    @memset(&st.path, 'p');
+    st.path[0] = '/';
+    st.path_len = st.path.len;
+    @memset(&st.authority, 'a');
+    st.authority_len = st.authority.len;
+    @memset(&st.extra_hdrs, 'v');
+    st.extra_hdrs[0..3].* = "x: ".*;
+    st.extra_hdrs[st.extra_hdrs.len - 2 ..].* = "\r\n".*;
+    st.extra_hdrs_len = st.extra_hdrs.len;
+    @memset(&st.body_buf, 'b');
+    st.body_len = st.body_buf.len;
+    const raw = st.raw_req_buf[0..st.buildRawHttp1()];
+    try std.testing.expect(std.mem.indexOf(u8, raw, &st.extra_hdrs) != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\r\nContent-Length: 1024\r\n\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, raw, &st.body_buf));
+}
+
+test "HTTP/2 translates Host and authority to one routing field" {
+    var st: H2StreamSlot = .{};
+    st.recordAuthority("Example.test:443", .host);
+    try std.testing.expect(!st.framing_error);
+    try std.testing.expectEqualStrings("GET / HTTP/1.1\r\nHost: Example.test:443\r\n\r\n", st.raw_req_buf[0..st.buildRawHttp1()]);
+    st.recordAuthority("example.test:443", .pseudo);
+    try std.testing.expect(!st.framing_error);
+    try std.testing.expectEqualStrings("GET / HTTP/1.1\r\nHost: example.test:443\r\n\r\n", st.raw_req_buf[0..st.buildRawHttp1()]);
+    st.reset();
+    st.recordAuthority("example.test", .pseudo);
+    st.default_port = 443;
+    st.recordAuthority("EXAMPLE.test:443", .host);
+    try std.testing.expect(!st.framing_error);
+    try std.testing.expectEqualStrings("example.test", st.authority[0..st.authority_len]);
+    st.reset();
+    st.default_port = 80;
+    st.recordAuthority("[::1]:80", .pseudo);
+    st.recordAuthority("[::1]", .host);
+    try std.testing.expect(!st.framing_error);
+    st.reset();
+    st.default_port = 443;
+    st.recordAuthority("example.test", .pseudo);
+    st.recordAuthority("example.test:444", .host);
+    try std.testing.expect(st.framing_error);
+    st.reset();
+    st.recordAuthority("example.test", .pseudo);
+    st.recordAuthority("other.test", .host);
+    try std.testing.expect(st.framing_error);
+    st.reset();
+    const too_long: [h2_authority_bytes + 1]u8 = @splat('a');
+    st.recordAuthority(&too_long, .host);
+    try std.testing.expect(st.framing_error);
+}
 
 fn makeNv(name: []const u8, value: []const u8) c.nghttp2_nv {
     return .{
@@ -557,6 +705,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             mode: ConnMode = .http1,
             conn_id: ConnId = 0,
             fd: core_io.poller.SocketHandle = core_io.poller.invalid_socket,
+            transport_is_loopback: bool = false,
+            client_is_loopback: bool = false,
             peer_addr: core_io.Address = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 },
             proxy_v2_done: bool = true,
             proxy_v2_len: u8 = 0,
@@ -579,6 +729,14 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             h2_sess: H2SessionPtr = if (use_h2) null else {},
             h2_cb_ctx: H2CbCtx = .{},
             h2_streams: H2StreamsArray = if (use_h2) @splat(.{}) else {},
+
+            fn applyProxyIdentity(self: *ConnSlot, command: core_io.proxy_v2.Command, endpoint: core_io.proxy_v2.Endpoint) void {
+                const client = proxyClientAddress(endpoint);
+                self.client_is_loopback = command == .proxy and client.ip_v4[0] == 127;
+                // LOCAL describes the transport connection and reports no original client.
+                if (command == .proxy) self.peer_addr = client;
+                self.proxy_v2_done = true;
+            }
 
             fn findH2Stream(self: *ConnSlot, stream_id: i32) ?*H2StreamSlot {
                 if (comptime !use_h2) return null;
@@ -890,6 +1048,19 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return slot.filter.extractPeerCert(cn_buf, san_buf);
         }
 
+        /// Kernel peer before any PROXY header rewrites.
+        pub fn transportIsLoopback(self: *const Self, conn_id: ConnId) bool {
+            const idx = self.findSlotIndex(conn_id) orelse return false;
+            return self.slots[idx].transport_is_loopback;
+        }
+
+        /// Local control requires a local transport and an identified local client.
+        pub fn isLocalControlPeer(self: *const Self, conn_id: ConnId) bool {
+            const idx = self.findSlotIndex(conn_id) orelse return false;
+            const slot = &self.slots[idx];
+            return slot.proxy_v2_done and slot.transport_is_loopback and slot.client_is_loopback;
+        }
+
         pub fn peerAddress(self: *const Self, conn_id: ConnId) ?core_io.Address {
             const idx = self.findSlotIndex(conn_id) orelse return null;
             return self.slots[idx].peer_addr;
@@ -1000,6 +1171,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     .mode = .http1,
                     .conn_id = cid,
                     .fd = fd,
+                    .transport_is_loopback = peer_addr.ip_v4[0] == 127,
+                    .client_is_loopback = peer_addr.ip_v4[0] == 127,
                     .peer_addr = peer_addr,
                     .proxy_v2_done = (self.proxy_v2_mode == .off) or (self.proxy_v2_mode == .optional and !peer_trusted),
                     .proxy_v2_len = 0,
@@ -1073,24 +1246,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                             return consumed_total;
                         },
                     };
-                    if (hdr.command == .proxy) {
-                        switch (hdr.endpoint) {
-                            .inet4 => |ep| {
-                                slot.peer_addr = .{ .ip_v4 = ep.src_ip, .port = ep.src_port };
-                            },
-                            .inet6 => |ep| {
-                                // Map IPv4-mapped IPv6 (::ffff:a.b.c.d) to ip_v4.
-                                if (std.mem.allEqual(u8, ep.src_ip[0..10], 0) and ep.src_ip[10] == 0xFF and ep.src_ip[11] == 0xFF) {
-                                    slot.peer_addr = .{
-                                        .ip_v4 = .{ ep.src_ip[12], ep.src_ip[13], ep.src_ip[14], ep.src_ip[15] },
-                                        .port = ep.src_port,
-                                    };
-                                }
-                            },
-                            .unspec => {},
-                        }
-                    }
-                    slot.proxy_v2_done = true;
+                    slot.applyProxyIdentity(hdr.command, hdr.endpoint);
                     slot.last_activity_ns = now_ns;
                     const leftover = slice[hdr.consumed_bytes..];
                     if (leftover.len > 0) {
@@ -1691,10 +1847,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 const n = @min(v.len, st.path.len);
                 @memcpy(st.path[0..n], v[0..n]);
                 st.path_len = @intCast(n);
+            } else if (std.mem.eql(u8, k, ":scheme")) {
+                // All pseudo-headers precede Host on a valid request.
+                st.default_port = if (std.ascii.eqlIgnoreCase(v, "https")) 443 else if (std.ascii.eqlIgnoreCase(v, "http")) 80 else null;
             } else if (std.mem.eql(u8, k, ":authority")) {
-                const n = @min(v.len, st.authority.len);
-                @memcpy(st.authority[0..n], v[0..n]);
-                st.authority_len = @intCast(n);
+                st.recordAuthority(v, .pseudo);
+            } else if (std.ascii.eqlIgnoreCase(k, "host")) {
+                st.recordAuthority(v, .host);
             } else if (k.len > 0 and k[0] != ':') {
                 if (std.ascii.eqlIgnoreCase(k, "content-length")) {
                     const trimmed = std.mem.trim(u8, v, " \t");
@@ -2271,6 +2430,7 @@ test "HttpPump (StreamPump(PassThroughFilter)) serves HTTP/1.1, chunked requests
 
     // 4. Trailing bytes arriving after respond() before drainRaw() do not re-dispatch the completed request.
     const c4 = try pump.openConn(50);
+    try std.testing.expect(pump.isLocalControlPeer(c4));
     _ = try pump.feedRaw(c4, "GET /hi HTTP/1.1\r\nHost: local\r\n\r\n", 55);
     var dispatch_count: usize = 0;
     while (pump.pollEvent()) |ev| {
@@ -2293,6 +2453,7 @@ test "HttpPump (StreamPump(PassThroughFilter)) serves HTTP/1.1, chunked requests
     pump.setProxyV2Mode(.required);
     try pump.allowTrustedProxyIpv4(.{ 127, 0, 0, 1 }, 32);
     const c5 = try pump.openConn(70);
+    try std.testing.expect(!pump.isLocalControlPeer(c5));
     var pv2_buf: [core_io.proxy_v2.inet4_header_bytes]u8 = undefined;
     const pv2_hdr = try core_io.proxy_v2.encode(.proxy, .stream, .{
         .inet4 = .{ .src_ip = .{ 203, 0, 113, 99 }, .dst_ip = .{ 10, 0, 0, 1 }, .src_port = 44444, .dst_port = 443 },
@@ -2303,6 +2464,7 @@ test "HttpPump (StreamPump(PassThroughFilter)) serves HTTP/1.1, chunked requests
     while (pump.pollEvent()) |ev| {
         if (ev == .http_request and ev.http_request.conn_id == c5) {
             saw_chunked = true;
+            try std.testing.expect(!pump.isLocalControlPeer(c5));
             try std.testing.expectEqual([4]u8{ 203, 0, 113, 99 }, ev.http_request.peer_addr.ip_v4);
             try std.testing.expectEqual(@as(u16, 44444), ev.http_request.peer_addr.port);
             try pump.dispatchApp(PlainApp, &app, null, ev.http_request, &scratch);
