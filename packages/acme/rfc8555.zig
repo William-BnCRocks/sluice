@@ -608,7 +608,7 @@ pub const Rfc8555Session = struct {
                 if (loc.len > url_bytes_max) {
                     self.fail(.buffer_too_small);
                     return;
-                };
+                }
                 if (!isValidHttpsUrl(loc)) {
                     self.fail(.malformed_json);
                     return;
