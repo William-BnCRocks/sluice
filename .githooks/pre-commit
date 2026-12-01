@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1. Whitespace & conflict-marker hygiene
+git diff --cached --check
+
+# 2. Block secrets and local build caches (NUL-delimited to handle any filename)
+has_staged=0
+while IFS= read -r -d '' path; do
+  has_staged=1
+  case "$path" in
+    .env|.env.*|*/.env|*/.env.*|*.pem|*.key|*.p12|*.pfx|.zig-cache/*|zig-out/*|zig-pkg/*|target/*)
+      echo "pre-commit: blocked path: $path" >&2
+      exit 1
+      ;;
+  esac
+done < <(git diff --cached -z --name-only --diff-filter=ACMR)
+[ "$has_staged" -eq 0 ] && exit 0
+
+# 3. Fast repo-native formatter check against staged index contents
+if command -v zig >/dev/null 2>&1; then
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"' EXIT
+  staged_targets=()
+  while IFS= read -r -d '' zpath; do
+    [ -z "$zpath" ] && continue
+    mkdir -p "$tmpdir/$(dirname "$zpath")"
+    git show ":$zpath" > "$tmpdir/$zpath"
+    staged_targets+=("$tmpdir/$zpath")
+  done < <(git diff --cached -z --name-only --diff-filter=ACMR -- '*.zig' '*.zon')
+  if [ "${#staged_targets[@]}" -gt 0 ]; then
+    zig fmt --check "${staged_targets[@]}"
+  fi
+fi
+
+# 4. Block workaround/rationalization comments in added lines
+if git diff --cached -U0 -- ':!.githooks/*' | grep -Ei '^\+.*(//|/\*)[[:space:]]*(hack|workaround|release later|temporary([[:space:]]+(fix|hack|workaround)|:|!|$))' >/dev/null 2>&1; then
+  echo "pre-commit: blocked workaround comment (fix root cause or document a real invariant)" >&2
+  exit 1
+fi

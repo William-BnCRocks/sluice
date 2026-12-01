@@ -53,7 +53,7 @@ pub const AccountKey = struct {
         payload_json: []const u8,
         out: []u8,
     ) ![]const u8 {
-        var prot_json_buf: [1024]u8 = undefined;
+        var prot_json_buf: [2048]u8 = undefined;
         const prot_json = if (kid) |k|
             try std.fmt.bufPrint(
                 &prot_json_buf,
@@ -70,14 +70,14 @@ pub const AccountKey = struct {
             );
         };
 
-        var prot_b64_buf: [1536]u8 = undefined;
+        var prot_b64_buf: [3072]u8 = undefined;
         const prot_b64 = b64url.Encoder.encode(&prot_b64_buf, prot_json);
 
         var pay_b64_buf: [8192]u8 = undefined;
         if (b64url.Encoder.calcSize(payload_json.len) > pay_b64_buf.len) return error.PayloadTooLarge;
         const pay_b64 = b64url.Encoder.encode(&pay_b64_buf, payload_json);
 
-        var signing_input_buf: [9800]u8 = undefined;
+        var signing_input_buf: [12288]u8 = undefined;
         const signing_input = try std.fmt.bufPrint(&signing_input_buf, "{s}.{s}", .{ prot_b64, pay_b64 });
 
         const sig = try self.kp.sign(signing_input, null);
@@ -104,7 +104,7 @@ pub const AccountKey = struct {
         try b64url.Decoder.decode(&sig_bytes, signature_b64);
         const sig = Ecdsa.Signature.fromBytes(sig_bytes);
 
-        var signing_input_buf: [9800]u8 = undefined;
+        var signing_input_buf: [12288]u8 = undefined;
         const signing_input = try std.fmt.bufPrint(&signing_input_buf, "{s}.{s}", .{ protected_b64, payload_b64 });
         try sig.verify(signing_input, self.kp.public_key);
     }
@@ -118,7 +118,7 @@ test "ES256 JWS signing, RFC 7638 JWK thumbprint, and verification round-trip" {
     const tp = try acct.jwkThumbprint(&tp_buf);
     try std.testing.expectEqual(@as(usize, 43), tp.len);
 
-    var jws_buf: [4096]u8 = undefined;
+    var jws_buf: [8192]u8 = undefined;
     const jws = try acct.signFlattenedJws(
         "nonce-abc-123",
         "https://acme.test/acme/new-account",
@@ -132,10 +132,17 @@ test "ES256 JWS signing, RFC 7638 JWK thumbprint, and verification round-trip" {
         payload: []const u8,
         signature: []const u8,
     };
-    var stack_mem: [4096]u8 = undefined;
+    var stack_mem: [8192]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&stack_mem);
     const parsed = try std.json.parseFromSlice(ParsedJws, fba.allocator(), jws, .{});
     defer parsed.deinit();
 
     try acct.verifyFlattenedJws(parsed.value.protected, parsed.value.payload, parsed.value.signature);
+
+    // Verify maximum-bound kid (512B), url (512B), and nonce (128B) fit comfortably.
+    const max_kid: [512]u8 = @splat('k');
+    const max_url: [512]u8 = @splat('u');
+    const max_nonce: [128]u8 = @splat('n');
+    const max_jws = try acct.signFlattenedJws(&max_nonce, &max_url, &max_kid, "{}", &jws_buf);
+    try std.testing.expect(max_jws.len > 1024);
 }

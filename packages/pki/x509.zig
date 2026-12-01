@@ -197,6 +197,78 @@ pub fn extractCertSerial(cert_raw: *anyopaque) error{ CryptoDisabled, InvalidSer
     return val;
 }
 
+/// Extracts a 64-bit certificate serial identifier for `PeerCert`, supporting both
+/// `<= 64-bit` integers and standard 16–20 byte (RFC 5280) positive serial numbers
+/// (using the low 64 bits or SHA-256 fold when wider than 8 bytes, never returning 0).
+pub fn extractCertSerialForPeer(cert_raw: *anyopaque) error{ CryptoDisabled, InvalidSerial }!u64 {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    if (extractCertSerial(cert_raw)) |s| return s else |_| {}
+    const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
+    const asn1_serial = c.X509_get_serialNumber(cert) orelse return error.InvalidSerial;
+    if (asn1_serial.*.type == c.V_ASN1_NEG_INTEGER) return error.InvalidSerial;
+    const data_ptr = c.ASN1_STRING_get0_data(@ptrCast(asn1_serial)) orelse return error.InvalidSerial;
+    const len_i = c.ASN1_STRING_length(@ptrCast(asn1_serial));
+    if (len_i <= 0 or len_i > 20) return error.InvalidSerial;
+    const raw = data_ptr[0..@intCast(len_i)];
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+    const folded = std.mem.readInt(u64, digest[0..8], .big);
+    return if (folded == 0) 1 else folded;
+}
+
+fn parseTwoDigits(s: []const u8) ?u8 {
+    if (s.len != 2) return null;
+    if (s[0] < '0' or s[0] > '9' or s[1] < '0' or s[1] > '9') return null;
+    return (s[0] - '0') * 10 + (s[1] - '0');
+}
+
+fn civilToEpochSeconds(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) ?i64 {
+    if (month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or min > 59 or sec > 60) return null;
+    const y: i64 = if (month <= 2) year - 1 else year;
+    const era: i64 = @divFloor(if (y >= 0) y else y - 399, 400);
+    const yoe: i64 = y - era * 400;
+    const m: i64 = month;
+    const doy: i64 = @divFloor(153 * (if (m > 2) m - 3 else m + 9) + 2, 5) + @as(i64, day) - 1;
+    const doe: i64 = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    const days: i64 = era * 146097 + doe - 719468;
+    const clamped_sec: i64 = @min(@as(i64, sec), 59);
+    return days * 86400 + @as(i64, hour) * 3600 + @as(i64, min) * 60 + clamped_sec;
+}
+
+/// Extracts the certificate's `notAfter` timestamp as Unix epoch seconds (RFC 5280 UTCTime / GeneralizedTime).
+pub fn extractCertNotAfterEpoch(cert_raw: *anyopaque) error{ CryptoDisabled, InvalidTime }!i64 {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
+    const asn1_t = c.X509_getm_notAfter(cert) orelse return error.InvalidTime;
+    const data_ptr = c.ASN1_STRING_get0_data(@ptrCast(asn1_t)) orelse return error.InvalidTime;
+    const data_len_i = c.ASN1_STRING_length(@ptrCast(asn1_t));
+    if (data_len_i <= 0) return error.InvalidTime;
+    const raw = data_ptr[0..@intCast(data_len_i)];
+    if (raw[raw.len - 1] != 'Z') return error.InvalidTime;
+
+    var year: i64 = 0;
+    var rest: []const u8 = "";
+    if (raw.len == 13) {
+        const yy = parseTwoDigits(raw[0..2]) orelse return error.InvalidTime;
+        year = if (yy >= 50) 1900 + @as(i64, yy) else 2000 + @as(i64, yy);
+        rest = raw[2..12];
+    } else if (raw.len == 15) {
+        const c_hi = parseTwoDigits(raw[0..2]) orelse return error.InvalidTime;
+        const c_lo = parseTwoDigits(raw[2..4]) orelse return error.InvalidTime;
+        year = @as(i64, c_hi) * 100 + @as(i64, c_lo);
+        rest = raw[4..14];
+    } else {
+        return error.InvalidTime;
+    }
+
+    const month = parseTwoDigits(rest[0..2]) orelse return error.InvalidTime;
+    const day = parseTwoDigits(rest[2..4]) orelse return error.InvalidTime;
+    const hour = parseTwoDigits(rest[4..6]) orelse return error.InvalidTime;
+    const min = parseTwoDigits(rest[6..8]) orelse return error.InvalidTime;
+    const sec = parseTwoDigits(rest[8..10]) orelse return error.InvalidTime;
+    return civilToEpochSeconds(year, month, day, hour, min, sec) orelse error.InvalidTime;
+}
+
 /// Reusable in-process Root -> Intermediate -> Server Leaf + Client Leaf mTLS test harness.
 /// Eliminates shelling out to `openssl` in downstream integration tests.
 pub const LoopbackMtlsHarness = struct {
@@ -400,6 +472,7 @@ test "X.509 PEM export and import round-trip" {
     var reloaded = try importPem(cert_pem, key_pem);
     defer reloaded.deinit();
     try std.testing.expectEqual(@as(c_int, 1), c.X509_check_private_key(reloaded.cert, reloaded.pkey));
+    try std.testing.expect((try extractCertNotAfterEpoch(reloaded.cert)) > 1_700_000_000);
 }
 
 test "X.509 v3 LoopbackMtlsHarness and SPKI/cert pinning complete mutual TLS 1.3 handshake" {
@@ -461,7 +534,7 @@ test "X.509 v3 LoopbackMtlsHarness and SPKI/cert pinning complete mutual TLS 1.3
     try std.testing.expect(try verifySpkiPin(peer_on_srv, harness.client_spki_sha256));
     try std.testing.expect(try verifySpkiPin(peer_on_cli, harness.server_spki_sha256));
     try std.testing.expect(!(try verifySpkiPin(peer_on_cli, harness.client_spki_sha256)));
-    try std.testing.expectEqual(@as(u64, 200), extractCertSerial(peer_on_srv));
+    try std.testing.expectEqual(@as(u64, 200), try extractCertSerial(peer_on_srv));
 }
 
 /// Generates a fresh ECDSA P-256 keypair and DER-encoded PKCS#10 CSR (RFC 2986) for `cn`.

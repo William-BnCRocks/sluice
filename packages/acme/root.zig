@@ -331,7 +331,9 @@ test "AcmeClient completes full order lifecycle in SimNet and hot-swaps HostTlsP
 
 pub const storage = @import("storage.zig");
 pub const jws = @import("jws.zig");
+pub const rfc8555 = @import("rfc8555.zig");
 test {
     _ = storage;
     _ = jws;
+    _ = rfc8555;
 }

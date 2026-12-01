@@ -1,12 +1,4 @@
 //! sluice-client: Hardened outbound direct-TLS 1.3 HTTP/1.1 CLI client.
-//! Enforces post-DNS SSRF IP filtering (blocks RFC 1918, link-local / cloud
-//! metadata 169.254.169.254, multicast, and loopback unless `--allow-loopback`
-//! is explicitly specified) before opening any TCP socket, supports Happy
-//! Eyeballs v2 candidate interleaving + failover (`--fallback-host`,
-//! `--fallback-port`), deterministic CircuitBreaker fast-fail
-//! (`--circuit-breaker`, `--retries`), `client.ConnectionPool` keep-alive
-//! connection reuse across multi-request batches (`--requests`, `-n`), native
-//! mutual TLS (`--cacert`, `--cert`, `--key`), and W3C `traceparent` headers.
 
 const std = @import("std");
 const build_options = @import("build_options");
