@@ -117,7 +117,22 @@ def run(binary, check_http2=False):
         check_traffic("before")
         validate = "/admin/routes/validate"
         apply = "/admin/routes/apply"
+        def histogram_count():
+            status, _, metrics = request("/metrics", headers=auth)
+            assert status == 200
+            return int(next(line.split()[1] for line in metrics.splitlines()
+                            if line.startswith(b"sluice_http_request_duration_seconds_count ")))
+
+        before_count = histogram_count()
         assert request(validate, "POST", candidate, auth)[0] == 200
+        assert histogram_count() == before_count + 2  # the preceding scrape and validation
+        for prefix in ("/admin/", "/admin/releases", "/.well-known/acme-challenge/token"):
+            reserved = json.dumps({"routes": [wildcard, dict(exact, path_prefix=prefix)]}).encode()
+            status, _, detail = request(validate, "POST", reserved, auth)
+            assert status == 400 and json.loads(detail) == {"route_index": 1, "error": "reserved_builtin_path_prefix"}
+        for prefix in ("/admin", "/.well-known/acme-challenge", "/healthz", "/readyz", "/metrics"):
+            reachable = json.dumps({"routes": [dict(exact, path_prefix=prefix)]}).encode()
+            assert request(validate, "POST", reachable, auth)[0] == 200
         bad = json.dumps({"routes": [exact, exact]}).encode()
         publication = dict(auth, **{"If-Match": tag, "Idempotency-Key": "publish-1"})
         assert request(apply, "POST", candidate, auth)[0] == 428
@@ -152,6 +167,10 @@ def run(binary, check_http2=False):
         staged = dict(auth, **{"Sluice-Route-File-SHA256": hashlib.sha256(large).hexdigest(),
                                "If-Match": new_tag, "Idempotency-Key": "publish-full-table"})
         wrong = dict(staged, **{"Sluice-Route-File-SHA256": "0" * 64})
+        for malformed in ("A" * 64, "g" * 64, "a" * 63):
+            invalid = dict(staged, **{"Sluice-Route-File-SHA256": malformed})
+            status, _, detail = request(apply, "POST", b"", invalid)
+            assert status == 400 and json.loads(detail)["error"] == "invalid_staged_digest"
         assert request(apply, "POST", b"", wrong)[0] == 409
         assert request(validate, "POST", b"", staged)[0] == 200
         assert request("/admin/routes", headers=auth)[2] == candidate

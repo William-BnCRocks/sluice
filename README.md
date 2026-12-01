@@ -114,7 +114,7 @@ Compare two files offline with any build profile.
 sluice-server routes diff old.json candidate.json
 ```
 
-The command writes newline-delimited JSON to stdout. After the scope record, each row shows a host, path and the upstream selected in each table. A null destination means the managed proxy returns 404. An exact host owns its entire path space. For example, adding `app.example.test /api` below the wildcard moves `/api` to its new upstream and makes `app.example.test /` return 404. Equivalent tables produce only the scope record. Preview covers HTTP upstream selection on the TCP listener. It excludes reserved health, metrics, admin and ACME challenge paths, header and path rewrites, certificates, upstream health and transport behavior.
+The command writes newline-delimited JSON to stdout. After the scope record, each row shows one representative request (host and path) and the upstream selected in each table. A changed `/api` row can coexist with an unchanged, more specific `/api/v1` route. A null destination means the managed proxy returns 404. An exact host owns its entire path space. For example, adding `app.example.test /api` below the wildcard moves `/api` to its new upstream and makes `app.example.test /` return 404. Equivalent tables produce only the scope record. Preview covers HTTP upstream selection on the TCP listener. It excludes reserved health, metrics, admin and ACME challenge paths, header and path rewrites, certificates, upstream health and transport behavior.
 
 Fetch the confirmed table and its generation in one request. Use the same candidate file for preview, validation and conditional apply. These examples assume curl trusts the listener's certificate.
 
@@ -129,6 +129,8 @@ curl --fail -H "$auth" -H "If-Match: $(cat generation)" -H "Idempotency-Key: cha
 ```
 
 Readback returns the exact serving document with an opaque `ETag` and the last confirmed `Idempotency-Key` when present. Validation leaves the generation intact. Apply publishes the complete table in the HTTP dispatcher. After losing an acknowledgment, read back the operation and generation or retry the same key, base tag and bytes. A stale tag returns 412. Reusing the current operation key with different inputs returns 409. On restart, the server reloads `--routes-file` with a fresh generation. A controller owns durable storage of its intended table.
+
+Sluice reserves every path under `/admin/` and `/.well-known/acme-challenge/`. Managed tables reject prefixes inside those subtrees. The bare `/admin` and `/.well-known/acme-challenge` paths remain eligible for proxying. Only the exact `/healthz`, `/readyz` and `/metrics` paths are reserved, so their descendants remain eligible.
 
 Managed tables accept up to 256 exact bindings and one one-label wildcard within 48 KiB. Inline POSTs are also subject to the listener's request-body and buffer limits. For a larger update, atomically replace the configured routes file, then send an empty POST to the same validate/apply endpoints with `Sluice-Route-File-SHA256` set to the lowercase SHA-256 of the previewed bytes. Apply still requires `If-Match` and `Idempotency-Key`. Replacing the file alone affects the next startup. Running traffic changes only after apply.
 

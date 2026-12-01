@@ -19,7 +19,14 @@ pub const req_buf_bytes: u32 = http_wire.header_bytes_max;
 pub const tx_buf_bytes: u32 = 32 * 1024;
 pub const ws_payload_bytes_max: u32 = 4096;
 pub const h2_streams_max: u32 = 8;
-pub const h2_raw_req_bytes: u32 = 2048;
+const h2_method_bytes = 16;
+const h2_path_bytes = 256;
+// A full DNS hostname, optional trailing dot, colon and five-digit port.
+const h2_authority_bytes = http_server.snapshot.host_bytes_max + 7;
+const h2_extra_header_bytes = 512;
+const h2_body_bytes = 1024;
+pub const h2_raw_req_bytes: u32 = h2_method_bytes + h2_path_bytes + h2_authority_bytes +
+    h2_extra_header_bytes + h2_body_bytes + "  HTTP/1.1\r\nHost: \r\nContent-Length: 65535\r\n\r\n".len;
 pub const h2_resp_buf_bytes: u32 = 4096;
 
 pub const HandshakeResult = enum(u8) {
@@ -303,23 +310,44 @@ fn formatResponseHead(resp: *const http_server.Response, out_buf: []u8) ![]const
     return out_buf[0..pos];
 }
 
+const AuthorityParts = struct { host: []const u8, port: ?u16 };
+
+fn splitAuthority(value: []const u8, default_port: ?u16) ?AuthorityParts {
+    // Only a colon outside an IPv6 literal separates the port.
+    const start = if (std.mem.startsWith(u8, value, "[")) (std.mem.indexOfScalar(u8, value, ']') orelse return null) + 1 else 0;
+    const colon = std.mem.indexOfScalarPos(u8, value, start, ':') orelse
+        return .{ .host = value, .port = default_port };
+    const digits = value[colon + 1 ..];
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return .{ .host = value[0..colon], .port = if (digits.len == 0) default_port else std.fmt.parseInt(u16, digits, 10) catch return null };
+}
+
+fn sameAuthority(a: []const u8, b: []const u8, default_port: ?u16) bool {
+    if (std.ascii.eqlIgnoreCase(a, b)) return true;
+    const left = splitAuthority(a, default_port) orelse return false;
+    const right = splitAuthority(b, default_port) orelse return false;
+    return left.port == right.port and std.ascii.eqlIgnoreCase(left.host, right.host);
+}
+
 const H2StreamSlot = struct {
     active: bool = false,
     request_dispatched: bool = false,
     stream_id: i32 = 0,
-    method: [16]u8 = @splat(0),
+    method: [h2_method_bytes]u8 = @splat(0),
     method_len: u8 = 0,
-    path: [256]u8 = @splat(0),
+    path: [h2_path_bytes]u8 = @splat(0),
     path_len: u16 = 0,
-    // A full DNS hostname, optional trailing dot, colon and five-digit port.
-    authority: [http_server.snapshot.host_bytes_max + 7]u8 = @splat(0),
+    default_port: ?u16 = null,
+    saw_authority: bool = false,
+    saw_host: bool = false,
+    authority: [h2_authority_bytes]u8 = @splat(0),
     authority_len: u16 = 0,
-    extra_hdrs: [512]u8 = @splat(0),
+    extra_hdrs: [h2_extra_header_bytes]u8 = @splat(0),
     extra_hdrs_len: u16 = 0,
     content_length_hdr: ?u32 = null,
     framing_error: bool = false,
     body_overflow: bool = false,
-    body_buf: [1024]u8 = @splat(0),
+    body_buf: [h2_body_bytes]u8 = @splat(0),
     body_len: u16 = 0,
     raw_req_buf: [h2_raw_req_bytes]u8 = @splat(0),
     raw_req_len: u16 = 0,
@@ -336,6 +364,9 @@ const H2StreamSlot = struct {
         self.stream_id = 0;
         self.method_len = 0;
         self.path_len = 0;
+        self.default_port = null;
+        self.saw_authority = false;
+        self.saw_host = false;
         self.authority_len = 0;
         self.extra_hdrs_len = 0;
         self.content_length_hdr = null;
@@ -346,6 +377,21 @@ const H2StreamSlot = struct {
         self.resp_len = 0;
         self.resp_off = 0;
         self.body_stream.clear();
+    }
+
+    fn recordAuthority(self: *H2StreamSlot, value: []const u8, source: enum { pseudo, host }) void {
+        const seen = if (source == .pseudo) &self.saw_authority else &self.saw_host;
+        if (seen.* or value.len == 0 or value.len > self.authority.len or
+            (self.authority_len != 0 and !sameAuthority(self.authority[0..self.authority_len], value, self.default_port)))
+        {
+            self.framing_error = true;
+            return;
+        }
+        seen.* = true;
+        if (self.authority_len == 0 or source == .pseudo) {
+            @memcpy(self.authority[0..value.len], value);
+            self.authority_len = @intCast(value.len);
+        }
     }
 
     fn buildRawHttp1(self: *H2StreamSlot) u16 {
@@ -360,10 +406,9 @@ const H2StreamSlot = struct {
         ) catch return 0;
         pos += head.len;
 
-        if (self.extra_hdrs_len > 0 and pos + self.extra_hdrs_len <= self.raw_req_buf.len) {
-            @memcpy(self.raw_req_buf[pos .. pos + self.extra_hdrs_len], self.extra_hdrs[0..self.extra_hdrs_len]);
-            pos += self.extra_hdrs_len;
-        }
+        if (pos + self.extra_hdrs_len > self.raw_req_buf.len) return 0;
+        @memcpy(self.raw_req_buf[pos .. pos + self.extra_hdrs_len], self.extra_hdrs[0..self.extra_hdrs_len]);
+        pos += self.extra_hdrs_len;
         if (self.body_len > 0 or self.content_length_hdr != null) {
             const cl = std.fmt.bufPrint(self.raw_req_buf[pos..], "Content-Length: {d}\r\n", .{self.body_len}) catch return 0;
             pos += cl.len;
@@ -380,6 +425,61 @@ const H2StreamSlot = struct {
         return self.raw_req_len;
     }
 };
+
+test "HTTP/2 translation preserves a full set of bounded request fields" {
+    var st: H2StreamSlot = .{};
+    @memset(&st.method, 'M');
+    st.method_len = st.method.len;
+    @memset(&st.path, 'p');
+    st.path[0] = '/';
+    st.path_len = st.path.len;
+    @memset(&st.authority, 'a');
+    st.authority_len = st.authority.len;
+    @memset(&st.extra_hdrs, 'v');
+    st.extra_hdrs[0..3].* = "x: ".*;
+    st.extra_hdrs[st.extra_hdrs.len - 2 ..].* = "\r\n".*;
+    st.extra_hdrs_len = st.extra_hdrs.len;
+    @memset(&st.body_buf, 'b');
+    st.body_len = st.body_buf.len;
+    const raw = st.raw_req_buf[0..st.buildRawHttp1()];
+    try std.testing.expect(std.mem.indexOf(u8, raw, &st.extra_hdrs) != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\r\nContent-Length: 1024\r\n\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, raw, &st.body_buf));
+}
+
+test "HTTP/2 translates Host and authority to one routing field" {
+    var st: H2StreamSlot = .{};
+    st.recordAuthority("Example.test:443", .host);
+    try std.testing.expect(!st.framing_error);
+    try std.testing.expectEqualStrings("GET / HTTP/1.1\r\nHost: Example.test:443\r\n\r\n", st.raw_req_buf[0..st.buildRawHttp1()]);
+    st.recordAuthority("example.test:443", .pseudo);
+    try std.testing.expect(!st.framing_error);
+    try std.testing.expectEqualStrings("GET / HTTP/1.1\r\nHost: example.test:443\r\n\r\n", st.raw_req_buf[0..st.buildRawHttp1()]);
+    st.reset();
+    st.recordAuthority("example.test", .pseudo);
+    st.default_port = 443;
+    st.recordAuthority("EXAMPLE.test:443", .host);
+    try std.testing.expect(!st.framing_error);
+    try std.testing.expectEqualStrings("example.test", st.authority[0..st.authority_len]);
+    st.reset();
+    st.default_port = 80;
+    st.recordAuthority("[::1]:80", .pseudo);
+    st.recordAuthority("[::1]", .host);
+    try std.testing.expect(!st.framing_error);
+    st.reset();
+    st.default_port = 443;
+    st.recordAuthority("example.test", .pseudo);
+    st.recordAuthority("example.test:444", .host);
+    try std.testing.expect(st.framing_error);
+    st.reset();
+    st.recordAuthority("example.test", .pseudo);
+    st.recordAuthority("other.test", .host);
+    try std.testing.expect(st.framing_error);
+    st.reset();
+    const too_long: [h2_authority_bytes + 1]u8 = @splat('a');
+    st.recordAuthority(&too_long, .host);
+    try std.testing.expect(st.framing_error);
+}
 
 fn makeNv(name: []const u8, value: []const u8) c.nghttp2_nv {
     return .{
@@ -1703,13 +1803,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 const n = @min(v.len, st.path.len);
                 @memcpy(st.path[0..n], v[0..n]);
                 st.path_len = @intCast(n);
+            } else if (std.mem.eql(u8, k, ":scheme")) {
+                // All pseudo-headers precede Host on a valid request.
+                st.default_port = if (std.ascii.eqlIgnoreCase(v, "https")) 443 else if (std.ascii.eqlIgnoreCase(v, "http")) 80 else null;
             } else if (std.mem.eql(u8, k, ":authority")) {
-                if (v.len > st.authority.len) {
-                    st.framing_error = true;
-                    return 0;
-                }
-                @memcpy(st.authority[0..v.len], v);
-                st.authority_len = @intCast(v.len);
+                st.recordAuthority(v, .pseudo);
+            } else if (std.ascii.eqlIgnoreCase(k, "host")) {
+                st.recordAuthority(v, .host);
             } else if (k.len > 0 and k[0] != ':') {
                 if (std.ascii.eqlIgnoreCase(k, "content-length")) {
                     const trimmed = std.mem.trim(u8, v, " \t");

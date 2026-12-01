@@ -232,6 +232,11 @@ fn recordTelemetry(raw_req: ?[]const u8, status_code: u16, duration_ns: u64) voi
     });
 }
 
+fn recordTelemetrySince(io: std.Io, start: std.Io.Timestamp, raw_req: []const u8, status: u16) void {
+    const elapsed = start.durationTo(std.Io.Clock.awake.now(io));
+    recordTelemetry(raw_req, status, @intCast(@max(0, elapsed.nanoseconds)));
+}
+
 fn metricsHandler(_: *const http_server.RequestContext) http_server.Response {
     lockState();
     defer unlockState();
@@ -1218,17 +1223,21 @@ fn dispatchPumpRequest(
 
     if (managed_routes) |*control| {
         if (std.mem.eql(u8, request_path, "/admin/routes") or std.mem.startsWith(u8, request_path, "/admin/routes/")) {
+            const start = std.Io.Clock.awake.now(io);
             if (admin_token == null or !pump.transportIsLoopback(ev.conn_id) or ev.peer_addr.ip_v4[0] != 127 or
                 !http_middleware.checkCsrf(parsed_head.method, findHeaderValue(req_slice, "Sec-Fetch-Site")))
             {
+                recordTelemetrySince(io, start, req_slice, 403);
                 pump.respondStream(ev.conn_id, ev.stream_id, &.{ .status = 403 }) catch {};
                 return;
             }
             if (parsed_head.early_data and !parsed_head.method.isIdempotent()) {
+                recordTelemetrySince(io, start, req_slice, 425);
                 pump.respondStream(ev.conn_id, ev.stream_id, &.{ .status = 425 }) catch {};
                 return;
             }
             const slot = acquireStaticBufSlot() orelse {
+                recordTelemetrySince(io, start, req_slice, 503);
                 pump.respondStream(ev.conn_id, ev.stream_id, &.{ .status = 503 }) catch {};
                 return;
             };
@@ -1249,6 +1258,7 @@ fn dispatchPumpRequest(
             _ = response.addHeader("ETag", &control.tag);
             _ = response.addHeader("Cache-Control", "no-store");
             if (control.operation_len != 0) _ = response.addHeader("Idempotency-Key", control.operation());
+            recordTelemetrySince(io, start, req_slice, reply.status);
             pump.respondStream(ev.conn_id, ev.stream_id, &response) catch {
                 StaticBufSlot.releaseFn(slot);
             };

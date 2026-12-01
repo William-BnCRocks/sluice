@@ -89,7 +89,7 @@ pub const Control = struct {
         if ((!apply and !std.mem.eql(u8, path, "/admin/routes/validate")) or !std.mem.eql(u8, method, "POST"))
             return .{ .status = 404, .body = "{\"error\":\"unknown_route_operation\"}" };
         if (file_digest) |digest| {
-            if (body.len != 0 or digest.len != 64)
+            if (body.len != 0 or !validStagedDigest(digest))
                 return .{ .status = 400, .body = "{\"error\":\"invalid_staged_digest\"}" };
         }
         const key = headers.operation_id orelse "";
@@ -143,6 +143,14 @@ pub const Control = struct {
         return .{ .status = 200, .body = "{\"result\":\"confirmed\"}" };
     }
 };
+
+fn validStagedDigest(digest: []const u8) bool {
+    if (digest.len != 64) return false;
+    for (digest) |ch| {
+        if (!std.ascii.isDigit(ch) and (ch < 'a' or ch > 'f')) return false;
+    }
+    return true;
+}
 
 fn digestMatches(raw: []const u8, expected: []const u8) bool {
     var hash: [32]u8 = undefined;

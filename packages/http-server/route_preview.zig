@@ -38,6 +38,10 @@ pub fn compile(gpa: Allocator, raw: []const u8, table: *Table, diagnostic: *?Dia
                 return error.InvalidRoute;
             }
         }
+        if (isBuiltinSubtree(r.path_prefix)) {
+            diagnostic.* = .{ .route_index = i, .reason = "reserved_builtin_path_prefix" };
+            return error.InvalidRoute;
+        }
         spec.* = .{ .host = r.host, .path_prefix = r.path_prefix, .upstream_host = r.upstream_host, .upstream_port = r.upstream_port, .strip_prefix = r.strip_prefix, .preserve_host = r.preserve_host };
     }
     switch (table.buildFromSpecs(0, specs, .off, .overwrite_and_strip)) {
@@ -53,10 +57,13 @@ pub fn pathWithoutQuery(target: []const u8) []const u8 {
     return target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
 }
 
+fn isBuiltinSubtree(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/admin/") or std.mem.startsWith(u8, path, "/.well-known/acme-challenge/");
+}
+
 pub fn isBuiltinPath(path: []const u8) bool {
     return std.mem.eql(u8, path, "/healthz") or std.mem.eql(u8, path, "/readyz") or
-        std.mem.eql(u8, path, "/metrics") or std.mem.startsWith(u8, path, "/admin/") or
-        std.mem.startsWith(u8, path, "/.well-known/acme-challenge/");
+        std.mem.eql(u8, path, "/metrics") or isBuiltinSubtree(path);
 }
 
 const Strings = std.StringArrayHashMapUnmanaged(void);
