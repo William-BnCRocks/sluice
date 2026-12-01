@@ -480,6 +480,56 @@ fn h2DataReadCb(
     }
 }
 
+/// Rewrites an HTTP/1.1 request header block after in-place chunked decoding so
+/// `Transfer-Encoding` is replaced with an authoritative `Content-Length: <body_len>`.
+pub fn normalizeDechunkedRequest(
+    buf: []u8,
+    body_off: usize,
+    decoded_body: []const u8,
+) ?u32 {
+    if (body_off < 4 or body_off > http_wire.header_bytes_max) return null;
+    const raw_head = buf[0 .. body_off - 4];
+    var head_tmp: [http_wire.header_bytes_max]u8 = undefined;
+    var pos: usize = 0;
+
+    var lines = std.mem.splitSequence(u8, raw_head, "\r\n");
+    const req_line = lines.next() orelse return null;
+    if (pos + req_line.len + 2 > head_tmp.len) return null;
+    @memcpy(head_tmp[pos .. pos + req_line.len], req_line);
+    pos += req_line.len;
+    @memcpy(head_tmp[pos .. pos + 2], "\r\n");
+    pos += 2;
+
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+            const hname = std.mem.trim(u8, line[0..colon], " \t");
+            if (std.ascii.eqlIgnoreCase(hname, "transfer-encoding") or
+                std.ascii.eqlIgnoreCase(hname, "content-length"))
+            {
+                continue;
+            }
+        }
+        if (pos + line.len + 2 > head_tmp.len) return null;
+        @memcpy(head_tmp[pos .. pos + line.len], line);
+        pos += line.len;
+        @memcpy(head_tmp[pos .. pos + 2], "\r\n");
+        pos += 2;
+    }
+
+    const cl_line = std.fmt.bufPrint(
+        head_tmp[pos..],
+        "Content-Length: {d}\r\n\r\n",
+        .{decoded_body.len},
+    ) catch return null;
+    pos += cl_line.len;
+
+    if (pos + decoded_body.len > buf.len) return null;
+    std.mem.copyForwards(u8, buf[0..pos], head_tmp[0..pos]);
+    std.mem.copyForwards(u8, buf[pos .. pos + decoded_body.len], decoded_body);
+    return @intCast(pos + decoded_body.len);
+}
+
 pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime max_events: u32) type {
     comptime {
         assert(max_conns > 0 and max_conns <= conns_max_cap);
@@ -1985,8 +2035,18 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                                 );
                                 return;
                             }
-                            @memcpy(slot.req_buf[body_off .. body_off + res.written], dec_buf[0..res.written]);
-                            const final_len: u32 = @intCast(body_off + res.written);
+                            const final_len: u32 = normalizeDechunkedRequest(
+                                &slot.req_buf,
+                                body_off,
+                                dec_buf[0..res.written],
+                            ) orelse {
+                                self.sendImmediateError(
+                                    slot,
+                                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request",
+                                    .bad_request,
+                                );
+                                return;
+                            };
                             slot.req_len = final_len;
                             slot.expected_req_len = final_len;
                             slot.req_chunked = false;

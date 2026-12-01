@@ -848,8 +848,7 @@ fn handleReverseProxy(
                     .status = 502,
                     .valid_upstream = false,
                 };
-            }
-;
+            };
             if (step.consumed == 0 and step.written == 0 and !dec.isDone()) {
                 return .{
                     .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
