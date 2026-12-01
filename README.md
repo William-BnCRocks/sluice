@@ -55,6 +55,29 @@ ZIG_GLOBAL_CACHE_DIR=/opt/zig-cache zig build test -Dprofile=full --summary all
 | `packages/webrtc` | Sans-IO WebRTC session adapter on isolated per-worker UDP media ports (`--stun-max`, `--stun-port`), live RFC 8489 STUN Binding responder, and TURN REST HMAC-SHA1 ephemeral credentials (`GET /webrtc/turn-credentials`). |
 | `packages/cluster` | Multi-node coordination (`/admin/cluster/*`): single-leader ACME renewal leases, 3-slot STEK rotation ring with `secureZero`, and monotonic mTLS revocation delta sync (`/admin/cluster/revoke-sync/:version/:serial`). |
 
+### Deterministic duplex streams
+
+Use `sluice.core_io.SimStreamPair` to test code that reads and writes a TCP-like byte stream. The pair borrows a caller-provided buffer and divides it between the two directions.
+
+```zig
+var storage: [32]u8 = undefined;
+var pair = try sluice.core_io.SimStreamPair.init(&storage);
+const client = pair.endpoint(.a);
+const server = pair.endpoint(.b);
+const sent = try client.write("one");
+std.debug.assert(sent == 3);
+client.shutdownWrite();
+
+var buf: [8]u8 = undefined;
+const received = try server.read(&buf); // "one"
+std.debug.assert(received == 3);
+std.debug.assert(try server.read(&buf) == 0); // EOF
+const replied = try server.write("ack"); // reverse direction is still open
+std.debug.assert(replied == 3);
+```
+
+A write may accept only a prefix. When a direction fills, the next nonempty write returns `error.WouldBlock` until its peer reads. A nonempty read from an empty, open direction also returns `error.WouldBlock`. After `shutdownWrite()`, previously accepted bytes drain before EOF. Keep the pair at a stable address while endpoint handles exist.
+
 ## Binaries & Quick Start (Zig 0.17.1+)
 
 ```bash
