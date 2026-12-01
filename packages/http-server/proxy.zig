@@ -217,7 +217,7 @@ pub fn isSpoofableForwardedHeader(name: []const u8) bool {
     return false;
 }
 
-fn isNamedInAnyConnectionHeader(head: []const u8, name: []const u8) bool {
+pub fn isNamedInAnyConnectionHeader(head: []const u8, name: []const u8) bool {
     var scan_lines = std.mem.splitSequence(u8, head, "\r\n");
     _ = scan_lines.next();
     while (scan_lines.next()) |line| {
@@ -247,6 +247,17 @@ pub fn formatUpstreamRequest(
     client_ip: []const u8,
     out: []u8,
 ) ![]const u8 {
+    return formatUpstreamRequestWithPersistence(raw_req, route, client_ip, out, false);
+}
+
+pub fn formatUpstreamRequestWithPersistence(
+    raw_req: []const u8,
+    route: *const ProxyRoute,
+    client_ip: []const u8,
+    out: []u8,
+    persistent: bool,
+) ![]const u8 {
+    const connection = if (persistent) "keep-alive" else "close";
     const head_end = std.mem.indexOf(u8, raw_req, "\r\n\r\n") orelse return error.InvalidRequest;
     const head = raw_req[0..head_end];
     const body = raw_req[head_end + 4 ..];
@@ -333,14 +344,14 @@ pub fn formatUpstreamRequest(
     const fwd = if (!route.overwrite_forwarded and existing_xff != null)
         try std.fmt.bufPrint(
             out[pos..],
-            "X-Forwarded-For: {s}, {s}\r\nX-Real-IP: {s}\r\nFly-Client-IP: {s}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: {s}\r\nVia: 1.1 sluice\r\nConnection: close\r\n\r\n",
-            .{ existing_xff.?, client_ip, client_ip, client_ip, effective_orig_host },
+            "X-Forwarded-For: {s}, {s}\r\nX-Real-IP: {s}\r\nFly-Client-IP: {s}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: {s}\r\nVia: 1.1 sluice\r\nConnection: {s}\r\n\r\n",
+            .{ existing_xff.?, client_ip, client_ip, client_ip, effective_orig_host, connection },
         )
     else
         try std.fmt.bufPrint(
             out[pos..],
-            "X-Forwarded-For: {s}\r\nX-Real-IP: {s}\r\nFly-Client-IP: {s}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: {s}\r\nVia: 1.1 sluice\r\nConnection: close\r\n\r\n",
-            .{ client_ip, client_ip, client_ip, effective_orig_host },
+            "X-Forwarded-For: {s}\r\nX-Real-IP: {s}\r\nFly-Client-IP: {s}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: {s}\r\nVia: 1.1 sluice\r\nConnection: {s}\r\n\r\n",
+            .{ client_ip, client_ip, client_ip, effective_orig_host, connection },
         );
     pos += fwd.len;
 
