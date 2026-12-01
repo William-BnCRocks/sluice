@@ -14,9 +14,10 @@ pub fn build(b: *std.Build) void {
     else
         default_profile;
     const enable_c_cores = explicit_c_cores orelse (profile_opt == .full);
-    const default_tls = (profile_opt != .core) or (explicit_profile == null and enable_c_cores);
-    const default_h2 = (profile_opt == .h2 or profile_opt == .full) or (explicit_profile == null and default_tls and enable_c_cores);
-    const default_quic = (profile_opt == .full) or (explicit_profile == null and default_tls and enable_c_cores);
+    const allow_c_deps = if (explicit_c_cores) |v| v else (profile_opt != .core);
+    const default_tls = allow_c_deps and ((profile_opt != .core) or enable_c_cores);
+    const default_h2 = allow_c_deps and ((profile_opt == .h2 or profile_opt == .full) or enable_c_cores);
+    const default_quic = allow_c_deps and ((profile_opt == .full) or enable_c_cores);
     const enable_tls = b.option(bool, "tls", "Compile and link AWS-LC (ztls) for TLS 1.3, TlsPump, and wss://") orelse default_tls;
     const enable_h2 = b.option(bool, "h2", "Compile and link nghttp2 for HTTP/2 ALPN multiplexing") orelse default_h2;
     const enable_quic = b.option(bool, "quic", "Compile and link ngtcp2 + nghttp3 for QUIC / HTTP/3") orelse default_quic;

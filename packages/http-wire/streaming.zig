@@ -21,7 +21,7 @@ pub const ChunkFeedResult = struct {
 };
 
 fn isStrictHexChunkSize(hex_str: []const u8) ?usize {
-    if (hex_str.len == 0 or hex_str.len > 16) return null;
+    if (hex_str.len == 0) return null;
     var acc: usize = 0;
     for (hex_str) |hc| {
         const d: usize = if (hc >= '0' and hc <= '9')
@@ -38,16 +38,33 @@ fn isStrictHexChunkSize(hex_str: []const u8) ?usize {
     return acc;
 }
 
-fn isValidTrailerLine(tline: []const u8) bool {
-    const colon = std.mem.indexOfScalar(u8, tline, ':') orelse return false;
-    if (colon == 0) return false;
-    for (tline[0..colon]) |tc| {
-        if (tc <= 0x20 or tc >= 0x7F or tc == ':') return false;
-    }
-    for (tline[colon + 1 ..]) |vc| {
-        if (vc == '\r' or vc == '\n' or vc == 0) return false;
-    }
-    return true;
+fn isTrailerTchar(ch: u8) bool {
+    return switch (ch) {
+        '0'...'9',
+        'A'...'Z',
+        'a'...'z',
+        '!',
+        '#',
+        '$',
+        '%',
+        '&',
+        '\'',
+        '*',
+        '+',
+        '-',
+        '.',
+        '^',
+        '_',
+        '`',
+        '|',
+        '~',
+        => true,
+        else => false,
+    };
+}
+
+fn isValidTrailerValueByte(ch: u8) bool {
+    return (ch == '\t') or (ch >= 0x20 and ch != 0x7F);
 }
 
 /// Sans-IO incremental HTTP/1.1 `Transfer-Encoding: chunked` decoder.
@@ -69,6 +86,10 @@ pub const ChunkedDecoder = struct {
     line_len: usize = 0,
     chunk_remaining: usize = 0,
     trailer_len: usize = 0,
+    trailer_line_len: usize = 0,
+    trailer_name_len: usize = 0,
+    trailer_saw_colon: bool = false,
+    trailer_saw_cr: bool = false,
 
     pub fn isDone(self: *const ChunkedDecoder) bool {
         return self.state == .done;
@@ -120,6 +141,10 @@ pub const ChunkedDecoder = struct {
                             self.state = .trailers;
                             self.trailer_len = 0;
                             self.line_len = 0;
+                            self.trailer_line_len = 0;
+                            self.trailer_name_len = 0;
+                            self.trailer_saw_colon = false;
+                            self.trailer_saw_cr = false;
                         } else {
                             self.chunk_remaining = chunk_len;
                             self.state = .chunk_data;
@@ -171,28 +196,47 @@ pub const ChunkedDecoder = struct {
                         self.state = .malformed;
                         return error.TrailersTooLarge;
                     }
-                    if (b == '\n') {
-                        if (self.line_len == 0 or self.line_buf[self.line_len - 1] != '\r') {
+                    if (self.trailer_saw_cr) {
+                        if (b != '\n') {
                             self.state = .malformed;
                             return error.MalformedChunked;
                         }
-                        const tline = self.line_buf[0 .. self.line_len - 1];
-                        self.line_len = 0;
-                        if (tline.len == 0) {
+                        if (self.trailer_line_len == 0) {
                             self.state = .done;
                             break;
                         }
-                        if (!isValidTrailerLine(tline)) {
+                        if (!self.trailer_saw_colon or self.trailer_name_len == 0) {
                             self.state = .malformed;
                             return error.MalformedChunked;
                         }
+                        self.trailer_line_len = 0;
+                        self.trailer_name_len = 0;
+                        self.trailer_saw_colon = false;
+                        self.trailer_saw_cr = false;
+                    } else if (b == '\r') {
+                        self.trailer_saw_cr = true;
+                    } else if (b == '\n') {
+                        self.state = .malformed;
+                        return error.MalformedChunked;
                     } else {
-                        if (self.line_len >= self.line_buf.len) {
+                        self.trailer_line_len += 1;
+                        if (!self.trailer_saw_colon) {
+                            if (b == ':') {
+                                if (self.trailer_name_len == 0) {
+                                    self.state = .malformed;
+                                    return error.MalformedChunked;
+                                }
+                                self.trailer_saw_colon = true;
+                            } else if (isTrailerTchar(b)) {
+                                self.trailer_name_len += 1;
+                            } else {
+                                self.state = .malformed;
+                                return error.MalformedChunked;
+                            }
+                        } else if (!isValidTrailerValueByte(b)) {
                             self.state = .malformed;
-                            return error.TrailersTooLarge;
+                            return error.MalformedChunked;
                         }
-                        self.line_buf[self.line_len] = b;
-                        self.line_len += 1;
                     }
                 },
             }
@@ -482,4 +526,39 @@ test "ChunkedDecoder allows RFC 9112 BWS before chunk-ext semicolon while reject
 
     var bad = ChunkedDecoder{};
     try std.testing.expectError(error.MalformedChunked, bad.feed("4 \r\nWiki\r\n0\r\n\r\n", &out));
+}
+
+test "ChunkedDecoder accepts leading-zero hex chunk sizes, >128B trailer lines, and rejects invalid tchar/CTL trailers" {
+    var out: [64]u8 = undefined;
+
+    // 1. Leading zeros > 16 hex digits are valid RFC 9112 chunk-size tokens when value fits in usize.
+    {
+        var dec = ChunkedDecoder{};
+        const wire = "00000000000000004\r\nWiki\r\n000000000000000000\r\n\r\n";
+        const res = try dec.feed(wire, &out);
+        try std.testing.expect(res.done);
+        try std.testing.expectEqualStrings("Wiki", out[0..res.written]);
+    }
+
+    // 2. Single trailer line > 128 bytes succeeds up to chunk_trailer_bytes_max (4096).
+    {
+        var dec = ChunkedDecoder{};
+        const long_val: [300]u8 = @splat('a');
+        const wire = "0\r\nX-Long-Trailer: " ++ long_val ++ "\r\n\r\n";
+        const res = try dec.feed(wire, &out);
+        try std.testing.expect(res.done);
+        try std.testing.expectEqual(@as(usize, 0), res.written);
+    }
+
+    // 3. Invalid tchar in trailer field-name (e.g. '@') is rejected.
+    {
+        var dec = ChunkedDecoder{};
+        try std.testing.expectError(error.MalformedChunked, dec.feed("0\r\nBad@Name: ok\r\n\r\n", &out));
+    }
+
+    // 4. Control character (0x01 or 0x7F) in trailer field-value is rejected.
+    {
+        var dec = ChunkedDecoder{};
+        try std.testing.expectError(error.MalformedChunked, dec.feed("0\r\nX-Test: \x01\r\n\r\n", &out));
+    }
 }

@@ -124,7 +124,7 @@ pub const AcceptOutcome = union(enum) {
 
 pub const AcceptedPeer = struct {
     handle: SocketHandle,
-    ip_v4: [4]u8 = .{ 127, 0, 0, 1 },
+    ip_v4: [4]u8 = .{ 0, 0, 0, 0 },
     port: u16 = 0,
 };
 
@@ -134,7 +134,7 @@ pub const AcceptPeerOutcome = union(enum) {
     err,
 };
 
-fn decodeIpv4Sockaddr(storage: *const [128]u8, len: usize) struct { ip_v4: [4]u8, port: u16 } {
+pub fn decodeIpv4Sockaddr(storage: *const [128]u8, len: usize) struct { ip_v4: [4]u8, port: u16 } {
     if (len >= 8) {
         const family = std.mem.readInt(u16, storage[0..2], .little);
         // AF_INET is 2 on Linux, macOS, and Windows (on BSD/macOS byte 1 is family when len is byte 0).
@@ -146,8 +146,27 @@ fn decodeIpv4Sockaddr(storage: *const [128]u8, len: usize) struct { ip_v4: [4]u8
                 .port = port,
             };
         }
+        // AF_INET6 is 10 on Linux, 23 on Windows, 30 on macOS/BSD.
+        const is_inet6 = (family == 10 or family == 23 or family == 30) or
+            (storage[1] == 10 or storage[1] == 23 or storage[1] == 30);
+        if (is_inet6 and len >= 24) {
+            const port = std.mem.readInt(u16, storage[2..4], .big);
+            const addr6 = storage[8..24];
+            const is_v6_loopback = std.mem.allEqual(u8, addr6[0..15], 0) and addr6[15] == 1;
+            if (is_v6_loopback) {
+                return .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port };
+            }
+            const is_v4_mapped = std.mem.allEqual(u8, addr6[0..10], 0) and addr6[10] == 0xff and addr6[11] == 0xff;
+            if (is_v4_mapped) {
+                return .{
+                    .ip_v4 = .{ addr6[12], addr6[13], addr6[14], addr6[15] },
+                    .port = port,
+                };
+            }
+            return .{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = port };
+        }
     }
-    return .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 };
+    return .{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = 0 };
 }
 
 /// Non-blocking accept on a listener socket returning a non-blocking client socket with peer IPv4 address.
@@ -384,14 +403,16 @@ pub fn Poller(comptime max_fds: usize) type {
             return true;
         }
 
-        /// Blocks up to `timeout_ms` waiting for socket readiness. Returns number of ready entries.
+        /// Blocks up to `timeout_ms` waiting for socket readiness. Returns number of ready entries
+        /// (or 0 on timeout / `EINTR` so caller deadline loops recompute remaining wall-clock budget).
         pub fn wait(self: *Self, timeout_ms: i32) usize {
             if (self.len == 0) return 0;
             if (comptime is_windows) {
                 const rc = ws2.WSAPoll(&self.fds, @intCast(self.len), timeout_ms);
                 return if (rc > 0) @intCast(rc) else 0;
             } else {
-                return std.posix.poll(self.fds[0..self.len], timeout_ms) catch 0;
+                const rc = std.posix.system.poll(&self.fds, @intCast(self.len), timeout_ms);
+                return if (std.posix.errno(rc) == .SUCCESS and rc > 0) @intCast(rc) else 0;
             }
         }
 
@@ -461,4 +482,38 @@ test "Poller detects live loopback TCP readiness and non-blocking recv/send" {
         }
     }
     try std.testing.expectEqualStrings("poller-ok", rx[0..total_rx]);
+}
+
+test "decodeIpv4Sockaddr maps AF_INET6 loopback, v4-mapped, and rejects remote IPv6 as 0.0.0.0" {
+    var storage: [128]u8 align(8) = @splat(0);
+    // 1. AF_INET6 ::1 (loopback) -> 127.0.0.1:8443
+    std.mem.writeInt(u16, storage[0..2], 10, .little);
+    std.mem.writeInt(u16, storage[2..4], 8443, .big);
+    storage[23] = 1;
+    const lo = decodeIpv4Sockaddr(&storage, 28);
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, lo.ip_v4);
+    try std.testing.expectEqual(@as(u16, 8443), lo.port);
+
+    // 2. AF_INET6 ::ffff:203.0.113.9 (v4-mapped) -> 203.0.113.9
+    storage = @splat(0);
+    std.mem.writeInt(u16, storage[0..2], 10, .little);
+    std.mem.writeInt(u16, storage[2..4], 9000, .big);
+    storage[18] = 0xff;
+    storage[19] = 0xff;
+    storage[20] = 203;
+    storage[21] = 0;
+    storage[22] = 113;
+    storage[23] = 9;
+    const mapped = decodeIpv4Sockaddr(&storage, 28);
+    try std.testing.expectEqual([4]u8{ 203, 0, 113, 9 }, mapped.ip_v4);
+
+    // 3. Remote IPv6 2001:db8::1 -> 0.0.0.0 (never 127.0.0.1)
+    storage = @splat(0);
+    std.mem.writeInt(u16, storage[0..2], 10, .little);
+    std.mem.writeInt(u16, storage[2..4], 9001, .big);
+    storage[8] = 0x20;
+    storage[9] = 0x01;
+    storage[23] = 1;
+    const remote6 = decodeIpv4Sockaddr(&storage, 28);
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, remote6.ip_v4);
 }

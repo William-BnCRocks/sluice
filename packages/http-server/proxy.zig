@@ -275,6 +275,7 @@ pub fn formatUpstreamRequest(
 
     var orig_host: ?[]const u8 = null;
     var existing_xff: ?[]const u8 = null;
+    var had_framing_header = false;
 
     var scan_lines = std.mem.splitSequence(u8, head, "\r\n");
     _ = scan_lines.next();
@@ -287,6 +288,8 @@ pub fn formatUpstreamRequest(
             orig_host = val;
         } else if (std.ascii.eqlIgnoreCase(name, "x-forwarded-for")) {
             existing_xff = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-length") or std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            had_framing_header = true;
         }
     }
 
@@ -314,11 +317,17 @@ pub fn formatUpstreamRequest(
         const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
 
         if (std.ascii.eqlIgnoreCase(name, "host")) continue;
+        if (std.ascii.eqlIgnoreCase(name, "content-length") or std.ascii.eqlIgnoreCase(name, "transfer-encoding")) continue;
         if (isHopByHopHeader(name) or isNamedInAnyConnectionHeader(head, name)) continue;
         if (isSpoofableForwardedHeader(name)) continue;
 
         const copied = try std.fmt.bufPrint(out[pos..], "{s}: {s}\r\n", .{ name, val });
         pos += copied.len;
+    }
+
+    if (body.len > 0 or had_framing_header) {
+        const cl_hdr = try std.fmt.bufPrint(out[pos..], "Content-Length: {d}\r\n", .{body.len});
+        pos += cl_hdr.len;
     }
 
     const fwd = if (!route.overwrite_forwarded and existing_xff != null)
@@ -450,4 +459,39 @@ test "ProxyConfig preserves bare IPv6 route host and formatUpstreamRequest strip
     try std.testing.expect(std.mem.indexOf(u8, formatted, "True-Client-IP") == null);
     try std.testing.expect(std.mem.indexOf(u8, formatted, "CF-Connecting-IP") == null);
     try std.testing.expect(std.mem.indexOf(u8, formatted, "X-Keep-Me: ok\r\n") != null);
+}
+
+test "formatUpstreamRequest prevents Connection: Content-Length and de-chunked body request smuggling" {
+    const json =
+        \\{
+        \\  "routes": [
+        \\    { "host": "api.example.com", "path_prefix": "/", "upstream": "127.0.0.1:8080" }
+        \\  ]
+        \\}
+    ;
+    const cfg = try ProxyConfig.parseJson(json);
+    const route = cfg.matchRoute("api.example.com", "/submit").?;
+    var out: [2048]u8 = undefined;
+
+    // 1. Client attempts to strip Content-Length via Connection: Content-Length while sending a body.
+    const smuggle_req =
+        "POST /submit HTTP/1.1\r\n" ++
+        "Host: api.example.com\r\n" ++
+        "Connection: Content-Length\r\n" ++
+        "Content-Length: 27\r\n\r\n" ++
+        "GET /admin HTTP/1.1\r\nHost:x";
+    const wire1 = try formatUpstreamRequest(smuggle_req, route, "198.51.100.7", &out);
+    try std.testing.expect(std.mem.indexOf(u8, wire1, "Content-Length: 27\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, wire1, "\r\n\r\nGET /admin HTTP/1.1\r\nHost:x"));
+
+    // 2. De-chunked body arriving with original Transfer-Encoding: chunked header gets authoritative Content-Length.
+    const dechunked_req =
+        "POST /submit HTTP/1.1\r\n" ++
+        "Host: api.example.com\r\n" ++
+        "Transfer-Encoding: chunked\r\n\r\n" ++
+        "Wikipedia";
+    const wire2 = try formatUpstreamRequest(dechunked_req, route, "198.51.100.7", &out);
+    try std.testing.expect(std.mem.indexOf(u8, wire2, "Transfer-Encoding") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wire2, "Content-Length: 9\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, wire2, "\r\n\r\nWikipedia"));
 }

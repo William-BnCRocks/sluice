@@ -30,6 +30,7 @@ pub fn fromIpAddress(ip: net.IpAddress) core_io.Address {
 pub const TcpListener = struct {
     server: net.Server,
     bound_addr: core_io.Address,
+    non_blocking: bool = false,
 
     pub fn bind(io: Io, addr: core_io.Address, backlog: u31) !TcpListener {
         const ip = toIpAddress(addr);
@@ -40,6 +41,7 @@ pub const TcpListener = struct {
         return .{
             .server = srv,
             .bound_addr = fromIpAddress(srv.socket.address),
+            .non_blocking = false,
         };
     }
 
@@ -56,7 +58,24 @@ pub const TcpListener = struct {
                 .options = default_opts,
             },
             .bound_addr = addr,
+            .non_blocking = false,
         };
+    }
+
+    pub fn setListenerNonBlocking(self: *TcpListener) bool {
+        if (core_io.poller.setNonBlocking(self.handle())) {
+            self.non_blocking = true;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn setListenerBlocking(self: *TcpListener) bool {
+        if (core_io.poller.setBlocking(self.handle())) {
+            self.non_blocking = false;
+            return true;
+        }
+        return false;
     }
 
     pub fn accept(self: *TcpListener, io: Io) !TcpStream {
@@ -71,9 +90,11 @@ pub const TcpListener = struct {
 
     /// Non-blocking accept on the listener socket that returns a blocking `TcpStream`,
     /// or `null` on `EAGAIN`/`WSAEWOULDBLOCK` if a queued connection disappeared between
-    /// `poll` readiness and `accept`. Requires `self` to be in blocking mode on entry
-    /// (as created by `TcpListener.bind`) and restores blocking mode before returning.
+    /// `poll` readiness and `accept`. Restores the listener's tracked blocking mode on exit.
     pub fn acceptIfReady(self: *TcpListener) error{AcceptFailed}!?TcpStream {
+        defer if (self.non_blocking) {
+            _ = core_io.poller.setNonBlocking(self.handle());
+        };
         switch (core_io.poller.acceptBlockingClientNonBlocking(self.handle())) {
             .accepted => |peer| {
                 const peer_addr = core_io.Address{

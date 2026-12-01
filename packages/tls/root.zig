@@ -117,9 +117,18 @@ pub const RevocationList = struct {
     pub fn isRevokedBytes(self: *const RevocationList, raw_serial: []const u8) bool {
         assert(self.count <= revocations_max);
         const norm = normalizeSerialBytes(raw_serial) catch return false;
+        const maybe_u64: ?u64 = if (norm.len <= 8) blk: {
+            var v: u64 = 0;
+            for (norm) |b| v = (v << 8) | b;
+            break :blk v;
+        } else null;
         for (0..self.count) |i| {
             const len = self.serial_lens[i];
-            if (len == norm.len and std.mem.eql(u8, self.serial_bytes[i][0..len], norm)) {
+            if (len == 0) {
+                if (maybe_u64) |v| {
+                    if (self.serials[i] != 0 and self.serials[i] == v) return true;
+                }
+            } else if (len == norm.len and std.mem.eql(u8, self.serial_bytes[i][0..len], norm)) {
                 return true;
             }
         }
@@ -252,6 +261,27 @@ test "RevocationList stores and matches full 16-byte RFC 5280 certificate serial
     var parsed_buf: [serial_bytes_max]u8 = undefined;
     const parsed = try RevocationList.parseSerialText("0x0102030405060708090a0b0c0d0e0f10", &parsed_buf);
     try rev.revokeBytes(parsed);
+    try std.testing.expect(rev.isRevokedBytes(&s16_a));
+    try std.testing.expect(!rev.isRevokedBytes(&s16_b));
+}
+
+test "RevocationList isRevokedBytes matches u64 revoke, direct serials field writes, and 16-byte serials" {
+    var rev = RevocationList{};
+    try rev.revoke(42);
+    try std.testing.expect(rev.isRevoked(42));
+    try std.testing.expect(rev.isRevokedBytes(&[_]u8{42}));
+    try std.testing.expect(rev.isRevokedBytes(&[_]u8{ 0, 0, 42 }));
+
+    // Legacy direct field assignment where serial_lens[idx] remains 0.
+    rev.serials[rev.count] = 0x1234;
+    rev.count += 1;
+    try std.testing.expect(rev.isRevoked(0x1234));
+    try std.testing.expect(rev.isRevokedBytes(&[_]u8{ 0x12, 0x34 }));
+
+    // Full 16-byte RFC 5280 serial without 64-bit truncation collision.
+    const s16_a = [_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80 };
+    const s16_b = [_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x81 };
+    try rev.revokeBytes(&s16_a);
     try std.testing.expect(rev.isRevokedBytes(&s16_a));
     try std.testing.expect(!rev.isRevokedBytes(&s16_b));
 }
