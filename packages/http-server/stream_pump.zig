@@ -1,13 +1,4 @@
-//! stream_pump: Single-threaded, pull-based, transport-agnostic event pump
-//! (`StreamPump(comptime ByteFilter, max_conns, max_events)`).
-//!
-//! Owns the fixed connection slab, zero-socket `SimNet` replay, live
-//! non-blocking POSIX `poll()` loop, HTTP/1.1 strict RFC 9112 parsing + `413`
-//! body caps, RFC 6455 WebSocket (`ws://` or `wss://`), Server-Sent Events
-//! (SSE), non-blocking streaming `BodySource`, per-slot slowloris deadlines,
-//! and `secureZero` wiping — with ZERO C dependencies when instantiated with
-//! `PassThroughFilter` (`HttpPump`), and full TLS 1.3 + optional ALPN HTTP/2
-//! when instantiated with `Tls13BioFilter` (`TlsPump`).
+//! stream_pump: Single-threaded, pull-based, transport-agnostic event pump (`StreamPump`) supporting `SimNet` replay and live non-blocking `poll()`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -309,6 +300,7 @@ fn formatResponseHead(resp: *const http_server.Response, out_buf: []u8) ![]const
 
 const H2StreamSlot = struct {
     active: bool = false,
+    request_dispatched: bool = false,
     stream_id: i32 = 0,
     method: [16]u8 = @splat(0),
     method_len: u8 = 0,
@@ -334,6 +326,7 @@ const H2StreamSlot = struct {
         std.crypto.secureZero(u8, &self.body_buf);
         std.crypto.secureZero(u8, &self.raw_req_buf);
         self.active = false;
+        self.request_dispatched = false;
         self.stream_id = 0;
         self.method_len = 0;
         self.path_len = 0;
@@ -559,10 +552,21 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 return null;
             }
 
+            fn hasDispatchedH2Stream(self: *const ConnSlot) bool {
+                if (comptime !use_h2) return false;
+                for (&self.h2_streams) |*st| {
+                    if (st.active and st.request_dispatched) return true;
+                }
+                return false;
+            }
+
             fn hasPendingTx(self: *const ConnSlot) bool {
                 if (self.tx_off < self.tx_len) return true;
                 if (self.body_stream != .none) return true;
                 if (comptime use_h2) {
+                    for (&self.h2_streams) |*st| {
+                        if (st.active and (st.resp_off < st.resp_len or st.body_stream != .none)) return true;
+                    }
                     if (self.h2_sess) |hs| {
                         if (c.nghttp2_session_want_write(hs) != 0) return true;
                     }
@@ -579,6 +583,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         slots: [max_conns]ConnSlot = @splat(.{}),
         active_conns: u32 = 0,
         accept_enabled: bool = true,
+        draining: bool = false,
         next_conn_id: ConnId = 1,
 
         events: [max_events]StreamPumpEvent = undefined,
@@ -641,6 +646,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.next_conn_id = 1;
             self.active_conns = 0;
             self.accept_enabled = true;
+            self.draining = false;
             self.ev_head = 0;
             self.ev_count = 0;
             self.events_dropped = 0;
@@ -705,6 +711,41 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         pub fn stopAccepting(self: *Self) void {
             self.accept_enabled = false;
+        }
+
+        /// Stops accepting new connections and closes idle slots that have no in-flight
+        /// request or pending response bytes, while continuing to flush active responses.
+        pub fn beginDrain(self: *Self) void {
+            self.accept_enabled = false;
+            self.draining = true;
+            for (&self.slots) |*slot| {
+                if (!slot.active) continue;
+                if (comptime use_h2) {
+                    if (slot.mode == .http2) {
+                        var reset_any = false;
+                        for (&slot.h2_streams) |*st| {
+                            if (st.active and !st.request_dispatched) {
+                                if (slot.h2_sess) |hs| {
+                                    _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, st.stream_id, c.NGHTTP2_REFUSED_STREAM);
+                                    reset_any = true;
+                                }
+                                st.reset();
+                            }
+                        }
+                        if (reset_any) {
+                            self.flushH2Tx(slot);
+                            if (!slot.active) continue;
+                        }
+                    }
+                }
+                const has_in_flight = slot.request_dispatched or slot.hasDispatchedH2Stream();
+                if (!has_in_flight and !slot.hasPendingTx()) {
+                    self.releaseSlot(slot, true, .app_closed);
+                } else {
+                    slot.close_after_flush = true;
+                    slot.close_reason = .app_closed;
+                }
+            }
         }
 
         /// Zero-downtime PEM hot-swap (available when `ByteFilter.Context` supports `reloadPemFiles`).
@@ -873,6 +914,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (slot.mode == .http2) self.flushH2Tx(slot);
                 self.pumpBodyStream(slot);
                 self.drainFilterIntoTx(slot);
+                if (slot.close_after_flush and !slot.request_dispatched and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
+                    self.releaseSlot(slot, true, slot.close_reason);
+                }
             }
             return n;
         }
@@ -932,6 +976,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 },
             }
 
+            std.crypto.secureZero(u8, &slot.req_buf);
+            slot.req_len = 0;
+            slot.expected_req_len = null;
+            slot.request_dispatched = false;
             self.pumpBodyStream(slot);
             self.drainFilterIntoTx(slot);
         }
@@ -941,6 +989,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const slot = &self.slots[idx];
             if (!slot.handshake_done) return error.HandshakeIncomplete;
 
+            std.crypto.secureZero(u8, &slot.req_buf);
+            slot.req_len = 0;
+            slot.expected_req_len = null;
+            slot.request_dispatched = false;
             slot.filter.writePlain(wire_bytes);
             slot.filter.shutdown();
             slot.close_after_flush = true;
@@ -1266,9 +1318,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         fn sendImmediateError(self: *Self, slot: *ConnSlot, wire: []const u8, reason: CloseReason) void {
+            std.crypto.secureZero(u8, &slot.req_buf);
+            slot.req_len = 0;
+            slot.expected_req_len = null;
+            slot.request_dispatched = false;
             slot.filter.writePlain(wire);
             slot.filter.shutdown();
-            slot.request_dispatched = true;
             slot.close_after_flush = true;
             slot.close_reason = reason;
             self.drainFilterIntoTx(slot);
@@ -1362,6 +1417,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
+            if (self.draining) {
+                if (slot.findH2Stream(frame.*.hd.stream_id)) |existing| {
+                    if (!existing.request_dispatched) return 0;
+                } else {
+                    return 0;
+                }
+            }
             const st = slot.getOrAllocH2Stream(frame.*.hd.stream_id) orelse return 0;
             const k = name[0..namelen];
             const v = value[0..valuelen];
@@ -1427,6 +1489,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
             const st = slot.findH2Stream(stream_id) orelse return 0;
+            if (self.draining and !st.request_dispatched) return 0;
             const avail = st.body_buf.len - st.body_len;
             if (len > avail or @as(u64, st.body_len) + len > self.cfg.max_body_bytes) {
                 st.body_overflow = true;
@@ -1449,6 +1512,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
                 const self = cb_ctx.pump orelse return 0;
                 const slot = &self.slots[cb_ctx.slot_idx];
+                if (self.draining) {
+                    if (slot.findH2Stream(frame.*.hd.stream_id)) |st| {
+                        if (!st.request_dispatched) st.reset();
+                    }
+                    if (slot.h2_sess) |hs| {
+                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
+                    }
+                    return 0;
+                }
                 const st = slot.findH2Stream(frame.*.hd.stream_id) orelse return 0;
                 if (st.body_overflow) {
                     const err_resp = http_server.Response{ .status = 413, .body = .{ .slice = "payload too large" } };
@@ -1462,6 +1534,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 }
                 const raw_len = st.buildRawHttp1();
                 if (raw_len > 0) {
+                    st.request_dispatched = true;
                     self.pushEvent(.{ .http_request = .{
                         .conn_id = slot.conn_id,
                         .slot_idx = cb_ctx.slot_idx,
@@ -1607,7 +1680,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 } else if (slot.mode == .websocket) {
                     self.stepSlotWebSocket(slot, now_ns);
                     if (!slot.active) return;
-                } else if (slot.mode == .http1 and !slot.request_dispatched) {
+                } else if (slot.mode == .http1 and !slot.request_dispatched and !slot.close_after_flush) {
                     var reads: u32 = 0;
                     while (reads < 16 and slot.req_len < slot.req_buf.len) : (reads += 1) {
                         switch (slot.filter.readPlain(slot.req_buf[slot.req_len..])) {
@@ -1663,13 +1736,19 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         slot.expected_req_len = @intCast(@as(u64, parsed.body_offset) + cl);
                     }
 
+                    if (self.draining) {
+                        if (!slot.hasPendingTx()) {
+                            self.releaseSlot(slot, true, .app_closed);
+                        }
+                        return;
+                    }
                     if (slot.expected_req_len) |exp| {
                         if (slot.req_len >= exp) {
                             slot.request_dispatched = true;
                             self.pushEvent(.{ .http_request = .{
                                 .conn_id = slot.conn_id,
                                 .slot_idx = @intCast(idx),
-                                .raw_len = slot.req_len,
+                                .raw_len = exp,
                                 .now_ns = now_ns,
                             } });
                         }
@@ -1763,7 +1842,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                                 .would_block, .err => {},
                             }
                         }
-                        if (slot.close_after_flush and !slot.hasPendingTx()) {
+                        if (slot.close_after_flush and !slot.request_dispatched and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
                             self.releaseSlot(slot, true, slot.close_reason);
                         }
                     }
@@ -1840,4 +1919,37 @@ test "HttpPump (StreamPump(PassThroughFilter)) serves HTTP/1.1, ws:// echo, and 
     }
     const n3 = pump.drainRaw(c2, &out);
     try std.testing.expect(std.mem.indexOf(u8, out[0..n3], "ws-plain-ok") != null);
+
+    // 3. Immediate 413 error releases slot as soon as output drains and ignores trailing bytes.
+    const c3 = try pump.openConn(40);
+    _ = try pump.feedRaw(c3, "POST /hi HTTP/1.1\r\nHost: local\r\nContent-Length: 99999999\r\n\r\n", 45);
+    const n4 = pump.drainRaw(c3, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out[0..n4], "413 Payload Too Large") != null);
+    var saw_413_close = false;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .closed and ev.closed.conn_id == c3 and ev.closed.reason == .payload_too_large) {
+            saw_413_close = true;
+        }
+    }
+    try std.testing.expect(saw_413_close);
+
+    // 4. Trailing bytes arriving after respond() before drainRaw() do not re-dispatch the completed request.
+    const c4 = try pump.openConn(50);
+    _ = try pump.feedRaw(c4, "GET /hi HTTP/1.1\r\nHost: local\r\n\r\n", 55);
+    var dispatch_count: usize = 0;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .http_request and ev.http_request.conn_id == c4) {
+            dispatch_count += 1;
+            try pump.dispatchApp(PlainApp, &app, null, ev.http_request, &scratch);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), dispatch_count);
+    _ = try pump.feedRaw(c4, "GET /hi HTTP/1.1\r\nHost: local\r\n\r\n", 60);
+    while (pump.pollEvent()) |ev| {
+        if (ev == .http_request and ev.http_request.conn_id == c4) {
+            dispatch_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), dispatch_count);
+    _ = pump.drainRaw(c4, &out);
 }

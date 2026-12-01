@@ -4,11 +4,19 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const Profile = enum { core, tls, h2, full };
-    const profile_opt = b.option(Profile, "profile", "Opt-in transport profile: core (0 C deps), tls (AWS-LC only), h2 (AWS-LC + nghttp2), full (all C cores)");
-    const enable_c_cores = b.option(bool, "c_cores", "Compile and link all C protocol cores (default: true unless -Dprofile is set)") orelse (if (profile_opt) |pr| pr == .full else true);
-    const default_tls = if (profile_opt) |pr| pr != .core else enable_c_cores;
-    const default_h2 = if (profile_opt) |pr| (pr == .h2 or pr == .full) else (default_tls and enable_c_cores);
-    const default_quic = if (profile_opt) |pr| (pr == .full) else (default_tls and enable_c_cores);
+    const default_profile: Profile = if (target.result.os.tag == .windows) .core else .full;
+    const explicit_profile = b.option(Profile, "profile", "Opt-in transport profile: core (0 C deps; default on Windows), tls (AWS-LC only), h2 (AWS-LC + nghttp2), full (all C cores; default on POSIX)");
+    const explicit_c_cores = b.option(bool, "c_cores", "Compile and link all C protocol cores (default: true unless -Dprofile is set)");
+    const profile_opt: Profile = if (explicit_profile) |p|
+        p
+    else if (explicit_c_cores != null and !explicit_c_cores.?)
+        .core
+    else
+        default_profile;
+    const enable_c_cores = explicit_c_cores orelse (profile_opt == .full);
+    const default_tls = (profile_opt != .core) or enable_c_cores;
+    const default_h2 = (profile_opt == .h2 or profile_opt == .full) or (default_tls and enable_c_cores);
+    const default_quic = (profile_opt == .full) or (default_tls and enable_c_cores);
     const enable_tls = b.option(bool, "tls", "Compile and link AWS-LC (ztls) for TLS 1.3, TlsPump, and wss://") orelse default_tls;
     const enable_h2 = b.option(bool, "h2", "Compile and link nghttp2 for HTTP/2 ALPN multiplexing") orelse default_h2;
     const enable_quic = b.option(bool, "quic", "Compile and link ngtcp2 + nghttp3 for QUIC / HTTP/3") orelse default_quic;
@@ -179,7 +187,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
             .{ .name = "tls", .module = tls_mod },
+            .{ .name = "pki", .module = pki_mod },
+            .{ .name = "http_wire", .module = http_wire_mod },
+            .{ .name = "build_options", .module = build_options_mod },
         },
     });
 

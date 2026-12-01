@@ -4,6 +4,7 @@
 //! - Accept-Encoding (zstd / br / gzip / identity) negotiator
 //! - CORS preflight evaluator
 //! - CSRF Sec-Fetch-Site guard
+//! - Constant-time HMAC-SHA256 webhook signature verifier (single or dual-key rotation)
 //! - Security headers (HSTS, Alt-Svc, nosniff, Referrer-Policy)
 //! - Fixed-capacity per-key token-bucket rate limiter
 
@@ -275,6 +276,75 @@ pub fn checkCsrf(method: http_wire.Method, sec_fetch_site: ?[]const u8) bool {
     return false;
 }
 
+pub const HmacSha256Config = struct {
+    header_name: []const u8 = "X-Signature-256",
+    prefix: []const u8 = "sha256=",
+    primary_secret: []const u8,
+    secondary_secret: ?[]const u8 = null,
+};
+
+/// Computes `"<prefix><64-hex-hmac-sha256>"` into `out` (zero heap allocation).
+pub fn formatHmacSha256Signature(
+    secret: []const u8,
+    prefix: []const u8,
+    body: []const u8,
+    out: []u8,
+) error{BufferTooSmall}![]const u8 {
+    if (out.len < prefix.len + 64) return error.BufferTooSmall;
+    var mac: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, body, secret);
+    defer std.crypto.secureZero(u8, &mac);
+
+    @memcpy(out[0..prefix.len], prefix);
+    const hex_chars = "0123456789abcdef";
+    for (mac, 0..) |b, i| {
+        out[prefix.len + i * 2] = hex_chars[b >> 4];
+        out[prefix.len + i * 2 + 1] = hex_chars[b & 0x0F];
+    }
+    return out[0 .. prefix.len + 64];
+}
+
+fn verifySingleSecretHmacSha256(secret: []const u8, candidate_mac: [32]u8, body: []const u8) bool {
+    if (secret.len == 0) return false;
+    var expected_mac: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&expected_mac, body, secret);
+    defer std.crypto.secureZero(u8, &expected_mac);
+    return std.crypto.timing_safe.eql([32]u8, expected_mac, candidate_mac);
+}
+
+/// Constant-time HTTP request-body HMAC-SHA256 verifier (supports single secret and
+/// zero-downtime dual-key rotation). Rejects missing, truncated, or non-hex headers.
+pub fn verifyHmacSha256Header(
+    cfg: HmacSha256Config,
+    header_value: ?[]const u8,
+    body: []const u8,
+) bool {
+    const raw = std.mem.trim(u8, header_value orelse return false, " \t");
+    if (!std.mem.startsWith(u8, raw, cfg.prefix)) return false;
+    const hex_digest = raw[cfg.prefix.len..];
+    if (hex_digest.len != 64) return false;
+
+    var candidate_mac: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&candidate_mac, hex_digest) catch return false;
+    defer std.crypto.secureZero(u8, &candidate_mac);
+
+    const primary_ok = verifySingleSecretHmacSha256(cfg.primary_secret, candidate_mac, body);
+    const secondary_ok = if (cfg.secondary_secret) |sec|
+        verifySingleSecretHmacSha256(sec, candidate_mac, body)
+    else
+        false;
+    return primary_ok or secondary_ok;
+}
+
+/// Verifies a parsed HTTP/1.1 request's HMAC-SHA256 header against `body` in constant time.
+pub fn verifyHmacSha256Request(
+    cfg: HmacSha256Config,
+    parsed: *const http_wire.ParsedRequest,
+    body: []const u8,
+) bool {
+    return verifyHmacSha256Header(cfg, parsed.getHeader(cfg.header_name), body);
+}
+
 pub const SecurityHeadersConfig = struct {
     hsts_max_age_sec: u32 = 31_536_000,
     hsts_include_subdomains: bool = true,
@@ -451,6 +521,25 @@ test "CORS, CSRF, security headers, and token bucket rate limiter" {
     try std.testing.expect(rl.allow(1001, 0));
     try std.testing.expect(!rl.allow(1001, 500_000_000)); // 0.5s -> not yet 1 token
     try std.testing.expect(rl.allow(1001, 1_000_000_000)); // 1.0s -> 1 token refilled
+}
+
+test "verifyHmacSha256Header validates constant-time HMAC-SHA256 and dual-key rotation" {
+    const body = "{\"action\":\"opened\",\"number\":42}";
+    var sig_buf: [128]u8 = undefined;
+    const sig_v1 = try formatHmacSha256Signature("secret-v1", "sha256=", body, &sig_buf);
+
+    var sig_v2_buf: [128]u8 = undefined;
+    const sig_v2 = try formatHmacSha256Signature("secret-v2", "sha256=", body, &sig_v2_buf);
+
+    const cfg = HmacSha256Config{
+        .primary_secret = "secret-v2",
+        .secondary_secret = "secret-v1",
+    };
+    try std.testing.expect(verifyHmacSha256Header(cfg, sig_v1, body));
+    try std.testing.expect(verifyHmacSha256Header(cfg, sig_v2, body));
+    try std.testing.expect(!verifyHmacSha256Header(cfg, sig_v1, "{\"action\":\"tampered\"}"));
+    try std.testing.expect(!verifyHmacSha256Header(cfg, "sha256=deadbeef", body));
+    try std.testing.expect(!verifyHmacSha256Header(cfg, null, body));
 }
 
 pub const gzip_min_bytes: usize = 256;

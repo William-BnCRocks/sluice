@@ -1,6 +1,7 @@
 //! telemetry: Pure-Zig W3C traceparent parser/formatter, bounded span ring
 //! buffer with drop-on-full backpressure, fixed-bucket latency histogram,
-//! Prometheus text exposition formatter, and OTLP/HTTP JSON span serializer.
+//! lock-protected atomic latency histogram, Prometheus text exposition formatter
+//! with optional custom metric lines, and OTLP/HTTP JSON span serializer.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -154,12 +155,213 @@ pub const LatencyHistogram = struct {
     }
 };
 
+/// Multi-threaded latency histogram providing consistent snapshots of bucket counts,
+/// `total_count`, and `sum_ns`.
+pub const AtomicLatencyHistogram = struct {
+    pub const bucket_count: usize = LatencyHistogram.bucket_bounds_ns.len + 1;
+
+    lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    counts: [bucket_count]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
+    total_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    sum_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+    pub fn init() AtomicLatencyHistogram {
+        return .{};
+    }
+
+    fn acquireLock(self: *AtomicLatencyHistogram) void {
+        while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn releaseLock(self: *AtomicLatencyHistogram) void {
+        self.lock.store(0, .release);
+    }
+
+    pub fn record(self: *AtomicLatencyHistogram, duration_ns: u64) void {
+        self.acquireLock();
+        defer self.releaseLock();
+
+        _ = self.total_count.fetchAdd(1, .monotonic);
+        self.sum_ns.store(self.sum_ns.load(.monotonic) +| duration_ns, .monotonic);
+
+        for (LatencyHistogram.bucket_bounds_ns, 0..) |bound, idx| {
+            if (duration_ns <= bound) {
+                _ = self.counts[idx].fetchAdd(1, .monotonic);
+                return;
+            }
+        }
+        _ = self.counts[LatencyHistogram.bucket_bounds_ns.len].fetchAdd(1, .monotonic);
+    }
+
+    /// Takes a consistent non-atomic `LatencyHistogram` snapshot where `counts`,
+    /// `total_count`, and `sum_ns` come from the exact same recorded state.
+    pub fn snapshot(self: *AtomicLatencyHistogram) LatencyHistogram {
+        self.acquireLock();
+        defer self.releaseLock();
+
+        var out = LatencyHistogram{};
+        for (0..bucket_count) |idx| {
+            out.counts[idx] = self.counts[idx].load(.monotonic);
+        }
+        out.total_count = self.total_count.load(.monotonic);
+        out.sum_ns = self.sum_ns.load(.monotonic);
+        return out;
+    }
+
+    pub fn percentileUpperNs(self: *AtomicLatencyHistogram, pct: u8) u64 {
+        const snap = self.snapshot();
+        return snap.percentileUpperNs(pct);
+    }
+};
+
+pub const MetricType = enum(u8) {
+    counter,
+    gauge,
+
+    pub fn label(self: MetricType) []const u8 {
+        return switch (self) {
+            .counter => "counter",
+            .gauge => "gauge",
+        };
+    }
+};
+
+pub const MetricLine = struct {
+    name: []const u8,
+    kind: MetricType = .counter,
+    labels: ?[]const u8 = null,
+    value: u64,
+};
+
+fn isCleanMetricName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    for (name, 0..) |c, i| {
+        const ok_first = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == ':';
+        const ok_rest = ok_first or (c >= '0' and c <= '9');
+        if (i == 0 and !ok_first) return false;
+        if (i > 0 and !ok_rest) return false;
+    }
+    return true;
+}
+
+fn isReservedBuiltInMetricName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "sluice_http_request_duration_seconds") or
+        std.mem.eql(u8, name, "sluice_http_request_duration_seconds_bucket") or
+        std.mem.eql(u8, name, "sluice_http_request_duration_seconds_sum") or
+        std.mem.eql(u8, name, "sluice_http_request_duration_seconds_count") or
+        std.mem.eql(u8, name, "sluice_spans_dropped_total");
+}
+
+fn isLabelIdentStart(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_';
+}
+
+fn isLabelIdentContinue(c: u8) bool {
+    return isLabelIdentStart(c) or (c >= '0' and c <= '9');
+}
+
+/// Validates complete Prometheus label-list syntax: `k="v"(,k2="v2")*` (with optional
+/// whitespace around `,` and `=`, and valid `\\`, `\"`, `\n` escapes inside quoted values).
+fn isCleanMetricLabels(labels: []const u8) bool {
+    if (labels.len == 0 or labels.len > 256) return false;
+    if (!std.unicode.utf8ValidateSlice(labels)) return false;
+    for (labels) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return false;
+    }
+
+    var seen_names: [32][]const u8 = undefined;
+    var seen_count: usize = 0;
+    var idx: usize = 0;
+    while (true) {
+        while (idx < labels.len and (labels[idx] == ' ' or labels[idx] == '\t')) : (idx += 1) {}
+        if (idx >= labels.len or !isLabelIdentStart(labels[idx])) return false;
+        const name_start = idx;
+        idx += 1;
+        while (idx < labels.len and isLabelIdentContinue(labels[idx])) : (idx += 1) {}
+        const label_name = labels[name_start..idx];
+        if (std.mem.eql(u8, label_name, "__name__")) return false;
+        for (seen_names[0..seen_count]) |prev| {
+            if (std.mem.eql(u8, prev, label_name)) return false;
+        }
+        if (seen_count >= seen_names.len) return false;
+        seen_names[seen_count] = label_name;
+        seen_count += 1;
+        while (idx < labels.len and (labels[idx] == ' ' or labels[idx] == '\t')) : (idx += 1) {}
+        if (idx >= labels.len or labels[idx] != '=') return false;
+        idx += 1;
+        while (idx < labels.len and (labels[idx] == ' ' or labels[idx] == '\t')) : (idx += 1) {}
+        if (idx >= labels.len or labels[idx] != '"') return false;
+        idx += 1;
+
+        var closed = false;
+        while (idx < labels.len) {
+            const ch = labels[idx];
+            idx += 1;
+            if (ch == '"') {
+                closed = true;
+                break;
+            }
+            if (ch == '\\') {
+                if (idx >= labels.len) return false;
+                const esc = labels[idx];
+                if (esc != '\\' and esc != '"' and esc != 'n') return false;
+                idx += 1;
+            }
+        }
+        if (!closed) return false;
+
+        while (idx < labels.len and (labels[idx] == ' ' or labels[idx] == '\t')) : (idx += 1) {}
+        if (idx == labels.len) return true;
+        if (labels[idx] != ',') return false;
+        idx += 1;
+        while (idx < labels.len and (labels[idx] == ' ' or labels[idx] == '\t')) : (idx += 1) {}
+        if (idx == labels.len) return true; // trailing comma permitted by Prometheus grammar
+    }
+}
+
 /// Formats Prometheus text exposition output into a caller-supplied buffer.
 pub fn formatPrometheus(
     hist: *const LatencyHistogram,
     spans_dropped: u64,
     out: []u8,
 ) error{NoSpaceLeft}![]const u8 {
+    return formatPrometheusWithMetrics(hist, spans_dropped, &.{}, out) catch |err| switch (err) {
+        error.NoSpaceLeft => return error.NoSpaceLeft,
+        error.InvalidMetric => unreachable,
+    };
+}
+
+/// Formats Sluice's request duration histogram and dropped-span counter plus
+/// caller-supplied custom `MetricLine` entries in a single zero-allocation pass.
+/// Groups samples by metric family so each family emits exactly one `# TYPE` header.
+pub fn formatPrometheusWithMetrics(
+    hist: *const LatencyHistogram,
+    spans_dropped: u64,
+    extra_metrics: []const MetricLine,
+    out: []u8,
+) error{ NoSpaceLeft, InvalidMetric }![]const u8 {
+    // First validate all custom metrics, built-in name collisions, and family kind consistency.
+    for (extra_metrics, 0..) |m, i| {
+        if (!isCleanMetricName(m.name) or isReservedBuiltInMetricName(m.name)) {
+            return error.InvalidMetric;
+        }
+        if (m.labels) |lbls| {
+            if (!isCleanMetricLabels(lbls)) return error.InvalidMetric;
+        }
+        for (extra_metrics[0..i]) |prev| {
+            if (std.mem.eql(u8, prev.name, m.name)) {
+                if (prev.kind != m.kind) return error.InvalidMetric;
+                const same_labels = if (prev.labels) |pl|
+                    (if (m.labels) |ml| std.mem.eql(u8, pl, ml) else false)
+                else
+                    (m.labels == null);
+                if (same_labels) return error.InvalidMetric;
+            }
+        }
+    }
+
     var pos: usize = 0;
     const hdr = try std.fmt.bufPrint(
         out[pos..],
@@ -191,6 +393,45 @@ pub fn formatPrometheus(
         .{ hist.total_count, sum_ms_whole, sum_ms_frac, hist.total_count, spans_dropped },
     );
     pos += tail.len;
+
+    // Emit each distinct custom metric family once, followed by all samples in that family.
+    for (extra_metrics, 0..) |family, i| {
+        var already_emitted = false;
+        for (extra_metrics[0..i]) |prev| {
+            if (std.mem.eql(u8, prev.name, family.name)) {
+                already_emitted = true;
+                break;
+            }
+        }
+        if (already_emitted) continue;
+
+        const type_line = try std.fmt.bufPrint(
+            out[pos..],
+            "# TYPE {s} {s}\n",
+            .{ family.name, family.kind.label() },
+        );
+        pos += type_line.len;
+
+        for (extra_metrics[i..]) |m| {
+            if (!std.mem.eql(u8, m.name, family.name)) continue;
+            if (m.labels) |lbls| {
+                const entry = try std.fmt.bufPrint(
+                    out[pos..],
+                    "{s}{{{s}}} {d}\n",
+                    .{ m.name, lbls, m.value },
+                );
+                pos += entry.len;
+            } else {
+                const entry = try std.fmt.bufPrint(
+                    out[pos..],
+                    "{s} {d}\n",
+                    .{ m.name, m.value },
+                );
+                pos += entry.len;
+            }
+        }
+    }
+
     return out[0..pos];
 }
 
@@ -298,4 +539,58 @@ test "LatencyHistogram, Prometheus exposition, and OTLP JSON batch serialization
     try std.testing.expect(std.mem.indexOf(u8, otlp, "\"service.name\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, otlp, "\"endTimeUnixNano\":\"1500000\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, otlp, "\"intValue\":\"201\"") != null);
+}
+
+test "AtomicLatencyHistogram and formatPrometheusWithMetrics validate label grammar and group families" {
+    var atomic_hist = AtomicLatencyHistogram.init();
+    atomic_hist.record(200_000);
+    atomic_hist.record(2_000_000);
+    const snap = atomic_hist.snapshot();
+    try std.testing.expectEqual(@as(u64, 2), snap.total_count);
+    try std.testing.expectEqual(@as(u64, 500_000), atomic_hist.percentileUpperNs(50));
+
+    var prom_buf: [2048]u8 = undefined;
+    const extra = [_]MetricLine{
+        .{ .name = "app_requests_total", .kind = .counter, .labels = "method=\"GET\",path=\"/v1/{id}\"", .value = 42 },
+        .{ .name = "app_requests_total", .kind = .counter, .labels = "method=\"POST\",note=\"a\\\"b\"", .value = 7 },
+        .{ .name = "app_active_workers", .kind = .gauge, .labels = "pool=\"primary\"", .value = 4 },
+    };
+    const prom = try formatPrometheusWithMetrics(&snap, 0, &extra, &prom_buf);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "# TYPE app_requests_total counter\napp_requests_total{method=\"GET\",path=\"/v1/{id}\"} 42\napp_requests_total{method=\"POST\",note=\"a\\\"b\"} 7\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "app_active_workers{pool=\"primary\"} 4\n") != null);
+
+    // Unterminated quote in label value -> InvalidMetric
+    const bad_label = [_]MetricLine{
+        .{ .name = "app_workers", .labels = "pool=\"primary", .value = 1 },
+    };
+    try std.testing.expectError(error.InvalidMetric, formatPrometheusWithMetrics(&snap, 0, &bad_label, &prom_buf));
+
+    // Conflicting kinds within the same metric family -> InvalidMetric
+    const bad_family = [_]MetricLine{
+        .{ .name = "app_mixed", .kind = .counter, .value = 1 },
+        .{ .name = "app_mixed", .kind = .gauge, .value = 2 },
+    };
+    try std.testing.expectError(error.InvalidMetric, formatPrometheusWithMetrics(&snap, 0, &bad_family, &prom_buf));
+
+    // Collision with built-in metric family -> InvalidMetric
+    const bad_builtin = [_]MetricLine{
+        .{ .name = "sluice_spans_dropped_total", .kind = .counter, .value = 1 },
+    };
+    try std.testing.expectError(error.InvalidMetric, formatPrometheusWithMetrics(&snap, 0, &bad_builtin, &prom_buf));
+
+    // Duplicate sample with identical name and null/matching labels -> InvalidMetric
+    const dup_null = [_]MetricLine{
+        .{ .name = "app_up", .kind = .gauge, .value = 1 },
+        .{ .name = "app_up", .kind = .gauge, .value = 1 },
+    };
+    try std.testing.expectError(error.InvalidMetric, formatPrometheusWithMetrics(&snap, 0, &dup_null, &prom_buf));
+    const dup_lbl = [_]MetricLine{
+        .{ .name = "app_up", .kind = .gauge, .labels = "env=\"prod\"", .value = 1 },
+        .{ .name = "app_up", .kind = .gauge, .labels = "env=\"prod\"", .value = 2 },
+    };
+    try std.testing.expectError(error.InvalidMetric, formatPrometheusWithMetrics(&snap, 0, &dup_lbl, &prom_buf));
+
+    // Saturating sum_ns under lock does not wrap on u64 overflow
+    atomic_hist.record(std.math.maxInt(u64));
+    try std.testing.expectEqual(std.math.maxInt(u64), atomic_hist.snapshot().sum_ns);
 }

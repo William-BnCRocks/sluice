@@ -1,108 +1,103 @@
 # sluice
 
-A modular networking and web server library for Zig.
+Composable, single-binary Zig 0.17+ networking and application server stack (`v0.3.0`).
 
-Instead of bolting a separate reverse proxy in front of your app, pulling in C libraries you do not use, or fighting flaky socket tests, `sluice` lets you pick the exact transport tier you need and run the same server code in memory or on live sockets.
+`sluice` gives you a single-threaded, zero-allocation-hot-path event pump architecture (`StreamPump(comptime ByteFilter)`, `TcpPump`, and UDP `SluicePump`) with opt-in C protocol cores. Downstream projects can pick only the transport tier they need — from pure Zig with zero C dependencies and zero libc (`-Dprofile=core`, the default on Windows) up to full in-process TLS 1.3 + HTTP/2 + QUIC/HTTP/3 (`-Dprofile=full`, the default on POSIX) — while keeping deterministic `SimNet` replay and live `Poller` (`poll` / `WSAPoll`) on the same state machine.
 
-- **Pay Only for What You Use:** C dependencies are lazy and optional (included by default in `full`). Pick the `core` profile for plain TCP, UDP, HTTP/1.1, WebSocket, and SSE with zero C code and zero libc.
-- **Built-In TLS 1.3 Without a Sidecar:** Terminate TLS 1.3, HTTP/2, HTTP/3, and ACME certificate renewals directly in your binary, including zero-downtime certificate reloads.
-- **Deterministic Network Testing:** Replay packet loss, latency, slowloris peers, and full TLS/HTTP exchanges in memory with `SimNet` before touching a real socket.
-- **Library or Standalone Proxy:** Embed `sluice` in your Zig app or run `sluice-server` straight in front of an existing upstream service.
+## Opt-In Transport Profiles (`v0.3.0`)
 
-## Transport Profiles
+All C dependencies (`ztls`/AWS-LC, `nghttp2`, `ngtcp2`, `nghttp3`) are marked `.lazy = true` in `build.zig.zon` and only fetched/compiled when enabled by `-Dprofile` (or granular `-Dc_cores`, `-Dtls`, `-Dh2`, `-Dquic` overrides):
 
-Pick a profile in `build.zig` or on the CLI with `-Dprofile` (or toggle `-Dtls`, `-Dh2`, and `-Dquic` individually):
-
-| Profile | C Dependencies | Includes |
+| Profile | C Dependencies | Included Transports & Pumps |
 | --- | --- | --- |
-| `core` | None | TCP, UDP, HTTP/1.1, `ws://`, SSE, streaming |
-| `tls` | AWS-LC | `core` + TLS 1.3, `wss://`, cert hot-swap |
-| `h2` | AWS-LC, `nghttp2` | `tls` + HTTP/2 over ALPN |
-| `full` *(default)* | AWS-LC, `nghttp2`, `ngtcp2`, `nghttp3` | `h2` + QUIC / HTTP/3 |
+| `-Dprofile=core` (default on Windows) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)` — HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `requestHttp1`, `ChunkedDecoder`, `SseDecoder` |
+| `-Dprofile=tls` | AWS-LC (`ztls`) only | Everything in `core` + `TlsPump` (`StreamPump(Tls13BioFilter)` — Memory-BIO TLS 1.3, `wss://`, zero-downtime `reloadPemFiles` / `rotateEphemeralLeaf` cert hot-swap, `serveTlsPump`), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
+| `-Dprofile=h2` | AWS-LC + `nghttp2` | Everything in `tls` + ALPN HTTP/2 stream multiplexing & streaming `BodySource` (`nghttp2_data_provider2`) on `TlsPump` |
+| `-Dprofile=full` (default on POSIX) | AWS-LC + `nghttp2` + `ngtcp2` + `nghttp3` | Full stack including QUIC v1 / HTTP/3 |
 
 ```zig
+// Example: consume sluice with zero C dependencies in build.zig
 const sluice_dep = b.dependency("sluice", .{
     .target = target,
     .optimize = optimize,
-    .profile = .core, // .core | .tls | .h2 | .full
+    .profile = .core, // or .tls, .h2, .full
 });
 exe.root_module.addImport("sluice", sluice_dep.module("sluice"));
 ```
 
-## Quick Start
+### Offline & Hermetic Builds (Airgapped CI Containers)
 
-Status: `v0.2.0` (active development). Requires **Zig 0.17.1+**.
+For airgapped or `--network=none` CI containers:
 
-```zig
-const std = @import("std");
-const sluice = @import("sluice");
-
-fn hello(ctx: *const sluice.RequestContext) sluice.Response {
-    const name = ctx.param("name") orelse "world";
-    const body = std.fmt.bufPrint(ctx.scratch, "hello, {s}\n", .{name}) catch name;
-    return .{ .status = 200, .content_type = "text/plain", .body = .{ .slice = body } };
-}
-
-const App = sluice.Server(.{
-    .routes = &.{
-        .{ .method = .GET, .path = "/hello/:name", .handler = hello },
-    },
-});
-
-pub fn main(init: std.process.Init) !void {
-    var app: App = .{};
-    // With .profile = .h2 or .full, swap to sluice.serveTlsPump for TLS 1.3 + HTTP/2
-    try sluice.serveHttpPump(init.io, App, &app, null, .{
-        .bind_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 8080 },
-    });
-}
-```
-
-Full consumer example: [`examples/hello-server/`](examples/hello-server/).
+1. **Zero-C-Dependency Profile (`-Dprofile=core`)**: Because `ztls`, `nghttp2`, `ngtcp2`, and `nghttp3` are `.lazy = true`, building with `-Dprofile=core` requires **zero external dependency fetches** beyond the `sluice` source tree itself (can be consumed via `.path = "../sluice"` in `build.zig.zon` with zero network access).
+2. **Pre-warmed Global Cache (`ZIG_GLOBAL_CACHE_DIR`) for TLS/H2/Full Profiles**: Pre-populate Zig's global cache directory once during container image build (`zig build --fetch=all`) and mount or set `ZIG_GLOBAL_CACHE_DIR` inside `--network=none` builds so `zig build` resolves all package hashes from `$ZIG_GLOBAL_CACHE_DIR/p` without network access:
 
 ```bash
-# Test any transport profile
-zig build test -Dprofile=core
-zig build test -Dprofile=tls
-zig build test -Dprofile=full
+# In airgapped / --network=none container with pre-populated ZIG_GLOBAL_CACHE_DIR:
+ZIG_GLOBAL_CACHE_DIR=/opt/zig-cache zig build test -Dprofile=core --summary all
+ZIG_GLOBAL_CACHE_DIR=/opt/zig-cache zig build test -Dprofile=full --summary all
+```
 
-# Build CLI binaries (sluice-server, sluice-client, sluice-load, sluice-audit)
+## Packages (12 Composable Modules)
+
+| Package | Responsibility |
+| --- | --- |
+| `packages/core-io` | Cross-platform `Poller` (POSIX `poll` + Windows Winsock2 `WSAPoll`), `std.Io.net` TCP/UDP driver (`TCP_NODELAY`, `acceptIfReady`, `LISTEN_FDS` inherited socket adoption), pure-Zig zero-libc `TcpPump` and UDP `SluicePump`, batched sans-IO contract, fixed-capacity `TimerWheel`, deterministic `SimNet`, `PROXY` v2 binary parser, GSO coalescing planner, and QUIC-LB CID + `SO_REUSEPORT_ATTACH_BPF` steering (`/admin/io/offload`). |
+| `packages/tls` | Runtime-swappable atomic `HostTlsPolicy`/`CertBundle`, `RevocationList`, opaque external `Signer` hook (HSM/TPM/KMS), and `secureZero` key wiping. |
+| `packages/pki` | AWS-LC X.509 v3 Root CA -> Intermediate CA -> Server/Client Leaf builder (`BasicConstraints`, `KeyUsage`, `EKU`, `SAN`), BIO PEM export/import codec, SPKI & certificate SHA-256 pin verification (`verifySpkiPin`, `verifyCertPin`), reusable `LoopbackMtlsHarness`, and end-to-end mTLS 1.3 verification. |
+| `packages/http-wire` | Strict RFC 9112 HTTP/1.1 request/response parser (`parseHttp1Head`, `parseHttp1HeadSpans`, `parseHttp1ResponseHead`), outbound request encoder (`encodeHttp1Request`), sans-IO `ChunkedDecoder` and `SseDecoder`, streaming `multipart/form-data` iterator (`POST /upload`), Zig 0.17 `Smith` fuzz targets, unified `nghttp2`/`ngtcp2`/`nghttp3` C core bindings, and live UDP QUIC/HTTP/3 drivers. |
+| `packages/http-middleware` | Traversal-safe static path canonicalizer, `ETag`/`If-None-Match` + HTTP `Range` (`206`), `Accept-Encoding` (`zstd`/`br`/`gzip`), CORS, CSRF `Sec-Fetch-Site`, HSTS/`Alt-Svc` headers, constant-time HTTP request-body HMAC-SHA256 verifier (`verifyHmacSha256Header` with dual-key rotation), and fixed-capacity token-bucket rate limiter. |
+| `packages/http-server` | `comptime`-unrolled `Server` router (`:param`, `/*`, `pre_route` middleware hook, custom `/healthz` & `/readyz`), unified `StreamPump(ByteFilter)`, pure-Zig `HttpPump`, Memory-BIO `TlsPump` (TLS 1.3, ALPN `h2`, `wss://`, SSE, streaming `BodySource`, cert hot-swap), `serveHttpPump`/`serveTlsPump`/`serveHttp1`/`serveTls` runners (with `SIGTERM`/`SIGINT` drain and `>64 KiB` `external_read_buf`), watermark load shedding (`503`), 0-RTT mutation guard (`425`), Admin API, and mTLS `PeerCert` authorization. |
+| `packages/acme` | Sans-IO ACME v2 (RFC 8555) state machine (HTTP-01 / TLS-ALPN-01 / DNS-01), live `/.well-known/acme-challenge/:token` responder, ARI/lifetime renewal scheduling & `HostTlsPolicy` hot-swap (`/admin/acme/status`, `POST /admin/acme/renew`), and atomic write-temp + rename PEM persistence. |
+| `packages/client` | Hardened zero-heap outbound HTTP/1.1 & TLS 1.3 client (`requestHttp1`, `requestTls13`, `executeOnTransport`, `readResponseHead` with automatic `secureZero` wiping of outbound credential headers), `SsrfPolicy` (opt-in loopback/RFC 1918 while blocking `169.254.169.254`), Happy Eyeballs v2 (RFC 8305) interleaver, fixed-capacity connection pool, circuit breaker, SPKI pin verification, and mTLS config. |
+| `packages/telemetry` | Pure-Zig W3C `traceparent` codec, drop-on-full `SpanRing`, fixed-bucket `LatencyHistogram`, multi-threaded `AtomicLatencyHistogram`, Prometheus text exposition formatter with custom metric family grouping (`formatPrometheusWithMetrics`), and OTLP/HTTP JSON batch serializer. |
+| `packages/realtime` | RFC 6455 WebSocket `Sec-WebSocket-Accept` + bounded frame codec, multi-line SSE formatter (`formatSseEvent`, `formatSseComment`, `sse_response_headers`), and WHIP/WHEP (`POST /whip` -> `201 Created`) helpers. |
+| `packages/webrtc` | Sans-IO WebRTC session adapter on isolated per-worker UDP media ports (`--stun-max`, `--stun-port`), live RFC 8489 STUN Binding responder, and TURN REST HMAC-SHA1 ephemeral credentials (`GET /webrtc/turn-credentials`). |
+| `packages/cluster` | Multi-node coordination (`/admin/cluster/*`): single-leader ACME renewal leases, 3-slot STEK rotation ring with `secureZero`, and monotonic mTLS revocation delta sync (`/admin/cluster/revoke-sync/:version/:serial`). |
+
+## Binaries & Quick Start (Zig 0.17.1+)
+
+```bash
+# Test each opt-in transport profile
+zig build test -Dprofile=core --summary all
+zig build test -Dprofile=tls --summary all
+zig build test -Dprofile=h2 --summary all
+zig build test -Dprofile=full --summary all
+
+# Build all binaries (sluice-server, sluice-client, sluice-load, sluice-audit, sim-demo)
 zig build -Doptimize=ReleaseFast
 
-# Run the network simulator demo
+# Run direct-TLS 1.3 server (TlsPump, H1/H2, UDP QUIC/H3, UDP STUN, WS/SSE, WHIP/TURN, Multipart, ACME, Cluster, Offload, Static, Encoding, CORS/CSRF, RateLimit, PROXY v2, LISTEN_FDS, Admin/OTLP)
+./zig-out/bin/sluice-server --port 8443 --workers 8 --h3-max 10 --stun-max 100 --stun-port 10000 --static-dir ./public --cert-dir ./certs
+
+# Load test live TLS 1.3 HTTP/1.1, HTTP/2 (persistent keep-alive), and HTTP/3 (UDP QUIC v1)
+./zig-out/bin/sluice-load --host 127.0.0.1 --port 8443 --path /healthz --proto h1 --keep-alive -c 8 -n 2000 --insecure
+./zig-out/bin/sluice-load --host 127.0.0.1 --port 8443 --path /api/jobs/42 --proto h2 --keep-alive -c 8 -n 2000 --insecure
+./zig-out/bin/sluice-load --host 127.0.0.1 --port 8443 --path /healthz --proto h3 -c 1 -n 10 --insecure
+
+# Start a dedicated mTLS server (generates ./mtls/ca.pem, client.crt, client.key) and query it with sluice-client
+./zig-out/bin/sluice-server --port 8444 --mtls-dir ./mtls
+./zig-out/bin/sluice-client --host 127.0.0.1 --port 8444 --path /healthz -n 5 --allow-loopback --cacert ./mtls/ca.pem --cert ./mtls/client.crt --key ./mtls/client.key
+
+# Run ReleaseFast hot-path microbenchmarks & deterministic SimNet demo
+zig build bench -Doptimize=ReleaseFast
 zig build run
+
+# Cross-compile for ARM64 Linux and macOS
+zig build -Dtarget=aarch64-linux -Doptimize=ReleaseFast
+zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast
 ```
 
-## Packages
+### Quick Start: Reverse Proxy & Zig Library
 
-| Package | What it does |
-| --- | --- |
-| `sluice` | Umbrella module and top-level aliases |
-| `core-io` | TCP/UDP pumps, timers, `SimNet` simulator, `PROXY` v2 |
-| `http-wire` | HTTP/1.1 parser, multipart, HTTP/2 & HTTP/3 bindings |
-| `http-server` | Router, `StreamPump`, `HttpPump`, `TlsPump`, server runners |
-| `http-middleware` | Static files, compression, CORS, CSRF, rate limiting |
-| `tls` | Cert store, revocation, external signer hook |
-| `pki` | X.509 certificate generation, PEM codec, mTLS |
-| `acme` | ACME v2 certificate issuance and renewal |
-| `client` | Outbound HTTP/TCP/UDP client, pooling, SSRF guard |
-| `realtime` | WebSocket frames, SSE, WHIP/WHEP |
-| `webrtc` | STUN responder and TURN credentials |
-| `telemetry` | Trace context, histograms, Prometheus, OTLP |
-| `cluster` | ACME leases, session ticket rotation, revocation sync |
-
-## Reverse Proxy
+Run `sluice-server` directly in front of an upstream service (one-liner or declarative JSON config):
 
 ```bash
-# TLS 1.3 proxy in front of localhost:3000
+# Instant HTTPS reverse proxy in front of localhost:3000
 ./zig-out/bin/sluice-server --port 8443 --upstream 127.0.0.1:3000
 
-# Config file + ACME certs
+# Declarative host/path routing, ACME cert persistence, and systemd LISTEN_FDS
 ./zig-out/bin/sluice-server --config deploy/sluice.example.json --cert-dir /var/lib/sluice/certs
 ```
 
-`systemd` unit files are in [`deploy/`](deploy/).
-
-## License
-
-[MIT](LICENSE)
+Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project — see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, and [`deploy/`](deploy/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).
