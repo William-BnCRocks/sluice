@@ -47,8 +47,8 @@ pub fn isSsrfBlocked(ip: IpAddr) bool {
 
 /// Configurable SSRF guard that can explicitly opt into loopback (`127.0.0.0/8`,
 /// `::1`) or RFC 1918 private ranges for local daemon clients while always
-/// blocking cloud metadata (`169.254.0.0/16`), CGNAT, link-local, unspecified,
-/// and multicast addresses.
+/// blocking cloud metadata (`169.254.0.0/16`, `fd00:ec2::254`), CGNAT, link-local,
+/// site-local, unspecified, and multicast addresses.
 pub fn isSsrfBlockedWithPolicy(ip: IpAddr, policy: SsrfPolicy) bool {
     return switch (ip) {
         .v4 => |a| isIpv4Blocked(a, policy),
@@ -74,20 +74,73 @@ fn isIpv6Blocked(b: [16]u8, policy: SsrfPolicy) bool {
     if (first_15_zero and b[15] == 0) return true;
     if (first_15_zero and b[15] == 1) return !policy.allow_loopback;
 
-    // IPv4-mapped IPv6 (::ffff:0:0/96): delegate to IPv4 rules.
-    const is_v4_mapped = std.mem.allEqual(u8, b[0..10], 0) and b[10] == 0xFF and b[11] == 0xFF;
-    if (is_v4_mapped) {
+    // IPv4-compatible IPv6 (::/96, deprecated RFC 4291 §2.5.5.1): unwrap embedded IPv4.
+    if (std.mem.allEqual(u8, b[0..12], 0)) {
         return isIpv4Blocked(.{ b[12], b[13], b[14], b[15] }, policy);
     }
 
+    // IPv4-mapped IPv6 (::ffff:0:0/96): delegate to IPv4 rules.
+    if (std.mem.allEqual(u8, b[0..10], 0) and b[10] == 0xFF and b[11] == 0xFF) {
+        return isIpv4Blocked(.{ b[12], b[13], b[14], b[15] }, policy);
+    }
+
+    // SIIT IPv4-translated IPv6 (::ffff:0:0:0/96, RFC 2765): delegate to IPv4 rules.
+    if (std.mem.allEqual(u8, b[0..8], 0) and b[8] == 0xFF and b[9] == 0xFF and b[10] == 0 and b[11] == 0) {
+        return isIpv4Blocked(.{ b[12], b[13], b[14], b[15] }, policy);
+    }
+
+    // NAT64 well-known prefix (64:ff9b::/96, RFC 6052) and local-use prefix (64:ff9b:1::/48, RFC 8215).
+    if (b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xFF and b[3] == 0x9B) {
+        const is_wkp = std.mem.allEqual(u8, b[4..12], 0);
+        const is_local_nat64 = (b[4] == 0x00 and b[5] == 0x01);
+        if (is_wkp or is_local_nat64) {
+            return isIpv4Blocked(.{ b[12], b[13], b[14], b[15] }, policy);
+        }
+    }
+
+    // 6to4 (2002::/16, RFC 3056): embedded IPv4 is in bytes 2..6.
+    if (b[0] == 0x20 and b[1] == 0x02) {
+        return isIpv4Blocked(.{ b[2], b[3], b[4], b[5] }, policy);
+    }
+
+    // Teredo (2001:0000::/32, RFC 4380): client IPv4 is in bytes 12..16 XOR 0xff, server IPv4 in bytes 4..8.
+    if (b[0] == 0x20 and b[1] == 0x01 and b[2] == 0x00 and b[3] == 0x00) {
+        const client_v4 = [4]u8{ b[12] ^ 0xFF, b[13] ^ 0xFF, b[14] ^ 0xFF, b[15] ^ 0xFF };
+        const server_v4 = [4]u8{ b[4], b[5], b[6], b[7] };
+        if (isIpv4Blocked(client_v4, policy) or isIpv4Blocked(server_v4, policy)) return true;
+    }
+
+    // IPv6 cloud metadata address (fd00:ec2::254) is ALWAYS blocked, even when allow_rfc1918 is true.
+    const ec2_metadata_v6 = [16]u8{ 0xFD, 0x00, 0x0E, 0xC2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54 };
+    if (std.mem.eql(u8, &b, &ec2_metadata_v6)) return true;
+
     // Unique Local Address (fc00::/7).
     if ((b[0] & 0xFE) == 0xFC) return !policy.allow_rfc1918;
-    // Link-local (fe80::/10).
-    if (b[0] == 0xFE and (b[1] & 0xC0) == 0x80) return true;
+    // Link-local (fe80::/10) and deprecated site-local (fec0::/10).
+    if (b[0] == 0xFE and ((b[1] & 0xC0) == 0x80 or (b[1] & 0xC0) == 0xC0)) return true;
     // Multicast (ff00::/8).
     if (b[0] == 0xFF) return true;
 
     return false;
+}
+
+fn isIpv4LiteralStr(s: []const u8) bool {
+    var it = std.mem.splitScalar(u8, s, '.');
+    var count: usize = 0;
+    while (it.next()) |part| : (count += 1) {
+        if (count >= 4 or part.len == 0 or part.len > 3) return false;
+        _ = std.fmt.parseInt(u8, part, 10) catch return false;
+    }
+    return count == 4;
+}
+
+fn isIpLiteralStr(host: []const u8) bool {
+    const trimmed = if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']')
+        host[1 .. host.len - 1]
+    else
+        host;
+    if (std.mem.indexOfScalar(u8, trimmed, ':') != null) return true;
+    return isIpv4LiteralStr(trimmed);
 }
 
 /// Happy Eyeballs v2 (RFC 8305) interleaver: alternates IPv6 and IPv4 candidates
@@ -329,14 +382,16 @@ pub const ResponseHead = struct {
 };
 
 /// Encodes and sends `opts` over `transport`, wipes `wire_scratch` with `secureZero`
-/// immediately after write (redacting `Authorization`, `Cookie`, and signing headers),
-/// and reads the response head (`\r\n\r\n`) plus any initial body bytes already received.
+/// immediately after write (and on any encoding error), skips 1xx interim response
+/// heads (`100`..`199` except `101 Switching Protocols`), and returns the final
+/// response head plus any initial body bytes already received.
 pub fn readResponseHeadOnTransport(
     transport: Transport,
     opts: RequestOptions,
     wire_scratch: []u8,
     head_buf: []u8,
 ) !ResponseHead {
+    defer std.crypto.secureZero(u8, wire_scratch);
     const req_wire = try encodeHttp1Request(.{
         .method = opts.method,
         .path = opts.path,
@@ -345,29 +400,39 @@ pub fn readResponseHeadOnTransport(
         .body = opts.body,
         .keep_alive = opts.keep_alive,
     }, wire_scratch);
-    defer std.crypto.secureZero(u8, wire_scratch[0..req_wire.len]);
 
     try transport.writeAllFn(transport.ctx, req_wire);
+    std.crypto.secureZero(u8, wire_scratch[0..req_wire.len]);
 
     var total: usize = 0;
-    var iterations: u32 = 0;
-    const iterations_max: u32 = 4096;
-    while (iterations < iterations_max) : (iterations += 1) {
-        if (total >= head_buf.len) return error.HeadersTooLarge;
+    while (true) {
+        while (total > 0) {
+            const check_slice = head_buf[0..@min(total, http_wire.header_bytes_max)];
+            const parsed = parseHttp1ResponseHead(check_slice) catch |err| switch (err) {
+                error.Incomplete => break,
+                else => return err,
+            };
+            // Skip 1xx interim responses (100 Continue, 102 Processing, 103 Early Hints),
+            // except 101 Switching Protocols.
+            if (parsed.status >= 100 and parsed.status < 200 and parsed.status != 101) {
+                const rem = total - parsed.body_offset;
+                if (rem > 0) {
+                    std.mem.copyForwards(u8, head_buf[0..rem], head_buf[parsed.body_offset..total]);
+                }
+                total = rem;
+                continue;
+            }
+            return .{
+                .status = parsed.status,
+                .parsed = parsed,
+                .initial_body = head_buf[parsed.body_offset..total],
+            };
+        }
+
+        if (total >= head_buf.len or total >= http_wire.header_bytes_max) return error.HeadersTooLarge;
         const n = try transport.readFn(transport.ctx, head_buf[total..]);
         if (n == 0) break;
         total += n;
-
-        const check_slice = head_buf[0..@min(total, http_wire.header_bytes_max)];
-        const parsed = parseHttp1ResponseHead(check_slice) catch |err| switch (err) {
-            error.Incomplete => continue,
-            else => return err,
-        };
-        return .{
-            .status = parsed.status,
-            .parsed = parsed,
-            .initial_body = head_buf[parsed.body_offset..total],
-        };
     }
     return error.Incomplete;
 }
@@ -416,14 +481,11 @@ pub fn executeOnTransport(
             if (decoded_len > opts.max_body_bytes) return error.PayloadTooLarge;
         }
 
-        var iterations: u32 = 0;
-        while (!dec.isDone() and iterations < 4096) : (iterations += 1) {
+        while (!dec.isDone()) {
             const n = try transport.readFn(transport.ctx, &raw_chunk_scratch);
             if (n == 0) return error.Incomplete;
             var fed: usize = 0;
             while (fed < n and !dec.isDone()) {
-                const avail_out = resp_buf.len - (body_offset + decoded_len);
-                if (avail_out == 0) return error.PayloadTooLarge;
                 const res = try dec.feed(raw_chunk_scratch[fed..n], resp_buf[body_offset + decoded_len ..]);
                 if (res.consumed == 0 and res.written == 0) return error.PayloadTooLarge;
                 fed += res.consumed;
@@ -431,7 +493,6 @@ pub fn executeOnTransport(
                 if (decoded_len > opts.max_body_bytes) return error.PayloadTooLarge;
             }
         }
-        if (!dec.isDone()) return error.Incomplete;
         return .{
             .status = head.status,
             .parsed = head.parsed,
@@ -444,13 +505,11 @@ pub fn executeOnTransport(
             return error.PayloadTooLarge;
         }
         const target_total = body_offset + @as(usize, @intCast(cl));
-        var iterations: u32 = 0;
-        while (total < target_total and iterations < 4096) : (iterations += 1) {
+        while (total < target_total) {
             const n = try transport.readFn(transport.ctx, resp_buf[total..target_total]);
             if (n == 0) return error.Incomplete;
             total += n;
         }
-        if (total < target_total) return error.Incomplete;
         return .{
             .status = head.status,
             .parsed = head.parsed,
@@ -459,19 +518,20 @@ pub fn executeOnTransport(
     }
 
     // Read until EOF when neither Content-Length nor chunked is present.
-    var iterations: u32 = 0;
-    var saw_eof = false;
-    while (iterations < 4096) : (iterations += 1) {
-        if (total >= resp_buf.len) return error.PayloadTooLarge;
-        const n = try transport.readFn(transport.ctx, resp_buf[total..]);
-        if (n == 0) {
-            saw_eof = true;
-            break;
+    if (total - body_offset > opts.max_body_bytes) return error.PayloadTooLarge;
+    while (true) {
+        const body_len = total - body_offset;
+        if (body_len >= opts.max_body_bytes or total >= resp_buf.len) {
+            var probe: [1]u8 = undefined;
+            const n = try transport.readFn(transport.ctx, &probe);
+            if (n == 0) break;
+            return error.PayloadTooLarge;
         }
+        const max_rem = @min(resp_buf.len - total, @as(usize, opts.max_body_bytes) - body_len);
+        const n = try transport.readFn(transport.ctx, resp_buf[total .. total + max_rem]);
+        if (n == 0) break;
         total += n;
-        if (total - body_offset > opts.max_body_bytes) return error.PayloadTooLarge;
     }
-    if (!saw_eof) return error.Incomplete;
     return .{
         .status = head.status,
         .parsed = head.parsed,
@@ -541,14 +601,12 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
     fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
         var written: usize = 0;
-        var iterations: u32 = 0;
-        while (written < data.len and iterations < 4096) : (iterations += 1) {
+        while (written < data.len) {
             const rem = data.len - written;
             const n = c.SSL_write(self.ssl, data.ptr + written, @intCast(rem));
             if (n <= 0) return error.TlsWriteFailed;
             written += @intCast(n);
         }
-        if (written < data.len) return error.TlsWriteFailed;
     }
 
     fn read(ctx_raw: *anyopaque, buf: []u8) anyerror!usize {
@@ -616,10 +674,32 @@ pub fn requestTls13(
 
     const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
     defer c.SSL_free(ssl);
-    if (c.SSL_set_fd(ssl, stream.handle()) != 1) return error.SslSetFdFailed;
-    _ = c.SSL_set_tlsext_host_name(ssl, tls_opts.server_name.ptr);
-    if (tls_opts.verify_peer and c.SSL_set1_host(ssl, tls_opts.server_name.ptr) != 1) {
-        return error.SslSetHostFailed;
+    const fd_c: c_int = if (comptime builtin.os.tag == .windows)
+        @intCast(@intFromPtr(stream.handle()))
+    else
+        @intCast(stream.handle());
+    if (c.SSL_set_fd(ssl, fd_c) != 1) return error.SslSetFdFailed;
+
+    if (isIpLiteralStr(tls_opts.server_name)) {
+        if (tls_opts.verify_peer) {
+            var ip_z: [64:0]u8 = @splat(0);
+            const raw_ip = if (tls_opts.server_name.len >= 2 and tls_opts.server_name[0] == '[' and tls_opts.server_name[tls_opts.server_name.len - 1] == ']')
+                tls_opts.server_name[1 .. tls_opts.server_name.len - 1]
+            else
+                tls_opts.server_name[0..tls_opts.server_name.len];
+            if (raw_ip.len == 0 or raw_ip.len >= ip_z.len) return error.SslSetHostFailed;
+            @memcpy(ip_z[0..raw_ip.len], raw_ip);
+            ip_z[raw_ip.len] = 0;
+            const param = c.SSL_get0_param(ssl) orelse return error.SslSetHostFailed;
+            if (c.X509_VERIFY_PARAM_set1_ip_asc(param, &ip_z) != 1) {
+                return error.SslSetHostFailed;
+            }
+        }
+    } else {
+        _ = c.SSL_set_tlsext_host_name(ssl, tls_opts.server_name.ptr);
+        if (tls_opts.verify_peer and c.SSL_set1_host(ssl, tls_opts.server_name.ptr) != 1) {
+            return error.SslSetHostFailed;
+        }
     }
     if (c.SSL_connect(ssl) != 1) return error.TlsHandshakeFailed;
     defer _ = c.SSL_shutdown(ssl);
@@ -644,7 +724,7 @@ pub fn requestTls13(
     }, tls_opts.request, wire_scratch, resp_buf);
 }
 
-test "SSRF filter blocks private, metadata, and IPv4-mapped IPv6 addresses" {
+test "SSRF filter blocks private, metadata, IPv6 transition ranges, and fd00:ec2::254" {
     try std.testing.expect(isSsrfBlocked(.{ .v4 = .{ 127, 0, 0, 1 } }));
     try std.testing.expect(isSsrfBlocked(.{ .v4 = .{ 10, 0, 0, 5 } }));
     try std.testing.expect(isSsrfBlocked(.{ .v4 = .{ 169, 254, 169, 254 } }));
@@ -655,6 +735,12 @@ test "SSRF filter blocks private, metadata, and IPv4-mapped IPv6 addresses" {
 
     // IPv4-mapped IPv6 ::ffff:169.254.169.254 must be blocked.
     try std.testing.expect(isSsrfBlocked(.{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 169, 254, 169, 254 } }));
+    // NAT64 64:ff9b::169.254.169.254, SIIT ::ffff:0:169.254.169.254, 6to4 2002:a9fe:a9fe::1, Teredo, and site-local fec0::1 must be blocked.
+    try std.testing.expect(isSsrfBlocked(.{ .v6 = .{ 0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, 169, 254, 169, 254 } }));
+    try std.testing.expect(isSsrfBlocked(.{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 169, 254, 169, 254 } }));
+    try std.testing.expect(isSsrfBlocked(.{ .v6 = .{ 0x20, 0x02, 169, 254, 169, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } }));
+    try std.testing.expect(isSsrfBlocked(.{ .v6 = .{ 0x20, 0x01, 0x00, 0x00, 8, 8, 8, 8, 0, 0, 0, 0, 169 ^ 0xFF, 254 ^ 0xFF, 169 ^ 0xFF, 254 ^ 0xFF } }));
+    try std.testing.expect(isSsrfBlocked(.{ .v6 = .{ 0xFE, 0xC0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } }));
     // IPv6 loopback ::1 and ULA fd00::1 must be blocked.
     try std.testing.expect(isSsrfBlocked(.{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } }));
     try std.testing.expect(isSsrfBlocked(.{ .v6 = .{ 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } }));
@@ -715,9 +801,11 @@ test "SsrfPolicy allows opt-in loopback or RFC 1918 while keeping metadata block
     try std.testing.expect(!isSsrfBlockedWithPolicy(.{ .v4 = .{ 192, 168, 1, 1 } }, rfc1918_only));
     try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v4 = .{ 127, 0, 0, 1 } }, rfc1918_only));
     try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v4 = .{ 169, 254, 169, 254 } }, rfc1918_only));
+    // IPv6 cloud metadata fd00:ec2::254 remains blocked even when allow_rfc1918 is true!
+    try std.testing.expect(isSsrfBlockedWithPolicy(.{ .v6 = .{ 0xFD, 0x00, 0x0E, 0xC2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54 } }, rfc1918_only));
 }
 
-test "executeOnTransport decodes chunked responses and wipes credential wire_scratch with secureZero" {
+test "executeOnTransport skips 1xx interim responses, decodes chunked/exact-fit bodies, and wipes wire_scratch" {
     const MockTransport = struct {
         tx_captured: [512]u8 = @splat(0),
         tx_len: usize = 0,
@@ -733,7 +821,6 @@ test "executeOnTransport decodes chunked responses and wipes credential wire_scr
         fn read(ctx_raw: *anyopaque, buf: []u8) anyerror!usize {
             const self: *@This() = @ptrCast(@alignCast(ctx_raw));
             if (self.rx_off >= self.rx_data.len) return 0;
-            // Return 7 bytes at a time to exercise incremental head + chunked decoding.
             const n = @min(@min(buf.len, 7), self.rx_data.len - self.rx_off);
             @memcpy(buf[0..n], self.rx_data[self.rx_off .. self.rx_off + n]);
             self.rx_off += n;
@@ -742,7 +829,7 @@ test "executeOnTransport decodes chunked responses and wipes credential wire_scr
     };
 
     var mock = MockTransport{
-        .rx_data = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+        .rx_data = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
     };
     var wire_scratch: [512]u8 = @splat(0);
     var resp_buf: [512]u8 = undefined;
@@ -762,8 +849,19 @@ test "executeOnTransport decodes chunked responses and wipes credential wire_scr
     try std.testing.expectEqual(@as(u16, 200), resp.status);
     try std.testing.expectEqualStrings("hello world", resp.body);
     try std.testing.expect(std.mem.indexOf(u8, mock.tx_captured[0..mock.tx_len], "Bearer super-secret-token") != null);
-    // Verify wire_scratch was wiped with secureZero after writeAllFn!
-    try std.testing.expect(std.mem.allEqual(u8, wire_scratch[0..mock.tx_len], 0));
+    try std.testing.expect(std.mem.allEqual(u8, &wire_scratch, 0));
+
+    // Close-delimited body exceeding max_body_bytes in the initial read must fail with PayloadTooLarge.
+    var mock_oversized = MockTransport{
+        .rx_data = "HTTP/1.1 200 OK\r\n\r\n0123456789abcdef",
+    };
+    try std.testing.expectError(error.PayloadTooLarge, executeOnTransport(.{
+        .ctx = &mock_oversized,
+        .writeAllFn = MockTransport.writeAll,
+        .readFn = MockTransport.read,
+    }, .{
+        .max_body_bytes = 5,
+    }, &wire_scratch, &resp_buf));
 }
 
 test "requestHttp1 enforces SsrfPolicy before connect and completes live loopback exchange" {
