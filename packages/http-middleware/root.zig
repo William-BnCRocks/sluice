@@ -6,6 +6,7 @@
 //! - CSRF Sec-Fetch-Site guard
 //! - Security headers (HSTS, Alt-Svc, nosniff, Referrer-Policy)
 //! - Fixed-capacity per-key token-bucket rate limiter
+//! - Constant-time HMAC-SHA256 webhook signature verifier with secret rotation
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -511,4 +512,160 @@ test "compressGzip produces valid RFC 1952 gzip payload that round-trips" {
     var plain_buf: [1024]u8 = undefined;
     const n = try decomp.reader.readSliceShort(&plain_buf);
     try std.testing.expectEqualStrings(payload, plain_buf[0..n]);
+}
+
+pub const webhook_signature_hex_len: usize = 2 * std.crypto.auth.hmac.sha2.HmacSha256.mac_length;
+pub const webhook_signature_prefix = "sha256=";
+
+pub const WebhookSignatureError = error{
+    EmptySecret,
+    MissingSignature,
+    MalformedSignature,
+    SignatureMismatch,
+};
+
+/// Constant-time HMAC-SHA256 webhook signature verifier (GitHub `X-Hub-Signature-256`
+/// style `sha256=<64-hex>` or raw 64-hex, case-insensitive) with optional secondary
+/// secret for zero-downtime rotation. Both secrets are always evaluated and hex is
+/// decoded branch-free, so timing reveals neither which secret matched nor where a
+/// malformed digit sits.
+pub const HmacSha256Verifier = struct {
+    const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+    pub const mac_length = HmacSha256.mac_length;
+
+    primary_secret: []const u8,
+    secondary_secret: ?[]const u8 = null,
+
+    pub fn verify(self: *const HmacSha256Verifier, signature_header: ?[]const u8, payload: []const u8) WebhookSignatureError!void {
+        if (self.primary_secret.len == 0) return error.EmptySecret;
+        if (self.secondary_secret) |s| {
+            if (s.len == 0) return error.EmptySecret;
+        }
+        const raw = signature_header orelse return error.MissingSignature;
+        const hex = stripSignaturePrefix(std.mem.trim(u8, raw, " \t"));
+        if (hex.len == 0) return error.MissingSignature;
+        // Length is public (fixed by the algorithm), so it may short-circuit.
+        if (hex.len != webhook_signature_hex_len) return error.MalformedSignature;
+
+        var provided: [mac_length]u8 = undefined;
+        const hex_ok = decodeHexConstantTime(hex[0..webhook_signature_hex_len], &provided);
+
+        var expected: [mac_length]u8 = undefined;
+        HmacSha256.create(&expected, payload, self.primary_secret);
+        var matched: u8 = @intFromBool(std.crypto.timing_safe.eql([mac_length]u8, expected, provided));
+
+        // Always compute a second MAC so rotation does not add a timing signal.
+        const secondary = self.secondary_secret orelse self.primary_secret;
+        HmacSha256.create(&expected, payload, secondary);
+        const secondary_match: u8 = @intFromBool(std.crypto.timing_safe.eql([mac_length]u8, expected, provided));
+        if (self.secondary_secret != null) matched |= secondary_match;
+
+        std.crypto.secureZero(u8, &expected);
+        if (hex_ok == 0) return error.MalformedSignature;
+        if (matched == 0) return error.SignatureMismatch;
+    }
+
+    /// Writes the lowercase `sha256=<hex>` signature for `payload` into `out`.
+    pub fn sign(secret: []const u8, payload: []const u8, out: *[webhook_signature_prefix.len + webhook_signature_hex_len]u8) []const u8 {
+        var mac: [mac_length]u8 = undefined;
+        HmacSha256.create(&mac, payload, secret);
+        defer std.crypto.secureZero(u8, &mac);
+        @memcpy(out[0..webhook_signature_prefix.len], webhook_signature_prefix);
+        const hex = std.fmt.bytesToHex(mac, .lower);
+        @memcpy(out[webhook_signature_prefix.len..], &hex);
+        return out;
+    }
+};
+
+/// Verifies a webhook `signature_header` against `payload` with a single secret.
+pub fn verifyWebhookSignature(secret: []const u8, signature_header: ?[]const u8, payload: []const u8) WebhookSignatureError!void {
+    const verifier = HmacSha256Verifier{ .primary_secret = secret };
+    return verifier.verify(signature_header, payload);
+}
+
+fn stripSignaturePrefix(value: []const u8) []const u8 {
+    const prefix = webhook_signature_prefix;
+    if (value.len >= prefix.len and std.ascii.eqlIgnoreCase(value[0..prefix.len], prefix)) {
+        return value[prefix.len..];
+    }
+    return value;
+}
+
+/// Branch-free hex decode: returns 1 when every digit is valid, else 0.
+fn decodeHexConstantTime(hex: *const [webhook_signature_hex_len]u8, out: *[HmacSha256Verifier.mac_length]u8) u8 {
+    var valid: u8 = 1;
+    for (out, 0..) |*byte, i| {
+        const hi = hexNibbleConstantTime(hex[2 * i]);
+        const lo = hexNibbleConstantTime(hex[2 * i + 1]);
+        valid &= hi.valid & lo.valid;
+        byte.* = (hi.value << 4) | lo.value;
+    }
+    return valid;
+}
+
+const Nibble = struct { value: u8, valid: u8 };
+
+fn hexNibbleConstantTime(ch: u8) Nibble {
+    const digit: u8 = ch -% '0';
+    const alpha: u8 = (ch | 0x20) -% 'a';
+    // 1 when x < n, computed via the borrow bit of a widened subtraction.
+    const is_digit: u8 = @truncate((@as(u16, digit) -% 10) >> 15);
+    const is_alpha: u8 = @truncate((@as(u16, alpha) -% 6) >> 15);
+    const digit_mask: u8 = 0 -% is_digit;
+    const alpha_mask: u8 = 0 -% is_alpha;
+    return .{
+        .value = ((digit & digit_mask) | ((alpha +% 10) & alpha_mask)) & 0x0F,
+        .valid = is_digit | is_alpha,
+    };
+}
+
+test "HmacSha256Verifier accepts GitHub-style and raw hex signatures with rotation" {
+    // GitHub documentation vector: secret "It's a Secret to Everybody", payload "Hello, World!".
+    const secret = "It's a Secret to Everybody";
+    const payload = "Hello, World!";
+    const expected_hex = "757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+
+    try verifyWebhookSignature(secret, "sha256=" ++ expected_hex, payload);
+    try verifyWebhookSignature(secret, expected_hex, payload);
+    var upper: [expected_hex.len]u8 = undefined;
+    _ = std.ascii.upperString(&upper, expected_hex);
+    try verifyWebhookSignature(secret, "SHA256=" ++ upper, payload);
+
+    var sig_buf: [webhook_signature_prefix.len + webhook_signature_hex_len]u8 = undefined;
+    try std.testing.expectEqualStrings("sha256=" ++ expected_hex, HmacSha256Verifier.sign(secret, payload, &sig_buf));
+
+    // Rotation: a signature from either secret verifies; a third secret does not.
+    const rotating = HmacSha256Verifier{ .primary_secret = "new-secret", .secondary_secret = secret };
+    try rotating.verify("sha256=" ++ expected_hex, payload);
+    const new_sig = HmacSha256Verifier.sign("new-secret", payload, &sig_buf);
+    try rotating.verify(new_sig, payload);
+    const stale = HmacSha256Verifier{ .primary_secret = "new-secret" };
+    try std.testing.expectError(error.SignatureMismatch, stale.verify("sha256=" ++ expected_hex, payload));
+}
+
+test "HmacSha256Verifier rejects tampered, malformed, short, and missing signatures" {
+    const secret = "It's a Secret to Everybody";
+    const good = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+
+    try std.testing.expectError(error.SignatureMismatch, verifyWebhookSignature(secret, good, "Hello, World?"));
+    try std.testing.expectError(error.SignatureMismatch, verifyWebhookSignature(secret, "sha256=857107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17", "Hello, World!"));
+    try std.testing.expectError(error.MalformedSignature, verifyWebhookSignature(secret, "sha256=g57107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17", "Hello, World!"));
+    try std.testing.expectError(error.MalformedSignature, verifyWebhookSignature(secret, "sha256=757107ea", "Hello, World!"));
+    try std.testing.expectError(error.MalformedSignature, verifyWebhookSignature(secret, good ++ "00", "Hello, World!"));
+    try std.testing.expectError(error.MalformedSignature, verifyWebhookSignature(secret, "sha1=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17", "Hello, World!"));
+    try std.testing.expectError(error.MissingSignature, verifyWebhookSignature(secret, null, "Hello, World!"));
+    try std.testing.expectError(error.MissingSignature, verifyWebhookSignature(secret, "sha256=", "Hello, World!"));
+    try std.testing.expectError(error.EmptySecret, verifyWebhookSignature("", good, "Hello, World!"));
+
+    // Every byte value decodes consistently with std.fmt.charToDigit.
+    for (0..256) |c| {
+        const ch: u8 = @intCast(c);
+        const n = hexNibbleConstantTime(ch);
+        if (std.fmt.charToDigit(ch, 16)) |d| {
+            try std.testing.expectEqual(@as(u8, 1), n.valid);
+            try std.testing.expectEqual(d, n.value);
+        } else |_| {
+            try std.testing.expectEqual(@as(u8, 0), n.valid);
+        }
+    }
 }

@@ -67,6 +67,27 @@ pub fn setNonBlocking(sock: SocketHandle) bool {
     return std.posix.errno(set_rc) == .SUCCESS;
 }
 
+/// Clears non-blocking mode so blocking `std.Io` reads/writes (with
+/// `SO_RCVTIMEO` / `SO_SNDTIMEO`) can be used on the socket.
+pub fn setBlocking(sock: SocketHandle) bool {
+    if (!isValid(sock)) return false;
+    if (comptime is_windows) {
+        var mode: u32 = 0;
+        return ws2.ioctlsocket(sock, win_fionbio, &mode) == 0;
+    }
+    const flags_rc = std.posix.system.fcntl(sock, std.posix.F.GETFL, @as(usize, 0));
+    if (std.posix.errno(flags_rc) != .SUCCESS) return false;
+    const OInt = @typeInfo(std.posix.O).@"struct".backing_integer.?;
+    const raw_flags: usize = if (@typeInfo(@TypeOf(flags_rc)).int.signedness == .signed)
+        @intCast(flags_rc)
+    else
+        flags_rc;
+    var o_flags: std.posix.O = @bitCast(@as(OInt, @truncate(raw_flags)));
+    o_flags.NONBLOCK = false;
+    const set_rc = std.posix.system.fcntl(sock, std.posix.F.SETFL, @as(usize, @as(OInt, @bitCast(o_flags))));
+    return std.posix.errno(set_rc) == .SUCCESS;
+}
+
 pub const AcceptOutcome = union(enum) {
     accepted: SocketHandle,
     would_block,

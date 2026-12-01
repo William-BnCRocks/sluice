@@ -59,6 +59,29 @@ pub const HostTlsPolicy = tls.HostTlsPolicy;
 pub const CircuitBreaker = client.CircuitBreaker;
 pub const ConnectionPool = client.ConnectionPool;
 
+// Outbound HTTP/1.1 wire codec, webhook signatures, and the bounded HTTP client.
+pub const Header = http_wire.Header;
+pub const OutboundRequest = http_wire.OutboundRequest;
+pub const encodeRequest = http_wire.encodeRequest;
+pub const encodeRequestHead = http_wire.encodeRequestHead;
+pub const ParsedResponse = http_wire.ParsedResponse;
+pub const parseResponseHead = http_wire.parseResponseHead;
+pub const ChunkedDecoder = http_wire.ChunkedDecoder;
+pub const HmacSha256Verifier = http_middleware.HmacSha256Verifier;
+pub const verifyWebhookSignature = http_middleware.verifyWebhookSignature;
+pub const WebhookSignatureError = http_middleware.WebhookSignatureError;
+pub const SsrfPolicy = client.SsrfPolicy;
+pub const isSsrfBlocked = client.isSsrfBlocked;
+pub const HttpClient = client.HttpClient;
+pub const HttpClientConfig = client.HttpClientConfig;
+pub const HttpClientError = client.HttpClientError;
+pub const ClientBuffers = client.ClientBuffers;
+pub const ClientRequest = client.ClientRequest;
+pub const ClientResponse = client.ClientResponse;
+pub const TlsTrust = client.TlsTrust;
+pub const Url = client.Url;
+pub const parseUrl = client.parseUrl;
+
 test "sluice umbrella re-exports compile and compose cleanly" {
     const App = Server(.{
         .routes = &.{
@@ -80,4 +103,32 @@ test "sluice umbrella re-exports compile and compose cleanly" {
     const resp = app.dispatchRaw(raw, null, 0);
     try std.testing.expectEqual(@as(u16, 200), resp.status);
     try std.testing.expectEqualStrings("sluice", resp.body.slice);
+}
+
+test "sluice umbrella re-exports the outbound HTTP codec, webhook verifier, and client policy" {
+    var out: [256]u8 = undefined;
+    const wire = try encodeRequest(&.{ .method = .POST, .target = "/hook", .host = "example.test", .body = "{}" }, &out);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "Content-Length: 2\r\n") != null);
+
+    const raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+    const head: ParsedResponse = try parseResponseHead(raw);
+    try std.testing.expect(head.chunked);
+    var body: [16]u8 = undefined;
+    var dec = ChunkedDecoder.init(body.len);
+    const step = try dec.feed(raw[head.body_offset..], &body);
+    try std.testing.expect(step.done);
+    try std.testing.expectEqualStrings("ok", body[0..step.produced]);
+
+    var sig: [71]u8 = undefined;
+    const signature = HmacSha256Verifier.sign("s3cret", "payload", &sig);
+    try verifyWebhookSignature("s3cret", signature, "payload");
+    try std.testing.expectError(error.SignatureMismatch, verifyWebhookSignature("other", signature, "payload"));
+
+    const policy = SsrfPolicy{};
+    try std.testing.expect(policy.isBlocked(.{ .v4 = .{ 169, 254, 169, 254 } }));
+    try std.testing.expect(isSsrfBlocked(.{ .v4 = .{ 10, 0, 0, 1 } }));
+    const url = try parseUrl("https://example.test:8443/v1");
+    try std.testing.expectEqual(@as(u16, 8443), url.port);
+    _ = HttpClient;
+    _ = ClientBuffers;
 }

@@ -25,7 +25,16 @@ pub const ServeConfig = struct {
     max_body_bytes: u32 = 48 * 1024,
     read_timeout_ms: u32 = 5_000,
     write_timeout_ms: u32 = 15_000,
+    /// Optional graceful-stop signal for `serveHttp1Listener`. When set, the
+    /// listener is polled in `stop_poll_ms` slices instead of blocking in
+    /// `accept`, and the server returns once the flag reads `true`.
+    stop_flag: ?*const std.atomic.Value(bool) = null,
+    /// Budget for finishing the in-flight request (and connections already
+    /// queued in the kernel backlog) after `stop_flag` flips.
+    drain_timeout_ms: u32 = 5_000,
 };
+
+const stop_poll_ms: i32 = 50;
 
 pub const TlsServeConfig = struct {
     serve: ServeConfig = .{ .bind_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 8443 } },
@@ -233,6 +242,8 @@ pub fn serveHttp1(
 
 /// Runs the HTTP/1.1 accept/dispatch loop on an already-bound `TcpListener`.
 /// Applies socket read/write timeouts and `secureZero` wipes scratch + request buffers after each request.
+/// With `cfg.stop_flag` set, returns cleanly once the flag is `true`, after
+/// draining the in-flight request within `cfg.drain_timeout_ms`.
 pub fn serveHttp1Listener(
     io: std.Io,
     comptime AppType: type,
@@ -252,6 +263,10 @@ pub fn serveHttp1Listener(
     const read_slice = read_buf[0..@min(read_buf.len, cfg.read_buf_bytes)];
     const write_slice = write_buf[0..@min(write_buf.len, cfg.write_buf_bytes)];
     const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.scratch_buf_bytes)];
+
+    if (cfg.stop_flag) |stop_flag| {
+        return serveHttp1UntilStopped(io, AppType, app, app_ctx, listener, cfg, stop_flag, read_slice, write_slice, scratch_slice);
+    }
 
     var handled: u32 = 0;
     while (cfg.max_requests == 0 or handled < cfg.max_requests) : (handled += 1) {
@@ -275,6 +290,181 @@ pub fn serveHttp1Listener(
             .payload_too_large => .{ .status = 413, .body = .{ .slice = "payload too large" } },
             .bad_request => .{ .status = 400, .body = .{ .slice = "bad request" } },
             .ok => |req_bytes| app.dispatchRawWithContext(req_bytes, null, now_ns, app_ctx, scratch_slice),
+        };
+
+        const wire = formatHttp1Response(&resp, write_slice) catch
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
+        stream.writeAll(io, wire) catch {};
+    }
+}
+
+fn monotonicNs(io: std.Io) i64 {
+    const ns = std.Io.Clock.awake.now(io).nanoseconds;
+    return @intCast(@max(0, @min(ns, std.math.maxInt(i64))));
+}
+
+/// Shared stop/drain bookkeeping for the `stop_flag` serving mode.
+const StopState = struct {
+    flag: *const std.atomic.Value(bool),
+    drain_timeout_ns: i64,
+    drain_deadline_ns: ?i64 = null,
+
+    /// Latches the drain deadline the first time the flag is observed `true`.
+    fn observe(self: *StopState, now_ns: i64) void {
+        if (self.drain_deadline_ns == null and self.flag.load(.acquire)) {
+            self.drain_deadline_ns = now_ns + self.drain_timeout_ns;
+        }
+    }
+
+    fn expired(self: *const StopState, now_ns: i64) bool {
+        const deadline = self.drain_deadline_ns orelse return false;
+        return now_ns >= deadline;
+    }
+};
+
+fn waitReadable(sock: core_io.poller.SocketHandle, timeout_ms: i32) bool {
+    var p: core_io.poller.Poller(1) = .{};
+    if (!p.add(sock, 0, true, false)) return false;
+    if (p.wait(timeout_ms) == 0) return false;
+    const e = p.entry(0);
+    return e.readable or e.err;
+}
+
+const StoppableReadOutcome = union(enum) {
+    ok: []const u8,
+    payload_too_large,
+    bad_request,
+    drain_expired,
+};
+
+/// Like `readHttp1Request`, but waits for data in `stop_poll_ms` slices so a
+/// stop request bounds the remaining read time to `drain_timeout_ms`.
+fn readHttp1RequestStoppable(
+    io: std.Io,
+    stream: *const core_io.os_driver.TcpStream,
+    read_buf: []u8,
+    max_body_bytes: u32,
+    read_timeout_ms: u32,
+    stop: *StopState,
+) StoppableReadOutcome {
+    assert(read_buf.len >= http_wire.header_bytes_max);
+
+    const read_timeout_ns: i64 = @as(i64, @max(1, read_timeout_ms)) * std.time.ns_per_ms;
+    var last_progress_ns = monotonicNs(io);
+    var total: usize = 0;
+    var expected_total: ?usize = null;
+
+    var iterations: u32 = 0;
+    const iterations_max: u32 = 1 << 20;
+    while (iterations < iterations_max) : (iterations += 1) {
+        if (total >= read_buf.len) break;
+
+        const now_ns = monotonicNs(io);
+        stop.observe(now_ns);
+        if (stop.expired(now_ns)) return .drain_expired;
+        if (now_ns - last_progress_ns >= read_timeout_ns) return .bad_request;
+        if (!waitReadable(stream.handle(), stop_poll_ms)) continue;
+
+        const n = stream.read(io, read_buf[total..]) catch return .bad_request;
+        if (n == 0) break;
+        total += n;
+        last_progress_ns = monotonicNs(io);
+
+        if (expected_total == null) {
+            const head_slice = read_buf[0..@min(total, http_wire.header_bytes_max)];
+            const parsed = http_wire.parseHttp1Head(head_slice) catch |err| switch (err) {
+                error.Incomplete => continue,
+                else => return .{ .ok = read_buf[0..total] },
+            };
+            const cl = parsed.content_length orelse 0;
+            if (cl > max_body_bytes or @as(u64, parsed.body_offset) + cl > read_buf.len) {
+                return .payload_too_large;
+            }
+            expected_total = @as(usize, parsed.body_offset) + @as(usize, @intCast(cl));
+        }
+
+        if (expected_total) |exp| {
+            if (total >= exp) break;
+        }
+    }
+
+    if (total == 0) return .bad_request;
+    return .{ .ok = read_buf[0..total] };
+}
+
+/// `stop_flag` mode of `serveHttp1Listener`: polls the listener, accepts
+/// without blocking, and once the flag flips finishes the in-flight request
+/// plus any already-queued connections within `drain_timeout_ms`.
+fn serveHttp1UntilStopped(
+    io: std.Io,
+    comptime AppType: type,
+    app: *AppType,
+    app_ctx: ?*anyopaque,
+    listener: *core_io.os_driver.TcpListener,
+    cfg: ServeConfig,
+    stop_flag: *const std.atomic.Value(bool),
+    read_slice: []u8,
+    write_slice: []u8,
+    scratch_slice: []u8,
+) !void {
+    const poller = core_io.poller;
+    const listen_sock = listener.handle();
+    // `acceptNonBlocking` switches the listener to non-blocking; restore it so
+    // callers can keep using blocking `accept` on the same listener afterwards.
+    defer _ = poller.setBlocking(listen_sock);
+
+    var stop = StopState{
+        .flag = stop_flag,
+        .drain_timeout_ns = @as(i64, cfg.drain_timeout_ms) * std.time.ns_per_ms,
+    };
+
+    var handled: u32 = 0;
+    while (cfg.max_requests == 0 or handled < cfg.max_requests) {
+        if (app.draining.load(.acquire)) break;
+        const now_ns = monotonicNs(io);
+        stop.observe(now_ns);
+        if (stop.expired(now_ns)) break;
+
+        // While draining, only pick up connections that are already queued.
+        const stopping = stop.drain_deadline_ns != null;
+        if (!waitReadable(listen_sock, if (stopping) 0 else stop_poll_ms)) {
+            if (stopping) break;
+            continue;
+        }
+
+        const sock = switch (poller.acceptNonBlocking(listen_sock)) {
+            .accepted => |accepted| accepted,
+            .would_block => continue,
+            .err => return error.AcceptFailed,
+        };
+        if (!poller.setBlocking(sock)) {
+            poller.closeSocket(sock);
+            continue;
+        }
+        var stream = core_io.os_driver.TcpStream{
+            .stream = .{ .socket = .{
+                .handle = sock,
+                .address = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } },
+            } },
+            .peer_addr = .{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = 0 },
+        };
+        defer stream.close(io);
+        stream.setTimeouts(cfg.read_timeout_ms, cfg.write_timeout_ms);
+        handled += 1;
+
+        defer {
+            std.crypto.secureZero(u8, scratch_slice);
+            std.crypto.secureZero(u8, read_slice);
+        }
+
+        const outcome = readHttp1RequestStoppable(io, &stream, read_slice, cfg.max_body_bytes, cfg.read_timeout_ms, &stop);
+        const dispatch_ns: i64 = monotonicNs(io);
+
+        const resp: http_server.Response = switch (outcome) {
+            .payload_too_large => .{ .status = 413, .body = .{ .slice = "payload too large" } },
+            .bad_request => .{ .status = 400, .body = .{ .slice = "bad request" } },
+            .drain_expired => .{ .status = 503, .body = .{ .slice = "shutting down" }, .retry_after_sec = 1 },
+            .ok => |req_bytes| app.dispatchRawWithContext(req_bytes, null, dispatch_ns, app_ctx, scratch_slice),
         };
 
         const wire = formatHttp1Response(&resp, write_slice) catch
@@ -623,6 +813,162 @@ test "serveHttp1Listener handles live TCP loopback with app_ctx, scratch, CSP, a
         const n = try cli.read(io, &buf);
         try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "413 Payload Too Large") != null);
     }
+}
+
+const StopTestArgs = struct {
+    io: std.Io,
+    listener: *core_io.os_driver.TcpListener,
+    stop: *const std.atomic.Value(bool),
+    drain_timeout_ms: u32,
+    done: *std.atomic.Value(bool),
+};
+
+const StopTestApp = http_server.Server(.{
+    .routes = &.{
+        .{
+            .method = .GET,
+            .path = "/ping",
+            .handler = struct {
+                fn handle(_: *const http_server.RequestContext) http_server.Response {
+                    return .{ .status = 200, .body = .{ .slice = "pong" } };
+                }
+            }.handle,
+        },
+    },
+});
+
+fn runStoppableServer(args: StopTestArgs) void {
+    var app: StopTestApp = .{};
+    serveHttp1Listener(args.io, StopTestApp, &app, null, args.listener, .{
+        .stop_flag = args.stop,
+        .drain_timeout_ms = args.drain_timeout_ms,
+        .read_timeout_ms = 3_000,
+    }) catch {};
+    args.done.store(true, .release);
+}
+
+fn sleepMs(io: std.Io, ms: i64) void {
+    io.sleep(.fromMilliseconds(ms), .awake) catch {};
+}
+
+fn readAllResponse(io: std.Io, cli: *core_io.os_driver.TcpStream, buf: []u8) []const u8 {
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = cli.read(io, buf[got..]) catch break;
+        if (n == 0) break;
+        got += n;
+    }
+    return buf[0..got];
+}
+
+test "serveHttp1Listener stop_flag drains the in-flight request and exits cleanly" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+
+    var stop = std.atomic.Value(bool).init(false);
+    var done = std.atomic.Value(bool).init(false);
+    const srv = try std.Thread.spawn(.{}, runStoppableServer, .{StopTestArgs{
+        .io = io,
+        .listener = &listener,
+        .stop = &stop,
+        .drain_timeout_ms = 2_000,
+        .done = &done,
+    }});
+    var joined = false;
+    defer if (!joined) {
+        stop.store(true, .release);
+        srv.join();
+    };
+
+    // A normal request is served while running.
+    {
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli.close(io);
+        cli.setTimeouts(3_000, 3_000);
+        try cli.writeAll(io, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var buf: [512]u8 = undefined;
+        const wire = readAllResponse(io, &cli, &buf);
+        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\npong"));
+    }
+
+    // In-flight request: half the head is sent, then stop flips, then the rest arrives.
+    {
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli.close(io);
+        cli.setTimeouts(3_000, 3_000);
+        try cli.writeAll(io, "GET /ping HTTP/1.1\r\n");
+        sleepMs(io, 150);
+        stop.store(true, .release);
+        sleepMs(io, 100);
+        try std.testing.expect(!done.load(.acquire));
+        try cli.writeAll(io, "Host: localhost\r\n\r\n");
+        var buf: [512]u8 = undefined;
+        const wire = readAllResponse(io, &cli, &buf);
+        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\npong"));
+    }
+
+    const stop_seen_ns = monotonicNs(io);
+    srv.join();
+    joined = true;
+    try std.testing.expect(done.load(.acquire));
+    try std.testing.expect(monotonicNs(io) - stop_seen_ns < 1_000 * std.time.ns_per_ms);
+
+    // The listener is handed back in blocking mode: the classic path still serves.
+    var app: StopTestApp = .{};
+    const Args = struct { io: std.Io, app: *StopTestApp, listener: *core_io.os_driver.TcpListener };
+    const again = try std.Thread.spawn(.{}, struct {
+        fn run(a: Args) void {
+            serveHttp1Listener(a.io, StopTestApp, a.app, null, a.listener, .{ .max_requests = 1 }) catch {};
+        }
+    }.run, .{Args{ .io = io, .app = &app, .listener = &listener }});
+    defer again.join();
+    var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer cli.close(io);
+    cli.setTimeouts(3_000, 3_000);
+    try cli.writeAll(io, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var buf: [512]u8 = undefined;
+    try std.testing.expect(std.mem.endsWith(u8, readAllResponse(io, &cli, &buf), "\r\n\r\nok"));
+}
+
+test "serveHttp1Listener stop_flag bounds a stalled in-flight request by drain_timeout_ms" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+
+    var stop = std.atomic.Value(bool).init(false);
+    var done = std.atomic.Value(bool).init(false);
+    const srv = try std.Thread.spawn(.{}, runStoppableServer, .{StopTestArgs{
+        .io = io,
+        .listener = &listener,
+        .stop = &stop,
+        .drain_timeout_ms = 200,
+        .done = &done,
+    }});
+
+    var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer cli.close(io);
+    cli.setTimeouts(3_000, 3_000);
+    try cli.writeAll(io, "GET /ping HTTP/1.1\r\nHost: local");
+    sleepMs(io, 150);
+
+    const stop_ns = monotonicNs(io);
+    stop.store(true, .release);
+    var buf: [512]u8 = undefined;
+    const wire = readAllResponse(io, &cli, &buf);
+    srv.join();
+    const elapsed_ns = monotonicNs(io) - stop_ns;
+
+    try std.testing.expect(done.load(.acquire));
+    try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 503 Service Unavailable\r\n"));
+    try std.testing.expect(elapsed_ns >= 150 * std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ns < 1_500 * std.time.ns_per_ms);
 }
 
 test "serveTlsListener serves TLS 1.3 sandboxedHtml, rejects TLS 1.2 downgrade, and enforces 413" {

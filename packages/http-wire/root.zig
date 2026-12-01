@@ -4,6 +4,8 @@
 const std = @import("std");
 pub const c_cores = @import("c_cores.zig");
 pub const multipart = @import("multipart.zig");
+pub const outbound = @import("outbound.zig");
+pub const chunked = @import("chunked.zig");
 const assert = std.debug.assert;
 
 pub const headers_max: u32 = 64;
@@ -62,6 +64,17 @@ pub const ParsedRequest = struct {
         return null;
     }
 };
+
+// Outbound (client-side) HTTP/1.1 codec: request encoder, response head parser, chunked decoder.
+pub const OutboundRequest = outbound.OutboundRequest;
+pub const EncodeError = outbound.EncodeError;
+pub const encodeRequest = outbound.encodeRequest;
+pub const encodeRequestHead = outbound.encodeRequestHead;
+pub const ParsedResponse = outbound.ParsedResponse;
+pub const ResponseParseError = outbound.ResponseParseError;
+pub const parseResponseHead = outbound.parseResponseHead;
+pub const ChunkedDecoder = chunked.ChunkedDecoder;
+pub const ChunkedError = chunked.ChunkedError;
 
 pub const ParseError = error{
     Incomplete,
@@ -185,6 +198,8 @@ pub const quic_h3 = @import("quic_h3.zig");
 test {
     _ = c_cores;
     _ = multipart;
+    _ = outbound;
+    _ = chunked;
     _ = h2_driver;
     _ = quic_h3;
 }

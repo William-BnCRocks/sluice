@@ -4,10 +4,23 @@
 //! - Fixed-capacity per-host connection pool
 //! - Circuit breaker state machine
 //! - mTLS client certificate bundle attachment
+//! - `SsrfPolicy` (opt-in `allow_loopback` / `allow_rfc1918`; metadata always blocked)
+//! - Bounded zero-allocation `HttpClient` for `http://` and pure-Zig TLS `https://`
 
 const std = @import("std");
 const assert = std.debug.assert;
 const tls = @import("tls");
+pub const http_client = @import("http_client.zig");
+pub const HttpClient = http_client.HttpClient;
+pub const HttpClientConfig = http_client.HttpClientConfig;
+pub const HttpClientError = http_client.HttpClientError;
+pub const ClientBuffers = http_client.ClientBuffers;
+pub const ClientRequest = http_client.Request;
+pub const ClientResponse = http_client.Response;
+pub const TlsTrust = http_client.TlsTrust;
+pub const Url = http_client.Url;
+pub const UrlScheme = http_client.Scheme;
+pub const parseUrl = http_client.parseUrl;
 
 pub const pool_capacity_max: u32 = 1024;
 pub const happy_eyeballs_delay_ms: u32 = 250;
@@ -65,6 +78,81 @@ fn isIpv6Blocked(b: [16]u8) bool {
 
     return false;
 }
+
+pub const AddressClass = enum(u8) {
+    public,
+    loopback,
+    private,
+    /// Never reachable through `SsrfPolicy`: unspecified, link-local, cloud
+    /// metadata, CGNAT, multicast, reserved, and broadcast ranges.
+    forbidden,
+};
+
+/// Classifies `ip` for SSRF policy decisions. IPv4-mapped (`::ffff:a.b.c.d`),
+/// IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96`), and 6to4 (`2002::/16`)
+/// IPv6 forms are classified by their embedded IPv4 address.
+pub fn classifyAddress(ip: IpAddr) AddressClass {
+    return switch (ip) {
+        .v4 => |a| classifyIpv4(a),
+        .v6 => |b| classifyIpv6(b),
+    };
+}
+
+fn classifyIpv4(a: [4]u8) AddressClass {
+    if (a[0] == 127) return .loopback;
+    if (a[0] == 10) return .private;
+    if (a[0] == 172 and (a[1] >= 16 and a[1] <= 31)) return .private;
+    if (a[0] == 192 and a[1] == 168) return .private;
+    if (isIpv4Blocked(a)) return .forbidden;
+    return .public;
+}
+
+fn classifyIpv6(b: [16]u8) AddressClass {
+    const first_10_zero = std.mem.allEqual(u8, b[0..10], 0);
+    const embedded: [4]u8 = .{ b[12], b[13], b[14], b[15] };
+
+    if (first_10_zero and b[10] == 0 and b[11] == 0) {
+        if (std.mem.allEqual(u8, b[12..15], 0) and b[15] == 1) return .loopback; // ::1
+        if (std.mem.allEqual(u8, b[12..16], 0)) return .forbidden; // ::
+        return classifyIpv4(embedded); // deprecated IPv4-compatible ::a.b.c.d
+    }
+    if (first_10_zero and b[10] == 0xFF and b[11] == 0xFF) return classifyIpv4(embedded);
+    // NAT64 well-known prefix 64:ff9b::/96.
+    const nat64_prefix = [_]u8{ 0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (std.mem.eql(u8, b[0..12], &nat64_prefix)) return classifyIpv4(embedded);
+    // 6to4 2002:AABB:CCDD::/48 embeds IPv4 AA.BB.CC.DD.
+    if (b[0] == 0x20 and b[1] == 0x02) return classifyIpv4(.{ b[2], b[3], b[4], b[5] });
+    // AWS IMDS IPv6 endpoint fd00:ec2::254 sits inside ULA but is cloud metadata.
+    const aws_imds_v6 = [16]u8{ 0xFD, 0x00, 0x0E, 0xC2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54 };
+    if (std.mem.eql(u8, &b, &aws_imds_v6)) return .forbidden;
+    if ((b[0] & 0xFE) == 0xFC) return .private; // ULA fc00::/7
+    if (isIpv6Blocked(b)) return .forbidden;
+    return .public;
+}
+
+/// Outbound SSRF policy applied to every resolved peer address before connect.
+/// Defaults block everything `isSsrfBlocked` blocks. Cloud metadata
+/// (`169.254.0.0/16`, `fd00:ec2::254`), link-local, `0.0.0.0/8`, `::`,
+/// CGNAT, multicast, and their IPv4-mapped/NAT64/6to4 forms are always blocked.
+pub const SsrfPolicy = struct {
+    /// Permit `127.0.0.0/8` and `::1` (and their IPv6-embedded forms).
+    allow_loopback: bool = false,
+    /// Permit RFC 1918 (`10/8`, `172.16/12`, `192.168/16`) and IPv6 ULA `fc00::/7`.
+    allow_rfc1918: bool = false,
+
+    pub fn isBlocked(self: SsrfPolicy, ip: IpAddr) bool {
+        return switch (classifyAddress(ip)) {
+            .public => false,
+            .loopback => !self.allow_loopback,
+            .private => !self.allow_rfc1918,
+            .forbidden => true,
+        };
+    }
+
+    pub fn check(self: SsrfPolicy, ip: IpAddr) error{SsrfBlocked}!void {
+        if (self.isBlocked(ip)) return error.SsrfBlocked;
+    }
+};
 
 /// Happy Eyeballs v2 (RFC 8305) interleaver: alternates IPv6 and IPv4 candidates
 /// starting with IPv6, skipping SSRF-blocked addresses when `enforce_ssrf` is true.
@@ -257,6 +345,64 @@ test "SSRF filter blocks private, metadata, and IPv4-mapped IPv6 addresses" {
     try std.testing.expect(!isSsrfBlocked(.{ .v6 = .{ 0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 1 } }));
 }
 
+test "SsrfPolicy defaults match isSsrfBlocked and allowances never unlock metadata" {
+    const samples = [_]IpAddr{
+        .{ .v4 = .{ 127, 0, 0, 1 } },
+        .{ .v4 = .{ 10, 1, 2, 3 } },
+        .{ .v4 = .{ 172, 20, 0, 1 } },
+        .{ .v4 = .{ 192, 168, 0, 1 } },
+        .{ .v4 = .{ 169, 254, 169, 254 } },
+        .{ .v4 = .{ 0, 0, 0, 0 } },
+        .{ .v4 = .{ 100, 100, 100, 200 } },
+        .{ .v4 = .{ 224, 0, 0, 1 } },
+        .{ .v4 = .{ 255, 255, 255, 255 } },
+        .{ .v4 = .{ 8, 8, 8, 8 } },
+        .{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } },
+        .{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 169, 254, 169, 254 } },
+        .{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 127, 0, 0, 1 } },
+        .{ .v6 = .{ 0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } },
+        .{ .v6 = .{ 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } },
+        .{ .v6 = .{ 0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 1 } },
+    };
+    const default_policy = SsrfPolicy{};
+    for (samples) |ip| {
+        if (isSsrfBlocked(ip)) try std.testing.expect(default_policy.isBlocked(ip));
+    }
+
+    const permissive = SsrfPolicy{ .allow_loopback = true, .allow_rfc1918 = true };
+    try std.testing.expect(!permissive.isBlocked(.{ .v4 = .{ 127, 0, 0, 1 } }));
+    try std.testing.expect(!permissive.isBlocked(.{ .v4 = .{ 10, 0, 0, 1 } }));
+    try std.testing.expect(!permissive.isBlocked(.{ .v4 = .{ 192, 168, 1, 1 } }));
+    try std.testing.expect(!permissive.isBlocked(.{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } }));
+    try std.testing.expect(!permissive.isBlocked(.{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 10, 0, 0, 1 } }));
+
+    const localhost_only = SsrfPolicy{ .allow_loopback = true };
+    try std.testing.expect(!localhost_only.isBlocked(.{ .v4 = .{ 127, 0, 0, 1 } }));
+    try std.testing.expect(localhost_only.isBlocked(.{ .v4 = .{ 10, 0, 0, 1 } }));
+
+    // Metadata, link-local, unspecified, and CGNAT stay blocked under every allowance.
+    const always = [_]IpAddr{
+        .{ .v4 = .{ 169, 254, 169, 254 } },
+        .{ .v4 = .{ 169, 254, 0, 1 } },
+        .{ .v4 = .{ 0, 0, 0, 0 } },
+        .{ .v4 = .{ 0, 1, 2, 3 } },
+        .{ .v4 = .{ 100, 100, 100, 200 } },
+        .{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 169, 254, 169, 254 } },
+        .{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 169, 254, 169, 254 } },
+        .{ .v6 = .{ 0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, 169, 254, 169, 254 } },
+        .{ .v6 = .{ 0x20, 0x02, 169, 254, 169, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } },
+        .{ .v6 = .{ 0xFD, 0x00, 0x0E, 0xC2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54 } },
+        .{ .v6 = .{ 0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } },
+    };
+    for (always) |ip| {
+        try std.testing.expect(permissive.isBlocked(ip));
+        try std.testing.expectError(error.SsrfBlocked, permissive.check(ip));
+    }
+    try permissive.check(.{ .v4 = .{ 93, 184, 216, 34 } });
+}
+
 test "Happy Eyeballs interleaves IPv6 and IPv4 while stripping SSRF targets" {
     const candidates = [_]Endpoint{
         .{ .ip = .{ .v4 = .{ 169, 254, 169, 254 } }, .port = 80 }, // blocked
@@ -292,4 +438,8 @@ test "CircuitBreaker and ConnectionPool enforce bounds and transitions" {
     try pool.release(99, 1, 250);
     // Expired after idle_ttl_ns (500).
     try std.testing.expectEqual(@as(?u64, null), pool.acquire(99, 800));
+}
+
+test {
+    _ = http_client;
 }
