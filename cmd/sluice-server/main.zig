@@ -1692,8 +1692,17 @@ pub fn main(init: std.process.Init) !void {
         cert_status = "mtls-ca-chain";
     } else if (cert_dir) |cdir| {
         const reloaded = try ensureCertDirPemFiles(io, cdir);
-        cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/fullchain.pem", .{cdir});
-        key_pem_path = try std.fmt.bufPrint(&key_path_buf, "{s}/privkey.pem", .{cdir});
+        var dir = try openSecureKeyDir(io, cdir);
+        defer dir.close(io);
+        const has_current = if (dir.openDir(io, "current", .{})) |opened| blk: {
+            var d = opened;
+            d.close(io);
+            break :blk true;
+        } else |_| false;
+        const cert_rel = if (has_current) acme.storage.active_cert_subpath else "fullchain.pem";
+        const key_rel = if (has_current) acme.storage.active_key_subpath else "privkey.pem";
+        cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/{s}", .{ cdir, cert_rel });
+        key_pem_path = try std.fmt.bufPrint(&key_path_buf, "{s}/{s}", .{ cdir, key_rel });
         cert_status = if (reloaded) "reloaded-pem" else "generated+saved-pem";
     }
 
@@ -1774,8 +1783,8 @@ pub fn main(init: std.process.Init) !void {
     var acme_cert_path_buf: [512]u8 = undefined;
     var acme_key_path_buf: [512]u8 = undefined;
     const effective_acme_dir = cert_dir orelse ".sluice-acme";
-    const acme_cert_path = try std.fmt.bufPrint(&acme_cert_path_buf, "{s}/fullchain.pem", .{effective_acme_dir});
-    const acme_key_path = try std.fmt.bufPrint(&acme_key_path_buf, "{s}/privkey.pem", .{effective_acme_dir});
+    const acme_cert_path = try std.fmt.bufPrint(&acme_cert_path_buf, "{s}/{s}", .{ effective_acme_dir, acme.storage.active_cert_subpath });
+    const acme_key_path = try std.fmt.bufPrint(&acme_key_path_buf, "{s}/{s}", .{ effective_acme_dir, acme.storage.active_key_subpath });
 
     var acme_thread: ?std.Thread = null;
     if (acme_server) |aspec| {
