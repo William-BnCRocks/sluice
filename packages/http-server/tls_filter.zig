@@ -47,6 +47,67 @@ pub const TlsPumpConfig = struct {
     reject_unknown_sni: bool = false,
 };
 
+/// Extracts verified mTLS client certificate identity (`PeerCert`) from a live `*c.SSL`
+/// into caller-owned `cn_buf` and `san_buf`. Fails closed (`null`) if no verified peer
+/// certificate was presented or if CN/SAN exceeds the caller's buffers.
+pub fn extractPeerCertFromSsl(
+    ssl: if (build_options.enable_tls) *c.SSL else *anyopaque,
+    cn_buf: []u8,
+    san_buf: []u8,
+) ?tls.PeerCert {
+    if (comptime !build_options.enable_tls) return null;
+    if (c.SSL_get_verify_result(ssl) != c.X509_V_OK) return null;
+    const peer = c.SSL_get_peer_certificate(ssl) orelse return null;
+    defer c.X509_free(peer);
+
+    const serial = pki.x509.extractCertSerialForPeer(peer) catch return null;
+    const sha256 = pki.x509.computeCertSha256(peer) catch return null;
+    const not_after_epoch = pki.x509.extractCertNotAfterEpoch(peer) catch return null;
+
+    var cn_len: usize = 0;
+    if (c.X509_get_subject_name(peer)) |subj| {
+        const req_len = c.X509_NAME_get_text_by_NID(subj, c.NID_commonName, null, 0);
+        if (req_len > 0) {
+            if (@as(usize, @intCast(req_len)) >= cn_buf.len) return null;
+            const n = c.X509_NAME_get_text_by_NID(subj, c.NID_commonName, cn_buf.ptr, @intCast(cn_buf.len));
+            if (n != req_len) return null;
+            cn_len = @intCast(n);
+        }
+    }
+
+    var san_len: usize = 0;
+    if (c.X509_get_ext_d2i(peer, c.NID_subject_alt_name, null, null)) |raw_sans| {
+        const sans: *c.GENERAL_NAMES = @ptrCast(@alignCast(raw_sans));
+        defer c.GENERAL_NAMES_free(sans);
+        const count = c.sk_GENERAL_NAME_num(sans);
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            const gn = c.sk_GENERAL_NAME_value(sans, i) orelse continue;
+            if (gn.*.type == c.GEN_URI) {
+                const ia5 = gn.*.d.uniformResourceIdentifier orelse continue;
+                const data_ptr = c.ASN1_STRING_get0_data(ia5) orelse continue;
+                const data_len_i = c.ASN1_STRING_length(ia5);
+                if (data_len_i < 0) return null;
+                if (data_len_i > 0) {
+                    const data_len: usize = @intCast(data_len_i);
+                    if (data_len > san_buf.len) return null;
+                    @memcpy(san_buf[0..data_len], data_ptr[0..data_len]);
+                    san_len = data_len;
+                    break;
+                }
+            }
+        }
+    }
+
+    return .{
+        .subject_cn = cn_buf[0..cn_len],
+        .san_uri = san_buf[0..san_len],
+        .serial = serial,
+        .sha256 = sha256,
+        .not_after_epoch = not_after_epoch,
+    };
+}
+
 fn alpnSelectH2OrHttp1(
     _: ?*c.SSL,
     out: [*c][*c]const u8,
@@ -458,56 +519,7 @@ pub const Tls13BioFilter = struct {
         pub fn extractPeerCert(self: *const ConnState, cn_buf: []u8, san_buf: []u8) ?tls.PeerCert {
             if (comptime !build_options.enable_tls) return null;
             const ssl = self.ssl orelse return null;
-            if (c.SSL_get_verify_result(ssl) != c.X509_V_OK) return null;
-            const peer = c.SSL_get_peer_certificate(ssl) orelse return null;
-            defer c.X509_free(peer);
-
-            const serial = pki.x509.extractCertSerialForPeer(peer) catch return null;
-            const sha256 = pki.x509.computeCertSha256(peer) catch return null;
-            const not_after_epoch = pki.x509.extractCertNotAfterEpoch(peer) catch return null;
-
-            var cn_len: usize = 0;
-            if (c.X509_get_subject_name(peer)) |subj| {
-                const req_len = c.X509_NAME_get_text_by_NID(subj, c.NID_commonName, null, 0);
-                if (req_len > 0) {
-                    if (@as(usize, @intCast(req_len)) >= cn_buf.len) return null;
-                    const n = c.X509_NAME_get_text_by_NID(subj, c.NID_commonName, cn_buf.ptr, @intCast(cn_buf.len));
-                    if (n != req_len) return null;
-                    cn_len = @intCast(n);
-                }
-            }
-
-            var san_len: usize = 0;
-            if (c.X509_get_ext_d2i(peer, c.NID_subject_alt_name, null, null)) |raw_sans| {
-                const sans: *c.GENERAL_NAMES = @ptrCast(@alignCast(raw_sans));
-                defer c.GENERAL_NAMES_free(sans);
-                const count = c.sk_GENERAL_NAME_num(sans);
-                var i: usize = 0;
-                while (i < count) : (i += 1) {
-                    const gn = c.sk_GENERAL_NAME_value(sans, i) orelse continue;
-                    if (gn.*.type == c.GEN_URI) {
-                        const ia5 = gn.*.d.uniformResourceIdentifier orelse continue;
-                        const data_ptr = c.ASN1_STRING_get0_data(ia5) orelse continue;
-                        const data_len_i = c.ASN1_STRING_length(ia5);
-                        if (data_len_i < 0) return null;
-                        if (data_len_i > 0) {
-                            const data_len: usize = @intCast(data_len_i);
-                            if (data_len > san_buf.len) return null;
-                            @memcpy(san_buf[0..data_len], data_ptr[0..data_len]);
-                            san_len = data_len;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            return .{
-                .subject_cn = cn_buf[0..cn_len],
-                .san_uri = san_buf[0..san_len],
-                .serial = serial,
-                .sha256 = sha256,
-                .not_after_epoch = not_after_epoch,
-            };
+            return extractPeerCertFromSsl(ssl, cn_buf, san_buf);
         }
 
         pub fn readPlain(self: *ConnState, out: []u8) stream_pump.ReadResult {

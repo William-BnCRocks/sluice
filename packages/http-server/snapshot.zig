@@ -179,7 +179,23 @@ fn isCleanDnsChars(s: []const u8) bool {
     return true;
 }
 
-/// Pure-Zig RFC 4291 bare IPv6 literal validator (1..8 16-bit hex groups, at most one `"::"`).
+fn isValidIpv4Tail(s: []const u8) bool {
+    if (s.len < 7 or s.len > 15) return false;
+    var it = std.mem.splitScalar(u8, s, '.');
+    var idx: usize = 0;
+    while (it.next()) |part| : (idx += 1) {
+        if (idx >= 4 or part.len == 0 or part.len > 3) return false;
+        if (part.len > 1 and part[0] == '0') return false;
+        for (part) |ch| {
+            if (ch < '0' or ch > '9') return false;
+        }
+        _ = std.fmt.parseInt(u8, part, 10) catch return false;
+    }
+    return idx == 4;
+}
+
+/// Pure-Zig RFC 4291 bare IPv6 literal validator (1..8 16-bit hex groups, at most one `"::"`,
+/// plus optional trailing dotted-quad IPv4 tail such as `"::ffff:192.0.2.1"`).
 fn isValidBareIpv6(s: []const u8) bool {
     if (s.len < 2 or s.len > 45) return false;
     var groups: usize = 0;
@@ -194,8 +210,9 @@ fn isValidBareIpv6(s: []const u8) bool {
     }
 
     while (i < s.len) {
+        const group_start = i;
         var digits: usize = 0;
-        while (i < s.len and s[i] != ':') : (i += 1) {
+        while (i < s.len and s[i] != ':' and s[i] != '.') : (i += 1) {
             const ch = s[i];
             const is_hex = (ch >= '0' and ch <= '9') or
                 (ch >= 'a' and ch <= 'f') or
@@ -203,6 +220,12 @@ fn isValidBareIpv6(s: []const u8) bool {
             if (!is_hex) return false;
             digits += 1;
             if (digits > 4) return false;
+        }
+        if (i < s.len and s[i] == '.') {
+            if (!isValidIpv4Tail(s[group_start..])) return false;
+            groups += 2;
+            i = s.len;
+            break;
         }
         if (digits == 0) return false;
         groups += 1;
@@ -499,11 +522,12 @@ test "SnapshotStore applies atomic 256-route + 1-wildcard table, refuses invalid
     defer alloc.destroy(store);
     store.initInPlace();
 
-    // 1. Apply valid generation 1 (exact + bare IPv6 + one-label wildcard + segment prefix)
+    // 1. Apply valid generation 1 (exact + bare IPv6 + IPv4-embedded IPv6 + one-label wildcard + segment prefix)
     const gen1_specs = [_]RouteSpec{
         .{ .host = "api.example.com", .path_prefix = "/api", .upstream_host = "10.0.0.10", .upstream_port = 8080 },
         .{ .host = "api.example.com", .path_prefix = "/api/v2", .upstream_host = "10.0.0.11", .upstream_port = 8081 },
         .{ .host = "::1", .path_prefix = "/", .upstream_host = "::1", .upstream_port = 8082 },
+        .{ .host = "::ffff:192.0.2.1", .path_prefix = "/", .upstream_host = "::ffff:192.0.2.1", .upstream_port = 8083 },
         .{ .host = "*.apps.example.com", .path_prefix = "/", .upstream_host = "10.0.0.20", .upstream_port = 9000 },
     };
     const r1 = store.apply(&gen1_specs, .required, .overwrite_and_strip);
@@ -523,9 +547,10 @@ test "SnapshotStore applies atomic 256-route + 1-wildcard table, refuses invalid
     try std.testing.expect(h1.snapshot.matchHttp("a.b.apps.example.com", "/") == null);
     try std.testing.expect(h1.snapshot.matchHttp("apps.example.com", "/") == null);
 
-    // Bracketed IPv6 Host parsing and matching against bare "::1" route.
+    // Bracketed IPv6 Host parsing and matching against bare "::1" and "::ffff:192.0.2.1" routes.
     try std.testing.expectEqualStrings("::1", extractHostWithoutPort("[::1]:8443"));
     try std.testing.expectEqual(@as(u16, 8082), h1.snapshot.matchHttp("[::1]:8443", "/").?.upstream_port);
+    try std.testing.expectEqual(@as(u16, 8083), h1.snapshot.matchHttp("[::FFFF:192.0.2.1]:8443", "/").?.upstream_port);
 
     // 2. Refuse invalid route (port 0, host:port suffix, malformed IPv6, or mixed l4_passthrough) naming exact route_index.
     const bad_specs = [_]RouteSpec{
@@ -545,6 +570,11 @@ test "SnapshotStore applies atomic 256-route + 1-wildcard table, refuses invalid
         .{ .host = "dead::beef::1", .upstream_host = "127.0.0.1", .upstream_port = 8080 },
     };
     try std.testing.expectEqual(RefuseReason.invalid_host, store.apply(&bad_ipv6, .off, .overwrite_and_strip).refused.reason);
+
+    const bad_ipv4_embedded = [_]RouteSpec{
+        .{ .host = "::ffff:999.0.2.1", .upstream_host = "127.0.0.1", .upstream_port = 8080 },
+    };
+    try std.testing.expectEqual(RefuseReason.invalid_host, store.apply(&bad_ipv4_embedded, .off, .overwrite_and_strip).refused.reason);
 
     const bad_mixed_l4 = [_]RouteSpec{
         .{ .host = "mix.example.com", .path_prefix = "/", .upstream_host = "127.0.0.1", .upstream_port = 8080, .l4_passthrough = true },
