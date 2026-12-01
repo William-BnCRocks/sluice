@@ -300,24 +300,92 @@ pub fn saveCertPairAtomic(
         return error.PayloadTooLarge;
     }
 
-    lockInProcessSave();
-    defer unlockInProcessSave();
+    const guard = try SaveLock.acquire(io, dir);
+    defer guard.release(io);
+    try publishGeneration(io, dir, cert_pem, key_pem, .renew);
+}
 
-    var lock_file = try dir.createFile(io, save_lock_name, .{
-        .truncate = false,
-        .permissions = .default_file,
-    });
-    defer lock_file.close(io);
-    var file_locked = false;
-    lock_file.lock(io, .exclusive) catch |err| switch (err) {
-        error.FileLocksUnsupported => {},
+const SaveLock = struct {
+    file: Io.File,
+    locked: bool,
+
+    fn acquire(io: Io, dir: Dir) !SaveLock {
+        lockInProcessSave();
+        errdefer unlockInProcessSave();
+        var file = try dir.createFile(io, save_lock_name, .{ .truncate = false, .permissions = .default_file });
+        errdefer file.close(io);
+        file.lock(io, .exclusive) catch |err| switch (err) {
+            error.FileLocksUnsupported => return .{ .file = file, .locked = false },
+            else => return err,
+        };
+        return .{ .file = file, .locked = true };
+    }
+
+    fn release(self: SaveLock, io: Io) void {
+        if (self.locked) self.file.unlock(io);
+        self.file.close(io);
+        unlockInProcessSave();
+    }
+};
+
+const DirectoryContents = struct { data: bool = false, save_lock: bool = false };
+
+fn directoryContents(io: Io, dir: Dir) !DirectoryContents {
+    var reader = try dir.openDir(io, ".", .{ .iterate = true });
+    defer reader.close(io);
+    var iter = reader.iterateAssumeFirstIteration();
+    var result: DirectoryContents = .{};
+    while (try iter.next(io)) |entry| {
+        if (entry.kind == .file and std.mem.eql(u8, entry.name, save_lock_name))
+            result.save_lock = true
+        else
+            result.data = true;
+        if (result.data and result.save_lock) break;
+    }
+    return result;
+}
+
+/// Returns true when an existing pair was loaded. Bootstrap is serialized with
+/// other generation publishers, and only an empty directory can invoke generate.
+pub fn loadOrCreateCertPair(
+    io: Io,
+    dir: Dir,
+    cert: *[pem_bytes_max]u8,
+    key: *[pem_bytes_max]u8,
+    comptime generate: fn (*[pem_bytes_max]u8, *[pem_bytes_max]u8) anyerror!LoadedCertPair,
+) !bool {
+    if (loadCertPair(io, dir, cert, key)) |_| return true else |err| switch (err) {
+        error.FileNotFound => {},
         else => return err,
-    };
-    file_locked = true;
-    defer if (file_locked) lock_file.unlock(io);
+    }
+    // Leave an operator's partial directory untouched, including its entries.
+    const initial = try directoryContents(io, dir);
+    if (initial.data and !initial.save_lock) return error.FileNotFound;
+    const guard = try SaveLock.acquire(io, dir);
+    defer guard.release(io);
+    // A concurrent publisher may have completed between the first read and lock.
+    if (loadCertPair(io, dir, cert, key)) |_| return true else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    if ((try directoryContents(io, dir)).data) return error.FileNotFound;
+    if (!guard.locked) return error.FileLocksUnsupported;
+    const pair = try generate(cert, key);
+    if (pair.cert_len > cert.len or pair.key_len > key.len) return error.PayloadTooLarge;
+    // An operator may have provisioned legacy files while the key was generated.
+    if ((try directoryContents(io, dir)).data) {
+        _ = try loadCertPair(io, dir, cert, key);
+        return true;
+    }
+    try publishGeneration(io, dir, cert[0..pair.cert_len], key[0..pair.key_len], .bootstrap);
+    return false;
+}
 
+const Publication = enum { bootstrap, renew };
+
+fn publishGeneration(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8, publication: Publication) !void {
     var prev_buf: [64]u8 = undefined;
-    const prev_gen: ?[]const u8 = readActiveGenName(io, dir, &prev_buf) catch |err| blk: {
+    const prev_gen: ?[]const u8 = if (publication == .bootstrap) null else readActiveGenName(io, dir, &prev_buf) catch |err| blk: {
         if (err == error.InvalidPath) {
             // If `current` was corrupted into a non-symlink or invalid target (e.g. `cp -rL`),
             // remove the broken entry so saveCertPairAtomic can self-heal.
@@ -384,11 +452,20 @@ pub fn saveCertPairAtomic(
     if (comptime builtin.os.tag == .windows) {
         var tmp_marker_buf: [current_marker_tmp_prefix.len + gen_name_len]u8 = undefined;
         const tmp_marker = std.fmt.bufPrint(&tmp_marker_buf, "{s}{s}", .{ current_marker_tmp_prefix, gen_name }) catch unreachable;
-        dir.deleteFile(io, tmp_marker) catch {};
+        if (publication == .renew) dir.deleteFile(io, tmp_marker) catch {};
         try writeFileDurableWithPermissions(io, dir, tmp_marker, gen_name, null, true);
         errdefer if (!committed) dir.deleteFile(io, tmp_marker) catch {};
-        try dir.rename(tmp_marker, dir, current_marker_name, io);
+        if (publication == .bootstrap) {
+            try dir.renamePreserve(tmp_marker, dir, current_marker_name, io);
+        } else {
+            try dir.rename(tmp_marker, dir, current_marker_name, io);
+        }
         committed = true;
+    } else if (publication == .bootstrap) {
+        // The first publisher must never replace an operator's current entry.
+        try dir.symLink(io, gen_name, current_link_name, .{ .is_directory = true });
+        committed = true;
+        try syncDir(io, dir);
     } else {
         var tmp_link_buf: [current_tmp_prefix.len + gen_name_len]u8 = undefined;
         const tmp_link_name = std.fmt.bufPrint(&tmp_link_buf, "{s}{s}", .{ current_tmp_prefix, gen_name }) catch unreachable;
@@ -401,7 +478,18 @@ pub fn saveCertPairAtomic(
         try syncDir(io, dir);
     }
 
-    pruneStaleGenerations(io, dir, gen_name, prev_gen);
+    if (publication == .renew) pruneStaleGenerations(io, dir, gen_name, prev_gen);
+}
+
+fn openPemFile(io: Io, dir: Dir, filename: [:0]const u8) !Io.File {
+    switch (builtin.os.tag) {
+        .linux, .macos, .freebsd, .netbsd, .openbsd, .dragonfly, .illumos => {
+            // Opening a FIFO must not wait for a writer before the caller can check its kind.
+            const fd = try std.posix.openatZ(dir.handle, filename, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true }, 0);
+            return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+        },
+        else => return dir.openFile(io, filename, .{}),
+    }
 }
 
 fn loadCertPairFromDir(
@@ -410,15 +498,17 @@ fn loadCertPairFromDir(
     out_cert: []u8,
     out_key: []u8,
 ) !LoadedCertPair {
-    var cert_file = try dir.openFile(io, "fullchain.pem", .{});
+    var cert_file = try openPemFile(io, dir, "fullchain.pem");
     defer cert_file.close(io);
+    if ((try cert_file.stat(io)).kind != .file) return error.InvalidCertFile;
     const cert_len = try readOpenFileAll(io, cert_file, out_cert);
 
-    var key_file = try dir.openFile(io, "privkey.pem", .{});
+    var key_file = try openPemFile(io, dir, "privkey.pem");
     defer key_file.close(io);
 
+    const st = try key_file.stat(io);
+    if (st.kind != .file) return error.InvalidKeyFile;
     if (comptime builtin.os.tag != .windows) {
-        const st = try key_file.stat(io);
         if ((st.permissions.toMode() & 0o777) != 0o600) {
             try key_file.setPermissions(io, .fromMode(0o600));
         }
@@ -552,6 +642,19 @@ test "M12 atomic PEM save, reload, overwrite, and secureZero wipe" {
         try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
     }
     std.crypto.secureZero(u8, key_buf[0..loaded2.key_len]);
+}
+
+test "first publication preserves an existing generation pointer" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try saveCertPairAtomic(io, tmp.dir, "operator-cert", "operator-key");
+    try std.testing.expectError(error.PathAlreadyExists, publishGeneration(io, tmp.dir, "new-cert", "new-key", .bootstrap));
+    var cert: [64]u8 = undefined;
+    var key: [64]u8 = undefined;
+    const pair = try loadCertPair(io, tmp.dir, &cert, &key);
+    try std.testing.expectEqualStrings("operator-cert", cert[0..pair.cert_len]);
+    try std.testing.expectEqualStrings("operator-key", key[0..pair.key_len]);
 }
 
 test "saveCertPairAtomic retains N-1 generation, prunes < N-1 and stale temp markers without deleting higher concurrent generations" {

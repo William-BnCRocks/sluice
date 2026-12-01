@@ -1075,7 +1075,8 @@ fn openSecureKeyDir(io: std.Io, dir_path: []const u8) !std.Io.Dir {
     else
         .fromMode(0o700);
     _ = try cwd.createDirPathStatus(io, dir_path, dir_perms);
-    var dir = try cwd.openDir(io, dir_path, .{});
+    // Linux needs a directory file descriptor that supports fchmod.
+    var dir = try cwd.openDir(io, dir_path, .{ .iterate = true });
     if (comptime builtin.os.tag != .windows) {
         dir.setPermissions(io, dir_perms) catch |err| {
             dir.close(io);
@@ -1092,19 +1093,16 @@ fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {
     var cert_buf: [acme.storage.pem_bytes_max]u8 = @splat(0);
     var key_buf: [acme.storage.pem_bytes_max]u8 = @splat(0);
     defer std.crypto.secureZero(u8, &key_buf);
-    if (acme.storage.loadCertPair(io, dir, &cert_buf, &key_buf)) |_| {
-        return true;
-    } else |err| switch (err) {
-        error.BufferTooSmall => return err,
-        else => {
-            var pair = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
-            defer pair.deinit();
-            const cert_pem = try pki.x509.exportCertPem(pair.cert, &cert_buf);
-            const key_pem = try pki.x509.exportKeyPem(pair.pkey, &key_buf);
-            try acme.storage.saveCertPairAtomic(io, dir, cert_pem, key_pem);
-            return false;
-        },
-    }
+    return acme.storage.loadOrCreateCertPair(io, dir, &cert_buf, &key_buf, generateLocalCertPair);
+}
+
+fn generateLocalCertPair(cert: *[acme.storage.pem_bytes_max]u8, key: *[acme.storage.pem_bytes_max]u8) !acme.storage.LoadedCertPair {
+    var pair = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
+    defer pair.deinit();
+    return .{
+        .cert_len = (try pki.x509.exportCertPem(pair.cert, cert)).len,
+        .key_len = (try pki.x509.exportKeyPem(pair.pkey, key)).len,
+    };
 }
 
 fn handleShutdownSignal(_: std.posix.SIG) callconv(.c) void {
