@@ -10,6 +10,12 @@
 //! `--connect` only changes where the TCP connection goes. SNI, certificate
 //! host verification and the `Host` header always use the URL host name.
 //!
+//! Without `--ca-file` the server is checked against the OS trust store. With
+//! it, only the file's roots are trusted. The TLS client is `std`'s, derived at
+//! build time by `derive_tls_client.zig` with one added switch,
+//! `allow_system_fallback`, so that on Windows a chain the file does not
+//! authorize is not passed on to the OS verifier.
+//!
 //! The example sets no deadlines: a peer that stalls without closing keeps it
 //! waiting. Run it under a supervisor (the fixture test uses a wall-clock
 //! kill) or cancel the task through `std.Io` when a time bound is needed.
@@ -19,7 +25,7 @@ const sluice = @import("sluice");
 
 const Io = std.Io;
 const net = Io.net;
-const TlsClient = std.crypto.tls.Client;
+const TlsClient = @import("tls_client");
 const Bundle = std.crypto.Certificate.Bundle;
 
 /// Largest decoded response body the example accepts.
@@ -71,14 +77,26 @@ pub fn parseDialOverride(text: []const u8) error{InvalidDialAddress}!net.IpAddre
 }
 
 pub const Trust = union(enum) {
-    /// Operating-system trust store (`Bundle.rescan`).
+    /// Operating-system trust store (`Bundle.rescan`, plus the OS verifier on Windows).
     system,
-    /// Only the PEM roots in this file (a private CA).
+    /// Only the PEM roots in this file (a private CA); the OS store is never consulted.
     ca_file: []const u8,
 };
 
-/// The returned bundle contains only the selected roots and is owned by the caller.
-pub fn loadTrust(gpa: std.mem.Allocator, io: Io, trust: Trust) !Bundle {
+/// Trust anchors for TLS sessions. Free with `deinit`.
+pub const Roots = struct {
+    bundle: Bundle,
+    /// True for `.ca_file`: a chain `bundle` does not authorize is rejected
+    /// rather than handed to the OS verifier.
+    exclusive: bool,
+
+    pub fn deinit(self: *Roots, gpa: std.mem.Allocator) void {
+        self.bundle.deinit(gpa);
+    }
+};
+
+/// The returned roots hold only the selected certificates and are owned by the caller.
+pub fn loadTrust(gpa: std.mem.Allocator, io: Io, trust: Trust) !Roots {
     var bundle: Bundle = .empty;
     errdefer bundle.deinit(gpa);
     const now = Io.Clock.real.now(io);
@@ -90,7 +108,7 @@ pub fn loadTrust(gpa: std.mem.Allocator, io: Io, trust: Trust) !Bundle {
             try bundle.addCertsFromFilePath(gpa, io, now, Io.Dir.cwd(), path),
     }
     if (bundle.map.count() == 0) return error.EmptyTrustStore;
-    return bundle;
+    return .{ .bundle = bundle, .exclusive = trust == .ca_file };
 }
 
 /// One TLS connection. The TLS client points at the stream reader and writer,
@@ -108,14 +126,14 @@ pub const Connection = struct {
     plaintext_out: [4096]u8,
 
     /// Dials `dial`, or resolves and dials `target.host` when it is null, then
-    /// runs the TLS handshake. `ca_bundle` is read during the handshake only.
+    /// runs the TLS handshake. `roots` is read during the handshake only.
     pub fn open(
         self: *Connection,
         io: Io,
         gpa: std.mem.Allocator,
         target: Target,
         dial: ?net.IpAddress,
-        ca_bundle: *Bundle,
+        roots: *Roots,
     ) !void {
         self.stream = if (dial) |addr|
             try addr.connect(io, .{ .mode = .stream })
@@ -132,7 +150,13 @@ pub const Connection = struct {
         var ca_lock: Io.RwLock = .init;
         self.tls_client = TlsClient.init(&self.stream_reader.interface, &self.stream_writer.interface, .{
             .host = .{ .explicit = target.host },
-            .ca = .{ .bundle = .{ .gpa = gpa, .io = io, .lock = &ca_lock, .bundle = ca_bundle } },
+            .ca = .{ .bundle = .{
+                .gpa = gpa,
+                .io = io,
+                .lock = &ca_lock,
+                .bundle = &roots.bundle,
+                .allow_system_fallback = !roots.exclusive,
+            } },
             .read_buffer = &self.plaintext_in,
             .write_buffer = &self.plaintext_out,
             .entropy = &entropy,
@@ -199,7 +223,7 @@ pub fn fetch(
     gpa: std.mem.Allocator,
     target: Target,
     dial: ?net.IpAddress,
-    ca_bundle: *Bundle,
+    roots: *Roots,
     conn: *Connection,
     wire_scratch: []u8,
     resp_buf: []u8,
@@ -211,7 +235,7 @@ pub fn fetch(
     else
         try std.fmt.bufPrint(&host_header_buf, "{s}:{d}", .{ target.host, target.port });
 
-    try conn.open(io, gpa, target, dial, ca_bundle);
+    try conn.open(io, gpa, target, dial, roots);
     defer conn.close(io);
     return sluice.executeOnTransport(conn.transport(), .{
         .method = .GET,
@@ -225,7 +249,7 @@ const usage =
     \\usage: core-https [--connect IP:PORT] [--ca-file PEM] https://host[:port][/path][?query]
     \\  --connect  dial this address instead of resolving the URL host;
     \\             the certificate is still verified against the URL host
-    \\  --ca-file  trust only the PEM roots in this file (default: system trust store)
+    \\  --ca-file  trust only the PEM roots in this file (default: OS trust store)
     \\
 ;
 
@@ -273,10 +297,10 @@ fn run(init: std.process.Init) !void {
     };
     const target = parseHttpsUrl(url orelse usageExit(), &state.path_buf) catch |err| fail("{t}", .{err});
 
-    var ca_bundle = try loadTrust(gpa, io, trust);
-    defer ca_bundle.deinit(gpa);
+    var roots = try loadTrust(gpa, io, trust);
+    defer roots.deinit(gpa);
 
-    const resp = try fetch(io, gpa, target, dial, &ca_bundle, &state.conn, &state.wire_scratch, &state.resp_buf);
+    const resp = try fetch(io, gpa, target, dial, &roots, &state.conn, &state.wire_scratch, &state.resp_buf);
 
     var out_buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(io, &out_buf);
@@ -320,4 +344,12 @@ test "parseDialOverride needs an IP literal with a port" {
     try std.testing.expectError(error.InvalidDialAddress, parseDialOverride("127.0.0.1"));
     try std.testing.expectError(error.InvalidDialAddress, parseDialOverride("127.0.0.1:0"));
     try std.testing.expectError(error.InvalidDialAddress, parseDialOverride("localhost:8443"));
+}
+
+test "the TLS client keeps the OS fallback unless it is switched off" {
+    const BundleOptions = @FieldType(@FieldType(TlsClient.Options, "ca"), "bundle");
+    var bundle: Bundle = .empty;
+    var lock: Io.RwLock = .init;
+    const stock: BundleOptions = .{ .gpa = std.testing.allocator, .io = std.testing.io, .lock = &lock, .bundle = &bundle };
+    try std.testing.expect(stock.allow_system_fallback);
 }

@@ -12,12 +12,31 @@ pub fn build(b: *std.Build) void {
         .profile = .core,
     });
 
+    // `std.crypto.tls.Client` plus a switch that keeps `--ca-file` roots
+    // exclusive on Windows, derived in the build cache from this compiler's
+    // own lib/std. The tool refuses sources it has not audited.
+    const derive_tool = b.addExecutable(.{
+        .name = "derive_tls_client",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("derive_tls_client.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const derive = b.addRunArtifact(derive_tool);
+    derive.addFileArg(std.Build.LazyPath.zig_lib.path(b, "std/crypto/tls/Client.zig"));
+    const tls_client = b.createModule(.{
+        .root_source_file = derive.addOutputFileArg("Client.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const root_module = b.createModule(.{
         .root_source_file = b.path("main.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "sluice", .module = sluice_dep.module("sluice") },
+            .{ .name = "tls_client", .module = tls_client },
         },
     });
 
@@ -35,4 +54,6 @@ pub fn build(b: *std.Build) void {
     const unit_tests = b.addTest(.{ .root_module = root_module });
     const test_step = b.step("test", "Run the example's offline unit tests");
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    const tool_tests = b.addTest(.{ .root_module = derive_tool.root_module });
+    test_step.dependOn(&b.addRunArtifact(tool_tests).step);
 }

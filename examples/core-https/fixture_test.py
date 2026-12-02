@@ -1,11 +1,18 @@
 """Loopback HTTPS fixture checks for the core-https example.
 
-Usage: python3 fixture_test.py zig-out/bin/core-https
+Usage: python3 fixture_test.py zig-out/bin/core-https [--live-url https://example.com/]
 
 Generates a throwaway private CA, an unrelated CA and a server certificate for
 `service.core-https.test`, serves HTTPS on an ephemeral 127.0.0.1 port from a
 single in-process thread, and runs the example binary against it with
-`--connect` pointing at the loopback socket. No external network is used.
+`--connect` pointing at the loopback socket. No external network is used unless
+`--live-url` is given.
+
+`--live-url` names a public HTTPS URL whose issuer the OS trusts. The URL must
+be accepted with the OS roots and rejected with `--ca-file` holding only the
+throwaway CA, both through name resolution and through `--connect` to a
+resolved address. This is the case where the stock Windows TLS client would
+fall back to the OS verifier.
 """
 import argparse
 from pathlib import Path
@@ -15,6 +22,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 import time
+from urllib.parse import urlsplit
 
 HOST = "service.core-https.test"
 WRONG_HOST = "other.core-https.test"
@@ -165,10 +173,28 @@ def run_client(binary, *args):
     return proc.returncode, proc.stdout, proc.stderr.decode()
 
 
+def live_probe(binary, url, excluding_ca):
+    """An OS-trusted issuer is accepted by default and excluded by --ca-file."""
+    host = urlsplit(url).hostname
+    port = urlsplit(url).port or 443
+    family, _, _, _, sockaddr = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]
+    dial = f"[{sockaddr[0]}]:{port}" if family == socket.AF_INET6 else f"{sockaddr[0]}:{port}"
+    for label, override in [("resolved", []), (f"--connect {dial}", ["--connect", dial])]:
+        code, out, err = run_client(binary, *override, url)
+        assert code == 0 and out.startswith(b"HTTP "), (label, code, out[:200], err)
+        print(f"live, OS roots, {label}: accepted ({out.splitlines()[0].decode()})")
+        code, out, err = run_client(binary, *override, "--ca-file", str(excluding_ca), url)
+        assert code == 1 and out == b"", (label, code, out[:200], err)
+        assert err.strip() == "core-https: TlsCertificateNotVerified", (label, err)
+        print(f"live, --ca-file without its issuer, {label}: rejected -> TlsCertificateNotVerified")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
-    binary = str(Path(parser.parse_args().binary).resolve())
+    parser.add_argument("--live-url", help="opt-in public HTTPS URL whose issuer the OS trusts")
+    args = parser.parse_args()
+    binary = str(Path(args.binary).resolve())
 
     with TemporaryDirectory(prefix="core-https-") as tmp:
         directory = Path(tmp)
@@ -250,6 +276,9 @@ def main():
             # Without --connect the URL host is resolved and dialed (`localhost` from the
             # hosts file); the name check still applies to that host.
             rejected("resolved localhost", "localhost", ca_cert, "CertificateHostMismatch", connect=False)
+
+        if args.live_url:
+            live_probe(binary, args.live_url, ca_cert)
 
     print("core-https fixture checks passed")
 
