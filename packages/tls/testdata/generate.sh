@@ -1,10 +1,11 @@
 #!/bin/sh
 # Regenerates the certificate fixtures for certificate_policy.zig with the
-# openssl command. Private keys stay in a temporary directory and are deleted.
+# openssl command. Only public certificates are written here, PEM-encoded with
+# the .crt extension; private keys stay in a temporary directory and are deleted.
 # Every chain is legitimately signed and valid for 100 years from generation.
 # examples/core-https/fixture_test.py compares them with
-# `openssl verify -purpose sslserver`: leaf, leaf_rsa, leaf_ed25519 and
-# leaf_cn_only pass it below intermediate; leaf_client_auth (wrong purpose)
+# `openssl verify -purpose sslserver`: leaf, leaf_rsa, leaf_ed25519,
+# leaf_empty_subject and leaf_cn_only pass it below intermediate; leaf_client_auth (wrong purpose)
 # and leaf_below_sub (CA below a pathlen:0 intermediate) fail it.
 set -eu
 out=$(cd "$(dirname "$0")" && pwd)
@@ -60,6 +61,11 @@ sign "/CN=service.core-https.test" ed.key intermediate.pem intermediate.key leaf
 printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' 'extendedKeyUsage=serverAuth' > cn.ext
 sign "/CN=service.core-https.test" leaf.key intermediate.pem intermediate.key cn.ext 15 sha256 leaf_cn_only.pem
 
-for f in root unrelated_root intermediate sub_intermediate leaf leaf_client_auth leaf_below_sub leaf_rsa leaf_ed25519 leaf_cn_only; do
-  cp "$f.pem" "$out/$f.pem"
+# An empty subject is allowed only with a critical subjectAltName (RFC 5280 4.1.2.6).
+printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' 'extendedKeyUsage=serverAuth' \
+  'subjectAltName=critical,DNS:service.core-https.test,IP:127.0.0.1' > empty.ext
+sign "/" leaf.key intermediate.pem intermediate.key empty.ext 16 sha256 leaf_empty_subject.pem
+
+for f in root unrelated_root intermediate sub_intermediate leaf leaf_client_auth leaf_below_sub leaf_rsa leaf_ed25519 leaf_cn_only leaf_empty_subject; do
+  cp "$f.pem" "$out/$f.crt"
 done

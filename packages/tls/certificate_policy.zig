@@ -11,7 +11,7 @@
 //! decoder found. Signature, validity and host name checks stay with std.
 //!
 //! The profile accepts X.509 v3 certificates with:
-//! - RSA keys of 2048, 3072 or 4096 bits, P-256 and P-384 EC keys in
+//! - RSA keys of exactly 2048, 3072 or 4096 bits, P-256 and P-384 EC keys in
 //!   uncompressed form, and Ed25519 keys;
 //! - RSA PKCS #1 v1.5 signatures with SHA-256, SHA-384 or SHA-512, ECDSA with
 //!   SHA-256, SHA-384 or SHA-512, and Ed25519. A trust anchor's own signature
@@ -19,7 +19,9 @@
 //! - UTCTime or GeneralizedTime validity in whole seconds with `Z`;
 //! - names made of directory strings, and DNS names (letters, digits, hyphens,
 //!   an optional leftmost `*` label) or 4- or 16-byte IP addresses in
-//!   subjectAltName.
+//!   subjectAltName. Other subjectAltName entries are only checked for their
+//!   tag and DER length, and a critical subjectAltName may not contain them;
+//! - an empty subject only with a critical subjectAltName (RFC 5280 4.1.2.6).
 //!
 //! Path policy, applied to every certificate the server sends and to the trust
 //! anchor that ends the path: issuers must be CAs with keyCertSign when key
@@ -174,6 +176,23 @@ fn keyAlgorithm(encoded: []const u8) Error!Certificate.Parsed.PubKeyAlgo {
     return invalid;
 }
 
+fn rsaModulusLen(len: usize) bool {
+    return len == 256 or len == 384 or len == 512;
+}
+
+/// A minimal INTEGER magnitude of 256, 384 or 512 bytes whose top bit is set,
+/// so the modulus has exactly 2048, 3072 or 4096 bits.
+fn rsaModulus(modulus: []const u8) bool {
+    return rsaModulusLen(modulus.len) and modulus[0] & 0x80 != 0;
+}
+
+/// An RSA signature is exactly as long as the modulus (RFC 8017 8.2.2). std's
+/// TLS handshake verifier copies the signature into a modulus-sized array
+/// without comparing the lengths, so the derived client checks this first.
+pub fn rsaHandshakeSignature(modulus_len: usize, signature_len: usize) bool {
+    return rsaModulusLen(modulus_len) and signature_len == modulus_len;
+}
+
 /// The key bytes std hands to its RSA, ECDSA and Ed25519 code.
 fn checkKey(algorithm: Certificate.Parsed.PubKeyAlgo, key: []const u8) Error!void {
     switch (algorithm) {
@@ -183,7 +202,7 @@ fn checkKey(algorithm: Certificate.Parsed.PubKeyAlgo, key: []const u8) Error!voi
             const modulus = try unsigned(&fields, 512);
             const exponent = try unsigned(&fields, 4);
             if (fields.len != 0) return invalid;
-            if (modulus.len != 256 and modulus.len != 384 and modulus.len != 512) return invalid;
+            if (!rsaModulus(modulus)) return invalid;
             if (modulus[modulus.len - 1] & 1 == 0 or exponent[exponent.len - 1] & 1 == 0) return invalid;
             if (exponent.len == 1 and exponent[0] < 3) return invalid;
         },
@@ -203,7 +222,7 @@ fn checkKey(algorithm: Certificate.Parsed.PubKeyAlgo, key: []const u8) Error!voi
 fn checkSignature(algorithm: Certificate.Algorithm, signature: []const u8) Error!void {
     switch (algorithm) {
         .sha1WithRSAEncryption, .sha256WithRSAEncryption, .sha384WithRSAEncryption, .sha512WithRSAEncryption => {
-            if (signature.len != 256 and signature.len != 384 and signature.len != 512) return invalid;
+            if (!rsaModulusLen(signature.len)) return invalid;
         },
         .ecdsa_with_SHA256, .ecdsa_with_SHA384, .ecdsa_with_SHA512 => {
             // ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }
@@ -305,6 +324,7 @@ const Policy = struct {
     server_auth: bool = true,
     /// subjectAltName extnValue contents, the bytes std matches host names in.
     san: ?[]const u8 = null,
+    san_critical: bool = false,
     /// DNS and IP entries in subjectAltName.
     identities: u32 = 0,
 
@@ -378,6 +398,7 @@ const Policy = struct {
                     var names = try single(value, 0x30);
                     if (names.len == 0) return invalid;
                     policy.san = value;
+                    policy.san_critical = critical;
                     // std picks DNS and IP entries by tag number alone, so
                     // every entry must carry its exact context-specific tag.
                     while (names.len != 0) {
@@ -406,6 +427,13 @@ const Policy = struct {
             }
         }
         return policy;
+    }
+
+    /// An empty subject leaves subjectAltName as the only name, so it must be
+    /// present and critical (RFC 5280 4.1.2.6); readExtensions refuses an
+    /// empty one.
+    fn named(self: Policy, subject: []const u8) bool {
+        return subject.len != 0 or (self.san != null and self.san_critical);
     }
 };
 
@@ -449,6 +477,7 @@ fn decode(encoded: []const u8, use: Use) Error!Decoded {
     try checkSignature(signature_algorithm, signature);
     // Unique identifiers are outside the profile; only extensions may follow.
     const policy = if (fields.len == 0) Policy{} else try Policy.readExtensions(try single(fields, 0xa3));
+    if (!policy.named(subject)) return invalid;
     return .{
         .tbs = tbs.encoded,
         .issuer = issuer,
@@ -538,7 +567,7 @@ const testing = std.testing;
 fn fixture(comptime file: []const u8) []const u8 {
     comptime {
         @setEvalBranchQuota(200_000);
-        const pem = @embedFile("testdata/" ++ file ++ ".pem");
+        const pem = @embedFile("testdata/" ++ file ++ ".crt");
         const begin = "-----BEGIN CERTIFICATE-----";
         const start = std.mem.indexOf(u8, pem, begin).? + begin.len;
         const stop = std.mem.indexOf(u8, pem, "-----END CERTIFICATE-----").?;
@@ -566,6 +595,7 @@ const leaf_ed25519 = fixture("leaf_ed25519");
 const leaf_client_auth = fixture("leaf_client_auth");
 const leaf_below_sub = fixture("leaf_below_sub");
 const leaf_cn_only = fixture("leaf_cn_only");
+const leaf_empty_subject = fixture("leaf_empty_subject");
 
 fn bundleOf(anchors: []const []const u8, now_sec: i64) !Certificate.Bundle {
     var bundle: Certificate.Bundle = .empty;
@@ -604,7 +634,7 @@ test "a CA -> intermediate -> server chain passes for RSA, EC and Ed25519 leaves
     const now = fixtureNow();
     var bundle = try bundleOf(&.{ unrelated_root, root }, now);
     defer bundle.deinit(testing.allocator);
-    for ([_][]const u8{ leaf, leaf_rsa, leaf_ed25519 }) |server| {
+    for ([_][]const u8{ leaf, leaf_rsa, leaf_ed25519, leaf_empty_subject }) |server| {
         var path: Path = .init(true, true);
         try handshake(&path, &.{ server, intermediate }, bundle, now);
         try testing.expectEqual(@as(u32, 1), path.intermediates_below);
@@ -700,13 +730,18 @@ test "malformed certificate encodings are refused before std parses them" {
 }
 
 test "std's view matches the checked decoding" {
-    for ([_][]const u8{ root, unrelated_root, intermediate, sub_intermediate, leaf, leaf_rsa, leaf_ed25519 }) |der| {
+    for ([_][]const u8{ root, unrelated_root, intermediate, sub_intermediate, leaf, leaf_rsa, leaf_ed25519, leaf_empty_subject }) |der| {
         const cert = try check(der, .anchor);
         try testing.expect(same(cert.parsed.certificate.buffer, der));
         try testing.expect(cert.parsed.validity.not_before < cert.parsed.validity.not_after);
     }
     // The leaf's identities are the three subjectAltName entries.
     try testing.expectEqual(@as(u32, 3), (try check(leaf, .peer)).policy.identities);
+    const unnamed = try check(leaf_empty_subject, .peer);
+    try testing.expectEqual(@as(usize, 0), unnamed.parsed.subject().len);
+    try testing.expect(unnamed.policy.san_critical);
+    var path: Path = .init(true, true);
+    try (try path.peer(leaf_empty_subject, 0)).verifyHostName("service.core-https.test");
 }
 
 test "signature algorithm identifiers must agree and be supported" {
@@ -755,6 +790,44 @@ test "integers, keys and times use strict encodings" {
         var rest = bad;
         try testing.expectError(invalid, time(&rest));
     }
+}
+
+test "RSA moduli have their exact size and signatures match the modulus length" {
+    inline for ([_]usize{ 256, 384, 512 }) |len| {
+        const full: [len]u8 = @splat(0x80);
+        try testing.expect(rsaModulus(&full));
+        // One bit short of the size its byte length suggests.
+        const short: [len]u8 = @splat(0x7f);
+        try testing.expect(!rsaModulus(&short));
+        try testing.expect(rsaHandshakeSignature(len, len));
+        try testing.expect(!rsaHandshakeSignature(len, len - 1));
+        try testing.expect(!rsaHandshakeSignature(len, len + 1));
+        try testing.expect(!rsaHandshakeSignature(len, 0));
+    }
+    for ([_]usize{ 128, 255, 257, 383, 513 }) |len| {
+        try testing.expect(!rsaModulusLen(len));
+        try testing.expect(!rsaHandshakeSignature(len, len));
+    }
+    // The 2048-bit intermediate and 3072-bit server keys are full size.
+    for ([_][]const u8{ intermediate, leaf_rsa }) |der| {
+        const key = (try check(der, .peer)).parsed.pubKey();
+        var fields = try single(key, 0x30);
+        try testing.expect(rsaModulus(try unsigned(&fields, 512)));
+    }
+}
+
+test "an empty subject needs a critical subjectAltName" {
+    const san = comptime sanValue(tlv(0x82, "example.com"));
+    const critical: Policy = .{ .san = san, .san_critical = true };
+    const plain: Policy = .{ .san = san };
+    try testing.expect(critical.named(""));
+    try testing.expect(!plain.named(""));
+    try testing.expect(!(Policy{}).named(""));
+    try testing.expect(plain.named("\x31\x00"));
+    try testing.expect((Policy{}).named("\x31\x00"));
+    const read = try Policy.readExtensions(extensions(extension(17, true, san)));
+    try testing.expect(read.san_critical and read.named(""));
+    try testing.expect(!(try Policy.readExtensions(extensions(extension(17, false, san)))).named(""));
 }
 
 test "issuer and leaf roles, path length, usage and purpose are independent requirements" {

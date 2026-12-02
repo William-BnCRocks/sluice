@@ -1,7 +1,9 @@
 //! Derive a TLS client from an audited Zig source. Every certificate the
 //! client parses, from the peer or from the trust anchor that ends the path, is
 //! decoded and checked by `certificate_policy.zig` first, for an explicit CA
-//! bundle and for the Windows system-root refresh alike.
+//! bundle and for the Windows system-root refresh alike. RSA handshake
+//! signatures must be as long as the modulus, and Ed25519 server keys reach
+//! the Ed25519 verifier the audited source already contains.
 
 const std = @import("std");
 
@@ -127,6 +129,27 @@ const edits = [_]Edit{
         \\                        switch (handshake_state) {
         \\                            .trust_chain_established => {},
         \\                            .certificate => return error.TlsCertificateNotVerified, // sluice
+        ,
+    },
+    .{
+        // The audited verifier below has an Ed25519 branch, but the stock key
+        // category check rejects the scheme before reaching it.
+        .find =
+        \\            => .rsassa_pss,
+        \\            else => return error.TlsBadSignatureScheme,
+        ,
+        .replace =
+        \\            => .rsassa_pss,
+        \\            .ed25519 => .curveEd25519, // sluice
+        \\            else => return error.TlsBadSignatureScheme,
+        ,
+    },
+    .{
+        .find = "                        const sig = RsaSignature.fromBytes(modulus_len, encoded_sig);",
+        .replace =
+        \\                        // sluice: fromBytes copies without comparing lengths.
+        \\                        if (!policy.rsaHandshakeSignature(modulus_len, encoded_sig.len)) return error.TlsBadRsaSignatureBitCount;
+        \\                        const sig = RsaSignature.fromBytes(modulus_len, encoded_sig);
         ,
     },
     .{
@@ -311,4 +334,10 @@ test "the compiler's std client derives with a single guarded certificate path" 
     // The OS verdict alone no longer establishes trust.
     try std.testing.expectEqual(@as(usize, 0), count(derived, "tryDownloadRootCert"));
     try std.testing.expectEqual(@as(usize, 0), count(derived, "the os has verified"));
+    // Ed25519 server keys reach the one Ed25519 verifier the audited source has.
+    try std.testing.expectEqual(@as(usize, 1), count(source, "inline .ed25519 => |comptime_scheme| {"));
+    try std.testing.expectEqual(@as(usize, 1), count(derived, ".ed25519 => .curveEd25519, // sluice"));
+    // RSA handshake signatures are length-checked before the fixed-size copy.
+    try std.testing.expectEqual(@as(usize, 1), count(derived, "RsaSignature.fromBytes("));
+    try std.testing.expectEqual(@as(usize, 1), count(derived, "if (!policy.rsaHandshakeSignature(modulus_len, encoded_sig.len))"));
 }

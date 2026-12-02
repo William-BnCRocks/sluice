@@ -59,8 +59,9 @@ def issue(directory, name, issuer_key, issuer_cert, subject, extensions, key_typ
     """Signs a new key for `subject` with the issuer; returns (key, cert)."""
     key, csr, cert, ext = (directory / f"{name}.{n}" for n in ("key", "csr", "pem", "ext"))
     ext.write_text(extensions)
-    new_key = (["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"] if key_type == "ec"
-               else ["-newkey", "rsa:2048"])
+    new_key = {"ec": ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"],
+               "rsa": ["-newkey", "rsa:2048"],
+               "ed25519": ["-newkey", "ed25519"]}[key_type]
     openssl("req", "-new", *new_key, "-nodes", "-keyout", str(key), "-out", str(csr), "-subj", subject)
     openssl("x509", "-req", "-in", str(csr), "-CA", str(issuer_cert), "-CAkey", str(issuer_key),
             "-set_serial", str(next(SERIALS)), "-days", "2", "-sha256", "-extfile", str(ext), "-out", str(cert))
@@ -100,11 +101,11 @@ def oracle(ca_cert, leaf_cert, *intermediates):
 def committed_policy_fixtures(testdata):
     """The certificate_policy.zig fixtures get the expected openssl verdicts."""
     def verdict(leaf, *intermediates):
-        ok, text = oracle(testdata / "root.pem", testdata / f"{leaf}.pem",
-                          *(testdata / f"{i}.pem" for i in intermediates))
+        ok, text = oracle(testdata / "root.crt", testdata / f"{leaf}.crt",
+                          *(testdata / f"{i}.crt" for i in intermediates))
         return ok, text
 
-    for leaf in ("leaf", "leaf_rsa", "leaf_ed25519"):
+    for leaf in ("leaf", "leaf_rsa", "leaf_ed25519", "leaf_empty_subject"):
         ok, text = verdict(leaf, "intermediate")
         assert ok, (leaf, text)
     for leaf, intermediates, reason in [
@@ -303,6 +304,7 @@ def main():
         ca_key, ca_cert = make_ca(directory, "fixture-ca")
         _, other_ca = make_ca(directory, "unrelated-ca")
         leaf_key, leaf_cert = make_leaf(directory, "leaf", ca_key, ca_cert)
+        ed_key, ed_leaf = make_leaf(directory, "ed25519-leaf", ca_key, ca_cert, key_type="ed25519")
         # CA -> intermediate (no CA may follow it) -> RSA server, sent with its intermediate.
         mid_key, mid_cert = make_intermediate(directory, "intermediate", ca_key, ca_cert, path_len=0)
         chain_key, chain_leaf = make_leaf(directory, "chain-leaf", mid_key, mid_cert, key_type="rsa")
@@ -313,6 +315,7 @@ def main():
         # The reference verifier's verdict on each chain, before any connection.
         for label, verdict, expected in [
             ("CA -> server", oracle(ca_cert, leaf_cert), True),
+            ("CA -> Ed25519 server", oracle(ca_cert, ed_leaf), True),
             ("CA -> intermediate -> server", oracle(ca_cert, chain_leaf, mid_cert), True),
             ("server under an unrelated CA", oracle(other_ca, chain_leaf, mid_cert), False),
             ("client-only leaf", oracle(ca_cert, client_leaf, mid_cert), False),
@@ -324,6 +327,7 @@ def main():
             print(f"oracle: {label}: {'accepted' if expected else 'rejected'} ({reason.rsplit(': ', 1)[-1]})")
 
         with Fixture(leaf_cert, leaf_key) as fixture, \
+                Fixture(ed_leaf, ed_key) as ed_server, \
                 Fixture(served_chain(directory, "chain", chain_leaf, mid_cert), chain_key) as chain_server, \
                 Fixture(served_chain(directory, "client", client_leaf, mid_cert), client_key) as client_server, \
                 Fixture(served_chain(directory, "deep", deep_leaf, sub_cert, mid_cert), deep_key) as deep_server:
@@ -412,6 +416,12 @@ def main():
             # Without --connect the URL host is resolved and dialed (`localhost` from the
             # hosts file); the name check still applies to that host.
             rejected("resolved localhost", "localhost", ca_cert, "CertificateHostMismatch", connect=False)
+
+            # The Ed25519 server key signs the TLS 1.3 CertificateVerify.
+            accepted("/hello", "GET /hello HTTP/1.1", hello(ed_server), server=ed_server)
+            print("accepted: CA -> Ed25519 server (TLS 1.3 CertificateVerify)")
+            rejected("Ed25519 server under an unrelated CA", HOST, other_ca, "TlsCertificateNotVerified",
+                     server=ed_server)
 
             # Certificate paths through an intermediate CA, matching the oracle above.
             accepted("/hello", "GET /hello HTTP/1.1", hello(chain_server), server=chain_server)
