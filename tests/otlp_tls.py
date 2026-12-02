@@ -191,7 +191,7 @@ class Collector:
 
 
 def export(fixture, resolver, work, ca, host, port, addresses, attempt_ms=2000):
-    (work / "addresses").write_text("".join(f"{a}\n" for a in addresses) + "end\n")
+    (work / "addresses").write_bytes("".join(f"{a}\n" for a in addresses).encode("ascii") + b"end\n")
     url = f"https://{host}:{port}/v1/traces?tenant=a"
     proc = subprocess.run([fixture, ca, url, resolver, "addresses", str(attempt_ms)], cwd=work,
                           capture_output=True, timeout=CHILD_WALL_SECONDS, text=True)
