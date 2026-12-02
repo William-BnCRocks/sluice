@@ -622,8 +622,8 @@ fn writeTlsHttp1Response(
                 if (n > chunk_payload.len) break;
                 const hdr = std.fmt.bufPrint(&chunk_hdr, "{x}\r\n", .{n}) catch break;
                 if (!writeTlsStreamSlice(io, stream, ssl, hdr, write_timeout_ms, &write_budget_ns)) break;
-                if (!writeTlsStreamSlice(io, stream, chunk_payload[0..n], write_timeout_ms, &write_budget_ns)) break;
-                if (!writeTlsStreamSlice(io, stream, "\r\n", write_timeout_ms, &write_budget_ns)) break;
+                if (!writeTlsStreamSlice(io, stream, ssl, chunk_payload[0..n], write_timeout_ms, &write_budget_ns)) break;
+                if (!writeTlsStreamSlice(io, stream, ssl, "\r\n", write_timeout_ms, &write_budget_ns)) break;
             }
             if (finished_cleanly) {
                 _ = writeTlsStreamSlice(io, stream, ssl, "0\r\n\r\n", write_timeout_ms, &write_budget_ns);
@@ -1158,6 +1158,7 @@ pub fn serveHttp1Listener(
 
         const is_head_req = switch (outcome) {
             .ok => |req_bytes| isHeadRequestBytes(req_bytes),
+            .payload_too_large => isHeadRequestBytes(read_slice),
             else => false,
         };
         const resp: http_server.Response = switch (outcome) {
@@ -1346,6 +1347,7 @@ pub fn serveTlsListener(
 
         const is_head_req = switch (outcome) {
             .ok => |req_bytes| isHeadRequestBytes(req_bytes),
+            .payload_too_large => isHeadRequestBytes(read_slice),
             else => false,
         };
         const resp: http_server.Response = switch (outcome) {
