@@ -551,6 +551,16 @@ fn validateCorsOrigin(origin: []const u8) CorsOriginError!void {
     for (origin) |ch| if (ch <= 0x20 or ch >= 0x7f) return error.InvalidCorsOrigin;
 }
 
+fn checkConfiguredCorsOrigin(origin: []const u8) CorsOriginError!void {
+    validateCorsOrigin(origin) catch |err| {
+        switch (err) {
+            error.CorsOriginTooLong => std.debug.print("--cors-origin is {d} bytes; the limit is {d} bytes for this build\n", .{ origin.len, cors_origin_bytes_max }),
+            error.EmptyCorsOrigin, error.InvalidCorsOrigin => std.debug.print("--cors-origin must be one origin or *, using printable ASCII without spaces\n", .{}),
+        }
+        return err;
+    };
+}
+
 fn requestCors(allowed: ?[]const u8, method: http_wire.Method, origin: ?[]const u8, preflight: bool) http_middleware.CorsDecision {
     const origins = [_][]const u8{allowed orelse return .{ .allowed = true }};
     return http_middleware.evaluateCors(.{ .allowed_origins = &origins }, method, origin, preflight);
@@ -2007,6 +2017,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (cors_origin) |origin| try checkConfiguredCorsOrigin(origin);
     if (show_help) {
         std.debug.print(
             "sluice-server — TlsPump-powered single-binary direct-TLS 1.3 (TCP h2+h1+ws+sse, UDP h3+stun, ACME hot-swap, mTLS, Proxy, Static, Admin) server\n" ++
@@ -2057,15 +2068,12 @@ pub fn main(init: std.process.Init) !void {
         if (global_proxy_config.workers) |w| workers = std.math.clamp(w, 1, workers_max);
         if (cert_dir == null and global_proxy_config.cert_dir.len > 0) cert_dir = global_proxy_config.cert_dir.slice();
         if (static_dir == null and global_proxy_config.static_dir.len > 0) static_dir = global_proxy_config.static_dir.slice();
-        if (cors_origin == null and global_proxy_config.cors_origin.len > 0) cors_origin = global_proxy_config.cors_origin.slice();
-    }
-    if (cors_origin) |origin| validateCorsOrigin(origin) catch |err| {
-        switch (err) {
-            error.CorsOriginTooLong => std.debug.print("--cors-origin is {d} bytes; the limit is {d} bytes for this build\n", .{ origin.len, cors_origin_bytes_max }),
-            error.EmptyCorsOrigin, error.InvalidCorsOrigin => std.debug.print("--cors-origin must be one origin or *, using printable ASCII without spaces\n", .{}),
+        if (cors_origin == null and global_proxy_config.cors_origin.len > 0) {
+            const origin = global_proxy_config.cors_origin.slice();
+            try checkConfiguredCorsOrigin(origin);
+            cors_origin = origin;
         }
-        return err;
-    };
+    }
     if (cli_upstream) |up_spec| {
         const hp = try http_server.proxy.parseHostPort(up_spec);
         try global_proxy_config.addRoute("*", "/", hp.host, hp.port, false);
