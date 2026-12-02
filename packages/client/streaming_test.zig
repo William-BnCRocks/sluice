@@ -143,6 +143,7 @@ test "bodyless responses leave the writer and transport untouched" {
         "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n",
         "HTTP/1.1 204 No Content\r\n\r\n",
         "HTTP/1.1 304 Not Modified\r\nContent-Length: 50\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\n\r\nupgraded bytes",
     }, 0..) |response, i| {
         var request: [64]u8 = undefined;
         var exchange: Exchange = .{ .request = .fixed(&request), .response = response };
@@ -152,6 +153,7 @@ test "bodyless responses leave the writer and transport untouched" {
         var writer: std.Io.Writer = .fixed(&.{});
         try expectEqual(0, try head.writeBodyTo(exchange.transport(), &writer, &.{}, 0));
         try expectEqual(1, exchange.reads);
+        if (head.status == 101) try expectEqualStrings("upgraded bytes", head.initial_body);
     }
 }
 
