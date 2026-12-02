@@ -60,7 +60,9 @@ pub fn parseHttpsUrl(url: []const u8, path_buf: []u8) error{ InvalidUrl, Unsuppo
     // Certificates are checked against a DNS name, so IP literals are refused.
     net.HostName.validate(host) catch return error.InvalidUrl;
     const tls_name = tlsDnsName(host);
-    if (tls_name.len == 0) return error.InvalidUrl;
+    if (tls_name.len == 0 or uri.port == 0) return error.InvalidUrl;
+    const last_label = if (std.mem.lastIndexOfScalar(u8, tls_name, '.')) |dot| tls_name[dot + 1 ..] else tls_name;
+    if (isNumericHostLabel(last_label)) return error.InvalidUrl;
     if (net.IpAddress.parse(tls_name, 0)) |_| return error.InvalidUrl else |_| {}
 
     // `std.Uri.parse` has validated the URL; slice the raw text after the
@@ -69,11 +71,25 @@ pub fn parseHttpsUrl(url: []const u8, path_buf: []u8) error{ InvalidUrl, Unsuppo
     const start = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
     const end = std.mem.indexOfScalar(u8, rest, '#') orelse rest.len;
     const raw = rest[start..end];
+    for (raw) |byte| if (byte <= 0x20 or byte >= 0x7f) return error.InvalidUrl;
     const path = if (raw.len != 0 and raw[0] == '/')
         raw
     else
         std.fmt.bufPrint(path_buf, "/{s}", .{raw}) catch return error.UrlTooLong;
     return .{ .host = host, .port = uri.port orelse 443, .path = path };
+}
+
+// Resolvers may interpret a numeric last label as an IPv4 address in
+// single-number, abbreviated, octal or hexadecimal notation.
+fn isNumericHostLabel(label: []const u8) bool {
+    if (label.len == 0) return false;
+    if (std.ascii.startsWithIgnoreCase(label, "0x")) {
+        if (label.len == 2) return false;
+        for (label[2..]) |byte| if (!std.ascii.isHex(byte)) return false;
+    } else {
+        for (label) |byte| if (!std.ascii.isDigit(byte)) return false;
+    }
+    return true;
 }
 
 /// Parses a `--connect` override such as `127.0.0.1:8443` or `[::1]:8443`.
@@ -346,6 +362,16 @@ test "absolute DNS names preserve their authority and exclude IP literals" {
     try std.testing.expectEqualStrings("service.example.test.", target.host);
     try std.testing.expectEqualStrings("service.example.test", tlsDnsName(target.host));
     try std.testing.expectError(error.InvalidUrl, parseHttpsUrl("https://127.0.0.1./", &buf));
+}
+
+test "HTTPS URLs require a DNS name, nonzero port and visible ASCII request target" {
+    var buf: [128]u8 = undefined;
+    for ([_][]const u8{
+        "https://127.1/",             "https://2130706433/",        "https://0X7f000001./",
+        "https://0177.0.0.1/",        "https://example.test:0/",    "https://example.test/a b",
+        "https://example.test/?q=\r", "https://example.test/a\x00", "https://example.test/a\x7f",
+    }) |url| try std.testing.expectError(error.InvalidUrl, parseHttpsUrl(url, &buf));
+    try std.testing.expectEqualStrings("/a%20b", (try parseHttpsUrl("https://node42.example/a%20b", &buf)).path);
 }
 
 test "parseDialOverride needs an IP literal with a port" {
