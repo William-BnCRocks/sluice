@@ -2524,7 +2524,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                                 .payload_too_large,
                             );
                             return;
-                        };
+                        }
                         if (dec.isDone()) {
                             if (res.consumed != encoded_body.len) {
                                 self.sendImmediateError(
