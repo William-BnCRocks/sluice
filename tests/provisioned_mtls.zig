@@ -60,6 +60,11 @@ const ClientMaterial = struct {
     }
 };
 
+fn expectHealthyQuic(response: *const h3.H3Response) !void {
+    if (!std.mem.eql(u8, response.status[0..response.status_len], "200") or
+        !std.mem.eql(u8, response.body[0..response.body_len], "ok")) return error.UnexpectedQuicResponse;
+}
+
 const Fixture = struct {
     io: std.Io,
     dir: std.Io.Dir,
@@ -319,42 +324,30 @@ pub fn main(init: std.process.Init) !void {
         .key = try std.fmt.bufPrint(&outsider_paths[1], "{s}/outsider/client.key", .{scratch_path}),
     };
 
-    // Two independent processes share the same read-only material.
-    const provisioned = [_][]const u8{ "--port", "0", "--h3-max", "4", "--mtls-provisioned-dir", "operator" };
-    var first = try fx.start("first.log", &provisioned);
-    var first_running = true;
-    defer if (first_running) {
-        _ = stop(io, &first.child) catch {};
-    };
-    var second = try fx.start("second.log", &provisioned);
-    var second_running = true;
-    defer if (second_running) {
-        _ = stop(io, &second.child) catch {};
-    };
-
+    const provisioned = [_][]const u8{ "--port", "0", "--h3-max", "8", "--mtls-provisioned-dir", "operator" };
     var response: [4096]u8 = undefined;
-    for ([_]*Server{ &first, &second }, [_]*ClientMaterial{ &anonymous, &untrusted }) |srv, refused_quic| {
+    for ([_][]const u8{ "first.log", "second.log" }, [_]*ClientMaterial{ &anonymous, &untrusted }) |log_name, refused_quic| {
+        var srv = try fx.start(log_name, &provisioned);
+        errdefer if (srv.child.id != null) {
+            _ = stop(io, &srv.child) catch {};
+        };
+
         const tcp = try trusted.getTcp(srv.port, &response);
         if (tcp.status != 200 or !std.mem.eql(u8, tcp.body, "ok")) return error.UnexpectedTcpResponse;
         const quic = try trusted.getQuic(srv.port);
-        if (!std.mem.eql(u8, quic.status[0..quic.status_len], "200")) return error.UnexpectedQuicResponse;
+        try expectHealthyQuic(&quic);
         if (anonymous.getTcp(srv.port, &response)) |_| return error.AnonymousTcpAccepted else |_| {}
         if (untrusted.getTcp(srv.port, &response)) |_| return error.UntrustedTcpAccepted else |_| {}
-        // A refused QUIC handshake ends this process's HTTP/3 service, so it runs last.
         if (refused_quic.getQuic(srv.port)) |_| return error.RefusedQuicAccepted else |_| {}
-        if ((try trusted.getTcp(srv.port, &response)).status != 200) return error.UnexpectedTcpResponse;
-    }
-    first_running = false;
-    const first_term = try stop(io, &first.child);
-    second_running = false;
-    const second_term = try stop(io, &second.child);
-    if (!first_term.success() or !second_term.success()) {
-        std.debug.print("provisioned servers exited with {f} and {f}\n", .{ first_term, second_term });
-        return error.UnexpectedShutdown;
+        const next_quic = try trusted.getQuic(srv.port);
+        try expectHealthyQuic(&next_quic);
+
+        const term = try stop(io, &srv.child);
+        if (!term.success()) return error.UnexpectedShutdown;
+        if (!std.mem.eql(u8, &operator_before, &try snapshot(io, scratch, "operator"))) return error.OperatorMaterialChanged;
     }
 
     // Nothing was generated or rewritten, including any client private key.
-    if (!std.mem.eql(u8, &operator_before, &try snapshot(io, scratch, "operator"))) return error.OperatorMaterialChanged;
     if (!std.mem.eql(u8, &client_before, &try snapshot(io, scratch, "client"))) return error.ClientMaterialChanged;
     try scratch.deleteFile(io, "first.log");
     try scratch.deleteFile(io, "second.log");
@@ -364,6 +357,10 @@ pub fn main(init: std.process.Init) !void {
     // leaves every supplied path as it was.
     try fx.expectRefused("missing-value.log", &.{"--mtls-provisioned-dir"}, "MissingMtlsProvisionedDir");
     try fx.expectRefused("option-value.log", &.{ "--mtls-provisioned-dir", "--port", "0" }, "MissingMtlsProvisionedDir");
+    try fx.expectRefused("missing-fixture-dir.log", &.{ "--mtls-dir", "--mtls-provisioned-dir", "operator" }, "MissingMtlsDir");
+    try fx.expectRefused("missing-cert-dir.log", &.{ "--cert-dir", "--mtls-provisioned-dir", "operator" }, "MissingCertDir");
+    try fx.expectRefused("missing-acme.log", &.{ "--acme-server", "--mtls-provisioned-dir", "operator" }, "MissingAcmeServer");
+    if (exists(io, scratch, "--mtls-provisioned-dir")) return error.FixtureDirectoryCreated;
     try fx.expectRefused("missing-dir.log", &.{ "--port", "0", "--mtls-provisioned-dir", "absent" }, "absent: FileNotFound");
     if (exists(io, scratch, "absent")) return error.MissingDirectoryCreated;
     try fx.expectRefused("both-mtls.log", &.{ "--port", "0", "--mtls-dir", "generated", "--mtls-provisioned-dir", "operator" }, "ConflictingMtlsDirectories");

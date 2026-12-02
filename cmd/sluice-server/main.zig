@@ -1991,9 +1991,13 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--static-dir")) {
             static_dir = args.next();
         } else if (std.mem.eql(u8, arg, "--cert-dir")) {
-            cert_dir = args.next();
+            const value = args.next() orelse return error.MissingCertDir;
+            if (value.len == 0 or value[0] == '-') return error.MissingCertDir;
+            cert_dir = value;
         } else if (std.mem.eql(u8, arg, "--mtls-dir")) {
-            mtls_dir = args.next();
+            const value = args.next() orelse return error.MissingMtlsDir;
+            if (value.len == 0 or value[0] == '-') return error.MissingMtlsDir;
+            mtls_dir = value;
         } else if (std.mem.eql(u8, arg, "--mtls-provisioned-dir")) {
             const dir_arg = args.next() orelse return error.MissingMtlsProvisionedDir;
             if (dir_arg.len == 0) return error.EmptyMtlsProvisionedDir;
@@ -2008,7 +2012,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--upstream")) {
             cli_upstream = args.next();
         } else if (std.mem.eql(u8, arg, "--acme-server")) {
-            acme_server = args.next();
+            const value = args.next() orelse return error.MissingAcmeServer;
+            if (value.len == 0 or value[0] == '-') return error.MissingAcmeServer;
+            acme_server = value;
         } else if (std.mem.eql(u8, arg, "--acme-domain")) {
             if (args.next()) |d| acme_domain = d;
         } else if (std.mem.eql(u8, arg, "--io-timeout-ms")) {

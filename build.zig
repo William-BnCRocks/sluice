@@ -385,7 +385,11 @@ pub fn build(b: *std.Build) void {
     run_provisioned_mtls.setCwd(b.path("."));
     run_provisioned_mtls.addArtifactArg(server_exe);
     const provisioned_mtls_step = b.step("provisioned-mtls", "Run live --mtls-provisioned-dir server starts with verified loopback TCP and QUIC clients");
-    provisioned_mtls_step.dependOn(&run_provisioned_mtls.step);
+    if (target.result.os.tag == .linux) {
+        provisioned_mtls_step.dependOn(&run_provisioned_mtls.step);
+    } else {
+        provisioned_mtls_step.dependOn(&b.addFail("The provisioned-mtls fixture requires a Linux target").step);
+    }
 
     // Hot-path microbenchmark runner (Milestone 16).
     const bench_exe = b.addExecutable(.{
