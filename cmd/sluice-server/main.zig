@@ -93,6 +93,9 @@ var global_ephemeral_rotate_pending: std.atomic.Value(bool) = std.atomic.Value(b
 var global_hist = telemetry.LatencyHistogram{};
 var global_meters: meters.Registry = .{};
 var global_spans = telemetry.SpanRing(64){};
+const SpanExporter = telemetry.otlp_export.SpanExporter(1024, 64);
+// Set before listeners start and cleared after they stop; null keeps push disabled.
+var global_span_exporter: ?*SpanExporter = null;
 var global_rate_limiter: ?http_middleware.TokenBucketTable(64) = null;
 var global_state_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 var global_requests_total: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
@@ -203,19 +206,25 @@ const Observation = struct {
                 if (std.mem.allEqual(u8, &trace_id, 0)) trace_id[15] = 1;
             }
         }
-        lockState();
-        defer unlockState();
-        global_meters.finish(self.admission.route, elapsed, self.status == null);
-        const status = self.status orelse return;
-        global_hist.record(elapsed);
-        _ = global_spans.push(.{
-            .trace_id = trace_id,
-            .span_id = span_id,
-            .parent_span_id = if (self.admission.parent) |p| p.span_id else null,
-            .start_ns = self.admission.epoch_ns,
-            .duration_ns = elapsed,
-            .status_code = status,
-        });
+        const rec: telemetry.SpanRecord = blk: {
+            lockState();
+            defer unlockState();
+            global_meters.finish(self.admission.route, elapsed, self.status == null);
+            const status = self.status orelse return;
+            global_hist.record(elapsed);
+            const span: telemetry.SpanRecord = .{
+                .trace_id = trace_id,
+                .span_id = span_id,
+                .parent_span_id = if (self.admission.parent) |p| p.span_id else null,
+                .start_ns = self.admission.epoch_ns,
+                .duration_ns = elapsed,
+                .status_code = status,
+            };
+            _ = global_spans.push(span);
+            break :blk span;
+        };
+        // The push queue is independent of the pull ring and never blocks.
+        if (global_span_exporter) |exporter| _ = exporter.offer(io, rec);
     }
 
     fn respond(self: *Observation, pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, resp: *const http_server.Response) !void {
@@ -265,6 +274,7 @@ fn buildMetricsScrape() !*meters.Scrape {
     const active = global_inflight_conns.load(.acquire);
     unlockState();
     try snapshot.format(&aggregate, dropped, active, &result.bytes.writer);
+    if (global_span_exporter) |exporter| try telemetry.otlp_export.formatMetrics(exporter.stats(), &result.bytes.writer);
     return result;
 }
 
@@ -1385,6 +1395,59 @@ test "HTTP/3 admission refuses guarded state changes before invoking the handler
     try std.testing.expect(!global_draining.load(.acquire));
 }
 
+test "completed HTTP/3 responses reach both the push queue and the pull ring" {
+    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    const io = std.testing.io;
+    const exporter = try std.testing.allocator.create(SpanExporter);
+    defer std.testing.allocator.destroy(exporter);
+    try exporter.configure(try telemetry.otlp_export.Endpoint.parse("http://127.0.0.1:9/v1/traces"), .{});
+    global_span_exporter = exporter;
+    defer global_span_exporter = null;
+    while (global_spans.pop()) |_| {}
+
+    var auth: H3Auth = .{ .io = io, .token = "fixture-token", .require_client_cert = false, .cors_origin = null };
+    var placeholder: u8 = 0;
+    var request: http_wire.quic_h3.H3Request = .{
+        .method = "GET",
+        .path = "/healthz",
+        .authorization = null,
+        .ssl = &placeholder,
+        .fetch_site = null,
+        .early_data = false,
+        .preflight = false,
+        .origin = null,
+        .traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    };
+    var status: [8]u8 = undefined;
+    var body: [4096]u8 = undefined;
+    const before_ns: i64 = @intCast(std.Io.Clock.real.now(io).nanoseconds);
+    const health = h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("200", status[0..health.status_len]);
+    health.on_handoff.?(&auth, true);
+    // A failed handoff counts as canceled and produces no span.
+    const dropped = h3AppDispatch(&auth, request, &status, &body);
+    dropped.on_handoff.?(&auth, false);
+
+    const s = exporter.stats();
+    try std.testing.expectEqual(@as(u64, 1), s.accepted);
+    try std.testing.expectEqual(@as(u32, 1), s.queued);
+    const rec = exporter.items[0];
+    try std.testing.expectEqualStrings("4bf92f3577b34da6a3ce929d0e0e4736", &std.fmt.bytesToHex(rec.trace_id, .lower));
+    try std.testing.expectEqualStrings("00f067aa0ba902b7", &std.fmt.bytesToHex(rec.parent_span_id.?, .lower));
+    try std.testing.expect(!std.mem.eql(u8, &rec.span_id, &rec.parent_span_id.?));
+    try std.testing.expect(rec.start_ns >= before_ns);
+    try std.testing.expectEqual(@as(u16, 200), rec.status_code);
+
+    request.path = "/admin/spans";
+    request.authorization = "Bearer fixture-token";
+    request.traceparent = null;
+    const pull = h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("200", status[0..pull.status_len]);
+    try std.testing.expect(std.mem.indexOf(u8, body[0..pull.body_len], "\"parentSpanId\":\"00f067aa0ba902b7\"") != null);
+    pull.on_handoff.?(&auth, true);
+    try std.testing.expectEqual(@as(u32, 2), exporter.stats().queued);
+}
+
 test {
     _ = meters;
     _ = admin_policy;
@@ -1900,6 +1963,8 @@ pub fn main(init: std.process.Init) !void {
     var admin_token_path: ?[]const u8 = null;
     var h3_probe_port: ?u16 = null;
     var h3_probe_path: []const u8 = "/healthz";
+    var otlp_endpoint: ?[]const u8 = null;
+    var otlp_timeout_ms: u32 = 2_000;
 
     var arg_buf: [8192]u8 = undefined;
     var arg_fba = std.heap.FixedBufferAllocator.init(&arg_buf);
@@ -1970,6 +2035,12 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--h3-probe")) {
             if (args.next()) |p_str| h3_probe_port = std.fmt.parseInt(u16, p_str, 10) catch null;
             if (args.next()) |path_str| h3_probe_path = path_str;
+        } else if (std.mem.eql(u8, arg, "--otlp-endpoint")) {
+            otlp_endpoint = args.next() orelse return error.MissingOtlpEndpoint;
+        } else if (std.mem.eql(u8, arg, "--otlp-timeout-ms")) {
+            const t_str = args.next() orelse return error.MissingOtlpTimeout;
+            otlp_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch return error.InvalidOtlpTimeout;
+            if (otlp_timeout_ms == 0) return error.InvalidOtlpTimeout;
         }
     }
 
@@ -1982,7 +2053,8 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--rate-limit <burst>]\n" ++
                 "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>] [--mtls-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
-                "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n",
+                "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n" ++
+                "                     [--otlp-endpoint http://<ip>[:port][/path]] [--otlp-timeout-ms <n>]\n",
             .{},
         );
         return;
@@ -2042,6 +2114,27 @@ pub fn main(init: std.process.Init) !void {
     }
     defer if (managed_routes) |*control| control.deinit();
     installRouteMeters();
+
+    // Declared before the listeners so its shutdown runs after every request path stops.
+    var otlp_worker: ?std.Io.Future(void) = null;
+    defer if (otlp_worker) |*worker| {
+        const exporter = global_span_exporter.?;
+        exporter.shutdown(io, worker);
+        global_span_exporter = null;
+        init.gpa.destroy(exporter);
+    };
+    if (otlp_endpoint) |text| {
+        const endpoint = try telemetry.otlp_export.Endpoint.parse(text);
+        const exporter = try init.gpa.create(SpanExporter);
+        errdefer init.gpa.destroy(exporter);
+        try exporter.configure(endpoint, .{
+            .attempt_timeout_ms = otlp_timeout_ms,
+            .shutdown_timeout_ms = otlp_timeout_ms,
+        });
+        otlp_worker = try io.concurrent(SpanExporter.run, .{ exporter, io });
+        global_span_exporter = exporter;
+        std.debug.print("sluice-server exporting spans to {s} (OTLP/HTTP JSON)\n", .{text});
+    }
 
     const handoff = QueuedProxyHandoff{ .io = io, .pump = &global_pump };
     if (origin_queue_prototype) {

@@ -1,10 +1,13 @@
 //! telemetry: Pure-Zig W3C traceparent parser/formatter, bounded span ring
 //! buffer with drop-on-full backpressure, fixed-bucket latency histogram,
 //! lock-protected atomic latency histogram, Prometheus text exposition formatter
-//! with optional custom metric lines, and OTLP/HTTP JSON span serializer.
+//! with optional custom metric lines, OTLP/HTTP JSON span serializer, and an
+//! opt-in bounded OTLP/HTTP span exporter (`otlp_export`).
 
 const std = @import("std");
 const assert = std.debug.assert;
+
+pub const otlp_export = @import("otlp_export.zig");
 
 pub const TraceContext = struct {
     trace_id: [16]u8,
@@ -920,4 +923,8 @@ test "AccessLogHook dispatches per-request completion metadata" {
     try std.testing.expectEqual(@as(u32, 1), cap.count);
     try std.testing.expectEqual(@as(u16, 200), cap.last_status);
     try std.testing.expectEqual(@as(usize, 12), cap.last_route_len);
+}
+
+test {
+    _ = otlp_export;
 }
