@@ -55,6 +55,27 @@ ZIG_GLOBAL_CACHE_DIR=/opt/zig-cache zig build test -Dprofile=full --summary all
 | `packages/webrtc` | Sans-IO WebRTC session adapter on isolated per-worker UDP media ports (`--stun-max`, `--stun-port`), live RFC 8489 STUN Binding responder, and TURN REST HMAC-SHA1 ephemeral credentials (`GET /webrtc/turn-credentials`). |
 | `packages/cluster` | Multi-node coordination (`/admin/cluster/*`): single-leader ACME renewal leases, 3-slot STEK rotation ring with `secureZero`, and monotonic mTLS revocation delta sync (`/admin/cluster/revoke-sync/:version/:serial`). |
 
+### Streaming HTTP client bodies
+
+Pass a reader and its byte length in `RequestOptions.upload`. The client writes the request head first. A completed upload consumes exactly the declared length in blocks that fit `wire_scratch`. An early rejection can return with unread bytes in the source. A short reader returns `error.EndOfStream`. A reader that can block needs its own cancellation or timeout. The live TCP and TLS clients check the exchange deadline between upload blocks. Use separate storage for the reader source, `wire_scratch`, and `head_buf`. To stream a download on a caller-owned transport, inspect the head before selecting a destination.
+
+```zig
+var head = try sluice.client.readResponseHeadOnTransport(transport, .{
+    .method = .PUT,
+    .host = host,
+    .path = signed_target,
+    .headers = signed_headers,
+    .upload = .{ .reader = source, .length = file_size },
+}, &wire_scratch, &head_buf);
+if (head.status != 200) return error.UnexpectedStatus;
+const bytes_written = try head.writeBodyTo(transport, sink, &wire_scratch, max_download_bytes);
+try sink.flush();
+```
+
+With `requestHttp1` or `requestTls13`, set `response_sink.selectWriter` to inspect the final head and choose a writer while the connection is open. Set `max_body_bytes` to the download limit. The result reports `streamed_bytes`. The caller flushes the writer.
+
+Keep the head buffer alive until the transfer finishes. The limit counts decoded bytes. Use a single outstanding request on the transport. A custom transport can supply `readAvailableFn` to detect an early response between upload blocks. Its optional `writeUploadFn` can poll for responses while a write waits for socket space. The built-in TCP and TLS transports do both. A framed response with surplus bytes already read returns `error.UnexpectedResponseBytes`. On a transfer error the sink can contain a partial body. Close a caller-owned connection after an upload rejection or when abandoning a response.
+
 ### Deterministic duplex streams
 
 Use `sluice.core_io.SimStreamPair` to test code that reads and writes a TCP-like byte stream. The pair borrows a caller-provided buffer and divides it between the two directions.
