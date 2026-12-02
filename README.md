@@ -123,6 +123,14 @@ Run `sluice-server` directly in front of an upstream service (one-liner or decla
 ./zig-out/bin/sluice-server --config deploy/sluice.example.json --cert-dir /var/lib/sluice/certs
 ```
 
+### Route metrics
+
+The authenticated `/metrics` scrape includes `sluice_route_request_duration_seconds`, a Prometheus histogram in seconds. Its `_count` series counts responses handed to the transport. Its buckets and sum measure elapsed time from admission by the request dispatcher through response handoff, including upstream wait time. For streaming responses the measurement ends at header and body-source handoff. `sluice_route_requests_canceled_total` counts failed handoffs separately. `sluice_tcp_connections_active` reports the active TCP connections.
+
+Proxy series use the configured host pattern, path prefix and upstream endpoint. A wildcard route has one series across all matching hosts and query strings. An upstream change creates a distinct series. Unchanged routes retain their counters through configuration reloads. The bounded registry keeps recently retired meters until their slots are needed and protects any meter with a request in flight.
+
+The existing process-wide histogram remains available. Spans use a wall-clock start, a monotonic duration and the caller's valid W3C trace ID and parent span ID.
+
 ### Preview and publish HTTP proxy routes
 
 The shipped service keeps public health probes available on `/healthz` and `/readyz`. Sluice-owned `/admin/*` and `/metrics` return 403 until an operator token is configured. With a configured token, a missing or invalid bearer credential returns 401. This applies to HTTP/1.1, HTTP/2, and HTTP/3. Sluice serves `/metrics` locally, including requests with a query string, and keeps its operator bearer out of forwarded requests. Browser clients using the configured CORS origin can preflight an authenticated request. The managed route publication API remains on the TCP listener. HTTP/3 uses the same configured client CA and server certificate chain as TCP when `--mtls-dir` is enabled.

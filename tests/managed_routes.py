@@ -19,6 +19,8 @@ import time
 def upstream(name):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path.startswith("/timed?"):
+                time.sleep(0.15)
             payload = name.encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(payload)))
@@ -96,6 +98,32 @@ def run(binary, check_http2=False, check_http3=False):
             raise RuntimeError("server did not become ready")
 
         stop = start()
+        # The trace must survive the pump recycling the inline request buffer.
+        trace_id, parent_id = "1234567890abcdef1234567890abcdef", "1234567890abcdef"
+        wall_start = time.time_ns()
+        assert request("/timed?arbitrary-client-value", headers={
+            "Host": "varying.example.test", "traceparent": f"00-{trace_id}-{parent_id}-01"})[2] == b"first"
+        wall_end = time.time_ns()
+        export = json.loads(request("/admin/spans", headers=auth)[2])
+        spans = export["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        traced = next(s for s in spans if s["traceId"] == trace_id)
+        assert traced["parentSpanId"] == parent_id and traced["spanId"] != parent_id
+        epoch = int(traced["startTimeUnixNano"])
+        assert wall_start <= epoch <= wall_end and int(traced["endTimeUnixNano"]) - epoch >= 130_000_000
+        status, _, scrape = request("/metrics", headers=auth)
+        assert status == 200
+        label = f'route="/",host="*.example.test",upstream="127.0.0.1:{first}"'.encode()
+        assert b"sluice_route_request_duration_seconds_count{" + label + b"} 1\n" in scrape
+        total = next(row for row in scrape.splitlines() if row.startswith(b"sluice_route_request_duration_seconds_sum{" + label))
+        assert float(total.split()[-1]) >= .13
+        assert b"arbitrary-client-value" not in scrape and b"varying.example.test" not in scrape
+        assert int(next(row for row in scrape.splitlines() if row.startswith(b"sluice_tcp_connections_active ")).split()[-1]) >= 1
+        # Request counters survive an unconsumed 64-entry span ring and query churn.
+        for i in range(70):
+            assert request(f"/item?q={i}", headers={"Host": "another.example.test"})[2] == b"first"
+        overflow_scrape = request("/metrics", headers=auth)[2]
+        assert b"sluice_route_request_duration_seconds_count{" + label + b"} 71\n" in overflow_scrape
+        assert b"another.example.test" not in overflow_scrape and b"/item" not in overflow_scrape
         for protected in ("/metrics", "/metrics?format=text", "/admin/routes", "/admin/routes?readback"):
             assert request(protected)[0] == 401
             assert request(protected, headers=auth)[0] == 200
@@ -192,7 +220,15 @@ def run(binary, check_http2=False, check_http3=False):
         assert request(apply, "POST", b"", staged)[0] == 200
         assert request("/admin/routes", headers=auth)[2] == large
         assert request("/api", headers={"Host": "app255.example.test"})[2] == b"second"
+        status, _, full_scrape = request("/metrics", headers=auth)
+        used_route = f'sluice_route_request_duration_seconds_count{{route="/api",host="app255.example.test",upstream="127.0.0.1:{second}"}} 1'.encode()
+        assert status == 200 and used_route in full_scrape.splitlines() and len(full_scrape) > 65_536
+        assert long_host.encode() in full_scrape
         if check_http2:
+            h2_scrape = subprocess.check_output(["curl", "--http2", "-ksS", "--max-time", "8",
+                "-H", "Authorization: Bearer local-test", "-w", "\\n%{http_version} %{http_code}",
+                f"https://127.0.0.1:{port}/metrics"])
+            assert h2_scrape.endswith(b"\n2 200") and used_route in h2_scrape.splitlines()
             def http2_host(host):
                 result = subprocess.check_output([
                     "curl", "--http2", "--insecure", "--silent", "--show-error", "--max-time", "5",
