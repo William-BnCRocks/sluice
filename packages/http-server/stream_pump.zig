@@ -23,7 +23,11 @@ const h2_method_bytes = 16;
 const h2_path_bytes = 256;
 // A full DNS hostname, optional trailing dot, colon and five-digit port.
 const h2_authority_bytes = http_server.snapshot.host_bytes_max + 7;
-pub const h2_extra_header_bytes = 512;
+/// Ordinary request fields, kept in arrival order. Leaves room for a browser
+/// preflight whose Origin and same-origin Referer each use up to half of what
+/// remains after the reserve.
+pub const h2_extra_header_bytes = 1536;
+pub const h2_extra_header_reserve_bytes = 768;
 const h2_auth_line_bytes = 512;
 const h2_body_bytes = 1024;
 pub const h2_raw_req_bytes: u32 = h2_method_bytes + h2_path_bytes + h2_authority_bytes +
@@ -607,9 +611,13 @@ test "HTTP/2 translation preserves a full set of bounded request fields" {
     st.extra_hdrs[0..3].* = "x: ".*;
     st.extra_hdrs[st.extra_hdrs.len - 2 ..].* = "\r\n".*;
     st.extra_hdrs_len = st.extra_hdrs.len;
+    @memset(&st.authorization, 't');
+    st.authorization_len = st.authorization.len;
     @memset(&st.body_buf, 'b');
     st.body_len = st.body_buf.len;
     const raw = st.raw_req_buf[0..st.buildRawHttp1()];
+    // Only the four-digit Content-Length leaves a byte of the five-digit reserve unused.
+    try std.testing.expectEqual(h2_raw_req_bytes - 1, raw.len);
     try std.testing.expect(std.mem.indexOf(u8, raw, &st.extra_hdrs) != null);
     try std.testing.expect(std.mem.indexOf(u8, raw, "\r\nContent-Length: 1024\r\n\r\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, raw, &st.body_buf));

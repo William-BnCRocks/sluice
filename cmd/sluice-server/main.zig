@@ -531,10 +531,13 @@ const AppServer = http_server.Server(.{
 });
 
 // Keep room for framing and other response fields in HTTP/1. With HTTP/2
-// enabled, Origin must also share request header storage with ordinary
-// preflight, user-agent and content-negotiation fields.
+// enabled, Origin and a same-origin Referer share request header storage with
+// ordinary preflight, user-agent and content-negotiation fields.
 const cors_origin_bytes_max: usize = if (build_options.enable_h2)
-    @min(http_server.stream_pump.h2_extra_header_bytes - 128, http_server.stream_pump.h1_resp_head_bytes - 4096)
+    @min(
+        (http_server.stream_pump.h2_extra_header_bytes - http_server.stream_pump.h2_extra_header_reserve_bytes) / 2,
+        http_server.stream_pump.h1_resp_head_bytes - 4096,
+    )
 else
     http_server.stream_pump.h1_resp_head_bytes - 4096;
 
@@ -1930,9 +1933,9 @@ pub fn main(init: std.process.Init) !void {
     var h3_probe_port: ?u16 = null;
     var h3_probe_path: []const u8 = "/healthz";
 
-    var arg_buf: [8192]u8 = undefined;
-    var arg_fba = std.heap.FixedBufferAllocator.init(&arg_buf);
-    var args = try init.minimal.args.iterateAllocator(arg_fba.allocator());
+    // Windows decodes the whole command line into one buffer; option values borrow it until exit.
+    var args = try init.minimal.args.iterateAllocator(init.gpa);
+    defer args.deinit();
     _ = args.next();
     var first_arg = true;
     while (args.next()) |arg| {

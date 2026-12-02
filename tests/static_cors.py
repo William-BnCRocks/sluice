@@ -16,6 +16,7 @@ import time
 
 
 PAYLOAD = b"static data\n" * 1024
+CORS_FIELDS = {"access-control-allow-origin", "access-control-allow-methods", "access-control-allow-headers"}
 
 
 def stop(proc):
@@ -58,6 +59,47 @@ def startup_failure(binary, *args):
     completed = subprocess.run([binary, "--port", "0", *args], capture_output=True, timeout=10)
     assert completed.returncode != 0, completed
     return completed.stderr.decode()
+
+
+def origin_limit(binary):
+    help_text = subprocess.run([binary, "--help"], capture_output=True, timeout=10).stderr.decode()
+    return int(re.search(r"--cors-origin .* at most (\d+) bytes", help_text).group(1))
+
+
+def check_startup(binary, limit):
+    """Startup checks need no listener, so they also run on builds without TLS."""
+    longest = "https://" + "a" * (limit - len("https://"))
+    completed = subprocess.run([binary, "--cors-origin", longest, "--help"], capture_output=True, timeout=10)
+    assert completed.returncode == 0, completed
+    message = startup_failure(binary, "--cors-origin", longest + "a")
+    assert f"--cors-origin is {limit + 1} bytes; the limit is {limit}" in message, message
+    assert "CorsOriginTooLong" in message, message
+    assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin")
+    assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin", "--h3-once")
+    assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin", "-h")
+    assert "InvalidCorsOrigin" in startup_failure(binary, "--cors-origin", "https://app.example extra")
+
+
+def browser_preflight(origin):
+    """Fields a current desktop browser sends on a same-site credentialed preflight."""
+    return (
+        "Accept: */*",
+        "Accept-Encoding: gzip, deflate, br, zstd",
+        "Accept-Language: en-US,en;q=0.9",
+        "Access-Control-Request-Headers: authorization",
+        "Access-Control-Request-Method: POST",
+        "Origin: " + origin,
+        "Priority: u=1, i",
+        "Referer: " + origin + "/",
+        'Sec-CH-UA: "Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
+        "Sec-CH-UA-Mobile: ?0",
+        'Sec-CH-UA-Platform: "Windows"',
+        "Sec-Fetch-Dest: empty",
+        "Sec-Fetch-Mode: cors",
+        "Sec-Fetch-Site: same-site",
+        "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    )
 
 
 def wire(port, version, directory, path="/static/file", method="GET", headers=()):
@@ -144,9 +186,8 @@ def check_wire(binary, directory, http1_only):
             assert fields.get("Transfer-Encoding", "").lower() == "chunked"
             check_headers(fields, long_origin, True)
 
-    help_text = subprocess.run([binary, "--help"], capture_output=True, timeout=10).stderr.decode()
-    limit = int(re.search(r"--cors-origin .* at most (\d+) bytes", help_text).group(1))
-    assert limit == (8192 if http1_only else 384), help_text
+    limit = origin_limit(binary)
+    assert limit == (8192 if http1_only else 384), limit
     longest = "https://" + "a" * (limit - len("https://"))
     with service(binary, directory, longest) as port:
         origin_header = "Origin: " + longest
@@ -161,16 +202,19 @@ def check_wire(binary, directory, http1_only):
             assert status == 204
             check_headers(fields, longest, True)
             assert fields["Access-Control-Allow-Methods"] == "GET, POST, OPTIONS", fields
+            if not http1_only:
+                # An 8192-byte Origin and Referer together exceed the 16 KiB HTTP/1 request head.
+                status, fields, data = wire(port, version, directory, "/static/small", "OPTIONS",
+                                            browser_preflight(longest))
+                assert (status, data) == (204, b""), (status, fields)
+                check_headers(fields, longest, True)
+                assert {name.lower() for name in fields if name.lower().startswith("access-control-")} == CORS_FIELDS
+                assert fields.get_all("Access-Control-Allow-Methods") == ["GET, POST, OPTIONS"], fields
+                assert fields.get_all("Access-Control-Allow-Headers") == ["Authorization"], fields
             status, fields, data = wire(port, version, directory, "/api/jobs/42", headers=(origin_header,))
             assert (status, data) == (200, b"42")
             assert fields.get_all("Access-Control-Allow-Origin") == [longest], fields
-    message = startup_failure(binary, "--cors-origin", longest + "a")
-    assert f"--cors-origin is {limit + 1} bytes; the limit is {limit}" in message, message
-    assert "CorsOriginTooLong" in message, message
-    assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin")
-    assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin", "--h3-once")
-    assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin", "-h")
-    assert "InvalidCorsOrigin" in startup_failure(binary, "--cors-origin", "https://app.example extra")
+    check_startup(binary, limit)
 
     for root, policy, expected, expected_origin in [(None, allowed, 404, allowed),
                                                     (directory, None, 200, None),
@@ -302,8 +346,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--http1-only", action="store_true", help="test a TLS build without HTTP/2")
+    parser.add_argument("--startup-only", action="store_true",
+                        help="only check --cors-origin parsing and limits; needs no TLS or network")
     parser.add_argument("--browser", help="also test cache order and revalidation in headless Chrome")
     args = parser.parse_args()
+    if args.startup_only:
+        binary = str(args.binary.resolve())
+        check_startup(binary, origin_limit(binary))
+        print("CORS origin startup checks passed.")
+        raise SystemExit
     with TemporaryDirectory() as tmp:
         directory = Path(tmp)
         (directory / "file").write_bytes(PAYLOAD)
