@@ -495,6 +495,33 @@ pub fn loadPemFilesIntoSslCtx(
     }
 }
 
+/// Parses operator-provisioned mutual TLS material without installing it: at
+/// least one client trust anchor, a server leaf followed by any issuers, and a
+/// private key matching that leaf. `loadPemFilesIntoSslCtx` installs the same files.
+pub fn checkMtlsMaterial(ca_pem: []const u8, chain_pem: []const u8, key_pem: []const u8) !void {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    // The final PEM read of each loop leaves a no-start-line entry behind.
+    defer c.ERR_clear_error();
+
+    const ca_bio = c.BIO_new_mem_buf(ca_pem.ptr, @intCast(ca_pem.len)) orelse return error.BioInitFailed;
+    defer _ = c.BIO_free(ca_bio);
+    var anchors: usize = 0;
+    while (c.PEM_read_bio_X509(ca_bio, null, null, null)) |anchor| : (anchors += 1) c.X509_free(anchor);
+    if (anchors == 0) return error.CaLoadFailed;
+
+    const chain_bio = c.BIO_new_mem_buf(chain_pem.ptr, @intCast(chain_pem.len)) orelse return error.BioInitFailed;
+    defer _ = c.BIO_free(chain_bio);
+    const leaf = c.PEM_read_bio_X509(chain_bio, null, null, null) orelse return error.CertLoadFailed;
+    defer c.X509_free(leaf);
+    while (c.PEM_read_bio_X509(chain_bio, null, null, null)) |issuer| c.X509_free(issuer);
+
+    const key_bio = c.BIO_new_mem_buf(key_pem.ptr, @intCast(key_pem.len)) orelse return error.BioInitFailed;
+    defer _ = c.BIO_free(key_bio);
+    const pkey = c.PEM_read_bio_PrivateKey(key_bio, null, null, null) orelse return error.KeyLoadFailed;
+    defer c.EVP_PKEY_free(pkey);
+    if (c.X509_check_private_key(leaf, pkey) != 1) return error.KeyCertMismatch;
+}
+
 /// Install references to one prepared server identity and trust store on a fresh
 /// listener context. Each transport retains its own TLS and ALPN configuration.
 pub fn copyServerCredentials(from: *anyopaque, to: *anyopaque) !void {
@@ -643,6 +670,35 @@ pub fn generateCsrDer(
     const written = c.i2d_X509_REQ(req, &ptr);
     if (written != der_len_i) return error.CsrEncodeFailed;
     return .{ .pkey = pkey, .der_len = der_len };
+}
+
+test "checkMtlsMaterial accepts a CA, server chain and matching key and rejects partial material" {
+    if (!build_options.enable_tls) return;
+    var harness = try LoopbackMtlsHarness.init("localhost", "DNS:localhost", "client", "URI:spiffe://sluice/client");
+    defer harness.deinit();
+
+    var ca_buf: [4096]u8 = undefined;
+    var leaf_buf: [4096]u8 = undefined;
+    var issuer_buf: [4096]u8 = undefined;
+    var chain_buf: [8192]u8 = undefined;
+    var key_buf: [4096]u8 = undefined;
+    var other_key_buf: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key_buf);
+    defer std.crypto.secureZero(u8, &other_key_buf);
+    const ca = try exportCertPem(harness.root_ca.cert, &ca_buf);
+    const leaf = try exportCertPem(harness.server_leaf.cert, &leaf_buf);
+    const issuer = try exportCertPem(harness.inter_ca.cert, &issuer_buf);
+    const chain = try std.fmt.bufPrint(&chain_buf, "{s}{s}", .{ leaf, issuer });
+    const key = try exportKeyPem(harness.server_leaf.pkey, &key_buf);
+    const client_key = try exportKeyPem(harness.client_leaf.pkey, &other_key_buf);
+
+    try checkMtlsMaterial(ca, chain, key);
+    try std.testing.expectError(error.CaLoadFailed, checkMtlsMaterial("", chain, key));
+    try std.testing.expectError(error.CaLoadFailed, checkMtlsMaterial(key, chain, key));
+    try std.testing.expectError(error.CertLoadFailed, checkMtlsMaterial(ca, "not a certificate", key));
+    try std.testing.expectError(error.KeyLoadFailed, checkMtlsMaterial(ca, chain, chain));
+    try std.testing.expectError(error.KeyCertMismatch, checkMtlsMaterial(ca, chain, client_key));
+    try std.testing.expectEqual(@as(u32, 0), c.ERR_peek_error());
 }
 
 test "generateCsrDer emits valid DER-encoded PKCS#10 CSR" {

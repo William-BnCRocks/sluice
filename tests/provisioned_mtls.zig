@@ -1,0 +1,395 @@
+//! Live check of `sluice-server --mtls-provisioned-dir` over loopback TCP and QUIC.
+//!
+//! The fixture acts as an operator: it issues a CA, a server chain and a client
+//! identity, places only `ca.pem`, `server.crt` and `server.key` in the server
+//! directory, and keeps the client certificate and key in a separate directory.
+//! Usage: provisioned-mtls-test <sluice-server> (run from the repository root).
+const std = @import("std");
+const build_options = @import("build_options");
+const pki = @import("pki");
+const acme = @import("acme");
+const client = @import("client");
+const http_wire = @import("http_wire");
+
+const c = http_wire.c_cores.c;
+const h3 = http_wire.quic_h3;
+const linux = std.os.linux;
+
+const listening_marker = "listening on https://127.0.0.1:";
+
+/// Client-held material, as paths relative to the test process.
+const ClientMaterial = struct {
+    io: std.Io,
+    ca: []const u8,
+    cert: ?[]const u8 = null,
+    key: ?[]const u8 = null,
+
+    fn configureQuic(ctx: ?*anyopaque, ssl_ctx: *anyopaque) anyerror!void {
+        const self: *const ClientMaterial = @ptrCast(@alignCast(ctx.?));
+        try pki.x509.loadPemFilesIntoSslCtx(self.io, ssl_ctx, self.ca, self.cert, self.key);
+        c.SSL_CTX_set_verify(@ptrCast(@alignCast(ssl_ctx)), c.SSL_VERIFY_PEER, null);
+    }
+
+    fn getTcp(self: *const ClientMaterial, port: u16) !client.ClientResponse {
+        var wire: [1024]u8 = undefined;
+        var response: [4096]u8 = undefined;
+        return client.requestTls13(self.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port }, .{
+            .request = .{ .path = "/healthz", .enforce_ssrf = false },
+            .server_name = "localhost",
+            .cacert_pem_path = self.ca,
+            .cert_pem_path = self.cert,
+            .key_pem_path = self.key,
+        }, &wire, &response);
+    }
+
+    fn getQuic(self: *ClientMaterial, port: u16) !h3.H3Response {
+        return h3.h3GetWithOptions(self.io, port, "/healthz", .{ .configure_tls = configureQuic, .ctx = self });
+    }
+};
+
+const Fixture = struct {
+    io: std.Io,
+    dir: std.Io.Dir,
+    server: []const u8,
+
+    fn spawn(self: *Fixture, log_name: []const u8, extra: []const []const u8) !std.process.Child {
+        var argv_buf: [16][]const u8 = undefined;
+        argv_buf[0] = self.server;
+        @memcpy(argv_buf[1..][0..extra.len], extra);
+        var log = try self.dir.createFile(self.io, log_name, .{});
+        defer log.close(self.io);
+        return std.process.spawn(self.io, .{
+            .argv = argv_buf[0 .. extra.len + 1],
+            .cwd = .{ .dir = self.dir },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .{ .file = log },
+        });
+    }
+
+    fn readLog(self: *Fixture, log_name: []const u8, buf: []u8) []const u8 {
+        return self.dir.readFile(self.io, log_name, buf) catch "";
+    }
+
+    /// Starts a server and returns the TCP and UDP port it reports.
+    fn start(self: *Fixture, log_name: []const u8, extra: []const []const u8) !Server {
+        var child = try self.spawn(log_name, extra);
+        errdefer _ = stop(self.io, &child) catch {};
+        var buf: [4096]u8 = undefined;
+        for (0..200) |_| {
+            const log = self.readLog(log_name, &buf);
+            if (std.mem.indexOf(u8, log, listening_marker)) |at| {
+                const rest = log[at + listening_marker.len ..];
+                if (std.mem.indexOfScalar(u8, rest, ' ')) |end|
+                    return .{ .child = child, .port = try std.fmt.parseInt(u16, rest[0..end], 10) };
+            }
+            try self.io.sleep(.fromMilliseconds(50), .awake);
+        }
+        std.debug.print("{s} did not report a listener:\n{s}\n", .{ log_name, self.readLog(log_name, &buf) });
+        return error.ServerNotReady;
+    }
+
+    /// Runs a start that must exit with an error before listening.
+    fn expectRefused(self: *Fixture, log_name: []const u8, extra: []const []const u8, expected: []const u8) !void {
+        var child = try self.spawn(log_name, extra);
+        const term = try waitBounded(self.io, &child);
+        var buf: [4096]u8 = undefined;
+        const log = self.readLog(log_name, &buf);
+        const exited_with_error = switch (term) {
+            .exited => |code| code != 0,
+            else => false,
+        };
+        if (!exited_with_error or std.mem.indexOf(u8, log, expected) == null or std.mem.indexOf(u8, log, listening_marker) != null) {
+            std.debug.print("{s}: expected a refused start mentioning {s}, got {f}:\n{s}\n", .{ log_name, expected, term, log });
+            return error.UnexpectedStartup;
+        }
+    }
+};
+
+const Server = struct { child: std.process.Child, port: u16 };
+
+fn forceKillAfter(io: std.Io, pidfd: std.posix.fd_t) void {
+    io.sleep(.fromSeconds(15), .awake) catch return;
+    _ = linux.pidfd_send_signal(pidfd, .KILL, null, 0);
+}
+
+/// Waits for `child`, killing it through a pidfd if it outlives the bound.
+fn waitBounded(io: std.Io, child: *std.process.Child) !std.process.Child.Term {
+    const rc = linux.pidfd_open(child.id.?, 0);
+    if (linux.errno(rc) != .SUCCESS) {
+        child.kill(io);
+        return error.PidfdOpenFailed;
+    }
+    const pidfd: std.posix.fd_t = @intCast(rc);
+    defer _ = linux.close(pidfd);
+    var watchdog = try io.concurrent(forceKillAfter, .{ io, pidfd });
+    defer watchdog.cancel(io);
+    return child.wait(io);
+}
+
+fn stop(io: std.Io, child: *std.process.Child) !std.process.Child.Term {
+    std.posix.kill(child.id.?, .TERM) catch {};
+    return waitBounded(io, child);
+}
+
+/// Digest of every entry name, kind, mode and file content directly inside `sub_path`.
+fn snapshot(io: std.Io, parent: std.Io.Dir, sub_path: []const u8) ![32]u8 {
+    var dir = try parent.openDir(io, sub_path, .{ .iterate = true });
+    defer dir.close(io);
+    var names: [16][64]u8 = undefined;
+    var slices: [16][]const u8 = undefined;
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (count == names.len or entry.name.len > names[0].len) return error.SnapshotTooLarge;
+        @memcpy(names[count][0..entry.name.len], entry.name);
+        slices[count] = names[count][0..entry.name.len];
+        count += 1;
+    }
+    std.mem.sort([]const u8, slices[0..count], {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(std.mem.asBytes(&(try parent.statFile(io, sub_path, .{ .follow_symlinks = false })).permissions.toMode()));
+    for (slices[0..count]) |name| {
+        const st = try dir.statFile(io, name, .{ .follow_symlinks = false });
+        hash.update(name);
+        hash.update(@tagName(st.kind));
+        hash.update(std.mem.asBytes(&st.permissions.toMode()));
+        if (st.kind == .file) {
+            var buf: [acme.storage.pem_bytes_max]u8 = undefined;
+            hash.update(try dir.readFile(io, name, &buf));
+        }
+    }
+    return hash.finalResult();
+}
+
+fn exists(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) bool {
+    dir.access(io, sub_path, .{}) catch return false;
+    return true;
+}
+
+const Pem = struct {
+    buf: [16384]u8 = undefined,
+    len: usize = 0,
+
+    fn append(self: *Pem, comptime export_fn: anytype, value: anytype) !void {
+        self.len += (try export_fn(value, self.buf[self.len..])).len;
+    }
+
+    fn slice(self: *const Pem) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+fn writeMaterial(io: std.Io, parent: std.Io.Dir, sub_path: []const u8, ca: ?*const Pem, cert_name: []const u8, cert: ?*const Pem, key_name: []const u8, key: ?*const Pem) !void {
+    var dir = try parent.createDirPathOpen(io, sub_path, .{});
+    defer dir.close(io);
+    if (ca) |pem| try acme.storage.writeFileAtomic(io, dir, "ca.pem", pem.slice());
+    if (cert) |pem| try acme.storage.writeFileAtomic(io, dir, cert_name, pem.slice());
+    if (key) |pem| try acme.storage.writeKeyFileAtomic(io, dir, key_name, pem.slice());
+}
+
+fn setMode(io: std.Io, parent: std.Io.Dir, sub_path: []const u8, mode: std.posix.mode_t) !void {
+    var file = try parent.openFile(io, sub_path, .{});
+    defer file.close(io);
+    try file.setPermissions(io, .fromMode(mode));
+}
+
+fn setDirMode(io: std.Io, parent: std.Io.Dir, sub_path: []const u8, mode: std.posix.mode_t) !void {
+    // A path-only handle cannot change permissions.
+    var dir = try parent.openDir(io, sub_path, .{ .iterate = true });
+    defer dir.close(io);
+    try dir.setPermissions(io, .fromMode(mode));
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    if (!build_options.enable_c_cores) {
+        std.debug.print("provisioned-mtls-test requires -Dprofile=full\n", .{});
+        return error.CryptoDisabled;
+    }
+    var arg_buf: [4096]u8 = undefined;
+    var arg_fba = std.heap.FixedBufferAllocator.init(&arg_buf);
+    var args = try init.minimal.args.iterateAllocator(arg_fba.allocator());
+    _ = args.next();
+    const server_rel = args.next() orelse return error.MissingServerBinary;
+    const server = try std.Io.Dir.cwd().realPathFileAlloc(io, server_rel, init.gpa);
+    defer init.gpa.free(server);
+
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    var path_buf: [64]u8 = undefined;
+    const scratch_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/provisioned-mtls-{x}", .{random});
+    var scratch = try std.Io.Dir.cwd().createDirPathOpen(io, scratch_path, .{ .open_options = .{ .iterate = true } });
+    defer {
+        setDirMode(io, scratch, "operator", 0o700) catch {};
+        scratch.close(io);
+        std.Io.Dir.cwd().deleteTree(io, scratch_path) catch {};
+    }
+    var fx: Fixture = .{ .io = io, .dir = scratch, .server = server };
+
+    // Operator PKI: the server trusts the root for client certificates, and both
+    // leaves chain through one intermediate. A second root signs an outsider.
+    var root = try pki.x509.generateCa("Operator Root CA", null, 1, 86400);
+    defer root.deinit();
+    var inter = try pki.x509.generateCa("Operator Intermediate CA", &root, 2, 43200);
+    defer inter.deinit();
+    var server_leaf = try pki.x509.issueLeaf(&inter, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 100, 3600);
+    defer server_leaf.deinit();
+    var client_leaf = try pki.x509.issueLeaf(&inter, "operator-client", "URI:spiffe://operator/client", .client_auth, 200, 3600);
+    defer client_leaf.deinit();
+    var other_root = try pki.x509.generateCa("Outside Root CA", null, 1, 86400);
+    defer other_root.deinit();
+    var outsider = try pki.x509.issueLeaf(&other_root, "outsider", "URI:spiffe://outside/client", .client_auth, 300, 3600);
+    defer outsider.deinit();
+
+    var ca_pem: Pem = .{};
+    try ca_pem.append(pki.x509.exportCertPem, root.cert);
+    var server_chain: Pem = .{};
+    try server_chain.append(pki.x509.exportCertPem, server_leaf.cert);
+    try server_chain.append(pki.x509.exportCertPem, inter.cert);
+    var server_key: Pem = .{};
+    defer std.crypto.secureZero(u8, &server_key.buf);
+    try server_key.append(pki.x509.exportKeyPem, server_leaf.pkey);
+    var client_chain: Pem = .{};
+    try client_chain.append(pki.x509.exportCertPem, client_leaf.cert);
+    try client_chain.append(pki.x509.exportCertPem, inter.cert);
+    var client_key: Pem = .{};
+    defer std.crypto.secureZero(u8, &client_key.buf);
+    try client_key.append(pki.x509.exportKeyPem, client_leaf.pkey);
+    var outsider_cert: Pem = .{};
+    try outsider_cert.append(pki.x509.exportCertPem, outsider.cert);
+    var outsider_key: Pem = .{};
+    defer std.crypto.secureZero(u8, &outsider_key.buf);
+    try outsider_key.append(pki.x509.exportKeyPem, outsider.pkey);
+    var garbage: Pem = .{};
+    @memcpy(garbage.buf[0..12], "not a PEM CA");
+    garbage.len = 12;
+
+    try writeMaterial(io, scratch, "operator", &ca_pem, "server.crt", &server_chain, "server.key", &server_key);
+    try writeMaterial(io, scratch, "client", &ca_pem, "client.crt", &client_chain, "client.key", &client_key);
+    try writeMaterial(io, scratch, "outsider", &ca_pem, "client.crt", &outsider_cert, "client.key", &outsider_key);
+    // The server needs no write access to its material.
+    try setDirMode(io, scratch, "operator", 0o500);
+    const operator_before = try snapshot(io, scratch, "operator");
+    const client_before = try snapshot(io, scratch, "client");
+    const scratch_before = try snapshot(io, std.Io.Dir.cwd(), scratch_path);
+
+    var trusted_paths: [3][512]u8 = undefined;
+    var trusted: ClientMaterial = .{
+        .io = io,
+        .ca = try std.fmt.bufPrint(&trusted_paths[0], "{s}/client/ca.pem", .{scratch_path}),
+        .cert = try std.fmt.bufPrint(&trusted_paths[1], "{s}/client/client.crt", .{scratch_path}),
+        .key = try std.fmt.bufPrint(&trusted_paths[2], "{s}/client/client.key", .{scratch_path}),
+    };
+    var anonymous: ClientMaterial = .{ .io = io, .ca = trusted.ca };
+    var outsider_paths: [2][512]u8 = undefined;
+    var untrusted: ClientMaterial = .{
+        .io = io,
+        .ca = trusted.ca,
+        .cert = try std.fmt.bufPrint(&outsider_paths[0], "{s}/outsider/client.crt", .{scratch_path}),
+        .key = try std.fmt.bufPrint(&outsider_paths[1], "{s}/outsider/client.key", .{scratch_path}),
+    };
+
+    // Two independent processes share the same read-only material.
+    const provisioned = [_][]const u8{ "--port", "0", "--h3-max", "4", "--mtls-provisioned-dir", "operator" };
+    var first = try fx.start("first.log", &provisioned);
+    var first_running = true;
+    defer if (first_running) {
+        _ = stop(io, &first.child) catch {};
+    };
+    var second = try fx.start("second.log", &provisioned);
+    var second_running = true;
+    defer if (second_running) {
+        _ = stop(io, &second.child) catch {};
+    };
+
+    for ([_]*Server{ &first, &second }, [_]*ClientMaterial{ &anonymous, &untrusted }) |srv, refused_quic| {
+        const tcp = try trusted.getTcp(srv.port);
+        if (tcp.status != 200 or !std.mem.eql(u8, tcp.body, "ok")) return error.UnexpectedTcpResponse;
+        const quic = try trusted.getQuic(srv.port);
+        if (!std.mem.eql(u8, quic.status[0..quic.status_len], "200")) return error.UnexpectedQuicResponse;
+        if (anonymous.getTcp(srv.port)) |_| return error.AnonymousTcpAccepted else |_| {}
+        if (untrusted.getTcp(srv.port)) |_| return error.UntrustedTcpAccepted else |_| {}
+        // A refused QUIC handshake ends this process's HTTP/3 service, so it runs last.
+        if (refused_quic.getQuic(srv.port)) |_| return error.RefusedQuicAccepted else |_| {}
+        if ((try trusted.getTcp(srv.port)).status != 200) return error.UnexpectedTcpResponse;
+    }
+    first_running = false;
+    const first_term = try stop(io, &first.child);
+    second_running = false;
+    const second_term = try stop(io, &second.child);
+    if (!first_term.success() or !second_term.success()) {
+        std.debug.print("provisioned servers exited with {f} and {f}\n", .{ first_term, second_term });
+        return error.UnexpectedShutdown;
+    }
+
+    // Nothing was generated or rewritten, including any client private key.
+    if (!std.mem.eql(u8, &operator_before, &try snapshot(io, scratch, "operator"))) return error.OperatorMaterialChanged;
+    if (!std.mem.eql(u8, &client_before, &try snapshot(io, scratch, "client"))) return error.ClientMaterialChanged;
+    try scratch.deleteFile(io, "first.log");
+    try scratch.deleteFile(io, "second.log");
+    if (!std.mem.eql(u8, &scratch_before, &try snapshot(io, std.Io.Dir.cwd(), scratch_path))) return error.UnexpectedFilesCreated;
+
+    // Invalid, partial or conflicting configuration fails before listening and
+    // leaves every supplied path as it was.
+    try fx.expectRefused("missing-value.log", &.{"--mtls-provisioned-dir"}, "MissingMtlsProvisionedDir");
+    try fx.expectRefused("missing-dir.log", &.{ "--port", "0", "--mtls-provisioned-dir", "absent" }, "absent: FileNotFound");
+    if (exists(io, scratch, "absent")) return error.MissingDirectoryCreated;
+    try fx.expectRefused("both-mtls.log", &.{ "--port", "0", "--mtls-dir", "generated", "--mtls-provisioned-dir", "operator" }, "ConflictingMtlsDirectories");
+    if (exists(io, scratch, "generated")) return error.FixtureDirectoryCreated;
+    try fx.expectRefused("cert-dir.log", &.{ "--port", "0", "--cert-dir", "certs", "--mtls-provisioned-dir", "operator" }, "ConflictingCertificateSources");
+    if (exists(io, scratch, "certs")) return error.CertDirectoryCreated;
+
+    const Case = struct { dir: []const u8, ca: ?*const Pem, cert: ?*const Pem, key: ?*const Pem, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .dir = "only-ca", .ca = &ca_pem, .cert = null, .key = null, .expected = "only-ca/server.crt: FileNotFound" },
+        .{ .dir = "no-key", .ca = &ca_pem, .cert = &server_chain, .key = null, .expected = "no-key/server.key: FileNotFound" },
+        .{ .dir = "no-ca", .ca = null, .cert = &server_chain, .key = &server_key, .expected = "no-ca/ca.pem: FileNotFound" },
+        .{ .dir = "invalid-ca", .ca = &garbage, .cert = &server_chain, .key = &server_key, .expected = "invalid-ca: CaLoadFailed" },
+        .{ .dir = "invalid-chain", .ca = &ca_pem, .cert = &garbage, .key = &server_key, .expected = "invalid-chain: CertLoadFailed" },
+        .{ .dir = "wrong-key", .ca = &ca_pem, .cert = &server_chain, .key = &outsider_key, .expected = "wrong-key: KeyCertMismatch" },
+        .{ .dir = "open-key", .ca = &ca_pem, .cert = &server_chain, .key = &server_key, .expected = "open-key/server.key: UnsafePrivateKeyPermissions" },
+        .{ .dir = "fifo-key", .ca = &ca_pem, .cert = &server_chain, .key = null, .expected = "fifo-key/server.key: InvalidKeyFile" },
+    };
+    for (cases) |case| {
+        try writeMaterial(io, scratch, case.dir, case.ca, "server.crt", case.cert, "server.key", case.key);
+        if (std.mem.eql(u8, case.dir, "open-key")) try setMode(io, scratch, "open-key/server.key", 0o644);
+        if (std.mem.eql(u8, case.dir, "fifo-key")) {
+            var dir = try scratch.openDir(io, case.dir, .{});
+            defer dir.close(io);
+            if (linux.errno(linux.mknodat(dir.handle, "server.key", linux.S.IFIFO | 0o600, 0)) != .SUCCESS) return error.MkfifoFailed;
+        }
+        const before = try snapshot(io, scratch, case.dir);
+        var log_buf: [64]u8 = undefined;
+        const log_name = try std.fmt.bufPrint(&log_buf, "{s}.log", .{case.dir});
+        try fx.expectRefused(log_name, &.{ "--port", "0", "--mtls-provisioned-dir", case.dir }, case.expected);
+        if (!std.mem.eql(u8, &before, &try snapshot(io, scratch, case.dir))) return error.RefusedMaterialChanged;
+    }
+
+    // The generated loopback fixture mode still issues its own client identity.
+    var fixture = try fx.start("fixture.log", &.{ "--port", "0", "--mtls-dir", "fixture" });
+    var fixture_running = true;
+    defer if (fixture_running) {
+        _ = stop(io, &fixture.child) catch {};
+    };
+    var fixture_paths: [3][512]u8 = undefined;
+    const generated: ClientMaterial = .{
+        .io = io,
+        .ca = try std.fmt.bufPrint(&fixture_paths[0], "{s}/fixture/ca.pem", .{scratch_path}),
+        .cert = try std.fmt.bufPrint(&fixture_paths[1], "{s}/fixture/client.crt", .{scratch_path}),
+        .key = try std.fmt.bufPrint(&fixture_paths[2], "{s}/fixture/client.key", .{scratch_path}),
+    };
+    if ((try generated.getTcp(fixture.port)).status != 200) return error.UnexpectedTcpResponse;
+    fixture_running = false;
+    _ = try stop(io, &fixture.child);
+    for ([_][]const u8{ "ca.pem", "server.crt", "server.key", "client.crt", "client.key" }) |name| {
+        var buf: [64]u8 = undefined;
+        if (!exists(io, scratch, try std.fmt.bufPrint(&buf, "fixture/{s}", .{name}))) return error.FixtureFileMissing;
+    }
+
+    std.debug.print("Provisioned mTLS: two read-only starts over verified TCP and QUIC, refused clients, refused starts and fixture mode passed.\n", .{});
+}

@@ -1434,6 +1434,39 @@ fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {
     return acme.storage.loadOrCreateCertPair(io, dir, &cert_buf, &key_buf, generateLocalCertPair);
 }
 
+/// Each TCP and QUIC load reads at most this many bytes of a PEM file.
+const provisioned_pem_bytes_max: usize = 16 * 1024;
+
+/// Validates an operator-provisioned mTLS directory before either listener
+/// loads it. The directory is only read and is never created or modified; no
+/// client key is read or written.
+fn checkProvisionedMtlsDir(io: std.Io, dir_path: []const u8) !void {
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch |err| {
+        std.debug.print("--mtls-provisioned-dir {s}: {t}\n", .{ dir_path, err });
+        return err;
+    };
+    defer dir.close(io);
+
+    var ca_buf: [provisioned_pem_bytes_max]u8 = undefined;
+    var chain_buf: [provisioned_pem_bytes_max]u8 = undefined;
+    var key_buf: [provisioned_pem_bytes_max]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &key_buf);
+    const ca = try readProvisionedPem(io, dir, dir_path, "ca.pem", .certificate, &ca_buf);
+    const chain = try readProvisionedPem(io, dir, dir_path, "server.crt", .certificate, &chain_buf);
+    const key = try readProvisionedPem(io, dir, dir_path, "server.key", .private_key, &key_buf);
+    pki.x509.checkMtlsMaterial(ca, chain, key) catch |err| {
+        std.debug.print("--mtls-provisioned-dir {s}: {t}\n", .{ dir_path, err });
+        return err;
+    };
+}
+
+fn readProvisionedPem(io: std.Io, dir: std.Io.Dir, dir_path: []const u8, name: [:0]const u8, kind: acme.storage.ProvisionedPem, out: []u8) ![]u8 {
+    return acme.storage.readProvisionedPem(io, dir, name, kind, out) catch |err| {
+        std.debug.print("--mtls-provisioned-dir {s}/{s}: {t}\n", .{ dir_path, name, err });
+        return err;
+    };
+}
+
 fn generateLocalCertPair(cert: *[acme.storage.pem_bytes_max]u8, key: *[acme.storage.pem_bytes_max]u8) !acme.storage.LoadedCertPair {
     var pair = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
     defer pair.deinit();
@@ -1886,6 +1919,7 @@ pub fn main(init: std.process.Init) !void {
     var show_help = false;
     var cert_dir: ?[]const u8 = null;
     var mtls_dir: ?[]const u8 = null;
+    var mtls_provisioned_dir: ?[]const u8 = null;
     var static_dir: ?[]const u8 = null;
     var cors_origin: ?[]const u8 = null;
     var origin_queue_prototype = false;
@@ -1946,6 +1980,9 @@ pub fn main(init: std.process.Init) !void {
             cert_dir = args.next();
         } else if (std.mem.eql(u8, arg, "--mtls-dir")) {
             mtls_dir = args.next();
+        } else if (std.mem.eql(u8, arg, "--mtls-provisioned-dir")) {
+            mtls_provisioned_dir = args.next() orelse return error.MissingMtlsProvisionedDir;
+            if (mtls_provisioned_dir.?.len == 0) return error.EmptyMtlsProvisionedDir;
         } else if (std.mem.eql(u8, arg, "--origin-queue-prototype")) {
             origin_queue_prototype = true;
         } else if (std.mem.eql(u8, arg, "--routes-file")) {
@@ -1980,9 +2017,13 @@ pub fn main(init: std.process.Init) !void {
                 "       sluice-server [--routes-file TABLE.json --admin-token TOKEN] [--origin-queue-prototype]\n" ++
                 "       sluice-server [--port <port>] [--workers <1..16>] [--max-requests <n>] [--h3-max <n>]\n" ++
                 "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--rate-limit <burst>]\n" ++
-                "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>] [--mtls-dir <dir>]\n" ++
+                "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>]\n" ++
+                "                     [--mtls-dir <dir> | --mtls-provisioned-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
-                "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n",
+                "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n" ++
+                "  --mtls-dir              generate a loopback test CA, server identity and client identity into <dir>\n" ++
+                "  --mtls-provisioned-dir  read ca.pem (client CA), server.crt (full chain) and server.key from <dir>;\n" ++
+                "                          nothing is generated or written there\n",
             .{},
         );
         return;
@@ -2023,6 +2064,10 @@ pub fn main(init: std.process.Init) !void {
         if (cert_dir == null and global_proxy_config.cert_dir.len > 0) cert_dir = global_proxy_config.cert_dir.slice();
         if (static_dir == null and global_proxy_config.static_dir.len > 0) static_dir = global_proxy_config.static_dir.slice();
         if (cors_origin == null and global_proxy_config.cors_origin.len > 0) cors_origin = global_proxy_config.cors_origin.slice();
+    }
+    if (mtls_provisioned_dir != null) {
+        if (mtls_dir != null) return error.ConflictingMtlsDirectories;
+        if (cert_dir != null) return error.ConflictingCertificateSources;
     }
     if (cli_upstream) |up_spec| {
         const hp = try http_server.proxy.parseHostPort(up_spec);
@@ -2111,6 +2156,12 @@ pub fn main(init: std.process.Init) !void {
         cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/server.crt", .{mdir});
         key_pem_path = try std.fmt.bufPrint(&key_path_buf, "{s}/server.key", .{mdir});
         cert_status = "mtls-ca-chain";
+    } else if (mtls_provisioned_dir) |pdir| {
+        try checkProvisionedMtlsDir(io, pdir);
+        cacert_pem_path = try std.fmt.bufPrint(&ca_path_buf, "{s}/ca.pem", .{pdir});
+        cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/server.crt", .{pdir});
+        key_pem_path = try std.fmt.bufPrint(&key_path_buf, "{s}/server.key", .{pdir});
+        cert_status = "mtls-provisioned";
     } else if (cert_dir) |cdir| {
         const reloaded = try ensureCertDirPemFiles(io, cdir);
         var dir = try openSecureKeyDir(io, cdir);

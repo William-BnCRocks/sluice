@@ -102,6 +102,9 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/sluice-server --port 8444 --mtls-dir ./mtls
 ./zig-out/bin/sluice-client --host 127.0.0.1 --port 8444 --path /healthz -n 5 --allow-loopback --cacert ./mtls/ca.pem --cert ./mtls/client.crt --key ./mtls/client.key
 
+# Serve mTLS from operator-provisioned material: ca.pem (client CA), server.crt (full chain), server.key
+./zig-out/bin/sluice-server --port 8444 --mtls-provisioned-dir /etc/sluice/mtls
+
 # Run ReleaseFast hot-path microbenchmarks & deterministic SimNet demo
 zig build bench -Doptimize=ReleaseFast
 zig build run
@@ -110,6 +113,8 @@ zig build run
 zig build -Dtarget=aarch64-linux -Doptimize=ReleaseFast
 zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast
 ```
+
+`--mtls-dir` is a loopback fixture: it generates a fresh CA, server identity and client identity, including the client private key, on every start. For deployed certificates use `--mtls-provisioned-dir`. Sluice only reads `ca.pem`, `server.crt` and `server.key` from that directory, never creates or writes anything there, and never needs a client key. Each file may be at most 16 KiB. `server.key` may be readable by its group but not writable by it, and must not be accessible to other users. A missing, partial or invalid set, a key that does not match the leaf certificate, or a combination with `--mtls-dir` or a certificate directory stops startup before the server listens. With the full profile, `zig build provisioned-mtls` runs a loopback check with two server processes and verified TCP and QUIC clients.
 
 `--static-dir` serves files up to 64 KiB over HTTP/1.1 and HTTP/2. Larger files receive 413. The HTTP/3 listener does not serve this directory.
 
@@ -141,7 +146,7 @@ Run `python3 tests/origin_queues.py zig-out/bin/sluice-server --baseline`, then 
 
 ### Preview and publish HTTP proxy routes
 
-The shipped service keeps public health probes available on `/healthz` and `/readyz`. Sluice-owned `/admin/*` and `/metrics` return 403 until an operator token is configured. With a configured token, a missing or invalid bearer credential returns 401. This applies to HTTP/1.1, HTTP/2, and HTTP/3. Sluice serves `/metrics` locally, including requests with a query string, and keeps its operator bearer out of forwarded requests. Browser clients using the configured CORS origin can preflight an authenticated request. The managed route publication API remains on the TCP listener. HTTP/3 uses the same configured client CA and server certificate chain as TCP when `--mtls-dir` is enabled.
+The shipped service keeps public health probes available on `/healthz` and `/readyz`. Sluice-owned `/admin/*` and `/metrics` return 403 until an operator token is configured. With a configured token, a missing or invalid bearer credential returns 401. This applies to HTTP/1.1, HTTP/2, and HTTP/3. Sluice serves `/metrics` locally, including requests with a query string, and keeps its operator bearer out of forwarded requests. Browser clients using the configured CORS origin can preflight an authenticated request. The managed route publication API remains on the TCP listener. HTTP/3 uses the same configured client CA and server certificate chain as TCP when `--mtls-dir` or `--mtls-provisioned-dir` is enabled.
 
 Use `--admin-token-file PATH` to load an operator token from a protected file at startup. Use 1–488 visible ASCII bytes without spaces. A final newline is accepted. The existing `--admin-token TOKEN` flag is also supported. The packaged systemd service can read the token from its credential directory with this optional drop-in.
 

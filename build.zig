@@ -365,6 +365,28 @@ pub fn build(b: *std.Build) void {
     const live_audit_step = b.step("live-audit", "Run adversarial security probes against a live sluice-server");
     live_audit_step.dependOn(&run_audit.step);
 
+    // Live operator-provisioned mTLS check against the server binary over loopback TCP and QUIC.
+    const provisioned_mtls_exe = b.addExecutable(.{
+        .name = "provisioned-mtls-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/provisioned_mtls.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "pki", .module = pki_mod },
+                .{ .name = "acme", .module = acme_mod },
+                .{ .name = "client", .module = client_mod },
+                .{ .name = "http_wire", .module = http_wire_mod },
+                .{ .name = "build_options", .module = build_options_mod },
+            },
+        }),
+    });
+    const run_provisioned_mtls = b.addRunArtifact(provisioned_mtls_exe);
+    run_provisioned_mtls.setCwd(b.path("."));
+    run_provisioned_mtls.addArtifactArg(server_exe);
+    const provisioned_mtls_step = b.step("provisioned-mtls", "Run live --mtls-provisioned-dir server starts with verified loopback TCP and QUIC clients");
+    provisioned_mtls_step.dependOn(&run_provisioned_mtls.step);
+
     // Hot-path microbenchmark runner (Milestone 16).
     const bench_exe = b.addExecutable(.{
         .name = "sluice-bench",

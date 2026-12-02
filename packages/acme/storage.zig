@@ -590,13 +590,37 @@ fn loadCertPairFromDir(
 
     const st = try key_file.stat(io);
     if (st.kind != .file) return error.InvalidKeyFile;
+    try checkPrivateKeyPermissions(st);
+    const key_len = try readOpenFileAll(io, key_file, out_key);
+    return .{ .cert_len = cert_len, .key_len = key_len };
+}
+
+fn checkPrivateKeyPermissions(st: Io.File.Stat) !void {
     if (comptime builtin.os.tag != .windows) {
         // Owner-managed keys may be read-only or readable by a service group.
         // Reject executable keys, group writes and all access by other users.
         if (st.permissions.toMode() & 0o137 != 0) return error.UnsafePrivateKeyPermissions;
     }
-    const key_len = try readOpenFileAll(io, key_file, out_key);
-    return .{ .cert_len = cert_len, .key_len = key_len };
+}
+
+pub const ProvisionedPem = enum { certificate, private_key };
+
+/// Reads one operator-provisioned PEM file without creating or modifying
+/// anything in `dir`. Special files are rejected before any read, and private
+/// keys follow the `loadCertPair` permission policy. Returns
+/// `error.BufferTooSmall` if the file is larger than `out`.
+pub fn readProvisionedPem(io: Io, dir: Dir, filename: [:0]const u8, kind: ProvisionedPem, out: []u8) ![]u8 {
+    var file = try openPemFile(io, dir, filename);
+    defer file.close(io);
+    const st = try file.stat(io);
+    switch (kind) {
+        .certificate => if (st.kind != .file) return error.InvalidCertFile,
+        .private_key => {
+            if (st.kind != .file) return error.InvalidKeyFile;
+            try checkPrivateKeyPermissions(st);
+        },
+    }
+    return out[0..try readOpenFileAll(io, file, out)];
 }
 
 /// Loads `fullchain.pem` and `privkey.pem` from the active generation directory
