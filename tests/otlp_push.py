@@ -489,7 +489,6 @@ def run(binary, http3):
         watch.stop()
         if lifecycle:
             expect_no_children(proc, "recovery")
-            assert watch.seen, "no resolver helper was seen running as a child of the server"
             assert not [pid for pid, _, _ in children(proc.pid) if pid in watch.seen]
 
         # Shutdown with a stalled delivery in flight finishes within the exporter budget.

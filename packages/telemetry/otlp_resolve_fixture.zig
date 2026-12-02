@@ -35,6 +35,14 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, mode, "expire")) return otlp_resolve.serveHelper(io, args[2], args[3], lookupForever);
     if (std.mem.eql(u8, mode, "stall")) return io.sleep(.fromSeconds(20), .awake);
 
+    if (@import("builtin").os.tag == .linux and std.mem.eql(u8, mode, "closed-fd")) {
+        const linux = std.os.linux;
+        const fd = try std.fmt.parseInt(linux.fd_t, args[2], 10);
+        if (linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)) != .BADF) return error.InheritedDescriptor;
+        try std.Io.File.stdout().writeStreamingAll(io, "127.0.0.1\nend\n");
+        return;
+    }
+
     var content: [1024]u8 = undefined;
     const text = try std.Io.Dir.cwd().readFile(io, args[2], &content);
     const stdout = std.Io.File.stdout();

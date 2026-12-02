@@ -300,8 +300,8 @@ pub const Resolver = struct {
         // From here the helper exists and is owned: every return reaps it.
         var child = try spawnHelper(io, &self.argv, self.environ);
         defer terminate(io, &child);
-        _ = self.launches.fetchAdd(1, .release);
         self.last_helper.store(helperId(&child), .release);
+        _ = self.launches.fetchAdd(1, .release);
 
         // One byte of slack detects output beyond the bound.
         var buf: [output_bytes_max + 1]u8 = undefined;
@@ -410,6 +410,44 @@ const linux_spawn = struct {
         while (linux.errno(linux.wait4(pid, &status, 0, null)) == .INTR) {}
     }
 
+    // The server may have inherited sockets or pipes without FD_CLOEXEC.
+    // Set the flag after fork, in the child's private descriptor table. The
+    // exec-error pipe remains writable until exec succeeds.
+    fn isolateDescriptors() usize {
+        const rc = linux.close_range(3, -1, .{ .UNSHARE = false, .CLOEXEC = true });
+        switch (linux.errno(rc)) {
+            .SUCCESS => return 0,
+            .NOSYS, .INVAL, .PERM, .ACCES => {},
+            else => return rc,
+        }
+        // Older kernels lack close_range(CLOEXEC). Enumerating the actual
+        // table also covers inherited descriptors above a lowered RLIMIT_NOFILE.
+        const opened = linux.open("/proc/self/fd", .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(opened) != .SUCCESS) return opened;
+        const dir: fd_t = @intCast(opened);
+        defer close(dir);
+        var entries: [4096]u8 = undefined;
+        while (true) {
+            const count = linux.getdents64(dir, &entries, entries.len);
+            switch (linux.errno(count)) {
+                .SUCCESS => if (count == 0) return 0,
+                .INTR => continue,
+                else => return count,
+            }
+            var offset: usize = 0;
+            while (offset < count) {
+                const entry: *align(1) const linux.dirent64 = @ptrCast(&entries[offset]);
+                const start = offset + @offsetOf(linux.dirent64, "name");
+                offset += entry.reclen;
+                const name = std.mem.sliceTo(entries[start..offset], 0);
+                const fd = std.fmt.parseInt(fd_t, name, 10) catch continue;
+                if (fd < 3) continue;
+                const flagged = linux.fcntl(fd, linux.F.SETFD, linux.FD_CLOEXEC);
+                if (linux.errno(flagged) != .SUCCESS) return flagged;
+            }
+        }
+    }
+
     /// Runs in the forked child, which shares no memory with the parent
     /// afterwards: only raw system calls, no allocation, locks or Io.
     fn child(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, devnull: fd_t, out: fd_t, report: fd_t) noreturn {
@@ -419,6 +457,7 @@ const linux_spawn = struct {
         var rc = linux.dup2(devnull, 0);
         if (linux.errno(rc) == .SUCCESS) rc = linux.dup2(out, 1);
         if (linux.errno(rc) == .SUCCESS) rc = linux.dup2(devnull, 2);
+        if (linux.errno(rc) == .SUCCESS) rc = isolateDescriptors();
         if (linux.errno(rc) == .SUCCESS) rc = linux.execve(argv[0].?, argv, envp);
         const code: u32 = @backingInt(linux.errno(rc));
         _ = linux.write(report, std.mem.asBytes(&code), @sizeOf(u32));
@@ -676,6 +715,28 @@ const resolver_fixture = @import("otlp_test_options").resolver_fixture;
 
 fn testDeadline(io: std.Io, ms: i64) std.Io.Clock.Timestamp {
     return .fromNow(io, .{ .raw = .fromMilliseconds(ms), .clock = .awake });
+}
+
+test "a resolver helper does not inherit a server descriptor" {
+    if (native_os != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const opened = linux.open("/dev/null", .{ .CLOEXEC = true }, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(opened));
+    const original: linux.fd_t = @intCast(opened);
+    defer linux_spawn.close(original);
+    // F_DUPFD produces an inheritable descriptor. Pick a high number so the
+    // runtime opening its own files after exec cannot mask the result.
+    const duplicated = linux.fcntl(original, linux.F.DUPFD, 128);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(duplicated));
+    const sentinel: linux.fd_t = @intCast(duplicated);
+    defer linux_spawn.close(sentinel);
+    var buf: [16]u8 = undefined;
+    const arg = try std.fmt.bufPrint(&buf, "{d}", .{sentinel});
+    var resolver: Resolver = .{ .command = &.{ resolver_fixture, "closed-fd", arg }, .environ = std.testing.environ };
+    const io = std.testing.io;
+    const found = try resolver.lookup(io, "collector.test", testDeadline(io, 2_000));
+    try std.testing.expectEqual(@as(u8, 1), found.len);
+    try std.testing.expectEqual(@as(usize, 0), linux.fcntl(sentinel, linux.F.GETFD, 0));
 }
 
 test "helpers that cannot be executed leave no child, zombie or descriptor behind" {
