@@ -619,7 +619,11 @@ fn pumpBio(src_net: *c.BIO, dst_net: *c.BIO) void {
 
 test "fingerprint covers a large leaf inside the provisioned PEM limit" {
     if (!build_options.enable_tls) return;
-    const san = "DNS:host-with-a-long-name.fixture.example.test," ** 210 ++ "DNS:localhost";
+    var san_buf: [12 * 1024]u8 = undefined;
+    var names: std.Io.Writer = .fixed(&san_buf);
+    try names.splatBytesAll("DNS:host-with-a-long-name.fixture.example.test,", 210);
+    try names.writeAll("DNS:localhost\x00");
+    const san = san_buf[0 .. names.end - 1 :0].ptr;
     var leaf = try issueLeaf(null, "localhost", san, .server_auth, 1, 3600);
     defer leaf.deinit();
 
