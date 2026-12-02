@@ -7,16 +7,16 @@ pub const Operation = enum { application, upstream, metrics, admin, route_contro
 
 pub fn resolve(target: []const u8, routing: Routing) Operation {
     const path = http.route_preview.pathWithoutQuery(target);
+    if (std.mem.eql(u8, path, "/metrics")) return .metrics;
     // Legacy proxy tables select their upstream using the original request target.
     const selector = if (routing == .legacy_proxy) target else path;
     if (routing != .application and !http.route_preview.isBuiltinPath(selector)) return .upstream;
-    if (std.mem.eql(u8, path, "/metrics")) return .metrics;
     if (std.mem.eql(u8, path, "/admin/routes") or std.mem.startsWith(u8, path, "/admin/routes/")) return .route_control;
     if (std.mem.startsWith(u8, path, "/admin/")) return .admin;
     return .application;
 }
 
-// HTTP/2 retains 512 bytes of regular headers, including the serialized field.
+// HTTP/2 reserves a separate 512-byte serialized Authorization field.
 pub const token_bytes_max = 512 - "authorization: Bearer \r\n".len;
 
 pub fn validToken(token: []const u8) bool {
@@ -54,7 +54,7 @@ test "route ownership and bearer policy are independent of transport" {
     try t.expect(!validToken("\t"));
     try t.expectEqual(.metrics, resolve("/metrics?view=short", .application));
     try t.expectEqual(.metrics, resolve("/metrics?view=short", .managed_proxy));
-    try t.expectEqual(.upstream, resolve("/metrics?view=short", .legacy_proxy));
+    try t.expectEqual(.metrics, resolve("/metrics?view=short", .legacy_proxy));
     try t.expectEqual(.route_control, resolve("/admin/routes/validate?dry", .managed_proxy));
     try t.expectEqual(.admin, resolve("/admin/drain", .legacy_proxy));
     try t.expectEqual(.application, resolve("/healthz", .application));

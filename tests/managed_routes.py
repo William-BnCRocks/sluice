@@ -72,13 +72,18 @@ def run(binary, check_http2=False, check_http3=False):
 
         def start():
             proc = subprocess.Popen(args, stderr=subprocess.DEVNULL)
-            def stop():
+            def stop(require_clean=False):
                 proc.terminate()
                 try:
-                    proc.wait(timeout=4)
+                    code = proc.wait(timeout=4)
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+                    if require_clean:
+                        raise
+                else:
+                    if require_clean:
+                        assert code == 0, code
             stack.callback(stop)
             for _ in range(100):
                 if proc.poll() is not None:
@@ -94,8 +99,16 @@ def run(binary, check_http2=False, check_http3=False):
         for protected in ("/metrics", "/metrics?format=text", "/admin/routes", "/admin/routes?readback"):
             assert request(protected)[0] == 401
             assert request(protected, headers=auth)[0] == 200
-        status, headers, live = request("/admin/routes", headers=auth)
+        browser_origin = "https://allowed.example.test"
+        control_headers = {"authorization", "content-type", "if-match", "idempotency-key", "sluice-route-file-sha256"}
+        status, headers, _ = request("/admin/routes/apply", "OPTIONS", headers={
+            "Origin": browser_origin, "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": ", ".join(sorted(control_headers))})
+        assert status == 204 and headers["Access-Control-Allow-Origin"] == browser_origin
+        assert control_headers <= set(headers["Access-Control-Allow-Headers"].lower().split(", "))
+        status, headers, live = request("/admin/routes", headers={**auth, "Origin": browser_origin})
         assert status == 200 and live == initial
+        assert {"etag", "idempotency-key"} <= set(headers["Access-Control-Expose-Headers"].lower().split(", "))
         tag = headers["ETag"]
         assert tag
         old.write_bytes(live)
@@ -205,7 +218,8 @@ def run(binary, check_http2=False, check_http3=False):
         assert status == 200
         limited_tag = headers["ETag"]
         limited = dict(publication, **{"If-Match": limited_tag})
-        assert request(apply, "POST", candidate, limited)[0] == 429
+        status, headers, _ = request(apply, "POST", candidate, {**limited, "Origin": browser_origin})
+        assert status == 429 and headers["Access-Control-Allow-Origin"] == browser_origin
         time.sleep(1.1)
         status, headers, live = request("/admin/routes", headers=auth)
         assert status == 200 and headers["ETag"] == limited_tag and live == initial
@@ -219,7 +233,11 @@ def run(binary, check_http2=False, check_http3=False):
                    "--admin-token", "local-test"]
         stop = start()
         assert request("/metrics")[0] == 401
-        assert request("/metrics?view=app")[2] == b"first"
+        assert request("/metrics?view=app")[0] == 401
+        assert request("/metrics?view=app", headers=auth)[0] == 200
+        assert request("/proxied")[2] == b"first"
+        assert request("/proxied", headers={"Authorization": "Bearer downstream-demo"})[2] == b"first"
+        assert request("/proxied", headers=auth)[0] == 403
         stop()
 
         def h2_status(target, headers=()):
@@ -245,14 +263,27 @@ def run(binary, check_http2=False, check_http3=False):
                 assert probe.startswith(b"HTTP/3 " + expected + b" "), probe
         stop()
         token_file = directory / "operator-token"
-        token_file.write_text("local-test\n", encoding="ascii")
-        args[:] = [binary, "--port", str(port), "--admin-token-file", str(token_file)]
+        token = "x" * 488
+        token_file.write_text(token + "\n", encoding="ascii")
+        allowed_origin = "https://allowed.example.test"
+        args[:] = [binary, "--port", str(port), "--admin-token-file", str(token_file), "--cors-origin", allowed_origin]
+        if check_http3:
+            args.extend(["--h3-max", "2", "--stun-port", "0", "--stun-max", "1"])
         stop = start()
         assert request("/metrics?view=operator")[0] == 401
-        assert request("/admin/health", headers=auth)[0] == 200
+        status, headers, _ = request("/metrics", "OPTIONS", headers={
+            "Origin": allowed_origin, "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "Authorization"})
+        assert status == 204 and headers["Access-Control-Allow-Origin"] == allowed_origin
+        assert "authorization" in headers["Access-Control-Allow-Headers"].lower().split(", ")
+        status, headers, _ = request("/metrics", headers={"Origin": allowed_origin})
+        assert status == 401 and headers["Access-Control-Allow-Origin"] == allowed_origin
+        assert headers["WWW-Authenticate"] == "Bearer"
+        assert request("/admin/health", headers={"Authorization": "Bearer " + token})[0] == 200
         if check_http2:
-            assert h2_status("/metrics?view=operator", ["Authorization: Bearer local-test"]) == b"2 200"
-        stop()
+            assert h2_status("/metrics?view=operator", ["Accept: application/json", "User-Agent: sluice-test",
+                                                        "Authorization: Bearer " + token]) == b"2 200"
+        stop(require_clean=check_http3)
         print("Managed route preview, live forwarding, conditional apply, retry, and restart passed.")
 
 

@@ -89,7 +89,7 @@ const PeerCtx = struct {
     req_path: [128]u8 = @splat(0),
     req_path_len: usize = 0,
     srv_resp_status: [8]u8 = @splat(0),
-    srv_resp_body: [4096]u8 = @splat(0),
+    srv_resp_body: [8192]u8 = @splat(0),
     srv_resp_body_len: usize = 0,
 
     resp_status: [16]u8 = @splat(0),
@@ -289,7 +289,7 @@ fn h3SrvEndStream(
         status_slice = peer.srv_resp_status[0..out.status_len];
         peer.srv_resp_body_len = out.body_len;
     }
-    var headers: [6]c.nghttp3_nv = undefined;
+    var headers: [7]c.nghttp3_nv = undefined;
     var count: usize = 2;
     headers[0] = makeH3Nv(":status", status_slice);
     headers[1] = makeH3Nv("content-type", "text/plain");
@@ -302,6 +302,8 @@ fn h3SrvEndStream(
         count += 1;
     }
     if (metadata.preflight) {
+        headers[count] = makeH3Nv("access-control-allow-headers", "Authorization");
+        count += 1;
         headers[count] = makeH3Nv("access-control-allow-methods", "GET, POST, OPTIONS");
         count += 1;
     }
@@ -1122,8 +1124,36 @@ pub fn serveOneH3WithContext(
     handler: H3Handler,
     dispatch_ctx: ?*anyopaque,
 ) !void {
+    return serveOneH3WithSource(io, srv_sock, .{ .fixed = raw_ctx }, handler, dispatch_ctx);
+}
+
+pub const H3ContextSlot = struct {
+    current: *anyopaque,
+    mutex: std.Io.Mutex = .init,
+
+    pub fn replace(self: *H3ContextSlot, io: std.Io, next: *anyopaque) void {
+        self.mutex.lockUncancelable(io);
+        const old = self.current;
+        self.current = next;
+        self.mutex.unlock(io);
+        deinitH3ServerContext(old);
+    }
+};
+
+pub const H3ContextSource = union(enum) { fixed: *anyopaque, reloadable: *H3ContextSlot };
+
+fn quicTimestamp(io: std.Io) u64 {
+    return @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+}
+
+pub fn serveOneH3WithSource(
+    io: std.Io,
+    srv_sock: *const @import("core_io").os_driver.UdpSocket,
+    source: H3ContextSource,
+    handler: H3Handler,
+    dispatch_ctx: ?*anyopaque,
+) !void {
     if (!build_options.enable_c_cores) return error.CryptoDisabled;
-    const srv_ctx: *c.SSL_CTX = @ptrCast(@alignCast(raw_ctx));
     var rx_buf: [2048]u8 = undefined;
     var srv_scid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
     @memcpy(srv_scid.data[0..8], "SLUICEH3");
@@ -1150,7 +1180,7 @@ pub fn serveOneH3WithContext(
 
     // Ignore trailing 1-RTT packets, short/spoofed UDP datagrams (< 1200 bytes), or
     // malformed Initial packets without terminating the listener worker.
-    accept: for (0..4096) |_| {
+    accept: while (true) {
         const first = try srv_sock.receiveOne(io, &rx_buf);
         const decoded_cids = acceptCheckedQuicV1Initial(rx_buf[0..first.len]) orelse continue;
 
@@ -1166,7 +1196,16 @@ pub fn serveOneH3WithContext(
         defer srv_peer.authorization.deinit();
         defer srv_peer.fetch_site.deinit();
         defer srv_peer.origin.deinit();
-        srv_peer.ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
+        // SSL_new retains its context. Select it after the Initial arrives so a
+        // listener waiting idly during a reload uses the new chain immediately.
+        srv_peer.ssl = switch (source) {
+            .fixed => |raw| c.SSL_new(@ptrCast(@alignCast(raw))),
+            .reloadable => |slot| blk: {
+                slot.mutex.lockUncancelable(io);
+                defer slot.mutex.unlock(io);
+                break :blk c.SSL_new(@ptrCast(@alignCast(slot.current)));
+            },
+        } orelse return error.SslInitFailed;
         defer c.SSL_free(srv_peer.ssl);
         c.SSL_set_accept_state(srv_peer.ssl);
         srv_peer.conn_ref = .{ .get_conn = getConnRef, .user_data = &srv_peer };
@@ -1185,7 +1224,7 @@ pub fn serveOneH3WithContext(
 
         var settings = std.mem.zeroes(c.ngtcp2_settings);
         c.ngtcp2_settings_default(&settings);
-        settings.initial_ts = 1_000_000;
+        settings.initial_ts = quicTimestamp(io);
 
         var tparams = std.mem.zeroes(c.ngtcp2_transport_params);
         c.ngtcp2_transport_params_default(&tparams);
@@ -1226,17 +1265,34 @@ pub fn serveOneH3WithContext(
         defer c.nghttp3_conn_del(srv_peer.h3);
 
         var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
-        var ts: u64 = 2_000_000;
+        var ts = quicTimestamp(io);
         if (c.ngtcp2_conn_read_pkt(srv_peer.conn, &srv_path, &pi, &rx_buf, first.len, ts) != 0) {
             continue;
         }
         try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts);
 
-        for (0..64) |_| {
-            const pkt = try srv_sock.receiveOne(io, &rx_buf);
-            if (!pkt.peer.eql(first.peer)) continue;
-            ts += 1_000_000;
-            const rrc = c.ngtcp2_conn_read_pkt(srv_peer.conn, &srv_path, &pi, &rx_buf, pkt.len, ts);
+        // This listener serves one exchange at a time. Advance QUIC timers
+        // even without traffic, and return to accepting after the exchange budget.
+        const limit = settings.initial_ts + 5 * c.NGTCP2_SECONDS;
+        while (true) {
+            ts = quicTimestamp(io);
+            if (ts >= limit) continue :accept;
+            const expiry = c.ngtcp2_conn_get_expiry2(srv_peer.conn);
+            if (ts >= expiry) {
+                if (c.ngtcp2_conn_handle_expiry(srv_peer.conn, ts) != 0) continue :accept;
+                try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts);
+                continue;
+            }
+            const pkt = srv_sock.socket.receiveTimeout(io, &rx_buf, .{ .deadline = .{
+                .clock = .awake,
+                .raw = .{ .nanoseconds = @min(expiry, limit) },
+            } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                else => return err,
+            };
+            if (!@import("core_io").os_driver.fromIpAddress(pkt.from).eql(first.peer)) continue;
+            ts = quicTimestamp(io);
+            const rrc = c.ngtcp2_conn_read_pkt(srv_peer.conn, &srv_path, &pi, &rx_buf, pkt.data.len, ts);
             if (rrc == c.NGTCP2_ERR_CRYPTO) {
                 var reason: c.ngtcp2_ccerr = undefined;
                 c.ngtcp2_ccerr_default(&reason);
@@ -1246,7 +1302,7 @@ pub fn serveOneH3WithContext(
                 if (len > 0) _ = try srv_sock.sendBatch(io, &.{.{ .peer = first.peer, .data = close_packet[0..@intCast(len)] }});
                 continue :accept;
             }
-            if (rrc == c.NGTCP2_ERR_DRAINING or rrc == c.NGTCP2_ERR_CLOSING) break;
+            if (rrc == c.NGTCP2_ERR_DRAINING or rrc == c.NGTCP2_ERR_CLOSING) continue :accept;
             if (rrc != 0) continue;
 
             if (!srv_peer.h3_bound and c.ngtcp2_conn_get_handshake_completed(srv_peer.conn) != 0) {
@@ -1255,13 +1311,11 @@ pub fn serveOneH3WithContext(
             try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts);
             if (srv_peer.response_submitted) {
                 // One extra flush ensures the H3 response DATA+FIN packet is on the wire.
-                try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts + 100_000);
-                break;
+                try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, quicTimestamp(io));
+                return;
             }
         }
-        return;
     }
-    return error.InvalidQuicInitial;
 }
 
 pub const H3Response = struct {

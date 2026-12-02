@@ -165,12 +165,6 @@ var global_acme_token_len: usize = 7;
 var global_acme_keyauth_buf: [256]u8 = @splat(0);
 var global_acme_keyauth_len: usize = 25;
 
-var global_prom_buf: [4096]u8 = @splat(0);
-var global_admin_buf: [4096]u8 = @splat(0);
-var global_otlp_buf: [8192]u8 = @splat(0);
-var global_cluster_buf: [1024]u8 = @splat(0);
-var global_turn_buf: [512]u8 = @splat(0);
-
 fn initGlobalDefaults() void {
     @memcpy(global_acme_token_buf[0..7], "tok-123");
     global_acme_token_len = 7;
@@ -238,15 +232,15 @@ fn recordTelemetrySince(io: std.Io, start: std.Io.Timestamp, raw_req: []const u8
     recordTelemetry(raw_req, status, @intCast(@max(0, elapsed.nanoseconds)));
 }
 
-fn metricsHandler(_: *const http_server.RequestContext) http_server.Response {
+fn metricsHandler(ctx: *const http_server.RequestContext) http_server.Response {
     lockState();
     defer unlockState();
-    const body = telemetry.formatPrometheus(&global_hist, global_spans.dropped, &global_prom_buf) catch
+    const body = telemetry.formatPrometheus(&global_hist, global_spans.dropped, ctx.scratch) catch
         return .{ .status = 500, .body = .{ .slice = "metrics buffer full" } };
     return .{ .status = 200, .body = .{ .slice = body } };
 }
 
-fn spansHandler(_: *const http_server.RequestContext) http_server.Response {
+fn spansHandler(ctx: *const http_server.RequestContext) http_server.Response {
     lockState();
     defer unlockState();
     var batch: [16]telemetry.SpanRecord = undefined;
@@ -256,7 +250,7 @@ fn spansHandler(_: *const http_server.RequestContext) http_server.Response {
         batch[count] = rec;
         count += 1;
     }
-    const body = telemetry.formatOtlpJsonBatch("sluice-server", batch[0..count], &global_otlp_buf) catch
+    const body = telemetry.formatOtlpJsonBatch("sluice-server", batch[0..count], ctx.scratch) catch
         return .{ .status = 500, .body = .{ .slice = "otlp buffer full" } };
     return .{ .status = 200, .body = .{ .slice = body } };
 }
@@ -266,14 +260,14 @@ fn jobHandler(ctx: *const http_server.RequestContext) http_server.Response {
     return .{ .status = 200, .body = .{ .slice = id } };
 }
 
-fn turnCredsHandler(_: *const http_server.RequestContext) http_server.Response {
+fn turnCredsHandler(ctx: *const http_server.RequestContext) http_server.Response {
     lockState();
     defer unlockState();
     const creds = webrtc.generateTurnCredentials("sluice-turn-shared-secret", "sluice-peer", 1_700_000_000, 3600) catch
         return .{ .status = 500, .body = .{ .slice = "turn error" } };
     const media_port = global_webrtc_session.local_port;
     const body = std.fmt.bufPrint(
-        &global_turn_buf,
+        ctx.scratch,
         "{{\"username\":\"{s}\",\"password\":\"{s}\",\"ttl\":3600,\"media_udp_port\":{d},\"uris\":[\"turn:127.0.0.1:3478?transport=udp\"]}}",
         .{ creds.username(), creds.password(), media_port },
     ) catch return .{ .status = 500, .body = .{ .slice = "turn buffer full" } };
@@ -286,7 +280,10 @@ fn acmeChallengeHandler(ctx: *const http_server.RequestContext) http_server.Resp
     const tok = ctx.param("token") orelse return .{ .status = 400, .body = .{ .slice = "missing token" } };
     const expected = global_acme_token_buf[0..global_acme_token_len];
     if (std.mem.eql(u8, tok, expected)) {
-        return .{ .status = 200, .body = .{ .slice = global_acme_keyauth_buf[0..global_acme_keyauth_len] } };
+        if (global_acme_keyauth_len > ctx.scratch.len) return .{ .status = 500 };
+        const reply = ctx.scratch[0..global_acme_keyauth_len];
+        @memcpy(reply, global_acme_keyauth_buf[0..global_acme_keyauth_len]);
+        return .{ .status = 200, .body = .{ .slice = reply } };
     }
     return .{ .status = 404, .body = .{ .slice = "challenge not found" } };
 }
@@ -303,7 +300,7 @@ fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
             if (l.occupied) active_leases += 1;
         }
         const body = std.fmt.bufPrint(
-            &global_cluster_buf,
+            ctx.scratch,
             "{{\"stek_epoch\":{d},\"active_leases\":{d},\"revocation_version\":{d},\"revoked_count\":{d},\"whip_sessions\":{d},\"stun_checks_passed\":{d},\"webrtc_state\":\"{s}\",\"datachannel_rx\":{d}}}",
             .{
                 cur_epoch,
@@ -342,7 +339,7 @@ fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
         const gso = core_io.udp_offload.planGsoCoalesce(&sample_dgs, &gso_buf).?;
 
         const body = std.fmt.bufPrint(
-            &global_cluster_buf,
+            ctx.scratch,
             "{{\"workers\":{d},\"quic_lb_steered_worker\":{d},\"bpf_instructions\":{d},\"gso_coalesced_segments\":{d},\"gso_total_bytes\":{d}}}",
             .{ wc, steered, bpf.len, gso.datagram_count, gso.total_bytes },
         ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
@@ -359,7 +356,7 @@ fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
         );
         const active_der = if (global_host_policy.activeCert()) |ac| ac.leaf_der else "none";
         const body = std.fmt.bufPrint(
-            &global_cluster_buf,
+            ctx.scratch,
             "{{\"domain\":\"{s}\",\"state\":\"{s}\",\"generation\":{d},\"active_cert\":\"{s}\",\"renew_lifetime_epoch\":{d},\"renew_ari_epoch\":{d}}}",
             .{
                 global_acme_client.domain(),
@@ -413,7 +410,7 @@ fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
         }
         const active_der = if (global_host_policy.activeCert()) |ac| ac.leaf_der else "none";
         const body = std.fmt.bufPrint(
-            &global_cluster_buf,
+            ctx.scratch,
             "{{\"state\":\"{s}\",\"steps\":{d},\"generation\":{d},\"active_cert\":\"{s}\",\"retired_key_wiped\":{any}}}",
             .{ @tagName(global_acme_client.state), steps, global_acme_generation, active_der, wiped_retired },
         ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
@@ -426,7 +423,7 @@ fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
         @memset(&next_key, @truncate(global_stek_epoch & 0xFF));
         global_stek_ring.rotate(global_stek_epoch, next_key);
         const body = std.fmt.bufPrint(
-            &global_cluster_buf,
+            ctx.scratch,
             "{{\"rotated\":true,\"stek_epoch\":{d}}}",
             .{global_stek_epoch},
         ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
@@ -436,7 +433,7 @@ fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
     if (ctx.parsed.method == .POST and std.mem.startsWith(u8, path, "/admin/cluster/lease")) {
         const acquired = global_cluster_leases.tryAcquire(0x51C3_AC4E, 1, 1_700_000_100, 3600) catch false;
         const body = std.fmt.bufPrint(
-            &global_cluster_buf,
+            ctx.scratch,
             "{{\"lease_acquired\":{any},\"owner_node_id\":1}}",
             .{acquired},
         ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
@@ -457,7 +454,7 @@ fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
             &global_revocations,
         ) catch return .{ .status = 500, .body = .{ .slice = "revocation list full" } };
         const body = std.fmt.bufPrint(
-            &global_cluster_buf,
+            ctx.scratch,
             "{{\"applied_version\":{d},\"added\":{d},\"revoked_count\":{d}}}",
             .{ global_revocation_sync.applied_version, added, global_revocations.count },
         ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
@@ -474,7 +471,7 @@ fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
         .POST => "POST",
         else => "OTHER",
     };
-    const res = http_server.admin_api.dispatchAdmin(&state, method_str, path, &global_admin_buf);
+    const res = http_server.admin_api.dispatchAdmin(&state, method_str, path, ctx.scratch);
     return .{ .status = res.status, .body = .{ .slice = res.body } };
 }
 
@@ -512,6 +509,7 @@ fn h3AppDispatch(
     var cors: http_middleware.CorsDecision = .{ .allowed = true };
     var cn: [128]u8 = undefined;
     var san: [256]u8 = undefined;
+    var reply_scratch: [8192]u8 = undefined;
     const res: http_server.Response = dispatch: {
         const method = http_wire.Method.parse(request.method) orelse break :dispatch .{ .status = 400 };
         for (request.path) |ch| if (ch <= 0x20 or ch == 0x7f) break :dispatch .{ .status = 400 };
@@ -521,20 +519,20 @@ fn h3AppDispatch(
             http_server.tls_filter.extractPeerCertFromSsl(@ptrCast(@alignCast(request.ssl)), &cn, &san)
         else
             null;
+        cors = requestCors(policy.cors_origin, method, request.origin, request.preflight);
+        if (!cors.allowed) break :dispatch .{ .status = 403 };
+        if (cors.is_preflight) break :dispatch .{ .status = 204 };
         switch (decision) {
             .forbidden => break :dispatch .{ .status = 403 },
             .challenge => break :dispatch .{ .status = 401 },
             .allow => {},
         }
-        cors = requestCors(policy.cors_origin, method, request.origin, request.preflight);
-        if (!cors.allowed) break :dispatch .{ .status = 403 };
-        if (cors.is_preflight) break :dispatch .{ .status = 204 };
         if (!checkRateLimit(policy.io)) break :dispatch .{ .status = 429 };
         // Managed publication stays on its single TCP dispatcher.
         if (operation == .route_control) break :dispatch .{ .status = 404 };
         if (request.early_data and !method.isIdempotent()) break :dispatch .{ .status = 425 };
         if (!http_middleware.checkCsrf(method, request.fetch_site)) break :dispatch .{ .status = 403 };
-        break :dispatch app.dispatchRaw(req_line, if (cert) |*peer| peer else null, 0);
+        break :dispatch app.dispatchRawWithContext(req_line, if (cert) |*peer| peer else null, 0, null, &reply_scratch);
     };
     recordTelemetry(null, res.status, 350_000);
     const status_str = std.fmt.bufPrint(status_out, "{d}", .{res.status}) catch unreachable;
@@ -1053,7 +1051,7 @@ fn runLiveAcmeIssuance(job: AcmeJob) void {
     global_acme_reload_pending.store(true, .release);
 }
 
-fn initH3Tls(io: std.Io, ca_path: ?[]const u8, cert_path: ?[]const u8, key_path: ?[]const u8) !*anyopaque {
+fn initH3Tls(io: std.Io, ca_path: ?[]const u8, cert_path: ?[]const u8, key_path: ?[]const u8, serial: c_long) !*anyopaque {
     if (!build_options.enable_c_cores) return error.CryptoDisabled;
     const raw_ctx = try http_wire.quic_h3.initH3ServerContext();
     errdefer http_wire.quic_h3.deinitH3ServerContext(raw_ctx);
@@ -1061,7 +1059,7 @@ fn initH3Tls(io: std.Io, ca_path: ?[]const u8, cert_path: ?[]const u8, key_path:
     if (cert_path != null) {
         try pki.x509.loadPemFilesIntoSslCtx(io, raw_ctx, ca_path, cert_path, key_path);
     } else {
-        var leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 86400);
+        var leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, serial, 86400);
         defer leaf.deinit();
         if (c.SSL_CTX_use_certificate(ctx, @ptrCast(leaf.cert)) != 1 or c.SSL_CTX_use_PrivateKey(ctx, @ptrCast(leaf.pkey)) != 1)
             return error.CertLoadFailed;
@@ -1070,10 +1068,27 @@ fn initH3Tls(io: std.Io, ca_path: ?[]const u8, cert_path: ?[]const u8, key_path:
     return raw_ctx;
 }
 
+// Prepare both contexts before replacing either listener's credentials. The
+// TCP pump owns the reload; established QUIC handshakes retain their old context.
+fn reloadListenerTls(io: std.Io, pump: *ServerPump, h3: ?*http_wire.quic_h3.H3ContextSlot, ca: ?[]const u8, cert: ?[]const u8, key: ?[]const u8, serial: c_long) !u64 {
+    if (cert != null and key == null) return error.CertLoadFailed;
+    if (h3) |slot| {
+        const next = try initH3Tls(io, ca, cert, key, serial);
+        errdefer http_wire.quic_h3.deinitH3ServerContext(next);
+        const generation = try pump.filter_ctx.reloadServerCredentials(next);
+        slot.replace(io, next);
+        return generation;
+    }
+    return if (cert) |path|
+        pump.reloadPemFiles(io, ca, path, key.?)
+    else
+        pump.rotateEphemeralLeaf("localhost", "DNS:localhost,IP:127.0.0.1", serial);
+}
+
 const H3Job = struct {
     io: std.Io,
     sock: *const core_io.os_driver.UdpSocket,
-    ssl_ctx: *anyopaque,
+    tls_slot: *http_wire.quic_h3.H3ContextSlot,
     auth: H3Auth,
     h3_max: u32,
 };
@@ -1082,8 +1097,22 @@ fn h3WorkerMain(job: H3Job) void {
     var auth = job.auth;
     var served: u32 = 0;
     while (served < job.h3_max) : (served += 1) {
-        http_wire.quic_h3.serveOneH3WithContext(job.io, job.sock, job.ssl_ctx, .{ .request = h3AppDispatch }, &auth) catch break;
+        http_wire.quic_h3.serveOneH3WithSource(job.io, job.sock, .{ .reloadable = job.tls_slot }, .{ .request = h3AppDispatch }, &auth) catch break;
     }
+}
+
+test "admin replies retain their own formatted response until consumed" {
+    var app = AppServer{};
+    var first_buf: [512]u8 = undefined;
+    var second_buf: [512]u8 = undefined;
+    const first = app.dispatchRawWithContext("GET /admin/cluster/status HTTP/1.1\r\nHost: localhost\r\n\r\n", null, 0, null, &first_buf);
+    try std.testing.expectEqual(@as(u16, 200), first.status);
+    const saved = try std.testing.allocator.dupe(u8, first.body.slice);
+    defer std.testing.allocator.free(saved);
+    const second = app.dispatchRawWithContext("GET /admin/io/offload HTTP/1.1\r\nHost: localhost\r\n\r\n", null, 0, null, &second_buf);
+    try std.testing.expectEqual(@as(u16, 200), second.status);
+    try std.testing.expect(!std.mem.eql(u8, first.body.slice, second.body.slice));
+    try std.testing.expectEqualStrings(saved, first.body.slice);
 }
 
 test "authenticated HTTP/3 requests use the deployed trust and route policy" {
@@ -1110,6 +1139,18 @@ test "HTTP/3 admission refuses guarded state changes before invoking the handler
     };
     var status: [8]u8 = undefined;
     var body: [256]u8 = undefined;
+    const preflight = h3AppDispatch(&auth, .{
+        .method = "OPTIONS",
+        .path = "/admin/health",
+        .authorization = null,
+        .ssl = &placeholder,
+        .fetch_site = null,
+        .early_data = false,
+        .preflight = true,
+        .origin = "https://ops.example",
+    }, &status, &body);
+    try std.testing.expectEqualStrings("204", status[0..preflight.status_len]);
+    try std.testing.expect(preflight.preflight);
     const origin = h3AppDispatch(&auth, request, &status, &body);
     try std.testing.expectEqualStrings("403", status[0..origin.status_len]);
     try std.testing.expect(!global_draining.load(.acquire));
@@ -1246,25 +1287,16 @@ fn dispatchPumpRequest(
     const routing: admin_policy.Routing = if (managed_routes != null) .managed_proxy else if (global_proxy_config.route_count != 0) .legacy_proxy else .application;
     const operation = admin_policy.resolve(parsed_head.path, routing);
     var authorization: ?[]const u8 = null;
+    var proxy_operator_credential = false;
+    var authorization_count: usize = 0;
     for (parsed_head.headers[0..parsed_head.header_count]) |header| {
         if (std.ascii.eqlIgnoreCase(header.name, "Authorization")) {
-            if (authorization != null) {
-                authorization = null;
-                break;
-            }
-            authorization = header.value;
+            authorization_count += 1;
+            authorization = if (authorization_count == 1) header.value else null;
+            if (operation == .upstream and admin_policy.authorize(.admin, admin_token, header.value) == .allow) proxy_operator_credential = true;
         }
     }
-    const auth_decision = admin_policy.authorize(operation, admin_token, authorization);
-    if (auth_decision != .allow) {
-        const status: u16 = if (auth_decision == .challenge) 401 else 403;
-        var resp = http_server.Response{ .status = status };
-        if (auth_decision == .challenge) _ = resp.addHeader("WWW-Authenticate", "Bearer");
-        recordTelemetry(req_slice, status, 100_000);
-        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
-        return;
-    }
-
+    const auth_decision: admin_policy.Decision = if (proxy_operator_credential) .forbidden else admin_policy.authorize(operation, admin_token, authorization);
     // CORS preflight & Origin validation when --cors-origin is configured.
     var allow_origin: ?[]const u8 = null;
     if (cors_origin) |allowed_orig| {
@@ -1280,6 +1312,11 @@ fn dispatchPumpRequest(
             var resp = http_server.Response{ .status = 204 };
             _ = resp.addHeader("Access-Control-Allow-Origin", decision.allow_origin orelse "*");
             _ = resp.addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            const allowed_headers = if (operation == .route_control)
+                "Authorization, Content-Type, If-Match, Idempotency-Key, Sluice-Route-File-SHA256"
+            else
+                "Authorization";
+            _ = resp.addHeader("Access-Control-Allow-Headers", allowed_headers);
             pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
             recordTelemetry(req_slice, 204, 100_000);
             return;
@@ -1287,8 +1324,19 @@ fn dispatchPumpRequest(
         allow_origin = decision.allow_origin;
     }
 
+    if (auth_decision != .allow) {
+        const status: u16 = if (auth_decision == .challenge) 401 else 403;
+        var resp = http_server.Response{ .status = status };
+        if (auth_decision == .challenge) _ = resp.addHeader("WWW-Authenticate", "Bearer");
+        if (allow_origin) |origin| _ = resp.addHeader("Access-Control-Allow-Origin", origin);
+        recordTelemetry(req_slice, status, 100_000);
+        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+        return;
+    }
+
     if (!checkRateLimit(io)) {
-        const resp = http_server.Response{ .status = 429, .retry_after_sec = 1, .body = .{ .slice = "rate limited" } };
+        var resp = http_server.Response{ .status = 429, .retry_after_sec = 1, .body = .{ .slice = "rate limited" } };
+        if (allow_origin) |origin| _ = resp.addHeader("Access-Control-Allow-Origin", origin);
         pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
         recordTelemetry(req_slice, 429, 100_000);
         return;
@@ -1327,7 +1375,10 @@ fn dispatchPumpRequest(
                 .content_type = "application/json",
                 .body = .{ .stream = .{ .ctx = slot, .nextFn = StaticBufSlot.nextFn, .releaseFn = StaticBufSlot.releaseFn } },
             };
-            if (allow_origin) |origin| _ = response.addHeader("Access-Control-Allow-Origin", origin);
+            if (allow_origin) |origin| {
+                _ = response.addHeader("Access-Control-Allow-Origin", origin);
+                _ = response.addHeader("Access-Control-Expose-Headers", "ETag, Idempotency-Key");
+            }
             _ = response.addHeader("ETag", &control.tag);
             _ = response.addHeader("Cache-Control", "no-store");
             if (control.operation_len != 0) _ = response.addHeader("Idempotency-Key", control.operation());
@@ -1601,11 +1652,12 @@ fn dispatchPumpRequest(
     const maybe_peer_cert = pump.extractPeerCert(ev.conn_id, &peer_cn_buf, &peer_san_buf);
     const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
 
-    var resp = app.dispatchRaw(req_slice, peer_cert_ptr, ev.now_ns);
+    var reply_scratch: [8192]u8 = undefined;
+    var resp = app.dispatchRawWithContext(req_slice, peer_cert_ptr, ev.now_ns, null, &reply_scratch);
     if (allow_origin) |ao| {
         _ = resp.addHeader("Access-Control-Allow-Origin", ao);
     }
-    const app_inline_limit: usize = if (ev.stream_id > 0) http_server.stream_pump.h2_resp_buf_bytes else 8192;
+    const app_inline_limit: usize = if (ev.stream_id > 0) http_server.stream_pump.h2_resp_buf_bytes else if (allow_origin != null and allow_origin.?.len > 2048) 0 else 8192;
     if (resp.body == .slice and resp.body.slice.len > app_inline_limit) {
         const sl = resp.body.slice;
         const slot = acquireStaticBufSlot() orelse {
@@ -1903,8 +1955,8 @@ pub fn main(init: std.process.Init) !void {
         if (global_listen_fd.swap(-1, .acq_rel) >= 0) listener.close(io);
     }
 
-    var h3_ssl_ctx: ?*anyopaque = null;
-    defer if (h3_ssl_ctx) |ctx| http_wire.quic_h3.deinitH3ServerContext(ctx);
+    var h3_slot: ?http_wire.quic_h3.H3ContextSlot = null;
+    defer if (h3_slot) |slot| http_wire.quic_h3.deinitH3ServerContext(slot.current);
     var h3_udp: ?core_io.os_driver.UdpSocket = null;
     if (h3_max > 0 or inherited_fd == null) {
         h3_udp = core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port }) catch null;
@@ -1914,28 +1966,31 @@ pub fn main(init: std.process.Init) !void {
     var h3_task: ?std.Io.Future(void) = null;
     defer if (h3_task) |*task| task.cancel(io);
     if (h3_max > 0 and h3_udp != null) {
-        h3_ssl_ctx = try initH3Tls(io, cacert_pem_path, cert_pem_path, key_pem_path);
+        if (comptime !build_options.enable_c_cores) return error.CryptoDisabled;
+        h3_slot = .{ .current = try http_wire.quic_h3.initH3ServerContext() };
+        try pki.x509.copyServerCredentials(pump.filter_ctx.ssl_ctx.?, h3_slot.?.current);
         h3_task = try io.concurrent(h3WorkerMain, .{H3Job{
             .io = io,
             .sock = &h3_udp.?,
-            .ssl_ctx = h3_ssl_ctx.?,
+            .tls_slot = &h3_slot.?,
             .auth = .{ .io = io, .token = admin_token, .require_client_cert = cacert_pem_path != null, .cors_origin = cors_origin },
             .h3_max = h3_max,
         }});
     }
 
     var stun_udp: ?core_io.os_driver.UdpSocket = null;
-    var stun_thread: ?std.Thread = null;
+    var stun_task: ?std.Io.Future(void) = null;
+    defer if (stun_udp) |*u| u.close(io);
+    defer if (stun_task) |*task| task.cancel(io);
     if (stun_max > 0) {
         stun_udp = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = stun_port });
         global_webrtc_session.local_port = stun_udp.?.bound_addr.port;
-        stun_thread = try std.Thread.spawn(.{}, stunWorkerMain, .{StunJob{
+        stun_task = try io.concurrent(stunWorkerMain, .{StunJob{
             .io = io,
             .sock = &stun_udp.?,
             .stun_max = stun_max,
         }});
     }
-    defer if (stun_udp) |*su| su.close(io);
 
     var acme_cert_path_buf: [512]u8 = undefined;
     var acme_key_path_buf: [512]u8 = undefined;
@@ -1962,6 +2017,7 @@ pub fn main(init: std.process.Init) !void {
     );
 
     var app = AppServer{};
+    const h3_reload: ?*http_wire.quic_h3.H3ContextSlot = if (h3_slot) |*slot| slot else null;
     var rotate_serial: c_long = 2;
 
     var drain_deadline_ns: ?i96 = null;
@@ -1985,7 +2041,7 @@ pub fn main(init: std.process.Init) !void {
                 var adir = opened;
                 defer adir.close(io);
                 if (acme.storage.resolveActiveCertPaths(io, adir, effective_acme_dir, &acme_cert_path_buf, &acme_key_path_buf)) |paths| {
-                    if (pump.reloadPemFiles(io, cacert_pem_path, paths.cert_path, paths.key_path)) |gen| {
+                    if (reloadListenerTls(io, pump, h3_reload, cacert_pem_path, paths.cert_path, paths.key_path, rotate_serial)) |gen| {
                         lockState();
                         global_acme_generation = @intCast(gen);
                         unlockState();
@@ -2002,7 +2058,7 @@ pub fn main(init: std.process.Init) !void {
                     if (acme.storage.resolveActiveCertPaths(io, cdir_handle, cdir, &cert_path_buf, &key_path_buf)) |paths| {
                         cert_pem_path = paths.cert_path;
                         key_pem_path = paths.key_path;
-                        if (pump.reloadPemFiles(io, cacert_pem_path, paths.cert_path, paths.key_path)) |gen| {
+                        if (reloadListenerTls(io, pump, h3_reload, cacert_pem_path, paths.cert_path, paths.key_path, rotate_serial)) |gen| {
                             lockState();
                             global_acme_generation = @intCast(gen);
                             unlockState();
@@ -2010,12 +2066,12 @@ pub fn main(init: std.process.Init) !void {
                     } else |_| {}
                 } else |_| {}
             } else if (cert_pem_path != null and key_pem_path != null) {
-                if (pump.reloadPemFiles(io, cacert_pem_path, cert_pem_path.?, key_pem_path.?)) |gen| {
+                if (reloadListenerTls(io, pump, h3_reload, cacert_pem_path, cert_pem_path, key_pem_path, rotate_serial)) |gen| {
                     lockState();
                     global_acme_generation = @intCast(gen);
                     unlockState();
                 } else |_| {}
-            } else if (pump.rotateEphemeralLeaf("localhost", "DNS:localhost,IP:127.0.0.1", rotate_serial)) |gen| {
+            } else if (reloadListenerTls(io, pump, h3_reload, null, null, null, rotate_serial)) |gen| {
                 rotate_serial += 1;
                 lockState();
                 global_acme_generation = @intCast(gen);
@@ -2048,6 +2104,5 @@ pub fn main(init: std.process.Init) !void {
         _ = pump.tick(now_ns);
     }
 
-    if (stun_thread) |t| t.join();
     if (acme_thread) |t| t.join();
 }

@@ -14,11 +14,9 @@ const ClientIdentity = struct {
     }
 };
 
-pub fn run(comptime init_tls: anytype, dispatch: h3.H3RequestFn, auth: *anyopaque) !void {
+fn serverContext(comptime init_tls: anytype, chain: *const pki.x509.LoopbackMtlsHarness) !*anyopaque {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    var chain = try pki.x509.LoopbackMtlsHarness.init("localhost", "DNS:localhost", "operator", "URI:spiffe://sluice/operator");
-    defer chain.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [8192]u8 = undefined;
@@ -36,8 +34,20 @@ pub fn run(comptime init_tls: anytype, dispatch: h3.H3RequestFn, auth: *anyopaqu
     defer gpa.free(cert_path);
     const key_path = try tmp.dir.realPathFileAlloc(io, "server.key", gpa);
     defer gpa.free(key_path);
-    const ctx = try init_tls(io, ca_path, cert_path, key_path);
-    defer h3.deinitH3ServerContext(ctx);
+    const source = try init_tls(io, ca_path, cert_path, key_path, 1);
+    defer h3.deinitH3ServerContext(source);
+    const listener = try h3.initH3ServerContext();
+    errdefer h3.deinitH3ServerContext(listener);
+    try pki.x509.copyServerCredentials(source, listener);
+    return listener;
+}
+
+pub fn run(comptime init_tls: anytype, dispatch: h3.H3RequestFn, auth: *anyopaque) !void {
+    const io = std.testing.io;
+    var chain = try pki.x509.LoopbackMtlsHarness.init("localhost", "DNS:localhost", "operator", "URI:spiffe://sluice/operator");
+    defer chain.deinit();
+    var slot: h3.H3ContextSlot = .{ .current = try serverContext(init_tls, &chain) };
+    defer h3.deinitH3ServerContext(slot.current);
     var sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
     defer sock.close(io);
 
@@ -49,7 +59,7 @@ pub fn run(comptime init_tls: anytype, dispatch: h3.H3RequestFn, auth: *anyopaqu
         .{ .path = "/metrics?view=operator", .credential = null, .status = "401" },
         .{ .path = "/metrics?view=operator", .credential = "Bearer fixture-token", .status = "200" },
     }, 0..) |case, index| {
-        var server = try io.concurrent(h3.serveOneH3WithContext, .{ io, &sock, ctx, .{ .request = dispatch }, auth });
+        var server = try io.concurrent(h3.serveOneH3WithSource, .{ io, &sock, .{ .reloadable = &slot }, .{ .request = dispatch }, auth });
         defer server.cancel(io) catch {};
         if (index == 0) {
             identity.present = false;
@@ -60,4 +70,18 @@ pub fn run(comptime init_tls: anytype, dispatch: h3.H3RequestFn, auth: *anyopaqu
         try std.testing.expectEqualStrings(case.status, reply.status[0..reply.status_len]);
         try server.await(io);
     }
+
+    var replacement = try pki.x509.LoopbackMtlsHarness.init("localhost", "DNS:localhost", "next-operator", "URI:spiffe://sluice/next");
+    defer replacement.deinit();
+    var listener = try io.concurrent(h3.serveOneH3WithSource, .{ io, &sock, .{ .reloadable = &slot }, .{ .request = dispatch }, auth });
+    defer listener.cancel(io) catch {};
+    slot.replace(io, try serverContext(init_tls, &replacement));
+    identity.chain = &replacement;
+    const reply = try h3.h3GetWithOptions(io, sock.bound_addr.port, "/admin/health", .{
+        .configure_tls = ClientIdentity.configure,
+        .ctx = &identity,
+        .authorization = "Bearer fixture-token",
+    });
+    try std.testing.expectEqualStrings("200", reply.status[0..reply.status_len]);
+    try listener.await(io);
 }
