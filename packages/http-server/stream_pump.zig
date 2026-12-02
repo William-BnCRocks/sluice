@@ -24,9 +24,10 @@ const h2_path_bytes = 256;
 // A full DNS hostname, optional trailing dot, colon and five-digit port.
 const h2_authority_bytes = http_server.snapshot.host_bytes_max + 7;
 const h2_extra_header_bytes = 512;
+const h2_auth_line_bytes = 512;
 const h2_body_bytes = 1024;
 pub const h2_raw_req_bytes: u32 = h2_method_bytes + h2_path_bytes + h2_authority_bytes +
-    h2_extra_header_bytes + h2_body_bytes + "  HTTP/1.1\r\nHost: \r\nContent-Length: 65535\r\n\r\n".len;
+    h2_extra_header_bytes + h2_auth_line_bytes + h2_body_bytes + "  HTTP/1.1\r\nHost: \r\nContent-Length: 65535\r\n\r\n".len;
 pub const h2_resp_buf_bytes: u32 = 4096;
 
 pub const HandshakeResult = enum(u8) {
@@ -363,6 +364,8 @@ const H2StreamSlot = struct {
     authority_len: u16 = 0,
     extra_hdrs: [h2_extra_header_bytes]u8 = @splat(0),
     extra_hdrs_len: u16 = 0,
+    authorization: [h2_auth_line_bytes - "authorization: \r\n".len]u8 = undefined,
+    authorization_len: ?u16 = null,
     content_length_hdr: ?u32 = null,
     framing_error: bool = false,
     body_overflow: bool = false,
@@ -388,6 +391,8 @@ const H2StreamSlot = struct {
         self.saw_host = false;
         self.authority_len = 0;
         self.extra_hdrs_len = 0;
+        std.crypto.secureZero(u8, &self.authorization);
+        self.authorization_len = null;
         self.content_length_hdr = null;
         self.framing_error = false;
         self.body_overflow = false;
@@ -425,6 +430,10 @@ const H2StreamSlot = struct {
         ) catch return 0;
         pos += head.len;
 
+        if (self.authorization_len) |len| {
+            const auth = std.fmt.bufPrint(self.raw_req_buf[pos..], "authorization: {s}\r\n", .{self.authorization[0..len]}) catch return 0;
+            pos += auth.len;
+        }
         if (pos + self.extra_hdrs_len > self.raw_req_buf.len) return 0;
         @memcpy(self.raw_req_buf[pos .. pos + self.extra_hdrs_len], self.extra_hdrs[0..self.extra_hdrs_len]);
         pos += self.extra_hdrs_len;
@@ -1903,7 +1912,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             _: u8,
             user_data: ?*anyopaque,
         ) callconv(.c) c_int {
-            if (frame.*.hd.type != c.NGHTTP2_HEADERS) return 0;
+            if (frame.*.hd.type != c.NGHTTP2_HEADERS or frame.*.headers.cat != c.NGHTTP2_HCAT_REQUEST) return 0;
             const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
@@ -1955,6 +1964,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     }
                     if (parsed_cl > self.cfg.max_body_bytes or parsed_cl > st.body_buf.len) {
                         st.body_overflow = true;
+                    }
+                    return 0;
+                }
+                if (std.ascii.eqlIgnoreCase(k, "authorization")) {
+                    if (st.authorization_len != null or v.len > st.authorization.len) {
+                        st.framing_error = true;
+                    } else {
+                        @memcpy(st.authorization[0..v.len], v);
+                        st.authorization_len = @intCast(v.len);
                     }
                     return 0;
                 }

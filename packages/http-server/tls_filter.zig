@@ -418,6 +418,18 @@ pub const Tls13BioFilter = struct {
                 c.SSL_CTX_set_verify(new_ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
             }
 
+            return self.installDefaultContext(new_ctx);
+        }
+
+        pub fn reloadServerCredentials(self: *Context, source: *anyopaque) !u64 {
+            if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
+            const new_ctx = try buildBaseSslCtx(self.enable_h2, self.min_version, self.tls12_cipher_list);
+            errdefer c.SSL_CTX_free(new_ctx);
+            try pki.x509.copyServerCredentials(source, new_ctx);
+            return self.installDefaultContext(new_ctx);
+        }
+
+        fn installDefaultContext(self: *Context, new_ctx: *c.SSL_CTX) u64 {
             if (self.ssl_ctx) |old_ctx| c.SSL_CTX_free(old_ctx);
             if (self.ephemeral_leaf) |*old_leaf| {
                 old_leaf.deinit();
