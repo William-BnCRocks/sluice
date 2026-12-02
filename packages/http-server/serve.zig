@@ -203,12 +203,77 @@ fn appendBytes(out_buf: []u8, pos: *usize, bytes: []const u8) FormatError!void {
     pos.* += bytes.len;
 }
 
+fn isBodylessStatus(status: u16) bool {
+    return (status >= 100 and status < 200) or status == 204 or status == 304;
+}
+
+fn forbidsContentLengthHeader(status: u16) bool {
+    return (status >= 100 and status < 200) or status == 204;
+}
+
+fn hasExplicitContentLength(resp: *const http_server.Response) bool {
+    for (resp.headerSlice()) |hdr| {
+        if (std.ascii.eqlIgnoreCase(hdr.name, "Content-Length")) return true;
+    }
+    return false;
+}
+
+fn releaseResponseBodyIfStream(resp: *const http_server.Response) void {
+    if (resp.body == .stream) {
+        if (resp.body.stream.releaseFn) |rel| rel(resp.body.stream.ctx);
+    }
+}
+
+fn isHeadRequestBytes(raw_req: []const u8) bool {
+    return raw_req.len >= 5 and std.mem.eql(u8, raw_req[0..5], "HEAD ");
+}
+
 /// Formats an HTTP/1.1 response head (for `.empty`, `.slice`, `.file_region`, or chunked `.stream`).
+/// Per RFC 9110 §8.6 and RFC 9112 §6.1, omits `Content-Length` and `Transfer-Encoding` on `1xx`, `204`,
+/// and empty `304` responses, and allows `304` with a positive `.slice` or `.file_region` (or explicit
+/// `Content-Length` header) to advertise the selected representation's `Content-Length` without sending a body.
 pub fn formatHttp1ResponseHead(resp: *const http_server.Response, out_buf: []u8) FormatError![]const u8 {
     assert(resp.header_count <= http_server.response_headers_max);
     var pos: usize = 0;
+    const explicit_cl = !forbidsContentLengthHeader(resp.status) and hasExplicitContentLength(resp);
 
-    const head = switch (resp.body) {
+    const head = if (forbidsContentLengthHeader(resp.status))
+        std.fmt.bufPrint(
+            out_buf[pos..],
+            "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
+            .{ resp.status, statusReason(resp.status) },
+        ) catch return error.BufferTooSmall
+    else if (resp.status == 304) switch (resp.body) {
+        .empty, .stream => std.fmt.bufPrint(
+            out_buf[pos..],
+            "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
+            .{ resp.status, statusReason(resp.status) },
+        ) catch return error.BufferTooSmall,
+        .slice => |s| if (s.len == 0 or explicit_cl)
+            std.fmt.bufPrint(
+                out_buf[pos..],
+                "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
+                .{ resp.status, statusReason(resp.status) },
+            ) catch return error.BufferTooSmall
+        else
+            std.fmt.bufPrint(
+                out_buf[pos..],
+                "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
+                .{ resp.status, statusReason(resp.status), s.len },
+            ) catch return error.BufferTooSmall,
+        .file_region => |fr| if (fr.len == 0 or explicit_cl)
+            std.fmt.bufPrint(
+                out_buf[pos..],
+                "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
+                .{ resp.status, statusReason(resp.status) },
+            ) catch return error.BufferTooSmall
+        else
+            std.fmt.bufPrint(
+                out_buf[pos..],
+                "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
+                .{ resp.status, statusReason(resp.status), fr.len },
+            ) catch return error.BufferTooSmall,
+    } else switch (resp.body) {
         .empty => std.fmt.bufPrint(
             out_buf[pos..],
             "HTTP/1.1 {d} {s}\r\nContent-Length: 0\r\nConnection: close\r\n",
@@ -247,6 +312,8 @@ pub fn formatHttp1ResponseHead(resp: *const http_server.Response, out_buf: []u8)
         if (!http_server.isCleanHeaderToken(hdr.name) or !http_server.isCleanHeaderValue(hdr.value)) {
             return error.InvalidHeader;
         }
+        if (std.ascii.eqlIgnoreCase(hdr.name, "Transfer-Encoding")) continue;
+        if (std.ascii.eqlIgnoreCase(hdr.name, "Content-Length") and resp.status != 304) continue;
         try appendBytes(out_buf, &pos, hdr.name);
         try appendBytes(out_buf, &pos, ": ");
         try appendBytes(out_buf, &pos, hdr.value);
@@ -260,7 +327,9 @@ pub fn formatHttp1ResponseHead(resp: *const http_server.Response, out_buf: []u8)
 /// Formats an HTTP/1.1 response into caller-owned `out_buf` with zero heap allocation.
 /// Rejects CR/LF/NUL bytes in `content_type` and custom headers to prevent response splitting.
 pub fn formatHttp1Response(resp: *const http_server.Response, out_buf: []u8) FormatError![]const u8 {
-    const body_bytes: []const u8 = switch (resp.body) {
+    const body_bytes: []const u8 = if (isBodylessStatus(resp.status))
+        ""
+    else switch (resp.body) {
         .empty => "",
         .slice => |s| s,
         .file_region, .stream => return error.UnsupportedBodySource,
@@ -353,12 +422,36 @@ fn writeTlsStreamSlice(
 fn writeHttp1Response(
     io: std.Io,
     stream: *const core_io.os_driver.TcpStream,
-    resp: *const http_server.Response,
+    resp_in: *const http_server.Response,
+    suppress_body: bool,
     write_slice: []u8,
     write_timeout_ms: u32,
     total_write_timeout_ms: u32,
 ) void {
     const total_deadline_ns = computeDeadlineFromTimeoutMs(io, total_write_timeout_ms);
+    if (resp_in.status >= 100 and resp_in.status < 200) {
+        releaseResponseBodyIfStream(resp_in);
+        const err_wire = if (suppress_body)
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
+        else
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
+        _ = writePlainAll(io, stream, err_wire, write_timeout_ms, total_deadline_ns);
+        return;
+    }
+    const resp = resp_in;
+    if (suppress_body or isBodylessStatus(resp.status)) {
+        defer releaseResponseBodyIfStream(resp);
+        const head = formatHttp1ResponseHead(resp, write_slice) catch {
+            const err_wire = if (suppress_body)
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
+            else
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
+            _ = writePlainAll(io, stream, err_wire, write_timeout_ms, total_deadline_ns);
+            return;
+        };
+        _ = writePlainAll(io, stream, head, write_timeout_ms, total_deadline_ns);
+        return;
+    }
     switch (resp.body) {
         .empty, .slice => {
             const wire = formatHttp1Response(resp, write_slice) catch
@@ -436,12 +529,36 @@ fn writeTlsHttp1Response(
     io: std.Io,
     stream: *const core_io.os_driver.TcpStream,
     ssl: *c.SSL,
-    resp: *const http_server.Response,
+    resp_in: *const http_server.Response,
+    suppress_body: bool,
     write_slice: []u8,
     write_timeout_ms: u32,
     total_write_timeout_ms: u32,
 ) void {
     const total_deadline_ns = computeDeadlineFromTimeoutMs(io, total_write_timeout_ms);
+    if (resp_in.status >= 100 and resp_in.status < 200) {
+        releaseResponseBodyIfStream(resp_in);
+        const err_wire = if (suppress_body)
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
+        else
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
+        _ = writeTlsAll(io, stream, ssl, err_wire, write_timeout_ms, total_deadline_ns);
+        return;
+    }
+    const resp = resp_in;
+    if (suppress_body or isBodylessStatus(resp.status)) {
+        defer releaseResponseBodyIfStream(resp);
+        const head = formatHttp1ResponseHead(resp, write_slice) catch {
+            const err_wire = if (suppress_body)
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
+            else
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
+            _ = writeTlsAll(io, stream, ssl, err_wire, write_timeout_ms, total_deadline_ns);
+            return;
+        };
+        _ = writeTlsAll(io, stream, ssl, head, write_timeout_ms, total_deadline_ns);
+        return;
+    }
     switch (resp.body) {
         .empty, .slice => {
             const wire = formatHttp1Response(resp, write_slice) catch
@@ -1039,13 +1156,18 @@ pub fn serveHttp1Listener(
         const outcome = readHttp1Request(io, &stream, read_slice, cfg.max_body_bytes, cfg.read_timeout_ms, cfg.total_read_timeout_ms);
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
 
+        const is_head_req = switch (outcome) {
+            .ok => |req_bytes| isHeadRequestBytes(req_bytes),
+            .payload_too_large => isHeadRequestBytes(read_slice),
+            else => false,
+        };
         const resp: http_server.Response = switch (outcome) {
             .payload_too_large => .{ .status = 413, .body = .{ .slice = "payload too large" } },
             .bad_request => .{ .status = 400, .body = .{ .slice = "bad request" } },
             .ok => |req_bytes| app.dispatchRawWithContext(req_bytes, null, now_ns, app_ctx, scratch_slice),
         };
 
-        writeHttp1Response(io, &stream, &resp, write_slice, cfg.write_timeout_ms, cfg.total_write_timeout_ms);
+        writeHttp1Response(io, &stream, &resp, is_head_req, write_slice, cfg.write_timeout_ms, cfg.total_write_timeout_ms);
     }
 }
 
@@ -1223,13 +1345,18 @@ pub fn serveTlsListener(
         const outcome = readTlsHttp1Request(io, &stream, ssl, read_slice, cfg.serve.max_body_bytes, cfg.serve.read_timeout_ms, total_read_deadline_ns);
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
 
+        const is_head_req = switch (outcome) {
+            .ok => |req_bytes| isHeadRequestBytes(req_bytes),
+            .payload_too_large => isHeadRequestBytes(read_slice),
+            else => false,
+        };
         const resp: http_server.Response = switch (outcome) {
             .payload_too_large => .{ .status = 413, .body = .{ .slice = "payload too large" } },
             .bad_request => .{ .status = 400, .body = .{ .slice = "bad request" } },
             .ok => |req_bytes| app.dispatchRawWithContext(req_bytes, peer_cert_ptr, now_ns, app_ctx, scratch_slice),
         };
 
-        writeTlsHttp1Response(io, &stream, ssl, &resp, write_slice, cfg.serve.write_timeout_ms, cfg.serve.total_write_timeout_ms);
+        writeTlsHttp1Response(io, &stream, ssl, &resp, is_head_req, write_slice, cfg.serve.write_timeout_ms, cfg.serve.total_write_timeout_ms);
     }
 }
 
@@ -2277,6 +2404,190 @@ test "serveHttp1Listener and serveTlsListener treat read_timeout_ms=0 as disable
             var rx: [64]u8 = undefined;
             const n = cli.read(io, &rx) catch 0;
             try std.testing.expectEqual(@as(usize, 0), n);
+        }
+    }
+}
+
+test "formatHttp1ResponseHead and serveHttp1Listener omit Content-Length on 304 and 204 for nonempty representations and suppress HEAD/204/304/1xx bodies" {
+    var buf: [512]u8 = undefined;
+
+    // 1. Direct formatter checks: 304 and 204 omit Content-Length: 0, while 200 emits Content-Length.
+    const payload = "nonempty static file";
+    var resp_200 = http_server.Response{ .status = 200, .body = .{ .slice = payload } };
+    _ = resp_200.addHeader("ETag", "\"abc-20\"");
+    const head_200 = try formatHttp1ResponseHead(&resp_200, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, head_200, "Content-Length: 20\r\n") != null);
+
+    var resp_304 = http_server.Response{ .status = 304 };
+    _ = resp_304.addHeader("ETag", "\"abc-20\"");
+    const head_304 = try formatHttp1ResponseHead(&resp_304, &buf);
+    try std.testing.expect(std.mem.startsWith(u8, head_304, "HTTP/1.1 304 Not Modified\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, head_304, "Content-Length:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, head_304, "ETag: \"abc-20\"\r\n") != null);
+
+    // 304 with an empty slice body also omits Content-Length rather than advertising Content-Length: 0.
+    const resp_304_empty_slice = http_server.Response{ .status = 304, .body = .{ .slice = "" } };
+    const head_304_slice = try formatHttp1ResponseHead(&resp_304_empty_slice, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, head_304_slice, "Content-Length:") == null);
+
+    // 304 with a positive slice or explicit Content-Length header preserves the representation Content-Length
+    // in the head while formatHttp1Response omits the body bytes.
+    const resp_304_rep_slice = http_server.Response{ .status = 304, .body = .{ .slice = payload } };
+    const wire_304_rep = try formatHttp1Response(&resp_304_rep_slice, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, wire_304_rep, "Content-Length: 20\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, wire_304_rep, "\r\n\r\n"));
+
+    var resp_304_explicit_cl = http_server.Response{ .status = 304 };
+    resp_304_explicit_cl.headers[0] = .{ .name = "Content-Length", .value = "42" };
+    resp_304_explicit_cl.header_count = 1;
+    const head_304_explicit = try formatHttp1ResponseHead(&resp_304_explicit_cl, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, head_304_explicit, "Content-Length: 42\r\n") != null);
+
+    // 204 No Content omits Content-Length and Transfer-Encoding even with a nonempty slice or direct headers.
+    var resp_204 = http_server.Response{ .status = 204, .body = .{ .slice = "discarded" } };
+    resp_204.headers[0] = .{ .name = "Content-Length", .value = "9" };
+    resp_204.headers[1] = .{ .name = "Transfer-Encoding", .value = "chunked" };
+    resp_204.header_count = 2;
+    const wire_204 = try formatHttp1Response(&resp_204, &buf);
+    try std.testing.expect(std.mem.startsWith(u8, wire_204, "HTTP/1.1 204 No Content\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, wire_204, "Content-Length:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wire_204, "Transfer-Encoding:") == null);
+    try std.testing.expect(std.mem.endsWith(u8, wire_204, "\r\n\r\n"));
+
+    // 2. Live loopback 200 -> 304 conditional GET, HEAD body suppression, and 1xx coercion regression.
+    if (comptime builtin.os.tag != .windows) {
+        const io = std.testing.io;
+        const StaticCondApp = http_server.Server(.{
+            .routes = &.{
+                .{
+                    .method = .GET,
+                    .path = "/asset.txt",
+                    .handler = struct {
+                        fn handle(ctx: *const http_server.RequestContext) http_server.Response {
+                            const body = "nonempty static file";
+                            const etag = "\"v1-20\"";
+                            if (ctx.header("If-None-Match")) |inm| {
+                                if (std.mem.eql(u8, inm, etag)) {
+                                    var r304 = http_server.Response{ .status = 304 };
+                                    _ = r304.addHeader("ETag", etag);
+                                    return r304;
+                                }
+                            }
+                            var r200 = http_server.Response{ .status = 200, .body = .{ .slice = body } };
+                            _ = r200.addHeader("ETag", etag);
+                            return r200;
+                        }
+                    }.handle,
+                },
+                .{
+                    .method = .HEAD,
+                    .path = "/asset.txt",
+                    .handler = struct {
+                        fn handle(_: *const http_server.RequestContext) http_server.Response {
+                            var r200 = http_server.Response{ .status = 200, .body = .{ .slice = "nonempty static file" } };
+                            _ = r200.addHeader("ETag", "\"v1-20\"");
+                            return r200;
+                        }
+                    }.handle,
+                },
+                .{
+                    .method = .GET,
+                    .path = "/interim",
+                    .handler = struct {
+                        fn handle(_: *const http_server.RequestContext) http_server.Response {
+                            return .{ .status = 103 };
+                        }
+                    }.handle,
+                },
+            },
+        });
+        var app = StaticCondApp{};
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+
+        const srv = try std.Thread.spawn(.{}, struct {
+            fn run(l: *core_io.os_driver.TcpListener, a: *StaticCondApp, t_io: std.Io) void {
+                _ = serveHttp1Listener(t_io, StaticCondApp, a, null, l, .{ .max_requests = 4 }) catch {};
+            }
+        }.run, .{ &listener, &app, io });
+        defer {
+            app.beginDrain();
+            srv.join();
+        }
+
+        // First request: 200 OK with Content-Length: 20 and full body.
+        {
+            var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+            defer cli.close(io);
+            cli.setTimeouts(2_000, 2_000);
+            try cli.writeAll(io, "GET /asset.txt HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            var rx: [512]u8 = undefined;
+            var total: usize = 0;
+            while (total < rx.len) {
+                const n = cli.read(io, rx[total..]) catch break;
+                if (n == 0) break;
+                total += n;
+            }
+            const resp = rx[0..total];
+            try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
+            try std.testing.expect(std.mem.indexOf(u8, resp, "Content-Length: 20\r\n") != null);
+            try std.testing.expect(std.mem.endsWith(u8, resp, "\r\n\r\nnonempty static file"));
+        }
+
+        // Second request: conditional GET -> 304 Not Modified without Content-Length and empty body.
+        {
+            var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+            defer cli.close(io);
+            cli.setTimeouts(2_000, 2_000);
+            try cli.writeAll(io, "GET /asset.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"v1-20\"\r\n\r\n");
+            var rx: [512]u8 = undefined;
+            var total: usize = 0;
+            while (total < rx.len) {
+                const n = cli.read(io, rx[total..]) catch break;
+                if (n == 0) break;
+                total += n;
+            }
+            const resp = rx[0..total];
+            try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 304 Not Modified\r\n"));
+            try std.testing.expect(std.mem.indexOf(u8, resp, "Content-Length:") == null);
+            try std.testing.expect(std.mem.indexOf(u8, resp, "ETag: \"v1-20\"\r\n") != null);
+            try std.testing.expect(std.mem.endsWith(u8, resp, "\r\n\r\n"));
+        }
+
+        // Third request: HEAD /asset.txt preserves Content-Length: 20 and omits body payload.
+        {
+            var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+            defer cli.close(io);
+            cli.setTimeouts(2_000, 2_000);
+            try cli.writeAll(io, "HEAD /asset.txt HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            var rx: [512]u8 = undefined;
+            var total: usize = 0;
+            while (total < rx.len) {
+                const n = cli.read(io, rx[total..]) catch break;
+                if (n == 0) break;
+                total += n;
+            }
+            const resp = rx[0..total];
+            try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
+            try std.testing.expect(std.mem.indexOf(u8, resp, "Content-Length: 20\r\n") != null);
+            try std.testing.expect(std.mem.endsWith(u8, resp, "\r\n\r\n"));
+        }
+
+        // Fourth request: handler returning 1xx in a single-response terminal send path is coerced to 500.
+        {
+            var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+            defer cli.close(io);
+            cli.setTimeouts(2_000, 2_000);
+            try cli.writeAll(io, "GET /interim HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            var rx: [512]u8 = undefined;
+            var total: usize = 0;
+            while (total < rx.len) {
+                const n = cli.read(io, rx[total..]) catch break;
+                if (n == 0) break;
+                total += n;
+            }
+            const resp = rx[0..total];
+            try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 500 Internal Server Error\r\n"));
         }
     }
 }
