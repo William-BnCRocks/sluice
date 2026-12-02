@@ -261,21 +261,43 @@ fn statusReason(status: u16) []const u8 {
     };
 }
 
+fn omitsEmptyContentLength(status: u16) bool {
+    return (status >= 100 and status < 200) or status == 204 or status == 304;
+}
+
+fn forbidsContentLengthHeader(status: u16) bool {
+    return (status >= 100 and status < 200) or status == 204;
+}
+
 fn formatResponseHead(resp: *const http_server.Response, out_buf: []u8) ![]const u8 {
     assert(resp.header_count <= http_server.response_headers_max);
     var pos: usize = 0;
 
     const head_line = switch (resp.body) {
-        .empty => std.fmt.bufPrint(
-            out_buf[pos..],
-            "HTTP/1.1 {d} {s}\r\nContent-Length: 0\r\nConnection: close\r\n",
-            .{ resp.status, statusReason(resp.status) },
-        ) catch return error.BufferTooSmall,
-        .slice => |s| std.fmt.bufPrint(
-            out_buf[pos..],
-            "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
-            .{ resp.status, statusReason(resp.status), s.len },
-        ) catch return error.BufferTooSmall,
+        .empty => if (omitsEmptyContentLength(resp.status))
+            std.fmt.bufPrint(
+                out_buf[pos..],
+                "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
+                .{ resp.status, statusReason(resp.status) },
+            ) catch return error.BufferTooSmall
+        else
+            std.fmt.bufPrint(
+                out_buf[pos..],
+                "HTTP/1.1 {d} {s}\r\nContent-Length: 0\r\nConnection: close\r\n",
+                .{ resp.status, statusReason(resp.status) },
+            ) catch return error.BufferTooSmall,
+        .slice => |s| if (s.len == 0 and omitsEmptyContentLength(resp.status))
+            std.fmt.bufPrint(
+                out_buf[pos..],
+                "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
+                .{ resp.status, statusReason(resp.status) },
+            ) catch return error.BufferTooSmall
+        else
+            std.fmt.bufPrint(
+                out_buf[pos..],
+                "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
+                .{ resp.status, statusReason(resp.status), s.len },
+            ) catch return error.BufferTooSmall,
         .file_region => |fr| std.fmt.bufPrint(
             out_buf[pos..],
             "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
@@ -302,6 +324,9 @@ fn formatResponseHead(resp: *const http_server.Response, out_buf: []u8) ![]const
         if (!http_server.isCleanHeaderToken(hdr.name) or !http_server.isCleanHeaderValue(hdr.value)) {
             return error.InvalidHeader;
         }
+        if (forbidsContentLengthHeader(resp.status) and std.ascii.eqlIgnoreCase(hdr.name, "Content-Length")) {
+            continue;
+        }
         const line = std.fmt.bufPrint(out_buf[pos..], "{s}: {s}\r\n", .{ hdr.name, hdr.value }) catch return error.BufferTooSmall;
         pos += line.len;
     }
@@ -310,6 +335,35 @@ fn formatResponseHead(resp: *const http_server.Response, out_buf: []u8) ![]const
     out_buf[pos + 1] = '\n';
     pos += 2;
     return out_buf[0..pos];
+}
+
+test "StreamPump formatResponseHead omits Content-Length on 304 and 204 for nonempty representations" {
+    var buf: [512]u8 = undefined;
+    var r200 = http_server.Response{ .status = 200, .body = .{ .slice = "nonempty static file" } };
+    _ = r200.addHeader("ETag", "\"v1-20\"");
+    const h200 = try formatResponseHead(&r200, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, h200, "Content-Length: 20\r\n") != null);
+
+    var r304 = http_server.Response{ .status = 304 };
+    _ = r304.addHeader("ETag", "\"v1-20\"");
+    const h304 = try formatResponseHead(&r304, &buf);
+    try std.testing.expect(std.mem.startsWith(u8, h304, "HTTP/1.1 304 Not Modified\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, h304, "Content-Length:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, h304, "ETag: \"v1-20\"\r\n") != null);
+
+    var r304_empty_slice = http_server.Response{ .status = 304, .body = .{ .slice = "" } };
+    const h304_slice = try formatResponseHead(&r304_empty_slice, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, h304_slice, "Content-Length:") == null);
+
+    // 1xx interim empty responses also omit Content-Length (RFC 9110 §8.6).
+    const r103 = http_server.Response{ .status = 103 };
+    const h103 = try formatResponseHead(&r103, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, h103, "Content-Length:") == null);
+
+    var r204 = http_server.Response{ .status = 204 };
+    _ = r204.addHeader("Content-Length", "0");
+    const h204 = try formatResponseHead(&r204, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, h204, "Content-Length:") == null);
 }
 
 // The pump exposes an IPv4 peer address. Preserve representable client
