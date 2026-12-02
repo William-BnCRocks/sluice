@@ -111,6 +111,8 @@ zig build -Dtarget=aarch64-linux -Doptimize=ReleaseFast
 zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast
 ```
 
+`--static-dir` serves files up to 64 KiB over HTTP/1.1 and HTTP/2. Larger files receive 413. The HTTP/3 listener does not serve this directory.
+
 ### Quick Start: Reverse Proxy & Zig Library
 
 Run `sluice-server` directly in front of an upstream service (one-liner or declarative JSON config):

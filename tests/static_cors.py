@@ -1,0 +1,269 @@
+"""Static CORS wire and browser-cache checks for a TLS-enabled sluice-server."""
+import argparse
+from contextlib import contextmanager
+from email.parser import BytesHeaderParser
+from http.client import HTTPSConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+import time
+
+
+PAYLOAD = b"static data\n" * 1024
+
+
+def stop(proc):
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+@contextmanager
+def service(binary, directory, origin):
+    with socket.socket() as candidate:
+        candidate.bind(("127.0.0.1", 0))
+        port = candidate.getsockname()[1]
+    args = [binary, "--port", str(port)]
+    if directory is not None:
+        args.extend(["--static-dir", str(directory)])
+    if origin is not None:
+        args.extend(["--cors-origin", origin])
+    proc = subprocess.Popen(args)
+    try:
+        for _ in range(150):
+            if proc.poll() is not None:
+                raise RuntimeError(f"server exited with {proc.returncode}")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=.2):
+                    break
+            except OSError:
+                time.sleep(.05)
+        else:
+            raise RuntimeError("server did not start")
+        yield port
+    finally:
+        stop(proc)
+
+
+def wire(port, version, directory, path="/static/file", method="GET", headers=()):
+    dump = directory / "headers"
+    body = directory / "body"
+    body.write_bytes(b"")  # curl can leave its output file untouched for a 304.
+    args = ["curl", "--http" + version, "-ksS", "--max-time", "8", "-D", str(dump),
+            "-o", str(body), "-w", "%{http_version} %{http_code}", "-X", method]
+    for header in headers:
+        args.extend(["-H", header])
+    negotiated, status = subprocess.check_output([*args, f"https://127.0.0.1:{port}{path}"]).decode().split()
+    assert negotiated == version, (negotiated, version)
+    fields = BytesHeaderParser().parsebytes(dump.read_bytes().split(b"\n", 1)[1])
+    return int(status), fields, body.read_bytes()
+
+
+def check_headers(fields, allowed, vary):
+    assert fields.get_all("Access-Control-Allow-Origin", []) == ([] if allowed is None else [allowed]), fields
+    tokens = [token.strip().lower() for value in fields.get_all("Vary", []) for token in value.split(",")]
+    assert tokens.count("origin") == int(vary), fields
+
+
+def check_wire(binary, directory):
+    allowed = "https://app.example"
+    origin = "Origin: " + allowed
+    limit_data = bytes(range(256)) * 256
+    (directory / "at-limit").write_bytes(limit_data)
+    (directory / "over-limit").write_bytes(limit_data + b"x")
+    with service(binary, directory, allowed) as port:
+        for version in ("1.1", "2"):
+            def get(**kwargs):
+                return wire(port, version, directory, **kwargs)
+
+            status, fields, data = get()
+            assert (status, data) == (200, PAYLOAD)
+            check_headers(fields, None, True)
+            etag = fields["ETag"]
+            assert etag
+            cases = [
+                ("/static/file", (), 200, PAYLOAD),
+                ("/static/file", ("Range: bytes=2-5",), 206, PAYLOAD[2:6]),
+                ("/static/file", ("If-None-Match: " + etag,), 304, b""),
+                ("/static/missing", (), 404, b"not found"),
+                ("/static/", (), 400, b"invalid static"),
+                ("/static/at-limit", (), 200, limit_data),
+                ("/static/over-limit", (), 413, b"static file too large"),
+                ("/static/over-limit", ("Range: bytes=0-3",), 413, b"static file too large"),
+            ]
+            for path, extra, expected, expected_body in cases:
+                status, fields, data = get(path=path, headers=(origin, *extra))
+                assert (status, data) == (expected, expected_body), (version, path, status)
+                check_headers(fields, allowed, True)
+                if path == "/static/file":
+                    assert fields["ETag"] == etag
+                if expected == 413:
+                    assert "ETag" not in fields and "Content-Range" not in fields
+                if expected == 206:
+                    assert fields["Content-Range"] == f"bytes 2-5/{len(PAYLOAD)}"
+            status, fields, _ = get(method="OPTIONS", headers=(origin, "Access-Control-Request-Method: GET"))
+            assert status == 204
+            check_headers(fields, allowed, True)
+            status, fields, _ = get(headers=("Origin: https://other.example",))
+            assert status == 403
+            check_headers(fields, None, True)
+            status, fields, _ = get(method="POST", headers=(origin, "Sec-Fetch-Site: cross-site"))
+            assert status == 403
+            check_headers(fields, allowed, True)
+
+    long_origin = "a" * 2048 + "://app.example"
+    small = b"static" * 1024
+    (directory / "small").write_bytes(small)
+    with service(binary, directory, long_origin) as port:
+        status, fields, data = wire(port, "1.1", directory, "/static/small",
+                                    headers=("Origin: " + long_origin,))
+        assert (status, data) == (200, small)
+        assert fields.get("Transfer-Encoding", "").lower() == "chunked"
+        check_headers(fields, long_origin, True)
+
+    for root, policy, expected, expected_origin in [(None, allowed, 404, allowed),
+                                                    (directory, None, 200, None),
+                                                    (directory, "*", 200, "*")]:
+        with service(binary, root, policy) as port:
+            for version in ("1.1", "2"):
+                status, fields, _ = wire(port, version, directory, headers=(origin,))
+                assert status == expected
+                check_headers(fields, expected_origin, policy is not None)
+                _, fields, _ = wire(port, version, directory)
+                check_headers(fields, None, policy is not None)
+
+
+class QuietHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+@contextmanager
+def listener(handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def browser_cache(binary, chrome, directory):
+    completed = Event()
+    result = []
+    requests = []
+
+    class Page(QuietHandler):
+        def do_GET(self):
+            if self.path != "/":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(page.encode())
+
+        def do_POST(self):
+            if self.path != "/result":
+                self.send_error(404)
+                return
+            result.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(204)
+            self.end_headers()
+            completed.set()
+
+    class Relay(QuietHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            if self.path not in ("/static/first", "/static/second"):
+                self.send_error(404)
+                return
+            headers = {k: self.headers[k] for k in ("Origin", "If-None-Match") if k in self.headers}
+            conn = HTTPSConnection("127.0.0.1", backend, context=tls, timeout=5)
+            try:
+                conn.request("GET", self.path, headers=headers)
+                response = conn.getresponse()
+                body = response.read()
+                requests.append((self.path, headers.get("Origin"), response.status, headers.get("If-None-Match")))
+                self.send_response(response.status)
+                for name in ("ETag", "Vary", "Access-Control-Allow-Origin"):
+                    if response.getheader(name) is not None:
+                        self.send_header(name, response.getheader(name))
+                # Make this asset explicitly fresh in the browser's real HTTP cache.
+                self.send_header("Cache-Control", "public, max-age=300")
+                length = response.getheader("Content-Length")
+                if length is not None:
+                    self.send_header("Content-Length", length)
+                elif response.status != 304:
+                    self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            finally:
+                conn.close()
+
+    tls = ssl._create_unverified_context()  # loopback, ephemeral Sluice certificate
+    for key in ("first", "second"):
+        (directory / key).write_text(key)
+    with listener(Page) as app, listener(Relay) as relay:
+        origin = f"http://127.0.0.1:{app.server_port}"
+        page = """<script>
+        async function run() {
+            const base = 'http://127.0.0.1:PORT/static/';
+            async function read(key, mode, cache) {
+                const res = await fetch(base + key, {mode, cache, credentials: 'omit'});
+                if (mode === 'no-cors') {
+                    if (res.type !== 'opaque') throw Error('expected opaque');
+                } else if (res.status !== 200 || await res.text() !== key) throw Error('unreadable ' + key);
+            }
+            await read('first', 'no-cors', 'default');
+            await read('first', 'cors', 'force-cache');
+            await read('first', 'cors', 'force-cache');
+            await read('first', 'cors', 'no-cache');
+            await read('second', 'cors', 'default');
+            await read('second', 'no-cors', 'force-cache');
+        }
+        run().then(() => 'ok', e => String(e)).then(value =>
+            fetch('/result', {method: 'POST', body: JSON.stringify(value)}));
+        </script>""".replace("PORT", str(relay.server_port))
+        with service(binary, directory, origin) as backend:
+            browser = subprocess.Popen([chrome, "--headless", "--disable-gpu", "--no-first-run",
+                                        "--disable-background-networking", f"--user-data-dir={directory / 'profile'}",
+                                        origin], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                assert completed.wait(35) and result == ["ok"], (result, requests)
+            finally:
+                stop(browser)
+        # A cache switching Origin variants can fetch in full or revalidate
+        # the same bytes. The repeated fresh read must stay off the wire.
+        assert [(path, incoming) for path, incoming, _, _ in requests] == [
+            ("/static/first", None), ("/static/first", origin), ("/static/first", origin),
+            ("/static/second", origin), ("/static/second", None)], requests
+        assert requests[0][2] == requests[3][2] == 200, requests
+        assert requests[2][2] == 304, requests
+        assert all(status == 200 or (status == 304 and validator)
+                   for _, _, status, validator in requests), requests
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--browser", help="also test cache order and revalidation in headless Chrome")
+    args = parser.parse_args()
+    with TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        (directory / "file").write_bytes(PAYLOAD)
+        check_wire(str(args.binary.resolve()), directory)
+        if args.browser:
+            browser_cache(str(args.binary.resolve()), args.browser, directory)
+    print("Static CORS checks passed.")
