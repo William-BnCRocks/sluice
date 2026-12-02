@@ -266,6 +266,35 @@ pub const RevocationList = struct {
         return self.isRevokedForIssuer(null, serial);
     }
 
+    pub fn isRevokedBytesWildcard(self: *const RevocationList, raw_serial: []const u8) bool {
+        assert(self.count <= revocations_max);
+        const norm = normalizeSerialBytes(raw_serial) catch return false;
+        const maybe_u64: ?u64 = if (norm.len <= 8) blk: {
+            var v: u64 = 0;
+            for (norm) |b| v = (v << 8) | b;
+            break :blk v;
+        } else null;
+        for (0..self.count) |i| {
+            if (!self.has_issuer[i] and self.entryMatchesSerial(i, norm, maybe_u64)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn isRevokedWildcard(self: *const RevocationList, serial: u64) bool {
+        if (serial == 0) return false;
+        var buf: [8]u8 = undefined;
+        const norm = encodeU64SerialBytes(serial, &buf);
+        if (self.isRevokedBytesWildcard(norm)) return true;
+        for (0..self.count) |i| {
+            if (!self.has_issuer[i] and self.serial_lens[i] == 0 and self.serials[i] == serial) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     pub fn isPeerRevoked(self: *const RevocationList, peer: *const PeerCert) bool {
         var tmp: [8]u8 = undefined;
         const norm = peer.canonicalSerialBytes(&tmp);
