@@ -1080,6 +1080,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
             if (slot.mode != .websocket) return error.InvalidConnMode;
+            if (slot.close_after_flush) return error.ConnectionClosing;
             switch (opcode) {
                 .continuation => {
                     if (!slot.ws_tx_frag_open) return error.UnexpectedContinuation;
@@ -1102,6 +1103,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 .text, .binary => slot.ws_tx_frag_open = !fin,
                 .continuation => if (fin) {
                     slot.ws_tx_frag_open = false;
+                },
+                .close => {
+                    slot.ws_tx_frag_open = false;
+                    slot.close_after_flush = true;
+                    slot.close_reason = .ws_closed;
+                    slot.filter.shutdown();
                 },
                 else => {},
             }
