@@ -745,6 +745,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             ready_raw_len: u32 = 0,
             ready_now_ns: i64 = 0,
             request_dispatched: bool = false,
+            backpressure_paused: bool = false,
             req_chunked: bool = false,
             retained_for_drain: bool = false,
             close_after_flush: bool = false,
@@ -812,12 +813,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 return false;
             }
 
-            fn allH2StreamsReadyOrDispatched(self: *const ConnSlot) bool {
+            fn hasReadyH2Stream(self: *const ConnSlot) bool {
                 if (comptime !use_h2) return false;
                 for (&self.h2_streams) |*st| {
-                    if (!st.active or (!st.request_ready and !st.request_dispatched)) return false;
+                    if (st.active and st.request_ready and !st.request_dispatched) return true;
                 }
-                return true;
+                return false;
             }
 
             fn hasPendingTx(self: *const ConnSlot) bool {
@@ -920,6 +921,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.req_len = 0;
                 slot.expected_req_len = null;
                 slot.request_dispatched = false;
+                slot.backpressure_paused = false;
                 slot.req_chunked = false;
                 slot.retained_for_drain = false;
                 slot.tx_off = 0;
@@ -1253,12 +1255,17 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         if (self.ev_count >= max_events) break;
                         const idx: usize = (start + offset) % max_conns;
                         const slot = &self.slots[idx];
-                        if (!slot.active or !slot.proxy_v2_done) continue;
+                        if (!slot.active or !slot.proxy_v2_done or !slot.backpressure_paused) continue;
                         if (slot.mode == .http1 and slot.hasPendingH1Request()) continue;
                         if (comptime use_h2) {
-                            if (slot.mode == .http2 and slot.allH2StreamsReadyOrDispatched()) continue;
+                            if (slot.mode == .http2 and slot.hasReadyH2Stream()) continue;
                         }
+                        slot.backpressure_paused = false;
+                        const slot_before_ev = self.ev_count;
                         self.stepSlot(idx, slot.last_activity_ns);
+                        if (self.ev_count > slot_before_ev) {
+                            self.rr_cursor = @intCast((idx + 1) % max_conns);
+                        }
                     }
                     if (self.ev_count > before_ev) {
                         made_progress = true;
@@ -1305,6 +1312,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.tx_off = 0;
             slot.tx_len = 0;
             slot.mode = .http1;
+            const had_pending_connected = slot.pending_connected;
             slot.handshake_done = false;
             slot.pending_connected = false;
             slot.connected_now_ns = 0;
@@ -1312,12 +1320,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.ready_raw_len = 0;
             slot.ready_now_ns = 0;
             slot.request_dispatched = false;
+            slot.backpressure_paused = false;
             slot.retained_for_drain = false;
             slot.close_after_flush = false;
             slot.peer_read_eof = false;
             bs.clear();
 
-            if (emit_event) {
+            if (emit_event and !had_pending_connected) {
                 if (!slot.pending_close and self.tryPushEvent(.{ .closed = .{ .conn_id = cid, .reason = reason } })) {
                     // Emitted immediately.
                 } else if (!slot.pending_close) {
@@ -1347,13 +1356,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
             self.flushPendingEvents();
             for (&self.slots) |*slot| {
-                if (slot.active) continue;
+                if (slot.active or slot.pending_close) continue;
 
                 const filter_state = try ByteFilter.ConnState.init(&self.filter_ctx);
-
-                const prev_pending_close = slot.pending_close;
-                const prev_close_cid = slot.pending_close_conn_id;
-                const prev_close_reason = slot.pending_close_reason;
 
                 const cid = self.next_conn_id;
                 self.next_conn_id +%= 1;
@@ -1369,9 +1374,6 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     .proxy_v2_done = (self.proxy_v2_mode == .off) or (self.proxy_v2_mode == .optional and !peer_trusted),
                     .proxy_v2_len = 0,
                     .filter = filter_state,
-                    .pending_close = prev_pending_close,
-                    .pending_close_conn_id = prev_close_cid,
-                    .pending_close_reason = prev_close_reason,
                     .pending_connected = true,
                     .connected_now_ns = now_ns,
                     .last_activity_ns = now_ns,
@@ -2078,6 +2080,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (slot.req_len < total_len) break;
 
                 if ((hdr.opcode == .text or hdr.opcode == .binary) and self.ev_count >= max_events) {
+                    slot.backpressure_paused = true;
                     break;
                 }
 
@@ -2380,7 +2383,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             var tmp: [8192]u8 = undefined;
             var reads: u32 = 0;
             while (reads < 16) : (reads += 1) {
-                if (slot.allH2StreamsReadyOrDispatched()) break;
+                if (self.ev_count >= max_events or slot.hasReadyH2Stream()) {
+                    slot.backpressure_paused = true;
+                    break;
+                }
                 switch (slot.filter.readPlain(&tmp)) {
                     .bytes => |n| {
                         slot.last_activity_ns = now_ns;
@@ -2635,7 +2641,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     continue;
                 }
                 const h1_busy = slot.mode == .http1 and slot.hasPendingH1Request();
-                const h2_busy = if (comptime use_h2) (slot.mode == .http2 and slot.allH2StreamsReadyOrDispatched()) else false;
+                const h2_busy = if (comptime use_h2) (slot.mode == .http2 and slot.hasReadyH2Stream()) else false;
                 const want_read = want_read_all and !slot.peer_read_eof and (!slot.close_after_flush or slot.retained_for_drain) and !h1_busy and !h2_busy;
                 const want_write = slot.wantsSocketWrite();
                 if (!want_read and !want_write) continue;
@@ -3668,4 +3674,126 @@ test "StreamPump delivers HTTP/1.1 requests and deferred closes without loss whe
     }
     try std.testing.expectEqual(@as(u32, 3), closed_count);
     try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+}
+
+test "StreamPump skips pending_close slots, suppresses unpaired closed events, and alternates paused WebSocket slots" {
+    const io = std.testing.io;
+    var pump = try HttpPump(4, 1).init(io, .{});
+    defer pump.deinit();
+
+    // 1. Opening against a full ring and closing before .connected flushes must suppress unpaired .closed.
+    const c1 = try pump.openConn(10); // fills 1-slot ring with .connected(c1)
+    const c2 = try pump.openConn(20); // stages pending_connected on slot 1
+    pump.closeConn(c2); // must suppress .closed(c2)
+    const ev1 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ev1 == .connected and ev1.connected.conn_id == c1);
+    try std.testing.expect(pump.pollEvent() == null);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+
+    // 2. Closing a connection while the ring is full must prevent slot reuse until pending_close flushes.
+    const c3 = try pump.openConn(30); // fills 1-slot ring with .connected(c3)
+    pump.closeConn(c1); // stages pending_close on slot 0
+    const c4 = try pump.openConn(40); // must skip slot 0 and allocate another slot
+    // Drain .connected(c3), then .closed(c1), then .connected(c4).
+    var saw_c1_closed = false;
+    var saw_c4_connected = false;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .closed and ev.closed.conn_id == c1) saw_c1_closed = true;
+        if (ev == .connected and ev.connected.conn_id == c4) saw_c4_connected = true;
+    }
+    try std.testing.expect(saw_c1_closed);
+    try std.testing.expect(saw_c4_connected);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+
+    // 3. Two WebSocket slots paused by a 1-slot ring must alternate fairly on pollEvent without starving.
+    _ = try pump.feedRaw(c3, "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", 50);
+    _ = try pump.feedRaw(c4, "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", 51);
+    while (pump.pollEvent()) |ev| {
+        if (ev == .http_request) {
+            try pump.upgradeWebSocket(ev.http_request.conn_id, "dGhlIHNhbXBsZSBub25jZQ==");
+        }
+    }
+    const frame_a = [_]u8{ 0x81, 0x81, 0x11, 0x22, 0x33, 0x44, 'A' ^ 0x11 };
+    const frame_b = [_]u8{ 0x81, 0x81, 0x11, 0x22, 0x33, 0x44, 'B' ^ 0x11 };
+    const three_a = frame_a ++ frame_a ++ frame_a;
+    const three_b = frame_b ++ frame_b ++ frame_b;
+    _ = try pump.feedRaw(c3, &three_a, 60);
+    _ = try pump.feedRaw(c4, &three_b, 61);
+
+    var order: [6]ConnId = .{ 0, 0, 0, 0, 0, 0 };
+    var count: usize = 0;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .ws_frame and count < order.len) {
+            order[count] = ev.ws_frame.conn_id;
+            count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 6), count);
+    // Frame 0 was already in the 1-slot ring from feedRaw(c3); the remaining paused frames alternate strictly.
+    try std.testing.expectEqual(c3, order[0]);
+    try std.testing.expect(order[1] != order[2]);
+    try std.testing.expect(order[2] != order[3]);
+    try std.testing.expect(order[3] != order[4]);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+}
+
+test "StreamPump pollEvent does not invoke readPlain on idle non-paused slots" {
+    const CountingFilter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = struct {
+            inner: PassThroughFilter.ConnState = .{},
+            read_calls: u32 = 0,
+            pub fn init(ctx: *Context) !@This() {
+                return .{ .inner = try PassThroughFilter.ConnState.init(ctx) };
+            }
+            pub fn deinit(self: *@This()) void {
+                self.inner.deinit();
+            }
+            pub fn feedRaw(self: *@This(), raw: []const u8) usize {
+                return self.inner.feedRaw(raw);
+            }
+            pub fn stepHandshake(self: *@This()) HandshakeResult {
+                return self.inner.stepHandshake();
+            }
+            pub fn selectedAlpn(self: *const @This()) []const u8 {
+                return self.inner.selectedAlpn();
+            }
+            pub fn readPlain(self: *@This(), out: []u8) ReadResult {
+                self.read_calls += 1;
+                return self.inner.readPlain(out);
+            }
+            pub fn writePlain(self: *@This(), plain: []const u8) void {
+                self.inner.writePlain(plain);
+            }
+            pub fn writePlainPartial(self: *@This(), plain: []const u8) error{TlsWriteFailed}!usize {
+                return self.inner.writePlainPartial(plain);
+            }
+            pub fn shutdown(self: *@This()) void {
+                self.inner.shutdown();
+            }
+            pub fn drainRaw(self: *@This(), out: []u8) usize {
+                return self.inner.drainRaw(out);
+            }
+            pub fn pendingRawBytes(self: *const @This()) usize {
+                return self.inner.pendingRawBytes();
+            }
+        };
+    };
+
+    var pump = try StreamPump(CountingFilter, 8, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+    for (0..4) |i| {
+        _ = try pump.openConn(@intCast(i * 10));
+    }
+    while (pump.pollEvent()) |_| {}
+    for (&pump.slots) |*slot| slot.filter.read_calls = 0;
+
+    // Polling an empty ring with idle connections must not call readPlain on any slot.
+    for (0..5) |_| {
+        try std.testing.expect(pump.pollEvent() == null);
+    }
+    for (&pump.slots) |*slot| {
+        try std.testing.expectEqual(@as(u32, 0), slot.filter.read_calls);
+    }
 }
