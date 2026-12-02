@@ -652,6 +652,19 @@ fn handleWhipEndpoint(
     return resp;
 }
 
+fn addCorsResponseHeaders(resp: *http_server.Response, allow_origin: ?[]const u8, vary_origin: bool) void {
+    // Vary also belongs on the ordinary GET which can warm a browser's cache.
+    if (vary_origin) _ = resp.addHeader("Vary", "Origin");
+    if (allow_origin) |origin| _ = resp.addHeader("Access-Control-Allow-Origin", origin);
+}
+
+fn inlineResponseLimit(stream_id: i32, allow_origin: ?[]const u8) usize {
+    if (stream_id > 0) return http_server.stream_pump.h2_resp_buf_bytes;
+    // The H1 pump copies small bodies only when headers and body fit together.
+    if (allow_origin) |origin| if (origin.len > 2048) return 0;
+    return 8192;
+}
+
 fn handleStaticFile(
     io: std.Io,
     static_dir_path: []const u8,
@@ -1288,20 +1301,22 @@ fn dispatchPumpRequest(
         }
     }
     const auth_decision: admin_policy.Decision = if (proxy_operator_credential) .forbidden else admin_policy.authorize(operation, admin_token, authorization);
+    const vary_static_origin = cors_origin != null and operation == .application and std.mem.startsWith(u8, request_path, "/static/");
     // CORS preflight & Origin validation when --cors-origin is configured.
     var allow_origin: ?[]const u8 = null;
     if (cors_origin) |allowed_orig| {
         const has_acrm = parsed_head.getHeader("Access-Control-Request-Method") != null;
         const decision = requestCors(allowed_orig, parsed_head.method, parsed_head.getHeader("Origin"), has_acrm);
         if (!decision.allowed) {
-            const resp = http_server.Response{ .status = 403, .body = .{ .slice = "cors blocked" } };
+            var resp = http_server.Response{ .status = 403, .body = .{ .slice = "cors blocked" } };
+            addCorsResponseHeaders(&resp, null, vary_static_origin);
             pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
             recordTelemetry(req_slice, 403, 100_000);
             return;
         }
         if (decision.is_preflight) {
             var resp = http_server.Response{ .status = 204 };
-            _ = resp.addHeader("Access-Control-Allow-Origin", decision.allow_origin orelse "*");
+            addCorsResponseHeaders(&resp, decision.allow_origin, vary_static_origin);
             _ = resp.addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
             const allowed_headers = if (operation == .route_control)
                 "Authorization, Content-Type, If-Match, Idempotency-Key, Sluice-Route-File-SHA256"
@@ -1327,7 +1342,7 @@ fn dispatchPumpRequest(
 
     if (!checkRateLimit(io)) {
         var resp = http_server.Response{ .status = 429, .retry_after_sec = 1, .body = .{ .slice = "rate limited" } };
-        if (allow_origin) |origin| _ = resp.addHeader("Access-Control-Allow-Origin", origin);
+        addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
         pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
         recordTelemetry(req_slice, 429, 100_000);
         return;
@@ -1526,7 +1541,8 @@ fn dispatchPumpRequest(
 
     // CSRF Sec-Fetch-Site guard on Sluice's own mutating endpoints (/admin/*, /whip, /upload, app routes).
     if (!http_middleware.checkCsrf(parsed_head.method, findHeaderValue(req_slice, "Sec-Fetch-Site"))) {
-        const resp = http_server.Response{ .status = 403, .body = .{ .slice = "csrf blocked" } };
+        var resp = http_server.Response{ .status = 403, .body = .{ .slice = "csrf blocked" } };
+        if (vary_static_origin) addCorsResponseHeaders(&resp, allow_origin, true);
         pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
         recordTelemetry(req_slice, 403, 100_000);
         return;
@@ -1553,7 +1569,8 @@ fn dispatchPumpRequest(
     if (std.mem.startsWith(u8, parsed_head.path, "/static/")) {
         if (static_dir) |sdir| {
             const slot = acquireStaticBufSlot() orelse {
-                const busy = http_server.Response{ .status = 503, .body = .{ .slice = "static buffers busy" } };
+                var busy = http_server.Response{ .status = 503, .body = .{ .slice = "static buffers busy" } };
+                addCorsResponseHeaders(&busy, allow_origin, vary_static_origin);
                 pump.respondStream(ev.conn_id, ev.stream_id, &busy) catch {};
                 recordTelemetry(req_slice, 503, 100_000);
                 return;
@@ -1561,7 +1578,8 @@ fn dispatchPumpRequest(
             var etag_buf: [64]u8 = undefined;
             var range_buf: [64]u8 = undefined;
             var resp = handleStaticFile(io, sdir, req_slice, &slot.data, &etag_buf, &range_buf);
-            const inline_limit: usize = if (ev.stream_id > 0) http_server.stream_pump.h2_resp_buf_bytes else 8192;
+            addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
+            const inline_limit = inlineResponseLimit(ev.stream_id, allow_origin);
             const retained = blk: {
                 if (resp.body == .slice) {
                     const sl = resp.body.slice;
@@ -1594,7 +1612,8 @@ fn dispatchPumpRequest(
         } else {
             var clean_buf: [512]u8 = undefined;
             const status: u16 = if (http_middleware.sanitizeStaticPath(parsed_head.path["/static/".len..], &clean_buf)) |_| 404 else |_| 400;
-            const resp = http_server.Response{ .status = status, .body = .{ .slice = "not found" } };
+            var resp = http_server.Response{ .status = status, .body = .{ .slice = "not found" } };
+            addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
             pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
             recordTelemetry(req_slice, status, 100_000);
         }
@@ -1648,7 +1667,7 @@ fn dispatchPumpRequest(
     if (allow_origin) |ao| {
         _ = resp.addHeader("Access-Control-Allow-Origin", ao);
     }
-    const app_inline_limit: usize = if (ev.stream_id > 0) http_server.stream_pump.h2_resp_buf_bytes else if (allow_origin != null and allow_origin.?.len > 2048) 0 else 8192;
+    const app_inline_limit = inlineResponseLimit(ev.stream_id, allow_origin);
     if (resp.body == .slice and resp.body.slice.len > app_inline_limit) {
         const sl = resp.body.slice;
         const slot = acquireStaticBufSlot() orelse {
