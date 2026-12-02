@@ -8,6 +8,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 pub const otlp_export = @import("otlp_export.zig");
+pub const otlp_resolve = @import("otlp_resolve.zig");
 
 pub const TraceContext = struct {
     trace_id: [16]u8,
@@ -982,4 +983,5 @@ test "AccessLogHook dispatches per-request completion metadata" {
 
 test {
     _ = otlp_export;
+    _ = otlp_resolve;
 }

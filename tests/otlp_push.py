@@ -3,6 +3,7 @@ import argparse
 from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import signal
 import socket
@@ -33,6 +34,7 @@ class Collector:
     def __init__(self):
         self.mode = "ok"
         self.posts = []
+        self.hosts = set()
         self.lock = Lock()
         self.server = None
         self.port = 0
@@ -50,6 +52,7 @@ class Collector:
                 mode = collector.mode
                 with collector.lock:
                     collector.posts.append((mode, self.path, self.headers["Content-Type"], doc))
+                    collector.hosts.add(self.headers["Host"])
                 self.close_connection = True
                 if mode == "stall":
                     self.raw(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n")
@@ -229,6 +232,22 @@ def h3_get(port, path, traceparent):
     return asyncio.run(request())
 
 
+def resolver_helpers(binary):
+    """PIDs of resolver helpers started from `binary` that still exist."""
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            argv = Path(f"/proc/{entry}/cmdline").read_bytes().split(b"\0")
+            exe = os.readlink(f"/proc/{entry}/exe")
+        except OSError:
+            continue
+        if len(argv) > 1 and argv[1] == b"__otlp-resolve" and exe == binary:
+            found.append(int(entry))
+    return found
+
+
 def stop(proc):
     if proc.poll() is None:
         proc.kill()
@@ -241,7 +260,7 @@ def run(binary, http3):
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
-    # The collector is addressed by name; the export worker resolves it.
+    # The collector is addressed by name, which a resolver helper process resolves.
     args = [binary, "--port", str(port), "--admin-token", TOKEN,
             "--otlp-endpoint", f"http://localhost:{collector.port}/v1/traces", "--otlp-timeout-ms", "500"]
     if http3:
@@ -366,7 +385,10 @@ def run(binary, http3):
         code = proc.wait(timeout=10)
         elapsed = time.monotonic() - started
         assert code == 0 and elapsed < 4, (code, elapsed)
-        print(f"Verified OTLP push by name, partial success accounting, pull, stalled and unavailable"
+        # The connection used the resolved address; Host kept the configured name.
+        assert collector.hosts == {f"localhost:{collector.port}"}, collector.hosts
+        assert not resolver_helpers(binary), resolver_helpers(binary)
+        print(f"Verified OTLP push by name through a reaped resolver helper, partial success accounting, pull, stalled and unavailable"
               f" collectors, recovery and a {elapsed:.2f} s shutdown" + (" including HTTP/3." if http3 else "."))
     finally:
         client.close()

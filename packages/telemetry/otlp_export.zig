@@ -7,6 +7,9 @@
 //! after `retry_max` retries (counted as `dropped_export_failed`). Producers
 //! never block and never perform name resolution or network I/O.
 //!
+//! A collector name is resolved by a supervised helper process (see
+//! `otlp_resolve`), never in this process; IP literals are dialed directly.
+//!
 //! Each attempt reads the complete HTTP response under the attempt deadline.
 //! A 2xx reply counts as delivered only once its body is complete and is a
 //! valid `ExportTraceServiceResponse`; `partialSuccess.rejectedSpans` splits
@@ -14,6 +17,7 @@
 
 const std = @import("std");
 const telemetry = @import("root.zig");
+const otlp_resolve = @import("otlp_resolve.zig");
 const assert = std.debug.assert;
 const HostName = std.Io.net.HostName;
 const HttpClient = std.http.Client;
@@ -22,9 +26,9 @@ const SpanRecord = telemetry.SpanRecord;
 /// Collector address parsed from `http[s]://HOST[:PORT][/PATH]`.
 ///
 /// HOST is a DNS name, an IPv4 literal or a bracketed IPv6 literal. The worker
-/// resolves names on every attempt. `https` uses the system root certificates
-/// and verifies the host name. PORT defaults to 4318 and PATH defaults to
-/// `/v1/traces`.
+/// dials resolved addresses but keeps HOST for `Host`, TLS server name and
+/// certificate verification. `https` uses the system root certificates.
+/// PORT defaults to 4318 and PATH defaults to `/v1/traces`.
 pub const Endpoint = struct {
     pub const Scheme = enum { http, https };
     pub const default_port: u16 = 4318;
@@ -45,6 +49,11 @@ pub const Endpoint = struct {
     pub fn host(self: *const Endpoint) []const u8 {
         const h = self.host_buf[0..self.host_len];
         return if (h[0] == '[') h[1 .. h.len - 1] else h;
+    }
+
+    /// The address of an IP literal HOST, which needs no resolution.
+    pub fn address(self: *const Endpoint) ?std.Io.net.IpAddress {
+        return std.Io.net.IpAddress.parse(self.host(), self.port) catch null;
     }
 
     /// Request target: path plus optional query.
@@ -122,6 +131,9 @@ pub const Options = struct {
     /// Bounds name resolution, connect, TLS, request write and the complete
     /// response read for one POST.
     attempt_timeout_ms: u32 = 2_000,
+    /// Resolver helper argv before the host and lifetime arguments, required
+    /// for a DNS-name endpoint; see `otlp_resolve`. Must outlive the exporter.
+    resolver_command: []const []const u8 = &.{},
     /// Retries per batch after the first attempt before the batch is dropped.
     retry_max: u8 = 2,
     /// Delay after a failed attempt; doubles per failure up to `backoff_max_ms`
@@ -256,14 +268,18 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
         /// closed when its attempt ends; `https` loads the system roots once.
         client: HttpClient = undefined,
         scratch: ResponseScratch = undefined,
+        resolver: otlp_resolve.Resolver,
 
         /// `gpa` must be thread-safe; the worker allocates one connection per
         /// attempt and, for `https`, the system certificate bundle.
-        pub fn configure(self: *Self, gpa: std.mem.Allocator, endpoint: Endpoint, options: Options) error{InvalidServiceName}!void {
+        pub fn configure(self: *Self, gpa: std.mem.Allocator, endpoint: Endpoint, options: Options) error{ InvalidServiceName, InvalidResolverCommand }!void {
             const name = options.service_name;
             if (name.len == 0 or name.len > service_name_bytes_max) return error.InvalidServiceName;
             for (name) |ch| if (ch <= 0x20 or ch >= 0x7f or ch == '"' or ch == '\\') return error.InvalidServiceName;
-            self.* = .{ .gpa = gpa, .endpoint = endpoint, .options = options };
+            const command = options.resolver_command;
+            if (command.len > otlp_resolve.command_args_max or (command.len == 0 and endpoint.address() == null))
+                return error.InvalidResolverCommand;
+            self.* = .{ .gpa = gpa, .endpoint = endpoint, .options = options, .resolver = .{ .command = command } };
         }
 
         fn acquire(self: *Self) void {
@@ -461,9 +477,10 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
         /// separate task so a stalled resolution, connect, write or read is
         /// canceled; an exchange cut short this way is a failed attempt.
         fn post(self: *Self, io: std.Io, body: []u8, sent: u32) std.Io.Cancelable!Outcome {
+            const deadline = std.Io.Clock.Timestamp.fromNow(io, ms(self.options.attempt_timeout_ms).duration);
             var done: std.Io.Event = .unset;
-            var task = io.concurrent(attemptTask, .{ self, io, body, sent, &done }) catch return .{ .retry = 0 };
-            done.waitTimeout(io, ms(self.options.attempt_timeout_ms)) catch |err| {
+            var task = io.concurrent(attemptTask, .{ self, io, body, sent, deadline, &done }) catch return .{ .retry = 0 };
+            done.waitTimeout(io, .{ .deadline = deadline }) catch |err| {
                 _ = task.cancel(io);
                 return switch (err) {
                     error.Timeout => .{ .retry = 0 },
@@ -473,19 +490,21 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
             return task.await(io);
         }
 
-        fn attemptTask(self: *Self, io: std.Io, body: []u8, sent: u32, done: *std.Io.Event) Outcome {
+        fn attemptTask(self: *Self, io: std.Io, body: []u8, sent: u32, deadline: std.Io.Clock.Timestamp, done: *std.Io.Event) Outcome {
             defer done.set(io);
-            return exchange(io, &self.client, &self.endpoint, body, sent, &self.scratch) catch .{ .retry = 0 };
+            return exchange(io, &self.client, &self.endpoint, &self.resolver, deadline, body, sent, &self.scratch) catch .{ .retry = 0 };
         }
     };
 }
 
 /// Sends one request on a fresh connection and reads the complete response.
-/// Every error is a transport or framing failure of this attempt.
+/// Every error is a resolution, transport or framing failure of this attempt.
 fn exchange(
     io: std.Io,
     client: *HttpClient,
     endpoint: *const Endpoint,
+    resolver: *otlp_resolve.Resolver,
+    deadline: std.Io.Clock.Timestamp,
     body: []u8,
     sent: u32,
     scratch: *ResponseScratch,
@@ -504,8 +523,12 @@ fn exchange(
             client.now = now;
         }
     }
-    // Connecting explicitly also admits IPv6 literals, which `HostName` rejects.
-    const conn = try client.connectTcpOptions(.{ .host = .{ .bytes = endpoint.host() }, .port = endpoint.port, .protocol = protocol });
+    const addresses: otlp_resolve.Addresses = if (endpoint.address()) |a| .one(a) else try resolver.lookup(io, endpoint.host(), deadline);
+    const conn = connectAny(io, client, endpoint, addresses.slice(), protocol, deadline) catch |err| {
+        // The collector may have moved; resolve again on the next attempt.
+        resolver.invalidate();
+        return err;
+    };
     var req = client.request(.POST, endpoint.uri(), .{
         .connection = conn,
         .keep_alive = false,
@@ -561,6 +584,61 @@ fn exchange(
     if (!framed and std.mem.trim(u8, scratch.body[0..len], " \t\r\n").len == 0) return .unconfirmed;
     const reply = parseExportResponse(scratch.body[0..len], sent, &scratch.parse) catch return .unconfirmed;
     return .{ .delivered = reply };
+}
+
+/// Connects to each address in turn, giving each an equal share of the time
+/// left before `deadline` so that an unresponsive address cannot use up the
+/// attempt before the other family is tried. Each address is passed as an IP
+/// literal, so no lookup happens here; the endpoint host remains the TLS
+/// server name and the certificate identity.
+fn connectAny(
+    io: std.Io,
+    client: *HttpClient,
+    endpoint: *const Endpoint,
+    addresses: []const std.Io.net.IpAddress,
+    protocol: HttpClient.Protocol,
+    deadline: std.Io.Clock.Timestamp,
+) HttpClient.ConnectTcpError!*HttpClient.Connection {
+    var failure: HttpClient.ConnectTcpError = error.ConnectionRefused;
+    for (addresses, 0..) |address, i| {
+        var text_buf: [otlp_resolve.address_text_max]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&text_buf);
+        otlp_resolve.writeText(address, &w) catch unreachable;
+        const options: HttpClient.ConnectTcpOptions = .{
+            .host = .{ .bytes = w.buffered() },
+            .port = endpoint.port,
+            .protocol = protocol,
+            .proxied_host = .{ .bytes = endpoint.host() },
+            .proxied_port = endpoint.port,
+        };
+        const left = addresses.len - i;
+        if (left == 1) return client.connectTcpOptions(options);
+        const share = @divTrunc(deadline.durationFromNow(io).raw.nanoseconds, left);
+        const until = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .{ .nanoseconds = @max(0, share) }, .clock = .awake });
+        var done: std.Io.Event = .unset;
+        var task = io.concurrent(connectTask, .{ client, options, &done }) catch return client.connectTcpOptions(options);
+        done.waitTimeout(io, .{ .deadline = until }) catch |err| {
+            // A connection that completed meanwhile is closed unused.
+            if (task.cancel(io)) |conn| {
+                conn.closing = true;
+                client.connection_pool.release(conn, io);
+            } else |_| {}
+            switch (err) {
+                error.Timeout => {
+                    failure = error.Timeout;
+                    continue;
+                },
+                error.Canceled => |e| return e,
+            }
+        };
+        failure = if (task.await(io)) |conn| return conn else |err| err;
+    }
+    return failure;
+}
+
+fn connectTask(client: *HttpClient, options: HttpClient.ConnectTcpOptions, done: *std.Io.Event) HttpClient.ConnectTcpError!*HttpClient.Connection {
+    defer done.set(client.io);
+    return client.connectTcpOptions(options);
 }
 
 /// OTLP/HTTP retryable statuses. Other failures, including 408 and other 5xx,
@@ -930,11 +1008,34 @@ const delivery_span = SpanRecord{
 };
 
 fn startCollector(io: std.Io, gpa: std.mem.Allocator) !*Collector {
+    return startCollectorAt(io, gpa, .{ .ip4 = .loopback(0) });
+}
+
+fn startCollectorAt(io: std.Io, gpa: std.mem.Allocator, address: std.Io.net.IpAddress) !*Collector {
     const collector = try gpa.create(Collector);
     errdefer gpa.destroy(collector);
-    const any: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    collector.* = .{ .server = try any.listen(io, .{}) };
+    collector.* = .{ .server = try address.listen(io, .{}) };
     return collector;
+}
+
+/// Test-only helper executable; see `otlp_resolve_fixture.zig`.
+const resolver_fixture = @import("otlp_test_options").resolver_fixture;
+/// Runs the real helper code, which resolves with the system lookup.
+const system_resolver = [_][]const u8{ resolver_fixture, "system" };
+
+fn expectHeader(collector: *Collector, io: std.Io, line: []const u8) !void {
+    try collector.last_lock.lock(io);
+    defer collector.last_lock.unlock(io);
+    const head = collector.last[0 .. std.mem.indexOf(u8, collector.last[0..collector.last_len], "\r\n\r\n").? + 2];
+    if (std.ascii.findIgnoreCase(head, line) == null) {
+        std.debug.print("missing {s} in:\n{s}\n", .{ line, head });
+        return error.TestExpectedEqual;
+    }
+}
+
+fn expectReaped(exporter: anytype) !void {
+    const pid = exporter.resolver.last_pid orelse return error.NoHelperStarted;
+    try std.testing.expect(otlp_resolve.processGone(pid));
 }
 
 test "worker accounts complete, partial, warned and invalid collector replies" {
@@ -950,7 +1051,7 @@ test "worker accounts complete, partial, warned and invalid collector replies" {
     const exporter = try gpa.create(Exporter);
     defer gpa.destroy(exporter);
     var url_buf: [64]u8 = undefined;
-    // A DNS name: the worker resolves it on every attempt.
+    // A DNS name, resolved once by the system lookup in a helper process.
     const url = try std.fmt.bufPrint(&url_buf, "http://localhost:{d}/v1/traces", .{collector.port()});
     try exporter.configure(gpa, try Endpoint.parse(url), .{
         .service_name = "fixture",
@@ -959,6 +1060,7 @@ test "worker accounts complete, partial, warned and invalid collector replies" {
         .backoff_initial_ms = 20,
         .backoff_max_ms = 40,
         .shutdown_timeout_ms = 300,
+        .resolver_command = &system_resolver,
     });
     var worker = try io.concurrent(Exporter.run, .{ exporter, io });
     var worker_live = true;
@@ -993,6 +1095,8 @@ test "worker accounts complete, partial, warned and invalid collector replies" {
         try std.testing.expectEqualStrings("1700000000000001500", spans[0].endTimeUnixNano);
         try std.testing.expect(spans[1].parentSpanId == null);
     }
+    var host_buf: [32]u8 = undefined;
+    try expectHeader(collector, io, try std.fmt.bufPrint(&host_buf, "\r\nhost: localhost:{d}\r\n", .{collector.port()}));
 
     // A split, chunked partial success: one span rejected, the rest exported, no retry.
     collector.mode.store(.partial, .release);
@@ -1067,6 +1171,9 @@ test "worker accounts complete, partial, warned and invalid collector replies" {
 
     worker_live = false;
     exporter.shutdown(io, &worker);
+    // Only the first batch started a helper; the cached addresses served the rest.
+    try std.testing.expectEqual(@as(u32, 1), exporter.resolver.launches);
+    try expectReaped(exporter);
 }
 
 test "worker honors Retry-After, times out stalled replies, survives an outage, then recovers" {
@@ -1135,6 +1242,8 @@ test "worker honors Retry-After, times out stalled replies, survives an outage, 
 
     worker_live = false;
     exporter.shutdown(io, &worker);
+    // An IP literal is dialed without a helper.
+    try std.testing.expectEqual(@as(u32, 0), exporter.resolver.launches);
 }
 
 test "shutdown cancels a stalled delivery within its budget" {
@@ -1184,7 +1293,7 @@ test "an https collector without a completed TLS handshake is not a delivery" {
     defer gpa.destroy(exporter);
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/v1/traces", .{collector.port()});
-    try exporter.configure(gpa, try Endpoint.parse(url), .{ .flush_interval_ms = 10, .attempt_timeout_ms = 500, .retry_max = 0, .shutdown_timeout_ms = 300 });
+    try exporter.configure(gpa, try Endpoint.parse(url), .{ .flush_interval_ms = 10, .attempt_timeout_ms = 500, .retry_max = 0, .shutdown_timeout_ms = 300, .resolver_command = &system_resolver });
     var worker = try io.concurrent(Exporter.run, .{ exporter, io });
     defer exporter.shutdown(io, &worker);
 
@@ -1194,4 +1303,172 @@ test "an https collector without a completed TLS handshake is not a delivery" {
     try std.testing.expectEqual(@as(u64, 1), s.failed_attempts);
     try std.testing.expectEqual(@as(u64, 0), s.exported + s.unconfirmed);
     try std.testing.expectEqual(@as(u32, 0), collector.posts.load(.acquire));
+}
+
+/// Writes the address file read by the `file` and `linger` fixture modes.
+fn writeAddresses(io: std.Io, dir: std.Io.Dir, text: []const u8) !void {
+    try dir.writeFile(io, .{ .sub_path = "addresses", .data = text });
+}
+
+fn tmpPath(buf: []u8, tmp: *const std.testing.TmpDir, name: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name });
+}
+
+test "cached addresses serve every batch and a moved collector is found again by its original name" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [96]u8 = undefined;
+    const path = try tmpPath(&path_buf, &tmp, "addresses");
+    try writeAddresses(io, tmp.dir, "127.0.0.1\nend\n");
+
+    const first = try startCollector(io, gpa);
+    defer gpa.destroy(first);
+    var first_live = true;
+    var first_task = try io.concurrent(Collector.serve, .{ first, io });
+    defer if (first_live) {
+        first_task.cancel(io);
+        first.server.deinit(io);
+    };
+    const port = first.port();
+    // The same port on another loopback address stands in for the moved collector.
+    const second = try startCollectorAt(io, gpa, .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 2 }, .port = port } });
+    defer gpa.destroy(second);
+    defer second.server.deinit(io);
+    var second_task = try io.concurrent(Collector.serve, .{ second, io });
+    defer second_task.cancel(io);
+
+    const Exporter = SpanExporter(8, 4);
+    const exporter = try gpa.create(Exporter);
+    defer gpa.destroy(exporter);
+    var url_buf: [96]u8 = undefined;
+    // The name exists only in the fixture's address file.
+    const url = try std.fmt.bufPrint(&url_buf, "http://collector.test:{d}/v1/traces?tenant=a", .{port});
+    const command = [_][]const u8{ resolver_fixture, "file", path };
+    try exporter.configure(gpa, try Endpoint.parse(url), .{
+        .flush_interval_ms = 10,
+        .attempt_timeout_ms = 2_000,
+        .backoff_initial_ms = 20,
+        .backoff_max_ms = 40,
+        .shutdown_timeout_ms = 300,
+        .resolver_command = &command,
+    });
+    var worker = try io.concurrent(Exporter.run, .{ exporter, io });
+    var worker_live = true;
+    defer if (worker_live) exporter.shutdown(io, &worker);
+
+    for (1..4) |batch| {
+        try std.testing.expect(exporter.offer(io, delivery_span));
+        try waitStats(io, exporter, "exported", batch);
+    }
+    try std.testing.expectEqual(@as(u32, 3), first.posts.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), @atomicLoad(u32, &exporter.resolver.launches, .acquire));
+    var host_buf: [48]u8 = undefined;
+    const host_line = try std.fmt.bufPrint(&host_buf, "\r\nhost: collector.test:{d}\r\n", .{port});
+    try expectHeader(first, io, host_line);
+    try expectHeader(first, io, "POST /v1/traces?tenant=a HTTP/1.1\r\n");
+
+    // The collector moves. The cached address now refuses connections, which
+    // fails one attempt and drops the cache; the next lookup lists IPv6
+    // loopback, where nothing listens on this port, before the new IPv4
+    // address, and both are tried within one attempt.
+    try writeAddresses(io, tmp.dir, "::1\n127.0.0.2\nend\n");
+    first_live = false;
+    first_task.cancel(io);
+    first.server.deinit(io);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "exported", 4);
+    const s = exporter.stats();
+    try std.testing.expectEqual(@as(u64, 1), s.failed_attempts);
+    try std.testing.expectEqual(@as(u32, 1), second.posts.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), @atomicLoad(u32, &exporter.resolver.launches, .acquire));
+    try expectHeader(second, io, host_line);
+    try expectBalanced(s);
+
+    worker_live = false;
+    exporter.shutdown(io, &worker);
+    try expectReaped(exporter);
+}
+
+test "a stalled lookup is killed at the attempt deadline and on shutdown" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const Exporter = SpanExporter(8, 2);
+    const exporter = try gpa.create(Exporter);
+    defer gpa.destroy(exporter);
+    // The fixture stalls for 20 s without output.
+    const command = [_][]const u8{ resolver_fixture, "stall" };
+    const endpoint = try Endpoint.parse("http://collector.test:9/v1/traces");
+
+    try exporter.configure(gpa, endpoint, .{ .flush_interval_ms = 10, .attempt_timeout_ms = 200, .retry_max = 0, .shutdown_timeout_ms = 300, .resolver_command = &command });
+    var worker = try io.concurrent(Exporter.run, .{ exporter, io });
+    var started = std.Io.Clock.awake.now(io);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "dropped_export_failed", 1);
+    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 2_000);
+    try std.testing.expectEqual(@as(u64, 1), exporter.stats().failed_attempts);
+    try std.testing.expectEqual(@as(u32, 1), @atomicLoad(u32, &exporter.resolver.launches, .acquire));
+    try expectReaped(exporter);
+    exporter.shutdown(io, &worker);
+
+    // Shutdown cancels a lookup that the attempt deadline would allow to run on.
+    try exporter.configure(gpa, endpoint, .{ .flush_interval_ms = 10, .attempt_timeout_ms = 30_000, .shutdown_timeout_ms = 200, .resolver_command = &command });
+    worker = try io.concurrent(Exporter.run, .{ exporter, io });
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    for (0..500) |_| {
+        if (@atomicLoad(u32, &exporter.resolver.launches, .acquire) == 1) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try io.sleep(.fromMilliseconds(100), .awake);
+    started = std.Io.Clock.awake.now(io);
+    exporter.shutdown(io, &worker);
+    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 2_000);
+    try std.testing.expectEqual(@as(u64, 1), exporter.stats().dropped_export_failed);
+    try expectReaped(exporter);
+}
+
+test "malformed, empty, failed and lingering helpers are reaped" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [96]u8 = undefined;
+    const path = try tmpPath(&path_buf, &tmp, "addresses");
+    var missing_buf: [96]u8 = undefined;
+    const missing = try tmpPath(&missing_buf, &tmp, "no-such-helper");
+
+    const collector = try startCollector(io, gpa);
+    defer gpa.destroy(collector);
+    defer collector.server.deinit(io);
+    var collector_task = try io.concurrent(Collector.serve, .{ collector, io });
+    defer collector_task.cancel(io);
+    var url_buf: [64]u8 = undefined;
+    const endpoint = try Endpoint.parse(try std.fmt.bufPrint(&url_buf, "http://collector.test:{d}/v1/traces", .{collector.port()}));
+
+    const Exporter = SpanExporter(8, 2);
+    const exporter = try gpa.create(Exporter);
+    defer gpa.destroy(exporter);
+    const Case = struct { command: []const []const u8, output: []const u8, delivered: bool };
+    for ([_]Case{
+        .{ .command = &.{ resolver_fixture, "file", path }, .output = "", .delivered = false },
+        .{ .command = &.{ resolver_fixture, "file", path }, .output = "end\n", .delivered = false },
+        .{ .command = &.{ resolver_fixture, "file", path }, .output = "collector.test\nend\n", .delivered = false },
+        .{ .command = &.{ resolver_fixture, "file", path }, .output = "127.0.0.1\n", .delivered = false },
+        .{ .command = &.{missing}, .output = "", .delivered = false },
+        // Complete output from a helper that then stays alive is used at once.
+        .{ .command = &.{ resolver_fixture, "linger", path }, .output = "127.0.0.1\nend\n", .delivered = true },
+    }) |case| {
+        try writeAddresses(io, tmp.dir, case.output);
+        try exporter.configure(gpa, endpoint, .{ .flush_interval_ms = 10, .attempt_timeout_ms = 3_000, .retry_max = 0, .shutdown_timeout_ms = 300, .resolver_command = case.command });
+        var worker = try io.concurrent(Exporter.run, .{ exporter, io });
+        defer exporter.shutdown(io, &worker);
+        const started = std.Io.Clock.awake.now(io);
+        try std.testing.expect(exporter.offer(io, delivery_span));
+        if (case.delivered) try waitStats(io, exporter, "exported", 1) else try waitStats(io, exporter, "dropped_export_failed", 1);
+        try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 2_000);
+        try std.testing.expectEqual(@as(u32, 1), @atomicLoad(u32, &exporter.resolver.launches, .acquire));
+        if (case.command.len > 1) try expectReaped(exporter);
+    }
+    try std.testing.expectEqual(@as(u32, 1), collector.posts.load(.acquire));
 }
