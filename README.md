@@ -74,7 +74,7 @@ try sink.flush();
 
 With `requestHttp1` or `requestTls13`, set `response_sink.selectWriter` to inspect the final head and choose a writer while the connection is open. Set `max_body_bytes` to the download limit. The result reports `streamed_bytes`. The caller flushes the writer.
 
-Keep the head buffer alive until the transfer finishes. The limit counts decoded bytes. Use a single outstanding request on the transport. Supply `Transport.readAvailableFn` to detect early server responses during uploads. A framed response with surplus bytes already read returns `error.UnexpectedResponseBytes`. On a transfer error the sink can contain a partial body. Close a caller-owned connection after an upload rejection or when abandoning a response.
+Keep the head buffer alive until the transfer finishes. The limit counts decoded bytes. Use a single outstanding request on the transport. A custom transport can supply `readAvailableFn` to detect an early response between upload blocks. Its optional `writeUploadFn` can poll for responses while a write waits for socket space. The built-in TCP and TLS transports do both. A framed response with surplus bytes already read returns `error.UnexpectedResponseBytes`. On a transfer error the sink can contain a partial body. Close a caller-owned connection after an upload rejection or when abandoning a response.
 
 ### Deterministic duplex streams
 

@@ -337,6 +337,10 @@ pub const Transport = struct {
     ctx: *anyopaque,
     writeAllFn: *const fn (ctx: *anyopaque, data: []const u8) anyerror!void,
     readFn: *const fn (ctx: *anyopaque, buf: []u8) anyerror!usize,
+    /// Watch for peer input as well as writable space when an upload stalls.
+    /// The probe borrows the exchange for this call only. Keep the same pending
+    /// write across probe calls and propagate probe errors.
+    writeUploadFn: ?*const fn (ctx: *anyopaque, data: []const u8, probe: ResponseProbe) anyerror!void = null,
     /// During an upload, return available response bytes or null without waiting.
     readAvailableFn: ?*const fn (ctx: *anyopaque, buf: []u8) anyerror!?usize = null,
     /// Check cancellation and deadlines when delivering already-buffered bytes.
@@ -347,10 +351,8 @@ pub const Transport = struct {
     }
 };
 
-pub const Upload = struct {
-    reader: *std.Io.Reader,
-    length: u64,
-};
+pub const Upload = @import("upload.zig").Upload;
+pub const ResponseProbe = @import("upload.zig").ResponseProbe;
 
 pub const ResponseSink = struct {
     ctx: *anyopaque,
@@ -590,6 +592,26 @@ const HeadReader = struct {
     }
 };
 
+const UploadResponse = struct {
+    receiver: *HeadReader,
+    transport: Transport,
+    opts: *const RequestOptions,
+    early: ?ResponseHead = null,
+
+    fn readAvailable(self: *UploadResponse) !?ResponseHead {
+        if (self.transport.readAvailableFn == null) return null;
+        const head = (try self.receiver.readHead(self.transport, self.opts.*, true)) orelse return null;
+        if (head.status < 300) return error.IncompleteUpload;
+        return head;
+    }
+
+    fn check(ctx: *anyopaque) anyerror!void {
+        const self: *UploadResponse = @ptrCast(@alignCast(ctx));
+        self.early = try self.readAvailable();
+        if (self.early != null) return error.EarlyResponse;
+    }
+};
+
 fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, receiver: *HeadReader) !?ResponseHead {
     defer std.crypto.secureZero(u8, wire_scratch);
     const req = OutboundRequest{
@@ -605,26 +627,28 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
         const head = try http_wire.encodeHttp1RequestHead(req, upload.length, wire_scratch);
         try transport.writeAllFn(transport.ctx, head);
         std.crypto.secureZero(u8, wire_scratch[0..head.len]);
+        var response: UploadResponse = .{ .receiver = receiver, .transport = transport, .opts = &opts };
+        const probe: ResponseProbe = .{ .ctx = &response, .checkFn = UploadResponse.check };
+        const upload_writer = if (transport.readAvailableFn != null) transport.writeUploadFn else null;
         var remaining = upload.length;
         while (remaining != 0) {
             try transport.checkActive();
-            if (transport.readAvailableFn != null) {
-                if (try receiver.readHead(transport, opts, true)) |early| {
-                    if (early.status < 300) return error.IncompleteUpload;
-                    return early;
-                }
-            }
+            if (try response.readAvailable()) |early| return early;
             const n: usize = @intCast(@min(remaining, wire_scratch.len));
-            try upload.reader.readSliceAll(wire_scratch[0..n]);
-            transport.writeAllFn(transport.ctx, wire_scratch[0..n]) catch |write_err| {
-                if (write_err == error.Canceled or transport.readAvailableFn == null) return write_err;
-                // A peer can send a final rejection before it stops accepting the body.
-                const response = (receiver.readHead(transport, opts, true) catch |read_err| {
+            const block = wire_scratch[0..n];
+            try upload.reader.readSliceAll(block);
+            const sent = if (upload_writer) |writeUpload|
+                writeUpload(transport.ctx, block, probe)
+            else
+                transport.writeAllFn(transport.ctx, block);
+            sent catch |write_err| {
+                if (response.early) |early| return early;
+                if (write_err == error.Canceled or write_err == error.IncompleteUpload) return write_err;
+                if (response.readAvailable() catch |read_err| {
                     if (read_err == error.Canceled) return read_err;
                     return write_err;
-                }) orelse return write_err;
-                if (response.status < 300) return write_err;
-                return response;
+                }) |early| return early;
+                return write_err;
             };
             remaining -= n;
         }
@@ -784,6 +808,7 @@ const TcpTransportCtx = struct {
         return .{
             .ctx = self,
             .writeAllFn = writeAll,
+            .writeUploadFn = writeUpload,
             .readFn = read,
             .readAvailableFn = readAvailable,
             .checkActiveFn = checkActive,
@@ -798,6 +823,15 @@ const TcpTransportCtx = struct {
 
     fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
         const self: *TcpTransportCtx = @ptrCast(@alignCast(ctx_raw));
+        return self.writeBytes(data, null);
+    }
+
+    fn writeUpload(ctx_raw: *anyopaque, data: []const u8, probe: ResponseProbe) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+        return self.writeBytes(data, probe);
+    }
+
+    fn writeBytes(self: *@This(), data: []const u8, probe: ?ResponseProbe) !void {
         const socket = self.stream.handle();
         // Darwin can block in sendto despite MSG_DONTWAIT on a blocking descriptor.
         const needs_nonblock = comptime builtin.os.tag != .windows and builtin.os.tag != .linux;
@@ -815,14 +849,22 @@ const TcpTransportCtx = struct {
             try self.io.checkCancel();
             const step = combineDeadlines(self.deadline_ns, computeDeadlineFromTimeoutMs(self.io, self.per_write_ms));
             try checkDeadline(self.io, self.deadline_ns);
-            const n = if (comptime builtin.os.tag == .windows)
-                windows_socket.write(self.io, socket, remaining, step) catch |err| return writeWaitError(self.io, self.deadline_ns, err)
-            else blk: {
+            if (remaining.len != data.len) if (probe) |p| try p.check();
+            const n = if (comptime builtin.os.tag == .windows) blk: {
+                const result = if (probe) |p|
+                    windows_socket.writeWatching(self.io, socket, remaining, step, p)
+                else
+                    windows_socket.write(self.io, socket, remaining, step);
+                break :blk result catch |err| return writeWaitError(self.io, self.deadline_ns, err);
+            } else blk: {
                 while (true) {
                     checkDeadline(self.io, step) catch |err| return writeWaitError(self.io, self.deadline_ns, err);
                     switch (core_io.poller.sendNonBlocking(socket, remaining)) {
                         .bytes => |n| break :blk n,
-                        .would_block => waitSocketReady(self.io, socket, false, true, step) catch |err| return writeWaitError(self.io, self.deadline_ns, err),
+                        .would_block => {
+                            waitSocketReady(self.io, socket, probe != null, true, step) catch |err| return writeWaitError(self.io, self.deadline_ns, err);
+                            if (probe) |p| try p.check();
+                        },
                         .err => return error.WriteFailed,
                     }
                 }
@@ -930,9 +972,19 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
 
     fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+        return self.writeBytes(data, null);
+    }
+
+    fn writeUpload(ctx_raw: *anyopaque, data: []const u8, probe: ResponseProbe) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+        return self.writeBytes(data, probe);
+    }
+
+    fn writeBytes(self: *@This(), data: []const u8, probe: ?ResponseProbe) !void {
         if (!core_io.poller.setNonBlocking(self.stream.handle())) return error.TlsWriteFailed;
         var written: usize = 0;
         while (written < data.len) {
+            if (written != 0) if (probe) |p| try p.check();
             const rem = @min(data.len - written, std.math.maxInt(c_int));
             const step_dl = combineDeadlines(self.deadline_ns, computeDeadlineFromTimeoutMs(self.io, self.per_write_ms));
             while (true) {
@@ -948,10 +1000,11 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                     waitSocketReady(
                         self.io,
                         self.stream.handle(),
-                        ssl_err == c.SSL_ERROR_WANT_READ,
+                        ssl_err == c.SSL_ERROR_WANT_READ or probe != null,
                         ssl_err == c.SSL_ERROR_WANT_WRITE,
                         step_dl,
                     ) catch |err| return writeWaitError(self.io, self.deadline_ns, err);
+                    if (probe) |p| try p.check();
                     continue;
                 }
                 if (comptime builtin.os.tag != .windows) {
@@ -959,7 +1012,8 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                         const err_no = std.c._errno().*;
                         if (err_no == @backingInt(std.posix.E.INTR)) continue;
                         if (err_no == @backingInt(std.posix.E.AGAIN)) {
-                            waitSocketReady(self.io, self.stream.handle(), false, true, step_dl) catch |err| return writeWaitError(self.io, self.deadline_ns, err);
+                            waitSocketReady(self.io, self.stream.handle(), probe != null, true, step_dl) catch |err| return writeWaitError(self.io, self.deadline_ns, err);
+                            if (probe) |p| try p.check();
                             continue;
                         }
                     }
@@ -974,10 +1028,17 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
         try self.io.checkCancel();
         try checkDeadline(self.io, self.deadline_ns);
-        if (c.SSL_pending(self.ssl) == 0 and !socketHasInput(self.stream.handle())) return null;
+        if (c.SSL_has_pending(self.ssl) == 0 and !socketHasInput(self.stream.handle())) return null;
         const n = c.SSL_read(self.ssl, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(c_int))));
         if (n > 0) return @intCast(n);
-        return switch (c.SSL_get_error(self.ssl, n)) {
+        const ssl_err = c.SSL_get_error(self.ssl, n);
+        if (comptime builtin.os.tag != .windows) {
+            if (ssl_err == c.SSL_ERROR_SYSCALL) {
+                const err_no = std.c._errno().*;
+                if (err_no == @backingInt(std.posix.E.INTR) or err_no == @backingInt(std.posix.E.AGAIN)) return null;
+            }
+        }
+        return switch (ssl_err) {
             c.SSL_ERROR_ZERO_RETURN => 0,
             c.SSL_ERROR_WANT_READ, c.SSL_ERROR_WANT_WRITE => null,
             else => error.TlsReadFailed,
@@ -1191,6 +1252,7 @@ pub fn requestTls13(
     const response = try executeOnTransport(.{
         .ctx = &tctx,
         .writeAllFn = TlsTransportCtx.writeAll,
+        .writeUploadFn = TlsTransportCtx.writeUpload,
         .readFn = TlsTransportCtx.read,
         .readAvailableFn = TlsTransportCtx.readAvailable,
         .checkActiveFn = TlsTransportCtx.checkActive,
@@ -1860,4 +1922,5 @@ test "requestTls13 enforces issuer-scoped RevocationList across two CAs sharing 
 test {
     _ = windows_socket;
     _ = @import("streaming_test.zig");
+    _ = @import("streaming_socket_test.zig");
 }
