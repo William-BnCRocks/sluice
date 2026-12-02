@@ -451,6 +451,41 @@ fn bindH3ControlStreams(peer: *PeerCtx) !void {
     peer.h3_bound = true;
 }
 
+fn accountStreamWrite(peer: *PeerCtx, stream_id: i64, result: isize, consumed: isize) !void {
+    if (result < 0 and stream_id < 0) return error.QuicWriteFailed;
+    switch (result) {
+        c.NGTCP2_ERR_STREAM_DATA_BLOCKED => c.nghttp3_conn_block_stream(peer.h3, stream_id),
+        c.NGTCP2_ERR_STREAM_SHUT_WR, c.NGTCP2_ERR_STREAM_NOT_FOUND => {
+            c.nghttp3_conn_shutdown_stream_write(peer.h3, stream_id);
+            if (peer.request_stream == stream_id) peer.response_stream_closed = true;
+        },
+        else => {
+            if (result < 0 and result != c.NGTCP2_ERR_WRITE_MORE) return error.QuicWriteFailed;
+            if (stream_id >= 0 and consumed >= 0 and result != 0) {
+                if (c.nghttp3_conn_add_write_offset(peer.h3, stream_id, @intCast(consumed)) != 0)
+                    return error.H3WriteFailed;
+            }
+        },
+    }
+}
+
+test "QUIC write outcomes retire only the matching HTTP/3 response" {
+    if (!build_options.enable_c_cores) return;
+    var peer = PeerCtx{ .request_stream = 4 };
+    var settings: c.nghttp3_settings = undefined;
+    c.nghttp3_settings_default(&settings);
+    const callbacks = std.mem.zeroes(c.nghttp3_callbacks);
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_server_new(&peer.h3, &callbacks, &settings, null, &peer));
+    defer c.nghttp3_conn_del(peer.h3);
+
+    try accountStreamWrite(&peer, 4, c.NGTCP2_ERR_STREAM_DATA_BLOCKED, -1);
+    try accountStreamWrite(&peer, 0, c.NGTCP2_ERR_STREAM_NOT_FOUND, -1);
+    try std.testing.expect(!peer.response_stream_closed);
+    try accountStreamWrite(&peer, 4, c.NGTCP2_ERR_STREAM_SHUT_WR, -1);
+    try std.testing.expect(peer.response_stream_closed);
+    try std.testing.expectError(error.QuicWriteFailed, accountStreamWrite(&peer, -1, c.NGTCP2_ERR_CALLBACK_FAILURE, -1));
+}
+
 fn pumpQuic(src: *PeerCtx, dst: *PeerCtx, path_to_dst: *const c.ngtcp2_path, ts: u64) !void {
     var pkt_buf: [1452]u8 = undefined;
     var pi: c.ngtcp2_pkt_info = undefined;
@@ -469,7 +504,7 @@ fn pumpQuic(src: *PeerCtx, dst: *PeerCtx, path_to_dst: *const c.ngtcp2_path, ts:
         var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
         if (fin != 0) flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
 
-        var pdatalen: isize = 0;
+        var pdatalen: isize = -1;
         const n = if (stream_id >= 0)
             c.ngtcp2_conn_writev_stream(
                 src.conn,
@@ -487,18 +522,9 @@ fn pumpQuic(src: *PeerCtx, dst: *PeerCtx, path_to_dst: *const c.ngtcp2_path, ts:
         else
             c.ngtcp2_conn_write_pkt(src.conn, null, &pi, &pkt_buf, pkt_buf.len, ts);
 
-        if (n == c.NGTCP2_ERR_WRITE_MORE) {
-            if (stream_id >= 0 and pdatalen >= 0) {
-                _ = c.nghttp3_conn_add_write_offset(src.h3, stream_id, @intCast(pdatalen));
-            }
-            continue;
-        }
-        if (n < 0) return error.QuicWriteFailed;
+        try accountStreamWrite(src, stream_id, n, pdatalen);
+        if (n < 0) continue;
         if (n == 0) break;
-
-        if (stream_id >= 0 and pdatalen > 0) {
-            _ = c.nghttp3_conn_add_write_offset(src.h3, stream_id, @intCast(pdatalen));
-        }
 
         const rrc = c.ngtcp2_conn_read_pkt(dst.conn, path_to_dst, &pi, &pkt_buf, @as(usize, @intCast(n)), ts);
         if (rrc != 0) return error.QuicReadFailed;
@@ -740,7 +766,7 @@ fn pumpQuicOverUdp(
         var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
         if (fin != 0) flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
 
-        var pdatalen: isize = 0;
+        var pdatalen: isize = -1;
         const n = if (stream_id >= 0)
             c.ngtcp2_conn_writev_stream(
                 src.conn,
@@ -758,18 +784,9 @@ fn pumpQuicOverUdp(
         else
             c.ngtcp2_conn_write_pkt(src.conn, null, &pi, &pkt_buf, pkt_buf.len, ts);
 
-        if (n == c.NGTCP2_ERR_WRITE_MORE) {
-            if (stream_id >= 0 and pdatalen >= 0) {
-                _ = c.nghttp3_conn_add_write_offset(src.h3, stream_id, @intCast(pdatalen));
-            }
-            continue;
-        }
-        if (n < 0) return error.QuicWriteFailed;
+        try accountStreamWrite(src, stream_id, n, pdatalen);
+        if (n < 0) continue;
         if (n == 0) break;
-
-        if (stream_id >= 0 and pdatalen > 0) {
-            _ = c.nghttp3_conn_add_write_offset(src.h3, stream_id, @intCast(pdatalen));
-        }
 
         // Transmit real encrypted QUIC UDP datagram across kernel loopback!
         const dg = [_]core_io.Datagram{.{ .peer = dst_sock.bound_addr, .data = pkt_buf[0..@intCast(n)] }};
@@ -1020,7 +1037,7 @@ fn flushPeerToUdp(
         var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
         if (fin != 0) flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
 
-        var pdatalen: isize = 0;
+        var pdatalen: isize = -1;
         const n = if (stream_id >= 0 and (veccnt > 0 or fin != 0))
             c.ngtcp2_conn_writev_stream(
                 peer.conn,
@@ -1038,22 +1055,9 @@ fn flushPeerToUdp(
         else
             c.ngtcp2_conn_write_pkt(peer.conn, null, &pi, &pkt_buf, pkt_buf.len, ts);
 
-        if (n == c.NGTCP2_ERR_WRITE_MORE) {
-            if (stream_id >= 0 and pdatalen > 0) {
-                _ = c.nghttp3_conn_add_write_offset(peer.h3, stream_id, @intCast(pdatalen));
-            }
-            continue;
-        }
-        if (n == c.NGTCP2_ERR_STREAM_DATA_BLOCKED and stream_id >= 0) {
-            c.nghttp3_conn_block_stream(peer.h3, stream_id);
-            continue;
-        }
-        if (n < 0) return error.QuicWriteFailed;
+        try accountStreamWrite(peer, stream_id, n, pdatalen);
+        if (n < 0) continue;
         if (n == 0) break;
-
-        if (stream_id >= 0 and pdatalen > 0) {
-            _ = c.nghttp3_conn_add_write_offset(peer.h3, stream_id, @intCast(pdatalen));
-        }
 
         const dg = [_]core_io.Datagram{.{ .peer = dest_addr, .data = pkt_buf[0..@intCast(n)] }};
         _ = try sock.sendBatch(io, &dg);
