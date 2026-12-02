@@ -85,6 +85,9 @@ jobs:
       - name: Verify Linux certificate-directory startup and preservation
         run: python3 tests/cert_directory.py zig-out/bin/sluice-server
 
+      - name: Verify operator-provisioned mTLS starts and rotations over TCP and QUIC
+        run: zig build provisioned-mtls
+
       - name: Live ReleaseFast 8-probe sluice-audit gate + SIGTERM drain
         run: |
           zig build -Doptimize=ReleaseFast

@@ -1299,6 +1299,19 @@ fn reloadListenerTls(io: std.Io, pump: *ServerPump, h3: ?*http_wire.quic_h3.H3Co
         pump.rotateEphemeralLeaf("localhost", "DNS:localhost,IP:127.0.0.1", serial);
 }
 
+// Installs one prepared identity on fresh TCP and QUIC contexts. A failure
+// before either replacement leaves both listeners on their current generation.
+fn reloadListenerIdentity(io: std.Io, pump: *ServerPump, h3: ?*http_wire.quic_h3.H3ContextSlot, identity: *anyopaque) !u64 {
+    const slot = h3 orelse return pump.filter_ctx.reloadServerCredentials(identity);
+    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    const next = try http_wire.quic_h3.initH3ServerContext();
+    errdefer http_wire.quic_h3.deinitH3ServerContext(next);
+    try pki.x509.copyServerCredentials(identity, next);
+    const generation = try pump.filter_ctx.reloadServerCredentials(identity);
+    slot.replace(io, next);
+    return generation;
+}
+
 const H3Job = struct {
     io: std.Io,
     sock: *const core_io.os_driver.UdpSocket,
@@ -1434,13 +1447,14 @@ fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {
     return acme.storage.loadOrCreateCertPair(io, dir, &cert_buf, &key_buf, generateLocalCertPair);
 }
 
-/// Each TCP and QUIC load reads at most this many bytes of a PEM file.
+/// Each load reads at most this many bytes of a provisioned PEM file.
 const provisioned_pem_bytes_max: usize = 16 * 1024;
 
-/// Validates an operator-provisioned mTLS directory before either listener
-/// loads it. The directory is only read and is never created or modified; no
-/// client key is read or written.
-fn checkProvisionedMtlsDir(io: std.Io, dir_path: []const u8) !void {
+/// Reads one bounded snapshot of an operator-provisioned mTLS directory and
+/// prepares the server identity that both listeners install. The directory is
+/// only read and is never created or modified; no client key is read or
+/// written. Private key bytes are wiped before return.
+fn loadProvisionedIdentity(io: std.Io, dir_path: []const u8) !*anyopaque {
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch |err| {
         std.debug.print("--mtls-provisioned-dir {s}: {t}\n", .{ dir_path, err });
         return err;
@@ -1454,7 +1468,7 @@ fn checkProvisionedMtlsDir(io: std.Io, dir_path: []const u8) !void {
     const ca = try readProvisionedPem(io, dir, dir_path, "ca.pem", .certificate, &ca_buf);
     const chain = try readProvisionedPem(io, dir, dir_path, "server.crt", .certificate, &chain_buf);
     const key = try readProvisionedPem(io, dir, dir_path, "server.key", .private_key, &key_buf);
-    pki.x509.checkMtlsMaterial(ca, chain, key) catch |err| {
+    return pki.x509.initMtlsServerIdentity(ca, chain, key) catch |err| {
         std.debug.print("--mtls-provisioned-dir {s}: {t}\n", .{ dir_path, err });
         return err;
     };
@@ -1981,8 +1995,10 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--mtls-dir")) {
             mtls_dir = args.next();
         } else if (std.mem.eql(u8, arg, "--mtls-provisioned-dir")) {
-            mtls_provisioned_dir = args.next() orelse return error.MissingMtlsProvisionedDir;
-            if (mtls_provisioned_dir.?.len == 0) return error.EmptyMtlsProvisionedDir;
+            const dir_arg = args.next() orelse return error.MissingMtlsProvisionedDir;
+            if (dir_arg.len == 0) return error.EmptyMtlsProvisionedDir;
+            if (dir_arg[0] == '-') return error.MissingMtlsProvisionedDir;
+            mtls_provisioned_dir = dir_arg;
         } else if (std.mem.eql(u8, arg, "--origin-queue-prototype")) {
             origin_queue_prototype = true;
         } else if (std.mem.eql(u8, arg, "--routes-file")) {
@@ -2067,7 +2083,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (mtls_provisioned_dir != null) {
         if (mtls_dir != null) return error.ConflictingMtlsDirectories;
-        if (cert_dir != null) return error.ConflictingCertificateSources;
+        if (cert_dir != null or acme_server != null) return error.ConflictingCertificateSources;
     }
     if (cli_upstream) |up_spec| {
         const hp = try http_server.proxy.parseHostPort(up_spec);
@@ -2116,6 +2132,8 @@ pub fn main(init: std.process.Init) !void {
     var cert_pem_path: ?[]const u8 = null;
     var key_pem_path: ?[]const u8 = null;
     var cert_status: []const u8 = "ephemeral";
+    var provisioned_identity: ?*anyopaque = null;
+    defer if (provisioned_identity) |identity| pki.x509.deinitServerIdentity(identity);
 
     if (mtls_dir) |mdir| {
         var root_ca = try pki.x509.generateCa("Sluice Root CA", null, 1, 86400);
@@ -2157,10 +2175,7 @@ pub fn main(init: std.process.Init) !void {
         key_pem_path = try std.fmt.bufPrint(&key_path_buf, "{s}/server.key", .{mdir});
         cert_status = "mtls-ca-chain";
     } else if (mtls_provisioned_dir) |pdir| {
-        try checkProvisionedMtlsDir(io, pdir);
-        cacert_pem_path = try std.fmt.bufPrint(&ca_path_buf, "{s}/ca.pem", .{pdir});
-        cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/server.crt", .{pdir});
-        key_pem_path = try std.fmt.bufPrint(&key_path_buf, "{s}/server.key", .{pdir});
+        provisioned_identity = try loadProvisionedIdentity(io, pdir);
         cert_status = "mtls-provisioned";
     } else if (cert_dir) |cdir| {
         const reloaded = try ensureCertDirPemFiles(io, cdir);
@@ -2186,6 +2201,12 @@ pub fn main(init: std.process.Init) !void {
         .enable_h2 = build_options.enable_h2,
     });
     defer pump.deinit();
+    if (provisioned_identity) |identity| {
+        provisioned_identity = null;
+        defer pki.x509.deinitServerIdentity(identity);
+        _ = try pump.filter_ctx.reloadServerCredentials(identity);
+    }
+    const require_client_cert = cacert_pem_path != null or mtls_provisioned_dir != null;
     if (proxy_v2) {
         pump.setProxyV2Mode(.required);
         // Trust loopback proxy peers (127.0.0.0/8) on the local listener by default.
@@ -2221,7 +2242,7 @@ pub fn main(init: std.process.Init) !void {
             .io = io,
             .sock = &h3_udp.?,
             .tls_slot = &h3_slot.?,
-            .auth = .{ .io = io, .token = admin_token, .require_client_cert = cacert_pem_path != null, .cors_origin = cors_origin },
+            .auth = .{ .io = io, .token = admin_token, .require_client_cert = require_client_cert, .cors_origin = cors_origin },
             .h3_max = h3_max,
         }});
     }
@@ -2299,7 +2320,17 @@ pub fn main(init: std.process.Init) !void {
             } else |_| {}
         }
         if (global_ephemeral_rotate_pending.swap(false, .acq_rel)) {
-            if (mtls_dir == null and cert_dir != null) {
+            if (mtls_provisioned_dir) |pdir| {
+                // Each rotation reads a fresh checked snapshot; a refused one keeps the current certificate.
+                if (loadProvisionedIdentity(io, pdir)) |identity| {
+                    defer pki.x509.deinitServerIdentity(identity);
+                    if (reloadListenerIdentity(io, pump, h3_reload, identity)) |gen| {
+                        lockState();
+                        global_acme_generation = @intCast(gen);
+                        unlockState();
+                    } else |err| std.debug.print("--mtls-provisioned-dir {s}: reload failed: {t}\n", .{ pdir, err });
+                } else |_| std.debug.print("--mtls-provisioned-dir {s}: reload refused, keeping certificate generation {d}\n", .{ pdir, pump.filter_ctx.cert_generation });
+            } else if (mtls_dir == null and cert_dir != null) {
                 const cdir = cert_dir.?;
                 if (openSecureKeyDir(io, cdir)) |opened| {
                     var cdir_handle = opened;

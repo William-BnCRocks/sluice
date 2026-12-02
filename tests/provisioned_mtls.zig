@@ -16,6 +16,8 @@ const h3 = http_wire.quic_h3;
 const linux = std.os.linux;
 
 const listening_marker = "listening on https://127.0.0.1:";
+const reload_refused_marker = "reload refused";
+const rotation_token = "rotation-fixture-token";
 
 /// Client-held material, as paths relative to the test process.
 const ClientMaterial = struct {
@@ -30,16 +32,27 @@ const ClientMaterial = struct {
         c.SSL_CTX_set_verify(@ptrCast(@alignCast(ssl_ctx)), c.SSL_VERIFY_PEER, null);
     }
 
-    fn getTcp(self: *const ClientMaterial, port: u16) !client.ClientResponse {
+    /// The returned body borrows `response`.
+    fn getTcp(self: *const ClientMaterial, port: u16, response: []u8) !client.ClientResponse {
+        return self.requestTcp(port, .{ .path = "/healthz", .enforce_ssrf = false }, response);
+    }
+
+    fn requestTcp(self: *const ClientMaterial, port: u16, request: client.RequestOptions, response: []u8) !client.ClientResponse {
         var wire: [1024]u8 = undefined;
-        var response: [4096]u8 = undefined;
         return client.requestTls13(self.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port }, .{
-            .request = .{ .path = "/healthz", .enforce_ssrf = false },
+            .request = request,
             .server_name = "localhost",
             .cacert_pem_path = self.ca,
             .cert_pem_path = self.cert,
             .key_pem_path = self.key,
-        }, &wire, &response);
+        }, &wire, response);
+    }
+
+    /// Asks the server to rotate its certificate and returns the reply status.
+    fn renew(self: *const ClientMaterial, port: u16) !u16 {
+        var response: [4096]u8 = undefined;
+        const headers = [_]http_wire.Header{.{ .name = "Authorization", .value = "Bearer " ++ rotation_token }};
+        return (try self.requestTcp(port, .{ .method = .POST, .path = "/admin/acme/renew", .headers = &headers, .enforce_ssrf = false }, &response)).status;
     }
 
     fn getQuic(self: *ClientMaterial, port: u16) !h3.H3Response {
@@ -268,6 +281,18 @@ pub fn main(init: std.process.Init) !void {
     var garbage: Pem = .{};
     @memcpy(garbage.buf[0..12], "not a PEM CA");
     garbage.len = 12;
+    // A valid first certificate followed by a block cut off partway, as from an interrupted copy.
+    var issuer_pem: Pem = .{};
+    try issuer_pem.append(pki.x509.exportCertPem, inter.cert);
+    const cut_issuer = issuer_pem.slice()[0 .. issuer_pem.len / 2];
+    var truncated_ca: Pem = .{};
+    try truncated_ca.append(pki.x509.exportCertPem, root.cert);
+    @memcpy(truncated_ca.buf[truncated_ca.len..][0..cut_issuer.len], cut_issuer);
+    truncated_ca.len += cut_issuer.len;
+    var truncated_chain: Pem = .{};
+    try truncated_chain.append(pki.x509.exportCertPem, server_leaf.cert);
+    @memcpy(truncated_chain.buf[truncated_chain.len..][0..cut_issuer.len], cut_issuer);
+    truncated_chain.len += cut_issuer.len;
 
     try writeMaterial(io, scratch, "operator", &ca_pem, "server.crt", &server_chain, "server.key", &server_key);
     try writeMaterial(io, scratch, "client", &ca_pem, "client.crt", &client_chain, "client.key", &client_key);
@@ -307,16 +332,17 @@ pub fn main(init: std.process.Init) !void {
         _ = stop(io, &second.child) catch {};
     };
 
+    var response: [4096]u8 = undefined;
     for ([_]*Server{ &first, &second }, [_]*ClientMaterial{ &anonymous, &untrusted }) |srv, refused_quic| {
-        const tcp = try trusted.getTcp(srv.port);
+        const tcp = try trusted.getTcp(srv.port, &response);
         if (tcp.status != 200 or !std.mem.eql(u8, tcp.body, "ok")) return error.UnexpectedTcpResponse;
         const quic = try trusted.getQuic(srv.port);
         if (!std.mem.eql(u8, quic.status[0..quic.status_len], "200")) return error.UnexpectedQuicResponse;
-        if (anonymous.getTcp(srv.port)) |_| return error.AnonymousTcpAccepted else |_| {}
-        if (untrusted.getTcp(srv.port)) |_| return error.UntrustedTcpAccepted else |_| {}
+        if (anonymous.getTcp(srv.port, &response)) |_| return error.AnonymousTcpAccepted else |_| {}
+        if (untrusted.getTcp(srv.port, &response)) |_| return error.UntrustedTcpAccepted else |_| {}
         // A refused QUIC handshake ends this process's HTTP/3 service, so it runs last.
         if (refused_quic.getQuic(srv.port)) |_| return error.RefusedQuicAccepted else |_| {}
-        if ((try trusted.getTcp(srv.port)).status != 200) return error.UnexpectedTcpResponse;
+        if ((try trusted.getTcp(srv.port, &response)).status != 200) return error.UnexpectedTcpResponse;
     }
     first_running = false;
     const first_term = try stop(io, &first.child);
@@ -337,12 +363,15 @@ pub fn main(init: std.process.Init) !void {
     // Invalid, partial or conflicting configuration fails before listening and
     // leaves every supplied path as it was.
     try fx.expectRefused("missing-value.log", &.{"--mtls-provisioned-dir"}, "MissingMtlsProvisionedDir");
+    try fx.expectRefused("option-value.log", &.{ "--mtls-provisioned-dir", "--port", "0" }, "MissingMtlsProvisionedDir");
     try fx.expectRefused("missing-dir.log", &.{ "--port", "0", "--mtls-provisioned-dir", "absent" }, "absent: FileNotFound");
     if (exists(io, scratch, "absent")) return error.MissingDirectoryCreated;
     try fx.expectRefused("both-mtls.log", &.{ "--port", "0", "--mtls-dir", "generated", "--mtls-provisioned-dir", "operator" }, "ConflictingMtlsDirectories");
     if (exists(io, scratch, "generated")) return error.FixtureDirectoryCreated;
     try fx.expectRefused("cert-dir.log", &.{ "--port", "0", "--cert-dir", "certs", "--mtls-provisioned-dir", "operator" }, "ConflictingCertificateSources");
     if (exists(io, scratch, "certs")) return error.CertDirectoryCreated;
+    try fx.expectRefused("acme.log", &.{ "--port", "0", "--acme-server", "127.0.0.1:9", "--mtls-provisioned-dir", "operator" }, "ConflictingCertificateSources");
+    if (exists(io, scratch, ".sluice-acme")) return error.AcmeDirectoryCreated;
 
     const Case = struct { dir: []const u8, ca: ?*const Pem, cert: ?*const Pem, key: ?*const Pem, expected: []const u8 };
     const cases = [_]Case{
@@ -351,6 +380,8 @@ pub fn main(init: std.process.Init) !void {
         .{ .dir = "no-ca", .ca = null, .cert = &server_chain, .key = &server_key, .expected = "no-ca/ca.pem: FileNotFound" },
         .{ .dir = "invalid-ca", .ca = &garbage, .cert = &server_chain, .key = &server_key, .expected = "invalid-ca: CaLoadFailed" },
         .{ .dir = "invalid-chain", .ca = &ca_pem, .cert = &garbage, .key = &server_key, .expected = "invalid-chain: CertLoadFailed" },
+        .{ .dir = "truncated-ca", .ca = &truncated_ca, .cert = &server_chain, .key = &server_key, .expected = "truncated-ca: CaBundleMalformed" },
+        .{ .dir = "truncated-chain", .ca = &ca_pem, .cert = &truncated_chain, .key = &server_key, .expected = "truncated-chain: CertChainMalformed" },
         .{ .dir = "wrong-key", .ca = &ca_pem, .cert = &server_chain, .key = &outsider_key, .expected = "wrong-key: KeyCertMismatch" },
         .{ .dir = "open-key", .ca = &ca_pem, .cert = &server_chain, .key = &server_key, .expected = "open-key/server.key: UnsafePrivateKeyPermissions" },
         .{ .dir = "fifo-key", .ca = &ca_pem, .cert = &server_chain, .key = null, .expected = "fifo-key/server.key: InvalidKeyFile" },
@@ -370,6 +401,71 @@ pub fn main(init: std.process.Init) !void {
         if (!std.mem.eql(u8, &before, &try snapshot(io, scratch, case.dir))) return error.RefusedMaterialChanged;
     }
 
+    // Rotations reread the directory with the startup checks. A refused rotation
+    // keeps the working certificate on both listeners; an accepted one replaces it.
+    var rotated_leaf = try pki.x509.issueLeaf(&other_root, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 400, 3600);
+    defer rotated_leaf.deinit();
+    var rotated_cert: Pem = .{};
+    try rotated_cert.append(pki.x509.exportCertPem, rotated_leaf.cert);
+    var rotated_key: Pem = .{};
+    defer std.crypto.secureZero(u8, &rotated_key.buf);
+    try rotated_key.append(pki.x509.exportKeyPem, rotated_leaf.pkey);
+    var other_ca_pem: Pem = .{};
+    try other_ca_pem.append(pki.x509.exportCertPem, other_root.cert);
+    try writeMaterial(io, scratch, "rotating", &ca_pem, "server.crt", &server_chain, "server.key", &server_key);
+    try writeMaterial(io, scratch, "rotated-client", &other_ca_pem, "client.crt", &client_chain, "client.key", &client_key);
+    var rotated_paths: [3][512]u8 = undefined;
+    var rotated_trust: ClientMaterial = .{
+        .io = io,
+        .ca = try std.fmt.bufPrint(&rotated_paths[0], "{s}/rotated-client/ca.pem", .{scratch_path}),
+        .cert = try std.fmt.bufPrint(&rotated_paths[1], "{s}/rotated-client/client.crt", .{scratch_path}),
+        .key = try std.fmt.bufPrint(&rotated_paths[2], "{s}/rotated-client/client.key", .{scratch_path}),
+    };
+
+    var rotating = try fx.start("rotating.log", &.{ "--port", "0", "--h3-max", "8", "--admin-token", rotation_token, "--mtls-provisioned-dir", "rotating" });
+    var rotating_running = true;
+    defer if (rotating_running) {
+        _ = stop(io, &rotating.child) catch {};
+    };
+    if ((try trusted.getTcp(rotating.port, &response)).status != 200) return error.UnexpectedTcpResponse;
+
+    const Rotation = struct { cert: *const Pem, key_mode: std.posix.mode_t, expected: []const u8 };
+    const refused_rotations = [_]Rotation{
+        .{ .cert = &rotated_cert, .key_mode = 0o644, .expected = "rotating/server.key: UnsafePrivateKeyPermissions" },
+        .{ .cert = &truncated_chain, .key_mode = 0o600, .expected = "rotating: CertChainMalformed" },
+    };
+    var log_buf: [8192]u8 = undefined;
+    for (refused_rotations, 1..) |rotation, refused_count| {
+        try writeMaterial(io, scratch, "rotating", null, "server.crt", rotation.cert, "server.key", &rotated_key);
+        try setMode(io, scratch, "rotating/server.key", rotation.key_mode);
+        if ((try trusted.renew(rotating.port)) != 200) return error.UnexpectedRenewResponse;
+        // The original chain still verifies on both transports.
+        const tcp = try trusted.getTcp(rotating.port, &response);
+        if (tcp.status != 200 or !std.mem.eql(u8, tcp.body, "ok")) return error.RefusedRotationChangedTcp;
+        const quic = try trusted.getQuic(rotating.port);
+        if (!std.mem.eql(u8, quic.status[0..quic.status_len], "200")) return error.RefusedRotationChangedQuic;
+        const log = fx.readLog("rotating.log", &log_buf);
+        if (std.mem.count(u8, log, reload_refused_marker) != refused_count or std.mem.indexOf(u8, log, rotation.expected) == null) {
+            std.debug.print("rotation {d} expected a refusal mentioning {s}:\n{s}\n", .{ refused_count, rotation.expected, log });
+            return error.RotationNotRefused;
+        }
+    }
+
+    try writeMaterial(io, scratch, "rotating", null, "server.crt", &rotated_cert, "server.key", &rotated_key);
+    if ((try trusted.renew(rotating.port)) != 200) return error.UnexpectedRenewResponse;
+    // The server reloads before it handshakes the next connection.
+    if (trusted.getTcp(rotating.port, &response)) |_| return error.RetiredCertificateServed else |_| {}
+    if (std.mem.count(u8, fx.readLog("rotating.log", &log_buf), reload_refused_marker) != refused_rotations.len) return error.RotationRefused;
+    const rotated_tcp = try rotated_trust.getTcp(rotating.port, &response);
+    if (rotated_tcp.status != 200 or !std.mem.eql(u8, rotated_tcp.body, "ok")) return error.UnexpectedTcpResponse;
+    const rotated_quic = try rotated_trust.getQuic(rotating.port);
+    if (!std.mem.eql(u8, rotated_quic.status[0..rotated_quic.status_len], "200")) return error.UnexpectedQuicResponse;
+    // Client certificates are still required after the rotation.
+    const rotated_anonymous: ClientMaterial = .{ .io = io, .ca = rotated_trust.ca };
+    if (rotated_anonymous.getTcp(rotating.port, &response)) |_| return error.AnonymousTcpAccepted else |_| {}
+    rotating_running = false;
+    if (!(try stop(io, &rotating.child)).success()) return error.UnexpectedShutdown;
+
     // The generated loopback fixture mode still issues its own client identity.
     var fixture = try fx.start("fixture.log", &.{ "--port", "0", "--mtls-dir", "fixture" });
     var fixture_running = true;
@@ -383,7 +479,7 @@ pub fn main(init: std.process.Init) !void {
         .cert = try std.fmt.bufPrint(&fixture_paths[1], "{s}/fixture/client.crt", .{scratch_path}),
         .key = try std.fmt.bufPrint(&fixture_paths[2], "{s}/fixture/client.key", .{scratch_path}),
     };
-    if ((try generated.getTcp(fixture.port)).status != 200) return error.UnexpectedTcpResponse;
+    if ((try generated.getTcp(fixture.port, &response)).status != 200) return error.UnexpectedTcpResponse;
     fixture_running = false;
     _ = try stop(io, &fixture.child);
     for ([_][]const u8{ "ca.pem", "server.crt", "server.key", "client.crt", "client.key" }) |name| {
@@ -391,5 +487,5 @@ pub fn main(init: std.process.Init) !void {
         if (!exists(io, scratch, try std.fmt.bufPrint(&buf, "fixture/{s}", .{name}))) return error.FixtureFileMissing;
     }
 
-    std.debug.print("Provisioned mTLS: two read-only starts over verified TCP and QUIC, refused clients, refused starts and fixture mode passed.\n", .{});
+    std.debug.print("Provisioned mTLS: two read-only starts over verified TCP and QUIC, refused clients, refused starts, checked rotations and fixture mode passed.\n", .{});
 }

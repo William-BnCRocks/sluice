@@ -495,31 +495,67 @@ pub fn loadPemFilesIntoSslCtx(
     }
 }
 
-/// Parses operator-provisioned mutual TLS material without installing it: at
-/// least one client trust anchor, a server leaf followed by any issuers, and a
-/// private key matching that leaf. `loadPemFilesIntoSslCtx` installs the same files.
-pub fn checkMtlsMaterial(ca_pem: []const u8, chain_pem: []const u8, key_pem: []const u8) !void {
+/// Prepares a server identity from operator-provisioned mutual TLS PEM bytes:
+/// at least one client trust anchor, a server leaf followed by any issuers, and
+/// a private key matching that leaf. Every certificate block must decode; a
+/// malformed block after the first is reported, not treated as the end of the
+/// bundle. Install the result with `copyServerCredentials` and release it with
+/// `deinitServerIdentity`. The PEM bytes are not retained.
+pub fn initMtlsServerIdentity(ca_pem: []const u8, chain_pem: []const u8, key_pem: []const u8) !*anyopaque {
     if (!build_options.enable_tls) return error.CryptoDisabled;
-    // The final PEM read of each loop leaves a no-start-line entry behind.
+    c.ERR_clear_error();
     defer c.ERR_clear_error();
+    const ctx = c.SSL_CTX_new(c.TLS_method()) orelse return error.SslCtxInitFailed;
+    errdefer c.SSL_CTX_free(ctx);
 
     const ca_bio = c.BIO_new_mem_buf(ca_pem.ptr, @intCast(ca_pem.len)) orelse return error.BioInitFailed;
     defer _ = c.BIO_free(ca_bio);
+    const store = c.SSL_CTX_get_cert_store(ctx) orelse return error.StoreInitFailed;
     var anchors: usize = 0;
-    while (c.PEM_read_bio_X509(ca_bio, null, null, null)) |anchor| : (anchors += 1) c.X509_free(anchor);
+    while (readNextPemCert(ca_bio) catch return error.CaBundleMalformed) |anchor| : (anchors += 1) {
+        defer c.X509_free(anchor);
+        if (c.X509_STORE_add_cert(store, anchor) != 1) return error.CaLoadFailed;
+    }
     if (anchors == 0) return error.CaLoadFailed;
 
     const chain_bio = c.BIO_new_mem_buf(chain_pem.ptr, @intCast(chain_pem.len)) orelse return error.BioInitFailed;
     defer _ = c.BIO_free(chain_bio);
-    const leaf = c.PEM_read_bio_X509(chain_bio, null, null, null) orelse return error.CertLoadFailed;
+    const leaf = (readNextPemCert(chain_bio) catch return error.CertLoadFailed) orelse return error.CertLoadFailed;
     defer c.X509_free(leaf);
-    while (c.PEM_read_bio_X509(chain_bio, null, null, null)) |issuer| c.X509_free(issuer);
+    if (c.SSL_CTX_use_certificate(ctx, leaf) != 1) return error.CertLoadFailed;
+    while (readNextPemCert(chain_bio) catch return error.CertChainMalformed) |issuer| {
+        if (c.SSL_CTX_add_extra_chain_cert(ctx, issuer) != 1) {
+            c.X509_free(issuer);
+            return error.CertLoadFailed;
+        }
+    }
 
     const key_bio = c.BIO_new_mem_buf(key_pem.ptr, @intCast(key_pem.len)) orelse return error.BioInitFailed;
     defer _ = c.BIO_free(key_bio);
     const pkey = c.PEM_read_bio_PrivateKey(key_bio, null, null, null) orelse return error.KeyLoadFailed;
     defer c.EVP_PKEY_free(pkey);
     if (c.X509_check_private_key(leaf, pkey) != 1) return error.KeyCertMismatch;
+    if (c.SSL_CTX_use_PrivateKey(ctx, pkey) != 1) return error.KeyLoadFailed;
+    c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
+    return ctx;
+}
+
+/// Releases an identity from `initMtlsServerIdentity`. Listener contexts that
+/// copied its credentials keep their own references.
+pub fn deinitServerIdentity(identity: *anyopaque) void {
+    if (!build_options.enable_tls) return;
+    c.SSL_CTX_free(@ptrCast(@alignCast(identity)));
+}
+
+/// Returns the next certificate in `bio`, or null once no further PEM block
+/// begins. Any other decoding failure is `error.MalformedPem`.
+fn readNextPemCert(bio: *c.BIO) !?*c.X509 {
+    if (c.PEM_read_bio_X509(bio, null, null, null)) |cert| return cert;
+    const packed_error = c.ERR_peek_last_error();
+    if (c.ERR_GET_LIB(packed_error) != c.ERR_LIB_PEM or c.ERR_GET_REASON(packed_error) != c.PEM_R_NO_START_LINE)
+        return error.MalformedPem;
+    c.ERR_clear_error();
+    return null;
 }
 
 /// Install references to one prepared server identity and trust store on a fresh
@@ -672,7 +708,7 @@ pub fn generateCsrDer(
     return .{ .pkey = pkey, .der_len = der_len };
 }
 
-test "checkMtlsMaterial accepts a CA, server chain and matching key and rejects partial material" {
+test "initMtlsServerIdentity installs a CA, server chain and matching key and rejects partial material" {
     if (!build_options.enable_tls) return;
     var harness = try LoopbackMtlsHarness.init("localhost", "DNS:localhost", "client", "URI:spiffe://sluice/client");
     defer harness.deinit();
@@ -683,6 +719,8 @@ test "checkMtlsMaterial accepts a CA, server chain and matching key and rejects 
     var chain_buf: [8192]u8 = undefined;
     var key_buf: [4096]u8 = undefined;
     var other_key_buf: [4096]u8 = undefined;
+    var truncated_ca_buf: [8192]u8 = undefined;
+    var truncated_chain_buf: [8192]u8 = undefined;
     defer std.crypto.secureZero(u8, &key_buf);
     defer std.crypto.secureZero(u8, &other_key_buf);
     const ca = try exportCertPem(harness.root_ca.cert, &ca_buf);
@@ -691,13 +729,25 @@ test "checkMtlsMaterial accepts a CA, server chain and matching key and rejects 
     const chain = try std.fmt.bufPrint(&chain_buf, "{s}{s}", .{ leaf, issuer });
     const key = try exportKeyPem(harness.server_leaf.pkey, &key_buf);
     const client_key = try exportKeyPem(harness.client_leaf.pkey, &other_key_buf);
+    // A later block cut off mid-certificate, as from an interrupted copy.
+    const truncated_ca = try std.fmt.bufPrint(&truncated_ca_buf, "{s}{s}", .{ ca, issuer[0 .. issuer.len / 2] });
+    const truncated_chain = try std.fmt.bufPrint(&truncated_chain_buf, "{s}{s}", .{ leaf, issuer[0 .. issuer.len / 2] });
 
-    try checkMtlsMaterial(ca, chain, key);
-    try std.testing.expectError(error.CaLoadFailed, checkMtlsMaterial("", chain, key));
-    try std.testing.expectError(error.CaLoadFailed, checkMtlsMaterial(key, chain, key));
-    try std.testing.expectError(error.CertLoadFailed, checkMtlsMaterial(ca, "not a certificate", key));
-    try std.testing.expectError(error.KeyLoadFailed, checkMtlsMaterial(ca, chain, chain));
-    try std.testing.expectError(error.KeyCertMismatch, checkMtlsMaterial(ca, chain, client_key));
+    const identity = try initMtlsServerIdentity(ca, chain, key);
+    const target = c.SSL_CTX_new(c.TLS_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(target);
+    try copyServerCredentials(identity, target);
+    deinitServerIdentity(identity);
+    try std.testing.expectEqual(@as(c_int, 0), c.X509_cmp(c.SSL_CTX_get0_certificate(target), harness.server_leaf.cert));
+    try std.testing.expectEqual(@as(c_int, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT), c.SSL_CTX_get_verify_mode(target));
+
+    try std.testing.expectError(error.CaLoadFailed, initMtlsServerIdentity("", chain, key));
+    try std.testing.expectError(error.CaLoadFailed, initMtlsServerIdentity(key, chain, key));
+    try std.testing.expectError(error.CaBundleMalformed, initMtlsServerIdentity(truncated_ca, chain, key));
+    try std.testing.expectError(error.CertLoadFailed, initMtlsServerIdentity(ca, "not a certificate", key));
+    try std.testing.expectError(error.CertChainMalformed, initMtlsServerIdentity(ca, truncated_chain, key));
+    try std.testing.expectError(error.KeyLoadFailed, initMtlsServerIdentity(ca, chain, chain));
+    try std.testing.expectError(error.KeyCertMismatch, initMtlsServerIdentity(ca, chain, client_key));
     try std.testing.expectEqual(@as(u32, 0), c.ERR_peek_error());
 }
 
