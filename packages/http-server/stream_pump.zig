@@ -2815,10 +2815,13 @@ pub fn HttpPump(comptime max_conns: u32, comptime max_events: u32) type {
 }
 
 test "HTTP/1 response handoff reports its formatted status and releases the replaced stream" {
-    var pump = try HttpPump(1, 8).init(std.testing.io, .{});
+    var pump = try HttpPump(2, 8).init(std.testing.io, .{});
     defer pump.deinit();
 
+    const request = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
     const conn = try pump.openConn(0);
+    _ = try pump.feedRaw(conn, request, 0);
+    while (pump.pollEvent()) |_| {}
     const Producer = struct {
         fn next(_: *anyopaque, _: []u8) anyerror!?u32 {
             unreachable; // The fallback has its own fixed body.
@@ -2843,6 +2846,8 @@ test "HTTP/1 response handoff reports its formatted status and releases the repl
     try std.testing.expectEqual(@as(usize, 1), releases);
 
     const next = try pump.openConn(1);
+    _ = try pump.feedRaw(next, request, 1);
+    while (pump.pollEvent()) |_| {}
     var created = http_server.Response{ .status = 201 };
     created.body = .{ .stream = .{ .ctx = &created.status, .nextFn = struct {
         fn end(ctx: *anyopaque, _: []u8) anyerror!?u32 {
