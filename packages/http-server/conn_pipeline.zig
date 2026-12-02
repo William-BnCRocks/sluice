@@ -6,7 +6,7 @@ const core_io = @import("core_io");
 const snapshot = @import("snapshot.zig");
 
 pub const ring_capacity_default: usize = 32 * 1024;
-pub const peek_buf_bytes: usize = 16 * 1024 + core_io.proxy_v2.inet6_header_bytes;
+pub const peek_buf_bytes: usize = 16 * 1024 + core_io.proxy_v2.header_bytes_max;
 
 /// Fixed-capacity power-of-two byte ring buffer with zero heap allocation
 /// and 75% high-water-mark backpressure signaling.

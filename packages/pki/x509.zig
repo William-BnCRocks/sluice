@@ -466,6 +466,24 @@ pub fn loadPemFilesIntoSslCtx(
     }
 }
 
+/// Install references to one prepared server identity and trust store on a fresh
+/// listener context. Each transport retains its own TLS and ALPN configuration.
+pub fn copyServerCredentials(from: *anyopaque, to: *anyopaque) !void {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const source: *c.SSL_CTX = @ptrCast(@alignCast(from));
+    const target: *c.SSL_CTX = @ptrCast(@alignCast(to));
+    const leaf = c.SSL_CTX_get0_certificate(source) orelse return error.CertLoadFailed;
+    const key = c.SSL_CTX_get0_privatekey(source) orelse return error.KeyLoadFailed;
+    const trust = c.SSL_CTX_get_cert_store(source) orelse return error.StoreInitFailed;
+    if (c.SSL_CTX_use_certificate(target, leaf) != 1) return error.CertLoadFailed;
+    var chain: ?*c.struct_stack_st_X509 = null;
+    if (c.SSL_CTX_get0_chain_certs(source, &chain) != 1) return error.CertLoadFailed;
+    if (chain != null and c.SSL_CTX_set1_chain(target, chain) != 1) return error.CertLoadFailed;
+    if (c.SSL_CTX_use_PrivateKey(target, key) != 1) return error.KeyLoadFailed;
+    c.SSL_CTX_set1_cert_store(target, trust);
+    c.SSL_CTX_set_verify(target, c.SSL_CTX_get_verify_mode(source), c.SSL_CTX_get_verify_callback(source));
+}
+
 fn pumpBio(src_net: *c.BIO, dst_net: *c.BIO) void {
     var buf: [4096]u8 = undefined;
     for (0..16) |_| {

@@ -54,7 +54,7 @@ jobs:
           zig build run
 
       - name: Verify managed route preview, publication, and control access
-        run: python3 tests/managed_routes.py zig-out/bin/sluice-server --http2
+        run: python3 tests/managed_routes.py zig-out/bin/sluice-server --http2 --http3
 
       - name: Exercise two-origin proxy scheduling on loopback
         run: python3 tests/origin_queues.py zig-out/bin/sluice-server --rounds 3
@@ -66,14 +66,17 @@ jobs:
 
       - name: Live multi-worker TLS 1.3 H1 + H2 + Admin smoke test
         run: |
-          ./zig-out/bin/sluice-server --port 18443 --workers 4 --max-requests 4 &
+          ./zig-out/bin/sluice-server --port 18443 --workers 4 --max-requests 4 --admin-token ci-smoke &
           SRV_PID=$!
           sleep 0.5
           test "$(curl -sk --http1.1 https://127.0.0.1:18443/healthz)" = "ok"
           test "$(curl -sk --http2 https://127.0.0.1:18443/api/jobs/42)" = "42"
-          curl -sk --http1.1 https://127.0.0.1:18443/metrics | grep -q "sluice_http_request_duration_seconds_count"
-          test "$(curl -sk --http1.1 https://127.0.0.1:18443/admin/health)" = '{"status":"ok"}'
+          curl -sk --http1.1 -H 'Authorization: Bearer ci-smoke' https://127.0.0.1:18443/metrics | grep -q "sluice_http_request_duration_seconds_count"
+          test "$(curl -sk --http1.1 -H 'Authorization: Bearer ci-smoke' https://127.0.0.1:18443/admin/health)" = '{"status":"ok"}'
           wait $SRV_PID
+
+      - name: Verify Linux certificate-directory startup and preservation
+        run: python3 tests/cert_directory.py zig-out/bin/sluice-server
 
       - name: Live ReleaseFast 8-probe sluice-audit gate + SIGTERM drain
         run: |

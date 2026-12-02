@@ -24,9 +24,10 @@ const h2_path_bytes = 256;
 // A full DNS hostname, optional trailing dot, colon and five-digit port.
 const h2_authority_bytes = http_server.snapshot.host_bytes_max + 7;
 const h2_extra_header_bytes = 512;
+const h2_auth_line_bytes = 512;
 const h2_body_bytes = 1024;
 pub const h2_raw_req_bytes: u32 = h2_method_bytes + h2_path_bytes + h2_authority_bytes +
-    h2_extra_header_bytes + h2_body_bytes + "  HTTP/1.1\r\nHost: \r\nContent-Length: 65535\r\n\r\n".len;
+    h2_extra_header_bytes + h2_auth_line_bytes + h2_body_bytes + "  HTTP/1.1\r\nHost: \r\nContent-Length: 65535\r\n\r\n".len;
 pub const h2_resp_buf_bytes: u32 = 4096;
 
 pub const HandshakeResult = enum(u8) {
@@ -363,6 +364,8 @@ const H2StreamSlot = struct {
     authority_len: u16 = 0,
     extra_hdrs: [h2_extra_header_bytes]u8 = @splat(0),
     extra_hdrs_len: u16 = 0,
+    authorization: [h2_auth_line_bytes - "authorization: \r\n".len]u8 = undefined,
+    authorization_len: ?u16 = null,
     content_length_hdr: ?u32 = null,
     framing_error: bool = false,
     body_overflow: bool = false,
@@ -388,6 +391,8 @@ const H2StreamSlot = struct {
         self.saw_host = false;
         self.authority_len = 0;
         self.extra_hdrs_len = 0;
+        std.crypto.secureZero(u8, &self.authorization);
+        self.authorization_len = null;
         self.content_length_hdr = null;
         self.framing_error = false;
         self.body_overflow = false;
@@ -425,6 +430,10 @@ const H2StreamSlot = struct {
         ) catch return 0;
         pos += head.len;
 
+        if (self.authorization_len) |len| {
+            const auth = std.fmt.bufPrint(self.raw_req_buf[pos..], "authorization: {s}\r\n", .{self.authorization[0..len]}) catch return 0;
+            pos += auth.len;
+        }
         if (pos + self.extra_hdrs_len > self.raw_req_buf.len) return 0;
         @memcpy(self.raw_req_buf[pos .. pos + self.extra_hdrs_len], self.extra_hdrs[0..self.extra_hdrs_len]);
         pos += self.extra_hdrs_len;
@@ -718,8 +727,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             client_is_loopback: bool = false,
             peer_addr: core_io.Address = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 },
             proxy_v2_done: bool = true,
-            proxy_v2_len: u8 = 0,
-            proxy_v2_buf: [core_io.proxy_v2.inet6_header_bytes]u8 = @splat(0),
+            proxy_v2_len: u16 = 0,
+            proxy_v2_buf: [core_io.proxy_v2.header_bytes_max]u8 = @splat(0),
             filter: ByteFilter.ConnState = .{},
             handshake_done: bool = false,
             request_dispatched: bool = false,
@@ -1228,46 +1237,67 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
 
             if (!slot.proxy_v2_done) {
-                const avail = slot.proxy_v2_buf.len - slot.proxy_v2_len;
-                const take = @min(avail, payload.len);
-                @memcpy(slot.proxy_v2_buf[slot.proxy_v2_len .. slot.proxy_v2_len + take], payload[0..take]);
-                slot.proxy_v2_len += @intCast(take);
-                consumed_total += take;
-                payload = payload[take..];
+                if (slot.proxy_v2_len < core_io.proxy_v2.header_fixed_bytes and payload.len > 0) {
+                    const need_fixed = @as(usize, core_io.proxy_v2.header_fixed_bytes) - slot.proxy_v2_len;
+                    const take_fixed = @min(need_fixed, payload.len);
+                    @memcpy(
+                        slot.proxy_v2_buf[slot.proxy_v2_len .. slot.proxy_v2_len + take_fixed],
+                        payload[0..take_fixed],
+                    );
+                    slot.proxy_v2_len += @intCast(take_fixed);
+                    consumed_total += take_fixed;
+                    payload = payload[take_fixed..];
+                }
 
-                const slice = slot.proxy_v2_buf[0..slot.proxy_v2_len];
-                if (self.proxy_v2_mode == .optional) {
-                    const cmp_len = @min(slice.len, core_io.proxy_v2.signature.len);
-                    if (!std.mem.eql(u8, slice[0..cmp_len], core_io.proxy_v2.signature[0..cmp_len])) {
+                const fixed_slice = slot.proxy_v2_buf[0..slot.proxy_v2_len];
+                const cmp_len = @min(fixed_slice.len, core_io.proxy_v2.signature.len);
+                if (!std.mem.eql(u8, fixed_slice[0..cmp_len], core_io.proxy_v2.signature[0..cmp_len])) {
+                    if (self.proxy_v2_mode == .optional) {
                         slot.proxy_v2_done = true;
-                        const pushed = slot.filter.feedRaw(slice);
+                        const pushed = slot.filter.feedRaw(fixed_slice);
                         slot.last_activity_ns = now_ns;
-                        if (pushed < slice.len) {
+                        slot.proxy_v2_len = 0;
+                        if (pushed < fixed_slice.len) {
                             self.stepSlot(idx, now_ns);
                             return consumed_total;
                         }
+                    } else {
+                        self.releaseSlot(slot, true, .bad_request);
+                        return consumed_total;
                     }
                 }
 
                 if (!slot.proxy_v2_done) {
-                    const hdr = core_io.proxy_v2.parse(slice) catch |err| switch (err) {
-                        error.Incomplete => {
-                            if (slot.proxy_v2_len == slot.proxy_v2_buf.len) {
-                                self.releaseSlot(slot, true, .bad_request);
-                            }
-                            return consumed_total;
-                        },
+                    if (slot.proxy_v2_len < core_io.proxy_v2.header_fixed_bytes) {
+                        return consumed_total;
+                    }
+                    const declared_payload_len: usize = std.mem.readInt(u16, slot.proxy_v2_buf[14..16], .big);
+                    if (declared_payload_len > core_io.proxy_v2.payload_bytes_max) {
+                        self.releaseSlot(slot, true, .bad_request);
+                        return consumed_total;
+                    }
+                    const target_len: usize = @as(usize, core_io.proxy_v2.header_fixed_bytes) + declared_payload_len;
+                    if (slot.proxy_v2_len < target_len and payload.len > 0) {
+                        const need_body = target_len - slot.proxy_v2_len;
+                        const take_body = @min(need_body, payload.len);
+                        @memcpy(
+                            slot.proxy_v2_buf[slot.proxy_v2_len .. slot.proxy_v2_len + take_body],
+                            payload[0..take_body],
+                        );
+                        slot.proxy_v2_len += @intCast(take_body);
+                        consumed_total += take_body;
+                        payload = payload[take_body..];
+                    }
+                    const hdr = core_io.proxy_v2.parse(slot.proxy_v2_buf[0..slot.proxy_v2_len]) catch |err| switch (err) {
+                        error.Incomplete => return consumed_total,
                         else => {
                             self.releaseSlot(slot, true, .bad_request);
                             return consumed_total;
                         },
                     };
+                    assert(hdr.consumed_bytes == target_len);
                     slot.applyProxyIdentity(hdr.command, hdr.endpoint);
                     slot.last_activity_ns = now_ns;
-                    const leftover = slice[hdr.consumed_bytes..];
-                    if (leftover.len > 0) {
-                        _ = slot.filter.feedRaw(leftover);
-                    }
                 }
             }
 
@@ -1903,7 +1933,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             _: u8,
             user_data: ?*anyopaque,
         ) callconv(.c) c_int {
-            if (frame.*.hd.type != c.NGHTTP2_HEADERS) return 0;
+            if (frame.*.hd.type != c.NGHTTP2_HEADERS or frame.*.headers.cat != c.NGHTTP2_HCAT_REQUEST) return 0;
             const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
@@ -1955,6 +1985,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     }
                     if (parsed_cl > self.cfg.max_body_bytes or parsed_cl > st.body_buf.len) {
                         st.body_overflow = true;
+                    }
+                    return 0;
+                }
+                if (std.ascii.eqlIgnoreCase(k, "authorization")) {
+                    if (st.authorization_len != null or v.len > st.authorization.len) {
+                        st.framing_error = true;
+                    } else {
+                        @memcpy(st.authorization[0..v.len], v);
+                        st.authorization_len = @intCast(v.len);
                     }
                     return 0;
                 }
@@ -2400,6 +2439,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                             .eof => {
                                 slot.peer_read_eof = true;
                                 slot.retained_for_drain = false;
+                                if (!slot.proxy_v2_done) {
+                                    const reason: CloseReason = if (self.proxy_v2_mode == .required or slot.proxy_v2_len > 0) .bad_request else .peer_eof;
+                                    self.releaseSlot(slot, true, reason);
+                                    continue;
+                                }
                                 if (!slot.hasPendingTx() and !slot.request_dispatched and !slot.hasDispatchedH2Stream()) {
                                     const reason: CloseReason = if (slot.close_after_flush) slot.close_reason else .peer_eof;
                                     self.releaseSlot(slot, true, reason);
@@ -3049,5 +3093,128 @@ test "h2DataReadCb returns temporal callback failure on producer error and short
         const r2 = h2DataReadCb(null, 3, &out_buf, out_buf.len, &flags, &file_src, null);
         try std.testing.expectEqual(@as(isize, c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE), r2);
         try std.testing.expect(st_file.body_stream == .none);
+    }
+}
+
+test "StreamPump accepts PROXY v2 headers carrying TLVs up to 1040 bytes across single and split reads" {
+    const io = std.testing.io;
+
+    const EchoApp = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/whoami",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .body = .{ .slice = "ok" } };
+                    }
+                }.handle,
+            },
+        },
+    });
+    var app = EchoApp{};
+    var scratch: [1024]u8 = undefined;
+    var out: [2048]u8 = undefined;
+
+    var pump = try HttpPump(8, 16).init(io, .{});
+    defer pump.deinit();
+    pump.setProxyV2Mode(.required);
+    try pump.allowTrustedProxyIpv4(.{ 127, 0, 0, 1 }, 32);
+
+    // 1. IPv4 PROXY v2 header + 1012 bytes of TLVs (total payload = 1024, total frame = 1040 bytes)
+    //    fed in a single buffer together with the HTTP/1.1 request.
+    {
+        var frame: [core_io.proxy_v2.header_bytes_max + 64]u8 = @splat(0);
+        var base_hdr: [core_io.proxy_v2.inet4_header_bytes]u8 = undefined;
+        const encoded = try core_io.proxy_v2.encode(.proxy, .stream, .{
+            .inet4 = .{
+                .src_ip = .{ 198, 51, 100, 42 },
+                .dst_ip = .{ 10, 0, 0, 1 },
+                .src_port = 51515,
+                .dst_port = 443,
+            },
+        }, &base_hdr);
+        @memcpy(frame[0..encoded.len], encoded);
+        // Set declared payload length to max 1024 bytes (12-byte IPv4 addresses + 1012-byte TLV pad).
+        std.mem.writeInt(u16, frame[14..16], @intCast(core_io.proxy_v2.payload_bytes_max), .big);
+        const req = "GET /whoami HTTP/1.1\r\nHost: local\r\n\r\n";
+        @memcpy(frame[core_io.proxy_v2.header_bytes_max .. core_io.proxy_v2.header_bytes_max + req.len], req);
+
+        const c1 = try pump.openConn(100);
+        const total_in = core_io.proxy_v2.header_bytes_max + req.len;
+        const consumed = try pump.feedRaw(c1, frame[0..total_in], 101);
+        try std.testing.expectEqual(total_in, consumed);
+
+        var matched = false;
+        while (pump.pollEvent()) |ev| {
+            if (ev == .http_request and ev.http_request.conn_id == c1) {
+                matched = true;
+                try std.testing.expectEqual([4]u8{ 198, 51, 100, 42 }, ev.http_request.peer_addr.ip_v4);
+                try std.testing.expectEqual(@as(u16, 51515), ev.http_request.peer_addr.port);
+                try pump.dispatchApp(EchoApp, &app, null, ev.http_request, &scratch);
+            }
+        }
+        try std.testing.expect(matched);
+        const n_out = pump.drainRaw(c1, &out);
+        try std.testing.expect(std.mem.endsWith(u8, out[0..n_out], "\r\n\r\nok"));
+    }
+
+    // 2. IPv6 PROXY v2 header + 64 bytes of TLVs (total payload = 100, total frame = 116 bytes > 52)
+    //    fed 1 byte at a time, verifying native IPv6 peer address maps to 0.0.0.0:src_port.
+    {
+        var frame6: [core_io.proxy_v2.inet6_header_bytes + 64]u8 = @splat(0xAA);
+        var base6: [core_io.proxy_v2.inet6_header_bytes]u8 = undefined;
+        const src6 = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9 };
+        const dst6 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        const encoded6 = try core_io.proxy_v2.encode(.proxy, .stream, .{
+            .inet6 = .{ .src_ip = src6, .dst_ip = dst6, .src_port = 60001, .dst_port = 8443 },
+        }, &base6);
+        @memcpy(frame6[0..encoded6.len], encoded6);
+        std.mem.writeInt(u16, frame6[14..16], 36 + 64, .big);
+
+        const c2 = try pump.openConn(200);
+        for (frame6) |b| {
+            const one = [1]u8{b};
+            try std.testing.expectEqual(@as(usize, 1), try pump.feedRaw(c2, &one, 201));
+        }
+        const req = "GET /whoami HTTP/1.1\r\nHost: local\r\n\r\n";
+        _ = try pump.feedRaw(c2, req, 202);
+
+        var matched = false;
+        while (pump.pollEvent()) |ev| {
+            if (ev == .http_request and ev.http_request.conn_id == c2) {
+                matched = true;
+                try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, ev.http_request.peer_addr.ip_v4);
+                try std.testing.expectEqual(@as(u16, 60001), ev.http_request.peer_addr.port);
+                try pump.dispatchApp(EchoApp, &app, null, ev.http_request, &scratch);
+            }
+        }
+        try std.testing.expect(matched);
+        _ = pump.drainRaw(c2, &out);
+    }
+
+    // 3. AF_UNIX PROXY v2 header (family = 0x3, stream = 0x1, payload = 216 bytes, total = 232 bytes > 52).
+    {
+        var unix_frame: [core_io.proxy_v2.header_fixed_bytes + 216]u8 = @splat(0);
+        @memcpy(unix_frame[0..12], &core_io.proxy_v2.signature);
+        unix_frame[12] = 0x21; // v2, PROXY
+        unix_frame[13] = 0x31; // AF_UNIX, STREAM
+        std.mem.writeInt(u16, unix_frame[14..16], 216, .big);
+
+        const c3 = try pump.openConn(300);
+        _ = try pump.feedRaw(c3, &unix_frame, 301);
+        _ = try pump.feedRaw(c3, "GET /whoami HTTP/1.1\r\nHost: local\r\n\r\n", 302);
+
+        var matched = false;
+        while (pump.pollEvent()) |ev| {
+            if (ev == .http_request and ev.http_request.conn_id == c3) {
+                matched = true;
+                try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, ev.http_request.peer_addr.ip_v4);
+                try std.testing.expectEqual(@as(u16, 0), ev.http_request.peer_addr.port);
+                try pump.dispatchApp(EchoApp, &app, null, ev.http_request, &scratch);
+            }
+        }
+        try std.testing.expect(matched);
+        _ = pump.drainRaw(c3, &out);
     }
 }
