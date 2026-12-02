@@ -39,13 +39,19 @@ const win_wsaeinprogress: i32 = 10036;
 const win_wsaeafnosupport: i32 = 10047;
 const win_wsaeaddrinuse: i32 = 10048;
 const win_wsaeaddrnotavail: i32 = 10049;
+const win_wsaenetdown: i32 = 10050;
 const win_wsaenetunreach: i32 = 10051;
 const win_wsaeconnreset: i32 = 10054;
 const win_wsaenobufs: i32 = 10055;
 const win_wsaetimedout: i32 = 10060;
 const win_wsaeconnrefused: i32 = 10061;
+const win_wsaehostunreach: i32 = 10065;
 const win_sol_socket: i32 = 0xffff;
+const win_so_reuseaddr: i32 = 0x0004;
 const win_so_exclusiveaddruse: i32 = ~@as(i32, 0x0004);
+const native_endian = builtin.cpu.arch.endian();
+const native_af_inet: u16 = if (is_windows) @intCast(win_af_inet) else @intCast(std.posix.AF.INET);
+const native_af_inet6: u16 = if (is_windows) @intCast(win_af_inet6) else @intCast(std.posix.AF.INET6);
 const win_so_sndtimeo: i32 = 0x1005;
 const win_so_rcvtimeo: i32 = 0x1006;
 const win_so_error: i32 = 0x1007;
@@ -299,23 +305,20 @@ pub fn encodeSockaddrWindows(ip: std.Io.net.IpAddress, out: *[128]u8) i32 {
 
 fn readSockaddrFamily(storage: *const [128]u8) u16 {
     if (comptime has_bsd_sockaddr_len) {
-        // On BSD/Darwin, byte 0 is sa_len (>= 16) and byte 1 is sa_family;
-        // also accept synthetic little-endian u16 test fixtures where byte 1 is 0.
-        if (storage[0] >= 16 and storage[1] != 0) return storage[1];
+        return storage[1];
     }
-    return std.mem.readInt(u16, storage[0..2], .little);
+    return std.mem.readInt(u16, storage[0..2], native_endian);
 }
 
 fn isInet6Family(family: u16) bool {
-    // AF_INET6: 10 (Linux), 23 (Windows), 24 (OpenBSD), 28 (FreeBSD/NetBSD/DragonFly), 30 (macOS/Darwin).
-    return family == 10 or family == 23 or family == 24 or family == 28 or family == 30;
+    return family == native_af_inet6;
 }
 
-/// Decodes a `sockaddr_in` (16+ bytes) or `sockaddr_in6` (28+ bytes) into `std.Io.net.IpAddress`.
+/// Decodes a target-native `sockaddr_in` (16+ bytes) or `sockaddr_in6` (28+ bytes) into `std.Io.net.IpAddress`.
 pub fn decodeIpAddressSockaddr(storage: *const [128]u8, len: usize) ?std.Io.net.IpAddress {
     if (len < 16) return null;
     const family = readSockaddrFamily(storage);
-    if (family == 2) {
+    if (family == native_af_inet) {
         const port = std.mem.readInt(u16, storage[2..4], .big);
         return .{ .ip4 = .{
             .bytes = .{ storage[4], storage[5], storage[6], storage[7] },
@@ -325,7 +328,7 @@ pub fn decodeIpAddressSockaddr(storage: *const [128]u8, len: usize) ?std.Io.net.
     if (isInet6Family(family) and len >= 28) {
         const port = std.mem.readInt(u16, storage[2..4], .big);
         const flow = std.mem.readInt(u32, storage[4..8], .big);
-        const scope_id = std.mem.readInt(u32, storage[24..28], .little);
+        const scope_id = std.mem.readInt(u32, storage[24..28], native_endian);
         return .{ .ip6 = .{
             .bytes = storage[8..24].*,
             .port = port,
@@ -361,12 +364,29 @@ fn mapWsaBindError(werr: i32) WindowsBindError {
     };
 }
 
-/// Opens a non-inheritable Winsock2 TCP listening socket on Windows with
-/// `SO_EXCLUSIVEADDRUSE` (and `IPV6_V6ONLY` for IPv6) so the returned handle is
-/// directly usable with `Poller`, `setNonBlocking`, `acceptPeerNonBlocking`,
+pub const WindowsBindOptions = struct {
+    /// When true (the default), sets `SO_EXCLUSIVEADDRUSE` on Windows so another
+    /// process cannot hijack the bound port. Set to `false` to use `SO_REUSEADDR`
+    /// when a service needs immediate fixed-port restart while prior accepted
+    /// connections are still draining or in `TIME_WAIT`.
+    exclusive_address_use: bool = true,
+};
+
+/// Opens a non-inheritable, permanently non-blocking Winsock2 TCP listening
+/// socket on Windows with `SO_EXCLUSIVEADDRUSE` by default (or `SO_REUSEADDR`
+/// when `opts.exclusive_address_use == false`, plus `IPV6_V6ONLY` for IPv6) so
+/// the returned handle is directly usable with `Poller`, `acceptPeerNonBlocking`,
 /// `recvNonBlocking`, and `sendNonBlocking`. Acquires one Winsock2 reference on
 /// success; caller must close the socket with `closeSocket` and call `wsaRelease`.
 pub fn windowsBindTcpListener(ip: std.Io.net.IpAddress, backlog: u31) WindowsBindError!WindowsBoundListener {
+    return windowsBindTcpListenerWithOptions(ip, backlog, .{});
+}
+
+pub fn windowsBindTcpListenerWithOptions(
+    ip: std.Io.net.IpAddress,
+    backlog: u31,
+    opts: WindowsBindOptions,
+) WindowsBindError!WindowsBoundListener {
     if (comptime !is_windows) unreachable;
     try wsaAcquire();
     errdefer wsaRelease();
@@ -381,7 +401,8 @@ pub fn windowsBindTcpListener(ip: std.Io.net.IpAddress, backlog: u31) WindowsBin
 
     const one: i32 = 1;
     const one_bytes = std.mem.toBytes(one);
-    if (ws2.setsockopt(sock, win_sol_socket, win_so_exclusiveaddruse, &one_bytes, @intCast(one_bytes.len)) != 0) {
+    const reuse_opt = if (opts.exclusive_address_use) win_so_exclusiveaddruse else win_so_reuseaddr;
+    if (ws2.setsockopt(sock, win_sol_socket, reuse_opt, &one_bytes, @intCast(one_bytes.len)) != 0) {
         return mapWsaBindError(ws2.WSAGetLastError());
     }
     if (ip == .ip6) {
@@ -398,6 +419,7 @@ pub fn windowsBindTcpListener(ip: std.Io.net.IpAddress, backlog: u31) WindowsBin
     if (ws2.listen(sock, @intCast(backlog)) != 0) {
         return mapWsaBindError(ws2.WSAGetLastError());
     }
+    if (!setNonBlocking(sock)) return error.Unexpected;
 
     var bound_buf: [128]u8 align(8) = @splat(0);
     var bound_len: i32 = @intCast(bound_buf.len);
@@ -424,16 +446,14 @@ pub const WindowsAcceptedPeer = struct {
     peer_ip: std.Io.net.IpAddress,
 };
 
-/// Cancellable blocking Winsock2 accept that polls in 50 ms intervals so
-/// `std.Io` task cancellation interrupts a blocked `accept`, retries transient
-/// `WSAECONNRESET` / `WSAEINTR`, places the accepted client socket into
-/// blocking mode (`FIONBIO = 0`, non-inheritable, `TCP_NODELAY`), restores the
-/// listener's blocking mode on exit, and acquires an independent Winsock2
-/// reference for the accepted stream.
+/// Cancellable Winsock2 accept that keeps the listener and accepted client
+/// sockets permanently non-blocking (`FIONBIO = 1`) and waits via 50 ms
+/// `WSAPoll` slices so concurrent operations never clobber `FIONBIO` or stall
+/// `std.Io` task cancellation. Retries transient `WSAECONNRESET` / `WSAEINTR`
+/// and acquires an independent Winsock2 reference for the accepted stream.
 pub fn windowsAcceptTcpBlocking(
     listen_sock: SocketHandle,
     io: std.Io,
-    listener_non_blocking: bool,
 ) WindowsAcceptError!WindowsAcceptedPeer {
     if (comptime !is_windows) unreachable;
     if (!isValid(listen_sock)) return error.AcceptFailed;
@@ -441,11 +461,6 @@ pub fn windowsAcceptTcpBlocking(
 
     try wsaAcquire();
     errdefer wsaRelease();
-
-    if (!setNonBlocking(listen_sock)) return error.AcceptFailed;
-    defer if (!listener_non_blocking) {
-        _ = setBlocking(listen_sock);
-    };
 
     while (true) {
         try io.checkCancel();
@@ -455,7 +470,7 @@ pub fn windowsAcceptTcpBlocking(
         if (isValid(client)) {
             errdefer closeSocket(client);
             setCloseOnExec(client);
-            if (!setBlocking(client)) return error.AcceptFailed;
+            if (!setNonBlocking(client)) return error.AcceptFailed;
             setTcpNoDelay(client);
             const peer_ip = decodeIpAddressSockaddr(&addr_storage, if (addr_len > 0) @intCast(addr_len) else 0) orelse
                 std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } };
@@ -480,9 +495,12 @@ pub fn windowsAcceptTcpBlocking(
 pub const WindowsConnectError = error{
     Canceled,
     ConnectionRefused,
+    ConnectionTimedOut,
     AddressNotAvailable,
     AddressFamilyUnsupported,
+    HostUnreachable,
     NetworkUnreachable,
+    NetworkDown,
     SystemResources,
     Unexpected,
 };
@@ -495,17 +513,21 @@ pub const WindowsConnectedStream = struct {
 fn mapWsaConnectError(werr: i32) WindowsConnectError {
     return switch (werr) {
         win_wsaeconnrefused => error.ConnectionRefused,
+        win_wsaetimedout => error.ConnectionTimedOut,
         win_wsaeaddrnotavail => error.AddressNotAvailable,
         win_wsaeafnosupport => error.AddressFamilyUnsupported,
+        win_wsaehostunreach => error.HostUnreachable,
         win_wsaenetunreach => error.NetworkUnreachable,
+        win_wsaenetdown => error.NetworkDown,
         win_wsaenobufs => error.SystemResources,
         else => error.Unexpected,
     };
 }
 
-/// Connects a non-inheritable Winsock2 TCP client socket on Windows with
-/// cancellable 50 ms `WSAPoll` waits, IPv4-mapped IPv6 unwrapping, and local
-/// `getsockname` resolution. Acquires one Winsock2 reference on success.
+/// Connects a non-inheritable, permanently non-blocking Winsock2 TCP client
+/// socket on Windows with cancellable 50 ms `WSAPoll` waits, IPv4-mapped IPv6
+/// unwrapping, and local `getsockname` resolution. Acquires one Winsock2
+/// reference on success.
 pub fn windowsConnectTcp(io: std.Io, raw_ip: std.Io.net.IpAddress) WindowsConnectError!WindowsConnectedStream {
     if (comptime !is_windows) unreachable;
     try io.checkCancel();
@@ -545,17 +567,19 @@ pub fn windowsConnectTcp(io: std.Io, raw_ip: std.Io.net.IpAddress) WindowsConnec
             }};
             const prc = ws2.WSAPoll(&pfd, 1, 50);
             if (prc < 0) return mapWsaConnectError(ws2.WSAGetLastError());
-            if (prc == 0) continue;
             const so_err: i32 = @bitCast(getWindowsSocketU32Option(sock, win_so_error));
             if (so_err != 0) return mapWsaConnectError(so_err);
-            if ((pfd[0].revents & (win_poll_err | win_poll_hup | win_poll_nval)) != 0) {
+            if (prc == 0) continue;
+            if ((pfd[0].revents & (win_poll_err | win_poll_nval)) != 0) {
                 return error.ConnectionRefused;
             }
             if ((pfd[0].revents & win_poll_wrnorm) != 0) break;
+            if ((pfd[0].revents & win_poll_hup) != 0) {
+                return error.ConnectionRefused;
+            }
         }
     }
 
-    if (!setBlocking(sock)) return error.Unexpected;
     setTcpNoDelay(sock);
 
     var local_buf: [128]u8 align(8) = @splat(0);
@@ -601,9 +625,6 @@ pub fn windowsRecvBlocking(sock: SocketHandle, io: std.Io, buf: []u8) error{ Can
     else
         null;
 
-    if (!setNonBlocking(sock)) return error.ReadFailed;
-    defer _ = setBlocking(sock);
-
     const len_i32: i32 = @intCast(@min(buf.len, std.math.maxInt(i32)));
     while (true) {
         try io.checkCancel();
@@ -635,9 +656,6 @@ pub fn windowsSendAllBlocking(sock: SocketHandle, io: std.Io, data: []const u8) 
     else
         null;
 
-    if (!setNonBlocking(sock)) return error.WriteFailed;
-    defer _ = setBlocking(sock);
-
     var off: usize = 0;
     while (off < data.len) {
         try io.checkCancel();
@@ -660,7 +678,17 @@ pub fn windowsSendAllBlocking(sock: SocketHandle, io: std.Io, data: []const u8) 
             .events = win_poll_wrnorm,
             .revents = 0,
         }};
-        if (ws2.WSAPoll(&pfd, 1, wait_ms) < 0) return error.WriteFailed;
+        const prc = ws2.WSAPoll(&pfd, 1, wait_ms);
+        if (prc < 0) return error.WriteFailed;
+        if (prc > 0) {
+            if ((pfd[0].revents & (win_poll_err | win_poll_nval)) != 0) {
+                return error.WriteFailed;
+            }
+            if ((pfd[0].revents & win_poll_wrnorm) == 0) {
+                const backoff_ms = @min(wait_ms, 5);
+                try io.sleep(std.Io.Duration.fromMilliseconds(@intCast(backoff_ms)), .awake);
+            }
+        }
     }
 }
 
@@ -684,16 +712,16 @@ pub const AcceptPeerOutcome = union(enum) {
 };
 
 pub fn decodeIpv4Sockaddr(storage: *const [128]u8, len: usize) struct { ip_v4: [4]u8, port: u16 } {
-    if (len >= 8) {
+    if (len >= 16) {
         const family = readSockaddrFamily(storage);
-        if (family == 2) {
+        if (family == native_af_inet) {
             const port = std.mem.readInt(u16, storage[2..4], .big);
             return .{
                 .ip_v4 = .{ storage[4], storage[5], storage[6], storage[7] },
                 .port = port,
             };
         }
-        if (isInet6Family(family) and len >= 24) {
+        if (isInet6Family(family) and len >= 28) {
             const port = std.mem.readInt(u16, storage[2..4], .big);
             const addr6 = storage[8..24];
             const is_v6_loopback = std.mem.allEqual(u8, addr6[0..15], 0) and addr6[15] == 1;
@@ -786,9 +814,12 @@ pub fn acceptNonBlocking(listen_sock: SocketHandle) AcceptOutcome {
     };
 }
 
-/// Non-blocking accept on a listener socket that ensures the accepted client socket
-/// is placed in blocking mode (`O_NONBLOCK` cleared, non-inheritable) and restores the
-/// listener socket's original blocking flags before returning.
+/// Non-blocking accept on a listener socket for `TcpListener.acceptIfReady`.
+/// On POSIX, places the accepted client socket in blocking mode (`O_NONBLOCK`
+/// cleared, non-inheritable) and restores the listener socket's original
+/// blocking flags. On Windows, keeps both the listener and accepted client
+/// sockets permanently non-blocking (`FIONBIO = 1`) because `TcpStream.read`
+/// and `TcpStream.writeAll` wait via `WSAPoll`.
 pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutcome {
     if (!isValid(listen_sock)) return .err;
     wsaEnsureInitialized() catch return .err;
@@ -799,14 +830,14 @@ pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutc
     } else 0;
     if (!setNonBlocking(listen_sock)) return .err;
     defer {
-        if (comptime is_windows) {
-            _ = setBlocking(listen_sock);
-        } else if (std.posix.errno(orig_flags) == .SUCCESS) {
-            const raw_orig: usize = if (@typeInfo(@TypeOf(orig_flags)).int.signedness == .signed)
-                @intCast(orig_flags)
-            else
-                orig_flags;
-            _ = std.posix.system.fcntl(listen_sock, std.posix.F.SETFL, raw_orig);
+        if (comptime !is_windows) {
+            if (std.posix.errno(orig_flags) == .SUCCESS) {
+                const raw_orig: usize = if (@typeInfo(@TypeOf(orig_flags)).int.signedness == .signed)
+                    @intCast(orig_flags)
+                else
+                    orig_flags;
+                _ = std.posix.system.fcntl(listen_sock, std.posix.F.SETFL, raw_orig);
+            }
         }
     }
     var addr_storage: [128]u8 align(8) = @splat(0);
@@ -816,7 +847,7 @@ pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutc
         if (isValid(client)) {
             setCloseOnExec(client);
             setTcpNoDelay(client);
-            if (!setBlocking(client)) {
+            if (!setNonBlocking(client)) {
                 closeSocket(client);
                 return .err;
             }
@@ -1050,10 +1081,19 @@ test "Poller detects live loopback TCP readiness and non-blocking recv/send" {
     try std.testing.expectEqualStrings("poller-ok", rx[0..total_rx]);
 }
 
+fn writeNativeTestFamily(storage: *[128]u8, total_len: u8, family: u16) void {
+    if (comptime has_bsd_sockaddr_len) {
+        storage[0] = total_len;
+        storage[1] = @intCast(family);
+    } else {
+        std.mem.writeInt(u16, storage[0..2], family, native_endian);
+    }
+}
+
 test "decodeIpv4Sockaddr maps AF_INET6 loopback, v4-mapped, and rejects remote IPv6 as 0.0.0.0" {
     var storage: [128]u8 align(8) = @splat(0);
     // 1. AF_INET6 ::1 (loopback) -> 127.0.0.1:8443
-    std.mem.writeInt(u16, storage[0..2], 10, .little);
+    writeNativeTestFamily(&storage, 28, native_af_inet6);
     std.mem.writeInt(u16, storage[2..4], 8443, .big);
     storage[23] = 1;
     const lo = decodeIpv4Sockaddr(&storage, 28);
@@ -1062,7 +1102,7 @@ test "decodeIpv4Sockaddr maps AF_INET6 loopback, v4-mapped, and rejects remote I
 
     // 2. AF_INET6 ::ffff:203.0.113.9 (v4-mapped) -> 203.0.113.9
     storage = @splat(0);
-    std.mem.writeInt(u16, storage[0..2], 10, .little);
+    writeNativeTestFamily(&storage, 28, native_af_inet6);
     std.mem.writeInt(u16, storage[2..4], 9000, .big);
     storage[18] = 0xff;
     storage[19] = 0xff;
@@ -1075,7 +1115,7 @@ test "decodeIpv4Sockaddr maps AF_INET6 loopback, v4-mapped, and rejects remote I
 
     // 3. Remote IPv6 2001:db8::1 -> 0.0.0.0 (never 127.0.0.1)
     storage = @splat(0);
-    std.mem.writeInt(u16, storage[0..2], 10, .little);
+    writeNativeTestFamily(&storage, 28, native_af_inet6);
     std.mem.writeInt(u16, storage[2..4], 9001, .big);
     storage[8] = 0x20;
     storage[9] = 0x01;
@@ -1090,13 +1130,19 @@ test "encodeSockaddrWindows, decodeIpAddressSockaddr, and unwrapIpv4MappedIpAddr
     const v4_in = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 8080 } };
     const v4_len = encodeSockaddrWindows(v4_in, &storage);
     try std.testing.expectEqual(@as(i32, 16), v4_len);
+    try std.testing.expectEqual(@as(u16, @intCast(win_af_inet)), std.mem.readInt(u16, storage[0..2], .little));
+    try std.testing.expectEqual(@as(u16, 8080), std.mem.readInt(u16, storage[2..4], .big));
+    writeNativeTestFamily(&storage, 16, native_af_inet);
     const v4_out = decodeIpAddressSockaddr(&storage, @intCast(v4_len)) orelse return error.DecodeFailed;
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, v4_out.ip4.bytes);
     try std.testing.expectEqual(@as(u16, 8080), v4_out.ip4.port);
 
     // Truncated IPv4 (< 16 bytes) and bogus family 512 (0x0200) must be rejected.
     try std.testing.expect(decodeIpAddressSockaddr(&storage, 8) == null);
-    std.mem.writeInt(u16, storage[0..2], 512, .little);
+    writeNativeTestFamily(&storage, 16, 255);
+    if (comptime !has_bsd_sockaddr_len) {
+        std.mem.writeInt(u16, storage[0..2], 512, native_endian);
+    }
     try std.testing.expect(decodeIpAddressSockaddr(&storage, 16) == null);
 
     const v6_in = std.Io.net.IpAddress{ .ip6 = .{
@@ -1107,15 +1153,20 @@ test "encodeSockaddrWindows, decodeIpAddressSockaddr, and unwrapIpv4MappedIpAddr
     } };
     const v6_len = encodeSockaddrWindows(v6_in, &storage);
     try std.testing.expectEqual(@as(i32, 28), v6_len);
+    try std.testing.expectEqual(@as(u16, @intCast(win_af_inet6)), std.mem.readInt(u16, storage[0..2], .little));
+    try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, storage[24..28], .little));
+    writeNativeTestFamily(&storage, 28, native_af_inet6);
+    std.mem.writeInt(u32, storage[24..28], 3, native_endian);
     const v6_out = decodeIpAddressSockaddr(&storage, @intCast(v6_len)) orelse return error.DecodeFailed;
     try std.testing.expectEqual(v6_in.ip6.bytes, v6_out.ip6.bytes);
     try std.testing.expectEqual(@as(u16, 9443), v6_out.ip6.port);
     try std.testing.expectEqual(@as(u32, 7), v6_out.ip6.flow);
     try std.testing.expectEqual(@as(u32, 3), v6_out.ip6.interface.index);
 
-    // FreeBSD AF_INET6 (28) is also recognized.
-    std.mem.writeInt(u16, storage[0..2], 28, .little);
-    try std.testing.expect(decodeIpAddressSockaddr(&storage, 28) != null);
+    // Foreign-OS AF_INET6 values must be rejected on the current target.
+    const foreign_af6: u16 = if (native_af_inet6 == 10) 28 else 10;
+    writeNativeTestFamily(&storage, 28, foreign_af6);
+    try std.testing.expect(decodeIpAddressSockaddr(&storage, 28) == null);
 
     // IPv4-mapped IPv6 unwraps to IPv4 while pure IPv6 remains IPv6.
     const mapped_v6 = std.Io.net.IpAddress{ .ip6 = .{

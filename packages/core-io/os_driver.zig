@@ -64,17 +64,31 @@ pub const TcpListener = struct {
     non_blocking: bool = false,
     owns_wsa: bool = false,
 
+    pub const BindOptions = core_io.poller.WindowsBindOptions;
+
     /// Binds an IPv4 TCP listener. On Windows this opens a Winsock2 `SOCKET`
-    /// with `SO_EXCLUSIVEADDRUSE` so `handle()` works directly with
+    /// with `SO_EXCLUSIVEADDRUSE` by default so `handle()` works directly with
     /// `core_io.poller`; on POSIX this delegates to `std.Io.net.IpAddress.listen`.
     pub fn bind(io: Io, addr: core_io.Address, backlog: u31) !TcpListener {
         return bindIp(io, toIpAddress(addr), backlog);
     }
 
+    pub fn bindWithOptions(io: Io, addr: core_io.Address, backlog: u31, opts: BindOptions) !TcpListener {
+        return bindIpWithOptions(io, toIpAddress(addr), backlog, opts);
+    }
+
     /// Binds an IPv4 or IPv6 TCP listener.
     pub fn bindIp(io: Io, ip: net.IpAddress, backlog: u31) !TcpListener {
+        return bindIpWithOptions(io, ip, backlog, .{});
+    }
+
+    /// Binds an IPv4 or IPv6 TCP listener with explicit `BindOptions`. Set
+    /// `opts.exclusive_address_use = false` on Windows to bind with `SO_REUSEADDR`
+    /// when a service needs immediate fixed-port restart while prior accepted
+    /// connections are still open or draining in `TIME_WAIT`.
+    pub fn bindIpWithOptions(io: Io, ip: net.IpAddress, backlog: u31, opts: BindOptions) !TcpListener {
         if (comptime is_windows) {
-            const bound = try core_io.poller.windowsBindTcpListener(ip, backlog);
+            const bound = try core_io.poller.windowsBindTcpListenerWithOptions(ip, backlog, opts);
             const Opts = @TypeOf(@as(net.Server, undefined).options);
             const default_opts: Opts = if (Opts == void) {} else .{ .mode = .stream, .protocol = .tcp };
             return .{
@@ -86,7 +100,7 @@ pub const TcpListener = struct {
                     .options = default_opts,
                 },
                 .bound_addr = fromIpAddress(bound.bound_ip),
-                .non_blocking = false,
+                .non_blocking = true,
                 .owns_wsa = true,
             };
         }
@@ -111,6 +125,7 @@ pub const TcpListener = struct {
     pub fn fromInheritedFd(fd: net.Socket.Handle, addr: core_io.Address) TcpListener {
         if (comptime is_windows) {
             core_io.poller.wsaEnsureInitialized() catch {};
+            _ = core_io.poller.setNonBlocking(fd);
         }
         const Opts = @TypeOf(@as(net.Server, undefined).options);
         const default_opts: Opts = if (Opts == void) {} else .{ .mode = .stream, .protocol = .tcp };
@@ -123,7 +138,7 @@ pub const TcpListener = struct {
                 .options = default_opts,
             },
             .bound_addr = addr,
-            .non_blocking = false,
+            .non_blocking = is_windows,
             .owns_wsa = false,
         };
     }
@@ -137,6 +152,10 @@ pub const TcpListener = struct {
     }
 
     pub fn setListenerBlocking(self: *TcpListener) bool {
+        if (comptime is_windows) {
+            self.non_blocking = false;
+            return core_io.poller.setNonBlocking(self.handle());
+        }
         if (core_io.poller.setBlocking(self.handle())) {
             self.non_blocking = false;
             return true;
@@ -149,7 +168,6 @@ pub const TcpListener = struct {
             const accepted = try core_io.poller.windowsAcceptTcpBlocking(
                 self.handle(),
                 io,
-                self.non_blocking,
             );
             return .{
                 .stream = .{
@@ -587,17 +605,91 @@ test "os_driver IPv4 and IPv6 loopback poller exchange, exclusive bind, and re-b
     };
 }
 
-test "os_driver listener rebinds the same saved port after close" {
+test "os_driver listener rebinds the same saved port after close and supports drain-restart opt-out" {
     const io = std.testing.io;
 
+    // 1. Default bindIp uses exclusive binding and rebinds the same port after client-initiated close.
     var first = try TcpListener.bindIp(io, .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, 8);
+    var first_open = true;
+    defer if (first_open) first.close(io);
     const saved_ip = first.boundIp();
     try std.testing.expect(saved_ip.ip4.port > 0);
+
+    var client1 = try TcpStream.connectIp(io, saved_ip);
+    var client1_open = true;
+    defer if (client1_open) client1.close(io);
+    var server1 = try first.accept(io);
+    var server1_open = true;
+    defer if (server1_open) server1.close(io);
+
+    try client1.writeAll(io, "rebind-check");
+    var rx: [32]u8 = undefined;
+    try readExactWithTimeout(&server1, io, rx[0.."rebind-check".len]);
+    try std.testing.expectEqualStrings("rebind-check", rx[0.."rebind-check".len]);
+
+    // Client initiates active close so TIME_WAIT is held by the client's ephemeral port.
+    client1.close(io);
+    client1_open = false;
+    server1.setTimeouts(1000, 1000);
+    try std.testing.expectEqual(@as(usize, 0), try server1.read(io, &rx));
+    server1.close(io);
+    server1_open = false;
     first.close(io);
+    first_open = false;
 
     var second = try TcpListener.bindIp(io, saved_ip, 8);
     defer second.close(io);
     try std.testing.expectEqual(saved_ip.ip4.port, second.boundIp().ip4.port);
+
+    // 2. With exclusive_address_use = false, fixed-port restart succeeds while an accepted
+    // connection from the closed listener is still open AND after the server closes it into TIME_WAIT.
+    var drain_first = try TcpListener.bindIpWithOptions(
+        io,
+        .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } },
+        8,
+        .{ .exclusive_address_use = false },
+    );
+    var drain_first_open = true;
+    defer if (drain_first_open) drain_first.close(io);
+    const drain_ip = drain_first.boundIp();
+
+    var drain_cli = try TcpStream.connectIp(io, drain_ip);
+    var drain_cli_open = true;
+    defer if (drain_cli_open) drain_cli.close(io);
+    var drain_srv = try drain_first.accept(io);
+    var drain_srv_open = true;
+    defer if (drain_srv_open) drain_srv.close(io);
+
+    // Close the first listener while drain_srv is still actively open.
+    drain_first.close(io);
+    drain_first_open = false;
+
+    var drain_second = try TcpListener.bindIpWithOptions(
+        io,
+        drain_ip,
+        8,
+        .{ .exclusive_address_use = false },
+    );
+    var drain_second_open = true;
+    defer if (drain_second_open) drain_second.close(io);
+    try std.testing.expectEqual(drain_ip.ip4.port, drain_second.boundIp().ip4.port);
+    drain_second.close(io);
+    drain_second_open = false;
+
+    // Now have the server initiate active close (entering TIME_WAIT on drain_ip) and rebind again.
+    drain_srv.close(io);
+    drain_srv_open = false;
+    drain_cli.close(io);
+    drain_cli_open = false;
+
+    var drain_third = try TcpListener.bindIpWithOptions(
+        io,
+        drain_ip,
+        8,
+        .{ .exclusive_address_use = false },
+    );
+    defer drain_third.close(io);
+    try std.testing.expectEqual(drain_ip.ip4.port, drain_third.boundIp().ip4.port);
 }
 
 test "os_driver live UDP loopback batched sendBatch and receiveOne" {
