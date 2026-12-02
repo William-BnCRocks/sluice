@@ -1251,6 +1251,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
                 if (!made_progress and self.ev_count < max_events) {
                     const before_ev = self.ev_count;
+                    var any_slot_progressed = false;
                     for (0..max_conns) |offset| {
                         if (self.ev_count >= max_events) break;
                         const idx: usize = (start + offset) % max_conns;
@@ -1262,12 +1263,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         }
                         slot.backpressure_paused = false;
                         const slot_before_ev = self.ev_count;
+                        const slot_before_req_len = slot.req_len;
                         self.stepSlot(idx, slot.last_activity_ns);
                         if (self.ev_count > slot_before_ev) {
                             self.rr_cursor = @intCast((idx + 1) % max_conns);
+                        } else if (slot.req_len != slot_before_req_len and slot.backpressure_paused) {
+                            any_slot_progressed = true;
                         }
                     }
-                    if (self.ev_count > before_ev) {
+                    if (self.ev_count > before_ev or any_slot_progressed) {
                         made_progress = true;
                     }
                 }
@@ -1883,7 +1887,6 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             var evicted: u32 = 0;
             const start: usize = self.rr_cursor;
             for (0..max_conns) |offset| {
-                if (self.ev_count >= max_events) break;
                 const idx: usize = (start + offset) % max_conns;
                 const slot = &self.slots[idx];
                 if (!slot.active) continue;
@@ -2536,7 +2539,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                                 .payload_too_large,
                             );
                             return;
-                        };
+                        }
                         if (dec.isDone()) {
                             if (res.consumed != encoded_body.len) {
                                 self.sendImmediateError(
@@ -3804,7 +3807,7 @@ test "StreamPump pollEvent does not invoke readPlain on idle non-paused slots" {
     }
 }
 
-test "HttpPump drains more than 16 batched WebSocket frames from a single burst without stalling" {
+test "HttpPump drains more than 16 batched WebSocket frames and 48 control frames from a single burst without stalling" {
     const Pump = HttpPump(4, 32);
     var pump = try Pump.init(std.testing.io, .{});
     defer pump.deinit();
@@ -3814,7 +3817,7 @@ test "HttpPump drains more than 16 batched WebSocket frames from a single burst 
 
     pump.slots[0].mode = .websocket;
 
-    // 20 masked 1-byte text frames (7 bytes each = 140 bytes total) delivered in one burst.
+    // 1. 20 masked 1-byte text frames (7 bytes each = 140 bytes total) delivered in one burst.
     const mask = [4]u8{ 0x12, 0x34, 0x56, 0x78 };
     var burst: [20 * 7]u8 = undefined;
     for (0..20) |i| {
@@ -3833,4 +3836,32 @@ test "HttpPump drains more than 16 batched WebSocket frames from a single burst 
     try std.testing.expect(pump.pollEvent() == null);
     try std.testing.expectEqual(@as(u32, 0), pump.slots[0].req_len);
     try std.testing.expect(!pump.slots[0].backpressure_paused);
+
+    // 2. 48 masked 1-byte ping frames followed by 1 masked text frame in one burst.
+    var ping_burst: [49 * 7]u8 = undefined;
+    for (0..48) |i| {
+        const ping_frame = [7]u8{ 0x89, 0x81, mask[0], mask[1], mask[2], mask[3], 'p' ^ mask[0] };
+        @memcpy(ping_burst[i * 7 .. (i + 1) * 7], &ping_frame);
+    }
+    const trailing_text = [7]u8{ 0x81, 0x81, mask[0], mask[1], mask[2], mask[3], 'Z' ^ mask[0] };
+    @memcpy(ping_burst[48 * 7 .. 49 * 7], &trailing_text);
+    _ = try pump.feedCiphertext(cid, &ping_burst, 300);
+
+    const text_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(text_ev == .ws_frame);
+    try std.testing.expectEqualStrings("Z", text_ev.ws_frame.slice());
+    try std.testing.expect(pump.pollEvent() == null);
+    try std.testing.expectEqual(@as(u32, 0), pump.slots[0].req_len);
+    try std.testing.expect(!pump.slots[0].backpressure_paused);
+
+    // 3. tick() evicts expired idle connections even when the 1-slot event ring is full.
+    var small_pump = try HttpPump(4, 1).init(std.testing.io, .{ .idle_timeout_ns = 1_000 });
+    defer small_pump.deinit();
+    _ = try small_pump.openConn(10); // fills 1-slot ring with .connected(sc1)
+    _ = try small_pump.openConn(20); // stages pending_connected on sc2
+    _ = small_pump.pollEvent(); // drains .connected(sc1), flushes .connected(sc2) into 1-slot ring
+    try std.testing.expectEqual(@as(u32, 1), small_pump.ev_count);
+    try std.testing.expectEqual(@as(u32, 2), small_pump.tick(5_000));
+    try std.testing.expectEqual(@as(u32, 0), small_pump.activeCount());
+    try std.testing.expectEqual(@as(u64, 0), small_pump.events_dropped);
 }
