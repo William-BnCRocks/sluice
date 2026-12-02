@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 pub const signature = [12]u8{ 0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A };
 pub const header_fixed_bytes: u32 = 16;
 pub const payload_bytes_max: u32 = 1024;
+pub const header_bytes_max: usize = header_fixed_bytes + payload_bytes_max;
 pub const inet4_header_bytes: usize = 28;
 pub const inet6_header_bytes: usize = 52;
 
