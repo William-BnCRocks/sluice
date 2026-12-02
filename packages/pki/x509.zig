@@ -139,21 +139,33 @@ pub fn issueLeaf(
     return .{ .pkey = pkey, .cert = cert };
 }
 
+fn computeX509NameSha256(name: *const c.X509_NAME) error{IssuerEncodeFailed}![32]u8 {
+    var digest: [32]u8 = undefined;
+    var md_len: c_uint = 0;
+    if (c.X509_NAME_digest(name, c.EVP_sha256(), &digest, &md_len) != 1 or md_len != 32) {
+        return error.IssuerEncodeFailed;
+    }
+    return digest;
+}
+
 /// Computes the SHA-256 digest over the DER-encoded issuer distinguished name (`X509_get_issuer_name`)
-/// of `cert`. Used to scope certificate serial revocations to a specific issuing CA.
+/// of a leaf/issued certificate `cert_raw`. Pass an issuing CA certificate to `computeSubjectSha256`
+/// to compute the matching issuer digest for `RevocationList.revokeForIssuer`.
 pub fn computeIssuerSha256(cert_raw: *anyopaque) error{ CryptoDisabled, IssuerEncodeFailed }![32]u8 {
     if (!build_options.enable_tls) return error.CryptoDisabled;
     const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
     const issuer_name = c.X509_get_issuer_name(cert) orelse return error.IssuerEncodeFailed;
-    var der_buf: [2048]u8 = undefined;
-    const len_i = c.i2d_X509_NAME(issuer_name, null);
-    if (len_i <= 0 or @as(usize, @intCast(len_i)) > der_buf.len) return error.IssuerEncodeFailed;
-    var ptr: [*c]u8 = &der_buf;
-    const written = c.i2d_X509_NAME(issuer_name, &ptr);
-    if (written != len_i) return error.IssuerEncodeFailed;
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(der_buf[0..@intCast(len_i)], &digest, .{});
-    return digest;
+    return computeX509NameSha256(issuer_name);
+}
+
+/// Computes the SHA-256 digest over the DER-encoded subject distinguished name (`X509_get_subject_name`)
+/// of an issuing CA certificate (root or intermediate) `ca_cert_raw`. The returned digest matches
+/// `computeIssuerSha256(leaf)` for every leaf certificate issued by that CA.
+pub fn computeSubjectSha256(ca_cert_raw: *anyopaque) error{ CryptoDisabled, IssuerEncodeFailed }![32]u8 {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const cert: *c.X509 = @ptrCast(@alignCast(ca_cert_raw));
+    const subject_name = c.X509_get_subject_name(cert) orelse return error.IssuerEncodeFailed;
+    return computeX509NameSha256(subject_name);
 }
 
 /// Computes the SHA-256 digest over the full DER-encoded X.509 certificate.
@@ -663,4 +675,27 @@ test "computeIssuerSha256 distinguishes leaves issued by different CAs even when
 
     try std.testing.expectEqualSlices(u8, &iss_a1, &iss_a2);
     try std.testing.expect(!std.mem.eql(u8, &iss_a1, &iss_b1));
+}
+
+test "computeSubjectSha256 on root and intermediate CAs matches computeIssuerSha256 on issued leaves" {
+    if (!build_options.enable_tls) return;
+    var root_ca = try generateCa("root-ca-1", null, 1, 3600);
+    defer root_ca.deinit();
+    var inter_ca = try generateCa("inter-ca-1", &root_ca, 2, 3600);
+    defer inter_ca.deinit();
+    var leaf_from_root = try issueLeaf(&root_ca, "leaf-r", "DNS:leaf-r.local", .server_auth, 10, 3600);
+    defer leaf_from_root.deinit();
+    var leaf_from_inter = try issueLeaf(&inter_ca, "leaf-i", "DNS:leaf-i.local", .server_auth, 10, 3600);
+    defer leaf_from_inter.deinit();
+
+    const root_subj = try computeSubjectSha256(root_ca.cert);
+    const inter_subj = try computeSubjectSha256(inter_ca.cert);
+    const leaf_r_iss = try computeIssuerSha256(leaf_from_root.cert);
+    const leaf_i_iss = try computeIssuerSha256(leaf_from_inter.cert);
+
+    try std.testing.expectEqual(root_subj, leaf_r_iss);
+    try std.testing.expectEqual(inter_subj, leaf_i_iss);
+    try std.testing.expect(!std.mem.eql(u8, &root_subj, &inter_subj));
+    // Intermediate CA's issuer is the root CA, NOT the intermediate itself.
+    try std.testing.expectEqual(root_subj, try computeIssuerSha256(inter_ca.cert));
 }

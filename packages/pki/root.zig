@@ -13,6 +13,7 @@ pub const SignedClientIdentity = struct {
 };
 
 fn computeIdentityDigest(
+    issuer_sha256: [32]u8,
     subject_cn: []const u8,
     san_uri: []const u8,
     serial: u64,
@@ -21,6 +22,7 @@ fn computeIdentityDigest(
     var digest: [32]u8 = undefined;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("sluice.local_ca.v1\x00");
+    hasher.update(&issuer_sha256);
 
     var len_buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &len_buf, @intCast(subject_cn.len), .little);
@@ -70,7 +72,7 @@ pub const LocalCa = struct {
         const serial = self.next_serial;
         const next_serial = std.math.add(u64, serial, 1) catch return error.SerialExhausted;
 
-        const digest = computeIdentityDigest(subject_cn, san_uri, serial, not_after_epoch);
+        const digest = computeIdentityDigest(self.key_pair.public_key.bytes, subject_cn, san_uri, serial, not_after_epoch);
         const sig = try self.key_pair.sign(&digest, null);
         self.next_serial = next_serial;
         return .{
@@ -95,12 +97,12 @@ pub const LocalCa = struct {
         if (id.peer.serial_len != 0 or !std.mem.allEqual(u8, &id.peer.serial_bytes, 0)) {
             return error.InvalidSignature;
         }
-        if (id.peer.issuer_sha256) |iss| {
-            if (!std.crypto.timing_safe.eql([32]u8, iss, self.key_pair.public_key.bytes)) {
-                return error.InvalidSignature;
-            }
+        const iss = id.peer.issuer_sha256 orelse return error.InvalidSignature;
+        if (!std.crypto.timing_safe.eql([32]u8, iss, self.key_pair.public_key.bytes)) {
+            return error.InvalidSignature;
         }
         const expected = computeIdentityDigest(
+            self.key_pair.public_key.bytes,
             id.peer.subject_cn,
             id.peer.san_uri,
             id.peer.serial,
@@ -113,7 +115,7 @@ pub const LocalCa = struct {
 
         if (id.peer.isExpired(now_epoch)) return error.Expired;
         if (revocations) |rev| {
-            if (rev.isPeerRevoked(&id.peer)) return error.Revoked;
+            if (rev.isRevokedForIssuer(self.key_pair.public_key.bytes, id.peer.serial)) return error.Revoked;
         }
     }
 };
@@ -187,6 +189,33 @@ test "LocalCa verification binds signature to subject, SAN, serial, expiry, and 
     try std.testing.expectError(error.InvalidArgument, ca.issueClientIdentity("x", "", 1000, 60));
     try std.testing.expectError(error.InvalidArgument, ca.issueClientIdentity("x", "spiffe://x", 1000, 0));
     try std.testing.expectError(error.InvalidArgument, ca.issueClientIdentity("x", "spiffe://x", 1000, -10));
+}
+
+test "LocalCa enforces issuer-scoped revocations and rejects null or tampered issuer_sha256" {
+    const seed_a: [Ed25519.KeyPair.seed_length]u8 = @splat(0x31);
+    const seed_b: [Ed25519.KeyPair.seed_length]u8 = @splat(0x42);
+    var ca_a = try LocalCa.initDeterministic(seed_a);
+    var ca_b = try LocalCa.initDeterministic(seed_b);
+
+    const id_a = try ca_a.issueClientIdentity("svc-a", "spiffe://a/svc", 1000, 3600);
+    const id_b = try ca_b.issueClientIdentity("svc-b", "spiffe://b/svc", 1000, 3600);
+    try std.testing.expectEqual(id_a.peer.serial, id_b.peer.serial);
+
+    var rev = tls.RevocationList{};
+    try rev.revokeForIssuer(ca_a.key_pair.public_key.bytes, id_a.peer.serial);
+
+    // CA A's serial is revoked; CA B's identical serial remains valid.
+    try std.testing.expectError(error.Revoked, ca_a.verifyClientIdentity(&id_a, 1500, &rev));
+    try ca_b.verifyClientIdentity(&id_b, 1500, &rev);
+
+    // Clearing or mutating issuer_sha256 must fail with InvalidSignature (cannot bypass revocation).
+    var nulled = id_a;
+    nulled.peer.issuer_sha256 = null;
+    try std.testing.expectError(error.InvalidSignature, ca_a.verifyClientIdentity(&nulled, 1500, &rev));
+
+    var mutated = id_a;
+    mutated.peer.issuer_sha256.?[0] ^= 0xFF;
+    try std.testing.expectError(error.InvalidSignature, ca_a.verifyClientIdentity(&mutated, 1500, &rev));
 }
 
 test {

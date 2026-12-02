@@ -111,7 +111,8 @@ pub const RevocationList = struct {
 
     fn entryMatchesIssuer(self: *const RevocationList, idx: usize, issuer_sha256: ?[32]u8) bool {
         if (!self.has_issuer[idx]) return true;
-        const actual = issuer_sha256 orelse return false;
+        // Fail closed when a caller omits issuer_sha256 against an issuer-scoped revocation.
+        const actual = issuer_sha256 orelse return true;
         return std.crypto.timing_safe.eql([32]u8, self.issuer_sha256s[idx], actual);
     }
 
@@ -138,6 +139,38 @@ pub const RevocationList = struct {
     ) error{ InvalidSerial, RevocationListFull }!void {
         const norm = try normalizeSerialBytes(raw_serial);
         if (self.hasExactEntry(norm, issuer_sha256)) return;
+        if (issuer_sha256 == null) {
+            const maybe_u64: ?u64 = if (norm.len <= 8) blk: {
+                var v: u64 = 0;
+                for (norm) |b| v = (v << 8) | b;
+                break :blk v;
+            } else null;
+            var upgraded = false;
+            var i: usize = 0;
+            while (i < self.count) {
+                if (self.entryMatchesSerial(i, norm, maybe_u64)) {
+                    if (!upgraded) {
+                        self.has_issuer[i] = false;
+                        @memset(&self.issuer_sha256s[i], 0);
+                        upgraded = true;
+                        i += 1;
+                    } else {
+                        const last: usize = self.count - 1;
+                        if (i != last) {
+                            self.serials[i] = self.serials[last];
+                            self.serial_bytes[i] = self.serial_bytes[last];
+                            self.serial_lens[i] = self.serial_lens[last];
+                            self.issuer_sha256s[i] = self.issuer_sha256s[last];
+                            self.has_issuer[i] = self.has_issuer[last];
+                        }
+                        self.count -= 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if (upgraded) return;
+        }
         if (self.count >= revocations_max) return error.RevocationListFull;
         const idx = self.count;
         @memset(&self.serial_bytes[idx], 0);
@@ -372,7 +405,8 @@ test "RevocationList scopes revocations by issuer_sha256 across multi-CA trust s
     try rev.revokeBytesForIssuer(ca_a, &shared_serial);
     try std.testing.expect(rev.isRevokedBytesForIssuer(ca_a, &shared_serial));
     try std.testing.expect(!rev.isRevokedBytesForIssuer(ca_b, &shared_serial));
-    try std.testing.expect(!rev.isRevokedBytes(&shared_serial));
+    // Omitting issuer_sha256 fails closed against issuer-scoped revocations.
+    try std.testing.expect(rev.isRevokedBytes(&shared_serial));
 
     const peer_a = PeerCert{
         .subject_cn = "svc-a",
@@ -400,4 +434,33 @@ test "RevocationList scopes revocations by issuer_sha256 across multi-CA trust s
     peer_b_9001.serial = 9001;
     peer_b_9001.serial_len = 0;
     try std.testing.expect(rev.isPeerRevoked(&peer_b_9001));
+}
+
+test "RevocationList fails closed on null PeerCert issuer_sha256 and upgrades scoped entries to wildcard when full" {
+    var rev = RevocationList{};
+    const ca_a: [32]u8 = @splat(0x1A);
+    const ca_b: [32]u8 = @splat(0x2B);
+
+    try rev.revokeForIssuer(ca_a, 42);
+    const default_peer = PeerCert{
+        .subject_cn = "svc",
+        .san_uri = "spiffe://svc",
+        .serial = 42,
+        .sha256 = @splat(0x33),
+        .not_after_epoch = 2_000_000_000,
+    };
+    try std.testing.expect(rev.isPeerRevoked(&default_peer));
+    try std.testing.expect(rev.isRevoked(42));
+    try std.testing.expect(!rev.isRevokedForIssuer(ca_b, 42));
+
+    // Fill all revocations_max slots with issuer-scoped entries, then broaden serial 42 to wildcard in place.
+    var serial: u64 = 1000;
+    while (rev.count < revocations_max) : (serial += 1) {
+        try rev.revokeForIssuer(ca_a, serial);
+    }
+    try std.testing.expectEqual(revocations_max, rev.count);
+    try rev.revoke(42);
+    try std.testing.expectEqual(revocations_max, rev.count);
+    try std.testing.expect(rev.isRevokedForIssuer(ca_a, 42));
+    try std.testing.expect(rev.isRevokedForIssuer(ca_b, 42));
 }
