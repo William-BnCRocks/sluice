@@ -8,10 +8,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 
 const is_windows = builtin.os.tag == .windows;
-const has_bsd_sockaddr_len = switch (builtin.os.tag) {
-    .macos, .ios, .tvos, .watchos, .visionos, .freebsd, .netbsd, .openbsd, .dragonfly => true,
-    else => false,
-};
+const has_bsd_sockaddr_len = !is_windows and @hasField(std.posix.sockaddr, "len");
 
 pub const SocketHandle = std.Io.net.Socket.Handle;
 
@@ -48,7 +45,13 @@ const win_wsaeconnrefused: i32 = 10061;
 const win_wsaehostunreach: i32 = 10065;
 const win_sol_socket: i32 = 0xffff;
 const win_so_reuseaddr: i32 = 0x0004;
+const win_so_linger: i32 = 0x0080;
 const win_so_exclusiveaddruse: i32 = ~@as(i32, 0x0004);
+
+const WsaLinger = extern struct {
+    l_onoff: u16,
+    l_linger: u16,
+};
 const native_endian = builtin.cpu.arch.endian();
 const native_af_inet: u16 = if (is_windows) @intCast(win_af_inet) else @intCast(std.posix.AF.INET);
 const native_af_inet6: u16 = if (is_windows) @intCast(win_af_inet6) else @intCast(std.posix.AF.INET6);
@@ -245,9 +248,10 @@ pub fn setNonBlocking(sock: SocketHandle) bool {
 pub fn setBlocking(sock: SocketHandle) bool {
     if (!isValid(sock)) return false;
     if (comptime is_windows) {
-        wsaEnsureInitialized() catch return false;
-        var mode: u32 = 0;
-        return ws2.ioctlsocket(sock, win_fionbio, &mode) == 0;
+        // Owned Windows sockets remain permanently non-blocking (`FIONBIO = 1`) so
+        // `WSAPoll`-backed accept/read/write wrappers stay cancellable even after
+        // callers such as `serveHttp1Listener` or `serveTlsListener` exit.
+        return setNonBlocking(sock);
     }
     const flags_rc = std.posix.system.fcntl(sock, std.posix.F.GETFL, @as(usize, 0));
     if (std.posix.errno(flags_rc) != .SUCCESS) return false;
@@ -461,6 +465,8 @@ pub fn windowsAcceptTcpBlocking(
 
     try wsaAcquire();
     errdefer wsaRelease();
+
+    if (!setNonBlocking(listen_sock)) return error.AcceptFailed;
 
     while (true) {
         try io.checkCancel();
@@ -896,7 +902,12 @@ pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutc
 pub fn closeSocket(sock: SocketHandle) void {
     if (!isValid(sock)) return;
     if (comptime is_windows) {
-        _ = ws2.closesocket(sock);
+        if (ws2.closesocket(sock) != 0 and ws2.WSAGetLastError() == win_wsaewouldblock) {
+            const no_linger = WsaLinger{ .l_onoff = 0, .l_linger = 0 };
+            const linger_bytes = std.mem.toBytes(no_linger);
+            _ = ws2.setsockopt(sock, win_sol_socket, win_so_linger, &linger_bytes, @intCast(linger_bytes.len));
+            _ = ws2.closesocket(sock);
+        }
     } else {
         _ = std.posix.system.close(sock);
     }

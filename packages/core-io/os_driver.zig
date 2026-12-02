@@ -153,8 +153,11 @@ pub const TcpListener = struct {
 
     pub fn setListenerBlocking(self: *TcpListener) bool {
         if (comptime is_windows) {
-            self.non_blocking = false;
-            return core_io.poller.setNonBlocking(self.handle());
+            if (core_io.poller.setNonBlocking(self.handle())) {
+                self.non_blocking = true;
+                return true;
+            }
+            return false;
         }
         if (core_io.poller.setBlocking(self.handle())) {
             self.non_blocking = false;
