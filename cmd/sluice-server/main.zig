@@ -1075,15 +1075,8 @@ fn openSecureKeyDir(io: std.Io, dir_path: []const u8) !std.Io.Dir {
     else
         .fromMode(0o700);
     _ = try cwd.createDirPathStatus(io, dir_path, dir_perms);
-    // Linux needs a directory file descriptor that supports fchmod.
-    var dir = try cwd.openDir(io, dir_path, .{ .iterate = true });
-    if (comptime builtin.os.tag != .windows) {
-        dir.setPermissions(io, dir_perms) catch |err| {
-            dir.close(io);
-            return err;
-        };
-    }
-    return dir;
+    // Creation sets a private mode. Existing operator mounts keep their permissions.
+    return cwd.openDir(io, dir_path, .{});
 }
 
 fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {

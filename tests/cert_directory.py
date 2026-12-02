@@ -15,13 +15,13 @@ import time
 
 
 def snapshot(directory):
-    result = {}
+    result = {".": ("dir", stat.S_IMODE(directory.stat().st_mode))}
     for entry in directory.rglob("*"):
         name = str(entry.relative_to(directory))
         if entry.is_symlink():
             result[name] = ("link", os.readlink(entry))
         elif entry.is_file():
-            result[name] = ("file", sha256(entry.read_bytes()).digest())
+            result[name] = ("file", stat.S_IMODE(entry.stat().st_mode), sha256(entry.read_bytes()).digest())
         else:
             result[name] = ("dir", stat.S_IMODE(entry.stat().st_mode))
     return result
@@ -91,8 +91,12 @@ def run(binary):
         legacy.mkdir()
         for name in ("fullchain.pem", "privkey.pem"):
             (legacy / name).write_bytes((generations[0] / name).read_bytes())
-        (legacy / "privkey.pem").chmod(0o600)
-        assert serve_once(command("legacy", legacy)) == first
+        legacy.chmod(0o750)
+        for mode in (0o400, 0o640):
+            (legacy / "privkey.pem").chmod(mode)
+            before = snapshot(legacy)
+            assert serve_once(command(f"legacy-{mode:o}", legacy)) == first
+            assert snapshot(legacy) == before
         assert set(p.name for p in legacy.iterdir()) == {"fullchain.pem", "privkey.pem"}
 
         def must_preserve(case):
@@ -101,6 +105,39 @@ def run(binary):
             result = subprocess.run(cmd, capture_output=True, timeout=6)
             assert result.returncode != 0, case.name
             assert snapshot(case) == before, case.name
+
+        (legacy / "privkey.pem").chmod(0o644)
+        must_preserve(legacy)
+
+        for files in ((), ("fullchain.pem",), ("fullchain.pem", "privkey.pem")):
+            interrupted = base / f"interrupted-{len(files)}"
+            interrupted.mkdir(mode=0o700)
+            (interrupted / ".save.lock").write_bytes(b"sluice: first certificate publication pending\n")
+            orphan = interrupted / "gen-0000000000000001"
+            orphan.mkdir(mode=0o700)
+            for name in files:
+                (orphan / name).write_bytes((generations[0] / name).read_bytes())
+                (orphan / name).chmod(0o600)
+            before = snapshot(orphan)
+            recovered = serve_once(command(interrupted.name, interrupted))
+            assert (interrupted / "current").readlink().name == "gen-0000000000000002"
+            assert snapshot(orphan) == before
+            assert (interrupted / ".save.lock").read_bytes() == b""
+            assert serve_once(command(interrupted.name + "-restart", interrupted)) == recovered
+
+        committed = base / "interrupted-after-publication"
+        published = serve_once(command("before-journal-clear", committed))
+        (committed / ".save.lock").write_bytes(b"sluice: first certificate publication pending\n")
+        assert serve_once(command("finish-journal-clear", committed)) == published
+        assert (committed / ".save.lock").read_bytes() == b""
+        (committed / "current").unlink()
+        must_preserve(committed)
+
+        unmarked = base / "unmarked-generation"
+        unmarked.mkdir()
+        (unmarked / ".save.lock").touch()
+        (unmarked / "gen-0000000000000001").mkdir()
+        must_preserve(unmarked)
 
         for name in ("fullchain.pem", "privkey.pem", "operator-note"):
             case = base / ("partial-" + name)

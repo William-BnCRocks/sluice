@@ -15,6 +15,7 @@ const current_tmp_prefix = "current.tmp-";
 const current_marker_name = "current.gen";
 const current_marker_tmp_prefix = "current.gen.tmp-";
 const save_lock_name = ".save.lock";
+const bootstrap_intent = "sluice: first certificate publication pending\n";
 const gen_prefix = "gen-";
 const gen_name_len: usize = gen_prefix.len + 16;
 
@@ -191,15 +192,17 @@ fn readActiveGenName(io: Io, dir: Dir, out: *[64]u8) !?[]const u8 {
     }
 }
 
-fn scanMaxExistingGenSeq(io: Io, dir: Dir) u64 {
+fn scanMaxExistingGenSeq(io: Io, dir: Dir, publication: Publication) u64 {
     var iter_dir = dir.openDir(io, ".", .{ .iterate = true }) catch return 0;
     defer iter_dir.close(io);
     var it = iter_dir.iterateAssumeFirstIteration();
     var max_seq: u64 = 0;
     while (it.next(io) catch null) |entry| {
-        if (parseGenSeq(entry.name)) |seq| {
-            if (seq > max_seq) max_seq = seq;
-        }
+        const name = if (publication == .bootstrap and std.mem.startsWith(u8, entry.name, current_marker_tmp_prefix))
+            entry.name[current_marker_tmp_prefix.len..]
+        else
+            entry.name;
+        if (parseGenSeq(name)) |seq| max_seq = @max(max_seq, seq);
     }
     return max_seq;
 }
@@ -312,13 +315,27 @@ const SaveLock = struct {
     fn acquire(io: Io, dir: Dir) !SaveLock {
         lockInProcessSave();
         errdefer unlockInProcessSave();
-        var file = try dir.createFile(io, save_lock_name, .{ .truncate = false, .permissions = .default_file });
+        var file = try dir.createFile(io, save_lock_name, .{ .read = true, .truncate = false, .permissions = .default_file });
         errdefer file.close(io);
         file.lock(io, .exclusive) catch |err| switch (err) {
             error.FileLocksUnsupported => return .{ .file = file, .locked = false },
             else => return err,
         };
         return .{ .file = file, .locked = true };
+    }
+
+    fn bootstrapPending(self: SaveLock, io: Io) !bool {
+        var buf: [bootstrap_intent.len + 1]u8 = undefined;
+        const len = try self.file.readPositionalAll(io, &buf, 0);
+        if (len == bootstrap_intent.len and std.mem.eql(u8, buf[0..len], bootstrap_intent)) return true;
+        // An interrupted journal write precedes any generation-directory write.
+        if (!std.mem.startsWith(u8, bootstrap_intent, buf[0..len])) return error.InvalidPath;
+        return false;
+    }
+
+    fn finishBootstrap(self: SaveLock, io: Io) !void {
+        try self.file.setLength(io, 0);
+        try self.file.sync(io);
     }
 
     fn release(self: SaveLock, io: Io) void {
@@ -328,7 +345,37 @@ const SaveLock = struct {
     }
 };
 
-const DirectoryContents = struct { data: bool = false, save_lock: bool = false };
+const DirectoryContents = struct {
+    data: bool = false,
+    generation: bool = false,
+    save_lock: bool = false,
+
+    fn canBootstrap(self: DirectoryContents, pending: bool) bool {
+        return !self.data and (!self.generation or pending);
+    }
+
+    fn record(self: *DirectoryContents, io: Io, dir: Dir, name: []const u8, reported: Io.File.Kind) !void {
+        const lock = std.mem.eql(u8, name, save_lock_name);
+        const gen = parseGenSeq(name) != null;
+        const marker = builtin.os.tag == .windows and std.mem.startsWith(u8, name, current_marker_tmp_prefix) and
+            parseGenSeq(name[current_marker_tmp_prefix.len..]) != null;
+        if (lock or gen or marker) {
+            const kind = if (reported == .unknown)
+                (try dir.statFile(io, name, .{ .follow_symlinks = false })).kind
+            else
+                reported;
+            if (lock and kind == .file) {
+                self.save_lock = true;
+                return;
+            }
+            if ((gen and kind == .directory) or (marker and kind == .file)) {
+                self.generation = true;
+                return;
+            }
+        }
+        self.data = true;
+    }
+};
 
 fn directoryContents(io: Io, dir: Dir) !DirectoryContents {
     var reader = try dir.openDir(io, ".", .{ .iterate = true });
@@ -336,13 +383,26 @@ fn directoryContents(io: Io, dir: Dir) !DirectoryContents {
     var iter = reader.iterateAssumeFirstIteration();
     var result: DirectoryContents = .{};
     while (try iter.next(io)) |entry| {
-        if (entry.kind == .file and std.mem.eql(u8, entry.name, save_lock_name))
-            result.save_lock = true
-        else
-            result.data = true;
+        try result.record(io, reader, entry.name, entry.kind);
         if (result.data and result.save_lock) break;
     }
     return result;
+}
+
+// Ordinary loads need no writable descriptor. Only an unfinished publication
+// with a live generation pointer needs to take the writer lock to clear intent.
+fn publishedBootstrapPending(io: Io, dir: Dir) !bool {
+    const st = dir.statFile(io, save_lock_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    if (st.kind != .file or st.size != bootstrap_intent.len) return false;
+    var name: [64]u8 = undefined;
+    if (try readActiveGenName(io, dir, &name) == null) return false;
+    var file = try dir.openFile(io, save_lock_name, .{ .follow_symlinks = false, .lock = .shared });
+    defer file.close(io);
+    var buf: [bootstrap_intent.len]u8 = undefined;
+    return try file.readPositionalAll(io, &buf, 0) == buf.len and std.mem.eql(u8, &buf, bootstrap_intent);
 }
 
 /// Returns true when an existing pair was loaded. Bootstrap is serialized with
@@ -354,30 +414,52 @@ pub fn loadOrCreateCertPair(
     key: *[pem_bytes_max]u8,
     comptime generate: fn (*[pem_bytes_max]u8, *[pem_bytes_max]u8) anyerror!LoadedCertPair,
 ) !bool {
-    if (loadCertPair(io, dir, cert, key)) |_| return true else |err| switch (err) {
+    if (loadCertPair(io, dir, cert, key)) |_| {
+        if (!try publishedBootstrapPending(io, dir)) return true;
+    } else |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     }
     // Leave an operator's partial directory untouched, including its entries.
     const initial = try directoryContents(io, dir);
-    if (initial.data and !initial.save_lock) return error.FileNotFound;
+    if ((initial.data or initial.generation) and !initial.save_lock) return error.FileNotFound;
     const guard = try SaveLock.acquire(io, dir);
     defer guard.release(io);
     // A concurrent publisher may have completed between the first read and lock.
-    if (loadCertPair(io, dir, cert, key)) |_| return true else |err| switch (err) {
+    if (loadCertPair(io, dir, cert, key)) |_| {
+        const pending = guard.bootstrapPending(io) catch |err| switch (err) {
+            error.InvalidPath => false, // Leave an unrelated lock file alone.
+            else => return err,
+        };
+        var name: [64]u8 = undefined;
+        if (pending and (try readActiveGenName(io, dir, &name)) != null) {
+            if (!guard.locked) return error.FileLocksUnsupported;
+            try syncDir(io, dir);
+            try guard.finishBootstrap(io);
+        }
+        return true;
+    } else |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     }
-    if ((try directoryContents(io, dir)).data) return error.FileNotFound;
     if (!guard.locked) return error.FileLocksUnsupported;
+    const pending = try guard.bootstrapPending(io);
+    if (!(try directoryContents(io, dir)).canBootstrap(pending)) return error.FileNotFound;
     const pair = try generate(cert, key);
     if (pair.cert_len > cert.len or pair.key_len > key.len) return error.PayloadTooLarge;
     // An operator may have provisioned legacy files while the key was generated.
-    if ((try directoryContents(io, dir)).data) {
+    if (!(try directoryContents(io, dir)).canBootstrap(pending)) {
         _ = try loadCertPair(io, dir, cert, key);
         return true;
     }
+    // Persist intent before the first generation appears. Following a crash we
+    // allocate a fresh sequence, leaving unfinished files intact. An unmarked
+    // operator generation is never mistaken for one of our unfinished writes.
+    if (!pending) try guard.file.writePositionalAll(io, bootstrap_intent, 0);
+    try guard.file.sync(io);
+    try syncDir(io, dir);
     try publishGeneration(io, dir, cert[0..pair.cert_len], key[0..pair.key_len], .bootstrap);
+    try guard.finishBootstrap(io);
     return false;
 }
 
@@ -402,7 +484,7 @@ fn publishGeneration(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8
     };
 
     const prev_seq: u64 = if (prev_gen) |name| (parseGenSeq(name) orelse 0) else 0;
-    const scanned_max = scanMaxExistingGenSeq(io, dir);
+    const scanned_max = scanMaxExistingGenSeq(io, dir, publication);
     const base_seq: u64 = @max(prev_seq, scanned_max);
 
     const gen_dir_perms: Dir.Permissions = if (comptime builtin.os.tag == .windows)
@@ -509,9 +591,9 @@ fn loadCertPairFromDir(
     const st = try key_file.stat(io);
     if (st.kind != .file) return error.InvalidKeyFile;
     if (comptime builtin.os.tag != .windows) {
-        if ((st.permissions.toMode() & 0o777) != 0o600) {
-            try key_file.setPermissions(io, .fromMode(0o600));
-        }
+        // Owner-managed keys may be read-only or readable by a service group.
+        // Reject executable keys, group writes and all access by other users.
+        if (st.permissions.toMode() & 0o137 != 0) return error.UnsafePrivateKeyPermissions;
     }
     const key_len = try readOpenFileAll(io, key_file, out_key);
     return .{ .cert_len = cert_len, .key_len = key_len };
@@ -519,8 +601,8 @@ fn loadCertPairFromDir(
 
 /// Loads `fullchain.pem` and `privkey.pem` from the active generation directory
 /// (falling back to legacy root files only when no generation pointer exists)
-/// into caller-owned fixed buffers, enforcing owner-only (`0600`) permissions
-/// on `privkey.pem` on POSIX targets and returning `error.BufferTooSmall` if
+/// into caller-owned fixed buffers. POSIX keys may grant read access to their
+/// group and must exclude other users. Returns `error.BufferTooSmall` if
 /// either output buffer is smaller than the stored PEM payload.
 pub fn loadCertPair(
     io: Io,
@@ -642,6 +724,36 @@ test "M12 atomic PEM save, reload, overwrite, and secureZero wipe" {
         try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
     }
     std.crypto.secureZero(u8, key_buf[0..loaded2.key_len]);
+}
+
+test "bootstrap recognizes the lock when directory entries report an unknown kind" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const lock = try tmp.dir.createFile(io, save_lock_name, .{ .exclusive = true });
+    lock.close(io);
+    var contents: DirectoryContents = .{};
+    try contents.record(io, tmp.dir, save_lock_name, .unknown);
+    try std.testing.expect(contents.save_lock and !contents.data);
+    if (comptime builtin.os.tag != .windows) {
+        try tmp.dir.rename(save_lock_name, tmp.dir, "regular-file", io);
+        try tmp.dir.symLink(io, "regular-file", save_lock_name, .{});
+        contents = .{};
+        try contents.record(io, tmp.dir, save_lock_name, .unknown);
+        try std.testing.expect(contents.data and !contents.save_lock);
+    }
+}
+
+test "interrupted marker publication reserves its sequence even without its generation" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = current_marker_tmp_prefix ++ "gen-0000000000000001";
+    try writeFileAtomic(io, tmp.dir, name, "gen-0000000000000001");
+    try std.testing.expectEqual(@as(u64, 1), scanMaxExistingGenSeq(io, tmp.dir, .bootstrap));
+    try publishGeneration(io, tmp.dir, "cert", "key", .bootstrap);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("gen-0000000000000002", (try readActiveGenName(io, tmp.dir, &buf)).?);
 }
 
 test "first publication preserves an existing generation pointer" {
