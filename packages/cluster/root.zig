@@ -144,7 +144,7 @@ pub const RevocationSync = struct {
 
         var added: u32 = 0;
         for (delta.serials) |serial| {
-            if (!target.isRevoked(serial)) {
+            if (!target.isRevokedWildcard(serial)) {
                 try target.revoke(serial);
                 added += 1;
             }
@@ -205,4 +205,14 @@ test "RevocationSync applies monotonic mTLS revocation deltas idempotently" {
     const added2 = try sync.applyDelta(.{ .version = 2, .serials = &.{ 202, 303 } }, &list);
     try std.testing.expectEqual(@as(u32, 1), added2);
     try std.testing.expect(list.isRevoked(303));
+
+    // An issuer-scoped entry for serial 404 is upgraded to a cluster-wide wildcard revocation.
+    const ca_a: [32]u8 = @splat(0xAA);
+    const ca_b: [32]u8 = @splat(0xBB);
+    try list.revokeForIssuer(ca_a, 404);
+    try std.testing.expect(!list.isRevokedForIssuer(ca_b, 404));
+    const added3 = try sync.applyDelta(.{ .version = 3, .serials = &.{404} }, &list);
+    try std.testing.expectEqual(@as(u32, 1), added3);
+    try std.testing.expect(list.isRevokedForIssuer(ca_b, 404));
+    try std.testing.expect(list.isRevokedWildcard(404));
 }

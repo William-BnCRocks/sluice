@@ -56,6 +56,12 @@ jobs:
       - name: Verify managed route preview, publication, and control access
         run: python3 tests/managed_routes.py zig-out/bin/sluice-server --http2 --http3
 
+      - name: Exercise two-origin proxy scheduling on loopback
+        run: |
+          python3 -m venv "$RUNNER_TEMP/queue-tests"
+          "$RUNNER_TEMP/queue-tests/bin/pip" install h2==4.3.0
+          "$RUNNER_TEMP/queue-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --rounds 3 --http2
+
       - name: Verify downstream consumer package build
         run: |
           cd examples/hello-server

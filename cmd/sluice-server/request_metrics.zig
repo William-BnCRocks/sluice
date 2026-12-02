@@ -114,6 +114,14 @@ const Slot = struct {
 };
 pub const Route = union(enum) { local: Local, proxy: u16 };
 
+/// Owned by the dispatcher until submission succeeds, then by the queued job.
+pub const Admission = struct {
+    started: std.Io.Timestamp,
+    epoch_ns: i64,
+    route: Route = .{ .local = .rejected },
+    parent: ?telemetry.TraceContext = null,
+};
+
 pub const Registry = struct {
     // One full cutover can retain both sets. Pinned retired slots survive further
     // cutovers. Current CLI admission is serial on TCP; the extra slots also
