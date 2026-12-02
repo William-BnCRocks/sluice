@@ -513,7 +513,7 @@ fn exchange(
         .headers = .{
             .content_type = .{ .override = "application/json" },
             .user_agent = .{ .override = "sluice-otlp-exporter" },
-            .accept_encoding = .omit,
+            .accept_encoding = .{ .override = "identity" },
         },
     }) catch |err| {
         conn.closing = true;
@@ -521,12 +521,17 @@ fn exchange(
         return err;
     };
     defer req.deinit();
+    // Classify the final status even if the collector ignored Accept-Encoding.
+    // The response body stays opaque unless its encoding is identity.
+    req.accept_encoding = @splat(true);
     try req.sendBodyComplete(body);
 
-    var response = try req.receiveHead(&.{});
+    var response = while (true) {
+        const head = try req.receiveHead(&.{});
+        if (head.head.status == .switching_protocols) return .unconfirmed;
+        if (head.head.status.class() != .informational) break head;
+    };
     const status: u16 = @backingInt(response.head.status);
-    // Only 100 Continue is skipped by the client; other interim replies are not handled.
-    if (status < 200) return error.UnexpectedInterimResponse;
     if (status >= 300) {
         var retry_after_ms: u64 = 0;
         var it = response.head.iterateHeaders();
@@ -777,6 +782,9 @@ test "export responses report accepted, rejected and warned spans" {
 const Collector = struct {
     const Mode = enum(u8) {
         ok,
+        early_hints,
+        encoded_success,
+        encoded_failure,
         /// Chunked partial success written in pieces.
         partial,
         warning,
@@ -856,6 +864,9 @@ const Collector = struct {
         const out = &w.interface;
         switch (mode) {
             .unavailable => unreachable,
+            .early_hints => try out.writeAll("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"),
+            .encoded_success => try out.writeAll("HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nContent-Length: 1\r\n\r\nx"),
+            .encoded_failure => try out.writeAll("HTTP/1.1 400 Bad Request\r\nContent-Encoding: zstd\r\nContent-Length: 0\r\n\r\n"),
             .ok => try out.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"),
             .partial => for ([_][]const u8{
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -965,6 +976,7 @@ test "worker accounts complete, partial, warned and invalid collector replies" {
         const req = collector.last[0..collector.last_len];
         try std.testing.expect(std.mem.startsWith(u8, req, "POST /v1/traces HTTP/1.1\r\n"));
         try std.testing.expect(std.ascii.findIgnoreCase(req, "\r\ncontent-type: application/json\r\n") != null);
+        try std.testing.expect(std.ascii.findIgnoreCase(req, "\r\naccept-encoding: identity\r\n") != null);
         const body = req[std.mem.indexOf(u8, req, "\r\n\r\n").? + 4 ..];
         const Span = struct { traceId: []const u8, spanId: []const u8, parentSpanId: ?[]const u8 = null, name: []const u8, startTimeUnixNano: []const u8, endTimeUnixNano: []const u8 };
         const Doc = struct { resourceSpans: []const struct { scopeSpans: []const struct { spans: []const Span } } };
@@ -1038,6 +1050,20 @@ test "worker accounts complete, partial, warned and invalid collector replies" {
     try std.testing.expectEqual(@as(u64, 3), s.unconfirmed);
     try std.testing.expectEqual(@as(u64, 1), s.partial_success_warnings);
     try expectBalanced(s);
+
+    // Informational heads and unsupported encodings never cause an accepted POST to be resent.
+    posts = collector.posts.load(.acquire);
+    collector.mode.store(.early_hints, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "exported", s.exported + 1);
+    collector.mode.store(.encoded_success, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "unconfirmed", s.unconfirmed + 1);
+    collector.mode.store(.encoded_failure, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "dropped_export_failed", s.dropped_export_failed + 1);
+    try std.testing.expectEqual(posts + 3, collector.posts.load(.acquire));
+    try expectBalanced(exporter.stats());
 
     worker_live = false;
     exporter.shutdown(io, &worker);
