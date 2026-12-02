@@ -77,8 +77,10 @@ pub const Trust = union(enum) {
     ca_file: []const u8,
 };
 
-/// Fills a caller-owned `bundle`. The caller releases it with `bundle.deinit(gpa)`.
-pub fn loadTrust(gpa: std.mem.Allocator, io: Io, trust: Trust, bundle: *Bundle) !void {
+/// The returned bundle contains only the selected roots and is owned by the caller.
+pub fn loadTrust(gpa: std.mem.Allocator, io: Io, trust: Trust) !Bundle {
+    var bundle: Bundle = .empty;
+    errdefer bundle.deinit(gpa);
     const now = Io.Clock.real.now(io);
     switch (trust) {
         .system => try bundle.rescan(gpa, io, now),
@@ -88,6 +90,7 @@ pub fn loadTrust(gpa: std.mem.Allocator, io: Io, trust: Trust, bundle: *Bundle) 
             try bundle.addCertsFromFilePath(gpa, io, now, Io.Dir.cwd(), path),
     }
     if (bundle.map.count() == 0) return error.EmptyTrustStore;
+    return bundle;
 }
 
 /// One TLS connection. The TLS client points at the stream reader and writer,
@@ -236,7 +239,11 @@ fn usageExit() noreturn {
     std.process.exit(2);
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) void {
+    run(init) catch |err| fail("{t}", .{err});
+}
+
+fn run(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
 
@@ -266,12 +273,10 @@ pub fn main(init: std.process.Init) !void {
     };
     const target = parseHttpsUrl(url orelse usageExit(), &state.path_buf) catch |err| fail("{t}", .{err});
 
-    var ca_bundle: Bundle = .empty;
+    var ca_bundle = try loadTrust(gpa, io, trust);
     defer ca_bundle.deinit(gpa);
-    loadTrust(gpa, io, trust, &ca_bundle) catch |err| fail("loading trust: {t}", .{err});
 
-    const resp = fetch(io, gpa, target, dial, &ca_bundle, &state.conn, &state.wire_scratch, &state.resp_buf) catch |err|
-        fail("{t}", .{err});
+    const resp = try fetch(io, gpa, target, dial, &ca_bundle, &state.conn, &state.wire_scratch, &state.resp_buf);
 
     var out_buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(io, &out_buf);
