@@ -70,7 +70,14 @@ pub const Control = struct {
     // Requests are dispatched serially on the TCP pump. The relay takes a
     // value copy before any further dispatch, so it never borrows a retired table.
     pub fn match(self: *const Control, host: ?[]const u8, path: []const u8) ?http.proxy.ProxyRoute {
-        const route = self.active.table.matchHttp(host orelse return null, path) orelse return null;
+        var route_index: usize = undefined;
+        return self.matchWithIndex(host, path, &route_index);
+    }
+
+    pub fn matchWithIndex(self: *const Control, host: ?[]const u8, path: []const u8, index: *usize) ?http.proxy.ProxyRoute {
+        const table = self.active.table;
+        const route = table.matchHttp(host orelse return null, path) orelse return null;
+        index.* = if (route == &table.wildcard_route) table.exact_count else (@intFromPtr(route) - @intFromPtr(&table.exact_routes[0])) / @sizeOf(http.snapshot.IngressRoute);
         var result = http.proxy.ProxyRoute{
             .upstream_port = route.upstream_port,
             .strip_prefix = route.strip_prefix,

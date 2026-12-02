@@ -399,6 +399,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "core_io", .module = core_io_mod },
                 .{ .name = "http_wire", .module = http_wire_mod },
                 .{ .name = "http_server", .module = http_server_mod },
+                .{ .name = "telemetry", .module = telemetry_mod },
             },
         }),
         core_io_mod,

@@ -8,7 +8,13 @@ const build_options = @import("build_options");
 const c_cores = @import("c_cores.zig");
 const c = c_cores.c;
 
+/// Optional response storage retained until the QUIC sender releases the stream.
+pub const OwnedBody = struct { bytes: []const u8, ctx: *anyopaque, release: *const fn (*anyopaque) void };
+
 pub const H3DispatchResult = struct {
+    external_body: ?OwnedBody = null,
+    /// Called synchronously with the dispatch context after response submission.
+    on_handoff: ?*const fn (?*anyopaque, bool) void = null,
     status_len: usize,
     body_len: usize,
     challenge_bearer: bool = false,
@@ -30,6 +36,7 @@ pub const H3Request = struct {
     method: []const u8,
     path: []const u8,
     authorization: ?[]const u8,
+    traceparent: ?[]const u8 = null,
     fetch_site: ?[]const u8,
     origin: ?[]const u8,
     preflight: bool,
@@ -78,6 +85,9 @@ const PeerCtx = struct {
     request_stream: ?i64 = null,
     invalid_target: bool = false,
     authorization: RequestField = .{},
+    traceparent: RequestField = .{},
+    external_body: ?OwnedBody = null,
+    response_stream_closed: bool = false,
     fetch_site: RequestField = .{},
     origin: RequestField = .{},
     preflight: bool = false,
@@ -216,12 +226,20 @@ fn h3SrvRecvHeader(
         }
     } else if (peer.request_fn != null) {
         if (std.mem.eql(u8, key, "authorization")) peer.authorization.set(value.?);
+        if (std.mem.eql(u8, key, "traceparent")) peer.traceparent.set(value.?);
         if (std.mem.eql(u8, key, "sec-fetch-site")) peer.fetch_site.set(value.?);
         if (std.mem.eql(u8, key, "origin")) peer.origin.set(value.?);
         if (std.mem.eql(u8, key, "access-control-request-method")) peer.preflight = true;
         if (std.mem.eql(u8, key, "early-data") and std.mem.eql(u8, val, "1")) peer.early_data = true;
     }
     return 0;
+}
+
+fn responseBody(peer: *const PeerCtx) []const u8 {
+    return if (peer.external_body) |owned| owned.bytes else if (peer.dispatch_fn != null or peer.request_fn != null or peer.invalid_target)
+        peer.srv_resp_body[0..peer.srv_resp_body_len]
+    else
+        "ok-h3";
 }
 
 fn h3SrvReadData(
@@ -235,14 +253,23 @@ fn h3SrvReadData(
 ) callconv(.c) isize {
     if (veccnt == 0) return 0;
     const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
-    const body: []const u8 = if (peer.dispatch_fn != null or peer.request_fn != null or peer.invalid_target)
-        peer.srv_resp_body[0..peer.srv_resp_body_len]
-    else
-        "ok-h3";
+    const body = responseBody(peer);
     vec[0].base = @constCast(body.ptr);
     vec[0].len = body.len;
     pflags.* |= c.NGHTTP3_DATA_FLAG_EOF;
     return 1;
+}
+
+fn responseStreamClosed(_: ?*c.ngtcp2_conn, _: u32, stream_id: i64, _: u64, ctx: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+    const peer: *PeerCtx = @ptrCast(@alignCast(ctx.?));
+    if (peer.request_stream == stream_id) peer.response_stream_closed = true;
+    return 0;
+}
+
+fn streamCreditExtended(_: ?*c.ngtcp2_conn, stream_id: i64, _: u64, ctx: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+    const peer: *PeerCtx = @ptrCast(@alignCast(ctx.?));
+    if (peer.h3) |h3| _ = c.nghttp3_conn_unblock_stream(h3, stream_id);
+    return 0;
 }
 
 fn h3SrvEndStream(
@@ -274,6 +301,7 @@ fn h3SrvEndStream(
                 .method = method,
                 .path = path,
                 .authorization = peer.authorization.value(),
+                .traceparent = peer.traceparent.value(),
                 .fetch_site = if (peer.fetch_site.duplicate) "invalid" else peer.fetch_site.value(),
                 .early_data = peer.early_data,
                 .origin = peer.origin.value(),
@@ -288,7 +316,9 @@ fn h3SrvEndStream(
         const out = dfn(peer.dispatch_ctx, method, path, &peer.srv_resp_status, &peer.srv_resp_body);
         status_slice = peer.srv_resp_status[0..out.status_len];
         peer.srv_resp_body_len = out.body_len;
+        metadata = out;
     }
+    peer.external_body = metadata.external_body;
     var headers: [7]c.nghttp3_nv = undefined;
     var count: usize = 2;
     headers[0] = makeH3Nv(":status", status_slice);
@@ -315,6 +345,7 @@ fn h3SrvEndStream(
         .read_data = h3SrvReadData,
     };
     const rc = c.nghttp3_conn_submit_response(h3, stream_id, &headers, count, &dr);
+    if (metadata.on_handoff) |finish| finish(peer.dispatch_ctx, rc == 0);
     if (rc != 0) return c.NGHTTP3_ERR_CALLBACK_FAILURE;
     return 0;
 }
@@ -420,6 +451,41 @@ fn bindH3ControlStreams(peer: *PeerCtx) !void {
     peer.h3_bound = true;
 }
 
+fn accountStreamWrite(peer: *PeerCtx, stream_id: i64, result: isize, consumed: isize) !void {
+    if (result < 0 and stream_id < 0) return error.QuicWriteFailed;
+    switch (result) {
+        c.NGTCP2_ERR_STREAM_DATA_BLOCKED => c.nghttp3_conn_block_stream(peer.h3, stream_id),
+        c.NGTCP2_ERR_STREAM_SHUT_WR, c.NGTCP2_ERR_STREAM_NOT_FOUND => {
+            c.nghttp3_conn_shutdown_stream_write(peer.h3, stream_id);
+            if (peer.request_stream == stream_id) peer.response_stream_closed = true;
+        },
+        else => {
+            if (result < 0 and result != c.NGTCP2_ERR_WRITE_MORE) return error.QuicWriteFailed;
+            if (stream_id >= 0 and consumed >= 0 and result != 0) {
+                if (c.nghttp3_conn_add_write_offset(peer.h3, stream_id, @intCast(consumed)) != 0)
+                    return error.H3WriteFailed;
+            }
+        },
+    }
+}
+
+test "QUIC write outcomes retire only the matching HTTP/3 response" {
+    if (!build_options.enable_c_cores) return;
+    var peer = PeerCtx{ .request_stream = 4 };
+    var settings: c.nghttp3_settings = undefined;
+    c.nghttp3_settings_default(&settings);
+    const callbacks = std.mem.zeroes(c.nghttp3_callbacks);
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_server_new(&peer.h3, &callbacks, &settings, null, &peer));
+    defer c.nghttp3_conn_del(peer.h3);
+
+    try accountStreamWrite(&peer, 4, c.NGTCP2_ERR_STREAM_DATA_BLOCKED, -1);
+    try accountStreamWrite(&peer, 0, c.NGTCP2_ERR_STREAM_NOT_FOUND, -1);
+    try std.testing.expect(!peer.response_stream_closed);
+    try accountStreamWrite(&peer, 4, c.NGTCP2_ERR_STREAM_SHUT_WR, -1);
+    try std.testing.expect(peer.response_stream_closed);
+    try std.testing.expectError(error.QuicWriteFailed, accountStreamWrite(&peer, -1, c.NGTCP2_ERR_CALLBACK_FAILURE, -1));
+}
+
 fn pumpQuic(src: *PeerCtx, dst: *PeerCtx, path_to_dst: *const c.ngtcp2_path, ts: u64) !void {
     var pkt_buf: [1452]u8 = undefined;
     var pi: c.ngtcp2_pkt_info = undefined;
@@ -438,7 +504,7 @@ fn pumpQuic(src: *PeerCtx, dst: *PeerCtx, path_to_dst: *const c.ngtcp2_path, ts:
         var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
         if (fin != 0) flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
 
-        var pdatalen: isize = 0;
+        var pdatalen: isize = -1;
         const n = if (stream_id >= 0)
             c.ngtcp2_conn_writev_stream(
                 src.conn,
@@ -456,18 +522,9 @@ fn pumpQuic(src: *PeerCtx, dst: *PeerCtx, path_to_dst: *const c.ngtcp2_path, ts:
         else
             c.ngtcp2_conn_write_pkt(src.conn, null, &pi, &pkt_buf, pkt_buf.len, ts);
 
-        if (n == c.NGTCP2_ERR_WRITE_MORE) {
-            if (stream_id >= 0 and pdatalen >= 0) {
-                _ = c.nghttp3_conn_add_write_offset(src.h3, stream_id, @intCast(pdatalen));
-            }
-            continue;
-        }
-        if (n < 0) return error.QuicWriteFailed;
+        try accountStreamWrite(src, stream_id, n, pdatalen);
+        if (n < 0) continue;
         if (n == 0) break;
-
-        if (stream_id >= 0 and pdatalen > 0) {
-            _ = c.nghttp3_conn_add_write_offset(src.h3, stream_id, @intCast(pdatalen));
-        }
 
         const rrc = c.ngtcp2_conn_read_pkt(dst.conn, path_to_dst, &pi, &pkt_buf, @as(usize, @intCast(n)), ts);
         if (rrc != 0) return error.QuicReadFailed;
@@ -709,7 +766,7 @@ fn pumpQuicOverUdp(
         var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
         if (fin != 0) flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
 
-        var pdatalen: isize = 0;
+        var pdatalen: isize = -1;
         const n = if (stream_id >= 0)
             c.ngtcp2_conn_writev_stream(
                 src.conn,
@@ -727,18 +784,9 @@ fn pumpQuicOverUdp(
         else
             c.ngtcp2_conn_write_pkt(src.conn, null, &pi, &pkt_buf, pkt_buf.len, ts);
 
-        if (n == c.NGTCP2_ERR_WRITE_MORE) {
-            if (stream_id >= 0 and pdatalen >= 0) {
-                _ = c.nghttp3_conn_add_write_offset(src.h3, stream_id, @intCast(pdatalen));
-            }
-            continue;
-        }
-        if (n < 0) return error.QuicWriteFailed;
+        try accountStreamWrite(src, stream_id, n, pdatalen);
+        if (n < 0) continue;
         if (n == 0) break;
-
-        if (stream_id >= 0 and pdatalen > 0) {
-            _ = c.nghttp3_conn_add_write_offset(src.h3, stream_id, @intCast(pdatalen));
-        }
 
         // Transmit real encrypted QUIC UDP datagram across kernel loopback!
         const dg = [_]core_io.Datagram{.{ .peer = dst_sock.bound_addr, .data = pkt_buf[0..@intCast(n)] }};
@@ -989,7 +1037,7 @@ fn flushPeerToUdp(
         var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
         if (fin != 0) flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
 
-        var pdatalen: isize = 0;
+        var pdatalen: isize = -1;
         const n = if (stream_id >= 0 and (veccnt > 0 or fin != 0))
             c.ngtcp2_conn_writev_stream(
                 peer.conn,
@@ -1007,18 +1055,9 @@ fn flushPeerToUdp(
         else
             c.ngtcp2_conn_write_pkt(peer.conn, null, &pi, &pkt_buf, pkt_buf.len, ts);
 
-        if (n == c.NGTCP2_ERR_WRITE_MORE) {
-            if (stream_id >= 0 and pdatalen > 0) {
-                _ = c.nghttp3_conn_add_write_offset(peer.h3, stream_id, @intCast(pdatalen));
-            }
-            continue;
-        }
-        if (n < 0) return error.QuicWriteFailed;
+        try accountStreamWrite(peer, stream_id, n, pdatalen);
+        if (n < 0) continue;
         if (n == 0) break;
-
-        if (stream_id >= 0 and pdatalen > 0) {
-            _ = c.nghttp3_conn_add_write_offset(peer.h3, stream_id, @intCast(pdatalen));
-        }
 
         const dg = [_]core_io.Datagram{.{ .peer = dest_addr, .data = pkt_buf[0..@intCast(n)] }};
         _ = try sock.sendBatch(io, &dg);
@@ -1176,7 +1215,9 @@ pub fn serveOneH3WithSource(
     srv_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     srv_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
     srv_cbs.recv_stream_data = quicRecvStreamData;
+    srv_cbs.stream_close = responseStreamClosed;
     srv_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+    srv_cbs.extend_max_stream_data = streamCreditExtended;
 
     // Ignore trailing 1-RTT packets, short/spoofed UDP datagrams (< 1200 bytes), or
     // malformed Initial packets without terminating the listener worker.
@@ -1196,6 +1237,8 @@ pub fn serveOneH3WithSource(
         defer srv_peer.authorization.deinit();
         defer srv_peer.fetch_site.deinit();
         defer srv_peer.origin.deinit();
+        defer srv_peer.traceparent.deinit();
+        defer if (srv_peer.external_body) |body| body.release(body.ctx);
         // SSL_new retains its context. Select it after the Initial arrives so a
         // listener waiting idly during a reload uses the new chain immediately.
         srv_peer.ssl = switch (source) {
@@ -1276,10 +1319,16 @@ pub fn serveOneH3WithSource(
         const limit = settings.initial_ts + 5 * c.NGTCP2_SECONDS;
         while (true) {
             ts = quicTimestamp(io);
-            if (ts >= limit) continue :accept;
+            if (ts >= limit) {
+                if (srv_peer.response_submitted) return;
+                continue :accept;
+            }
             const expiry = c.ngtcp2_conn_get_expiry2(srv_peer.conn);
             if (ts >= expiry) {
-                if (c.ngtcp2_conn_handle_expiry(srv_peer.conn, ts) != 0) continue :accept;
+                if (c.ngtcp2_conn_handle_expiry(srv_peer.conn, ts) != 0) {
+                    if (srv_peer.response_submitted) return;
+                    continue :accept;
+                }
                 try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts);
                 continue;
             }
@@ -1302,18 +1351,18 @@ pub fn serveOneH3WithSource(
                 if (len > 0) _ = try srv_sock.sendBatch(io, &.{.{ .peer = first.peer, .data = close_packet[0..@intCast(len)] }});
                 continue :accept;
             }
-            if (rrc == c.NGTCP2_ERR_DRAINING or rrc == c.NGTCP2_ERR_CLOSING) continue :accept;
+            if (rrc == c.NGTCP2_ERR_DRAINING or rrc == c.NGTCP2_ERR_CLOSING) {
+                if (srv_peer.response_submitted) return;
+                continue :accept;
+            }
             if (rrc != 0) continue;
 
             if (!srv_peer.h3_bound and c.ngtcp2_conn_get_handshake_completed(srv_peer.conn) != 0) {
                 try bindH3ControlStreams(&srv_peer);
             }
             try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts);
-            if (srv_peer.response_submitted) {
-                // One extra flush ensures the H3 response DATA+FIN packet is on the wire.
-                try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, quicTimestamp(io));
-                return;
-            }
+            // QUIC stream closure includes the response headers and FIN, even for an empty body.
+            if (srv_peer.response_submitted and srv_peer.response_stream_closed) return;
         }
     }
 }
@@ -1489,6 +1538,12 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
     }
 
     if (!cli_peer.resp_done) return error.H3NoResponse;
+    // This one-shot client has consumed FIN and will close its UDP socket.
+    var reason: c.ngtcp2_ccerr = undefined;
+    c.ngtcp2_ccerr_default(&reason);
+    var close_packet: [1452]u8 = undefined;
+    const len = c.ngtcp2_conn_write_connection_close(cli_peer.conn, null, null, &close_packet, close_packet.len, &reason, quicTimestamp(io));
+    if (len > 0) _ = cli_sock.sendBatch(io, &.{.{ .peer = srv_addr, .data = close_packet[0..@intCast(len)] }}) catch {};
     return .{
         .status_len = cli_peer.resp_status_len,
         .status = cli_peer.resp_status,

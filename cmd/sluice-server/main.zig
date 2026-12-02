@@ -19,6 +19,7 @@ const telemetry = @import("telemetry");
 const c = http_wire.c_cores.c;
 
 const routes = @import("route_control.zig");
+const meters = @import("request_metrics.zig");
 const admin_policy = @import("admin_policy.zig");
 var managed_routes: ?routes.Control = null;
 
@@ -90,6 +91,7 @@ var global_acme_reload_pending: std.atomic.Value(bool) = std.atomic.Value(bool).
 var global_ephemeral_rotate_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
 var global_hist = telemetry.LatencyHistogram{};
+var global_meters: meters.Registry = .{};
 var global_spans = telemetry.SpanRing(64){};
 var global_rate_limiter: ?http_middleware.TokenBucketTable(64) = null;
 var global_state_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
@@ -168,49 +170,116 @@ fn checkRateLimit(io: std.Io) bool {
     return true;
 }
 
-fn recordTelemetry(raw_req: ?[]const u8, status_code: u16, duration_ns: u64) void {
-    lockState();
-    defer unlockState();
-    global_hist.record(duration_ns);
+const Observation = struct {
+    admission: meters.Admission,
+    status: ?u16 = null,
 
-    var trace_id: [16]u8 = @splat(0);
-    var span_id: [8]u8 = @splat(0);
-    if (raw_req) |req| {
-        if (findHeaderValue(req, "traceparent")) |tp| {
-            if (telemetry.TraceContext.parseTraceparent(tp)) |tc| {
-                trace_id = tc.trace_id;
-                span_id = tc.span_id;
+    fn selected(ctx: *const http_server.RequestContext, local: meters.Local) void {
+        const raw = ctx.app_ctx orelse return;
+        const self: *Observation = @ptrCast(@alignCast(raw));
+        self.admission.route = .{ .local = local };
+    }
+
+    fn enterApplication(self: *Observation, method: http_wire.Method, path: []const u8) void {
+        // The generic server intercepts these probes before invoking route handlers.
+        self.admission.route = .{ .local = if (method == .GET and std.mem.eql(u8, path, "/healthz")) .health else if (method == .GET and std.mem.eql(u8, path, "/readyz")) .ready else .unmatched };
+    }
+
+    fn begin(io: std.Io) Observation {
+        return .{ .admission = .{ .started = std.Io.Clock.awake.now(io), .epoch_ns = @intCast(std.Io.Clock.real.now(io).nanoseconds) } };
+    }
+
+    fn finish(self: Observation, io: std.Io) void {
+        const elapsed: u64 = @intCast(@max(0, self.admission.started.durationTo(std.Io.Clock.awake.now(io)).nanoseconds));
+        var span_id: [8]u8 = undefined;
+        var trace_id: [16]u8 = undefined;
+        if (self.status != null) {
+            io.random(&span_id);
+            if (std.mem.allEqual(u8, &span_id, 0)) span_id[7] = 1;
+            if (self.admission.parent) |p| {
+                trace_id = p.trace_id;
+            } else {
+                io.random(&trace_id);
+                if (std.mem.allEqual(u8, &trace_id, 0)) trace_id[15] = 1;
             }
         }
+        lockState();
+        defer unlockState();
+        global_meters.finish(self.admission.route, elapsed, self.status == null);
+        const status = self.status orelse return;
+        global_hist.record(elapsed);
+        _ = global_spans.push(.{
+            .trace_id = trace_id,
+            .span_id = span_id,
+            .parent_span_id = if (self.admission.parent) |p| p.span_id else null,
+            .start_ns = self.admission.epoch_ns,
+            .duration_ns = elapsed,
+            .status_code = status,
+        });
     }
-    if (std.mem.allEqual(u8, &trace_id, 0)) {
-        const seq = global_hist.total_count;
-        std.mem.writeInt(u64, trace_id[8..16], seq + 1, .big);
-        std.mem.writeInt(u64, &span_id, (seq + 1) ^ 0x51C3_0001, .big);
+
+    fn respond(self: *Observation, pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, resp: *const http_server.Response) !void {
+        self.status = try pump.respondStreamWithStatus(ev.conn_id, ev.stream_id, resp);
     }
-    _ = global_spans.push(.{
-        .trace_id = trace_id,
-        .span_id = span_id,
-        .start_ns = @intCast(global_hist.total_count * 1_000_000),
-        .duration_ns = duration_ns,
-        .status_code = status_code,
-    });
+
+    fn respondRaw(self: *Observation, pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, wire: []const u8, status: u16) !void {
+        try pump.respondRaw(ev.conn_id, wire);
+        self.status = status;
+    }
+};
+
+fn installRouteMeters() void {
+    var keys: [meters.max_routes]meters.Key = undefined;
+    var len: usize = 0;
+    if (managed_routes) |*control| {
+        const table = control.active.table;
+        for (table.exact_routes[0..table.exact_count]) |*route| {
+            keys[len] = meters.Key.init(route.host.slice(), route.path_prefix.slice(), route.upstream_host.slice(), route.upstream_port);
+            len += 1;
+        }
+        if (table.has_wildcard) {
+            const route = &table.wildcard_route;
+            keys[len] = meters.Key.init(route.host.slice(), route.path_prefix.slice(), route.upstream_host.slice(), route.upstream_port);
+            len += 1;
+        }
+    } else {
+        for (global_proxy_config.routes[0..global_proxy_config.route_count]) |*route| {
+            keys[len] = meters.Key.init(route.host.slice(), route.path_prefix.slice(), route.upstream_host.slice(), route.upstream_port);
+            len += 1;
+        }
+    }
+    lockState();
+    defer unlockState();
+    global_meters.install(keys[0..len]);
 }
 
-fn recordTelemetrySince(io: std.Io, start: std.Io.Timestamp, raw_req: []const u8, status: u16) void {
-    const elapsed = start.durationTo(std.Io.Clock.awake.now(io));
-    recordTelemetry(raw_req, status, @intCast(@max(0, elapsed.nanoseconds)));
+fn buildMetricsScrape() !*meters.Scrape {
+    const result = try meters.Scrape.create();
+    errdefer meters.Scrape.release(result);
+    const snapshot = try std.heap.page_allocator.create(meters.Registry);
+    defer std.heap.page_allocator.destroy(snapshot);
+    lockState();
+    snapshot.* = global_meters;
+    const aggregate = global_hist;
+    const dropped = global_spans.dropped;
+    const active = global_inflight_conns.load(.acquire);
+    unlockState();
+    try snapshot.format(&aggregate, dropped, active, &result.bytes.writer);
+    return result;
 }
 
 fn metricsHandler(ctx: *const http_server.RequestContext) http_server.Response {
-    lockState();
-    defer unlockState();
-    const body = telemetry.formatPrometheus(&global_hist, global_spans.dropped, ctx.scratch) catch
-        return .{ .status = 500, .body = .{ .slice = "metrics buffer full" } };
-    return .{ .status = 200, .body = .{ .slice = body } };
+    Observation.selected(ctx, .metrics);
+    const result = buildMetricsScrape() catch return .{ .status = 503, .body = .{ .slice = "metrics scrape unavailable" } };
+    return .{ .status = 200, .content_type = "text/plain; version=0.0.4", .body = .{ .stream = .{
+        .ctx = result,
+        .nextFn = meters.Scrape.next,
+        .releaseFn = meters.Scrape.release,
+    } } };
 }
 
 fn spansHandler(ctx: *const http_server.RequestContext) http_server.Response {
+    Observation.selected(ctx, .spans);
     lockState();
     defer unlockState();
     var batch: [16]telemetry.SpanRecord = undefined;
@@ -226,11 +295,13 @@ fn spansHandler(ctx: *const http_server.RequestContext) http_server.Response {
 }
 
 fn jobHandler(ctx: *const http_server.RequestContext) http_server.Response {
+    Observation.selected(ctx, .jobs);
     const id = ctx.param("id") orelse return .{ .status = 400, .body = .{ .slice = "missing id" } };
     return .{ .status = 200, .body = .{ .slice = id } };
 }
 
 fn turnCredsHandler(ctx: *const http_server.RequestContext) http_server.Response {
+    Observation.selected(ctx, .turn);
     lockState();
     defer unlockState();
     const creds = webrtc.generateTurnCredentials("sluice-turn-shared-secret", "sluice-peer", 1_700_000_000, 3600) catch
@@ -245,6 +316,7 @@ fn turnCredsHandler(ctx: *const http_server.RequestContext) http_server.Response
 }
 
 fn acmeChallengeHandler(ctx: *const http_server.RequestContext) http_server.Response {
+    Observation.selected(ctx, .acme);
     lockState();
     defer unlockState();
     const tok = ctx.param("token") orelse return .{ .status = 400, .body = .{ .slice = "missing token" } };
@@ -259,6 +331,7 @@ fn acmeChallengeHandler(ctx: *const http_server.RequestContext) http_server.Resp
 }
 
 fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
+    Observation.selected(ctx, .admin);
     lockState();
     defer unlockState();
 
@@ -462,7 +535,22 @@ fn requestCors(allowed: ?[]const u8, method: http_wire.Method, origin: ?[]const 
     return http_middleware.evaluateCors(.{ .allowed_origins = &origins }, method, origin, preflight);
 }
 
-const H3Auth = struct { io: std.Io, token: ?[]const u8, require_client_cert: bool, cors_origin: ?[]const u8 };
+const H3Auth = struct {
+    io: std.Io,
+    token: ?[]const u8,
+    require_client_cert: bool,
+    cors_origin: ?[]const u8,
+    // Each worker dispatches and submits one response synchronously.
+    pending: ?Observation = null,
+
+    fn finishHandoff(ctx: ?*anyopaque, submitted: bool) void {
+        const self: *H3Auth = @ptrCast(@alignCast(ctx.?));
+        var observation = self.pending.?;
+        self.pending = null;
+        if (!submitted) observation.status = null;
+        observation.finish(self.io);
+    }
+};
 
 fn h3AppDispatch(
     ctx: ?*anyopaque,
@@ -470,7 +558,10 @@ fn h3AppDispatch(
     status_out: *[8]u8,
     body_out: []u8,
 ) http_wire.quic_h3.H3DispatchResult {
-    const policy: *const H3Auth = @ptrCast(@alignCast(ctx.?));
+    const policy: *H3Auth = @ptrCast(@alignCast(ctx.?));
+    std.debug.assert(policy.pending == null);
+    var observation = Observation.begin(policy.io);
+    if (request.traceparent) |tp| observation.admission.parent = telemetry.TraceContext.parseTraceparent(tp);
     const operation = admin_policy.resolve(request.path, .application);
     const decision = admin_policy.authorize(operation, policy.token, request.authorization);
     var app = AppServer{};
@@ -502,16 +593,32 @@ fn h3AppDispatch(
         if (operation == .route_control) break :dispatch .{ .status = 404 };
         if (request.early_data and !method.isIdempotent()) break :dispatch .{ .status = 425 };
         if (!http_middleware.checkCsrf(method, request.fetch_site)) break :dispatch .{ .status = 403 };
-        break :dispatch app.dispatchRawWithContext(req_line, if (cert) |*peer| peer else null, 0, null, &reply_scratch);
+        observation.enterApplication(method, http_server.route_preview.pathWithoutQuery(request.path));
+        break :dispatch app.dispatchRawWithContext(req_line, if (cert) |*peer| peer else null, 0, &observation, &reply_scratch);
     };
-    recordTelemetry(null, res.status, 350_000);
+    observation.status = res.status;
+    policy.pending = observation;
     const status_str = std.fmt.bufPrint(status_out, "{d}", .{res.status}) catch unreachable;
-    const body: []const u8 = if (res.body == .slice) res.body.slice else "";
+    var external: ?http_wire.quic_h3.OwnedBody = null;
+    const body: []const u8 = switch (res.body) {
+        .slice => |bytes| bytes,
+        .stream => |stream| blk: {
+            // Metrics uses a bounded, owned snapshot on both listeners.
+            std.debug.assert(stream.nextFn == meters.Scrape.next);
+            const scrape: *meters.Scrape = @ptrCast(@alignCast(stream.ctx));
+            external = .{ .bytes = scrape.bytes.written(), .ctx = scrape, .release = meters.Scrape.release };
+            break :blk scrape.bytes.written();
+        },
+        else => "",
+    };
     const n = @min(body.len, body_out.len);
-    @memcpy(body_out[0..n], body[0..n]);
+    // A scrape can exceed the peer's stream credit even when it fits inline.
+    if (external == null) @memcpy(body_out[0..n], body[0..n]);
     return .{
         .status_len = status_str.len,
         .body_len = n,
+        .external_body = external,
+        .on_handoff = H3Auth.finishHandoff,
         .challenge_bearer = res.status == 401 and decision == .challenge,
         .allow_origin = cors.allow_origin,
         .preflight = cors.is_preflight,
@@ -724,24 +831,23 @@ var queued_origins: ?*origin_queue.Scheduler = null;
 
 const ProxyResult = struct { wire: []const u8, status: u16, valid_upstream: bool };
 
-fn relayProxyResult(pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, method: http_wire.Method, req_slice: []const u8, slot: *StaticBufSlot, res: ProxyResult, allow_origin: ?[]const u8) void {
+fn relayProxyResult(observation: *Observation, pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, method: http_wire.Method, slot: *StaticBufSlot, res: ProxyResult, allow_origin: ?[]const u8) void {
     if (!res.valid_upstream) {
         StaticBufSlot.releaseFn(slot);
         if (ev.stream_id > 0) {
             const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n");
             const err_body = if (sep) |s| res.wire[s + 4 ..] else "bad gateway";
             const bad = http_server.Response{ .status = res.status, .body = .{ .slice = err_body } };
-            pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
+            observation.respond(pump, ev, &bad) catch {};
         } else {
-            pump.respondRaw(ev.conn_id, res.wire) catch {};
+            observation.respondRaw(pump, ev, res.wire, res.status) catch {};
         }
-        recordTelemetry(req_slice, res.status, 500_000);
         return;
     }
     if (ev.stream_id > 0) {
         const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n") orelse {
             StaticBufSlot.releaseFn(slot);
-            proxyFailure(pump, ev, method, req_slice, 502, "incomplete upstream headers");
+            proxyFailure(observation, pump, ev, method, 502, "incomplete upstream headers");
             return;
         };
         const up_head = res.wire[0..sep];
@@ -803,7 +909,7 @@ fn relayProxyResult(pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEv
 
         if (bad_framing) {
             StaticBufSlot.releaseFn(slot);
-            proxyFailure(pump, ev, method, req_slice, 502, "bad upstream response framing");
+            proxyFailure(observation, pump, ev, method, 502, "bad upstream response framing");
             return;
         }
         resp.body = .{ .slice = decoded_slice };
@@ -823,18 +929,17 @@ fn relayProxyResult(pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEv
                 .nextFn = StaticBufSlot.nextFn,
                 .releaseFn = StaticBufSlot.releaseFn,
             } };
-            pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {
-                StaticBufSlot.releaseFn(slot);
+            observation.respond(pump, ev, &resp) catch |err| {
+                if (err != error.H2SubmitFailed) StaticBufSlot.releaseFn(slot);
             };
         } else {
-            pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+            observation.respond(pump, ev, &resp) catch {};
             StaticBufSlot.releaseFn(slot);
         }
     } else {
-        pump.respondRaw(ev.conn_id, res.wire) catch {};
+        observation.respondRaw(pump, ev, res.wire, res.status) catch {};
         StaticBufSlot.releaseFn(slot);
     }
-    recordTelemetry(req_slice, res.status, 500_000);
 }
 
 fn handleReverseProxy(
@@ -1260,8 +1365,12 @@ test "HTTP/3 admission refuses guarded state changes before invoking the handler
     }, &status, &body);
     try std.testing.expectEqualStrings("204", status[0..preflight.status_len]);
     try std.testing.expect(preflight.preflight);
+    preflight.on_handoff.?(&auth, true);
     const origin = h3AppDispatch(&auth, request, &status, &body);
     try std.testing.expectEqualStrings("403", status[0..origin.status_len]);
+    const canceled_before = global_meters.locals[@backingInt(meters.Local.rejected)].canceled;
+    origin.on_handoff.?(&auth, false);
+    try std.testing.expectEqual(canceled_before + 1, global_meters.locals[@backingInt(meters.Local.rejected)].canceled);
     try std.testing.expect(!global_draining.load(.acquire));
 
     global_rate_limiter = http_middleware.TokenBucketTable(64).init(1, 1);
@@ -1272,10 +1381,12 @@ test "HTTP/3 admission refuses guarded state changes before invoking the handler
     const limited = h3AppDispatch(&auth, request, &status, &body);
     try std.testing.expectEqualStrings("429", status[0..limited.status_len]);
     try std.testing.expect(limited.retry_after_one_second);
+    limited.on_handoff.?(&auth, true);
     try std.testing.expect(!global_draining.load(.acquire));
 }
 
 test {
+    _ = meters;
     _ = admin_policy;
     _ = routes;
 }
@@ -1363,53 +1474,57 @@ fn detectInheritedListenFd() ?i32 {
     return range.fdAt(0);
 }
 
-fn proxyFailure(pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, method: http_wire.Method, raw: []const u8, status: u16, message: []const u8) void {
-    recordTelemetry(raw, status, 500_000);
+fn proxyFailure(observation: *Observation, pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, method: http_wire.Method, status: u16, message: []const u8) void {
     if (method == .HEAD and ev.stream_id == 0) {
         var buffer: [128]u8 = undefined;
         const code: std.http.Status = @fromBackingInt(@intCast(status));
         const head = std.fmt.bufPrint(&buffer, "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, code.phrase() orelse "Proxy Error", message.len }) catch unreachable;
-        pump.respondRaw(ev.conn_id, head) catch {};
+        observation.respondRaw(pump, ev, head, status) catch {};
     } else {
         const response = http_server.Response{ .status = status, .body = if (method == .HEAD) .empty else .{ .slice = message } };
-        pump.respondStream(ev.conn_id, ev.stream_id, &response) catch {};
+        observation.respond(pump, ev, &response) catch {};
     }
 }
 
-fn queuedRequestLive(pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent) bool {
-    return pump.requestBytes(ev) != null;
-}
+const QueuedProxyHandoff = struct {
+    io: std.Io,
+    pump: *ServerPump,
 
-fn completeQueuedProxy(pump: *ServerPump, job: *const origin_queue.Job, status: u16, response: ?[]u8) void {
-    const raw = job.request[0..job.request_len];
-    if (response) |bytes| {
-        if (acquireStaticBufSlot()) |slot| {
-            if (job.ev.stream_id == 0) {
-                const downstream = origin_queue.http1Response(bytes, job.method, job.allow_origin, &slot.data) catch {
-                    StaticBufSlot.releaseFn(slot);
-                    proxyFailure(pump, job.ev, job.method, raw, 502, "invalid upstream response");
+    pub fn live(self: QueuedProxyHandoff, ev: http_server.stream_pump.HttpRequestEvent) bool {
+        return self.pump.requestBytes(ev) != null;
+    }
+
+    pub fn complete(self: QueuedProxyHandoff, job: *const origin_queue.Job, result: origin_queue.Result) void {
+        var observation: Observation = .{ .admission = job.admission };
+        defer observation.finish(self.io);
+        switch (result) {
+            .canceled => {},
+            .failed => |status| proxyFailure(&observation, self.pump, job.ev, job.method, status, if (status == 504) "gateway timeout" else "bad gateway"),
+            .response => |response| {
+                const slot = acquireStaticBufSlot() orelse {
+                    proxyFailure(&observation, self.pump, job.ev, job.method, 503, "proxy buffers busy");
                     return;
                 };
-                pump.respondRawOwned(job.ev.conn_id, downstream, slot, StaticBufSlot.releaseFn) catch {
-                    StaticBufSlot.releaseFn(slot);
-                    return;
-                };
-                recordTelemetry(raw, status, 500_000);
-            } else {
-                @memcpy(slot.data[0..bytes.len], bytes);
-                relayProxyResult(pump, job.ev, job.method, raw, slot, .{ .wire = slot.data[0..bytes.len], .status = status, .valid_upstream = true }, job.allow_origin);
-            }
-            _ = global_proxy_forwarded.fetchAdd(1, .monotonic);
-            return;
+                if (job.ev.stream_id == 0) {
+                    const downstream = origin_queue.http1Response(response.bytes, job.method, job.allow_origin, &slot.data) catch {
+                        StaticBufSlot.releaseFn(slot);
+                        proxyFailure(&observation, self.pump, job.ev, job.method, 502, "invalid upstream response");
+                        return;
+                    };
+                    self.pump.respondRawOwned(job.ev.conn_id, downstream, slot, StaticBufSlot.releaseFn) catch {
+                        StaticBufSlot.releaseFn(slot);
+                        return;
+                    };
+                    observation.status = response.status;
+                } else {
+                    @memcpy(slot.data[0..response.bytes.len], response.bytes);
+                    relayProxyResult(&observation, self.pump, job.ev, job.method, slot, .{ .wire = slot.data[0..response.bytes.len], .status = response.status, .valid_upstream = true }, job.allow_origin);
+                }
+                _ = global_proxy_forwarded.fetchAdd(1, .monotonic);
+            },
         }
     }
-    const result: u16 = if (response != null) 503 else status;
-    proxyFailure(pump, job.ev, job.method, raw, result, switch (result) {
-        503 => "proxy buffers busy",
-        504 => "gateway timeout",
-        else => "bad gateway",
-    });
-}
+};
 
 fn dispatchPumpRequest(
     io: std.Io,
@@ -1421,13 +1536,15 @@ fn dispatchPumpRequest(
     admin_token: ?[]const u8,
 ) void {
     const req_slice = pump.requestBytes(ev) orelse return;
+    var observation = Observation.begin(io);
+    var queued = false;
+    defer if (!queued) observation.finish(io);
     _ = global_requests_total.fetchAdd(1, .acq_rel);
 
     const head_check = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
     const parsed_head = http_wire.parseHttp1Head(head_check) catch {
         const resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
-        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
-        recordTelemetry(req_slice, 400, 100_000);
+        observation.respond(pump, ev, &resp) catch {};
         return;
     };
 
@@ -1437,7 +1554,12 @@ fn dispatchPumpRequest(
     var authorization: ?[]const u8 = null;
     var proxy_operator_credential = false;
     var authorization_count: usize = 0;
+    var saw_traceparent = false;
     for (parsed_head.headers[0..parsed_head.header_count]) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "traceparent")) {
+            observation.admission.parent = if (saw_traceparent) null else telemetry.TraceContext.parseTraceparent(header.value);
+            saw_traceparent = true;
+        }
         if (std.ascii.eqlIgnoreCase(header.name, "Authorization")) {
             authorization_count += 1;
             authorization = if (authorization_count == 1) header.value else null;
@@ -1454,8 +1576,7 @@ fn dispatchPumpRequest(
         if (!decision.allowed) {
             var resp = http_server.Response{ .status = 403, .body = .{ .slice = "cors blocked" } };
             addCorsResponseHeaders(&resp, null, vary_static_origin);
-            pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
-            recordTelemetry(req_slice, 403, 100_000);
+            observation.respond(pump, ev, &resp) catch {};
             return;
         }
         if (decision.is_preflight) {
@@ -1467,8 +1588,7 @@ fn dispatchPumpRequest(
             else
                 "Authorization";
             _ = resp.addHeader("Access-Control-Allow-Headers", allowed_headers);
-            pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
-            recordTelemetry(req_slice, 204, 100_000);
+            observation.respond(pump, ev, &resp) catch {};
             return;
         }
         allow_origin = decision.allow_origin;
@@ -1479,45 +1599,42 @@ fn dispatchPumpRequest(
         var resp = http_server.Response{ .status = status };
         if (auth_decision == .challenge) _ = resp.addHeader("WWW-Authenticate", "Bearer");
         if (allow_origin) |origin| _ = resp.addHeader("Access-Control-Allow-Origin", origin);
-        recordTelemetry(req_slice, status, 100_000);
-        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+        observation.respond(pump, ev, &resp) catch {};
         return;
     }
 
     if (!checkRateLimit(io)) {
         var resp = http_server.Response{ .status = 429, .retry_after_sec = 1, .body = .{ .slice = "rate limited" } };
         addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
-        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
-        recordTelemetry(req_slice, 429, 100_000);
+        observation.respond(pump, ev, &resp) catch {};
         return;
     }
 
     if (managed_routes) |*control| {
         if (operation == .route_control) {
-            const start = std.Io.Clock.awake.now(io);
             if (!pump.isLocalControlPeer(ev.conn_id) or
                 !http_middleware.checkCsrf(parsed_head.method, findHeaderValue(req_slice, "Sec-Fetch-Site")))
             {
-                recordTelemetrySince(io, start, req_slice, 403);
-                pump.respondStream(ev.conn_id, ev.stream_id, &.{ .status = 403 }) catch {};
+                observation.respond(pump, ev, &.{ .status = 403 }) catch {};
                 return;
             }
             if (parsed_head.early_data and !parsed_head.method.isIdempotent()) {
-                recordTelemetrySince(io, start, req_slice, 425);
-                pump.respondStream(ev.conn_id, ev.stream_id, &.{ .status = 425 }) catch {};
+                observation.respond(pump, ev, &.{ .status = 425 }) catch {};
                 return;
             }
             const slot = acquireStaticBufSlot() orelse {
-                recordTelemetrySince(io, start, req_slice, 503);
-                pump.respondStream(ev.conn_id, ev.stream_id, &.{ .status = 503 }) catch {};
+                observation.respond(pump, ev, &.{ .status = 503 }) catch {};
                 return;
             };
+            observation.admission.route = .{ .local = .routes };
+            const prior_tag = control.tag;
             var diagnostic: [192]u8 = undefined;
             const reply = control.handle(io, @tagName(parsed_head.method), request_path, req_slice[parsed_head.body_offset..], .{
                 .file_digest = findHeaderValue(req_slice, "Sluice-Route-File-SHA256"),
                 .base = findHeaderValue(req_slice, "If-Match"),
                 .operation_id = findHeaderValue(req_slice, "Idempotency-Key"),
             }, &diagnostic);
+            if (!std.mem.eql(u8, &prior_tag, &control.tag)) installRouteMeters();
             @memcpy(slot.data[0..reply.body.len], reply.body);
             slot.len = reply.body.len;
             var response = http_server.Response{
@@ -1532,8 +1649,7 @@ fn dispatchPumpRequest(
             _ = response.addHeader("ETag", &control.tag);
             _ = response.addHeader("Cache-Control", "no-store");
             if (control.operation_len != 0) _ = response.addHeader("Idempotency-Key", control.operation());
-            recordTelemetrySince(io, start, req_slice, reply.status);
-            pump.respondStream(ev.conn_id, ev.stream_id, &response) catch {
+            observation.respond(pump, ev, &response) catch {
                 StaticBufSlot.releaseFn(slot);
             };
             return;
@@ -1543,25 +1659,37 @@ fn dispatchPumpRequest(
     // Reverse proxy traffic is dispatched BEFORE Sluice's own CSRF check (SF-011) so upstream apps
     // manage their own CSRF policies while receiving verified client IP and original Host headers.
     if (operation == .upstream) {
-        const req_host = findHeaderValue(req_slice, "Host");
-        const selected = if (managed_routes) |*control| control.match(req_host, parsed_head.path) else if (global_proxy_config.matchRoute(req_host, parsed_head.path)) |route| route.* else null;
+        var route_index: usize = undefined;
+        const selected: ?http_server.proxy.ProxyRoute = blk: {
+            const host = parsed_head.getHeader("Host");
+            if (managed_routes) |*control| break :blk control.matchWithIndex(host, parsed_head.path, &route_index);
+            const route = global_proxy_config.matchRoute(host, parsed_head.path) orelse break :blk null;
+            route_index = (@intFromPtr(route) - @intFromPtr(&global_proxy_config.routes[0])) / @sizeOf(http_server.proxy.ProxyRoute);
+            break :blk route.*;
+        };
+        if (selected != null) {
+            lockState();
+            observation.admission.route = global_meters.borrow(route_index);
+            unlockState();
+        } else observation.admission.route = .{ .local = .unmatched };
         if (selected) |*proxy_route| {
             if (queued_origins) |scheduler| {
                 if (global_draining.load(.acquire)) {
-                    proxyFailure(pump, ev, parsed_head.method, req_slice, 503, "server draining");
+                    proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
                     return;
                 }
                 // A successful CORS match is either the configured origin or the configured wildcard.
-                scheduler.submit(proxy_route, managed_routes.?.tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null) catch |err| {
+                scheduler.submit(proxy_route, managed_routes.?.tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null, observation.admission) catch |err| {
                     const status: u16 = if (err == error.QueueFull) 503 else 400;
-                    proxyFailure(pump, ev, parsed_head.method, req_slice, status, if (status == 503) "origin queue full" else "invalid proxy request");
+                    proxyFailure(&observation, pump, ev, parsed_head.method, status, if (status == 503) "origin queue full" else "invalid proxy request");
+                    return;
                 };
+                queued = true;
                 return;
             }
             const slot = acquireStaticBufSlot() orelse {
                 const busy = http_server.Response{ .status = 503, .body = .{ .slice = "proxy buffers busy" } };
-                pump.respondStream(ev.conn_id, ev.stream_id, &busy) catch {};
-                recordTelemetry(req_slice, 503, 100_000);
+                observation.respond(pump, ev, &busy) catch {};
                 return;
             };
             const res = handleReverseProxy(
@@ -1572,12 +1700,11 @@ fn dispatchPumpRequest(
                 ev.peer_addr.ip_v4,
                 slot.data[0..32768],
             );
-            relayProxyResult(pump, ev, parsed_head.method, req_slice, slot, res, allow_origin);
+            relayProxyResult(&observation, pump, ev, parsed_head.method, slot, res, allow_origin);
             return;
         }
         const nf = http_server.Response{ .status = 404, .body = .{ .slice = "no proxy route" } };
-        pump.respondStream(ev.conn_id, ev.stream_id, &nf) catch {};
-        recordTelemetry(req_slice, 404, 100_000);
+        observation.respond(pump, ev, &nf) catch {};
         return;
     }
 
@@ -1585,36 +1712,35 @@ fn dispatchPumpRequest(
     if (!http_middleware.checkCsrf(parsed_head.method, findHeaderValue(req_slice, "Sec-Fetch-Site"))) {
         var resp = http_server.Response{ .status = 403, .body = .{ .slice = "csrf blocked" } };
         if (vary_static_origin) addCorsResponseHeaders(&resp, allow_origin, true);
-        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
-        recordTelemetry(req_slice, 403, 100_000);
+        observation.respond(pump, ev, &resp) catch {};
         return;
     }
 
     if (parsed_head.method == .POST and std.mem.eql(u8, parsed_head.path, "/upload")) {
+        observation.admission.route = .{ .local = .multipart };
         var json_buf: [512]u8 = undefined;
         const resp = handleMultipartUpload(req_slice, &json_buf);
-        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
-        recordTelemetry(req_slice, resp.status, 300_000);
+        observation.respond(pump, ev, &resp) catch {};
         return;
     }
 
     if (parsed_head.method == .POST and std.mem.eql(u8, parsed_head.path, "/whip")) {
+        observation.admission.route = .{ .local = .whip };
         var loc_buf: [64]u8 = undefined;
         var etag_buf: [32]u8 = undefined;
         var sdp_buf: [512]u8 = undefined;
         const resp = handleWhipEndpoint(req_slice, &loc_buf, &etag_buf, &sdp_buf);
-        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
-        recordTelemetry(req_slice, resp.status, 250_000);
+        observation.respond(pump, ev, &resp) catch {};
         return;
     }
 
     if (std.mem.startsWith(u8, parsed_head.path, "/static/")) {
+        observation.admission.route = .{ .local = .static };
         if (static_dir) |sdir| {
             const slot = acquireStaticBufSlot() orelse {
                 var busy = http_server.Response{ .status = 503, .body = .{ .slice = "static buffers busy" } };
                 addCorsResponseHeaders(&busy, allow_origin, vary_static_origin);
-                pump.respondStream(ev.conn_id, ev.stream_id, &busy) catch {};
-                recordTelemetry(req_slice, 503, 100_000);
+                observation.respond(pump, ev, &busy) catch {};
                 return;
             };
             var etag_buf: [64]u8 = undefined;
@@ -1643,26 +1769,25 @@ fn dispatchPumpRequest(
                 break :blk false;
             };
             if (retained) {
-                pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {
+                observation.respond(pump, ev, &resp) catch {
                     StaticBufSlot.releaseFn(slot);
                 };
             } else {
-                pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+                observation.respond(pump, ev, &resp) catch {};
                 StaticBufSlot.releaseFn(slot);
             }
-            recordTelemetry(req_slice, resp.status, 200_000);
         } else {
             var clean_buf: [512]u8 = undefined;
             const status: u16 = if (http_middleware.sanitizeStaticPath(parsed_head.path["/static/".len..], &clean_buf)) |_| 404 else |_| 400;
             var resp = http_server.Response{ .status = status, .body = .{ .slice = "not found" } };
             addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
-            pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
-            recordTelemetry(req_slice, status, 100_000);
+            observation.respond(pump, ev, &resp) catch {};
         }
         return;
     }
 
     if (parsed_head.method == .GET and std.mem.eql(u8, parsed_head.path, "/events")) {
+        observation.admission.route = .{ .local = .sse };
         if (ev.stream_id > 0) {
             const sse_payload = "id: 1\nevent: tick\ndata: hello-sse\n\nid: 2\nevent: tick\ndata: world-sse\n\n";
             var resp = http_server.Response{
@@ -1671,30 +1796,29 @@ fn dispatchPumpRequest(
                 .body = .{ .slice = sse_payload },
             };
             _ = resp.addHeader("Cache-Control", "no-cache");
-            pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+            observation.respond(pump, ev, &resp) catch {};
         } else {
             pump.beginSse(ev.conn_id) catch return;
+            observation.status = 200;
             pump.sendSseEvent(ev.conn_id, "1", "tick", "hello-sse", null) catch {};
             pump.sendSseEvent(ev.conn_id, "2", "tick", "world-sse", null) catch {};
         }
-        recordTelemetry(req_slice, 200, 200_000);
         return;
     }
 
     if (parsed_head.method == .GET and std.mem.eql(u8, parsed_head.path, "/ws")) {
+        observation.admission.route = .{ .local = .websocket };
         if (ev.stream_id > 0) {
             const bad = http_server.Response{ .status = 400, .body = .{ .slice = "websocket upgrade requires HTTP/1.1" } };
-            pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
-            recordTelemetry(req_slice, 400, 100_000);
+            observation.respond(pump, ev, &bad) catch {};
             return;
         }
         if (findHeaderValue(req_slice, "Sec-WebSocket-Key")) |ws_key| {
-            pump.upgradeWebSocket(ev.conn_id, ws_key) catch {};
-            recordTelemetry(req_slice, 101, 200_000);
+            pump.upgradeWebSocket(ev.conn_id, ws_key) catch return;
+            observation.status = 101;
         } else {
             const bad = http_server.Response{ .status = 400, .body = .{ .slice = "missing key" } };
-            pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
-            recordTelemetry(req_slice, 400, 100_000);
+            observation.respond(pump, ev, &bad) catch {};
         }
         return;
     }
@@ -1705,7 +1829,9 @@ fn dispatchPumpRequest(
     const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
 
     var reply_scratch: [8192]u8 = undefined;
-    var resp = app.dispatchRawWithContext(req_slice, peer_cert_ptr, ev.now_ns, null, &reply_scratch);
+    observation.enterApplication(parsed_head.method, request_path);
+    var resp = app.dispatchRawWithContext(req_slice, peer_cert_ptr, ev.now_ns, &observation, &reply_scratch);
+    if (resp.status == 425) observation.admission.route = .{ .local = .rejected };
     if (allow_origin) |ao| {
         _ = resp.addHeader("Access-Control-Allow-Origin", ao);
     }
@@ -1714,15 +1840,13 @@ fn dispatchPumpRequest(
         const sl = resp.body.slice;
         const slot = acquireStaticBufSlot() orelse {
             const busy = http_server.Response{ .status = 503, .body = .{ .slice = "response buffers busy" } };
-            pump.respondStream(ev.conn_id, ev.stream_id, &busy) catch {};
-            recordTelemetry(req_slice, 503, 100_000);
+            observation.respond(pump, ev, &busy) catch {};
             return;
         };
         if (sl.len > slot.data.len) {
             StaticBufSlot.releaseFn(slot);
             const too_large = http_server.Response{ .status = 500, .body = .{ .slice = "response too large" } };
-            pump.respondStream(ev.conn_id, ev.stream_id, &too_large) catch {};
-            recordTelemetry(req_slice, 500, 100_000);
+            observation.respond(pump, ev, &too_large) catch {};
             return;
         }
         @memcpy(slot.data[0..sl.len], sl);
@@ -1734,14 +1858,17 @@ fn dispatchPumpRequest(
             .nextFn = StaticBufSlot.nextFn,
             .releaseFn = StaticBufSlot.releaseFn,
         } };
-        pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {
+        observation.respond(pump, ev, &resp) catch {
             StaticBufSlot.releaseFn(slot);
         };
-        recordTelemetry(req_slice, resp.status, 250_000);
         return;
     }
-    pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
-    recordTelemetry(req_slice, resp.status, 250_000);
+    observation.respond(pump, ev, &resp) catch |err| {
+        // H2 clears an adopted stream itself if submission fails.
+        if (err != error.H2SubmitFailed and resp.body == .stream) {
+            if (resp.body.stream.releaseFn) |release| release(resp.body.stream.ctx);
+        }
+    };
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -1914,7 +2041,9 @@ pub fn main(init: std.process.Init) !void {
         };
     }
     defer if (managed_routes) |*control| control.deinit();
+    installRouteMeters();
 
+    const handoff = QueuedProxyHandoff{ .io = io, .pump = &global_pump };
     if (origin_queue_prototype) {
         if (builtin.os.tag != .linux) return error.OriginQueuePrototypeRequiresLinux;
         if (managed_routes == null) return error.OriginQueuePrototypeRequiresManagedRoutes;
@@ -1923,7 +2052,7 @@ pub fn main(init: std.process.Init) !void {
         queued_origins = scheduler;
     }
     defer if (queued_origins) |scheduler| {
-        scheduler.deinit();
+        scheduler.deinit(handoff);
         init.gpa.destroy(scheduler);
         queued_origins = null;
     };
@@ -2158,21 +2287,25 @@ pub fn main(init: std.process.Init) !void {
                 .http_request => |req_ev| {
                     if (max_requests == 0 or global_requests_total.load(.acquire) < max_requests) {
                         dispatchPumpRequest(io, pump, &app, req_ev, static_dir, cors_origin, admin_token);
-                    } else if (req_ev.stream_id > 0) {
-                        const busy = http_server.Response{ .status = 503, .body = .{ .slice = "draining" } };
-                        pump.respondStream(req_ev.conn_id, req_ev.stream_id, &busy) catch {};
                     } else {
-                        pump.closeConn(req_ev.conn_id);
+                        var observation = Observation.begin(io);
+                        if (req_ev.stream_id > 0) {
+                            const busy = http_server.Response{ .status = 503, .body = .{ .slice = "draining" } };
+                            observation.respond(pump, req_ev, &busy) catch {};
+                        } else {
+                            pump.closeConn(req_ev.conn_id);
+                        }
+                        observation.finish(io);
                     }
                 },
                 .ws_frame => |ws_ev| {
                     pump.sendWsFrame(ws_ev.conn_id, ws_ev.opcode, ws_ev.slice()) catch {};
                 },
-                .closed => |closed| if (queued_origins) |scheduler| scheduler.cancel(closed.conn_id),
+                .closed => |closed| if (queued_origins) |scheduler| scheduler.cancel(closed.conn_id, handoff),
                 else => {},
             }
         }
-        if (queued_origins) |scheduler| scheduler.tick(@intCast(std.Io.Clock.awake.now(io).nanoseconds), managed_routes.?.tag, pump, queuedRequestLive, completeQueuedProxy);
+        if (queued_origins) |scheduler| scheduler.tick(@intCast(std.Io.Clock.awake.now(io).nanoseconds), managed_routes.?.tag, handoff);
         _ = pump.tick(now_ns);
     }
 

@@ -1544,6 +1544,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         pub fn respond(self: *Self, conn_id: ConnId, resp: *const http_server.Response) !void {
+            _ = try self.respondHttp1WithStatus(conn_id, resp);
+        }
+
+        fn respondHttp1WithStatus(self: *Self, conn_id: ConnId, resp: *const http_server.Response) !u16 {
+            const status = resp.status;
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
             if (!slot.handshake_done) return error.HandshakeIncomplete;
@@ -1557,7 +1562,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (resp.body == .stream) {
                     if (resp.body.stream.releaseFn) |rel| rel(resp.body.stream.ctx);
                 }
-                return;
+                return 500;
             };
 
             slot.body_stream.clear();
@@ -1615,9 +1620,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.request_dispatched = false;
             }
             self.pumpBodyStream(slot);
-            if (!slot.active) return;
-            self.drainFilterIntoTx(slot);
-            self.flushPendingEvents();
+            if (slot.active) {
+                self.drainFilterIntoTx(slot);
+                self.flushPendingEvents();
+            }
+            return status;
         }
 
         /// Transfers ownership on success and releases the buffer after the final write or disconnect.
@@ -1769,7 +1776,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         pub fn respondStream(self: *Self, conn_id: ConnId, stream_id: i32, resp: *const http_server.Response) !void {
-            return self.submitH2Response(conn_id, stream_id, resp, true);
+            _ = try self.respondStreamWithStatus(conn_id, stream_id, resp);
+        }
+
+        /// Returns the HTTP status handed to the transport, including an HTTP/1 formatting fallback.
+        pub fn respondStreamWithStatus(self: *Self, conn_id: ConnId, stream_id: i32, resp: *const http_server.Response) !u16 {
+            if (stream_id <= 0) return self.respondHttp1WithStatus(conn_id, resp);
+            const status = resp.status;
+            try self.submitH2Response(conn_id, stream_id, resp, true);
+            return status;
         }
 
         fn submitH2Response(
@@ -1779,9 +1794,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             resp: *const http_server.Response,
             flush_now: bool,
         ) !void {
-            if (stream_id <= 0) {
-                return self.respond(conn_id, resp);
-            }
+            assert(stream_id > 0);
             if (comptime !use_h2) return error.H2Disabled;
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
@@ -2799,6 +2812,53 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 /// Pure-Zig non-blocking HTTP/1.1 + WebSocket (`ws://`) + SSE + streaming `BodySource` pump (0 C deps).
 pub fn HttpPump(comptime max_conns: u32, comptime max_events: u32) type {
     return StreamPump(PassThroughFilter, max_conns, max_events);
+}
+
+test "HTTP/1 response handoff reports its formatted status and releases the replaced stream" {
+    var pump = try HttpPump(2, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+
+    const request = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
+    const conn = try pump.openConn(0);
+    _ = try pump.feedRaw(conn, request, 0);
+    while (pump.pollEvent()) |_| {}
+    const Producer = struct {
+        fn next(_: *anyopaque, _: []u8) anyerror!?u32 {
+            unreachable; // The fallback has its own fixed body.
+        }
+
+        fn release(ctx: *anyopaque) void {
+            const releases: *usize = @ptrCast(@alignCast(ctx));
+            releases.* += 1;
+        }
+    };
+    var releases: usize = 0;
+    var resp = http_server.Response{
+        .status = 201,
+        .body = .{ .stream = .{ .ctx = &releases, .nextFn = Producer.next, .releaseFn = Producer.release } },
+    };
+    const notes: [12 * 1024]u8 = @splat('a');
+    try std.testing.expect(resp.addHeader("Example-Notes", &notes));
+    try std.testing.expectEqual(@as(u16, 500), try pump.respondStreamWithStatus(conn, 0, &resp));
+    var wire: [256]u8 = undefined;
+    const n = pump.drainRaw(conn, &wire);
+    try std.testing.expect(std.mem.startsWith(u8, wire[0..n], "HTTP/1.1 500 Internal Server Error\r\n"));
+    try std.testing.expectEqual(@as(usize, 1), releases);
+
+    const next = try pump.openConn(1);
+    _ = try pump.feedRaw(next, request, 1);
+    while (pump.pollEvent()) |_| {}
+    var created = http_server.Response{ .status = 201 };
+    created.body = .{ .stream = .{ .ctx = &created.status, .nextFn = struct {
+        fn end(ctx: *anyopaque, _: []u8) anyerror!?u32 {
+            const next_status: *u16 = @ptrCast(@alignCast(ctx));
+            next_status.* = 204;
+            return null;
+        }
+    }.end } };
+    try std.testing.expectEqual(@as(u16, 201), try pump.respondStreamWithStatus(next, 0, &created));
+    try std.testing.expectEqual(@as(u16, 204), created.status);
+    try std.testing.expect(std.mem.startsWith(u8, wire[0..pump.drainRaw(next, &wire)], "HTTP/1.1 201 "));
 }
 
 test "HttpPump (StreamPump(PassThroughFilter)) serves HTTP/1.1, chunked requests, PROXY v2, ws:// echo, and SSE with zero C deps" {

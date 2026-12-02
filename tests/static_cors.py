@@ -31,7 +31,7 @@ def service(binary, directory, origin):
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
-    args = [binary, "--port", str(port)]
+    args = [binary, "--port", str(port), "--admin-token", "fixture"]
     if directory is not None:
         args.extend(["--static-dir", str(directory)])
     if origin is not None:
@@ -118,6 +118,12 @@ def check_wire(binary, directory):
             status, fields, _ = get(method="POST", headers=(origin, "Sec-Fetch-Site: cross-site"))
             assert status == 403
             check_headers(fields, allowed, True)
+            status, _, metrics = get(path="/metrics", headers=("Authorization: Bearer fixture",))
+            assert status == 200
+            passes = 1 if version == "1.1" else 2
+            for label, count in (("static", 9), ("rejected", 3)):
+                series = f'sluice_route_request_duration_seconds_count{{route="{label}",host="",upstream=""}}'
+                assert f"{series} {passes * count}\n".encode() in metrics
 
     long_origin = "a" * 2048 + "://app.example"
     small = b"static" * 1024

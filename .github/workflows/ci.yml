@@ -59,8 +59,12 @@ jobs:
       - name: Verify static CORS over HTTP/1.1, HTTP/2 and the browser cache
         run: python3 tests/static_cors.py zig-out/bin/sluice-server --browser google-chrome
 
-      - name: Exercise two-origin proxy scheduling on loopback
-        run: python3 tests/origin_queues.py zig-out/bin/sluice-server --rounds 3
+      - name: Verify queued proxy scheduling and HTTP/3 route metrics
+        run: |
+          python3 -m venv "$RUNNER_TEMP/route-tests"
+          "$RUNNER_TEMP/route-tests/bin/pip" install h2==4.3.0 aioquic==1.9.2
+          "$RUNNER_TEMP/route-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --rounds 3 --http2
+          "$RUNNER_TEMP/route-tests/bin/python" tests/route_metrics_h3.py zig-out/bin/sluice-server
 
       - name: Verify downstream consumer package build
         run: |

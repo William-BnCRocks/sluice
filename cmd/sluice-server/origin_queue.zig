@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const http = @import("http_server");
 const wire = @import("http_wire");
+const Admission = @import("request_metrics.zig").Admission;
 
 pub const request_timeout_ns = 1500 * std.time.ns_per_ms;
 const connect_timeout_ns = 500 * std.time.ns_per_ms;
@@ -12,7 +13,14 @@ const queue_depth = 4;
 const Event = http.stream_pump.HttpRequestEvent;
 const Endpoint = std.Io.net.Ip4Address;
 
+pub const Result = union(enum) {
+    canceled,
+    failed: u16,
+    response: struct { status: u16, bytes: []u8 },
+};
+
 pub const Job = struct {
+    admission: Admission,
     ev: Event,
     generation: [34]u8,
     allow_origin: ?[]const u8,
@@ -20,8 +28,6 @@ pub const Job = struct {
     sequence: u64,
     retry_safe: bool,
     deadline: i64,
-    request: [20480]u8,
-    request_len: usize,
     forwarded: [20480]u8,
     forwarded_len: usize,
 };
@@ -253,7 +259,8 @@ const Lane = struct {
         self.pending[index] = null;
     }
 
-    fn abandon(self: *Lane, index: usize) void {
+    fn abandon(self: *Lane, index: usize, handoff: anytype, result: Result) void {
+        handoff.complete(&self.pending[index].?, result);
         if (self.active == index) {
             self.close();
             self.active = null;
@@ -280,10 +287,12 @@ pub const Scheduler = struct {
     lanes: [2]Lane = .{ .{}, .{} },
     sequence: u64 = 0,
 
-    pub fn deinit(self: *Scheduler) void {
+    pub fn deinit(self: *Scheduler, handoff: anytype) void {
         for (&self.lanes) |*lane| {
             lane.close();
-            for (0..lane.pending.len) |i| lane.clearJob(i);
+            for (&lane.pending, 0..) |*entry, i| {
+                if (entry.* != null) lane.abandon(i, handoff, .canceled);
+            }
             std.crypto.secureZero(u8, &lane.response);
         }
     }
@@ -303,7 +312,7 @@ pub const Scheduler = struct {
         return deadline;
     }
 
-    pub fn submit(self: *Scheduler, route: *const http.proxy.ProxyRoute, generation: [34]u8, ev: Event, method: wire.Method, raw: []const u8, allow_origin: ?[]const u8) !void {
+    pub fn submit(self: *Scheduler, route: *const http.proxy.ProxyRoute, generation: [34]u8, ev: Event, method: wire.Method, raw: []const u8, allow_origin: ?[]const u8, admission: Admission) !void {
         if (raw.len > 20480) return error.RequestTooLarge;
         const host = route.upstream_host.slice();
         const endpoint = try Endpoint.parse(if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host, route.upstream_port);
@@ -338,38 +347,36 @@ pub const Scheduler = struct {
             job.deadline = ev.now_ns + request_timeout_ns;
             self.sequence += 1;
             job.sequence = self.sequence;
-            @memcpy(job.request[0..raw.len], raw);
-            job.request_len = raw.len;
             var ip: [16]u8 = undefined;
             const bytes = ev.peer_addr.ip_v4;
             const peer = try std.fmt.bufPrint(&ip, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
             job.forwarded_len = (try http.proxy.formatUpstreamRequestWithPersistence(raw, route, peer, &job.forwarded, true)).len;
+            job.admission = admission;
             return;
         }
         return error.QueueFull;
     }
 
-    pub fn cancel(self: *Scheduler, conn_id: u32) void {
+    pub fn cancel(self: *Scheduler, conn_id: u32, handoff: anytype) void {
         for (&self.lanes) |*lane| {
             for (&lane.pending, 0..) |*entry, i| {
-                if (entry.*) |*job| if (job.ev.conn_id == conn_id) lane.abandon(i);
+                if (entry.*) |*job| if (job.ev.conn_id == conn_id) lane.abandon(i, handoff, .canceled);
             }
         }
     }
 
-    pub fn tick(self: *Scheduler, now: i64, generation: [34]u8, ctx: anytype, comptime live: anytype, comptime complete: anytype) void {
-        if (comptime builtin.os.tag == .linux) self.tickWith(now, generation, SocketDriver{}, ctx, live, complete);
+    pub fn tick(self: *Scheduler, now: i64, generation: [34]u8, handoff: anytype) void {
+        if (comptime builtin.os.tag == .linux) self.tickWith(now, generation, SocketDriver{}, handoff);
     }
 
-    fn tickWith(self: *Scheduler, now: i64, generation: [34]u8, driver: anytype, ctx: anytype, comptime live: anytype, comptime complete: anytype) void {
+    fn tickWith(self: *Scheduler, now: i64, generation: [34]u8, driver: anytype, handoff: anytype) void {
         for (&self.lanes) |*lane| {
             for (&lane.pending, 0..) |*entry, i| {
                 if (entry.*) |*job| {
-                    if (!live(ctx, job.ev)) {
-                        lane.abandon(i);
+                    if (!handoff.live(job.ev)) {
+                        lane.abandon(i, handoff, .canceled);
                     } else if (now >= job.deadline) {
-                        complete(ctx, job, 504, null);
-                        lane.abandon(i);
+                        lane.abandon(i, handoff, .{ .failed = 504 });
                     }
                 }
             }
@@ -384,8 +391,7 @@ pub const Scheduler = struct {
                     lane.generation = next_generation;
                 }
                 driver.start(lane, index, now) catch {
-                    complete(ctx, &lane.pending[index].?, 502, null);
-                    lane.abandon(index);
+                    lane.abandon(index, handoff, .{ .failed = 502 });
                     continue;
                 };
             }
@@ -398,12 +404,11 @@ pub const Scheduler = struct {
                     lane.active = null;
                     continue;
                 }
-                complete(ctx, job, if (err == error.Deadline) 504 else 502, null);
-                lane.abandon(i);
+                lane.abandon(i, handoff, .{ .failed = if (err == error.Deadline) 504 else 502 });
                 continue;
             };
             if (done) {
-                complete(ctx, job, lane.frame.status, lane.response[lane.frame.start..lane.received]);
+                handoff.complete(job, .{ .response = .{ .status = lane.frame.status, .bytes = lane.response[lane.frame.start..lane.received] } });
                 if (!lane.frame.reusable) lane.close();
                 lane.clearJob(i);
                 lane.active = null;
@@ -437,6 +442,7 @@ test "held origin leaves capacity for another origin and expires once across rou
     const Receipts = struct {
         count: [8]u8 = @splat(0),
         status: [8]u16 = @splat(0),
+        cancellations: [8]u8 = @splat(0),
 
         reset_stream: i32 = 0,
 
@@ -444,21 +450,27 @@ test "held origin leaves capacity for another origin and expires once across rou
             return ev.stream_id == 0 or ev.stream_id != self.reset_stream;
         }
 
-        fn receive(self: *@This(), job: *const Job, status: u16, _: ?[]const u8) void {
-            self.count[job.ev.conn_id] += 1;
-            self.status[job.ev.conn_id] = status;
+        fn complete(self: *@This(), job: *const Job, result: Result) void {
+            const id = job.ev.conn_id;
+            switch (result) {
+                .canceled => self.cancellations[id] += 1,
+                .failed => |status| self.status[id] = status,
+                .response => |resp| self.status[id] = resp.status,
+            }
+            self.count[id] += 1;
         }
     };
     const scheduler = try std.testing.allocator.create(Scheduler);
     defer std.testing.allocator.destroy(scheduler);
     scheduler.* = .{};
-    defer scheduler.deinit();
     var slow_buf: [256]u8 = undefined;
     var fast_buf: [256]u8 = undefined;
     var slow_pair = try Pair.init(&slow_buf);
     var fast_pair = try Pair.init(&fast_buf);
     var driver: Driver = .{ .slow = &slow_pair, .fast = &fast_pair };
     var receipts: Receipts = .{};
+    defer scheduler.deinit(&receipts);
+    const admission: Admission = .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 };
     var slow = http.proxy.ProxyRoute{ .upstream_port = 8001 };
     try slow.upstream_host.set("127.0.0.1");
     try slow.path_prefix.set("/");
@@ -471,52 +483,61 @@ test "held origin leaves capacity for another origin and expires once across rou
     for (1..5) |id| {
         ev.conn_id = @intCast(id);
         ev.stream_id = if (id == 2) 11 else 0;
-        try scheduler.submit(&slow, old, ev, .GET, raw, null);
+        try scheduler.submit(&slow, old, ev, .GET, raw, null, admission);
     }
     ev.conn_id = 5;
-    try std.testing.expectError(error.QueueFull, scheduler.submit(&slow, old, ev, .GET, raw, null));
-    try scheduler.submit(&fast, old, ev, .GET, raw, null);
+    try std.testing.expectError(error.QueueFull, scheduler.submit(&slow, old, ev, .GET, raw, null, admission));
+    try scheduler.submit(&fast, old, ev, .GET, raw, null, admission);
     const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     _ = try fast_pair.endpoint(.b).write(reply);
-    scheduler.tickWith(10, old, &driver, &receipts, Receipts.live, Receipts.receive);
+    scheduler.tickWith(10, old, &driver, &receipts);
     try std.testing.expectEqual(200, receipts.status[5]);
     try std.testing.expectEqual(0, receipts.count[1]);
     receipts.reset_stream = 11;
-    scheduler.tickWith(15, old, &driver, &receipts, Receipts.live, Receipts.receive);
+    scheduler.tickWith(15, old, &driver, &receipts);
     ev.conn_id = 7;
     ev.now_ns = 16;
-    try scheduler.submit(&slow, new, ev, .GET, raw, null);
-    try std.testing.expectError(error.QueueFull, scheduler.submit(&slow, new, ev, .GET, raw, null));
+    try scheduler.submit(&slow, new, ev, .GET, raw, null, admission);
+    try std.testing.expectError(error.QueueFull, scheduler.submit(&slow, new, ev, .GET, raw, null, admission));
     ev.conn_id = 6;
     ev.now_ns = 20;
     // The replacement route selects the fast endpoint, while the original jobs retain their selection.
-    try scheduler.submit(&fast, new, ev, .GET, raw, null);
+    try scheduler.submit(&fast, new, ev, .GET, raw, null, admission);
     _ = try fast_pair.endpoint(.b).write(reply);
-    scheduler.tickWith(21, new, &driver, &receipts, Receipts.live, Receipts.receive);
+    scheduler.tickWith(21, new, &driver, &receipts);
     try std.testing.expectEqual(8002, driver.started_on[6]);
     try std.testing.expectEqual(8001, driver.started_on[1]);
     try std.testing.expectEqual(200, receipts.status[6]);
-    scheduler.tickWith(request_timeout_ns + 1, new, &driver, &receipts, Receipts.live, Receipts.receive);
-    scheduler.tickWith(request_timeout_ns + 2, new, &driver, &receipts, Receipts.live, Receipts.receive);
+    scheduler.tickWith(request_timeout_ns + 1, new, &driver, &receipts);
+    scheduler.tickWith(request_timeout_ns + 2, new, &driver, &receipts);
     for ([_]usize{ 1, 3, 4 }) |id| {
         try std.testing.expectEqual(504, receipts.status[id]);
         try std.testing.expectEqual(1, receipts.count[id]);
     }
-    try std.testing.expectEqual(0, receipts.count[2]);
+    try std.testing.expectEqual(1, receipts.cancellations[2]);
+    try std.testing.expectEqual(1, receipts.count[2]);
     try std.testing.expectEqual(0, driver.started_on[3]);
-    scheduler.tickWith(request_timeout_ns + 17, new, &driver, &receipts, Receipts.live, Receipts.receive);
+    scheduler.tickWith(request_timeout_ns + 17, new, &driver, &receipts);
     try std.testing.expectEqual(8001, driver.started_on[7]);
     try std.testing.expectEqual(1, receipts.count[7]);
     try std.testing.expect(!scheduler.busy());
 
     ev.conn_id = 1;
     ev.now_ns = request_timeout_ns + 20;
-    try scheduler.submit(&slow, new, ev, .GET, raw, null);
-    scheduler.tickWith(ev.now_ns, new, &driver, &receipts, Receipts.live, Receipts.receive);
+    try scheduler.submit(&slow, new, ev, .GET, raw, null, admission);
+    scheduler.tickWith(ev.now_ns, new, &driver, &receipts);
     try std.testing.expect(scheduler.busy());
-    scheduler.cancel(ev.conn_id);
+    scheduler.cancel(ev.conn_id, &receipts);
+    scheduler.cancel(ev.conn_id, &receipts);
     try std.testing.expect(!scheduler.busy());
-    try std.testing.expectEqual(1, receipts.count[1]);
+    try std.testing.expectEqual(2, receipts.count[1]); // earlier 504, then disconnect
+    try std.testing.expectEqual(1, receipts.cancellations[1]);
+
+    try scheduler.submit(&slow, new, ev, .GET, raw, null, admission);
+    scheduler.deinit(&receipts);
+    try std.testing.expect(!scheduler.busy());
+    try std.testing.expectEqual(3, receipts.count[1]);
+    try std.testing.expectEqual(2, receipts.cancellations[1]);
 }
 
 test "complete persistent and close-delimited replies at their HTTP framing boundaries" {
