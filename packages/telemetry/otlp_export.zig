@@ -276,13 +276,10 @@ const ResponseScratch = struct {
 /// Trust anchors for an `https` collector, owned by the export worker.
 const Roots = struct {
     bundle: Certificate.Bundle = .empty,
-    /// Shared with the TLS client, which reads `bundle` under it and, on
-    /// Windows, may swap in a refreshed system bundle.
+    /// Shared with the TLS client while it reads the selected bundle.
     lock: std.Io.RwLock = .init,
     /// `bundle` holds the system roots or the anchors given to `trustOnly`.
     loaded: bool = false,
-    /// Only `bundle` is trusted; the OS is never asked for a missing root.
-    exclusive: bool = false,
 
     /// Loads the system roots once. A failed scan leaves no partial bundle
     /// behind and is retried by the next attempt.
@@ -339,7 +336,8 @@ const Session = struct {
                 .io = io,
                 .lock = &roots.lock,
                 .bundle = &roots.bundle,
-                .allow_system_fallback = !roots.exclusive,
+                // Online root retrieval can outlive the attempt deadline.
+                .allow_system_fallback = false,
             } },
             .read_buffer = &self.plain_in,
             .write_buffer = &self.plain_out,
@@ -499,7 +497,7 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
         /// `run` returns.
         pub fn trustOnly(self: *Self, bundle: Certificate.Bundle) void {
             assert(!self.roots.loaded);
-            self.roots = .{ .bundle = bundle, .loaded = true, .exclusive = true };
+            self.roots = .{ .bundle = bundle, .loaded = true };
         }
 
         /// Worker body. Returns after `stop` once the queue is flushed or
