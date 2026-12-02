@@ -87,7 +87,7 @@ const PeerCtx = struct {
     authorization: RequestField = .{},
     traceparent: RequestField = .{},
     external_body: ?OwnedBody = null,
-    body_acked: u64 = 0,
+    response_stream_closed: bool = false,
     fetch_site: RequestField = .{},
     origin: RequestField = .{},
     preflight: bool = false,
@@ -226,13 +226,20 @@ fn h3SrvRecvHeader(
         }
     } else if (peer.request_fn != null) {
         if (std.mem.eql(u8, key, "authorization")) peer.authorization.set(value.?);
-        if (std.mem.eql(u8, key, "traceparent") and val.len == 55) peer.traceparent.set(value.?);
+        if (std.mem.eql(u8, key, "traceparent")) peer.traceparent.set(value.?);
         if (std.mem.eql(u8, key, "sec-fetch-site")) peer.fetch_site.set(value.?);
         if (std.mem.eql(u8, key, "origin")) peer.origin.set(value.?);
         if (std.mem.eql(u8, key, "access-control-request-method")) peer.preflight = true;
         if (std.mem.eql(u8, key, "early-data") and std.mem.eql(u8, val, "1")) peer.early_data = true;
     }
     return 0;
+}
+
+fn responseBody(peer: *const PeerCtx) []const u8 {
+    return if (peer.external_body) |owned| owned.bytes else if (peer.dispatch_fn != null or peer.request_fn != null or peer.invalid_target)
+        peer.srv_resp_body[0..peer.srv_resp_body_len]
+    else
+        "ok-h3";
 }
 
 fn h3SrvReadData(
@@ -246,19 +253,16 @@ fn h3SrvReadData(
 ) callconv(.c) isize {
     if (veccnt == 0) return 0;
     const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
-    const body: []const u8 = if (peer.external_body) |owned| owned.bytes else if (peer.dispatch_fn != null or peer.request_fn != null or peer.invalid_target)
-        peer.srv_resp_body[0..peer.srv_resp_body_len]
-    else
-        "ok-h3";
+    const body = responseBody(peer);
     vec[0].base = @constCast(body.ptr);
     vec[0].len = body.len;
     pflags.* |= c.NGHTTP3_DATA_FLAG_EOF;
     return 1;
 }
 
-fn h3BodyAcked(_: ?*c.nghttp3_conn, stream_id: i64, len: u64, ctx: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+fn responseStreamClosed(_: ?*c.ngtcp2_conn, _: u32, stream_id: i64, _: u64, ctx: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
     const peer: *PeerCtx = @ptrCast(@alignCast(ctx.?));
-    if (peer.request_stream == stream_id) peer.body_acked += len;
+    if (peer.request_stream == stream_id) peer.response_stream_closed = true;
     return 0;
 }
 
@@ -1207,6 +1211,7 @@ pub fn serveOneH3WithSource(
     srv_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     srv_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
     srv_cbs.recv_stream_data = quicRecvStreamData;
+    srv_cbs.stream_close = responseStreamClosed;
     srv_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
     srv_cbs.extend_max_stream_data = streamCreditExtended;
 
@@ -1293,7 +1298,6 @@ pub fn serveOneH3WithSource(
         var h3_cbs = std.mem.zeroes(c.nghttp3_callbacks);
         h3_cbs.recv_header = h3SrvRecvHeader;
         h3_cbs.end_stream = h3SrvEndStream;
-        h3_cbs.acked_stream_data = h3BodyAcked;
         if (c.nghttp3_conn_server_new(&srv_peer.h3, &h3_cbs, &h3_settings, null, &srv_peer) != 0) {
             return error.H3InitFailed;
         }
@@ -1353,11 +1357,8 @@ pub fn serveOneH3WithSource(
                 try bindH3ControlStreams(&srv_peer);
             }
             try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts);
-            if (srv_peer.response_submitted and (srv_peer.external_body == null or srv_peer.body_acked >= srv_peer.external_body.?.bytes.len)) {
-                // One extra flush ensures the H3 response DATA+FIN packet is on the wire.
-                try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, quicTimestamp(io));
-                return;
-            }
+            // QUIC stream closure includes the response headers and FIN, even for an empty body.
+            if (srv_peer.response_submitted and srv_peer.response_stream_closed) return;
         }
     }
 }

@@ -129,7 +129,7 @@ The authenticated `/metrics` scrape includes `sluice_route_request_duration_seco
 
 Proxy series use the configured host pattern, path prefix and upstream endpoint. A wildcard route has one series across all matching hosts and query strings. An upstream change creates a distinct series. Unchanged routes retain their counters through configuration reloads. The bounded registry keeps recently retired meters until their slots are needed and protects any meter with a request in flight.
 
-The existing process-wide histogram remains available. Spans use a wall-clock start, a monotonic duration and the caller's valid W3C trace ID and parent span ID.
+The existing process-wide histogram remains available. Spans use a wall-clock start, a monotonic duration and the caller's valid W3C trace ID and parent span ID. These spans measure local work. The proxy forwards the caller's trace context unchanged, so the caller span is the parent of both the Sluice and upstream spans.
 
 ### Preview and publish HTTP proxy routes
 

@@ -121,8 +121,16 @@ def run(binary, check_http2=False, check_http3=False):
         # Request counters survive an unconsumed 64-entry span ring and query churn.
         for i in range(70):
             assert request(f"/item?q={i}", headers={"Host": "another.example.test"})[2] == b"first"
+        # Only requests that reach the upstream belong to this route.
+        proxy_headers = {"Host": "another.example.test"}
+        assert request("/item", headers={**proxy_headers, "Origin": "https://denied.example"})[0] == 403
+        assert request("/item", headers={**proxy_headers, **auth})[0] == 403
+        assert request("/item", "OPTIONS", headers={**proxy_headers, "Origin": "https://allowed.example.test",
+                                                      "Access-Control-Request-Method": "GET"})[0] == 204
+        assert request("/admin/drain", "POST", headers={**auth, "Early-Data": "1"})[0] == 425
         overflow_scrape = request("/metrics", headers=auth)[2]
         assert b"sluice_route_request_duration_seconds_count{" + label + b"} 71\n" in overflow_scrape
+        assert b'sluice_route_request_duration_seconds_count{route="rejected",host="",upstream=""} 4\n' in overflow_scrape
         assert b"another.example.test" not in overflow_scrape and b"/item" not in overflow_scrape
         for protected in ("/metrics", "/metrics?format=text", "/admin/routes", "/admin/routes?readback"):
             assert request(protected)[0] == 401
@@ -178,9 +186,15 @@ def run(binary, check_http2=False, check_http3=False):
         bad = json.dumps({"routes": [exact, exact]}).encode()
         publication = dict(auth, **{"If-Match": tag, "Idempotency-Key": "publish-1"})
         assert request(apply, "POST", candidate, auth)[0] == 428
+        route_series = b'sluice_route_request_duration_seconds_count{route="/admin/routes",host="",upstream=""}'
+        def control_count():
+            return int(next(line.split()[-1] for line in request("/metrics", headers=auth)[2].splitlines()
+                            if line.startswith(route_series)))
+        admitted = control_count()
         assert request(apply, "POST", candidate, {**publication, "Sec-Fetch-Site": "cross-site"})[0] == 403
         assert request(apply, "POST", candidate, {**publication, "Early-Data": "1"})[0] == 425
         assert request(apply, "POST", candidate, {**publication, "Origin": "https://other.example.test"})[0] == 403
+        assert control_count() == admitted
         assert request("/admin/routes", headers=auth)[1]["ETag"] == tag
         status, _, detail = request(apply, "POST", bad, publication)
         assert status == 400 and json.loads(detail)["route_index"] == 1

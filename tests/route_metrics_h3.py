@@ -1,10 +1,8 @@
 """Verify complete HTTP/3 metrics scrapes with aioquic and a generated mutual-TLS chain."""
 import asyncio
-from http.client import HTTPSConnection
 import json
 from pathlib import Path
 import socket
-import ssl
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -38,12 +36,14 @@ class Client(QuicConnectionProtocol):
                 self.finished.set_result((self.status, bytes(self.body)))
 
 
-async def get(config, port, path):
+async def get(config, port, path, duplicate_parent=False, authorized=True):
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as client:
         stream = client._quic.get_next_available_stream_id()
         client.http.send_headers(stream, [
             (b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"),
-            (b":path", path.encode()), (b"authorization", b"Bearer fixture-token"),
+            (b":path", path.encode()),
+            *([(b"authorization", b"Bearer fixture-token")] if authorized else []),
+            *([(b"traceparent", b"invalid")] if duplicate_parent else []),
             (b"traceparent", f"00-{TRACE}-{PARENT}-01".encode()),
         ], end_stream=True)
         client.transmit()
@@ -60,7 +60,7 @@ def run(binary, directory, count):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     proc = subprocess.Popen([binary, "--port", str(port), "--mtls-dir", str(chain), "--routes-file", str(table),
-                             "--admin-token", "fixture-token", "--h3-max", "9"])
+                             "--admin-token", "fixture-token", "--h3-max", "11"])
     try:
         for _ in range(300):
             if proc.poll() is not None:
@@ -94,15 +94,15 @@ def run(binary, directory, count):
         assert status == 200
         assert b'sluice_route_request_duration_seconds_count{route="/api/jobs/:id",host="",upstream=""} 1\n' in data
         assert b'sluice_route_request_duration_seconds_count{route="unmatched",host="",upstream=""} 3\n' in data
-        tls = ssl.create_default_context(cafile=str(chain / "ca.pem"))
-        tls.load_cert_chain(chain / "client.crt", chain / "client.key")
-        conn = HTTPSConnection("127.0.0.1", port, context=tls, timeout=4)
-        try:
-            conn.request("GET", "/admin/spans", headers={"Authorization": "Bearer fixture-token"})
-            spans = json.loads(conn.getresponse().read())["resourceSpans"][0]["scopeSpans"][0]["spans"]
-        finally:
-            conn.close()
+        assert asyncio.run(get(cfg, port, "/healthz", duplicate_parent=True))[0] == 200
+        status, data = asyncio.run(get(cfg, port, "/admin/spans"))
+        assert status == 200 and len(data) > 512
+        spans = json.loads(data)["resourceSpans"][0]["scopeSpans"][0]["spans"]
         assert sum(s["traceId"] == TRACE and s.get("parentSpanId") == PARENT for s in spans) == 8
+        assert any(s["traceId"] != TRACE and not s.get("parentSpanId") for s in spans)
+        cfg.max_stream_data = 8
+        status, data = asyncio.run(get(cfg, port, "/admin/spans", authorized=False))
+        assert (status, data) == (401, b"")
         print(f"Verified eight traced HTTP/3 responses with {count} route(s) and a 512-byte receive window.")
     finally:
         proc.terminate()

@@ -1393,26 +1393,17 @@ fn dispatchPumpRequest(
     };
 
     const request_path = http_server.route_preview.pathWithoutQuery(parsed_head.path);
-    if (parsed_head.getHeader("traceparent")) |tp| observation.parent = telemetry.TraceContext.parseTraceparent(tp);
     const routing: admin_policy.Routing = if (managed_routes != null) .managed_proxy else if (global_proxy_config.route_count != 0) .legacy_proxy else .application;
     const operation = admin_policy.resolve(parsed_head.path, routing);
-    var route_index: usize = undefined;
-    const selected: ?http_server.proxy.ProxyRoute = if (operation != .upstream) null else blk: {
-        const host = parsed_head.getHeader("Host");
-        if (managed_routes) |*control| break :blk control.matchWithIndex(host, parsed_head.path, &route_index);
-        const route = global_proxy_config.matchRoute(host, parsed_head.path) orelse break :blk null;
-        route_index = (@intFromPtr(route) - @intFromPtr(&global_proxy_config.routes[0])) / @sizeOf(http_server.proxy.ProxyRoute);
-        break :blk route.*;
-    };
-    if (selected != null) {
-        lockState();
-        observation.route = global_meters.borrow(route_index);
-        unlockState();
-    } else if (operation == .upstream) observation.route = .{ .local = .unmatched };
     var authorization: ?[]const u8 = null;
     var proxy_operator_credential = false;
     var authorization_count: usize = 0;
+    var saw_traceparent = false;
     for (parsed_head.headers[0..parsed_head.header_count]) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "traceparent")) {
+            observation.parent = if (saw_traceparent) null else telemetry.TraceContext.parseTraceparent(header.value);
+            saw_traceparent = true;
+        }
         if (std.ascii.eqlIgnoreCase(header.name, "Authorization")) {
             authorization_count += 1;
             authorization = if (authorization_count == 1) header.value else null;
@@ -1463,8 +1454,6 @@ fn dispatchPumpRequest(
 
     if (managed_routes) |*control| {
         if (operation == .route_control) {
-            observation.route = .{ .local = .routes };
-            const prior_tag = control.tag;
             if (!pump.isLocalControlPeer(ev.conn_id) or
                 !http_middleware.checkCsrf(parsed_head.method, findHeaderValue(req_slice, "Sec-Fetch-Site")))
             {
@@ -1479,6 +1468,8 @@ fn dispatchPumpRequest(
                 observation.respond(pump, ev, &.{ .status = 503 }) catch {};
                 return;
             };
+            observation.route = .{ .local = .routes };
+            const prior_tag = control.tag;
             var diagnostic: [192]u8 = undefined;
             const reply = control.handle(io, @tagName(parsed_head.method), request_path, req_slice[parsed_head.body_offset..], .{
                 .file_digest = findHeaderValue(req_slice, "Sluice-Route-File-SHA256"),
@@ -1510,6 +1501,19 @@ fn dispatchPumpRequest(
     // Reverse proxy traffic is dispatched BEFORE Sluice's own CSRF check (SF-011) so upstream apps
     // manage their own CSRF policies while receiving verified client IP and original Host headers.
     if (operation == .upstream) {
+        var route_index: usize = undefined;
+        const selected: ?http_server.proxy.ProxyRoute = blk: {
+            const host = parsed_head.getHeader("Host");
+            if (managed_routes) |*control| break :blk control.matchWithIndex(host, parsed_head.path, &route_index);
+            const route = global_proxy_config.matchRoute(host, parsed_head.path) orelse break :blk null;
+            route_index = (@intFromPtr(route) - @intFromPtr(&global_proxy_config.routes[0])) / @sizeOf(http_server.proxy.ProxyRoute);
+            break :blk route.*;
+        };
+        if (selected != null) {
+            lockState();
+            observation.route = global_meters.borrow(route_index);
+            unlockState();
+        } else observation.route = .{ .local = .unmatched };
         if (selected) |*proxy_route| {
             const slot = acquireStaticBufSlot() orelse {
                 const busy = http_server.Response{ .status = 503, .body = .{ .slice = "proxy buffers busy" } };
@@ -1761,6 +1765,7 @@ fn dispatchPumpRequest(
     var reply_scratch: [8192]u8 = undefined;
     observation.enterApplication(parsed_head.method, request_path);
     var resp = app.dispatchRawWithContext(req_slice, peer_cert_ptr, ev.now_ns, &observation, &reply_scratch);
+    if (resp.status == 425) observation.route = .{ .local = .rejected };
     if (allow_origin) |ao| {
         _ = resp.addHeader("Access-Control-Allow-Origin", ao);
     }
