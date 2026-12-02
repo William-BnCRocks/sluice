@@ -82,6 +82,9 @@ jobs:
           "$RUNNER_TEMP/route-tests/bin/python" tests/route_metrics_h3.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/otlp_push.py zig-out/bin/sluice-server --http3
 
+      - name: Verify OTLP export to a loopback HTTPS collector with a private test CA
+        run: zig build otlp-tls-test
+
       - name: Verify downstream consumer package build
         run: |
           cd examples/hello-server

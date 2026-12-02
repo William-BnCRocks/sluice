@@ -180,10 +180,13 @@ pub fn build(b: *std.Build) void {
         http_wire_mod.addImport("c_proto", tc.createModule());
     }
 
+    // The OTLP exporter authenticates `https` collectors with the verified client.
+    const telemetry_tls_import: std.Build.Module.Import = .{ .name = "verified_tls_client", .module = b.modules.get("verified_tls_client").? };
     const telemetry_mod = b.addModule("telemetry", .{
         .root_source_file = b.path("packages/telemetry/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{telemetry_tls_import},
     });
 
     const http_middleware_mod = b.addModule("http_middleware", .{
@@ -423,6 +426,24 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "telemetry", .module = telemetry_mod }},
         }),
     });
+    // `zig build otlp-tls-test`: exports to a loopback HTTPS collector that
+    // presents a certificate from a throwaway CA trusted only by the fixture.
+    const otlp_tls_fixture = b.addExecutable(.{
+        .name = "otlp-tls-fixture",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/telemetry/otlp_tls_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "telemetry", .module = telemetry_mod }},
+        }),
+    });
+    const run_otlp_tls = b.addSystemCommand(&.{"python3"});
+    run_otlp_tls.addFileArg(b.path("tests/otlp_tls.py"));
+    run_otlp_tls.addArtifactArg(otlp_tls_fixture);
+    run_otlp_tls.addArtifactArg(otlp_resolve_fixture);
+    run_otlp_tls.has_side_effects = true;
+    const otlp_tls_step = b.step("otlp-tls-test", "Export spans to a loopback HTTPS collector with a private test CA (needs python3 and openssl)");
+    otlp_tls_step.dependOn(&run_otlp_tls.step);
     const otlp_test_options = b.addOptions();
     otlp_test_options.addOptionPath("resolver_fixture", otlp_resolve_fixture.getEmittedBin());
     const otlp_test_import: std.Build.Module.Import = .{ .name = "otlp_test_options", .module = otlp_test_options.createModule() };
@@ -452,7 +473,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("packages/telemetry/root.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{otlp_test_import},
+            .imports = &.{ otlp_test_import, telemetry_tls_import },
         }),
         http_middleware_mod,
         acme_mod,

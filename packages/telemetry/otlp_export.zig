@@ -9,6 +9,9 @@
 //!
 //! A collector name is resolved by a supervised helper process (see
 //! `otlp_resolve`), never in this process; IP literals are dialed directly.
+//! Each attempt dials the addresses itself and speaks HTTP/1.1 with
+//! `std.http.Reader` over one plain or verified TLS connection. `https` uses
+//! Sluice's `verified_tls_client`, which applies the shared certificate policy.
 //!
 //! Each attempt reads the complete HTTP response under the attempt deadline.
 //! A 2xx reply counts as delivered only once its body is complete and is a
@@ -19,15 +22,19 @@ const std = @import("std");
 const telemetry = @import("root.zig");
 const otlp_resolve = @import("otlp_resolve.zig");
 const assert = std.debug.assert;
-const HostName = std.Io.net.HostName;
+const net = std.Io.net;
+const HostName = net.HostName;
 const HttpClient = std.http.Client;
+const Certificate = std.crypto.Certificate;
+const TlsClient = @import("verified_tls_client");
 const SpanRecord = telemetry.SpanRecord;
 
 /// Collector address parsed from `http[s]://HOST[:PORT][/PATH]`.
 ///
 /// HOST is a DNS name, an IPv4 literal or a bracketed IPv6 literal. The worker
 /// dials resolved addresses but keeps HOST for `Host`, TLS server name and
-/// certificate verification. `https` uses the system root certificates.
+/// certificate verification. `https` uses the system root certificates; a
+/// trailing dot is kept in `Host` and left out of the TLS server name.
 /// PORT defaults to 4318 and PATH defaults to `/v1/traces`.
 pub const Endpoint = struct {
     pub const Scheme = enum { http, https };
@@ -61,16 +68,11 @@ pub const Endpoint = struct {
         return self.target_buf[0..self.target_len];
     }
 
-    fn uri(self: *const Endpoint) std.Uri {
-        const target = self.path();
-        const q = std.mem.indexOfScalar(u8, target, '?');
-        return .{
-            .scheme = @tagName(self.scheme),
-            .host = .{ .percent_encoded = self.host_buf[0..self.host_len] },
-            .port = self.port,
-            .path = .{ .percent_encoded = target[0 .. q orelse target.len] },
-            .query = if (q) |i| .{ .percent_encoded = target[i + 1 ..] } else null,
-        };
+    /// DNS presentation form without the root dot, as SNI and certificate
+    /// host checks expect (RFC 6066).
+    fn tlsName(self: *const Endpoint) []const u8 {
+        const h = self.host();
+        return std.mem.cutSuffix(u8, h, ".") orelse h;
     }
 
     pub fn parse(text: []const u8) error{InvalidOtlpEndpoint}!Endpoint {
@@ -229,6 +231,8 @@ const Settlement = union(enum) { delivered: Reply, unconfirmed, dropped };
 
 /// Progress of one attempt through its addresses, shared between the worker,
 /// which bounds each address's share, and the attempt task, which dials.
+/// Shares cover only the TCP connect: a connected address is committed, and
+/// TLS and HTTP on it may use the rest of the attempt.
 const Dial = struct {
     /// Futex word: `starting`, `dialing(i)`, `committed`, `abandoned` or
     /// `finished`. Only `dialing(i)` is bounded by `until[i]`.
@@ -259,11 +263,128 @@ const Dial = struct {
     }
 };
 
+/// Largest response head, including its final empty line.
+const head_bytes_max = 8192;
+
 const ResponseScratch = struct {
-    /// Copy of a response head; heads are at most the client's read buffer.
-    head: [8192]u8,
+    /// Copy of a response head.
+    head: [head_bytes_max]u8,
     body: [response_bytes_max]u8,
     parse: [response_parse_bytes_max]u8,
+};
+
+/// Trust anchors for an `https` collector, owned by the export worker.
+const Roots = struct {
+    bundle: Certificate.Bundle = .empty,
+    /// Shared with the TLS client, which reads `bundle` under it and, on
+    /// Windows, may swap in a refreshed system bundle.
+    lock: std.Io.RwLock = .init,
+    /// `bundle` holds the system roots or the anchors given to `trustOnly`.
+    loaded: bool = false,
+    /// Only `bundle` is trusted; the OS is never asked for a missing root.
+    exclusive: bool = false,
+
+    /// Loads the system roots once. A failed scan leaves no partial bundle
+    /// behind and is retried by the next attempt.
+    fn load(self: *Roots, gpa: std.mem.Allocator, io: std.Io) !void {
+        if (self.loaded) return;
+        var fresh: Certificate.Bundle = .empty;
+        defer fresh.deinit(gpa);
+        try fresh.rescan(gpa, io, std.Io.Clock.real.now(io));
+        std.mem.swap(Certificate.Bundle, &self.bundle, &fresh);
+        self.loaded = true;
+    }
+
+    fn deinit(self: *Roots, gpa: std.mem.Allocator) void {
+        self.bundle.deinit(gpa);
+        self.* = .{};
+    }
+};
+
+/// The one connection of an attempt. The TLS client and the HTTP reader
+/// point into these fields, so a session stays inside the exporter and is
+/// used only by the attempt task that runs at the time.
+const Session = struct {
+    stream: net.Stream,
+    socket_reader: net.Stream.Reader,
+    socket_writer: net.Stream.Writer,
+    tls: TlsClient,
+    http: std.http.Reader,
+    state: enum { closed, plain, tls } = .closed,
+    /// Socket input and output each hold a whole TLS record.
+    socket_in: [TlsClient.min_buffer_len]u8,
+    socket_out: [TlsClient.min_buffer_len]u8,
+    /// Decrypted input: a whole TLS record plus a complete response head.
+    plain_in: [TlsClient.min_buffer_len + head_bytes_max]u8,
+    plain_out: [4096]u8,
+
+    fn open(self: *Session, io: std.Io, stream: net.Stream) void {
+        assert(self.state == .closed);
+        self.stream = stream;
+        self.socket_reader = stream.reader(io, &self.socket_in);
+        self.socket_writer = stream.writer(io, &self.socket_out);
+        self.state = .plain;
+    }
+
+    /// Authenticates the collector as `server_name` against `roots`.
+    fn handshake(self: *Session, io: std.Io, gpa: std.mem.Allocator, server_name: []const u8, roots: *Roots) !void {
+        assert(self.state == .plain and roots.loaded);
+        var entropy: [TlsClient.Options.entropy_len]u8 = undefined;
+        try io.randomSecure(&entropy);
+        defer std.crypto.secureZero(u8, &entropy);
+        self.tls = try TlsClient.init(&self.socket_reader.interface, &self.socket_writer.interface, .{
+            .host = .{ .explicit = server_name },
+            .ca = .{ .bundle = .{
+                .gpa = gpa,
+                .io = io,
+                .lock = &roots.lock,
+                .bundle = &roots.bundle,
+                .allow_system_fallback = !roots.exclusive,
+            } },
+            .read_buffer = &self.plain_in,
+            .write_buffer = &self.plain_out,
+            .entropy = &entropy,
+            .realtime_now = std.Io.Clock.real.now(io),
+        });
+        self.state = .tls;
+    }
+
+    /// Starts reading responses on the session's plaintext stream.
+    fn startHttp(self: *Session) void {
+        self.http = .{
+            .in = if (self.state == .tls) &self.tls.reader else &self.socket_reader.interface,
+            .state = .ready,
+            // Populated by `bodyReader`.
+            .interface = undefined,
+            .max_head_len = head_bytes_max,
+            .side = .response,
+        };
+    }
+
+    fn writer(self: *Session) *std.Io.Writer {
+        return if (self.state == .tls) &self.tls.writer else &self.socket_writer.interface;
+    }
+
+    /// Sends everything written so far. TLS records are sealed first;
+    /// neither layer flushes on its own.
+    fn flush(self: *Session) std.Io.Writer.Error!void {
+        if (self.state == .tls) try self.tls.writer.flush();
+        try self.socket_writer.interface.flush();
+    }
+
+    /// Ends a completed exchange with `close_notify`. Not used after a
+    /// failure, where a peer that stopped reading could hold the write.
+    fn finish(self: *Session) void {
+        if (self.state != .tls) return;
+        self.tls.end() catch return;
+        self.socket_writer.interface.flush() catch {};
+    }
+
+    fn close(self: *Session, io: std.Io) void {
+        if (self.state == .closed) return;
+        self.stream.close(io);
+        self.state = .closed;
+    }
 };
 
 fn ms(n: u32) std.Io.Timeout {
@@ -303,15 +424,16 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
         backoff_ms: u32 = 0,
         /// Collector-requested delay before the next attempt.
         hold_ms: u32 = 0,
-        /// Valid while `run` executes. Holds at most one connection, which is
-        /// closed when its attempt ends; `https` loads the system roots once.
-        client: HttpClient = undefined,
+        /// The connection of the current attempt, closed when it ends.
+        session: Session = undefined,
+        /// Loaded by the first `https` attempt and kept until `run` returns.
+        roots: Roots = .{},
         scratch: ResponseScratch = undefined,
         resolver: otlp_resolve.Resolver,
         dial: Dial = .{},
 
-        /// `gpa` must be thread-safe; the worker allocates one connection per
-        /// attempt and, for `https`, the system certificate bundle.
+        /// `gpa` must be thread-safe. The worker allocates only the `https`
+        /// root certificates, which Windows may refresh during a handshake.
         pub fn configure(self: *Self, gpa: std.mem.Allocator, endpoint: Endpoint, options: Options) error{ InvalidServiceName, InvalidResolverCommand }!void {
             const name = options.service_name;
             if (name.len == 0 or name.len > service_name_bytes_max) return error.InvalidServiceName;
@@ -370,12 +492,22 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
             return out;
         }
 
+        /// Trusts exactly the anchors in `bundle` for an `https` collector
+        /// instead of the system roots, for example a private test CA. Every
+        /// certificate check still applies. Call after `configure` and before
+        /// `run`; the exporter frees `bundle`, allocated with its `gpa`, when
+        /// `run` returns.
+        pub fn trustOnly(self: *Self, bundle: Certificate.Bundle) void {
+            assert(!self.roots.loaded);
+            self.roots = .{ .bundle = bundle, .loaded = true, .exclusive = true };
+        }
+
         /// Worker body. Returns after `stop` once the queue is flushed or
         /// abandoned, or when canceled; spans it still holds are counted as dropped.
         pub fn run(self: *Self, io: std.Io) void {
             defer self.finished.set(io);
-            self.client = .{ .allocator = self.gpa, .io = io, .connection_pool = .{ .free_size = 0 } };
-            defer self.client.deinit();
+            self.session.state = .closed;
+            defer self.roots.deinit(self.gpa);
             self.loop(io) catch |err| switch (err) {
                 error.Canceled => {},
             };
@@ -522,13 +654,16 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
         }
 
         /// One POST bounded by `attempt_timeout_ms`. The exchange runs as a
-        /// separate task so a stalled resolution, connect, write or read is
-        /// canceled; an exchange cut short this way is a failed attempt.
+        /// separate task so a stalled resolution, connect, TLS handshake,
+        /// write or read is canceled; an exchange cut short this way is a
+        /// failed attempt.
         ///
         /// This worker also bounds each address's share of the attempt: when
-        /// a dial outlives its share, the task is canceled and a new one
-        /// continues with the next address. Only one task runs at a time, so
-        /// an attempt never needs more than one concurrent task.
+        /// a TCP connect outlives its share, the task is canceled and a new
+        /// one continues with the next address. A connected address is
+        /// committed, so its TLS handshake and HTTP exchange may use the rest
+        /// of the attempt. Only one task runs at a time, so an attempt never
+        /// needs more than one concurrent task.
         fn post(self: *Self, io: std.Io, body: []u8, sent: u32) std.Io.Cancelable!Outcome {
             const deadline = std.Io.Clock.Timestamp.fromNow(io, ms(self.options.attempt_timeout_ms).duration);
             self.dial = .{};
@@ -583,72 +718,58 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
                 self.dial.word.store(Dial.finished, .release);
                 io.futexWake(u32, &self.dial.word.raw, 1);
             }
-            return exchange(io, &self.client, &self.endpoint, &self.resolver, &self.dial, deadline, body, sent, &self.scratch) catch .{ .retry = 0 };
+            return exchange(io, self.gpa, &self.endpoint, &self.roots, &self.resolver, &self.dial, &self.session, deadline, body, sent, &self.scratch) catch .{ .retry = 0 };
         }
     };
 }
 
 /// Sends one request on a fresh connection and reads the complete response.
-/// Every error is a resolution, transport or framing failure of this attempt.
+/// Every error is a resolution, transport, TLS or framing failure of this
+/// attempt.
 fn exchange(
     io: std.Io,
-    client: *HttpClient,
+    gpa: std.mem.Allocator,
     endpoint: *const Endpoint,
+    roots: *Roots,
     resolver: *otlp_resolve.Resolver,
     dial: *Dial,
+    session: *Session,
     deadline: std.Io.Clock.Timestamp,
     body: []u8,
     sent: u32,
     scratch: *ResponseScratch,
-) !Outcome {
-    const protocol: HttpClient.Protocol = switch (endpoint.scheme) {
-        .http => .plain,
-        .https => .tls,
-    };
-    if (protocol == .tls) {
-        if (HttpClient.disable_tls) {
-            return error.TlsUnavailable;
-        } else {
-            // Reuse the roots, but verify each new connection against the current time.
-            const now = std.Io.Clock.real.now(io);
-            if (client.now == null) try client.ca_bundle.rescan(client.allocator, io, now);
-            client.now = now;
-        }
-    }
+) anyerror!Outcome {
+    if (endpoint.scheme == .https) try roots.load(gpa, io);
     if (!dial.resolved) {
         dial.addresses = if (endpoint.address()) |a| .one(a) else try resolver.lookup(io, endpoint.host(), deadline);
         dial.resolved = true;
     }
-    const conn = connectAny(io, client, endpoint, dial, protocol, deadline) catch |err| {
+    session.open(io, connectAny(io, endpoint, dial, deadline) catch |err| {
         // The collector may have moved; resolve again on the next attempt.
         // An abandoned address is not a failure of the whole list.
         if (err != error.DialAbandoned) resolver.invalidate();
         return err;
-    };
-    var req = client.request(.POST, endpoint.uri(), .{
-        .connection = conn,
-        .keep_alive = false,
-        .redirect_behavior = .unhandled,
-        .headers = .{
-            .content_type = .{ .override = "application/json" },
-            .user_agent = .{ .override = "sluice-otlp-exporter" },
-            .accept_encoding = .{ .override = "identity" },
-        },
-    }) catch |err| {
-        conn.closing = true;
-        client.connection_pool.release(conn, io);
+    });
+    defer session.close(io);
+    if (endpoint.scheme == .https) session.handshake(io, gpa, endpoint.tlsName(), roots) catch |err| {
+        resolver.invalidate();
         return err;
     };
-    defer req.deinit();
-    // Each attempt uses a fresh connection; closing it also keeps `deinit`
-    // from reading an unread body.
-    conn.closing = true;
-    try req.sendBodyComplete(body);
+    session.startHttp();
 
-    // Heads are read and parsed here rather than by `receiveHead`, which
-    // rejects a Content-Encoding it cannot decode before the status is known.
+    // The target was checked by `Endpoint.parse` and goes on the wire as
+    // written. `Host` keeps the URL authority, IPv6 brackets included.
+    const w = session.writer();
+    try w.print("POST {s} HTTP/1.1\r\nhost: {s}:{d}\r\n", .{ endpoint.path(), endpoint.host_buf[0..endpoint.host_len], endpoint.port });
+    try w.print("user-agent: sluice-otlp-exporter\r\nconnection: close\r\naccept-encoding: identity\r\n" ++
+        "content-type: application/json\r\ncontent-length: {d}\r\n\r\n", .{body.len});
+    try w.writeAll(body);
+    try session.flush();
+
+    // Heads are parsed by `parseHead`, which hides a Content-Encoding that
+    // `std.http` cannot decode, so the status is known for any coding.
     const final = while (true) {
-        const parsed = try parseHead(try req.reader.receiveHead(), &scratch.head);
+        const parsed = try parseHead(try session.http.receiveHead(), &scratch.head);
         if (parsed.head.status == .switching_protocols) return .unconfirmed;
         if (parsed.head.status.class() != .informational) break parsed;
     };
@@ -661,22 +782,27 @@ fn exchange(
         }
         return classifyFailure(status, retry_after_ms);
     }
-    if (final.head.status == .no_content) return .{ .delivered = .{} };
+    if (final.head.status == .no_content) {
+        session.finish();
+        return .{ .delivered = .{} };
+    }
 
-    var response: HttpClient.Response = .{ .request = &req, .head = final.head };
-    const framed = response.head.content_length != null or response.head.transfer_encoding == .chunked;
+    const framed = final.head.content_length != null or final.head.transfer_encoding == .chunked;
     var transfer: [64]u8 = undefined;
-    const reader = response.reader(&transfer);
-    const len = reader.readSliceShort(&scratch.body) catch return response.bodyErr() orelse error.ReadFailed;
+    const reader = session.http.bodyReader(&transfer, final.head.transfer_encoding, final.head.content_length);
+    // A TLS body without framing ends only at `close_notify`; a bare TCP
+    // close is `TlsConnectionTruncated`, reported as `ReadFailed` here.
+    const len = reader.readSliceShort(&scratch.body) catch return session.http.body_err orelse error.ReadFailed;
     if (len == scratch.body.len) {
         const extra = reader.discard(.limited(1)) catch |err| switch (err) {
             error.EndOfStream => 0,
-            error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+            error.ReadFailed => return session.http.body_err orelse error.ReadFailed,
         };
         if (extra != 0) return .unconfirmed;
     }
     // A short Content-Length body ends the stream without an error.
-    if (framed and req.reader.state != .ready) return error.ResponseTruncated;
+    if (framed and session.http.state != .ready) return error.ResponseTruncated;
+    session.finish();
     // A complete body that cannot be read here proves nothing about the batch.
     if (final.encoded and len != 0) return .unconfirmed;
     // A close-delimited body can only prove completeness by parsing as a whole document.
@@ -743,30 +869,16 @@ fn normalizeChunkedCodings(value: []u8) error{HttpHeadersInvalid}!bool {
 /// Connects to the attempt's addresses in turn from `dial.next`. Each address
 /// but the last gets an equal share of the time left before `deadline`,
 /// published in `dial` for the worker to enforce, so an unresponsive address
-/// cannot use up the attempt before the others are tried. Each address is
-/// passed as an IP literal, so no lookup happens here; the endpoint host
-/// remains the `Host` header, the TLS server name and the certificate identity.
-fn connectAny(
-    io: std.Io,
-    client: *HttpClient,
-    endpoint: *const Endpoint,
-    dial: *Dial,
-    protocol: HttpClient.Protocol,
-    deadline: std.Io.Clock.Timestamp,
-) (HttpClient.ConnectTcpError || error{DialAbandoned})!*HttpClient.Connection {
+/// cannot use up the attempt before the others are tried. The share ends when
+/// the TCP connection is established. Each address is dialed directly, so no
+/// lookup happens here; the endpoint host remains the `Host` header, the TLS
+/// server name and the certificate identity.
+fn connectAny(io: std.Io, endpoint: *const Endpoint, dial: *Dial, deadline: std.Io.Clock.Timestamp) (net.IpAddress.ConnectError || error{DialAbandoned})!net.Stream {
     const addresses = dial.addresses.slice();
-    var failure: HttpClient.ConnectTcpError = error.ConnectionRefused;
-    for (addresses[dial.next..], dial.next..) |address, i| {
-        var text_buf: [otlp_resolve.address_text_max]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&text_buf);
-        otlp_resolve.writeText(address, &w) catch unreachable;
-        const options: HttpClient.ConnectTcpOptions = .{
-            .host = .{ .bytes = w.buffered() },
-            .port = endpoint.port,
-            .protocol = protocol,
-            .proxied_host = .{ .bytes = endpoint.host() },
-            .proxied_port = endpoint.port,
-        };
+    var failure: net.IpAddress.ConnectError = error.ConnectionRefused;
+    for (addresses[dial.next..], dial.next..) |resolved, i| {
+        var address = resolved;
+        address.setPort(endpoint.port);
         const last = i + 1 == addresses.len;
         const word = if (last) Dial.committed else Dial.dialing(i);
         if (!last) {
@@ -775,16 +887,13 @@ fn connectAny(
         }
         dial.word.store(word, .release);
         io.futexWake(u32, &dial.word.raw, 1);
-        const result = client.connectTcpOptions(options);
+        const result = address.connect(io, .{ .mode = .stream });
         // Settles this address unless the worker already abandoned it.
         if (!last and dial.word.cmpxchgStrong(word, Dial.committed, .acq_rel, .acquire) != null) {
-            if (result) |conn| {
-                conn.closing = true;
-                client.connection_pool.release(conn, io);
-            } else |_| {}
+            if (result) |stream| stream.close(io) else |_| {}
             return error.DialAbandoned;
         }
-        failure = if (result) |conn| return conn else |err| err;
+        failure = if (result) |stream| return stream else |err| err;
     }
     return failure;
 }
@@ -868,15 +977,16 @@ test "Endpoint accepts collector URLs with names or literals and rejects unsuppo
     const v6 = try Endpoint.parse("http://[::1]:9000/otlp/v1/traces?tenant=a");
     try std.testing.expectEqualStrings("::1", v6.host());
     try std.testing.expectEqual(@as(u16, 9000), v6.port);
-    var uri_buf: [128]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&uri_buf);
-    try v6.uri().writeToStream(&w, .{ .scheme = true, .authority = true, .path = true, .query = true });
-    try std.testing.expectEqualStrings("http://[::1]:9000/otlp/v1/traces?tenant=a", w.buffered());
+    try std.testing.expectEqualStrings("[::1]", v6.host_buf[0..v6.host_len]);
+    try std.testing.expectEqualStrings("/otlp/v1/traces?tenant=a", v6.path());
 
     const named = try Endpoint.parse("https://otel-collector.observability.svc:4318/v1/traces");
     try std.testing.expectEqual(Endpoint.Scheme.https, named.scheme);
     try std.testing.expectEqualStrings("otel-collector.observability.svc", named.host());
     try std.testing.expectEqual(Endpoint.default_port, (try Endpoint.parse("https://collector.example")).port);
+    const absolute = try Endpoint.parse("https://collector.example.:4318");
+    try std.testing.expectEqualStrings("collector.example.", absolute.host());
+    try std.testing.expectEqualStrings("collector.example", absolute.tlsName());
 
     for ([_][]const u8{
         "ftp://127.0.0.1:4318/v1/traces",
@@ -1047,6 +1157,8 @@ const Collector = struct {
         server_error,
         /// Complete head, then the body never arrives.
         stall_body,
+        /// A complete 200 after 400 ms.
+        slow_reply,
         /// Partial status line, then nothing.
         stall_status,
         /// Content-Length promises more than is sent before close.
@@ -1059,6 +1171,7 @@ const Collector = struct {
     server: std.Io.net.Server,
     mode: std.atomic.Value(Mode) = .init(.ok),
     posts: std.atomic.Value(u32) = .init(0),
+    accepted: std.atomic.Value(u32) = .init(0),
     last: [8192]u8 = undefined,
     last_len: usize = 0,
     last_ns: [2]i96 = @splat(0),
@@ -1071,6 +1184,7 @@ const Collector = struct {
     fn serve(self: *Collector, io: std.Io) void {
         while (true) {
             const conn = self.server.accept(io) catch return;
+            _ = self.accepted.fetchAdd(1, .release);
             self.handle(io, conn) catch |err| switch (err) {
                 error.Canceled => {
                     conn.close(io);
@@ -1152,6 +1266,10 @@ const Collector = struct {
             .stall_body => {
                 try out.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n");
                 try holdOpen(io, conn);
+            },
+            .slow_reply => {
+                try io.sleep(.fromMilliseconds(400), .awake);
+                try out.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
             },
             .stall_status => {
                 try out.writeAll("HTTP/1.1 20");
@@ -1762,4 +1880,64 @@ test "a slow address gets only its share and a later address delivers, also with
         try expectHeader(collector, io, host_line);
         try expectReaped(exporter);
     }
+}
+
+test "a connected address keeps the rest of the attempt for TLS and HTTP" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [96]u8 = undefined;
+    const path = try tmpPath(&path_buf, &tmp, "addresses");
+    try writeAddresses(io, tmp.dir, "127.0.0.1\n::1\nend\n");
+
+    const first = try startCollector(io, gpa);
+    defer gpa.destroy(first);
+    defer first.server.deinit(io);
+    var first_task = try io.concurrent(Collector.serve, .{ first, io });
+    defer first_task.cancel(io);
+    const port = first.port();
+    const second = try startCollectorAt(io, gpa, .{ .ip6 = .loopback(port) });
+    defer gpa.destroy(second);
+    defer second.server.deinit(io);
+    var second_task = try io.concurrent(Collector.serve, .{ second, io });
+    defer second_task.cancel(io);
+
+    const Exporter = SpanExporter(8, 2);
+    const exporter = try gpa.create(Exporter);
+    defer gpa.destroy(exporter);
+    const command = [_][]const u8{ resolver_fixture, "file", path };
+    // Two addresses: the first one's connect share is 350 ms.
+    const options: Options = .{ .flush_interval_ms = 10, .attempt_timeout_ms = 700, .retry_max = 0, .shutdown_timeout_ms = 300, .resolver_command = &command };
+    var url_buf: [64]u8 = undefined;
+
+    // The reply comes after the first address's share; the attempt still delivers it.
+    first.mode.store(.slow_reply, .release);
+    try exporter.configure(gpa, try Endpoint.parse(try std.fmt.bufPrint(&url_buf, "http://collector.test:{d}/v1/traces", .{port})), options);
+    {
+        var worker = try io.concurrent(Exporter.run, .{ exporter, io });
+        defer exporter.shutdown(io, &worker);
+        try std.testing.expect(exporter.offer(io, delivery_span));
+        try waitStats(io, exporter, "exported", 1);
+        try std.testing.expectEqual(@as(u64, 0), exporter.stats().failed_attempts);
+    }
+
+    // A TLS handshake that never completes is bounded by the whole attempt,
+    // not by the connect share, and never moves on to the second address.
+    first.mode.store(.ok, .release);
+    try exporter.configure(gpa, try Endpoint.parse(try std.fmt.bufPrint(&url_buf, "https://collector.test:{d}/v1/traces", .{port})), options);
+    exporter.trustOnly(.empty);
+    {
+        var worker = try io.concurrent(Exporter.run, .{ exporter, io });
+        defer exporter.shutdown(io, &worker);
+        const started = std.Io.Clock.awake.now(io);
+        try std.testing.expect(exporter.offer(io, delivery_span));
+        try waitStats(io, exporter, "dropped_export_failed", 1);
+        const elapsed = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+        try std.testing.expect(elapsed >= 600 and elapsed < 2_000);
+        try std.testing.expectEqual(@as(u64, 1), exporter.stats().failed_attempts);
+    }
+    try std.testing.expectEqual(@as(u32, 2), first.accepted.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), first.posts.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), second.accepted.load(.acquire));
 }
