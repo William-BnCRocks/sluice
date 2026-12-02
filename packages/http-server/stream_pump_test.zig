@@ -1,0 +1,1544 @@
+//! stream_pump_test: Unit tests for `StreamPump` and `HttpPump`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
+const core_io = @import("core_io");
+const http_wire = @import("http_wire");
+const realtime = @import("realtime");
+const http_server = @import("root.zig");
+const stream_pump = @import("stream_pump.zig");
+const sp_wire = @import("stream_pump_wire.zig");
+
+const ConnId = stream_pump.ConnId;
+const HttpPump = stream_pump.HttpPump;
+const StreamPump = stream_pump.StreamPump;
+const PassThroughFilter = stream_pump.PassThroughFilter;
+const ConnMode = stream_pump.ConnMode;
+const CloseReason = stream_pump.CloseReason;
+const HandshakeResult = stream_pump.HandshakeResult;
+const ReadResult = stream_pump.ReadResult;
+const req_buf_bytes = stream_pump.req_buf_bytes;
+const tx_buf_bytes = stream_pump.tx_buf_bytes;
+const ws_payload_bytes_max = stream_pump.ws_payload_bytes_max;
+const formatResponseHead = sp_wire.formatResponseHead;
+const H2StreamSlot = sp_wire.H2StreamSlot;
+const c = sp_wire.c;
+const h2DataReadCb = sp_wire.h2DataReadCb;
+const normalizeDechunkedRequest = stream_pump.normalizeDechunkedRequest;
+
+test "HTTP/1 response handoff reports its formatted status and releases the replaced stream" {
+    var pump = try HttpPump(2, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+
+    const request = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
+    const conn = try pump.openConn(0);
+    _ = try pump.feedRaw(conn, request, 0);
+    while (pump.pollEvent()) |_| {}
+    const Producer = struct {
+        fn next(_: *anyopaque, _: []u8) anyerror!?u32 {
+            unreachable; // The fallback has its own fixed body.
+        }
+
+        fn release(ctx: *anyopaque) void {
+            const releases: *usize = @ptrCast(@alignCast(ctx));
+            releases.* += 1;
+        }
+    };
+    var releases: usize = 0;
+    var resp = http_server.Response{
+        .status = 201,
+        .body = .{ .stream = .{ .ctx = &releases, .nextFn = Producer.next, .releaseFn = Producer.release } },
+    };
+    const notes: [12 * 1024]u8 = @splat('a');
+    try std.testing.expect(resp.addHeader("Example-Notes", &notes));
+    try std.testing.expectEqual(@as(u16, 500), try pump.respondStreamWithStatus(conn, 0, &resp));
+    var wire: [256]u8 = undefined;
+    const n = pump.drainRaw(conn, &wire);
+    try std.testing.expect(std.mem.startsWith(u8, wire[0..n], "HTTP/1.1 500 Internal Server Error\r\n"));
+    try std.testing.expectEqual(@as(usize, 1), releases);
+
+    const next = try pump.openConn(1);
+    _ = try pump.feedRaw(next, request, 1);
+    while (pump.pollEvent()) |_| {}
+    var created = http_server.Response{ .status = 201 };
+    created.body = .{ .stream = .{ .ctx = &created.status, .nextFn = struct {
+        fn end(ctx: *anyopaque, _: []u8) anyerror!?u32 {
+            const next_status: *u16 = @ptrCast(@alignCast(ctx));
+            next_status.* = 204;
+            return null;
+        }
+    }.end } };
+    try std.testing.expectEqual(@as(u16, 201), try pump.respondStreamWithStatus(next, 0, &created));
+    try std.testing.expectEqual(@as(u16, 204), created.status);
+    try std.testing.expect(std.mem.startsWith(u8, wire[0..pump.drainRaw(next, &wire)], "HTTP/1.1 201 "));
+}
+
+test "HttpPump (StreamPump(PassThroughFilter)) serves HTTP/1.1, chunked requests, PROXY v2, ws:// echo, and SSE with zero C deps" {
+    const io = std.testing.io;
+
+    const PlainApp = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/hi",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .content_type = "text/plain", .body = .{ .slice = "plain-ok" } };
+                    }
+                }.handle,
+            },
+            .{
+                .method = .POST,
+                .path = "/echo",
+                .handler = struct {
+                    fn handle(ctx: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .content_type = "text/plain", .body = .{ .slice = ctx.body } };
+                    }
+                }.handle,
+            },
+        },
+    });
+
+    var app: PlainApp = .{};
+    var pump = try HttpPump(4, 32).init(io, .{ .idle_timeout_ns = 10_000_000_000 });
+    defer pump.deinit();
+
+    // 1. Plain HTTP/1.1 dispatch
+    const c1 = try pump.openConn(0);
+    _ = try pump.feedRaw(c1, "GET /hi HTTP/1.1\r\nHost: local\r\n\r\n", 10);
+    var scratch: [256]u8 = undefined;
+    while (pump.pollEvent()) |ev| {
+        switch (ev) {
+            .http_request => |r| try pump.dispatchApp(PlainApp, &app, null, r, &scratch),
+            else => {},
+        }
+    }
+    var out: [512]u8 = undefined;
+    const n1 = pump.drainRaw(c1, &out);
+    try std.testing.expect(std.mem.endsWith(u8, out[0..n1], "\r\n\r\nplain-ok"));
+
+    // 2. Plain ws:// upgrade + masked frame echo (0 C deps!)
+    const c2 = try pump.openConn(20);
+    _ = try pump.feedRaw(c2, "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", 25);
+    while (pump.pollEvent()) |ev| {
+        switch (ev) {
+            .http_request => |r| try pump.upgradeWebSocket(r.conn_id, "dGhlIHNhbXBsZSBub25jZQ=="),
+            else => {},
+        }
+    }
+    const n2 = pump.drainRaw(c2, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out[0..n2], "101 Switching Protocols") != null);
+
+    const masked_hi = [_]u8{ 0x81, 0x82, 0x37, 0xFA, 0x21, 0x3D, 'H' ^ 0x37, 'i' ^ 0xFA };
+    _ = try pump.feedRaw(c2, &masked_hi, 30);
+    while (pump.pollEvent()) |ev| {
+        switch (ev) {
+            .ws_frame => |wf| {
+                try std.testing.expectEqualStrings("Hi", wf.slice());
+                try pump.sendWsFrame(wf.conn_id, .text, "ws-plain-ok");
+            },
+            else => {},
+        }
+    }
+    const n3 = pump.drainRaw(c2, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out[0..n3], "ws-plain-ok") != null);
+
+    // 3. Immediate 413 error releases slot as soon as output drains and ignores trailing bytes.
+    const c3 = try pump.openConn(40);
+    _ = try pump.feedRaw(c3, "POST /hi HTTP/1.1\r\nHost: local\r\nContent-Length: 99999999\r\n\r\n", 45);
+    const n4 = pump.drainRaw(c3, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out[0..n4], "413 Payload Too Large") != null);
+    var saw_413_close = false;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .closed and ev.closed.conn_id == c3 and ev.closed.reason == .payload_too_large) {
+            saw_413_close = true;
+        }
+    }
+    try std.testing.expect(saw_413_close);
+
+    // 4. Trailing bytes arriving after respond() before drainRaw() do not re-dispatch the completed request.
+    const c4 = try pump.openConn(50);
+    try std.testing.expect(pump.isLocalControlPeer(c4));
+    _ = try pump.feedRaw(c4, "GET /hi HTTP/1.1\r\nHost: local\r\n\r\n", 55);
+    var dispatch_count: usize = 0;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .http_request and ev.http_request.conn_id == c4) {
+            dispatch_count += 1;
+            try pump.dispatchApp(PlainApp, &app, null, ev.http_request, &scratch);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), dispatch_count);
+    _ = try pump.feedRaw(c4, "GET /hi HTTP/1.1\r\nHost: local\r\n\r\n", 60);
+    while (pump.pollEvent()) |ev| {
+        if (ev == .http_request and ev.http_request.conn_id == c4) {
+            dispatch_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), dispatch_count);
+    _ = pump.drainRaw(c4, &out);
+
+    // 5. Chunked HTTP/1.1 request body + pre-TLS PROXY v2 header extraction gated by trusted proxy allowlist.
+    pump.setProxyV2Mode(.required);
+    try pump.allowTrustedProxyIpv4(.{ 127, 0, 0, 1 }, 32);
+    const c5 = try pump.openConn(70);
+    try std.testing.expect(!pump.isLocalControlPeer(c5));
+    var pv2_buf: [core_io.proxy_v2.inet4_header_bytes]u8 = undefined;
+    const pv2_hdr = try core_io.proxy_v2.encode(.proxy, .stream, .{
+        .inet4 = .{ .src_ip = .{ 203, 0, 113, 99 }, .dst_ip = .{ 10, 0, 0, 1 }, .src_port = 44444, .dst_port = 443 },
+    }, &pv2_buf);
+    _ = try pump.feedRaw(c5, pv2_hdr, 71);
+    _ = try pump.feedRaw(c5, "POST /echo HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n-world\r\n0\r\n\r\n", 75);
+    var saw_chunked = false;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .http_request and ev.http_request.conn_id == c5) {
+            saw_chunked = true;
+            try std.testing.expect(!pump.isLocalControlPeer(c5));
+            try std.testing.expectEqual([4]u8{ 203, 0, 113, 99 }, ev.http_request.peer_addr.ip_v4);
+            try std.testing.expectEqual(@as(u16, 44444), ev.http_request.peer_addr.port);
+            try pump.dispatchApp(PlainApp, &app, null, ev.http_request, &scratch);
+        }
+    }
+    try std.testing.expect(saw_chunked);
+    const n5 = pump.drainRaw(c5, &out);
+    try std.testing.expect(std.mem.endsWith(u8, out[0..n5], "\r\n\r\nhello-world"));
+
+    // Untrusted peer in .required mode is rejected immediately at accept/open without allocating a slot.
+    try std.testing.expectError(
+        error.UntrustedProxyPeer,
+        pump.openConnWithPeer(.{ .ip_v4 = .{ 198, 51, 100, 77 }, .port = 51000 }, 80),
+    );
+}
+
+test "HttpPump aborts HTTP/1.1 chunked response without 0-chunk terminator when stream producer fails" {
+    const io = std.testing.io;
+    var pump = try HttpPump(4, 16).init(io, .{});
+    defer pump.deinit();
+
+    const ProducerCtx = struct {
+        step: u32 = 0,
+        fail_on_second: bool = true,
+        released_count: u32 = 0,
+
+        fn next(ctx_ptr: *anyopaque, out: []u8) anyerror!?u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.step += 1;
+            if (self.step == 1) {
+                @memcpy(out[0..4], "abcd");
+                return 4;
+            }
+            if (self.fail_on_second) {
+                return error.UpstreamReadFailed;
+            }
+            return null;
+        }
+
+        fn release(ctx_ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.released_count += 1;
+        }
+    };
+
+    // 1. Failing producer: emits "4\r\nabcd\r\n" on call 1, fails on call 2.
+    // Must NOT emit "0\r\n\r\n", must call releaseFn exactly once, increment body_stream_errors,
+    // and close the connection with CloseReason.body_stream_error.
+    var failing_ctx = ProducerCtx{ .fail_on_second = true };
+    const cid1 = try pump.openConn(100);
+    _ = pump.pollEvent(); // .connected
+    const raw_req = "GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    _ = try pump.feedRaw(cid1, raw_req, 110);
+    const req_ev1 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(req_ev1 == .http_request);
+
+    var resp1 = http_server.Response{
+        .status = 200,
+        .content_type = "text/plain",
+        .body = .{ .stream = .{
+            .ctx = &failing_ctx,
+            .nextFn = ProducerCtx.next,
+            .releaseFn = ProducerCtx.release,
+        } },
+    };
+    try pump.respond(cid1, &resp1);
+
+    var wire_buf1: [2048]u8 = undefined;
+    var total1: usize = 0;
+    while (true) {
+        const n = pump.drainRaw(cid1, wire_buf1[total1..]);
+        if (n == 0) break;
+        total1 += n;
+    }
+    const wire1 = wire_buf1[0..total1];
+    try std.testing.expect(std.mem.indexOf(u8, wire1, "4\r\nabcd\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire1, "0\r\n\r\n") == null);
+    try std.testing.expectEqual(@as(u32, 1), failing_ctx.released_count);
+    try std.testing.expectEqual(@as(u64, 1), pump.body_stream_errors);
+
+    const close_ev1 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(close_ev1 == .closed);
+    try std.testing.expectEqual(CloseReason.body_stream_error, close_ev1.closed.reason);
+
+    // 2. Normal EOF producer: emits "4\r\nabcd\r\n" on call 1, returns null on call 2.
+    // Must emit "0\r\n\r\n" and close with CloseReason.response_sent.
+    var ok_ctx = ProducerCtx{ .fail_on_second = false };
+    const cid2 = try pump.openConn(200);
+    _ = pump.pollEvent(); // .connected
+    _ = try pump.feedRaw(cid2, raw_req, 210);
+    _ = pump.pollEvent(); // .http_request
+
+    var resp2 = http_server.Response{
+        .status = 200,
+        .content_type = "text/plain",
+        .body = .{ .stream = .{
+            .ctx = &ok_ctx,
+            .nextFn = ProducerCtx.next,
+            .releaseFn = ProducerCtx.release,
+        } },
+    };
+    try pump.respond(cid2, &resp2);
+
+    var wire_buf2: [2048]u8 = undefined;
+    var total2: usize = 0;
+    while (true) {
+        const n = pump.drainRaw(cid2, wire_buf2[total2..]);
+        if (n == 0) break;
+        total2 += n;
+    }
+    const wire2 = wire_buf2[0..total2];
+    try std.testing.expect(std.mem.indexOf(u8, wire2, "4\r\nabcd\r\n0\r\n\r\n") != null);
+    try std.testing.expectEqual(@as(u32, 1), ok_ctx.released_count);
+    try std.testing.expectEqual(@as(u64, 1), pump.body_stream_errors);
+
+    const close_ev2 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(close_ev2 == .closed);
+    try std.testing.expectEqual(CloseReason.response_sent, close_ev2.closed.reason);
+}
+
+test "HttpPump handles first-call producer failure and reentrant releaseFn calling closeConn" {
+    const Pump = HttpPump(4, 16);
+    var pump = try Pump.init(std.testing.io, .{});
+    defer pump.deinit();
+
+    const FirstFailCtx = struct {
+        released_count: u32 = 0,
+        fn next(_: *anyopaque, _: []u8) anyerror!?u32 {
+            return error.StreamBroken;
+        }
+        fn release(ctx_ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.released_count += 1;
+        }
+    };
+
+    const raw_req = "GET /fail-first HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    // 1. Producer fails on first call before emitting any body chunk.
+    var first_fail = FirstFailCtx{};
+    const cid1 = try pump.openConn(100);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(cid1, raw_req, 110);
+    _ = pump.pollEvent();
+
+    var resp1 = http_server.Response{
+        .status = 200,
+        .content_type = "text/plain",
+        .body = .{ .stream = .{
+            .ctx = &first_fail,
+            .nextFn = FirstFailCtx.next,
+            .releaseFn = FirstFailCtx.release,
+        } },
+    };
+    try pump.respond(cid1, &resp1);
+
+    var wire_buf1: [2048]u8 = undefined;
+    var total1: usize = 0;
+    while (true) {
+        const n = pump.drainRaw(cid1, wire_buf1[total1..]);
+        if (n == 0) break;
+        total1 += n;
+    }
+    const wire1 = wire_buf1[0..total1];
+    try std.testing.expect(std.mem.indexOf(u8, wire1, "Transfer-Encoding: chunked") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire1, "0\r\n\r\n") == null);
+    try std.testing.expectEqual(@as(u32, 1), first_fail.released_count);
+    try std.testing.expectEqual(@as(u64, 1), pump.body_stream_errors);
+    const close_ev1 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(close_ev1 == .closed);
+    try std.testing.expectEqual(CloseReason.body_stream_error, close_ev1.closed.reason);
+
+    // 2. Reentrant releaseFn calling pump.closeConn(conn_id) must not double-release or underflow active_conns.
+    const ReentrantCtx = struct {
+        pump_ptr: *Pump,
+        conn_id: ConnId,
+        released_count: u32 = 0,
+        fn next(_: *anyopaque, _: []u8) anyerror!?u32 {
+            return error.StreamBroken;
+        }
+        fn release(ctx_ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.released_count += 1;
+            self.pump_ptr.closeConn(self.conn_id);
+        }
+    };
+
+    const cid2 = try pump.openConn(200);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(cid2, raw_req, 210);
+    _ = pump.pollEvent();
+
+    var reentrant_ctx = ReentrantCtx{ .pump_ptr = &pump, .conn_id = cid2 };
+    var resp2 = http_server.Response{
+        .status = 200,
+        .content_type = "text/plain",
+        .body = .{ .stream = .{
+            .ctx = &reentrant_ctx,
+            .nextFn = ReentrantCtx.next,
+            .releaseFn = ReentrantCtx.release,
+        } },
+    };
+    try pump.respond(cid2, &resp2);
+
+    try std.testing.expectEqual(@as(u32, 1), reentrant_ctx.released_count);
+    try std.testing.expectEqual(@as(u32, 0), pump.active_conns);
+    try std.testing.expectEqual(@as(u64, 2), pump.body_stream_errors);
+    const close_ev2 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(close_ev2 == .closed);
+    try std.testing.expectEqual(CloseReason.app_closed, close_ev2.closed.reason);
+    try std.testing.expect(pump.pollEvent() == null);
+}
+
+test "HttpPump aborts short file_region read without hanging" {
+    if (comptime builtin.os.tag == .windows) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "short.bin", .data = "abcd" });
+    var file = try tmp.dir.openFile(io, "short.bin", .{});
+    defer file.close(io);
+
+    const Pump = HttpPump(4, 16);
+    var pump = try Pump.init(std.testing.io, .{});
+    defer pump.deinit();
+
+    const cid = try pump.openConn(100);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(cid, "GET /file HTTP/1.1\r\nHost: localhost\r\n\r\n", 110);
+    _ = pump.pollEvent();
+
+    var resp = http_server.Response{
+        .status = 200,
+        .content_type = "application/octet-stream",
+        .body = .{ .file_region = .{ .fd = file.handle, .offset = 0, .len = 16 } },
+    };
+    try pump.respond(cid, &resp);
+
+    var wire_buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = pump.drainRaw(cid, wire_buf[total..]);
+        if (n == 0) break;
+        total += n;
+    }
+    const wire = wire_buf[0..total];
+    try std.testing.expect(std.mem.indexOf(u8, wire, "Content-Length: 16\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\nabcd"));
+    try std.testing.expectEqual(@as(u64, 1), pump.body_stream_errors);
+    const close_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(close_ev == .closed);
+    try std.testing.expectEqual(CloseReason.body_stream_error, close_ev.closed.reason);
+}
+
+test "HttpPump stepPoll aborts failing stream over live socket and preserves response across peer write half-close" {
+    if (comptime builtin.os.tag == .windows) return;
+
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
+    defer listener.close(io);
+    _ = listener.setListenerNonBlocking();
+
+    const Pump = HttpPump(4, 32);
+    var pump = try Pump.init(std.testing.io, .{});
+    defer pump.deinit();
+
+    // Part A: Live-socket failing streaming producer omits "0\r\n\r\n" and closes cleanly with body_stream_error.
+    const FailProducer = struct {
+        calls: u32 = 0,
+        released: u32 = 0,
+        fn next(ctx_ptr: *anyopaque, out: []u8) anyerror!?u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.calls += 1;
+            if (self.calls == 1) {
+                @memcpy(out[0..4], "abcd");
+                return 4;
+            }
+            return error.StreamBroken;
+        }
+        fn release(ctx_ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.released += 1;
+        }
+    };
+
+    var client_a = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer client_a.close(io);
+    try client_a.writeAll(io, "GET /fail HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+    var producer_a = FailProducer{};
+    var responded_a = false;
+    var closed_a: ?CloseReason = null;
+    var client_buf_a: [2048]u8 = undefined;
+    var client_len_a: usize = 0;
+
+    var step_i: u32 = 0;
+    while (step_i < 200 and closed_a == null) : (step_i += 1) {
+        pump.stepPoll(io, &listener, 5, @as(i64, step_i) * 1_000_000);
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .http_request => |req_ev| {
+                    if (!responded_a) {
+                        var resp = http_server.Response{
+                            .status = 200,
+                            .content_type = "text/plain",
+                            .body = .{ .stream = .{
+                                .ctx = &producer_a,
+                                .nextFn = FailProducer.next,
+                                .releaseFn = FailProducer.release,
+                            } },
+                        };
+                        try pump.respond(req_ev.conn_id, &resp);
+                        responded_a = true;
+                    }
+                },
+                .closed => |ce| closed_a = ce.reason,
+                else => {},
+            }
+        }
+        if (responded_a and client_len_a < client_buf_a.len) {
+            switch (core_io.poller.recvNonBlocking(client_a.handle(), client_buf_a[client_len_a..])) {
+                .bytes => |n| client_len_a += n,
+                else => {},
+            }
+        }
+    }
+    while (client_len_a < client_buf_a.len) {
+        const n = client_a.read(io, client_buf_a[client_len_a..]) catch 0;
+        if (n == 0) break;
+        client_len_a += n;
+    }
+    const wire_a = client_buf_a[0..client_len_a];
+    try std.testing.expectEqual(@as(?CloseReason, .body_stream_error), closed_a);
+    try std.testing.expectEqual(@as(u32, 1), producer_a.released);
+    try std.testing.expect(std.mem.indexOf(u8, wire_a, "4\r\nabcd\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire_a, "0\r\n\r\n") == null);
+
+    // Part B: Peer sends a complete HTTP/1.1 request and immediately shuts down its write half (FIN).
+    // Server must still flush the full queued response before closing.
+    var client_b = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer client_b.close(io);
+    try client_b.writeAll(io, "GET /halfclose HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    _ = std.posix.system.shutdown(client_b.handle(), std.posix.SHUT.WR);
+
+    var responded_b = false;
+    var closed_b: ?CloseReason = null;
+    var client_buf_b: [2048]u8 = undefined;
+    var client_len_b: usize = 0;
+
+    step_i = 0;
+    while (step_i < 200 and closed_b == null) : (step_i += 1) {
+        pump.stepPoll(io, &listener, 5, 1_000_000_000 + @as(i64, step_i) * 1_000_000);
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .http_request => |req_ev| {
+                    if (!responded_b) {
+                        var resp = http_server.Response{
+                            .status = 200,
+                            .content_type = "text/plain",
+                            .body = .{ .slice = "half-close-ok" },
+                        };
+                        try pump.respond(req_ev.conn_id, &resp);
+                        responded_b = true;
+                    }
+                },
+                .closed => |ce| closed_b = ce.reason,
+                else => {},
+            }
+        }
+        if (responded_b and client_len_b < client_buf_b.len) {
+            switch (core_io.poller.recvNonBlocking(client_b.handle(), client_buf_b[client_len_b..])) {
+                .bytes => |n| client_len_b += n,
+                else => {},
+            }
+        }
+    }
+    while (client_len_b < client_buf_b.len) {
+        const n = client_b.read(io, client_buf_b[client_len_b..]) catch 0;
+        if (n == 0) break;
+        client_len_b += n;
+    }
+    const wire_b = client_buf_b[0..client_len_b];
+    try std.testing.expect(responded_b);
+    try std.testing.expectEqual(@as(?CloseReason, .response_sent), closed_b);
+    try std.testing.expect(std.mem.indexOf(u8, wire_b, "200 OK") != null);
+    try std.testing.expect(std.mem.endsWith(u8, wire_b, "\r\n\r\nhalf-close-ok"));
+
+    // Part C: SSE client disconnects after beginSse; slot must release immediately on peer EOF.
+    var client_c = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    try client_c.writeAll(io, "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var sse_started = false;
+    var closed_c: ?CloseReason = null;
+    step_i = 0;
+    while (step_i < 200 and closed_c == null) : (step_i += 1) {
+        pump.stepPoll(io, &listener, 5, 2_000_000_000 + @as(i64, step_i) * 1_000_000);
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .http_request => |req_ev| {
+                    try pump.beginSse(req_ev.conn_id);
+                    sse_started = true;
+                },
+                .closed => |ce| closed_c = ce.reason,
+                else => {},
+            }
+        }
+        if (sse_started) {
+            var sse_rx: [256]u8 = undefined;
+            _ = core_io.poller.recvNonBlocking(client_c.handle(), &sse_rx);
+            client_c.close(io);
+            sse_started = false;
+        }
+    }
+    try std.testing.expectEqual(@as(?CloseReason, .peer_eof), closed_c);
+    try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
+}
+
+test "h2DataReadCb returns temporal callback failure on producer error and short file_region" {
+    if (comptime !build_options.enable_h2) return;
+
+    const FailCtx = struct {
+        released: u32 = 0,
+        fn next(_: *anyopaque, _: []u8) anyerror!?u32 {
+            return error.StreamBroken;
+        }
+        fn release(ctx_ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.released += 1;
+        }
+    };
+
+    var ctx = FailCtx{};
+    var st = H2StreamSlot{
+        .active = true,
+        .stream_id = 1,
+        .body_stream = .{ .stream = .{
+            .ctx = &ctx,
+            .nextFn = FailCtx.next,
+            .releaseFn = FailCtx.release,
+        } },
+    };
+    var out_buf: [64]u8 = undefined;
+    var flags: u32 = 0;
+    var data_src = c.nghttp2_data_source{ .ptr = &st };
+    const rc = h2DataReadCb(null, 1, &out_buf, out_buf.len, &flags, &data_src, null);
+    try std.testing.expectEqual(@as(isize, c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE), rc);
+    try std.testing.expectEqual(@as(u32, 1), ctx.released);
+    try std.testing.expect(st.body_stream == .none);
+
+    if (comptime builtin.os.tag != .windows) {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const io = std.testing.io;
+        try tmp.dir.writeFile(io, .{ .sub_path = "short_h2.bin", .data = "xy" });
+        var file = try tmp.dir.openFile(io, "short_h2.bin", .{});
+        defer file.close(io);
+
+        var st_file = H2StreamSlot{
+            .active = true,
+            .stream_id = 3,
+            .body_stream = .{ .file_region = .{ .fd = file.handle, .offset = 0, .remaining = 10 } },
+        };
+        var file_src = c.nghttp2_data_source{ .ptr = &st_file };
+        const r1 = h2DataReadCb(null, 3, &out_buf, out_buf.len, &flags, &file_src, null);
+        try std.testing.expectEqual(@as(isize, 2), r1);
+        const r2 = h2DataReadCb(null, 3, &out_buf, out_buf.len, &flags, &file_src, null);
+        try std.testing.expectEqual(@as(isize, c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE), r2);
+        try std.testing.expect(st_file.body_stream == .none);
+    }
+}
+
+test "HttpPump suppresses response bodies on HEAD, 204, 304, and coerces 1xx terminal responses to 500 while releasing streams" {
+    const io = std.testing.io;
+    var pump = try HttpPump(4, 16).init(io, .{});
+    defer pump.deinit();
+
+    const StreamCtx = struct {
+        released: u32 = 0,
+        fn next(_: *anyopaque, out: []u8) anyerror!?u32 {
+            @memcpy(out[0..5], "chunk");
+            return 5;
+        }
+        fn release(ctx_ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.released += 1;
+        }
+    };
+
+    var out: [512]u8 = undefined;
+
+    // 1. HEAD request with nonempty slice preserves Content-Length and suppresses body bytes.
+    {
+        const c1 = try pump.openConn(10);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(c1, "HEAD /doc HTTP/1.1\r\nHost: local\r\n\r\n", 15);
+        _ = pump.pollEvent();
+        const r200 = http_server.Response{ .status = 200, .body = .{ .slice = "hello-world" } };
+        try pump.respond(c1, &r200);
+        const n = pump.drainRaw(c1, &out);
+        const wire = out[0..n];
+        try std.testing.expect(std.mem.indexOf(u8, wire, "Content-Length: 11\r\n") != null);
+        try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\n"));
+        _ = pump.pollEvent();
+    }
+
+    // 2. 204 with streaming body omits Transfer-Encoding and Content-Length, suppresses body, and releases stream once.
+    {
+        var sctx = StreamCtx{};
+        const c2 = try pump.openConn(20);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(c2, "GET /nocontent HTTP/1.1\r\nHost: local\r\n\r\n", 25);
+        _ = pump.pollEvent();
+        const r204 = http_server.Response{
+            .status = 204,
+            .body = .{ .stream = .{ .ctx = &sctx, .nextFn = StreamCtx.next, .releaseFn = StreamCtx.release } },
+        };
+        try pump.respond(c2, &r204);
+        try std.testing.expectEqual(@as(u32, 1), sctx.released);
+        const n = pump.drainRaw(c2, &out);
+        const wire = out[0..n];
+        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 204 No Content\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, wire, "Content-Length:") == null);
+        try std.testing.expect(std.mem.indexOf(u8, wire, "Transfer-Encoding:") == null);
+        try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\n"));
+        _ = pump.pollEvent();
+    }
+
+    // 3. 1xx status passed to terminal respond() coerces to 500 Internal Server Error and releases stream once.
+    {
+        var sctx = StreamCtx{};
+        const c3 = try pump.openConn(30);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(c3, "GET /early HTTP/1.1\r\nHost: local\r\n\r\n", 35);
+        _ = pump.pollEvent();
+        const r103 = http_server.Response{
+            .status = 103,
+            .body = .{ .stream = .{ .ctx = &sctx, .nextFn = StreamCtx.next, .releaseFn = StreamCtx.release } },
+        };
+        try pump.respond(c3, &r103);
+        try std.testing.expectEqual(@as(u32, 1), sctx.released);
+        const n = pump.drainRaw(c3, &out);
+        const wire = out[0..n];
+        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 500 Internal Server Error\r\n"));
+        _ = pump.pollEvent();
+    }
+}
+
+test "StreamPump accepts PROXY v2 headers carrying TLVs up to 1040 bytes across single and split reads" {
+    const io = std.testing.io;
+
+    const EchoApp = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/whoami",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .body = .{ .slice = "ok" } };
+                    }
+                }.handle,
+            },
+        },
+    });
+    var app = EchoApp{};
+    var scratch: [1024]u8 = undefined;
+    var out: [2048]u8 = undefined;
+
+    var pump = try HttpPump(8, 16).init(io, .{});
+    defer pump.deinit();
+    pump.setProxyV2Mode(.required);
+    try pump.allowTrustedProxyIpv4(.{ 127, 0, 0, 1 }, 32);
+
+    // 1. IPv4 PROXY v2 header + 1012 bytes of TLVs (total payload = 1024, total frame = 1040 bytes)
+    //    fed in a single buffer together with the HTTP/1.1 request.
+    {
+        var frame: [core_io.proxy_v2.header_bytes_max + 64]u8 = @splat(0);
+        var base_hdr: [core_io.proxy_v2.inet4_header_bytes]u8 = undefined;
+        const encoded = try core_io.proxy_v2.encode(.proxy, .stream, .{
+            .inet4 = .{
+                .src_ip = .{ 198, 51, 100, 42 },
+                .dst_ip = .{ 10, 0, 0, 1 },
+                .src_port = 51515,
+                .dst_port = 443,
+            },
+        }, &base_hdr);
+        @memcpy(frame[0..encoded.len], encoded);
+        // Set declared payload length to max 1024 bytes (12-byte IPv4 addresses + 1012-byte TLV pad).
+        std.mem.writeInt(u16, frame[14..16], @intCast(core_io.proxy_v2.payload_bytes_max), .big);
+        const req = "GET /whoami HTTP/1.1\r\nHost: local\r\n\r\n";
+        @memcpy(frame[core_io.proxy_v2.header_bytes_max .. core_io.proxy_v2.header_bytes_max + req.len], req);
+
+        const c1 = try pump.openConn(100);
+        const total_in = core_io.proxy_v2.header_bytes_max + req.len;
+        const consumed = try pump.feedRaw(c1, frame[0..total_in], 101);
+        try std.testing.expectEqual(total_in, consumed);
+
+        var matched = false;
+        while (pump.pollEvent()) |ev| {
+            if (ev == .http_request and ev.http_request.conn_id == c1) {
+                matched = true;
+                try std.testing.expectEqual([4]u8{ 198, 51, 100, 42 }, ev.http_request.peer_addr.ip_v4);
+                try std.testing.expectEqual(@as(u16, 51515), ev.http_request.peer_addr.port);
+                try pump.dispatchApp(EchoApp, &app, null, ev.http_request, &scratch);
+            }
+        }
+        try std.testing.expect(matched);
+        const n_out = pump.drainRaw(c1, &out);
+        try std.testing.expect(std.mem.endsWith(u8, out[0..n_out], "\r\n\r\nok"));
+    }
+
+    // 2. IPv6 PROXY v2 header + 64 bytes of TLVs (total payload = 100, total frame = 116 bytes > 52)
+    //    fed 1 byte at a time, verifying native IPv6 peer address maps to 0.0.0.0:src_port.
+    {
+        var frame6: [core_io.proxy_v2.inet6_header_bytes + 64]u8 = @splat(0xAA);
+        var base6: [core_io.proxy_v2.inet6_header_bytes]u8 = undefined;
+        const src6 = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9 };
+        const dst6 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        const encoded6 = try core_io.proxy_v2.encode(.proxy, .stream, .{
+            .inet6 = .{ .src_ip = src6, .dst_ip = dst6, .src_port = 60001, .dst_port = 8443 },
+        }, &base6);
+        @memcpy(frame6[0..encoded6.len], encoded6);
+        std.mem.writeInt(u16, frame6[14..16], 36 + 64, .big);
+
+        const c2 = try pump.openConn(200);
+        for (frame6) |b| {
+            const one = [1]u8{b};
+            try std.testing.expectEqual(@as(usize, 1), try pump.feedRaw(c2, &one, 201));
+        }
+        const req = "GET /whoami HTTP/1.1\r\nHost: local\r\n\r\n";
+        _ = try pump.feedRaw(c2, req, 202);
+
+        var matched = false;
+        while (pump.pollEvent()) |ev| {
+            if (ev == .http_request and ev.http_request.conn_id == c2) {
+                matched = true;
+                try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, ev.http_request.peer_addr.ip_v4);
+                try std.testing.expectEqual(@as(u16, 60001), ev.http_request.peer_addr.port);
+                try pump.dispatchApp(EchoApp, &app, null, ev.http_request, &scratch);
+            }
+        }
+        try std.testing.expect(matched);
+        _ = pump.drainRaw(c2, &out);
+    }
+
+    // 3. AF_UNIX PROXY v2 header (family = 0x3, stream = 0x1, payload = 216 bytes, total = 232 bytes > 52).
+    {
+        var unix_frame: [core_io.proxy_v2.header_fixed_bytes + 216]u8 = @splat(0);
+        @memcpy(unix_frame[0..12], &core_io.proxy_v2.signature);
+        unix_frame[12] = 0x21; // v2, PROXY
+        unix_frame[13] = 0x31; // AF_UNIX, STREAM
+        std.mem.writeInt(u16, unix_frame[14..16], 216, .big);
+
+        const c3 = try pump.openConn(300);
+        _ = try pump.feedRaw(c3, &unix_frame, 301);
+        _ = try pump.feedRaw(c3, "GET /whoami HTTP/1.1\r\nHost: local\r\n\r\n", 302);
+
+        var matched = false;
+        while (pump.pollEvent()) |ev| {
+            if (ev == .http_request and ev.http_request.conn_id == c3) {
+                matched = true;
+                try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, ev.http_request.peer_addr.ip_v4);
+                try std.testing.expectEqual(@as(u16, 0), ev.http_request.peer_addr.port);
+                try pump.dispatchApp(EchoApp, &app, null, ev.http_request, &scratch);
+            }
+        }
+        try std.testing.expect(matched);
+        _ = pump.drainRaw(c3, &out);
+    }
+}
+
+test "StreamPump PROXY v2 rejects oversized payloads, short AF_UNIX payloads, handles optional split-read fallback, and closes mid-header EOF" {
+    const io = std.testing.io;
+
+    const EchoApp = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/whoami",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .body = .{ .slice = "ok" } };
+                    }
+                }.handle,
+            },
+        },
+    });
+    var app = EchoApp{};
+    var scratch: [1024]u8 = undefined;
+    var out: [2048]u8 = undefined;
+
+    var pump = try HttpPump(8, 16).init(io, .{});
+    defer pump.deinit();
+    pump.setProxyV2Mode(.required);
+    try pump.allowTrustedProxyIpv4(.{ 127, 0, 0, 1 }, 32);
+
+    // 1. Declared payload length > 1024 bytes (1025) closes immediately with .bad_request.
+    {
+        var oversized: [core_io.proxy_v2.header_fixed_bytes]u8 = @splat(0);
+        @memcpy(oversized[0..12], &core_io.proxy_v2.signature);
+        oversized[12] = 0x21; // v2, PROXY
+        oversized[13] = 0x11; // AF_INET, STREAM
+        std.mem.writeInt(u16, oversized[14..16], 1025, .big);
+
+        const c_over = try pump.openConn(10);
+        _ = try pump.feedRaw(c_over, &oversized, 11);
+        var saw_bad = false;
+        while (pump.pollEvent()) |ev| {
+            if (ev == .closed and ev.closed.conn_id == c_over and ev.closed.reason == .bad_request) {
+                saw_bad = true;
+            }
+        }
+        try std.testing.expect(saw_bad);
+    }
+
+    // 2. AF_UNIX PROXY frame with < 216 payload bytes (10 bytes) closes with .bad_request.
+    {
+        var short_unix: [core_io.proxy_v2.header_fixed_bytes + 10]u8 = @splat(0);
+        @memcpy(short_unix[0..12], &core_io.proxy_v2.signature);
+        short_unix[12] = 0x21; // v2, PROXY
+        short_unix[13] = 0x31; // AF_UNIX, STREAM
+        std.mem.writeInt(u16, short_unix[14..16], 10, .big);
+
+        const c_unix = try pump.openConn(20);
+        _ = try pump.feedRaw(c_unix, &short_unix, 21);
+        var saw_bad = false;
+        while (pump.pollEvent()) |ev| {
+            if (ev == .closed and ev.closed.conn_id == c_unix and ev.closed.reason == .bad_request) {
+                saw_bad = true;
+            }
+        }
+        try std.testing.expect(saw_bad);
+    }
+
+    // 3. .optional mode non-PROXY plaintext HTTP/1.1 fallback fed 1 byte at a time.
+    {
+        pump.setProxyV2Mode(.optional);
+        const c_opt = try pump.openConn(30);
+        const req = "GET /whoami HTTP/1.1\r\nHost: local\r\n\r\n";
+        for (req) |b| {
+            const one = [1]u8{b};
+            try std.testing.expectEqual(@as(usize, 1), try pump.feedRaw(c_opt, &one, 31));
+        }
+        var matched = false;
+        while (pump.pollEvent()) |ev| {
+            if (ev == .http_request and ev.http_request.conn_id == c_opt) {
+                matched = true;
+                try pump.dispatchApp(EchoApp, &app, null, ev.http_request, &scratch);
+            }
+        }
+        try std.testing.expect(matched);
+        const n_out = pump.drainRaw(c_opt, &out);
+        try std.testing.expect(std.mem.endsWith(u8, out[0..n_out], "\r\n\r\nok"));
+    }
+
+    // 4. Mid-header EOF in stepPoll over a live loopback socket closes as .bad_request.
+    if (builtin.os.tag != .windows) {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+
+        pump.setProxyV2Mode(.optional);
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        try cli.writeAll(io, core_io.proxy_v2.signature[0..6]);
+        cli.close(io);
+
+        var saw_bad_eof = false;
+        for (0..30) |i| {
+            pump.stepPoll(io, &listener, 5, 100 + @as(i64, @intCast(i)));
+            while (pump.pollEvent()) |ev| {
+                if (ev == .closed and ev.closed.reason == .bad_request) {
+                    saw_bad_eof = true;
+                }
+            }
+            if (saw_bad_eof) break;
+        }
+        try std.testing.expect(saw_bad_eof);
+    }
+}
+
+test "StreamPump delivers HTTP/1.1 requests and deferred closes without loss when bounded event ring saturates" {
+    const io = std.testing.io;
+
+    const EchoApp = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .POST,
+                .path = "/item",
+                .handler = struct {
+                    fn handle(ctx: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .body = .{ .slice = ctx.body } };
+                    }
+                }.handle,
+            },
+        },
+    });
+    var app = EchoApp{};
+    var scratch: [512]u8 = undefined;
+    var out: [1024]u8 = undefined;
+
+    // 4 connection slots, but only 1 event slot in the bounded ring (max_events = 1).
+    var pump = try HttpPump(4, 1).init(io, .{});
+    defer pump.deinit();
+
+    // Open 3 connections and feed complete requests (Content-Length and chunked) to all 3
+    // BEFORE draining any event from the 1-slot event ring.
+    const c1 = try pump.openConn(10);
+    const c2 = try pump.openConn(20);
+    const c3 = try pump.openConn(30);
+    try std.testing.expect(!pump.hasEventCapacity(1));
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+
+    _ = try pump.feedRaw(c1, "POST /item HTTP/1.1\r\nHost: local\r\nContent-Length: 5\r\n\r\nalpha", 40);
+    _ = try pump.feedRaw(c2, "POST /item HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbeta\r\n0\r\n\r\n", 50);
+    _ = try pump.feedRaw(c3, "POST /item HTTP/1.1\r\nHost: local\r\nContent-Length: 5\r\n\r\ngamma", 60);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+
+    var connected_count: u32 = 0;
+    var req_count: u32 = 0;
+    var saw_alpha = false;
+    var saw_beta = false;
+    var saw_gamma = false;
+
+    while (pump.pollEvent()) |ev| {
+        switch (ev) {
+            .connected => connected_count += 1,
+            .http_request => |req_ev| {
+                req_count += 1;
+                const raw = pump.requestBytes(req_ev) orelse return error.TestUnexpectedResult;
+                if (std.mem.endsWith(u8, raw, "alpha")) saw_alpha = true;
+                if (std.mem.endsWith(u8, raw, "beta")) saw_beta = true;
+                if (std.mem.endsWith(u8, raw, "gamma")) saw_gamma = true;
+                try pump.dispatchApp(EchoApp, &app, null, req_ev, &scratch);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    try std.testing.expectEqual(@as(u32, 3), connected_count);
+    try std.testing.expectEqual(@as(u32, 3), req_count);
+    try std.testing.expect(saw_alpha and saw_beta and saw_gamma);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+
+    // Drain all 3 responses while the 1-slot event ring is saturated by closing all 3 connections.
+    const n1 = pump.drainRaw(c1, &out);
+    try std.testing.expect(std.mem.endsWith(u8, out[0..n1], "\r\n\r\nalpha"));
+    const n2 = pump.drainRaw(c2, &out);
+    try std.testing.expect(std.mem.endsWith(u8, out[0..n2], "\r\n\r\nbeta"));
+    const n3 = pump.drainRaw(c3, &out);
+    try std.testing.expect(std.mem.endsWith(u8, out[0..n3], "\r\n\r\ngamma"));
+
+    var closed_count: u32 = 0;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .closed and ev.closed.reason == .response_sent) {
+            closed_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 3), closed_count);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+}
+
+test "StreamPump skips pending_close slots, suppresses unpaired closed events, and alternates paused WebSocket slots" {
+    const io = std.testing.io;
+    var pump = try HttpPump(4, 1).init(io, .{});
+    defer pump.deinit();
+
+    // 1. Opening against a full ring and closing before .connected flushes must suppress unpaired .closed.
+    const c1 = try pump.openConn(10); // fills 1-slot ring with .connected(c1)
+    const c2 = try pump.openConn(20); // stages pending_connected on slot 1
+    pump.closeConn(c2); // must suppress .closed(c2)
+    const ev1 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ev1 == .connected and ev1.connected.conn_id == c1);
+    try std.testing.expect(pump.pollEvent() == null);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+
+    // 2. Closing a connection while the ring is full must prevent slot reuse until pending_close flushes.
+    const c3 = try pump.openConn(30); // fills 1-slot ring with .connected(c3)
+    pump.closeConn(c1); // stages pending_close on slot 0
+    const c4 = try pump.openConn(40); // must skip slot 0 and allocate another slot
+    // Drain .connected(c3), then .closed(c1), then .connected(c4).
+    var saw_c1_closed = false;
+    var saw_c4_connected = false;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .closed and ev.closed.conn_id == c1) saw_c1_closed = true;
+        if (ev == .connected and ev.connected.conn_id == c4) saw_c4_connected = true;
+    }
+    try std.testing.expect(saw_c1_closed);
+    try std.testing.expect(saw_c4_connected);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+
+    // 3. Two WebSocket slots paused by a 1-slot ring must alternate fairly on pollEvent without starving.
+    _ = try pump.feedRaw(c3, "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", 50);
+    _ = try pump.feedRaw(c4, "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", 51);
+    while (pump.pollEvent()) |ev| {
+        if (ev == .http_request) {
+            try pump.upgradeWebSocket(ev.http_request.conn_id, "dGhlIHNhbXBsZSBub25jZQ==");
+        }
+    }
+    const frame_a = [_]u8{ 0x81, 0x81, 0x11, 0x22, 0x33, 0x44, 'A' ^ 0x11 };
+    const frame_b = [_]u8{ 0x81, 0x81, 0x11, 0x22, 0x33, 0x44, 'B' ^ 0x11 };
+    const three_a = frame_a ++ frame_a ++ frame_a;
+    const three_b = frame_b ++ frame_b ++ frame_b;
+    _ = try pump.feedRaw(c3, &three_a, 60);
+    _ = try pump.feedRaw(c4, &three_b, 61);
+
+    var order: [6]ConnId = .{ 0, 0, 0, 0, 0, 0 };
+    var count: usize = 0;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .ws_frame and count < order.len) {
+            order[count] = ev.ws_frame.conn_id;
+            count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 6), count);
+    // Frame 0 was already in the 1-slot ring from feedRaw(c3); the remaining paused frames alternate strictly.
+    try std.testing.expectEqual(c3, order[0]);
+    try std.testing.expect(order[1] != order[2]);
+    try std.testing.expect(order[2] != order[3]);
+    try std.testing.expect(order[3] != order[4]);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+}
+
+test "StreamPump pollEvent does not invoke readPlain on idle non-paused slots" {
+    const CountingFilter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = struct {
+            inner: PassThroughFilter.ConnState = .{},
+            read_calls: u32 = 0,
+            pub fn init(ctx: *Context) !@This() {
+                return .{ .inner = try PassThroughFilter.ConnState.init(ctx) };
+            }
+            pub fn deinit(self: *@This()) void {
+                self.inner.deinit();
+            }
+            pub fn feedRaw(self: *@This(), raw: []const u8) usize {
+                return self.inner.feedRaw(raw);
+            }
+            pub fn stepHandshake(self: *@This()) HandshakeResult {
+                return self.inner.stepHandshake();
+            }
+            pub fn selectedAlpn(self: *const @This()) []const u8 {
+                return self.inner.selectedAlpn();
+            }
+            pub fn readPlain(self: *@This(), out: []u8) ReadResult {
+                self.read_calls += 1;
+                return self.inner.readPlain(out);
+            }
+            pub fn writePlain(self: *@This(), plain: []const u8) void {
+                self.inner.writePlain(plain);
+            }
+            pub fn writePlainPartial(self: *@This(), plain: []const u8) error{TlsWriteFailed}!usize {
+                return self.inner.writePlainPartial(plain);
+            }
+            pub fn shutdown(self: *@This()) void {
+                self.inner.shutdown();
+            }
+            pub fn drainRaw(self: *@This(), out: []u8) usize {
+                return self.inner.drainRaw(out);
+            }
+            pub fn pendingRawBytes(self: *const @This()) usize {
+                return self.inner.pendingRawBytes();
+            }
+        };
+    };
+
+    var pump = try StreamPump(CountingFilter, 8, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+    for (0..4) |i| {
+        _ = try pump.openConn(@intCast(i * 10));
+    }
+    while (pump.pollEvent()) |_| {}
+    for (&pump.slots) |*slot| slot.filter.read_calls = 0;
+
+    // Polling an empty ring with idle connections must not call readPlain on any slot.
+    for (0..5) |_| {
+        try std.testing.expect(pump.pollEvent() == null);
+    }
+    for (&pump.slots) |*slot| {
+        try std.testing.expectEqual(@as(u32, 0), slot.filter.read_calls);
+    }
+}
+
+test "HttpPump drains more than 16 batched WebSocket frames and 48 control frames from a single burst without stalling" {
+    const Pump = HttpPump(4, 32);
+    var pump = try Pump.init(std.testing.io, .{});
+    defer pump.deinit();
+
+    const cid = try pump.openConn(0);
+    try std.testing.expect(pump.pollEvent().? == .connected);
+
+    pump.slots[0].mode = .websocket;
+
+    // 1. 20 masked 1-byte text frames (7 bytes each = 140 bytes total) delivered in one burst.
+    const mask = [4]u8{ 0x12, 0x34, 0x56, 0x78 };
+    var burst: [20 * 7]u8 = undefined;
+    for (0..20) |i| {
+        const ch: u8 = @intCast('A' + i);
+        const frame = [7]u8{ 0x81, 0x81, mask[0], mask[1], mask[2], mask[3], ch ^ mask[0] };
+        @memcpy(burst[i * 7 .. (i + 1) * 7], &frame);
+    }
+    _ = try pump.feedCiphertext(cid, &burst, 200);
+
+    for (0..20) |i| {
+        const ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ev == .ws_frame);
+        const expected = [1]u8{@intCast('A' + i)};
+        try std.testing.expectEqualStrings(&expected, ev.ws_frame.slice());
+    }
+    try std.testing.expect(pump.pollEvent() == null);
+    try std.testing.expectEqual(@as(u32, 0), pump.slots[0].req_len);
+    try std.testing.expect(!pump.slots[0].backpressure_paused);
+
+    // 2. 48 masked 1-byte ping frames followed by 1 masked text frame in one burst.
+    var ping_burst: [49 * 7]u8 = undefined;
+    for (0..48) |i| {
+        const ping_frame = [7]u8{ 0x89, 0x81, mask[0], mask[1], mask[2], mask[3], 'p' ^ mask[0] };
+        @memcpy(ping_burst[i * 7 .. (i + 1) * 7], &ping_frame);
+    }
+    const trailing_text = [7]u8{ 0x81, 0x81, mask[0], mask[1], mask[2], mask[3], 'Z' ^ mask[0] };
+    @memcpy(ping_burst[48 * 7 .. 49 * 7], &trailing_text);
+    _ = try pump.feedCiphertext(cid, &ping_burst, 300);
+
+    const text_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(text_ev == .ws_frame);
+    try std.testing.expectEqualStrings("Z", text_ev.ws_frame.slice());
+    try std.testing.expect(pump.pollEvent() == null);
+    try std.testing.expectEqual(@as(u32, 0), pump.slots[0].req_len);
+    try std.testing.expect(!pump.slots[0].backpressure_paused);
+
+    // 3. tick() evicts expired idle connections even when the 1-slot event ring is full.
+    var small_pump = try HttpPump(4, 1).init(std.testing.io, .{ .idle_timeout_ns = 1_000 });
+    defer small_pump.deinit();
+    _ = try small_pump.openConn(10); // fills 1-slot ring with .connected(sc1)
+    _ = try small_pump.openConn(20); // stages pending_connected on sc2
+    _ = small_pump.pollEvent(); // drains .connected(sc1), flushes .connected(sc2) into 1-slot ring
+    try std.testing.expectEqual(@as(u32, 1), small_pump.ev_count);
+    try std.testing.expectEqual(@as(u32, 2), small_pump.tick(5_000));
+    try std.testing.expectEqual(@as(u32, 0), small_pump.activeCount());
+    try std.testing.expectEqual(@as(u64, 0), small_pump.events_dropped);
+}
+
+fn encodeMaskedClientFrameForTest(
+    opcode: realtime.WsOpcode,
+    fin: bool,
+    mask: [4]u8,
+    payload: []const u8,
+    out: []u8,
+) []const u8 {
+    var hdr_len: usize = 6;
+    out[0] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, @backingInt(opcode));
+    if (payload.len < 126) {
+        out[1] = 0x80 | @as(u8, @intCast(payload.len));
+        @memcpy(out[2..6], &mask);
+    } else {
+        hdr_len = 8;
+        out[1] = 0x80 | 126;
+        std.mem.writeInt(u16, out[2..4], @intCast(payload.len), .big);
+        @memcpy(out[4..8], &mask);
+    }
+    @memcpy(out[hdr_len .. hdr_len + payload.len], payload);
+    realtime.applyMask(out[hdr_len .. hdr_len + payload.len], mask);
+    return out[0 .. hdr_len + payload.len];
+}
+
+test "HttpPump reassembles fragmented WebSocket text and binary messages across continuation frames and interleaved pings" {
+    const Pump = HttpPump(4, 2);
+    var pump = try Pump.init(std.testing.io, .{});
+    defer pump.deinit();
+
+    const cid = try pump.openConn(10);
+    try std.testing.expect(pump.pollEvent().? == .connected);
+
+    _ = try pump.feedRaw(
+        cid,
+        "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        20,
+    );
+    const req_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(req_ev == .http_request);
+    try pump.upgradeWebSocket(cid, "dGhlIHNhbXBsZSBub25jZQ==");
+
+    var wire_out: [1024]u8 = undefined;
+    const hs_len = pump.drainRaw(cid, &wire_out);
+    try std.testing.expect(std.mem.indexOf(u8, wire_out[0..hs_len], "101 Switching Protocols") != null);
+
+    // 1. Two-fragment text message ("hello " + "world") with an interleaved ping ("hb").
+    const mask = [4]u8{ 0x37, 0xFA, 0x21, 0x3D };
+    var f1_buf: [64]u8 = undefined;
+    var ping_buf: [64]u8 = undefined;
+    var f2_buf: [64]u8 = undefined;
+    const f1 = encodeMaskedClientFrameForTest(.text, false, mask, "hello ", &f1_buf);
+    const ping = encodeMaskedClientFrameForTest(.ping, true, mask, "hb", &ping_buf);
+    const f2 = encodeMaskedClientFrameForTest(.continuation, true, mask, "world", &f2_buf);
+
+    _ = try pump.feedRaw(cid, f1, 30);
+    // Initial fragment must not emit a prematurely truncated .ws_frame event.
+    try std.testing.expect(pump.pollEvent() == null);
+
+    _ = try pump.feedRaw(cid, ping, 35);
+    try std.testing.expect(pump.pollEvent() == null);
+    const pong_n = pump.drainRaw(cid, &wire_out);
+    const pong_hdr = try realtime.parseFrameHeader(wire_out[0..pong_n], false);
+    try std.testing.expect(pong_hdr.fin);
+    try std.testing.expectEqual(realtime.WsOpcode.pong, pong_hdr.opcode);
+    try std.testing.expectEqualStrings("hb", wire_out[pong_hdr.header_len..pong_n]);
+
+    _ = try pump.feedRaw(cid, f2, 40);
+    const ws_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ws_ev == .ws_frame);
+    try std.testing.expect(ws_ev.ws_frame.fin);
+    try std.testing.expectEqual(realtime.WsOpcode.text, ws_ev.ws_frame.opcode);
+    try std.testing.expectEqualStrings("hello world", ws_ev.ws_frame.slice());
+
+    // Echoing the reassembled message returns the full "hello world" payload.
+    try pump.sendWsFrame(ws_ev.ws_frame.conn_id, ws_ev.ws_frame.opcode, ws_ev.ws_frame.slice());
+    const echo_n = pump.drainRaw(cid, &wire_out);
+    const echo_hdr = try realtime.parseFrameHeader(wire_out[0..echo_n], false);
+    try std.testing.expect(echo_hdr.fin);
+    try std.testing.expectEqual(realtime.WsOpcode.text, echo_hdr.opcode);
+    try std.testing.expectEqualStrings("hello world", wire_out[echo_hdr.header_len..echo_n]);
+
+    // 2. Three-fragment binary message paused by a full 2-slot event ring on the final fragment
+    // must not double-unmask when resumed after polling.
+    var u1_buf: [64]u8 = undefined;
+    var u2_buf: [64]u8 = undefined;
+    var b1_buf: [64]u8 = undefined;
+    var b2_buf: [64]u8 = undefined;
+    var b3_buf: [64]u8 = undefined;
+    const fill1 = encodeMaskedClientFrameForTest(.text, true, mask, "fill-1", &u1_buf);
+    const fill2 = encodeMaskedClientFrameForTest(.text, true, mask, "fill-2", &u2_buf);
+    const bin1 = encodeMaskedClientFrameForTest(.binary, false, mask, &[_]u8{ 0x01, 0x02 }, &b1_buf);
+    const bin2 = encodeMaskedClientFrameForTest(.continuation, false, mask, &[_]u8{}, &b2_buf);
+    const bin3 = encodeMaskedClientFrameForTest(.continuation, true, mask, &[_]u8{ 0x03, 0x04 }, &b3_buf);
+
+    _ = try pump.feedRaw(cid, fill1, 50);
+    _ = try pump.feedRaw(cid, fill2, 51);
+    try std.testing.expectEqual(@as(u32, 2), pump.ev_count);
+    _ = try pump.feedRaw(cid, bin1, 52);
+    _ = try pump.feedRaw(cid, bin2, 53);
+    _ = try pump.feedRaw(cid, bin3, 54);
+
+    try std.testing.expectEqualStrings("fill-1", pump.pollEvent().?.ws_frame.slice());
+    try std.testing.expectEqualStrings("fill-2", pump.pollEvent().?.ws_frame.slice());
+    const bin_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(bin_ev == .ws_frame);
+    try std.testing.expectEqual(realtime.WsOpcode.binary, bin_ev.ws_frame.opcode);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x01, 0x02, 0x03, 0x04 }, bin_ev.ws_frame.slice());
+
+    // 3. sendWsFrameFin supports explicit non-final outbound fragments and rejects fragmented control frames.
+    try std.testing.expectError(error.FragmentedControlFrame, pump.sendWsFrameFin(cid, .ping, false, "x"));
+    try pump.sendWsFrameFin(cid, .text, false, "part1-");
+    try pump.sendWsFrameFin(cid, .continuation, true, "part2");
+    const frag_out_n = pump.drainRaw(cid, &wire_out);
+    const out_h1 = try realtime.parseFrameHeader(wire_out[0..frag_out_n], false);
+    try std.testing.expect(!out_h1.fin);
+    try std.testing.expectEqual(realtime.WsOpcode.text, out_h1.opcode);
+    const out1_end = @as(usize, out_h1.header_len) + @as(usize, @intCast(out_h1.payload_len));
+    try std.testing.expectEqualStrings("part1-", wire_out[out_h1.header_len..out1_end]);
+    const out_h2 = try realtime.parseFrameHeader(wire_out[out1_end..frag_out_n], false);
+    try std.testing.expect(out_h2.fin);
+    try std.testing.expectEqual(realtime.WsOpcode.continuation, out_h2.opcode);
+    try std.testing.expectEqualStrings("part2", wire_out[out1_end + out_h2.header_len .. frag_out_n]);
+}
+
+test "HttpPump rejects orphan continuation frames, interleaved data opcodes, and oversized fragmented WebSocket payloads" {
+    const Pump = HttpPump(4, 8);
+    var pump = try Pump.init(std.testing.io, .{});
+    defer pump.deinit();
+    const mask = [4]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
+
+    // 1. Orphan continuation frame with no active fragmented message closes with .ws_closed.
+    const conn1 = try pump.openConn(10);
+    _ = pump.pollEvent();
+    pump.slots[0].mode = .websocket;
+    var f_buf: [64]u8 = undefined;
+    const orphan_cont = encodeMaskedClientFrameForTest(.continuation, true, mask, "bad", &f_buf);
+    _ = try pump.feedRaw(conn1, orphan_cont, 20);
+    const ev1 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ev1 == .closed);
+    try std.testing.expectEqual(CloseReason.ws_closed, ev1.closed.reason);
+
+    // 2. Starting a new .text frame before finishing an open fragmented message closes with .ws_closed.
+    const conn2 = try pump.openConn(30);
+    _ = pump.pollEvent();
+    pump.slots[0].mode = .websocket;
+    const start_frag = encodeMaskedClientFrameForTest(.text, false, mask, "first", &f_buf);
+    _ = try pump.feedRaw(conn2, start_frag, 40);
+    const bad_second = encodeMaskedClientFrameForTest(.text, true, mask, "second", &f_buf);
+    _ = try pump.feedRaw(conn2, bad_second, 45);
+    const ev2 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ev2 == .closed);
+    try std.testing.expectEqual(CloseReason.ws_closed, ev2.closed.reason);
+
+    // 3. Two legal fragments whose combined length exceeds ws_payload_bytes_max (4096) close with .payload_too_large.
+    const conn3 = try pump.openConn(50);
+    _ = pump.pollEvent();
+    pump.slots[0].mode = .websocket;
+    const chunk_a: [3000]u8 = @splat('a');
+    const chunk_b: [1097]u8 = @splat('b');
+    var big_a: [3016]u8 = undefined;
+    var big_b: [1116]u8 = undefined;
+    const fa = encodeMaskedClientFrameForTest(.binary, false, mask, &chunk_a, &big_a);
+    const fb = encodeMaskedClientFrameForTest(.continuation, true, mask, &chunk_b, &big_b);
+    _ = try pump.feedRaw(conn3, fa, 60);
+    _ = try pump.feedRaw(conn3, fb, 65);
+    const ev3 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ev3 == .closed);
+    try std.testing.expectEqual(CloseReason.payload_too_large, ev3.closed.reason);
+}
+
+test "WebSocket ignores frames after Close and drops open fragments" {
+    var pump = try HttpPump(2, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+
+    const conn = try pump.openConn(0);
+    _ = try pump.feedRaw(conn, "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", 0);
+    while (pump.pollEvent()) |_| {}
+    try pump.upgradeWebSocket(conn, "dGhlIHNhbXBsZSBub25jZQ==");
+    var drain_buf: [512]u8 = undefined;
+    _ = pump.drainRaw(conn, &drain_buf);
+
+    var wire_buf: [512]u8 = undefined;
+    var off: usize = 0;
+    const f1 = encodeMaskedClientFrameForTest(.text, false, .{ 1, 2, 3, 4 }, "hel", wire_buf[off..]);
+    off += f1.len;
+    const f_close = encodeMaskedClientFrameForTest(.close, true, .{ 5, 6, 7, 8 }, "", wire_buf[off..]);
+    off += f_close.len;
+    const f2 = encodeMaskedClientFrameForTest(.continuation, true, .{ 9, 10, 11, 12 }, "lo", wire_buf[off..]);
+    off += f2.len;
+    const f_ping = encodeMaskedClientFrameForTest(.ping, true, .{ 13, 14, 15, 16 }, "hi", wire_buf[off..]);
+    off += f_ping.len;
+
+    _ = try pump.feedRaw(conn, wire_buf[0..off], 10);
+
+    var saw_ws_frame = false;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .ws_frame) saw_ws_frame = true;
+    }
+    try std.testing.expect(!saw_ws_frame);
+
+    const out_n = pump.drainRaw(conn, &drain_buf);
+    try std.testing.expectEqual(@as(usize, 2), out_n);
+    try std.testing.expectEqual(@as(u8, 0x88), drain_buf[0]);
+    try std.testing.expectEqual(@as(u8, 0x00), drain_buf[1]);
+}
+
+test "WebSocket rejects invalid UTF-8 in single and fragmented text messages" {
+    var pump = try HttpPump(4, 16).init(std.testing.io, .{});
+    defer pump.deinit();
+
+    // Case 1: Single-frame invalid UTF-8 .text closes the connection without delivering ws_frame.
+    const c1 = try pump.openConn(0);
+    _ = try pump.feedRaw(c1, "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", 0);
+    while (pump.pollEvent()) |_| {}
+    try pump.upgradeWebSocket(c1, "dGhlIHNhbXBsZSBub25jZQ==");
+
+    var fbuf: [128]u8 = undefined;
+    const bad_single = encodeMaskedClientFrameForTest(.text, true, .{ 1, 2, 3, 4 }, &.{ 0xff, 0xfe }, &fbuf);
+    _ = try pump.feedRaw(c1, bad_single, 10);
+    var c1_ws = false;
+    var c1_closed = false;
+    while (pump.pollEvent()) |ev| {
+        switch (ev) {
+            .ws_frame => c1_ws = true,
+            .closed => |cl| if (cl.conn_id == c1) {
+                c1_closed = true;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(!c1_ws);
+    try std.testing.expect(c1_closed);
+
+    // Case 2: Fragmented invalid UTF-8 .text + .continuation closes on final continuation.
+    const c2 = try pump.openConn(0);
+    _ = try pump.feedRaw(c2, "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", 0);
+    while (pump.pollEvent()) |_| {}
+    try pump.upgradeWebSocket(c2, "dGhlIHNhbXBsZSBub25jZQ==");
+
+    const p1 = encodeMaskedClientFrameForTest(.text, false, .{ 1, 2, 3, 4 }, &.{0xe2}, &fbuf);
+    _ = try pump.feedRaw(c2, p1, 20);
+    const p2 = encodeMaskedClientFrameForTest(.continuation, true, .{ 5, 6, 7, 8 }, &.{ 0x28, 0xa1 }, &fbuf);
+    _ = try pump.feedRaw(c2, p2, 30);
+    var c2_ws = false;
+    var c2_closed = false;
+    while (pump.pollEvent()) |ev| {
+        switch (ev) {
+            .ws_frame => c2_ws = true,
+            .closed => |cl| if (cl.conn_id == c2) {
+                c2_closed = true;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(!c2_ws);
+    try std.testing.expect(c2_closed);
+
+    // Case 3: Valid multi-byte UTF-8 rune split across fragments succeeds.
+    const c3 = try pump.openConn(0);
+    _ = try pump.feedRaw(c3, "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", 0);
+    while (pump.pollEvent()) |_| {}
+    try pump.upgradeWebSocket(c3, "dGhlIHNhbXBsZSBub25jZQ==");
+
+    const ok1 = encodeMaskedClientFrameForTest(.text, false, .{ 1, 2, 3, 4 }, &.{ 0xf0, 0x9f }, &fbuf);
+    _ = try pump.feedRaw(c3, ok1, 40);
+    const ok2 = encodeMaskedClientFrameForTest(.continuation, true, .{ 5, 6, 7, 8 }, &.{ 0x9a, 0x80 }, &fbuf);
+    _ = try pump.feedRaw(c3, ok2, 50);
+    var c3_payload: [8]u8 = undefined;
+    var c3_len: usize = 0;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .ws_frame) {
+            c3_len = ev.ws_frame.len;
+            @memcpy(c3_payload[0..c3_len], ev.ws_frame.data[0..ev.ws_frame.len]);
+        }
+    }
+    try std.testing.expectEqualSlices(u8, &.{ 0xf0, 0x9f, 0x9a, 0x80 }, c3_payload[0..c3_len]);
+}
+
+test "WebSocket outbound sendWsFrameFin rejects reserved opcodes and invalid fragment sequences" {
+    var pump = try HttpPump(2, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+
+    const c1 = try pump.openConn(0);
+    const c2 = try pump.openConn(0);
+    const req = "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    _ = try pump.feedRaw(c1, req, 0);
+    _ = try pump.feedRaw(c2, req, 0);
+    while (pump.pollEvent()) |_| {}
+    try pump.upgradeWebSocket(c1, "dGhlIHNhbXBsZSBub25jZQ==");
+    try pump.upgradeWebSocket(c2, "dGhlIHNhbXBsZSBub25jZQ==");
+
+    // Reserved opcode rejected.
+    try std.testing.expectError(error.InvalidOpcode, pump.sendWsFrameFin(c1, @fromBackingInt(@intCast(0x3)), true, "x"));
+    // Orphan continuation rejected.
+    try std.testing.expectError(error.UnexpectedContinuation, pump.sendWsFrameFin(c1, .continuation, true, "x"));
+    // Start fragmented message on c1.
+    try pump.sendWsFrameFin(c1, .text, false, "part1");
+    // Interleaved data frame rejected on c1.
+    try std.testing.expectError(error.FragmentedMessageInProgress, pump.sendWsFrameFin(c1, .text, true, "bad"));
+    try std.testing.expectError(error.FragmentedMessageInProgress, pump.sendWsFrameFin(c1, .binary, true, "bad"));
+    // Control frame interleaved mid-fragment is allowed.
+    try pump.sendWsFrameFin(c1, .ping, true, "p");
+    // broadcastWs skips c1 (open fragment) and sends only to c2.
+    try std.testing.expectEqual(@as(u32, 1), pump.broadcastWs(.text, "hello", null));
+    // Final continuation closes the fragment state so subsequent data frames succeed.
+    try pump.sendWsFrameFin(c1, .continuation, true, "part2");
+    try pump.sendWsFrameFin(c1, .text, true, "next");
+    try std.testing.expectEqual(@as(u32, 2), pump.broadcastWs(.text, "all", null));
+}
