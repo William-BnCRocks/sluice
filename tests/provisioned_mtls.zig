@@ -718,8 +718,82 @@ pub fn main(init: std.process.Init) !void {
         try expectRefusedEverywhere(&trusted, port, &response, error.RetiredCaClientAccepted);
     }
     try expectRefusedEverywhere(&anonymous, port, &response, error.AnonymousClientAccepted);
+
+    // An issuing intermediate listed alone in ca.pem is the trust anchor:
+    // clients it issued are served, and clients of a sibling intermediate under
+    // the same root, whose root the server does not hold, are refused.
+    var partner_root = try pki.x509.generateCa("Partner Root CA", null, 8, 86400);
+    defer partner_root.deinit();
+    var issuing = try pki.x509.generateCa("Partner Issuing CA", &partner_root, 9, 43200);
+    defer issuing.deinit();
+    var sibling = try pki.x509.generateCa("Partner Sibling CA", &partner_root, 10, 43200);
+    defer sibling.deinit();
+    var issued_leaf = try pki.x509.issueLeaf(&issuing, "issued-client", "URI:spiffe://partner/issued", .client_auth, 600, 3600);
+    defer issued_leaf.deinit();
+    var sibling_leaf = try pki.x509.issueLeaf(&sibling, "sibling-client", "URI:spiffe://partner/sibling", .client_auth, 601, 3600);
+    defer sibling_leaf.deinit();
+    var issuing_ca_pem: Pem = .{};
+    try issuing_ca_pem.append(pki.x509.exportCertPem, issuing.cert);
+    var issued_chain: Pem = .{};
+    try issued_chain.append(pki.x509.exportCertPem, issued_leaf.cert);
+    try issued_chain.append(pki.x509.exportCertPem, issuing.cert);
+    var issued_key: Pem = .{};
+    defer std.crypto.secureZero(u8, &issued_key.buf);
+    try issued_key.append(pki.x509.exportKeyPem, issued_leaf.pkey);
+    var sibling_chain: Pem = .{};
+    try sibling_chain.append(pki.x509.exportCertPem, sibling_leaf.cert);
+    try sibling_chain.append(pki.x509.exportCertPem, sibling.cert);
+    var sibling_key: Pem = .{};
+    defer std.crypto.secureZero(u8, &sibling_key.buf);
+    try sibling_key.append(pki.x509.exportKeyPem, sibling_leaf.pkey);
+    try writeMaterial(io, scratch, "issued-client", &ca_pem, "client.crt", &issued_chain, "client.key", &issued_key);
+    try writeMaterial(io, scratch, "sibling-client", &ca_pem, "client.crt", &sibling_chain, "client.key", &sibling_key);
+    var issued_paths: [3][512]u8 = undefined;
+    var issued_client: ClientMaterial = .{
+        .io = io,
+        .ca = try std.fmt.bufPrint(&issued_paths[0], "{s}/issued-client/ca.pem", .{scratch_path}),
+        .cert = try std.fmt.bufPrint(&issued_paths[1], "{s}/issued-client/client.crt", .{scratch_path}),
+        .key = try std.fmt.bufPrint(&issued_paths[2], "{s}/issued-client/client.key", .{scratch_path}),
+    };
+    var sibling_paths: [3][512]u8 = undefined;
+    var sibling_client: ClientMaterial = .{
+        .io = io,
+        .ca = try std.fmt.bufPrint(&sibling_paths[0], "{s}/sibling-client/ca.pem", .{scratch_path}),
+        .cert = try std.fmt.bufPrint(&sibling_paths[1], "{s}/sibling-client/client.crt", .{scratch_path}),
+        .key = try std.fmt.bufPrint(&sibling_paths[2], "{s}/sibling-client/client.key", .{scratch_path}),
+    };
+    try expectRefusedEverywhere(&issued_client, port, &response, error.IntermediateClientAcceptedEarly);
+
+    try writeMaterial(io, scratch, "ca-gen-7", &issuing_ca_pem, "server.crt", &server_chain, "server.key", &server_key);
+    try publishGeneration(io, scratch, "ca-gen-7", "ca-live");
+    _ = try new_ca_client.renew(port, &admin_reply);
+    var issuing_id_buf: [71]u8 = undefined;
+    const issuing_id = try certId(issuing.cert, &issuing_id_buf);
+    // The admin API stays reachable, now only to clients of the intermediate.
+    const reloaded = try issued_client.status(port, &admin_reply);
+    if (reloaded.rotations_completed != refused_ca_rotations.len + 2) return error.AppliedRotationReported;
+    try reloaded.expect(before_ca.generation + 2, original_id, issuing_id);
+    try expectServed(&issued_client, port, &response);
+    try expectRefusedEverywhere(&sibling_client, port, &response, error.SiblingClientAccepted);
+    try expectRefusedEverywhere(&new_ca_client, port, &response, error.RetiredCaClientAccepted);
+    try expectRefusedEverywhere(&anonymous, port, &response, error.AnonymousClientAccepted);
     ca_server_running = false;
     if (!(try stop(io, &ca_server.child)).success()) return error.UnexpectedShutdown;
+
+    // A start from the same set installs the intermediate anchor on both transports.
+    var anchored = try fx.start("intermediate-start.log", &.{ "--port", "0", "--h3-max", "8", "--admin-token", rotation_token, "--mtls-provisioned-dir", "ca-live" });
+    var anchored_running = true;
+    defer if (anchored_running) {
+        _ = stop(io, &anchored.child) catch {};
+    };
+    const started = try issued_client.status(anchored.port, &admin_reply);
+    try started.expect(started.generation, original_id, issuing_id);
+    try expectServed(&issued_client, anchored.port, &response);
+    try expectRefusedEverywhere(&sibling_client, anchored.port, &response, error.SiblingClientAccepted);
+    try expectRefusedEverywhere(&untrusted, anchored.port, &response, error.UntrustedClientAccepted);
+    try expectRefusedEverywhere(&anonymous, anchored.port, &response, error.AnonymousClientAccepted);
+    anchored_running = false;
+    if (!(try stop(io, &anchored.child)).success()) return error.UnexpectedShutdown;
 
     // The generated loopback fixture mode still issues its own client identity.
     var fixture = try fx.start("fixture.log", &.{ "--port", "0", "--mtls-dir", "fixture" });
@@ -742,5 +816,5 @@ pub fn main(init: std.process.Init) !void {
         if (!exists(io, scratch, try std.fmt.bufPrint(&buf, "fixture/{s}", .{name}))) return error.FixtureFileMissing;
     }
 
-    std.debug.print("Provisioned mTLS: two read-only starts over verified TCP and QUIC, refused clients, refused starts, checked leaf and client CA rotations and fixture mode passed.\n", .{});
+    std.debug.print("Provisioned mTLS: two read-only starts over verified TCP and QUIC, refused clients, refused starts, checked leaf and client CA rotations, an intermediate client CA after a reload and a start, and fixture mode passed.\n", .{});
 }

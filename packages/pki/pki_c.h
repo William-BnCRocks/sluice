@@ -2,6 +2,7 @@
 #define SLUICE_PKI_C_H
 
 #include <openssl/bio.h>
+#include <openssl/bytestring.h>
 #include <openssl/ec.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>

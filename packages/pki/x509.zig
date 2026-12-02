@@ -567,13 +567,17 @@ pub const MtlsServerIdentity = struct {
 /// must decode. A partial, malformed or trailing block after the first is
 /// reported, not treated as the end of the bundle. `key_pem` must be exactly one
 /// unencrypted `PRIVATE KEY`, `EC PRIVATE KEY` or `RSA PRIVATE KEY` block with
-/// only whitespace around it. Encrypted blocks are refused without prompting.
+/// only whitespace around it. Each block must decode to exactly one DER
+/// SEQUENCE with no bytes after it. Encrypted blocks are refused without
+/// prompting.
 ///
 /// At `now_epoch` every certificate must be within its validity period. Each
-/// client trust anchor must be a CA certificate. The leaf may stand alone; each
-/// certificate after it must be a CA that issued the one before it, by name,
-/// key identifier, key usage and signature. The server chain need not lead to
-/// the client trust anchors, and its root need not be present.
+/// client trust anchor must be a CA certificate. Every anchor, including an
+/// intermediate, ends a client chain, so a listed intermediate trusts clients
+/// issued under it but not its own issuer or sibling CAs. The leaf may stand
+/// alone; each certificate after it must be a CA that issued the one before it,
+/// by name, key identifier, key usage and signature. The server chain need not
+/// lead to the client trust anchors, and its root need not be present.
 ///
 /// Release the result with `MtlsServerIdentity.deinit`. The PEM bytes are not
 /// retained.
@@ -598,6 +602,9 @@ pub fn initMtlsServerIdentity(ca_pem: []const u8, chain_pem: []const u8, key_pem
         if (c.X509_STORE_add_cert(store, anchor) != 1) return error.CaLoadFailed;
     }
     if (anchor_count == 0) return error.CaLoadFailed;
+    // Listener contexts share this store, so TCP and QUIC both verify clients
+    // against the configured anchors themselves, not only self-signed roots.
+    if (c.X509_STORE_set_flags(store, c.X509_V_FLAG_PARTIAL_CHAIN) != 1) return error.StoreInitFailed;
 
     var chain: PemCertificates = .{ .blocks = .{ .rest = chain_pem } };
     const leaf = (try chain.next(error.CertLoadFailed)) orelse return error.CertLoadFailed;
@@ -705,8 +712,50 @@ fn decodePrivateKey(pem: []const u8) error{ KeyLoadFailed, KeyEncrypted, PemTooL
     } else return error.KeyLoadFailed;
     if (block.hasHeaders()) return error.KeyLoadFailed;
     if ((blocks.next() catch return error.KeyLoadFailed) != null) return error.KeyLoadFailed;
+    // The key reader parses the first DER value and ignores what follows, so
+    // the decoded bytes are checked first and wiped before the key is read.
+    const der = PemDer.decode(block) catch |err| switch (err) {
+        error.Malformed => return error.KeyLoadFailed,
+        else => |e| return e,
+    };
+    der.deinit();
     return readPrivateKey(block.bytes);
 }
+
+/// The decoded contents of one PEM block, allocated by AWS-LC and wiped on
+/// release.
+const PemDer = struct {
+    bytes: []u8,
+
+    /// Decodes `block`, whose label and headers were already checked. The
+    /// contents must be exactly one DER SEQUENCE: a truncated value, trailing
+    /// bytes or a non-minimal length is `error.Malformed`.
+    fn decode(block: PemBlock) error{ Malformed, PemTooLarge, BioInitFailed }!PemDer {
+        const bio = try memBio(block.bytes);
+        defer _ = c.BIO_free(bio);
+        var name: [*c]u8 = null;
+        var header: [*c]u8 = null;
+        var data: [*c]u8 = null;
+        var len: c_long = 0;
+        if (c.PEM_read_bio(bio, &name, &header, &data, &len) != 1) return error.Malformed;
+        c.OPENSSL_free(name);
+        c.OPENSSL_free(header);
+        if (data == null) return error.Malformed;
+        const der: PemDer = .{ .bytes = data[0 .. std.math.cast(usize, len) orelse 0] };
+        errdefer der.deinit();
+        var contents: c.CBS = undefined;
+        c.CBS_init(&contents, der.bytes.ptr, der.bytes.len);
+        var element: c.CBS = undefined;
+        if (len < 0 or c.CBS_get_asn1_element(&contents, &element, c.CBS_ASN1_SEQUENCE) != 1 or c.CBS_len(&contents) != 0)
+            return error.Malformed;
+        return der;
+    }
+
+    fn deinit(self: PemDer) void {
+        c.OPENSSL_cleanse(self.bytes.ptr, self.bytes.len);
+        c.OPENSSL_free(self.bytes.ptr);
+    }
+};
 
 /// One complete PEM block found by `PemBlocks.next`, borrowing its input.
 const PemBlock = struct {
@@ -779,16 +828,26 @@ const PemCertificates = struct {
     const Malformed = error{ CaLoadFailed, CaBundleMalformed, CertLoadFailed, CertChainMalformed };
 
     /// Returns the next certificate, owned by the caller, or null once only
-    /// whitespace remains. Other content or another block is `malformed`; a
-    /// block with encryption headers is `error.CertEncrypted`.
+    /// whitespace remains. Other content, another block, or a block that is not
+    /// exactly one DER certificate is `malformed`; a block with encryption
+    /// headers is `error.CertEncrypted`.
     fn next(self: *PemCertificates, malformed: Malformed) (Malformed || error{ BioInitFailed, PemTooLarge, CertEncrypted })!?*c.X509 {
         const block = (self.blocks.next() catch return malformed) orelse return null;
         if (!std.mem.eql(u8, block.label, "CERTIFICATE")) return malformed;
         if (block.isEncrypted()) return error.CertEncrypted;
         if (block.hasHeaders()) return malformed;
-        const bio = try memBio(block.bytes);
-        defer _ = c.BIO_free(bio);
-        return c.PEM_read_bio_X509(bio, null, refusePemPassword, null) orelse malformed;
+        const der = PemDer.decode(block) catch |err| switch (err) {
+            error.Malformed => return malformed,
+            else => |e| return e,
+        };
+        defer der.deinit();
+        var cursor: [*c]const u8 = der.bytes.ptr;
+        const cert = c.d2i_X509(null, &cursor, @intCast(der.bytes.len)) orelse return malformed;
+        if (@intFromPtr(cursor) != @intFromPtr(der.bytes.ptr) + der.bytes.len) {
+            c.X509_free(cert);
+            return malformed;
+        }
+        return cert;
     }
 };
 
@@ -1204,6 +1263,199 @@ test "private keys must be one unencrypted block and are never prompted for" {
     const small: [1]u8 = .{'-'};
     const many: [*]const u8 = &small;
     try std.testing.expectError(error.PemTooLarge, memBio(many[0 .. @as(usize, std.math.maxInt(c_int)) + 1]));
+}
+
+/// Wraps `der` in one PEM block labelled `label`, with 64-column lines.
+fn pemFromDer(out: []u8, label: [*:0]const u8, der: []const u8) ![]const u8 {
+    const bio = c.BIO_new(c.BIO_s_mem()) orelse return error.BioInitFailed;
+    defer _ = c.BIO_free(bio);
+    if (c.PEM_write_bio(bio, label, "", der.ptr, @intCast(der.len)) <= 0) return error.PemEncodeFailed;
+    const n = c.BIO_read(bio, out.ptr, @intCast(out.len));
+    if (n <= 0) return error.BufferTooSmall;
+    return out[0..@intCast(n)];
+}
+
+test "provisioned PEM blocks must decode to exactly one DER value" {
+    if (!build_options.enable_tls) return;
+    var harness = try LoopbackMtlsHarness.init("localhost", "DNS:localhost", "client", "URI:spiffe://sluice/client");
+    defer harness.deinit();
+    const now = std.Io.Clock.real.now(std.testing.io).toSeconds();
+
+    var cert_bufs: [3][4096]u8 = undefined;
+    var key_bufs: [2][4096]u8 = undefined;
+    defer for (&key_bufs) |*buf| std.crypto.secureZero(u8, buf);
+    const ec_writer = struct {
+        fn write(bio: *c.BIO, key_pair: *c.EVP_PKEY) c_int {
+            return c.PEM_write_bio_ECPrivateKey(bio, c.EVP_PKEY_get0_EC_KEY(key_pair), null, null, 0, null, null);
+        }
+    }.write;
+
+    const Slot = enum { anchor, leaf, issuer, key };
+    const Source = struct { slot: Slot, label: [*:0]const u8, pem: []const u8, refused: anyerror };
+    const sources = [_]Source{
+        .{ .slot = .anchor, .label = "CERTIFICATE", .pem = try exportCertPem(harness.root_ca.cert, &cert_bufs[0]), .refused = error.CaLoadFailed },
+        .{ .slot = .leaf, .label = "CERTIFICATE", .pem = try exportCertPem(harness.server_leaf.cert, &cert_bufs[1]), .refused = error.CertLoadFailed },
+        .{ .slot = .issuer, .label = "CERTIFICATE", .pem = try exportCertPem(harness.inter_ca.cert, &cert_bufs[2]), .refused = error.CertChainMalformed },
+        .{ .slot = .key, .label = "PRIVATE KEY", .pem = try exportKeyPem(harness.server_leaf.pkey, &key_bufs[0]), .refused = error.KeyLoadFailed },
+        .{ .slot = .key, .label = "EC PRIVATE KEY", .pem = try writeKeyPemWith(&key_bufs[1], harness.server_leaf.pkey, ec_writer), .refused = error.KeyLoadFailed },
+    };
+
+    // Replaces one slot of an otherwise valid set with `der` re-encoded as PEM.
+    const Set = struct {
+        sources: []const Source,
+        now: i64,
+        pem_buf: [8192]u8 = undefined,
+        chain_buf: [16384]u8 = undefined,
+
+        fn load(self: *@This(), replaced: Source, der: []const u8) !void {
+            defer std.crypto.secureZero(u8, &self.pem_buf);
+            var pems: [4][]const u8 = undefined;
+            for (self.sources[0..4], &pems) |source, *pem| pem.* = source.pem;
+            pems[@backingInt(replaced.slot)] = try pemFromDer(&self.pem_buf, replaced.label, der);
+            const chain = try std.fmt.bufPrint(&self.chain_buf, "{s}{s}", .{ pems[1], pems[2] });
+            var identity = try initMtlsServerIdentity(pems[0], chain, pems[3], self.now);
+            identity.deinit();
+        }
+    };
+    var set: Set = .{ .sources = &sources, .now = now };
+    var variant_buf: [8192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &variant_buf);
+    for (sources) |source| {
+        var blocks: PemBlocks = .{ .rest = source.pem };
+        const decoded = try PemDer.decode((try blocks.next()).?);
+        defer decoded.deinit();
+        const der = decoded.bytes;
+
+        // The decoded contents re-encoded in a fresh envelope are accepted.
+        try set.load(source, der);
+        // A truncated value.
+        try std.testing.expectError(source.refused, set.load(source, der[0 .. der.len - 1]));
+        // Zero padding, a NULL, or a second copy after the value.
+        for ([_][]const u8{ &.{ 0, 0 }, &.{ 0x05, 0x00 }, der }) |extra| {
+            const overlong = try std.fmt.bufPrint(&variant_buf, "{s}{s}", .{ der, extra });
+            try std.testing.expectError(source.refused, set.load(source, overlong));
+        }
+        // The same value with its length in one more byte than DER allows.
+        const wide = switch (der[1]) {
+            0x00...0x7f => try std.fmt.bufPrint(&variant_buf, "{s}{s}", .{ &[_]u8{ 0x30, 0x81 }, der[1..] }),
+            0x81 => try std.fmt.bufPrint(&variant_buf, "{s}{s}", .{ &[_]u8{ 0x30, 0x82, 0x00 }, der[2..] }),
+            0x82 => try std.fmt.bufPrint(&variant_buf, "{s}{s}", .{ &[_]u8{ 0x30, 0x83, 0x00 }, der[2..] }),
+            else => return error.UnexpectedFixtureLength,
+        };
+        try std.testing.expectError(source.refused, set.load(source, wide));
+        // Bytes that are not a SEQUENCE.
+        try std.testing.expectError(source.refused, set.load(source, &.{ 0x05, 0x00 }));
+    }
+    // A complete block with nothing inside.
+    const empty_ca = "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n";
+    try std.testing.expectError(error.CaLoadFailed, initMtlsServerIdentity(empty_ca, sources[1].pem, sources[3].pem, now));
+    const empty_key = "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\n";
+    try std.testing.expectError(error.KeyLoadFailed, initMtlsServerIdentity(sources[0].pem, sources[1].pem, empty_key, now));
+    try std.testing.expectEqual(@as(u32, 0), c.ERR_peek_error());
+
+    // The generic PEM reader keeps accepting bytes after the value.
+    var leaf_blocks: PemBlocks = .{ .rest = sources[1].pem };
+    const leaf_der = try PemDer.decode((try leaf_blocks.next()).?);
+    defer leaf_der.deinit();
+    var key_blocks: PemBlocks = .{ .rest = sources[3].pem };
+    const key_der = try PemDer.decode((try key_blocks.next()).?);
+    defer key_der.deinit();
+    var padded_buf: [2][4096]u8 = undefined;
+    var padded_pem_buf: [2][8192]u8 = undefined;
+    defer for (&padded_buf) |*buf| std.crypto.secureZero(u8, buf);
+    defer for (&padded_pem_buf) |*buf| std.crypto.secureZero(u8, buf);
+    const padded_leaf = try pemFromDer(&padded_pem_buf[0], "CERTIFICATE", try std.fmt.bufPrint(&padded_buf[0], "{s}\x00\x00", .{leaf_der.bytes}));
+    const padded_key = try pemFromDer(&padded_pem_buf[1], "PRIVATE KEY", try std.fmt.bufPrint(&padded_buf[1], "{s}\x00\x00", .{key_der.bytes}));
+    var imported = try importPem(padded_leaf, padded_key);
+    defer imported.deinit();
+    try std.testing.expectEqual(@as(c_int, 1), c.X509_check_private_key(imported.cert, imported.pkey));
+}
+
+/// Runs an in-memory handshake against `server_ctx` from a client presenting
+/// `leaf` followed by `issuer`, and returns whether the server completed it.
+fn serverAcceptsClient(server_ctx: *c.SSL_CTX, leaf: *const KeyCertPair, issuer: *c.X509) !bool {
+    const cli_ctx = c.SSL_CTX_new(c.TLS_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    if (c.SSL_CTX_use_certificate(cli_ctx, leaf.cert) != 1) return error.CertLoadFailed;
+    if (c.SSL_CTX_use_PrivateKey(cli_ctx, leaf.pkey) != 1) return error.KeyLoadFailed;
+    if (c.X509_up_ref(issuer) != 1) return error.CertLoadFailed;
+    if (c.SSL_CTX_add_extra_chain_cert(cli_ctx, issuer) != 1) {
+        c.X509_free(issuer);
+        return error.CertLoadFailed;
+    }
+    const srv_ssl = c.SSL_new(server_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(srv_ssl);
+    const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_ssl);
+    var srv_int: ?*c.BIO = null;
+    var srv_net: ?*c.BIO = null;
+    var cli_int: ?*c.BIO = null;
+    var cli_net: ?*c.BIO = null;
+    if (c.BIO_new_bio_pair(&srv_int, 16384, &srv_net, 16384) != 1) return error.BioInitFailed;
+    defer _ = c.BIO_free(srv_net);
+    if (c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384) != 1) return error.BioInitFailed;
+    defer _ = c.BIO_free(cli_net);
+    c.SSL_set_bio(srv_ssl, srv_int, srv_int);
+    c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+    c.SSL_set_accept_state(srv_ssl);
+    c.SSL_set_connect_state(cli_ssl);
+    defer c.ERR_clear_error();
+    var srv_done = false;
+    var cli_done = false;
+    for (0..64) |_| {
+        if (!cli_done and c.SSL_do_handshake(cli_ssl) == 1) cli_done = true;
+        pumpBio(cli_net.?, srv_net.?);
+        if (!srv_done and c.SSL_do_handshake(srv_ssl) == 1) srv_done = true;
+        pumpBio(srv_net.?, cli_net.?);
+        if (srv_done and cli_done) break;
+    }
+    return srv_done and c.SSL_get_verify_result(srv_ssl) == c.X509_V_OK;
+}
+
+test "an intermediate client CA is a trust anchor for clients issued under it" {
+    if (!build_options.enable_tls) return;
+    var harness = try LoopbackMtlsHarness.init("localhost", "DNS:localhost", "client", "URI:spiffe://sluice/client");
+    defer harness.deinit();
+    const now = std.Io.Clock.real.now(std.testing.io).toSeconds();
+    var sibling = try generateCa("Sibling Intermediate CA", &harness.root_ca, 3, 3600);
+    defer sibling.deinit();
+    var sibling_client = try issueLeaf(&sibling, "sibling", "URI:spiffe://sluice/sibling", .client_auth, 20, 3600);
+    defer sibling_client.deinit();
+    var root_client = try issueLeaf(&harness.root_ca, "root-client", "URI:spiffe://sluice/root-client", .client_auth, 21, 3600);
+    defer root_client.deinit();
+
+    var pem_bufs: [3][4096]u8 = undefined;
+    var key_buf: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key_buf);
+    const root = try exportCertPem(harness.root_ca.cert, &pem_bufs[0]);
+    const inter = try exportCertPem(harness.inter_ca.cert, &pem_bufs[1]);
+    const leaf = try exportCertPem(harness.server_leaf.cert, &pem_bufs[2]);
+    const key = try exportKeyPem(harness.server_leaf.pkey, &key_buf);
+
+    var identity = try initMtlsServerIdentity(inter, leaf, key, now);
+    defer identity.deinit();
+    const store = c.SSL_CTX_get_cert_store(@ptrCast(@alignCast(identity.ctx))) orelse return error.StoreInitFailed;
+    try std.testing.expect(c.X509_VERIFY_PARAM_get_flags(c.X509_STORE_get0_param(store)) & c.X509_V_FLAG_PARTIAL_CHAIN != 0);
+    // A listener context shares the store and its flags.
+    const listener = c.SSL_CTX_new(c.TLS_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(listener);
+    try copyServerCredentials(identity.ctx, listener);
+    try std.testing.expectEqual(store, c.SSL_CTX_get_cert_store(listener).?);
+
+    try std.testing.expect(try serverAcceptsClient(listener, &harness.client_leaf, harness.inter_ca.cert));
+    // The intermediate's issuer and siblings are not trusted through it.
+    try std.testing.expect(!try serverAcceptsClient(listener, &sibling_client, sibling.cert));
+    try std.testing.expect(!try serverAcceptsClient(listener, &root_client, harness.root_ca.cert));
+
+    // A root anchor still accepts every client that chains to it.
+    var rooted = try initMtlsServerIdentity(root, leaf, key, now);
+    defer rooted.deinit();
+    const rooted_listener = c.SSL_CTX_new(c.TLS_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(rooted_listener);
+    try copyServerCredentials(rooted.ctx, rooted_listener);
+    try std.testing.expect(try serverAcceptsClient(rooted_listener, &harness.client_leaf, harness.inter_ca.cert));
+    try std.testing.expect(try serverAcceptsClient(rooted_listener, &sibling_client, sibling.cert));
+    try std.testing.expectEqual(@as(u32, 0), c.ERR_peek_error());
 }
 
 test "provisioned certificates must be current, CA-capable and linked" {
