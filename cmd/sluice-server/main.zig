@@ -530,16 +530,20 @@ const AppServer = http_server.Server(.{
     },
 });
 
-// Keep room for framing and other response fields in HTTP/1. With HTTP/2
-// enabled, Origin and a same-origin Referer share request header storage with
-// ordinary preflight, user-agent and content-negotiation fields.
+// The HTTP/1 request can carry the origin twice, in Origin and Referer.
+// Reserve 1 KiB for the request line, field names and other preflight fields.
+// The response echoes it once and needs room for its other fields.
+const h1_cors_origin_bytes_max = @min(
+    (http_wire.header_bytes_max - 1024) / 2,
+    http_server.stream_pump.h1_resp_head_bytes - 4096,
+);
 const cors_origin_bytes_max: usize = if (build_options.enable_h2)
     @min(
+        h1_cors_origin_bytes_max,
         (http_server.stream_pump.h2_extra_header_bytes - http_server.stream_pump.h2_extra_header_reserve_bytes) / 2,
-        http_server.stream_pump.h1_resp_head_bytes - 4096,
     )
 else
-    http_server.stream_pump.h1_resp_head_bytes - 4096;
+    h1_cors_origin_bytes_max;
 
 const CorsOriginError = error{ EmptyCorsOrigin, InvalidCorsOrigin, CorsOriginTooLong };
 

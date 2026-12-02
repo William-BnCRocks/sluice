@@ -187,7 +187,7 @@ def check_wire(binary, directory, http1_only):
             check_headers(fields, long_origin, True)
 
     limit = origin_limit(binary)
-    assert limit == (8192 if http1_only else 384), limit
+    assert limit == (7680 if http1_only else 384), limit
     longest = "https://" + "a" * (limit - len("https://"))
     with service(binary, directory, longest) as port:
         origin_header = "Origin: " + longest
@@ -202,15 +202,13 @@ def check_wire(binary, directory, http1_only):
             assert status == 204
             check_headers(fields, longest, True)
             assert fields["Access-Control-Allow-Methods"] == "GET, POST, OPTIONS", fields
-            if not http1_only:
-                # An 8192-byte Origin and Referer together exceed the 16 KiB HTTP/1 request head.
-                status, fields, data = wire(port, version, directory, "/static/small", "OPTIONS",
-                                            browser_preflight(longest))
-                assert (status, data) == (204, b""), (status, fields)
-                check_headers(fields, longest, True)
-                assert {name.lower() for name in fields if name.lower().startswith("access-control-")} == CORS_FIELDS
-                assert fields.get_all("Access-Control-Allow-Methods") == ["GET, POST, OPTIONS"], fields
-                assert fields.get_all("Access-Control-Allow-Headers") == ["Authorization"], fields
+            status, fields, data = wire(port, version, directory, "/static/small", "OPTIONS",
+                                        browser_preflight(longest))
+            assert (status, data) == (204, b""), (status, fields)
+            check_headers(fields, longest, True)
+            assert {name.lower() for name in fields if name.lower().startswith("access-control-")} == CORS_FIELDS
+            assert fields.get_all("Access-Control-Allow-Methods") == ["GET, POST, OPTIONS"], fields
+            assert fields.get_all("Access-Control-Allow-Headers") == ["Authorization"], fields
             status, fields, data = wire(port, version, directory, "/api/jobs/42", headers=(origin_header,))
             assert (status, data) == (200, b"42")
             assert fields.get_all("Access-Control-Allow-Origin") == [longest], fields
