@@ -267,11 +267,73 @@ fn statusReason(status: u16) []const u8 {
     };
 }
 
+fn isBodylessStatus(status: u16) bool {
+    return (status >= 100 and status < 200) or status == 204 or status == 304;
+}
+
+fn forbidsContentLengthHeader(status: u16) bool {
+    return (status >= 100 and status < 200) or status == 204;
+}
+
+fn hasExplicitContentLength(resp: *const http_server.Response) bool {
+    for (resp.headerSlice()) |hdr| {
+        if (std.ascii.eqlIgnoreCase(hdr.name, "Content-Length")) return true;
+    }
+    return false;
+}
+
+fn releaseResponseBodyIfStream(resp: *const http_server.Response) void {
+    if (resp.body == .stream) {
+        if (resp.body.stream.releaseFn) |rel| rel(resp.body.stream.ctx);
+    }
+}
+
+fn isHeadRequestBytes(raw_req: []const u8) bool {
+    return raw_req.len >= 5 and std.mem.eql(u8, raw_req[0..5], "HEAD ");
+}
+
 fn formatResponseHead(resp: *const http_server.Response, out_buf: []u8) ![]const u8 {
     assert(resp.header_count <= http_server.response_headers_max);
     var pos: usize = 0;
+    const explicit_cl = !forbidsContentLengthHeader(resp.status) and hasExplicitContentLength(resp);
 
-    const head_line = switch (resp.body) {
+    const head_line = if (forbidsContentLengthHeader(resp.status))
+        std.fmt.bufPrint(
+            out_buf[pos..],
+            "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
+            .{ resp.status, statusReason(resp.status) },
+        ) catch return error.BufferTooSmall
+    else if (resp.status == 304) switch (resp.body) {
+        .empty, .stream => std.fmt.bufPrint(
+            out_buf[pos..],
+            "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
+            .{ resp.status, statusReason(resp.status) },
+        ) catch return error.BufferTooSmall,
+        .slice => |s| if (s.len == 0 or explicit_cl)
+            std.fmt.bufPrint(
+                out_buf[pos..],
+                "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
+                .{ resp.status, statusReason(resp.status) },
+            ) catch return error.BufferTooSmall
+        else
+            std.fmt.bufPrint(
+                out_buf[pos..],
+                "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
+                .{ resp.status, statusReason(resp.status), s.len },
+            ) catch return error.BufferTooSmall,
+        .file_region => |fr| if (fr.len == 0 or explicit_cl)
+            std.fmt.bufPrint(
+                out_buf[pos..],
+                "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
+                .{ resp.status, statusReason(resp.status) },
+            ) catch return error.BufferTooSmall
+        else
+            std.fmt.bufPrint(
+                out_buf[pos..],
+                "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
+                .{ resp.status, statusReason(resp.status), fr.len },
+            ) catch return error.BufferTooSmall,
+    } else switch (resp.body) {
         .empty => std.fmt.bufPrint(
             out_buf[pos..],
             "HTTP/1.1 {d} {s}\r\nContent-Length: 0\r\nConnection: close\r\n",
@@ -308,6 +370,8 @@ fn formatResponseHead(resp: *const http_server.Response, out_buf: []u8) ![]const
         if (!http_server.isCleanHeaderToken(hdr.name) or !http_server.isCleanHeaderValue(hdr.value)) {
             return error.InvalidHeader;
         }
+        if (std.ascii.eqlIgnoreCase(hdr.name, "Transfer-Encoding")) continue;
+        if (std.ascii.eqlIgnoreCase(hdr.name, "Content-Length") and resp.status != 304) continue;
         const line = std.fmt.bufPrint(out_buf[pos..], "{s}: {s}\r\n", .{ hdr.name, hdr.value }) catch return error.BufferTooSmall;
         pos += line.len;
     }
@@ -316,6 +380,44 @@ fn formatResponseHead(resp: *const http_server.Response, out_buf: []u8) ![]const
     out_buf[pos + 1] = '\n';
     pos += 2;
     return out_buf[0..pos];
+}
+
+test "StreamPump formatResponseHead omits Content-Length on 304 and 204 for nonempty representations" {
+    var buf: [512]u8 = undefined;
+    var r200 = http_server.Response{ .status = 200, .body = .{ .slice = "nonempty static file" } };
+    _ = r200.addHeader("ETag", "\"v1-20\"");
+    const h200 = try formatResponseHead(&r200, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, h200, "Content-Length: 20\r\n") != null);
+
+    var r304 = http_server.Response{ .status = 304 };
+    _ = r304.addHeader("ETag", "\"v1-20\"");
+    const h304 = try formatResponseHead(&r304, &buf);
+    try std.testing.expect(std.mem.startsWith(u8, h304, "HTTP/1.1 304 Not Modified\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, h304, "Content-Length:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, h304, "ETag: \"v1-20\"\r\n") != null);
+
+    const r304_empty_slice = http_server.Response{ .status = 304, .body = .{ .slice = "" } };
+    const h304_slice = try formatResponseHead(&r304_empty_slice, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, h304_slice, "Content-Length:") == null);
+
+    var r304_explicit = http_server.Response{ .status = 304 };
+    r304_explicit.headers[0] = .{ .name = "Content-Length", .value = "77" };
+    r304_explicit.header_count = 1;
+    const h304_explicit = try formatResponseHead(&r304_explicit, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, h304_explicit, "Content-Length: 77\r\n") != null);
+
+    // 1xx interim empty responses also omit Content-Length (RFC 9110 §8.6).
+    const r103 = http_server.Response{ .status = 103 };
+    const h103 = try formatResponseHead(&r103, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, h103, "Content-Length:") == null);
+
+    var r204 = http_server.Response{ .status = 204, .body = .{ .slice = "ignored" } };
+    r204.headers[0] = .{ .name = "Content-Length", .value = "7" };
+    r204.headers[1] = .{ .name = "Transfer-Encoding", .value = "chunked" };
+    r204.header_count = 2;
+    const h204 = try formatResponseHead(&r204, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, h204, "Content-Length:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, h204, "Transfer-Encoding:") == null);
 }
 
 // The pump exposes an IPv4 peer address. Preserve representable client
@@ -1567,7 +1669,23 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
             slot.body_stream.clear();
 
-            switch (resp.body) {
+            const is_head_req = isHeadRequestBytes(slot.req_buf[0..slot.req_len]);
+            if (resp.status >= 100 and resp.status < 200) {
+                releaseResponseBodyIfStream(resp);
+                const err_500_wire = if (is_head_req)
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
+                try self.respondRaw(conn_id, err_500_wire);
+                return 500;
+            }
+            if (is_head_req or isBodylessStatus(resp.status)) {
+                releaseResponseBodyIfStream(resp);
+                slot.filter.writePlain(head);
+                slot.filter.shutdown();
+                slot.close_after_flush = true;
+                slot.close_reason = .response_sent;
+            } else switch (resp.body) {
                 .empty => {
                     slot.filter.writePlain(head);
                     slot.filter.shutdown();
@@ -1802,10 +1920,19 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const h2_sess = slot.h2_sess orelse return error.InvalidConnMode;
             const st = slot.findH2Stream(stream_id) orelse return error.UnknownStream;
 
+            if (resp.status >= 100 and resp.status < 200) {
+                releaseResponseBodyIfStream(resp);
+                const err_resp = http_server.Response{ .status = 500, .body = .{ .slice = "internal error" } };
+                return self.submitH2Response(conn_id, stream_id, &err_resp, flush_now);
+            }
+
+            const is_head_req = std.ascii.eqlIgnoreCase(st.method[0..st.method_len], "HEAD");
+            const suppress_body = is_head_req or isBodylessStatus(resp.status);
+
             var status_buf: [8]u8 = undefined;
             const status_str = std.fmt.bufPrint(&status_buf, "{d}", .{resp.status}) catch "500";
 
-            var nvs: [http_server.response_headers_max + 3]c.nghttp2_nv = undefined;
+            var nvs: [http_server.response_headers_max + 4]c.nghttp2_nv = undefined;
             var nv_count: usize = 0;
             nvs[nv_count] = makeNv(":status", status_str);
             nv_count += 1;
@@ -1817,10 +1944,29 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 }
             }
 
+            var ra_buf: [16]u8 = undefined;
+            if (resp.retry_after_sec) |sec| {
+                if (std.fmt.bufPrint(&ra_buf, "{d}", .{sec})) |ra_str| {
+                    nvs[nv_count] = makeNv("retry-after", ra_str);
+                    nv_count += 1;
+                } else |_| {}
+            }
+
             var lower_names: [http_server.response_headers_max][64]u8 = undefined;
             for (resp.headerSlice(), 0..) |hdr, hi| {
                 if (!http_server.isCleanHeaderToken(hdr.name) or !http_server.isCleanHeaderValue(hdr.value)) continue;
                 if (hdr.name.len > 64) continue;
+                if (std.ascii.eqlIgnoreCase(hdr.name, "transfer-encoding") or
+                    std.ascii.eqlIgnoreCase(hdr.name, "connection") or
+                    std.ascii.eqlIgnoreCase(hdr.name, "keep-alive") or
+                    std.ascii.eqlIgnoreCase(hdr.name, "upgrade") or
+                    std.ascii.eqlIgnoreCase(hdr.name, "proxy-connection"))
+                {
+                    continue;
+                }
+                if (forbidsContentLengthHeader(resp.status) and std.ascii.eqlIgnoreCase(hdr.name, "content-length")) {
+                    continue;
+                }
                 for (hdr.name, 0..) |ch, ci| {
                     lower_names[hi][ci] = std.ascii.toLower(ch);
                 }
@@ -1831,7 +1977,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             st.resp_len = 0;
             st.resp_off = 0;
             st.body_stream.clear();
-            switch (resp.body) {
+            if (suppress_body) {
+                releaseResponseBodyIfStream(resp);
+            } else switch (resp.body) {
                 .empty => {},
                 .slice => |s| {
                     if (s.len <= st.resp_buf.len) {
@@ -1864,7 +2012,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 .source = .{ .ptr = st },
                 .read_callback = h2DataReadCb,
             };
-            const rc = c.nghttp2_submit_response2(h2_sess, stream_id, &nvs, nv_count, &provider);
+            const provider_ptr: [*c]const c.nghttp2_data_provider2 = if (suppress_body) null else &provider;
+            const rc = c.nghttp2_submit_response2(h2_sess, stream_id, &nvs, nv_count, provider_ptr);
             if (rc != 0) {
                 st.body_stream.clear();
                 return error.H2SubmitFailed;
@@ -3449,6 +3598,82 @@ test "h2DataReadCb returns temporal callback failure on producer error and short
         const r2 = h2DataReadCb(null, 3, &out_buf, out_buf.len, &flags, &file_src, null);
         try std.testing.expectEqual(@as(isize, c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE), r2);
         try std.testing.expect(st_file.body_stream == .none);
+    }
+}
+
+test "HttpPump suppresses response bodies on HEAD, 204, 304, and coerces 1xx terminal responses to 500 while releasing streams" {
+    const io = std.testing.io;
+    var pump = try HttpPump(4, 16).init(io, .{});
+    defer pump.deinit();
+
+    const StreamCtx = struct {
+        released: u32 = 0,
+        fn next(_: *anyopaque, out: []u8) anyerror!?u32 {
+            @memcpy(out[0..5], "chunk");
+            return 5;
+        }
+        fn release(ctx_ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.released += 1;
+        }
+    };
+
+    var out: [512]u8 = undefined;
+
+    // 1. HEAD request with nonempty slice preserves Content-Length and suppresses body bytes.
+    {
+        const c1 = try pump.openConn(10);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(c1, "HEAD /doc HTTP/1.1\r\nHost: local\r\n\r\n", 15);
+        _ = pump.pollEvent();
+        const r200 = http_server.Response{ .status = 200, .body = .{ .slice = "hello-world" } };
+        try pump.respond(c1, &r200);
+        const n = pump.drainRaw(c1, &out);
+        const wire = out[0..n];
+        try std.testing.expect(std.mem.indexOf(u8, wire, "Content-Length: 11\r\n") != null);
+        try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\n"));
+        _ = pump.pollEvent();
+    }
+
+    // 2. 204 with streaming body omits Transfer-Encoding and Content-Length, suppresses body, and releases stream once.
+    {
+        var sctx = StreamCtx{};
+        const c2 = try pump.openConn(20);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(c2, "GET /nocontent HTTP/1.1\r\nHost: local\r\n\r\n", 25);
+        _ = pump.pollEvent();
+        const r204 = http_server.Response{
+            .status = 204,
+            .body = .{ .stream = .{ .ctx = &sctx, .nextFn = StreamCtx.next, .releaseFn = StreamCtx.release } },
+        };
+        try pump.respond(c2, &r204);
+        try std.testing.expectEqual(@as(u32, 1), sctx.released);
+        const n = pump.drainRaw(c2, &out);
+        const wire = out[0..n];
+        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 204 No Content\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, wire, "Content-Length:") == null);
+        try std.testing.expect(std.mem.indexOf(u8, wire, "Transfer-Encoding:") == null);
+        try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\n"));
+        _ = pump.pollEvent();
+    }
+
+    // 3. 1xx status passed to terminal respond() coerces to 500 Internal Server Error and releases stream once.
+    {
+        var sctx = StreamCtx{};
+        const c3 = try pump.openConn(30);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(c3, "GET /early HTTP/1.1\r\nHost: local\r\n\r\n", 35);
+        _ = pump.pollEvent();
+        const r103 = http_server.Response{
+            .status = 103,
+            .body = .{ .stream = .{ .ctx = &sctx, .nextFn = StreamCtx.next, .releaseFn = StreamCtx.release } },
+        };
+        try pump.respond(c3, &r103);
+        try std.testing.expectEqual(@as(u32, 1), sctx.released);
+        const n = pump.drainRaw(c3, &out);
+        const wire = out[0..n];
+        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 500 Internal Server Error\r\n"));
+        _ = pump.pollEvent();
     }
 }
 
