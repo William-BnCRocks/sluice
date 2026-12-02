@@ -40,7 +40,7 @@ jobs:
           version: 0.17.1
 
       - name: Check formatting
-        run: zig fmt --check packages cmd build.zig examples/hello-server/main.zig examples/hello-server/build.zig examples/sim-demo/main.zig
+        run: zig fmt --check packages cmd build.zig examples/hello-server/main.zig examples/hello-server/build.zig examples/sim-demo/main.zig examples/core-https/main.zig examples/core-https/build.zig
 
       - name: Run all package tests (Debug)
         run: zig build test --summary all
@@ -70,6 +70,13 @@ jobs:
         run: |
           cd examples/hello-server
           zig build
+
+      - name: Verify core-profile HTTPS consumer against loopback fixture
+        run: |
+          cd examples/core-https
+          zig build test --summary all
+          zig build
+          python3 fixture_test.py zig-out/bin/core-https
 
       - name: Live multi-worker TLS 1.3 H1 + H2 + Admin smoke test
         run: |

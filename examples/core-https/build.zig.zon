@@ -1,0 +1,17 @@
+.{
+    .name = .core_https,
+    .version = "0.1.0",
+    .fingerprint = 0x6877444648332cb0,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .sluice = .{
+            .path = "../..",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "main.zig",
+        "README.md",
+    },
+}
