@@ -76,6 +76,9 @@ def check_headers(fields, allowed, vary):
 def check_wire(binary, directory):
     allowed = "https://app.example"
     origin = "Origin: " + allowed
+    limit_data = bytes(range(256)) * 256
+    (directory / "at-limit").write_bytes(limit_data)
+    (directory / "over-limit").write_bytes(limit_data + b"x")
     with service(binary, directory, allowed) as port:
         for version in ("1.1", "2"):
             def get(**kwargs):
@@ -91,13 +94,19 @@ def check_wire(binary, directory):
                 ("/static/file", ("Range: bytes=2-5",), 206, PAYLOAD[2:6]),
                 ("/static/file", ("If-None-Match: " + etag,), 304, b""),
                 ("/static/missing", (), 404, b"not found"),
+                ("/static/", (), 400, b"invalid static"),
+                ("/static/at-limit", (), 200, limit_data),
+                ("/static/over-limit", (), 413, b"static file too large"),
+                ("/static/over-limit", ("Range: bytes=0-3",), 413, b"static file too large"),
             ]
             for path, extra, expected, expected_body in cases:
                 status, fields, data = get(path=path, headers=(origin, *extra))
                 assert (status, data) == (expected, expected_body), (version, path, status)
                 check_headers(fields, allowed, True)
-                if expected in (200, 206, 304):
+                if path == "/static/file":
                     assert fields["ETag"] == etag
+                if expected == 413:
+                    assert "ETag" not in fields and "Content-Range" not in fields
                 if expected == 206:
                     assert fields["Content-Range"] == f"bytes 2-5/{len(PAYLOAD)}"
             status, fields, _ = get(method="OPTIONS", headers=(origin, "Access-Control-Request-Method: GET"))
@@ -106,6 +115,18 @@ def check_wire(binary, directory):
             status, fields, _ = get(headers=("Origin: https://other.example",))
             assert status == 403
             check_headers(fields, None, True)
+            status, fields, _ = get(method="POST", headers=(origin, "Sec-Fetch-Site: cross-site"))
+            assert status == 403
+            check_headers(fields, allowed, True)
+
+    long_origin = "a" * 2048 + "://app.example"
+    small = b"static" * 1024
+    (directory / "small").write_bytes(small)
+    with service(binary, directory, long_origin) as port:
+        status, fields, data = wire(port, "1.1", directory, "/static/small",
+                                    headers=("Origin: " + long_origin,))
+        assert (status, data) == (200, small)
+        check_headers(fields, long_origin, True)
 
     for root, policy, expected, expected_origin in [(None, allowed, 404, allowed),
                                                     (directory, None, 200, None),

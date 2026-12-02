@@ -1116,3 +1116,355 @@ test "TlsPump beginDrain refuses new HTTP/2 streams while flushing in-flight str
     try std.testing.expectEqualStrings("alpha-ok", cli_state.s1_body[0..cli_state.s1_len]);
     try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
 }
+
+test "TlsPump delivers multiplexed HTTP/2 streams under a 1-slot event ring and refuses overflow streams with REFUSED_STREAM" {
+    if (!build_options.enable_tls or !build_options.enable_h2) return;
+    const io = std.testing.io;
+
+    const H2BackpressureApp = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/ok",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .body = .{ .slice = "ok" } };
+                    }
+                }.handle,
+            },
+        },
+    });
+
+    var app: H2BackpressureApp = .{};
+    // 1-slot event ring (max_events = 1) to force event-queue saturation on concurrent H2 streams.
+    var pump = try TlsPump(4, 1).init(io, .{ .idle_timeout_ns = 10_000_000_000, .enable_h2 = true });
+    defer pump.deinit();
+
+    var sim = core_io.SimNet(256).init(0x51C3_0099, .{
+        .drop_pct = 0,
+        .min_delay_ns = 1_000_000,
+        .max_jitter_ns = 0,
+    });
+    const cli_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 2 }, .port = 50099 };
+    const srv_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 1 }, .port = 443 };
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_ssl);
+    const h2_alpn = "\x02h2";
+    try std.testing.expectEqual(@as(c_int, 0), c.SSL_set_alpn_protos(cli_ssl, h2_alpn.ptr, h2_alpn.len));
+    var cli_int: ?*c.BIO = null;
+    var cli_net: ?*c.BIO = null;
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, bio_buf_bytes, &cli_net, bio_buf_bytes));
+    defer _ = c.BIO_free(cli_net);
+    c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+    c.SSL_set_connect_state(cli_ssl);
+
+    const total_streams: usize = 10;
+    const CliH2 = struct {
+        ok_count: u32 = 0,
+        refused_count: u32 = 0,
+        closed_count: u32 = 0,
+        bytes_total: usize = 0,
+
+        fn onData(_: ?*c.nghttp2_session, _: u8, _: i32, _: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            st.bytes_total += len;
+            return 0;
+        }
+
+        fn onClose(_: ?*c.nghttp2_session, _: i32, err_code: u32, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            st.closed_count += 1;
+            if (err_code == c.NGHTTP2_NO_ERROR) {
+                st.ok_count += 1;
+            } else if (err_code == c.NGHTTP2_REFUSED_STREAM) {
+                st.refused_count += 1;
+            }
+            return 0;
+        }
+    };
+
+    var cli_h2_state = CliH2{};
+    var cli_cbs: ?*c.nghttp2_session_callbacks = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cli_cbs));
+    defer c.nghttp2_session_callbacks_del(cli_cbs);
+    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cli_cbs, CliH2.onData);
+    c.nghttp2_session_callbacks_set_on_stream_close_callback(cli_cbs, CliH2.onClose);
+
+    var cli_sess: ?*c.nghttp2_session = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&cli_sess, cli_cbs, &cli_h2_state));
+    defer c.nghttp2_session_del(cli_sess);
+
+    // openConn fills the 1-slot event ring with .connected; submit 10 concurrent streams (> h2_streams_max = 8)
+    // before receiving the server SETTINGS frame so streams 9 & 10 hit the server-side overflow refusal path.
+    const conn_id = try pump.openConn(0);
+    var h2_started = false;
+    var requests_fed = false;
+    var scratch: [1024]u8 = undefined;
+    var pkt_buf: [core_io.datagram_bytes_max]u8 = undefined;
+    var chunk_buf: [1024]u8 = undefined;
+    var ssl_rx: [4096]u8 = undefined;
+
+    for (0..120) |_| {
+        if (!h2_started) {
+            if (c.SSL_do_handshake(cli_ssl) == 1) {
+                try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(cli_sess, c.NGHTTP2_FLAG_NONE, null, 0));
+                var hdrs = [_]c.nghttp2_nv{
+                    testMakeNv(":method", "GET"),
+                    testMakeNv(":scheme", "https"),
+                    testMakeNv(":authority", "sim.local"),
+                    testMakeNv(":path", "/ok"),
+                };
+                for (0..total_streams) |si| {
+                    const expected_sid: i32 = @intCast(si * 2 + 1);
+                    try std.testing.expectEqual(expected_sid, c.nghttp2_submit_request2(cli_sess, null, &hdrs, hdrs.len, null, null));
+                }
+                h2_started = true;
+            }
+        }
+
+        if (h2_started) {
+            // Coalesce client preface + all 10 HEADERS frames into a single TLS record
+            // so the server receives the full concurrent burst in one nghttp2_session_mem_recv2 call.
+            var burst_buf: [4096]u8 = undefined;
+            var burst_len: usize = 0;
+            for (0..32) |_| {
+                var out_ptr: [*c]const u8 = null;
+                const n = c.nghttp2_session_mem_send2(cli_sess, &out_ptr);
+                if (n <= 0) break;
+                const un: usize = @intCast(n);
+                if (burst_len + un <= burst_buf.len) {
+                    @memcpy(burst_buf[burst_len .. burst_len + un], out_ptr[0..un]);
+                    burst_len += un;
+                }
+            }
+            if (burst_len > 0) {
+                _ = c.SSL_write(cli_ssl, &burst_buf, @intCast(burst_len));
+            }
+            const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
+            if (rn > 0) {
+                _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+            }
+        }
+
+        while (true) {
+            const n = c.BIO_read(cli_net.?, &chunk_buf, chunk_buf.len);
+            if (n <= 0) break;
+            try sim.send(cli_addr, srv_addr, chunk_buf[0..@intCast(n)]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(srv_addr, &pkt_buf)) |pkt| {
+            _ = try pump.feedCiphertext(conn_id, pkt_buf[0..pkt.len], sim.now_ns);
+            if (h2_started) requests_fed = true;
+        }
+
+        if (requests_fed and sim.now_ns >= 30_000_000) {
+            while (pump.pollEvent()) |ev| {
+                switch (ev) {
+                    .http_request => |req_ev| try pump.dispatchApp(H2BackpressureApp, &app, null, req_ev, &scratch),
+                    else => {},
+                }
+            }
+        }
+
+        for (0..16) |_| {
+            const n = pump.drainCiphertext(conn_id, &chunk_buf);
+            if (n == 0) break;
+            try sim.send(srv_addr, cli_addr, chunk_buf[0..n]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(cli_addr, &pkt_buf)) |pkt| {
+            var off: usize = 0;
+            while (off < pkt.len) {
+                const w = c.BIO_write(cli_net.?, pkt_buf[off..pkt.len].ptr, @intCast(pkt.len - off));
+                if (w > 0) {
+                    off += @intCast(w);
+                } else {
+                    const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
+                    if (rn > 0 and h2_started) {
+                        _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                    } else if (rn <= 0) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (cli_h2_state.closed_count >= total_streams) break;
+    }
+
+    try std.testing.expectEqual(@as(u32, total_streams), cli_h2_state.closed_count);
+    try std.testing.expectEqual(@as(u32, 8), cli_h2_state.ok_count);
+    try std.testing.expectEqual(@as(u32, 2), cli_h2_state.refused_count);
+    try std.testing.expectEqual(@as(usize, 8 * 2), cli_h2_state.bytes_total);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+}
+
+test "TlsPump keeps reading HTTP/2 WINDOW_UPDATE while all 8 stream slots are dispatched with large responses" {
+    if (!build_options.enable_tls or !build_options.enable_h2) return;
+    const io = std.testing.io;
+
+    const body_size: usize = 70 * 1024;
+    const large_payload: [body_size]u8 = @splat('Z');
+
+    const LargeH2App = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/big",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .body = .{ .slice = &large_payload } };
+                    }
+                }.handle,
+            },
+        },
+    });
+
+    var app: LargeH2App = .{};
+    var pump = try TlsPump(4, 32).init(io, .{ .idle_timeout_ns = 10_000_000_000, .enable_h2 = true });
+    defer pump.deinit();
+
+    var sim = core_io.SimNet(512).init(0x51C3_00AA, .{
+        .drop_pct = 0,
+        .min_delay_ns = 1_000_000,
+        .max_jitter_ns = 0,
+    });
+    const cli_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 2 }, .port = 50100 };
+    const srv_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 1 }, .port = 443 };
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_ssl);
+    const h2_alpn = "\x02h2";
+    try std.testing.expectEqual(@as(c_int, 0), c.SSL_set_alpn_protos(cli_ssl, h2_alpn.ptr, h2_alpn.len));
+    var cli_int: ?*c.BIO = null;
+    var cli_net: ?*c.BIO = null;
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, bio_buf_bytes, &cli_net, bio_buf_bytes));
+    defer _ = c.BIO_free(cli_net);
+    c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+    c.SSL_set_connect_state(cli_ssl);
+
+    const CliH2Large = struct {
+        ok_count: u32 = 0,
+        bytes_total: usize = 0,
+
+        fn onData(_: ?*c.nghttp2_session, _: u8, _: i32, _: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            st.bytes_total += len;
+            return 0;
+        }
+
+        fn onClose(_: ?*c.nghttp2_session, _: i32, err_code: u32, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            if (err_code == c.NGHTTP2_NO_ERROR) st.ok_count += 1;
+            return 0;
+        }
+    };
+
+    var cli_h2_state = CliH2Large{};
+    var cli_cbs: ?*c.nghttp2_session_callbacks = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cli_cbs));
+    defer c.nghttp2_session_callbacks_del(cli_cbs);
+    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cli_cbs, CliH2Large.onData);
+    c.nghttp2_session_callbacks_set_on_stream_close_callback(cli_cbs, CliH2Large.onClose);
+
+    var cli_sess: ?*c.nghttp2_session = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&cli_sess, cli_cbs, &cli_h2_state));
+    defer c.nghttp2_session_del(cli_sess);
+
+    const conn_id = try pump.openConn(0);
+    var h2_started = false;
+    var scratch: [1024]u8 = undefined;
+    var pkt_buf: [core_io.datagram_bytes_max]u8 = undefined;
+    var chunk_buf: [1024]u8 = undefined;
+    var ssl_rx: [4096]u8 = undefined;
+
+    // Each of the 8 concurrent 70 KiB responses exceeds the 65,535-byte default H2 stream and
+    // connection window (560 KiB total), so no single stream can finish before the server reads
+    // client WINDOW_UPDATE frames while all 8 stream slots remain dispatched.
+    for (0..1500) |_| {
+        if (!h2_started) {
+            if (c.SSL_do_handshake(cli_ssl) == 1) {
+                try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(cli_sess, c.NGHTTP2_FLAG_NONE, null, 0));
+                var hdrs = [_]c.nghttp2_nv{
+                    testMakeNv(":method", "GET"),
+                    testMakeNv(":scheme", "https"),
+                    testMakeNv(":authority", "sim.local"),
+                    testMakeNv(":path", "/big"),
+                };
+                for (0..8) |_| {
+                    _ = c.nghttp2_submit_request2(cli_sess, null, &hdrs, hdrs.len, null, null);
+                }
+                h2_started = true;
+            }
+        }
+
+        if (h2_started) {
+            for (0..32) |_| {
+                var out_ptr: [*c]const u8 = null;
+                const n = c.nghttp2_session_mem_send2(cli_sess, &out_ptr);
+                if (n <= 0) break;
+                _ = c.SSL_write(cli_ssl, out_ptr, @intCast(n));
+            }
+            for (0..16) |_| {
+                const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
+                if (rn <= 0) break;
+                _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+            }
+        }
+
+        while (true) {
+            const n = c.BIO_read(cli_net.?, &chunk_buf, chunk_buf.len);
+            if (n <= 0) break;
+            try sim.send(cli_addr, srv_addr, chunk_buf[0..@intCast(n)]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(srv_addr, &pkt_buf)) |pkt| {
+            _ = try pump.feedCiphertext(conn_id, pkt_buf[0..pkt.len], sim.now_ns);
+        }
+
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .http_request => |req_ev| try pump.dispatchApp(LargeH2App, &app, null, req_ev, &scratch),
+                else => {},
+            }
+        }
+
+        for (0..32) |_| {
+            const n = pump.drainCiphertext(conn_id, &chunk_buf);
+            if (n == 0) break;
+            try sim.send(srv_addr, cli_addr, chunk_buf[0..n]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(cli_addr, &pkt_buf)) |pkt| {
+            var off: usize = 0;
+            while (off < pkt.len) {
+                const w = c.BIO_write(cli_net.?, pkt_buf[off..pkt.len].ptr, @intCast(pkt.len - off));
+                if (w > 0) {
+                    off += @intCast(w);
+                } else {
+                    const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
+                    if (rn > 0 and h2_started) {
+                        _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                    } else if (rn <= 0) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (cli_h2_state.ok_count >= 8) break;
+    }
+
+    try std.testing.expectEqual(@as(u32, 8), cli_h2_state.ok_count);
+    try std.testing.expectEqual(@as(usize, 8 * body_size), cli_h2_state.bytes_total);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+}

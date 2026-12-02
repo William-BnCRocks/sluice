@@ -955,7 +955,8 @@ pub fn requestTls13(
         }
         if (tls_opts.revocations) |rev| {
             const raw_serial = try pki.x509.extractCertSerialBytes(peer_cert);
-            if (rev.isRevokedBytes(raw_serial.slice())) return error.PeerCertificateRevoked;
+            const issuer_sha256 = try pki.x509.computeIssuerSha256(peer_cert);
+            if (rev.isRevokedBytesForIssuer(issuer_sha256, raw_serial.slice())) return error.PeerCertificateRevoked;
         }
     }
 
@@ -1367,5 +1368,99 @@ test "client readResponseHeadOnTransport and requestHttp1 enforce overall read d
                 ),
             );
         }
+    }
+}
+
+test "requestTls13 enforces issuer-scoped RevocationList across two CAs sharing a leaf serial" {
+    if (comptime builtin.os.tag == .windows or !build_options.enable_tls) return;
+    const io = std.testing.io;
+
+    var ca_a = try pki.x509.generateCa("client-rev-ca-a", null, 1, 3600);
+    defer ca_a.deinit();
+    var leaf_a = try pki.x509.issueLeaf(&ca_a, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 100, 3600);
+    defer leaf_a.deinit();
+
+    var ca_b = try pki.x509.generateCa("client-rev-ca-b", null, 1, 3600);
+    defer ca_b.deinit();
+    var leaf_b = try pki.x509.issueLeaf(&ca_b, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 100, 3600);
+    defer leaf_b.deinit();
+
+    var rev = tls.RevocationList{};
+    const ca_a_digest = try pki.x509.computeSubjectSha256(ca_a.cert);
+    try rev.revokeForIssuer(ca_a_digest, 100);
+
+    const SrvCtx = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        leaf: *pki.x509.KeyCertPair,
+
+        fn run(ctx: @This()) void {
+            const ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return;
+            defer c.SSL_CTX_free(ssl_ctx);
+            if (c.SSL_CTX_use_certificate(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.cert))) != 1) return;
+            if (c.SSL_CTX_use_PrivateKey(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.pkey))) != 1) return;
+            var peer = ctx.listener.accept(ctx.io) catch return;
+            defer peer.close(ctx.io);
+            const ssl = c.SSL_new(ssl_ctx) orelse return;
+            defer c.SSL_free(ssl);
+            if (c.SSL_set_fd(ssl, peer.handle()) != 1) return;
+            if (c.SSL_accept(ssl) != 1) return;
+            var req_buf: [512]u8 = undefined;
+            const n = c.SSL_read(ssl, &req_buf, req_buf.len);
+            if (n > 0) {
+                const resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                _ = c.SSL_write(ssl, resp.ptr, @intCast(resp.len));
+            }
+            _ = c.SSL_shutdown(ssl);
+        }
+    };
+
+    // Server A (CA A, serial 100) must be rejected as PeerCertificateRevoked.
+    {
+        var listener_a = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener_a.close(io);
+        const th_a = try std.Thread.spawn(.{}, SrvCtx.run, .{SrvCtx{ .io = io, .listener = &listener_a, .leaf = &leaf_a }});
+        defer th_a.join();
+
+        var wire: [1024]u8 = undefined;
+        var rbuf: [1024]u8 = undefined;
+        try std.testing.expectError(
+            error.PeerCertificateRevoked,
+            requestTls13(
+                io,
+                listener_a.bound_addr,
+                .{
+                    .verify_peer = false,
+                    .revocations = &rev,
+                    .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2000, .total_timeout_ms = 5000 },
+                },
+                &wire,
+                &rbuf,
+            ),
+        );
+    }
+
+    // Server B (CA B, same serial 100) must succeed because revocation is scoped to CA A.
+    {
+        var listener_b = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener_b.close(io);
+        const th_b = try std.Thread.spawn(.{}, SrvCtx.run, .{SrvCtx{ .io = io, .listener = &listener_b, .leaf = &leaf_b }});
+        defer th_b.join();
+
+        var wire: [1024]u8 = undefined;
+        var rbuf: [1024]u8 = undefined;
+        const resp = try requestTls13(
+            io,
+            listener_b.bound_addr,
+            .{
+                .verify_peer = false,
+                .revocations = &rev,
+                .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2000, .total_timeout_ms = 5000 },
+            },
+            &wire,
+            &rbuf,
+        );
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("ok", resp.body);
     }
 }

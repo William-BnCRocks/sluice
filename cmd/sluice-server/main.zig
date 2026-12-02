@@ -86,36 +86,6 @@ fn isHopByHopHeader(name: []const u8) bool {
     return false;
 }
 
-fn isNamedInConnectionHeader(conn_hdr: ?[]const u8, name: []const u8) bool {
-    const raw = conn_hdr orelse return false;
-    var it = std.mem.splitScalar(u8, raw, ',');
-    while (it.next()) |part| {
-        const tok = std.mem.trim(u8, part, " \t");
-        if (tok.len > 0 and std.ascii.eqlIgnoreCase(tok, name)) return true;
-    }
-    return false;
-}
-
-fn decodeChunkedBodyInPlace(raw: []u8) ![]u8 {
-    var dec = http_wire.ChunkedDecoder{};
-    var rpos: usize = 0;
-    var wpos: usize = 0;
-    var tmp: [4096]u8 = undefined;
-
-    while (!dec.isDone()) {
-        if (rpos >= raw.len) return error.MalformedChunked;
-        const res = try dec.feed(raw[rpos..], &tmp);
-        if (res.consumed == 0 and res.written == 0 and !dec.isDone()) return error.MalformedChunked;
-        if (res.written > 0) {
-            std.mem.copyForwards(u8, raw[wpos .. wpos + res.written], tmp[0..res.written]);
-            wpos += res.written;
-        }
-        rpos += res.consumed;
-    }
-    if (rpos != raw.len) return error.MalformedChunked;
-    return raw[0..wpos];
-}
-
 var global_acme_reload_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var global_ephemeral_rotate_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
@@ -691,10 +661,18 @@ fn handleStaticFile(
         return .{ .status = 404, .body = .{ .slice = "not found" } };
     defer dir.close(io);
 
-    const data = dir.readFile(io, rel_path, file_buf) catch |err| switch (err) {
-        error.FileTooBig => return .{ .status = 413, .body = .{ .slice = "static file too large" } },
-        else => return .{ .status = 404, .body = .{ .slice = "not found" } },
-    };
+    const file = dir.openFile(io, rel_path, .{}) catch
+        return .{ .status = 404, .body = .{ .slice = "not found" } };
+    defer file.close(io);
+    const len = file.readPositionalAll(io, file_buf, 0) catch
+        return .{ .status = 404, .body = .{ .slice = "not found" } };
+    if (len == file_buf.len) {
+        var extra: [1]u8 = undefined;
+        const extra_len = file.readPositionalAll(io, &extra, len) catch
+            return .{ .status = 404, .body = .{ .slice = "not found" } };
+        if (extra_len != 0) return .{ .status = 413, .body = .{ .slice = "static file too large" } };
+    }
+    const data = file_buf[0..len];
 
     var h: u64 = 14695981039346656037;
     for (data) |b| {
@@ -741,6 +719,124 @@ fn parseIpv4OrLocalhost(host: []const u8) [4]u8 {
     return if (idx == 4) out else .{ 127, 0, 0, 1 };
 }
 
+const origin_queue = @import("origin_queue.zig");
+var queued_origins: ?*origin_queue.Scheduler = null;
+
+const ProxyResult = struct { wire: []const u8, status: u16, valid_upstream: bool };
+
+fn relayProxyResult(pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, method: http_wire.Method, req_slice: []const u8, slot: *StaticBufSlot, res: ProxyResult, allow_origin: ?[]const u8) void {
+    if (!res.valid_upstream) {
+        StaticBufSlot.releaseFn(slot);
+        if (ev.stream_id > 0) {
+            const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n");
+            const err_body = if (sep) |s| res.wire[s + 4 ..] else "bad gateway";
+            const bad = http_server.Response{ .status = res.status, .body = .{ .slice = err_body } };
+            pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
+        } else {
+            pump.respondRaw(ev.conn_id, res.wire) catch {};
+        }
+        recordTelemetry(req_slice, res.status, 500_000);
+        return;
+    }
+    if (ev.stream_id > 0) {
+        const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n") orelse {
+            StaticBufSlot.releaseFn(slot);
+            proxyFailure(pump, ev, method, req_slice, 502, "incomplete upstream headers");
+            return;
+        };
+        const up_head = res.wire[0..sep];
+        const body_start: usize = sep + 4;
+        const raw_body_len: usize = res.wire.len - body_start;
+        const wire_ptr = @intFromPtr(res.wire.ptr);
+        const slot_base = @intFromPtr(&slot.data[0]);
+        const wire_in_slot = (wire_ptr >= slot_base and wire_ptr < slot_base + slot.data.len);
+        const wire_slot_off: usize = if (wire_in_slot) (wire_ptr - slot_base) else 0;
+        const slot_body_start: usize = wire_slot_off + body_start;
+
+        var resp = http_server.Response{
+            .status = res.status,
+            .content_type = if (http_server.proxy.isNamedInAnyConnectionHeader(up_head, "Content-Type")) null else findHeaderValue(up_head, "Content-Type"),
+        };
+
+        var is_chunked = false;
+        var bad_framing = false;
+
+        const first_crlf_opt = std.mem.indexOf(u8, up_head, "\r\n");
+        const hdr_section = if (first_crlf_opt) |idx| up_head[idx + 2 ..] else "";
+        if (hdr_section.len > 0) {
+            var hdr_it = std.mem.splitSequence(u8, hdr_section, "\r\n");
+            while (hdr_it.next()) |line| {
+                if (line.len == 0) continue;
+                const colon = std.mem.indexOfScalar(u8, line, ':') orelse {
+                    bad_framing = true;
+                    break;
+                };
+                const hname = std.mem.trim(u8, line[0..colon], " \t");
+                const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                if (std.ascii.eqlIgnoreCase(hname, "Transfer-Encoding")) {
+                    is_chunked = true;
+                    continue;
+                }
+                if (std.ascii.eqlIgnoreCase(hname, "Content-Length")) continue;
+                if (isHopByHopHeader(hname) or http_server.proxy.isNamedInAnyConnectionHeader(up_head, hname)) continue;
+                if (!resp.addHeader(hname, hval)) {
+                    bad_framing = true;
+                    break;
+                }
+            }
+        }
+
+        const is_bodyless = (method == .HEAD or (res.status >= 100 and res.status < 200) or res.status == 204 or res.status == 304);
+        var decoded_slice: []const u8 = res.wire[body_start..];
+        if (is_bodyless) {
+            decoded_slice = "";
+        } else if (!bad_framing and is_chunked) {
+            if (wire_in_slot and raw_body_len > 0 and slot_body_start + raw_body_len <= slot.data.len) {
+                decoded_slice = origin_queue.decodeChunkedBodyInPlace(slot.data[slot_body_start .. slot_body_start + raw_body_len]) catch blk: {
+                    bad_framing = true;
+                    break :blk "";
+                };
+            } else {
+                bad_framing = true;
+            }
+        }
+
+        if (bad_framing) {
+            StaticBufSlot.releaseFn(slot);
+            proxyFailure(pump, ev, method, req_slice, 502, "bad upstream response framing");
+            return;
+        }
+        resp.body = .{ .slice = decoded_slice };
+        if (allow_origin) |ao| {
+            if (findHeaderValue(up_head, "Access-Control-Allow-Origin") == null) {
+                _ = resp.addHeader("Access-Control-Allow-Origin", ao);
+            }
+        }
+
+        const h2_inline_limit: usize = http_server.stream_pump.h2_resp_buf_bytes;
+        if (wire_in_slot and decoded_slice.len > h2_inline_limit) {
+            slot.start = slot_body_start;
+            slot.len = decoded_slice.len;
+            slot.off = 0;
+            resp.body = .{ .stream = .{
+                .ctx = slot,
+                .nextFn = StaticBufSlot.nextFn,
+                .releaseFn = StaticBufSlot.releaseFn,
+            } };
+            pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {
+                StaticBufSlot.releaseFn(slot);
+            };
+        } else {
+            pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
+            StaticBufSlot.releaseFn(slot);
+        }
+    } else {
+        pump.respondRaw(ev.conn_id, res.wire) catch {};
+        StaticBufSlot.releaseFn(slot);
+    }
+    recordTelemetry(req_slice, res.status, 500_000);
+}
+
 fn handleReverseProxy(
     io: std.Io,
     route: *const http_server.proxy.ProxyRoute,
@@ -748,7 +844,7 @@ fn handleReverseProxy(
     req_method: http_wire.Method,
     client_ip_v4: [4]u8,
     raw_out: []u8,
-) struct { wire: []const u8, status: u16, valid_upstream: bool } {
+) ProxyResult {
     var client_ip_buf: [24]u8 = undefined;
     const client_ip_str = std.fmt.bufPrint(
         &client_ip_buf,
@@ -1267,6 +1363,54 @@ fn detectInheritedListenFd() ?i32 {
     return range.fdAt(0);
 }
 
+fn proxyFailure(pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, method: http_wire.Method, raw: []const u8, status: u16, message: []const u8) void {
+    recordTelemetry(raw, status, 500_000);
+    if (method == .HEAD and ev.stream_id == 0) {
+        var buffer: [128]u8 = undefined;
+        const code: std.http.Status = @fromBackingInt(@intCast(status));
+        const head = std.fmt.bufPrint(&buffer, "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, code.phrase() orelse "Proxy Error", message.len }) catch unreachable;
+        pump.respondRaw(ev.conn_id, head) catch {};
+    } else {
+        const response = http_server.Response{ .status = status, .body = if (method == .HEAD) .empty else .{ .slice = message } };
+        pump.respondStream(ev.conn_id, ev.stream_id, &response) catch {};
+    }
+}
+
+fn queuedRequestLive(pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent) bool {
+    return pump.requestBytes(ev) != null;
+}
+
+fn completeQueuedProxy(pump: *ServerPump, job: *const origin_queue.Job, status: u16, response: ?[]u8) void {
+    const raw = job.request[0..job.request_len];
+    if (response) |bytes| {
+        if (acquireStaticBufSlot()) |slot| {
+            if (job.ev.stream_id == 0) {
+                const downstream = origin_queue.http1Response(bytes, job.method, job.allow_origin, &slot.data) catch {
+                    StaticBufSlot.releaseFn(slot);
+                    proxyFailure(pump, job.ev, job.method, raw, 502, "invalid upstream response");
+                    return;
+                };
+                pump.respondRawOwned(job.ev.conn_id, downstream, slot, StaticBufSlot.releaseFn) catch {
+                    StaticBufSlot.releaseFn(slot);
+                    return;
+                };
+                recordTelemetry(raw, status, 500_000);
+            } else {
+                @memcpy(slot.data[0..bytes.len], bytes);
+                relayProxyResult(pump, job.ev, job.method, raw, slot, .{ .wire = slot.data[0..bytes.len], .status = status, .valid_upstream = true }, job.allow_origin);
+            }
+            _ = global_proxy_forwarded.fetchAdd(1, .monotonic);
+            return;
+        }
+    }
+    const result: u16 = if (response != null) 503 else status;
+    proxyFailure(pump, job.ev, job.method, raw, result, switch (result) {
+        503 => "proxy buffers busy",
+        504 => "gateway timeout",
+        else => "bad gateway",
+    });
+}
+
 fn dispatchPumpRequest(
     io: std.Io,
     pump: *ServerPump,
@@ -1402,6 +1546,18 @@ fn dispatchPumpRequest(
         const req_host = findHeaderValue(req_slice, "Host");
         const selected = if (managed_routes) |*control| control.match(req_host, parsed_head.path) else if (global_proxy_config.matchRoute(req_host, parsed_head.path)) |route| route.* else null;
         if (selected) |*proxy_route| {
+            if (queued_origins) |scheduler| {
+                if (global_draining.load(.acquire)) {
+                    proxyFailure(pump, ev, parsed_head.method, req_slice, 503, "server draining");
+                    return;
+                }
+                // A successful CORS match is either the configured origin or the configured wildcard.
+                scheduler.submit(proxy_route, managed_routes.?.tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null) catch |err| {
+                    const status: u16 = if (err == error.QueueFull) 503 else 400;
+                    proxyFailure(pump, ev, parsed_head.method, req_slice, status, if (status == 503) "origin queue full" else "invalid proxy request");
+                };
+                return;
+            }
             const slot = acquireStaticBufSlot() orelse {
                 const busy = http_server.Response{ .status = 503, .body = .{ .slice = "proxy buffers busy" } };
                 pump.respondStream(ev.conn_id, ev.stream_id, &busy) catch {};
@@ -1416,121 +1572,7 @@ fn dispatchPumpRequest(
                 ev.peer_addr.ip_v4,
                 slot.data[0..32768],
             );
-            if (!res.valid_upstream) {
-                StaticBufSlot.releaseFn(slot);
-                if (ev.stream_id > 0) {
-                    const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n");
-                    const err_body = if (sep) |s| res.wire[s + 4 ..] else "bad gateway";
-                    const bad = http_server.Response{ .status = res.status, .body = .{ .slice = err_body } };
-                    pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
-                } else {
-                    pump.respondRaw(ev.conn_id, res.wire) catch {};
-                }
-                recordTelemetry(req_slice, res.status, 500_000);
-                return;
-            }
-            if (ev.stream_id > 0) {
-                const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n") orelse {
-                    StaticBufSlot.releaseFn(slot);
-                    const bad = http_server.Response{ .status = 502, .body = .{ .slice = "incomplete upstream headers" } };
-                    pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
-                    recordTelemetry(req_slice, 502, 500_000);
-                    return;
-                };
-                const up_head = res.wire[0..sep];
-                const body_start: usize = sep + 4;
-                const raw_body_len: usize = res.wire.len - body_start;
-                const wire_ptr = @intFromPtr(res.wire.ptr);
-                const slot_base = @intFromPtr(&slot.data[0]);
-                const wire_in_slot = (wire_ptr >= slot_base and wire_ptr < slot_base + slot.data.len);
-                const wire_slot_off: usize = if (wire_in_slot) (wire_ptr - slot_base) else 0;
-                const slot_body_start: usize = wire_slot_off + body_start;
-                const conn_hdr = findHeaderValue(up_head, "Connection");
-
-                var resp = http_server.Response{
-                    .status = res.status,
-                    .content_type = findHeaderValue(up_head, "Content-Type"),
-                };
-
-                var is_chunked = false;
-                var bad_framing = false;
-
-                const first_crlf_opt = std.mem.indexOf(u8, up_head, "\r\n");
-                const hdr_section = if (first_crlf_opt) |idx| up_head[idx + 2 ..] else "";
-                if (hdr_section.len > 0) {
-                    var hdr_it = std.mem.splitSequence(u8, hdr_section, "\r\n");
-                    while (hdr_it.next()) |line| {
-                        if (line.len == 0) continue;
-                        const colon = std.mem.indexOfScalar(u8, line, ':') orelse {
-                            bad_framing = true;
-                            break;
-                        };
-                        const hname = std.mem.trim(u8, line[0..colon], " \t");
-                        const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
-                        if (std.ascii.eqlIgnoreCase(hname, "Transfer-Encoding")) {
-                            is_chunked = true;
-                            continue;
-                        }
-                        if (std.ascii.eqlIgnoreCase(hname, "Content-Length")) continue;
-                        if (isHopByHopHeader(hname) or isNamedInConnectionHeader(conn_hdr, hname)) continue;
-                        if (!resp.addHeader(hname, hval)) {
-                            bad_framing = true;
-                            break;
-                        }
-                    }
-                }
-
-                const is_bodyless = (parsed_head.method == .HEAD or (res.status >= 100 and res.status < 200) or res.status == 204 or res.status == 304);
-                var decoded_slice: []const u8 = res.wire[body_start..];
-                if (is_bodyless) {
-                    decoded_slice = "";
-                } else if (!bad_framing and is_chunked) {
-                    if (wire_in_slot and raw_body_len > 0 and slot_body_start + raw_body_len <= slot.data.len) {
-                        decoded_slice = decodeChunkedBodyInPlace(slot.data[slot_body_start .. slot_body_start + raw_body_len]) catch blk: {
-                            bad_framing = true;
-                            break :blk "";
-                        };
-                    } else {
-                        bad_framing = true;
-                    }
-                }
-
-                if (bad_framing) {
-                    StaticBufSlot.releaseFn(slot);
-                    const bad = http_server.Response{ .status = 502, .body = .{ .slice = "bad upstream response framing" } };
-                    pump.respondStream(ev.conn_id, ev.stream_id, &bad) catch {};
-                    recordTelemetry(req_slice, 502, 500_000);
-                    return;
-                }
-                resp.body = .{ .slice = decoded_slice };
-                if (allow_origin) |ao| {
-                    if (findHeaderValue(up_head, "Access-Control-Allow-Origin") == null) {
-                        _ = resp.addHeader("Access-Control-Allow-Origin", ao);
-                    }
-                }
-
-                const h2_inline_limit: usize = http_server.stream_pump.h2_resp_buf_bytes;
-                if (wire_in_slot and decoded_slice.len > h2_inline_limit) {
-                    slot.start = slot_body_start;
-                    slot.len = decoded_slice.len;
-                    slot.off = 0;
-                    resp.body = .{ .stream = .{
-                        .ctx = slot,
-                        .nextFn = StaticBufSlot.nextFn,
-                        .releaseFn = StaticBufSlot.releaseFn,
-                    } };
-                    pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {
-                        StaticBufSlot.releaseFn(slot);
-                    };
-                } else {
-                    pump.respondStream(ev.conn_id, ev.stream_id, &resp) catch {};
-                    StaticBufSlot.releaseFn(slot);
-                }
-            } else {
-                pump.respondRaw(ev.conn_id, res.wire) catch {};
-                StaticBufSlot.releaseFn(slot);
-            }
-            recordTelemetry(req_slice, res.status, 500_000);
+            relayProxyResult(pump, ev, parsed_head.method, req_slice, slot, res, allow_origin);
             return;
         }
         const nf = http_server.Response{ .status = 404, .body = .{ .slice = "no proxy route" } };
@@ -1719,6 +1761,7 @@ pub fn main(init: std.process.Init) !void {
     var mtls_dir: ?[]const u8 = null;
     var static_dir: ?[]const u8 = null;
     var cors_origin: ?[]const u8 = null;
+    var origin_queue_prototype = false;
     var routes_path: ?[]const u8 = null;
     var config_path: ?[]const u8 = null;
     var cli_upstream: ?[]const u8 = null;
@@ -1776,6 +1819,8 @@ pub fn main(init: std.process.Init) !void {
             cert_dir = args.next();
         } else if (std.mem.eql(u8, arg, "--mtls-dir")) {
             mtls_dir = args.next();
+        } else if (std.mem.eql(u8, arg, "--origin-queue-prototype")) {
+            origin_queue_prototype = true;
         } else if (std.mem.eql(u8, arg, "--routes-file")) {
             routes_path = args.next() orelse return error.MissingRouteTable;
         } else if (std.mem.eql(u8, arg, "--config")) {
@@ -1805,7 +1850,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(
             "sluice-server — TlsPump-powered single-binary direct-TLS 1.3 (TCP h2+h1+ws+sse, UDP h3+stun, ACME hot-swap, mTLS, Proxy, Static, Admin) server\n" ++
                 "Usage: sluice-server routes diff OLD.json NEW.json\n" ++
-                "       sluice-server [--routes-file TABLE.json --admin-token TOKEN]\n" ++
+                "       sluice-server [--routes-file TABLE.json --admin-token TOKEN] [--origin-queue-prototype]\n" ++
                 "       sluice-server [--port <port>] [--workers <1..16>] [--max-requests <n>] [--h3-max <n>]\n" ++
                 "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--rate-limit <burst>]\n" ++
                 "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>] [--mtls-dir <dir>]\n" ++
@@ -1869,6 +1914,19 @@ pub fn main(init: std.process.Init) !void {
         };
     }
     defer if (managed_routes) |*control| control.deinit();
+
+    if (origin_queue_prototype) {
+        if (builtin.os.tag != .linux) return error.OriginQueuePrototypeRequiresLinux;
+        if (managed_routes == null) return error.OriginQueuePrototypeRequiresManagedRoutes;
+        const scheduler = try init.gpa.create(origin_queue.Scheduler);
+        scheduler.* = .{};
+        queued_origins = scheduler;
+    }
+    defer if (queued_origins) |scheduler| {
+        scheduler.deinit();
+        init.gpa.destroy(scheduler);
+        queued_origins = null;
+    };
 
     global_webrtc_session.local_port = stun_port;
     global_workers_configured = @intCast(workers);
@@ -2040,7 +2098,8 @@ pub fn main(init: std.process.Init) !void {
             pump.stopAccepting();
             const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (drain_deadline_ns == null) {
-                drain_deadline_ns = now_ns + 500 * std.time.ns_per_ms;
+                const admitted = if (queued_origins) |scheduler| scheduler.latestDeadline(now_ns) else now_ns;
+                drain_deadline_ns = admitted + 500 * std.time.ns_per_ms;
             }
             if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) break;
         }
@@ -2090,7 +2149,8 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-        pump.stepPoll(io, &listener, 20, now_ns);
+        const poll_ms: i32 = if (queued_origins != null and queued_origins.?.busy()) 2 else 20;
+        pump.stepPoll(io, &listener, poll_ms, now_ns);
         global_inflight_conns.store(pump.activeCount(), .release);
 
         while (pump.pollEvent()) |ev| {
@@ -2108,9 +2168,11 @@ pub fn main(init: std.process.Init) !void {
                 .ws_frame => |ws_ev| {
                     pump.sendWsFrame(ws_ev.conn_id, ws_ev.opcode, ws_ev.slice()) catch {};
                 },
+                .closed => |closed| if (queued_origins) |scheduler| scheduler.cancel(closed.conn_id),
                 else => {},
             }
         }
+        if (queued_origins) |scheduler| scheduler.tick(@intCast(std.Io.Clock.awake.now(io).nanoseconds), managed_routes.?.tag, pump, queuedRequestLive, completeQueuedProxy);
         _ = pump.tick(now_ns);
     }
 
