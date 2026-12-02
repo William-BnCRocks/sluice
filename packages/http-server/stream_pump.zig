@@ -74,6 +74,7 @@ pub const HttpRequestEvent = struct {
 pub const WsFrameEvent = struct {
     conn_id: ConnId,
     opcode: realtime.WsOpcode,
+    fin: bool = true,
     len: u16,
     data: [ws_payload_bytes_max]u8,
 
@@ -864,6 +865,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             req_buf: [req_buf_bytes]u8 = @splat(0),
             req_len: u32 = 0,
             expected_req_len: ?u32 = null,
+            ws_frag_opcode: ?realtime.WsOpcode = null,
+            ws_frag_len: u16 = 0,
+            ws_frag_buf: [ws_payload_bytes_max]u8 = @splat(0),
             tx_buf: [tx_buf_bytes]u8 = @splat(0),
             tx_off: u32 = 0,
             tx_len: u32 = 0,
@@ -1028,6 +1032,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.ready_now_ns = 0;
                 slot.req_len = 0;
                 slot.expected_req_len = null;
+                slot.ws_frag_opcode = null;
+                slot.ws_frag_len = 0;
                 slot.request_dispatched = false;
                 slot.backpressure_paused = false;
                 slot.req_chunked = false;
@@ -1416,8 +1422,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
             std.crypto.secureZero(u8, &slot.req_buf);
             std.crypto.secureZero(u8, &slot.proxy_v2_buf);
+            std.crypto.secureZero(u8, &slot.ws_frag_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.ws_frag_opcode = null;
+            slot.ws_frag_len = 0;
             slot.req_chunked = false;
             slot.proxy_v2_done = true;
             slot.proxy_v2_len = 0;
@@ -1655,21 +1664,19 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const slot = &self.slots[idx];
             if (!slot.handshake_done) return error.HandshakeIncomplete;
 
+            const is_head_req = isHeadRequestBytes(slot.req_buf[0..slot.req_len]);
             var head_buf: [12 * 1024]u8 = undefined;
             const head = formatResponseHead(resp, &head_buf) catch {
-                try self.respondRaw(
-                    conn_id,
-                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error",
-                );
-                if (resp.body == .stream) {
-                    if (resp.body.stream.releaseFn) |rel| rel(resp.body.stream.ctx);
-                }
+                releaseResponseBodyIfStream(resp);
+                const err_500_wire = if (is_head_req)
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
+                try self.respondRaw(conn_id, err_500_wire);
                 return 500;
             };
 
             slot.body_stream.clear();
-
-            const is_head_req = isHeadRequestBytes(slot.req_buf[0..slot.req_len]);
             if (resp.status >= 100 and resp.status < 200) {
                 releaseResponseBodyIfStream(resp);
                 const err_500_wire = if (is_head_req)
@@ -1805,18 +1812,36 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.request_ready = false;
             slot.ready_raw_len = 0;
             slot.request_dispatched = false;
+            std.crypto.secureZero(u8, &slot.ws_frag_buf);
+            slot.ws_frag_opcode = null;
+            slot.ws_frag_len = 0;
             slot.close_after_flush = false;
             slot.mode = .websocket;
             self.drainFilterIntoTx(slot);
         }
 
         pub fn sendWsFrame(self: *Self, conn_id: ConnId, opcode: realtime.WsOpcode, payload: []const u8) !void {
+            return self.sendWsFrameFin(conn_id, opcode, true, payload);
+        }
+
+        pub fn sendWsFrameFin(
+            self: *Self,
+            conn_id: ConnId,
+            opcode: realtime.WsOpcode,
+            fin: bool,
+            payload: []const u8,
+        ) !void {
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
             if (slot.mode != .websocket) return error.InvalidConnMode;
+            if (opcode.isControl()) {
+                if (!fin) return error.FragmentedControlFrame;
+                if (payload.len > 125) return error.ControlFrameTooLarge;
+            }
+            if (payload.len > ws_payload_bytes_max) return error.PayloadTooLarge;
 
             var frame_buf: [ws_payload_bytes_max + 16]u8 = undefined;
-            const enc = try realtime.encodeServerFrame(opcode, true, payload, &frame_buf);
+            const enc = try realtime.encodeServerFrame(opcode, fin, payload, &frame_buf);
             slot.filter.writePlain(enc);
             self.drainFilterIntoTx(slot);
         }
@@ -1900,7 +1925,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         /// Returns the HTTP status handed to the transport, including an HTTP/1 formatting fallback.
         pub fn respondStreamWithStatus(self: *Self, conn_id: ConnId, stream_id: i32, resp: *const http_server.Response) !u16 {
             if (stream_id <= 0) return self.respondHttp1WithStatus(conn_id, resp);
-            const status = resp.status;
+            const status: u16 = if (resp.status >= 100 and resp.status < 200) 500 else resp.status;
             try self.submitH2Response(conn_id, stream_id, resp, true);
             return status;
         }
@@ -2253,6 +2278,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 const raw = slot.req_buf[0..slot.req_len];
                 const hdr = realtime.parseFrameHeader(raw, true) catch |err| switch (err) {
                     error.Incomplete => break,
+                    error.PayloadTooLarge => {
+                        self.releaseSlot(slot, true, .payload_too_large);
+                        return;
+                    },
                     else => {
                         self.releaseSlot(slot, true, .ws_closed);
                         return;
@@ -2266,9 +2295,36 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 const total_len: usize = @as(usize, hdr.header_len) + plen;
                 if (slot.req_len < total_len) break;
 
-                if ((hdr.opcode == .text or hdr.opcode == .binary) and self.ev_count >= max_events) {
-                    slot.backpressure_paused = true;
-                    break;
+                switch (hdr.opcode) {
+                    .text, .binary => {
+                        if (slot.ws_frag_opcode != null) {
+                            self.releaseSlot(slot, true, .ws_closed);
+                            return;
+                        }
+                        if (hdr.fin and self.ev_count >= max_events) {
+                            slot.backpressure_paused = true;
+                            break;
+                        }
+                    },
+                    .continuation => {
+                        if (slot.ws_frag_opcode == null) {
+                            self.releaseSlot(slot, true, .ws_closed);
+                            return;
+                        }
+                        if (@as(usize, slot.ws_frag_len) + plen > ws_payload_bytes_max) {
+                            self.releaseSlot(slot, true, .payload_too_large);
+                            return;
+                        }
+                        if (hdr.fin and self.ev_count >= max_events) {
+                            slot.backpressure_paused = true;
+                            break;
+                        }
+                    },
+                    .ping, .pong, .close => {},
+                    _ => {
+                        self.releaseSlot(slot, true, .ws_closed);
+                        return;
+                    },
                 }
 
                 const payload = slot.req_buf[hdr.header_len..total_len];
@@ -2276,15 +2332,42 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
                 switch (hdr.opcode) {
                     .text, .binary => {
-                        var ev = WsFrameEvent{
-                            .conn_id = slot.conn_id,
-                            .opcode = hdr.opcode,
-                            .len = @intCast(plen),
-                            .data = undefined,
-                        };
-                        @memcpy(ev.data[0..plen], payload);
-                        const pushed = self.tryPushEvent(.{ .ws_frame = ev });
-                        assert(pushed);
+                        if (hdr.fin) {
+                            var ev = WsFrameEvent{
+                                .conn_id = slot.conn_id,
+                                .opcode = hdr.opcode,
+                                .fin = true,
+                                .len = @intCast(plen),
+                                .data = undefined,
+                            };
+                            @memcpy(ev.data[0..plen], payload);
+                            const pushed = self.tryPushEvent(.{ .ws_frame = ev });
+                            assert(pushed);
+                        } else {
+                            slot.ws_frag_opcode = hdr.opcode;
+                            @memcpy(slot.ws_frag_buf[0..plen], payload);
+                            slot.ws_frag_len = @intCast(plen);
+                        }
+                    },
+                    .continuation => {
+                        const new_len: usize = @as(usize, slot.ws_frag_len) + plen;
+                        @memcpy(slot.ws_frag_buf[slot.ws_frag_len..new_len], payload);
+                        slot.ws_frag_len = @intCast(new_len);
+                        if (hdr.fin) {
+                            var ev = WsFrameEvent{
+                                .conn_id = slot.conn_id,
+                                .opcode = slot.ws_frag_opcode.?,
+                                .fin = true,
+                                .len = slot.ws_frag_len,
+                                .data = undefined,
+                            };
+                            @memcpy(ev.data[0..slot.ws_frag_len], slot.ws_frag_buf[0..slot.ws_frag_len]);
+                            std.crypto.secureZero(u8, slot.ws_frag_buf[0..slot.ws_frag_len]);
+                            slot.ws_frag_opcode = null;
+                            slot.ws_frag_len = 0;
+                            const pushed = self.tryPushEvent(.{ .ws_frame = ev });
+                            assert(pushed);
+                        }
                     },
                     .ping => {
                         var pong_buf: [140]u8 = undefined;
@@ -2292,6 +2375,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                             slot.filter.writePlain(enc);
                         } else |_| {}
                     },
+                    .pong => {},
                     .close => {
                         var close_buf: [8]u8 = undefined;
                         if (realtime.encodeServerFrame(.close, true, &.{}, &close_buf)) |enc| {
@@ -2301,7 +2385,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         slot.close_after_flush = true;
                         slot.close_reason = .ws_closed;
                     },
-                    else => {},
+                    _ => unreachable,
                 }
 
                 const rem = slot.req_len - @as(u32, @intCast(total_len));
@@ -4168,4 +4252,173 @@ test "HttpPump drains more than 16 batched WebSocket frames and 48 control frame
     try std.testing.expectEqual(@as(u32, 2), small_pump.tick(5_000));
     try std.testing.expectEqual(@as(u32, 0), small_pump.activeCount());
     try std.testing.expectEqual(@as(u64, 0), small_pump.events_dropped);
+}
+
+fn encodeMaskedClientFrameForTest(
+    opcode: realtime.WsOpcode,
+    fin: bool,
+    mask: [4]u8,
+    payload: []const u8,
+    out: []u8,
+) []const u8 {
+    var hdr_len: usize = 6;
+    out[0] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, @backingInt(opcode));
+    if (payload.len < 126) {
+        out[1] = 0x80 | @as(u8, @intCast(payload.len));
+        @memcpy(out[2..6], &mask);
+    } else {
+        hdr_len = 8;
+        out[1] = 0x80 | 126;
+        std.mem.writeInt(u16, out[2..4], @intCast(payload.len), .big);
+        @memcpy(out[4..8], &mask);
+    }
+    @memcpy(out[hdr_len .. hdr_len + payload.len], payload);
+    realtime.applyMask(out[hdr_len .. hdr_len + payload.len], mask);
+    return out[0 .. hdr_len + payload.len];
+}
+
+test "HttpPump reassembles fragmented WebSocket text and binary messages across continuation frames and interleaved pings" {
+    const Pump = HttpPump(4, 2);
+    var pump = try Pump.init(std.testing.io, .{});
+    defer pump.deinit();
+
+    const cid = try pump.openConn(10);
+    try std.testing.expect(pump.pollEvent().? == .connected);
+
+    _ = try pump.feedRaw(
+        cid,
+        "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        20,
+    );
+    const req_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(req_ev == .http_request);
+    try pump.upgradeWebSocket(cid, "dGhlIHNhbXBsZSBub25jZQ==");
+
+    var wire_out: [1024]u8 = undefined;
+    const hs_len = pump.drainRaw(cid, &wire_out);
+    try std.testing.expect(std.mem.indexOf(u8, wire_out[0..hs_len], "101 Switching Protocols") != null);
+
+    // 1. Two-fragment text message ("hello " + "world") with an interleaved ping ("hb").
+    const mask = [4]u8{ 0x37, 0xFA, 0x21, 0x3D };
+    var f1_buf: [64]u8 = undefined;
+    var ping_buf: [64]u8 = undefined;
+    var f2_buf: [64]u8 = undefined;
+    const f1 = encodeMaskedClientFrameForTest(.text, false, mask, "hello ", &f1_buf);
+    const ping = encodeMaskedClientFrameForTest(.ping, true, mask, "hb", &ping_buf);
+    const f2 = encodeMaskedClientFrameForTest(.continuation, true, mask, "world", &f2_buf);
+
+    _ = try pump.feedRaw(cid, f1, 30);
+    // Initial fragment must not emit a prematurely truncated .ws_frame event.
+    try std.testing.expect(pump.pollEvent() == null);
+
+    _ = try pump.feedRaw(cid, ping, 35);
+    try std.testing.expect(pump.pollEvent() == null);
+    const pong_n = pump.drainRaw(cid, &wire_out);
+    const pong_hdr = try realtime.parseFrameHeader(wire_out[0..pong_n], false);
+    try std.testing.expect(pong_hdr.fin);
+    try std.testing.expectEqual(realtime.WsOpcode.pong, pong_hdr.opcode);
+    try std.testing.expectEqualStrings("hb", wire_out[pong_hdr.header_len..pong_n]);
+
+    _ = try pump.feedRaw(cid, f2, 40);
+    const ws_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ws_ev == .ws_frame);
+    try std.testing.expect(ws_ev.ws_frame.fin);
+    try std.testing.expectEqual(realtime.WsOpcode.text, ws_ev.ws_frame.opcode);
+    try std.testing.expectEqualStrings("hello world", ws_ev.ws_frame.slice());
+
+    // Echoing the reassembled message returns the full "hello world" payload.
+    try pump.sendWsFrame(ws_ev.ws_frame.conn_id, ws_ev.ws_frame.opcode, ws_ev.ws_frame.slice());
+    const echo_n = pump.drainRaw(cid, &wire_out);
+    const echo_hdr = try realtime.parseFrameHeader(wire_out[0..echo_n], false);
+    try std.testing.expect(echo_hdr.fin);
+    try std.testing.expectEqual(realtime.WsOpcode.text, echo_hdr.opcode);
+    try std.testing.expectEqualStrings("hello world", wire_out[echo_hdr.header_len..echo_n]);
+
+    // 2. Three-fragment binary message paused by a full 2-slot event ring on the final fragment
+    // must not double-unmask when resumed after polling.
+    var u1_buf: [64]u8 = undefined;
+    var u2_buf: [64]u8 = undefined;
+    var b1_buf: [64]u8 = undefined;
+    var b2_buf: [64]u8 = undefined;
+    var b3_buf: [64]u8 = undefined;
+    const fill1 = encodeMaskedClientFrameForTest(.text, true, mask, "fill-1", &u1_buf);
+    const fill2 = encodeMaskedClientFrameForTest(.text, true, mask, "fill-2", &u2_buf);
+    const bin1 = encodeMaskedClientFrameForTest(.binary, false, mask, &[_]u8{ 0x01, 0x02 }, &b1_buf);
+    const bin2 = encodeMaskedClientFrameForTest(.continuation, false, mask, &[_]u8{}, &b2_buf);
+    const bin3 = encodeMaskedClientFrameForTest(.continuation, true, mask, &[_]u8{ 0x03, 0x04 }, &b3_buf);
+
+    _ = try pump.feedRaw(cid, fill1, 50);
+    _ = try pump.feedRaw(cid, fill2, 51);
+    try std.testing.expectEqual(@as(u32, 2), pump.ev_count);
+    _ = try pump.feedRaw(cid, bin1, 52);
+    _ = try pump.feedRaw(cid, bin2, 53);
+    _ = try pump.feedRaw(cid, bin3, 54);
+
+    try std.testing.expectEqualStrings("fill-1", pump.pollEvent().?.ws_frame.slice());
+    try std.testing.expectEqualStrings("fill-2", pump.pollEvent().?.ws_frame.slice());
+    const bin_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(bin_ev == .ws_frame);
+    try std.testing.expectEqual(realtime.WsOpcode.binary, bin_ev.ws_frame.opcode);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x01, 0x02, 0x03, 0x04 }, bin_ev.ws_frame.slice());
+
+    // 3. sendWsFrameFin supports explicit non-final outbound fragments and rejects fragmented control frames.
+    try std.testing.expectError(error.FragmentedControlFrame, pump.sendWsFrameFin(cid, .ping, false, "x"));
+    try pump.sendWsFrameFin(cid, .text, false, "part1-");
+    try pump.sendWsFrameFin(cid, .continuation, true, "part2");
+    const frag_out_n = pump.drainRaw(cid, &wire_out);
+    const out_h1 = try realtime.parseFrameHeader(wire_out[0..frag_out_n], false);
+    try std.testing.expect(!out_h1.fin);
+    try std.testing.expectEqual(realtime.WsOpcode.text, out_h1.opcode);
+    const out1_end = @as(usize, out_h1.header_len) + @as(usize, @intCast(out_h1.payload_len));
+    try std.testing.expectEqualStrings("part1-", wire_out[out_h1.header_len..out1_end]);
+    const out_h2 = try realtime.parseFrameHeader(wire_out[out1_end..frag_out_n], false);
+    try std.testing.expect(out_h2.fin);
+    try std.testing.expectEqual(realtime.WsOpcode.continuation, out_h2.opcode);
+    try std.testing.expectEqualStrings("part2", wire_out[out1_end + out_h2.header_len .. frag_out_n]);
+}
+
+test "HttpPump rejects orphan continuation frames, interleaved data opcodes, and oversized fragmented WebSocket payloads" {
+    const Pump = HttpPump(4, 8);
+    var pump = try Pump.init(std.testing.io, .{});
+    defer pump.deinit();
+    const mask = [4]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
+
+    // 1. Orphan continuation frame with no active fragmented message closes with .ws_closed.
+    const conn1 = try pump.openConn(10);
+    _ = pump.pollEvent();
+    pump.slots[0].mode = .websocket;
+    var f_buf: [64]u8 = undefined;
+    const orphan_cont = encodeMaskedClientFrameForTest(.continuation, true, mask, "bad", &f_buf);
+    _ = try pump.feedRaw(conn1, orphan_cont, 20);
+    const ev1 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ev1 == .closed);
+    try std.testing.expectEqual(CloseReason.ws_closed, ev1.closed.reason);
+
+    // 2. Starting a new .text frame before finishing an open fragmented message closes with .ws_closed.
+    const conn2 = try pump.openConn(30);
+    _ = pump.pollEvent();
+    pump.slots[0].mode = .websocket;
+    const start_frag = encodeMaskedClientFrameForTest(.text, false, mask, "first", &f_buf);
+    _ = try pump.feedRaw(conn2, start_frag, 40);
+    const bad_second = encodeMaskedClientFrameForTest(.text, true, mask, "second", &f_buf);
+    _ = try pump.feedRaw(conn2, bad_second, 45);
+    const ev2 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ev2 == .closed);
+    try std.testing.expectEqual(CloseReason.ws_closed, ev2.closed.reason);
+
+    // 3. Two legal fragments whose combined length exceeds ws_payload_bytes_max (4096) close with .payload_too_large.
+    const conn3 = try pump.openConn(50);
+    _ = pump.pollEvent();
+    pump.slots[0].mode = .websocket;
+    const chunk_a: [3000]u8 = @splat('a');
+    const chunk_b: [1097]u8 = @splat('b');
+    var big_a: [3016]u8 = undefined;
+    var big_b: [1116]u8 = undefined;
+    const fa = encodeMaskedClientFrameForTest(.binary, false, mask, &chunk_a, &big_a);
+    const fb = encodeMaskedClientFrameForTest(.continuation, true, mask, &chunk_b, &big_b);
+    _ = try pump.feedRaw(conn3, fa, 60);
+    _ = try pump.feedRaw(conn3, fb, 65);
+    const ev3 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ev3 == .closed);
+    try std.testing.expectEqual(CloseReason.payload_too_large, ev3.closed.reason);
 }
