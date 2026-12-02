@@ -126,7 +126,7 @@ pub const Connection = struct {
         self.stream_writer = self.stream.writer(io, &self.ciphertext_out);
 
         var entropy: [TlsClient.Options.entropy_len]u8 = undefined;
-        io.random(&entropy);
+        try io.randomSecure(&entropy);
         defer std.crypto.secureZero(u8, &entropy);
         // Nothing else uses the bundle during the handshake.
         var ca_lock: Io.RwLock = .init;

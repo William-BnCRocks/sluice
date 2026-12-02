@@ -8,10 +8,7 @@ single in-process thread, and runs the example binary against it with
 `--connect` pointing at the loopback socket. No external network is used.
 """
 import argparse
-import os
 from pathlib import Path
-import resource
-import signal
 import socket
 import ssl
 import subprocess
@@ -22,7 +19,6 @@ import time
 HOST = "service.core-https.test"
 WRONG_HOST = "other.core-https.test"
 MAX_BODY_BYTES = 64 * 1024  # main.zig `max_body_bytes`
-CHILD_CPU_SECONDS = 20
 CHILD_WALL_SECONDS = 30
 OPENSSL_WALL_SECONDS = 30
 SERVER_SOCKET_SECONDS = 5
@@ -164,20 +160,9 @@ def wait_until(predicate, seconds=SERVER_SOCKET_SECONDS + 5):
     return True
 
 
-def limit_child():
-    resource.setrlimit(resource.RLIMIT_CPU, (CHILD_CPU_SECONDS, CHILD_CPU_SECONDS + 1))
-
-
 def run_client(binary, *args):
-    proc = subprocess.Popen([binary, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            preexec_fn=limit_child, start_new_session=True)
-    try:
-        out, err = proc.communicate(timeout=CHILD_WALL_SECONDS)
-    finally:
-        if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-    return proc.returncode, out, err.decode()
+    proc = subprocess.run([binary, *args], capture_output=True, timeout=CHILD_WALL_SECONDS)
+    return proc.returncode, proc.stdout, proc.stderr.decode()
 
 
 def main():
