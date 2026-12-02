@@ -1548,6 +1548,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         fn respondHttp1WithStatus(self: *Self, conn_id: ConnId, resp: *const http_server.Response) !u16 {
+            const status = resp.status;
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
             if (!slot.handshake_done) return error.HandshakeIncomplete;
@@ -1623,7 +1624,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 self.drainFilterIntoTx(slot);
                 self.flushPendingEvents();
             }
-            return resp.status;
+            return status;
         }
 
         /// Transfers ownership on success and releases the buffer after the final write or disconnect.
@@ -1781,8 +1782,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         /// Returns the HTTP status handed to the transport, including an HTTP/1 formatting fallback.
         pub fn respondStreamWithStatus(self: *Self, conn_id: ConnId, stream_id: i32, resp: *const http_server.Response) !u16 {
             if (stream_id <= 0) return self.respondHttp1WithStatus(conn_id, resp);
+            const status = resp.status;
             try self.submitH2Response(conn_id, stream_id, resp, true);
-            return resp.status;
+            return status;
         }
 
         fn submitH2Response(
@@ -2841,7 +2843,17 @@ test "HTTP/1 response handoff reports its formatted status and releases the repl
     try std.testing.expectEqual(@as(usize, 1), releases);
 
     const next = try pump.openConn(1);
-    try std.testing.expectEqual(@as(u16, 201), try pump.respondStreamWithStatus(next, 0, &.{ .status = 201 }));
+    var created = http_server.Response{ .status = 201 };
+    created.body = .{ .stream = .{ .ctx = &created.status, .nextFn = struct {
+        fn end(ctx: *anyopaque, _: []u8) anyerror!?u32 {
+            const next_status: *u16 = @ptrCast(@alignCast(ctx));
+            next_status.* = 204;
+            return null;
+        }
+    }.end } };
+    try std.testing.expectEqual(@as(u16, 201), try pump.respondStreamWithStatus(next, 0, &created));
+    try std.testing.expectEqual(@as(u16, 204), created.status);
+    try std.testing.expect(std.mem.startsWith(u8, wire[0..pump.drainRaw(next, &wire)], "HTTP/1.1 201 "));
 }
 
 test "HttpPump (StreamPump(PassThroughFilter)) serves HTTP/1.1, chunked requests, PROXY v2, ws:// echo, and SSE with zero C deps" {
