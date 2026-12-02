@@ -119,7 +119,13 @@ fn waitForSend(io: std.Io, socket: windows.HANDLE, send_event: windows.HANDLE, d
         if (try isSignaled(send_event)) return;
         if (iosb.u.Status != .SUCCESS) return error.SocketIoFailed;
         if (iosb.Information == 0) return error.Incomplete;
-        try probe.check();
+        probe.check() catch |err| {
+            // An interim head can wake the peek before the peer drains the final
+            // send. If a success arrives during the probe, report the completed
+            // byte count first. The HTTP reader retains the final head.
+            if (err == error.IncompleteUpload and try isSignaled(send_event)) return;
+            return err;
+        };
         try io.checkCancel();
         if (deadline_ns) |dl| if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ReadTimeout;
     }
@@ -309,4 +315,36 @@ test "a Windows peer can reject a pending upload without draining its receive bu
         };
     }
     return error.ExpectedEarlyResponse;
+}
+
+test "Windows accounts for a send completed while inspecting an interim response" {
+    if (comptime @import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+
+    const event = try createEvent();
+    defer _ = nt.NtClose(event);
+    const Probe = struct {
+        event: windows.HANDLE,
+        checked: bool = false,
+
+        fn check(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.checked = true;
+            // Model the kernel completing the send just as the final head is parsed.
+            if (nt.NtSetEvent(self.event, null) != .SUCCESS) return error.SocketIoFailed;
+            return error.IncompleteUpload;
+        }
+    };
+    var probe: Probe = .{ .event = event };
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    try std.testing.expectEqual(1, try write(io, peer.socket.handle, "H", deadline));
+    try waitForSend(io, stream.socket.handle, event, deadline, .{ .ctx = &probe, .checkFn = Probe.check });
+    try std.testing.expect(probe.checked);
 }
