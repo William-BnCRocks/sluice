@@ -2,6 +2,7 @@
 import asyncio
 import json
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -25,10 +26,12 @@ class Client(QuicConnectionProtocol):
         self.finished = asyncio.get_running_loop().create_future()
         self.body = bytearray()
         self.status = None
+        self.response_headers = []
 
     def quic_event_received(self, event):
         for received in self.http.handle_event(event):
             if isinstance(received, HeadersReceived):
+                self.response_headers.extend(received.headers)
                 self.status = int(dict(received.headers)[b":status"])
             elif isinstance(received, DataReceived):
                 self.body.extend(received.data)
@@ -36,18 +39,36 @@ class Client(QuicConnectionProtocol):
                 self.finished.set_result((self.status, bytes(self.body)))
 
 
-async def get(config, port, path, duplicate_parent=False, authorized=True):
+async def get(config, port, path, duplicate_parent=False, authorized=True, origin=None):
+    status, body, _ = await request(config, port, path, duplicate_parent=duplicate_parent,
+                                    authorized=authorized, origin=origin)
+    return status, body
+
+
+async def request(config, port, path, method=b"GET", duplicate_parent=False, authorized=True, origin=None,
+                  fields=()):
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as client:
         stream = client._quic.get_next_available_stream_id()
         client.http.send_headers(stream, [
-            (b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"),
+            (b":method", method), (b":scheme", b"https"), (b":authority", b"localhost"),
             (b":path", path.encode()),
+            *([(b"origin", origin)] if origin is not None else []),
+            *fields,
             *([(b"authorization", b"Bearer fixture-token")] if authorized else []),
             *([(b"traceparent", b"invalid")] if duplicate_parent else []),
             (b"traceparent", f"00-{TRACE}-{PARENT}-01".encode()),
         ], end_stream=True)
         client.transmit()
-        return await asyncio.wait_for(client.finished, 8)
+        status, body = await asyncio.wait_for(client.finished, 8)
+        if origin is not None:
+            assert [value for name, value in client.response_headers
+                    if name == b"access-control-allow-origin"] == [origin], client.response_headers
+        return status, body, client.response_headers
+
+
+def origin_limit(binary):
+    help_text = subprocess.run([binary, "--help"], capture_output=True, timeout=10).stderr.decode()
+    return int(re.search(r"--cors-origin .* at most (\d+) bytes", help_text).group(1))
 
 
 def run(binary, directory, count):
@@ -59,8 +80,9 @@ def run(binary, directory, count):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+    origin = "https://app.example" if count == 1 else "https://" + "a" * (origin_limit(binary) - len("https://"))
     proc = subprocess.Popen([binary, "--port", str(port), "--mtls-dir", str(chain), "--routes-file", str(table),
-                             "--admin-token", "fixture-token", "--h3-max", "11"])
+                             "--admin-token", "fixture-token", "--cors-origin", origin, "--h3-max", "13"])
     try:
         for _ in range(300):
             if proc.poll() is not None:
@@ -100,6 +122,19 @@ def run(binary, directory, count):
         spans = json.loads(data)["resourceSpans"][0]["scopeSpans"][0]["spans"]
         assert sum(s["traceId"] == TRACE and s.get("parentSpanId") == PARENT for s in spans) == 8
         assert any(s["traceId"] != TRACE and not s.get("parentSpanId") for s in spans)
+        assert asyncio.run(get(cfg, port, "/healthz", origin=origin.encode()))[0] == 200
+        status, data, fields = asyncio.run(request(cfg, port, "/admin/spans", b"OPTIONS", authorized=False,
+                                                   origin=origin.encode(), fields=[
+                                                       (b"access-control-request-method", b"GET"),
+                                                       (b"access-control-request-headers", b"authorization"),
+                                                       (b"referer", origin.encode() + b"/"),
+                                                       (b"sec-fetch-mode", b"cors"),
+                                                       (b"sec-fetch-site", b"same-site")]))
+        assert (status, data) == (204, b""), (status, fields)
+        assert sorted((name, value) for name, value in fields if name.startswith(b"access-control-")) == [
+            (b"access-control-allow-headers", b"Authorization"),
+            (b"access-control-allow-methods", b"GET, POST, OPTIONS"),
+            (b"access-control-allow-origin", origin.encode())], fields
         cfg.max_stream_data = 8
         status, data = asyncio.run(get(cfg, port, "/admin/spans", authorized=False))
         assert (status, data) == (401, b"")

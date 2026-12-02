@@ -6,6 +6,7 @@ from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import socket
 import ssl
 import subprocess
@@ -15,6 +16,7 @@ import time
 
 
 PAYLOAD = b"static data\n" * 1024
+CORS_FIELDS = {"access-control-allow-origin", "access-control-allow-methods", "access-control-allow-headers"}
 
 
 def stop(proc):
@@ -53,6 +55,53 @@ def service(binary, directory, origin):
         stop(proc)
 
 
+def startup_failure(binary, *args):
+    completed = subprocess.run([binary, "--port", "0", *args], capture_output=True, timeout=10)
+    assert completed.returncode != 0, completed
+    return completed.stderr.decode()
+
+
+def origin_limit(binary):
+    help_text = subprocess.run([binary, "--help"], capture_output=True, timeout=10).stderr.decode()
+    return int(re.search(r"--cors-origin .* at most (\d+) bytes", help_text).group(1))
+
+
+def check_startup(binary, limit):
+    """Startup checks need no listener, so they also run on builds without TLS."""
+    longest = "https://" + "a" * (limit - len("https://"))
+    completed = subprocess.run([binary, "--cors-origin", longest, "--help"], capture_output=True, timeout=10)
+    assert completed.returncode == 0, completed
+    message = startup_failure(binary, "--cors-origin", longest + "a")
+    assert f"--cors-origin is {limit + 1} bytes; the limit is {limit}" in message, message
+    assert "CorsOriginTooLong" in message, message
+    assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin")
+    assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin", "--h3-once")
+    assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin", "-h")
+    assert "InvalidCorsOrigin" in startup_failure(binary, "--cors-origin", "https://app.example extra")
+
+
+def browser_preflight(origin):
+    """Fields a current desktop browser sends on a same-site credentialed preflight."""
+    return (
+        "Accept: */*",
+        "Accept-Encoding: gzip, deflate, br, zstd",
+        "Accept-Language: en-US,en;q=0.9",
+        "Access-Control-Request-Headers: authorization",
+        "Access-Control-Request-Method: POST",
+        "Origin: " + origin,
+        "Priority: u=1, i",
+        "Referer: " + origin + "/",
+        'Sec-CH-UA: "Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
+        "Sec-CH-UA-Mobile: ?0",
+        'Sec-CH-UA-Platform: "Windows"',
+        "Sec-Fetch-Dest: empty",
+        "Sec-Fetch-Mode: cors",
+        "Sec-Fetch-Site: same-site",
+        "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    )
+
+
 def wire(port, version, directory, path="/static/file", method="GET", headers=()):
     dump = directory / "headers"
     body = directory / "body"
@@ -73,14 +122,15 @@ def check_headers(fields, allowed, vary):
     assert tokens.count("origin") == int(vary), fields
 
 
-def check_wire(binary, directory):
+def check_wire(binary, directory, http1_only):
+    versions = ("1.1",) if http1_only else ("1.1", "2")
     allowed = "https://app.example"
     origin = "Origin: " + allowed
     limit_data = bytes(range(256)) * 256
     (directory / "at-limit").write_bytes(limit_data)
     (directory / "over-limit").write_bytes(limit_data + b"x")
     with service(binary, directory, allowed) as port:
-        for version in ("1.1", "2"):
+        for version in versions:
             def get(**kwargs):
                 return wire(port, version, directory, **kwargs)
 
@@ -125,21 +175,50 @@ def check_wire(binary, directory):
                 series = f'sluice_route_request_duration_seconds_count{{route="{label}",host="",upstream=""}}'
                 assert f"{series} {passes * count}\n".encode() in metrics
 
-    long_origin = "a" * 2048 + "://app.example"
     small = b"static" * 1024
     (directory / "small").write_bytes(small)
-    with service(binary, directory, long_origin) as port:
-        status, fields, data = wire(port, "1.1", directory, "/static/small",
-                                    headers=("Origin: " + long_origin,))
-        assert (status, data) == (200, small)
-        assert fields.get("Transfer-Encoding", "").lower() == "chunked"
-        check_headers(fields, long_origin, True)
+    if http1_only:
+        long_origin = "a" * 2048 + "://app.example"
+        with service(binary, directory, long_origin) as port:
+            status, fields, data = wire(port, "1.1", directory, "/static/small",
+                                        headers=("Origin: " + long_origin,))
+            assert (status, data) == (200, small)
+            assert fields.get("Transfer-Encoding", "").lower() == "chunked"
+            check_headers(fields, long_origin, True)
+
+    limit = origin_limit(binary)
+    assert limit == (7680 if http1_only else 384), limit
+    longest = "https://" + "a" * (limit - len("https://"))
+    with service(binary, directory, longest) as port:
+        origin_header = "Origin: " + longest
+        for version in versions:
+            status, fields, data = wire(port, version, directory, "/static/small", headers=(origin_header,))
+            assert (status, data) == (200, small)
+            if http1_only:
+                assert fields.get("Transfer-Encoding", "").lower() == "chunked"
+            check_headers(fields, longest, True)
+            status, fields, _ = wire(port, version, directory, "/static/small", "OPTIONS",
+                                     (origin_header, "Access-Control-Request-Method: GET"))
+            assert status == 204
+            check_headers(fields, longest, True)
+            assert fields["Access-Control-Allow-Methods"] == "GET, POST, OPTIONS", fields
+            status, fields, data = wire(port, version, directory, "/static/small", "OPTIONS",
+                                        browser_preflight(longest))
+            assert (status, data) == (204, b""), (status, fields)
+            check_headers(fields, longest, True)
+            assert {name.lower() for name in fields if name.lower().startswith("access-control-")} == CORS_FIELDS
+            assert fields.get_all("Access-Control-Allow-Methods") == ["GET, POST, OPTIONS"], fields
+            assert fields.get_all("Access-Control-Allow-Headers") == ["Authorization"], fields
+            status, fields, data = wire(port, version, directory, "/api/jobs/42", headers=(origin_header,))
+            assert (status, data) == (200, b"42")
+            assert fields.get_all("Access-Control-Allow-Origin") == [longest], fields
+    check_startup(binary, limit)
 
     for root, policy, expected, expected_origin in [(None, allowed, 404, allowed),
                                                     (directory, None, 200, None),
                                                     (directory, "*", 200, "*")]:
         with service(binary, root, policy) as port:
-            for version in ("1.1", "2"):
+            for version in versions:
                 status, fields, _ = wire(port, version, directory, headers=(origin,))
                 assert status == expected
                 check_headers(fields, expected_origin, policy is not None)
@@ -264,12 +343,20 @@ def browser_cache(binary, chrome, directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--http1-only", action="store_true", help="test a TLS build without HTTP/2")
+    parser.add_argument("--startup-only", action="store_true",
+                        help="only check --cors-origin parsing and limits; needs no TLS or network")
     parser.add_argument("--browser", help="also test cache order and revalidation in headless Chrome")
     args = parser.parse_args()
+    if args.startup_only:
+        binary = str(args.binary.resolve())
+        check_startup(binary, origin_limit(binary))
+        print("CORS origin startup checks passed.")
+        raise SystemExit
     with TemporaryDirectory() as tmp:
         directory = Path(tmp)
         (directory / "file").write_bytes(PAYLOAD)
-        check_wire(str(args.binary.resolve()), directory)
+        check_wire(str(args.binary.resolve()), directory, args.http1_only)
         if args.browser:
             browser_cache(str(args.binary.resolve()), args.browser, directory)
     print("Static CORS checks passed.")
