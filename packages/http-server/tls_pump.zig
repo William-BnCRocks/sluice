@@ -1308,7 +1308,7 @@ test "TlsPump keeps reading HTTP/2 WINDOW_UPDATE while all 8 stream slots are di
     if (!build_options.enable_tls or !build_options.enable_h2) return;
     const io = std.testing.io;
 
-    const body_size: usize = 12 * 1024;
+    const body_size: usize = 70 * 1024;
     const large_payload: [body_size]u8 = @splat('Z');
 
     const LargeH2App = http_server.Server(.{
@@ -1385,9 +1385,10 @@ test "TlsPump keeps reading HTTP/2 WINDOW_UPDATE while all 8 stream slots are di
     var chunk_buf: [1024]u8 = undefined;
     var ssl_rx: [4096]u8 = undefined;
 
-    // 8 concurrent 12 KiB responses = 96 KiB > 65,535-byte default H2 connection window;
-    // requires reading client WINDOW_UPDATE frames while all 8 streams are dispatched.
-    for (0..300) |_| {
+    // Each of the 8 concurrent 70 KiB responses exceeds the 65,535-byte default H2 stream and
+    // connection window (560 KiB total), so no single stream can finish before the server reads
+    // client WINDOW_UPDATE frames while all 8 stream slots remain dispatched.
+    for (0..1500) |_| {
         if (!h2_started) {
             if (c.SSL_do_handshake(cli_ssl) == 1) {
                 try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(cli_sess, c.NGHTTP2_FLAG_NONE, null, 0));

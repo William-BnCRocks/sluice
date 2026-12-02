@@ -2060,6 +2060,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     },
                 }
             }
+            if (reads == 16 or slot.req_len == slot.req_buf.len) {
+                slot.backpressure_paused = true;
+            }
 
             var frames: u32 = 0;
             while (frames < 16 and slot.req_len >= 2) : (frames += 1) {
@@ -2122,6 +2125,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     std.mem.copyForwards(u8, slot.req_buf[0..rem], slot.req_buf[total_len..slot.req_len]);
                 }
                 slot.req_len = rem;
+            }
+            if (frames == 16 and slot.req_len >= 2) {
+                slot.backpressure_paused = true;
             }
         }
 
@@ -2530,7 +2536,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                                 .payload_too_large,
                             );
                             return;
-                        }
+                        };
                         if (dec.isDone()) {
                             if (res.consumed != encoded_body.len) {
                                 self.sendImmediateError(
@@ -3796,4 +3802,35 @@ test "StreamPump pollEvent does not invoke readPlain on idle non-paused slots" {
     for (&pump.slots) |*slot| {
         try std.testing.expectEqual(@as(u32, 0), slot.filter.read_calls);
     }
+}
+
+test "HttpPump drains more than 16 batched WebSocket frames from a single burst without stalling" {
+    const Pump = HttpPump(4, 32);
+    var pump = try Pump.init(std.testing.io, .{});
+    defer pump.deinit();
+
+    const cid = try pump.openConn(0);
+    try std.testing.expect(pump.pollEvent().? == .connected);
+
+    pump.slots[0].mode = .websocket;
+
+    // 20 masked 1-byte text frames (7 bytes each = 140 bytes total) delivered in one burst.
+    const mask = [4]u8{ 0x12, 0x34, 0x56, 0x78 };
+    var burst: [20 * 7]u8 = undefined;
+    for (0..20) |i| {
+        const ch: u8 = @intCast('A' + i);
+        const frame = [7]u8{ 0x81, 0x81, mask[0], mask[1], mask[2], mask[3], ch ^ mask[0] };
+        @memcpy(burst[i * 7 .. (i + 1) * 7], &frame);
+    }
+    _ = try pump.feedCiphertext(cid, &burst, 200);
+
+    for (0..20) |i| {
+        const ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ev == .ws_frame);
+        const expected = [1]u8{@intCast('A' + i)};
+        try std.testing.expectEqualStrings(&expected, ev.ws_frame.slice());
+    }
+    try std.testing.expect(pump.pollEvent() == null);
+    try std.testing.expectEqual(@as(u32, 0), pump.slots[0].req_len);
+    try std.testing.expect(!pump.slots[0].backpressure_paused);
 }
