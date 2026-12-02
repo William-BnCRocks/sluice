@@ -56,6 +56,9 @@ jobs:
       - name: Verify managed route preview, publication, and control access
         run: python3 tests/managed_routes.py zig-out/bin/sluice-server --http2 --http3
 
+      - name: Verify static CORS over HTTP/1.1, HTTP/2 and the browser cache
+        run: python3 tests/static_cors.py zig-out/bin/sluice-server --browser google-chrome
+
       - name: Verify queued proxy scheduling and HTTP/3 route metrics
         run: |
           python3 -m venv "$RUNNER_TEMP/route-tests"
