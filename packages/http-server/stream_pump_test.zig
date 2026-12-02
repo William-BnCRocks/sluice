@@ -1542,3 +1542,56 @@ test "WebSocket outbound sendWsFrameFin rejects reserved opcodes and invalid fra
     try pump.sendWsFrameFin(c1, .text, true, "next");
     try std.testing.expectEqual(@as(u32, 2), pump.broadcastWs(.text, "all", null));
 }
+
+test "WebSocket sendWsFrameFin rejects frames after Close and marks outbound Close as closing" {
+    var pump = try HttpPump(2, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+
+    const req = "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+    // Case 1: Client sends a text frame followed immediately by a Close frame in one read.
+    // The pump queues the ws_frame event AND queues its Close reply with close_after_flush = true.
+    // A subsequent direct sendWsFrame (e.g. from an echo loop) must fail with error.ConnectionClosing
+    // and must not append a data frame after the Close frame.
+    const c1 = try pump.openConn(0);
+    _ = try pump.feedRaw(c1, req, 0);
+    while (pump.pollEvent()) |_| {}
+    try pump.upgradeWebSocket(c1, "dGhlIHNhbXBsZSBub25jZQ==");
+    var sink: [512]u8 = undefined;
+    _ = pump.drainRaw(c1, &sink);
+
+    var combined: [64]u8 = undefined;
+    var combined_len: usize = 0;
+    const text_f = encodeMaskedClientFrameForTest(.text, true, .{ 1, 2, 3, 4 }, "hi", combined[combined_len..]);
+    combined_len += text_f.len;
+    const close_f = encodeMaskedClientFrameForTest(.close, true, .{ 5, 6, 7, 8 }, &.{ 0x03, 0xe8 }, combined[combined_len..]);
+    combined_len += close_f.len;
+
+    _ = try pump.feedRaw(c1, combined[0..combined_len], 1);
+    const ev = pump.pollEvent() orelse return error.ExpectedEvent;
+    try std.testing.expect(ev == .ws_frame);
+    try std.testing.expectEqualSlices(u8, "hi", ev.ws_frame.slice());
+    try std.testing.expectError(error.ConnectionClosing, pump.sendWsFrame(c1, .text, "hi"));
+
+    const tx_n = pump.drainRaw(c1, &sink);
+    const parsed_close = try realtime.parseFrameHeader(sink[0..tx_n], false);
+    try std.testing.expectEqual(realtime.WsOpcode.close, parsed_close.opcode);
+    try std.testing.expectEqual(tx_n, parsed_close.header_len + @as(usize, @intCast(parsed_close.payload_len)));
+
+    // Case 2: Server initiates Close via sendWsFrameFin -> marks slot closing and rejects further sends.
+    const c2 = try pump.openConn(0);
+    _ = try pump.feedRaw(c2, req, 0);
+    while (pump.pollEvent()) |_| {}
+    try pump.upgradeWebSocket(c2, "dGhlIHNhbXBsZSBub25jZQ==");
+    _ = pump.drainRaw(c2, &sink);
+
+    try pump.sendWsFrameFin(c2, .close, true, &.{ 0x03, 0xe8 });
+    try std.testing.expectError(error.ConnectionClosing, pump.sendWsFrame(c2, .text, "after-close"));
+    try std.testing.expectError(error.ConnectionClosing, pump.sendWsFrame(c2, .ping, "p"));
+    try std.testing.expectEqual(@as(u32, 0), pump.broadcastWs(.text, "all", null));
+
+    const c2_tx_n = pump.drainRaw(c2, &sink);
+    const parsed_c2_close = try realtime.parseFrameHeader(sink[0..c2_tx_n], false);
+    try std.testing.expectEqual(realtime.WsOpcode.close, parsed_c2_close.opcode);
+    try std.testing.expectEqual(c2_tx_n, parsed_c2_close.header_len + @as(usize, @intCast(parsed_c2_close.payload_len)));
+}
