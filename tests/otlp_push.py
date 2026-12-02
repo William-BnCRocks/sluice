@@ -5,11 +5,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import ssl
 import subprocess
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 import time
 
 
@@ -232,19 +233,124 @@ def h3_get(port, path, traceparent):
     return asyncio.run(request())
 
 
-def resolver_helpers(binary):
-    """PIDs of resolver helpers started from `binary` that still exist."""
+HELPER_ARG = "__otlp-resolve"
+
+
+def processes():
+    """(pid, ppid, state, argv) of every visible process, zombies included.
+
+    Uses /proc on Linux and `ps` elsewhere; None when neither is available.
+    A zombie keeps its parent and its Z state, but /proc shows no argv for it.
+    """
+    if os.path.isdir("/proc/self/task"):
+        found = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                stat = Path(f"/proc/{entry}/stat").read_text()
+                argv = Path(f"/proc/{entry}/cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            fields = stat[stat.rindex(")") + 2:].split()
+            found.append((int(entry), int(fields[1]), fields[0], [a.decode(errors="replace") for a in argv if a]))
+        return found
+    ps = shutil.which("ps")
+    if ps is None:
+        return None
+    out = subprocess.run([ps, "-A", "-o", "pid=,ppid=,stat=,command="], capture_output=True, text=True, check=True).stdout
     found = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) >= 3:
+            found.append((int(parts[0]), int(parts[1]), parts[2][0], parts[3].split() if len(parts) > 3 else []))
+    return found
+
+
+def children(pid):
+    """(pid, state, argv) of the live children of `pid`, including unreaped ones."""
+    listed = processes()
+    return None if listed is None else [(p, state, argv) for p, ppid, state, argv in listed if ppid == pid]
+
+
+def is_helper(argv):
+    return len(argv) > 1 and argv[1] == HELPER_ARG
+
+
+class HelperWatch:
+    """Records resolver helpers seen running as children of the server.
+
+    Polls the server's direct children in a thread. Helpers live for tens of
+    milliseconds, so this sees most of them but proves nothing by missing one.
+    """
+
+    def __init__(self, server_pid):
+        self.server_pid = server_pid
+        self.seen = set()
+        self.stopped = Event()
+        self.thread = Thread(target=self.poll, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def child_pids(self):
+        tasks = f"/proc/{self.server_pid}/task"
+        if os.path.isdir(tasks):
+            pids = []
+            for tid in os.listdir(tasks):
+                try:
+                    pids.extend(int(p) for p in Path(f"{tasks}/{tid}/children").read_text().split())
+                except OSError:
+                    pass
+            return [(pid, Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0"))
+                    for pid in pids if os.path.exists(f"/proc/{pid}/cmdline")]
+        listed = children(self.server_pid) or []
+        return [(pid, argv) for pid, _, argv in listed]
+
+    def poll(self):
+        while not self.stopped.is_set():
+            try:
+                for pid, argv in self.child_pids():
+                    if is_helper(argv):
+                        self.seen.add(pid)
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.0005)
+
+    def stop(self):
+        self.stopped.set()
+        self.thread.join()
+
+
+def expect_no_children(proc, where):
+    """The live server has no child at all: no running and no unreaped helper."""
+    listed = children(proc.pid)
+    if listed is None:
+        return False
+    deadline = time.monotonic() + 2
+    while listed and time.monotonic() < deadline and all(state != "Z" and is_helper(argv) for _, state, argv in listed):
+        # A lookup may be running right now; it must still end reaped.
+        time.sleep(0.05)
+        listed = children(proc.pid)
+    assert proc.poll() is None, f"server exited before the {where} check"
+    assert not listed, (where, listed)
+    return True
+
+
+def surviving_helpers(binary):
+    """Helpers of `binary` that still run anywhere, e.g. orphaned by the server."""
+    listed = processes() or []
+    found = []
+    for pid, _, state, argv in listed:
+        if not is_helper(argv) or state == "Z":
             continue
         try:
-            argv = Path(f"/proc/{entry}/cmdline").read_bytes().split(b"\0")
-            exe = os.readlink(f"/proc/{entry}/exe")
+            exe = os.readlink(f"/proc/{pid}/exe")
         except OSError:
-            continue
-        if len(argv) > 1 and argv[1] == b"__otlp-resolve" and exe == binary:
-            found.append(int(entry))
+            exe = argv[0]
+        if exe == binary:
+            found.append(pid)
     return found
 
 
@@ -267,6 +373,7 @@ def run(binary, http3):
         args.extend(["--h3-max", "1"])
     proc = subprocess.Popen(args)
     client = Client(port)
+    watch = None
     try:
         for _ in range(150):
             if proc.poll() is not None:
@@ -278,6 +385,7 @@ def run(binary, http3):
                 time.sleep(.05)
         else:
             raise RuntimeError("server did not start")
+        watch = HelperWatch(proc.pid).start()
 
         # Delivery: one traced and one untraced request reach the collector as an OTLP POST.
         before = time.time_ns()
@@ -296,6 +404,8 @@ def run(binary, http3):
         assert (path, content_type) == ("/v1/traces", "application/json")
         assert doc["resourceSpans"][0]["resource"]["attributes"][0]["value"]["stringValue"] == "sluice-server"
         assert all(s["name"] for s in collector.spans())
+        # The name was resolved by a helper that is already reaped, while the server runs.
+        lifecycle = expect_no_children(proc, "first delivery")
 
         # Pull: the operator ring keeps its own copy while push is enabled.
         status, body = client.get("/admin/spans", {"Authorization": "Bearer " + TOKEN})
@@ -374,6 +484,14 @@ def run(binary, http3):
         values, ledger = settled(client, collector, timeout=30)
         assert export_counts(values)["exported"] == ledger["exported"], (export_counts(values), ledger)
 
+        # Each failed connect dropped the cached addresses, so helpers kept running during
+        # the outage. Every one seen running as the server's child is reaped by it.
+        watch.stop()
+        if lifecycle:
+            expect_no_children(proc, "recovery")
+            assert watch.seen, "no resolver helper was seen running as a child of the server"
+            assert not [pid for pid, _, _ in children(proc.pid) if pid in watch.seen]
+
         # Shutdown with a stalled delivery in flight finishes within the exporter budget.
         collector.mode = "stall"
         for _ in range(3):
@@ -387,10 +505,16 @@ def run(binary, http3):
         assert code == 0 and elapsed < 4, (code, elapsed)
         # The connection used the resolved address; Host kept the configured name.
         assert collector.hosts == {f"localhost:{collector.port}"}, collector.hosts
-        assert not resolver_helpers(binary), resolver_helpers(binary)
-        print(f"Verified OTLP push by name through a reaped resolver helper, partial success accounting, pull, stalled and unavailable"
+        # No helper outlived the server. Unreaped helpers were checked while it ran,
+        # since its exit hands any zombie to init, which reaps it.
+        assert not surviving_helpers(binary), surviving_helpers(binary)
+        helpers = (f"{len(watch.seen)} resolver helpers seen running and reaped by the live server"
+                   if lifecycle else "resolver helpers (process lifecycle not checked: no /proc or ps)")
+        print(f"Verified OTLP push by name through {helpers}, partial success accounting, pull, stalled and unavailable"
               f" collectors, recovery and a {elapsed:.2f} s shutdown" + (" including HTTP/3." if http3 else "."))
     finally:
+        if watch is not None:
+            watch.stop()
         client.close()
         stop(proc)
         collector.stop()

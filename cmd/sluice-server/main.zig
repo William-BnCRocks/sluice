@@ -1507,10 +1507,10 @@ test "a stalled collector lookup leaves requests, metrics and pulls responsive a
     const first = h3AppDispatch(&auth, request, &status, &body);
     first.on_handoff.?(&auth, true);
     for (0..500) |_| {
-        if (@atomicLoad(u32, &exporter.resolver.launches, .acquire) != 0) break;
+        if (exporter.resolver.launches.load(.acquire) != 0) break;
         try io.sleep(.fromMilliseconds(10), .awake);
     }
-    try std.testing.expect(@atomicLoad(u32, &exporter.resolver.launches, .acquire) != 0);
+    try std.testing.expect(exporter.resolver.launches.load(.acquire) != 0);
 
     // Local work completes while lookups stall and are killed at each deadline.
     const started = std.Io.Clock.awake.now(io);
@@ -1541,7 +1541,8 @@ test "a stalled collector lookup leaves requests, metrics and pulls responsive a
     worker_live = false;
     exporter.shutdown(io, &worker);
     try std.testing.expect(stopping.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 2_000);
-    try std.testing.expect(telemetry.otlp_resolve.processGone(exporter.resolver.last_pid.?));
+    try std.testing.expect(telemetry.otlp_resolve.helperReleased(exporter.resolver.last_helper.load(.acquire)));
+    try std.testing.expect(!telemetry.otlp_resolve.unreapedChildExists());
     const s = exporter.stats();
     try std.testing.expectEqual(s.accepted, s.dropped_export_failed);
     try std.testing.expectEqual(@as(u64, 23), s.accepted);
@@ -2036,18 +2037,6 @@ fn dispatchPumpRequest(
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
-    {
-        var arg_buf: [1024]u8 = undefined;
-        var arg_fba = std.heap.FixedBufferAllocator.init(&arg_buf);
-        var args = try init.minimal.args.iterateAllocator(arg_fba.allocator());
-        _ = args.next();
-        if (std.mem.eql(u8, args.next() orelse "", otlp_resolve_subcommand)) {
-            const host = args.next() orelse return error.MissingResolverHost;
-            const lifetime_ms = args.next() orelse return error.MissingResolverLifetime;
-            if (args.next() != null) return error.UnexpectedArgument;
-            return telemetry.otlp_resolve.helperMain(io, host, lifetime_ms);
-        }
-    }
     initGlobalDefaults();
 
     var port: u16 = 8443;
@@ -2078,12 +2067,19 @@ pub fn main(init: std.process.Init) !void {
     var otlp_endpoint: ?[]const u8 = null;
     var otlp_timeout_ms: u32 = 2_000;
 
-    var arg_buf: [8192]u8 = undefined;
-    var arg_fba = std.heap.FixedBufferAllocator.init(&arg_buf);
-    var args = try init.minimal.args.iterateAllocator(arg_fba.allocator());
+    // Parsed once. Option values point into the iterator's storage on
+    // Windows, so it lives until main returns, after every consumer.
+    var args = try init.minimal.args.iterateAllocator(init.gpa);
+    defer args.deinit();
     _ = args.next();
     var first_arg = true;
     while (args.next()) |arg| {
+        if (first_arg and std.mem.eql(u8, arg, otlp_resolve_subcommand)) {
+            const host = args.next() orelse return error.MissingResolverHost;
+            const lifetime_ms = args.next() orelse return error.MissingResolverLifetime;
+            if (args.next() != null) return error.UnexpectedArgument;
+            return telemetry.otlp_resolve.helperMain(io, host, lifetime_ms);
+        }
         if (first_arg and std.mem.eql(u8, arg, "routes")) {
             if (!std.mem.eql(u8, args.next() orelse "", "diff")) return error.ExpectedRoutesDiff;
             const old = args.next() orelse return error.MissingOldTable;
@@ -2253,6 +2249,7 @@ pub fn main(init: std.process.Init) !void {
             .attempt_timeout_ms = otlp_timeout_ms,
             .shutdown_timeout_ms = otlp_timeout_ms,
             .resolver_command = &otlp_resolver_command,
+            .resolver_environ = init.minimal.environ,
         });
         otlp_worker = try io.concurrent(SpanExporter.run, .{ exporter, io });
         global_span_exporter = exporter;
