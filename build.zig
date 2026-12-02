@@ -47,10 +47,7 @@ pub fn build(b: *std.Build) void {
     const enable_quic = b.option(bool, "quic", "Compile and link ngtcp2 + nghttp3 for QUIC / HTTP/3") orelse default_quic;
 
     const build_options = b.addOptions();
-    build_options.addOption(bool, "enable_c_cores", enable_c_cores and enable_tls and enable_h2 and enable_quic);
-    build_options.addOption(bool, "enable_tls", enable_tls);
-    build_options.addOption(bool, "enable_h2", enable_h2);
-    build_options.addOption(bool, "enable_quic", enable_quic);
+    addProtocolOptions(build_options, enable_c_cores, enable_tls, enable_h2, enable_quic);
     const build_options_mod = build_options.createModule();
 
     // Opt-in AWS-LC + nghttp2 + ngtcp2 + nghttp3 static libraries (lazy fetched only when enabled).
@@ -113,9 +110,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/tls/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{
-            .{ .name = "core_io", .module = core_io_mod },
-        },
     });
     if (ztls_mod) |zm| tls_mod.addImport("ztls", zm);
 
@@ -124,11 +118,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = enable_tls,
-        .imports = &.{
-            .{ .name = "tls", .module = tls_mod },
-        },
     });
-    pki_mod.addImport("build_options", build_options_mod);
     if (enable_tls and libcrypto != null and libssl != null) {
         const pki_tc = b.addTranslateC(.{
             .root_source_file = b.path("packages/pki/pki_c.h"),
@@ -147,11 +137,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = any_c_proto,
-        .imports = &.{
-            .{ .name = "core_io", .module = core_io_mod },
-        },
     });
-    http_wire_mod.addImport("build_options", build_options_mod);
 
     if (any_c_proto) {
         const tc = b.addTranslateC(.{
@@ -211,14 +197,15 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/client/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{
-            .{ .name = "core_io", .module = core_io_mod },
-            .{ .name = "tls", .module = tls_mod },
-            .{ .name = "pki", .module = pki_mod },
-            .{ .name = "http_wire", .module = http_wire_mod },
-            .{ .name = "build_options", .module = build_options_mod },
-        },
     });
+    const client_modules = ClientModules{
+        .core_io = core_io_mod,
+        .tls = tls_mod,
+        .pki = pki_mod,
+        .http_wire = http_wire_mod,
+        .client = client_mod,
+    };
+    client_modules.addImports(build_options_mod);
 
     const realtime_mod = b.addModule("realtime", .{
         .root_source_file = b.path("packages/realtime/root.zig"),
@@ -450,28 +437,64 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = certificate_policy })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = derive_module })).step);
 
-    const audit_step = b.step("audit", "Run standalone mechanical audit (fmt check, full unit/DST tests, and Windows core-io cross-compile)");
+    const audit_step = b.step("audit", "Check formatting, run package tests, and cross-compile Windows core-io and client tests");
     const fmt_check = b.addFmt(.{
         .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("packages"), b.path("cmd"), b.path("examples") },
         .check = true,
     });
     audit_step.dependOn(&fmt_check.step);
     audit_step.dependOn(test_step);
-    const win_core_io_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("packages/core-io/root.zig"),
-            .target = b.resolveTargetQuery(.{
-                .cpu_arch = .x86_64,
-                .os_tag = .windows,
-            }),
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "build_options", .module = build_options_mod },
-            },
-        }),
-    });
-    audit_step.dependOn(&win_core_io_tests.step);
+    const windows = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows });
+    const win_options = b.addOptions();
+    addProtocolOptions(win_options, false, false, false, false);
+    const win = client_modules.forCoreTarget(b, windows, optimize, win_options.createModule());
+    for ([_]*std.Build.Module{ win.core_io, win.client }) |mod| {
+        const cross_tests = b.addTest(.{ .root_module = mod });
+        _ = cross_tests.getEmittedBin();
+        audit_step.dependOn(&cross_tests.step);
+    }
 }
+
+fn addProtocolOptions(options: *std.Build.Step.Options, c_cores: bool, tls: bool, h2: bool, quic: bool) void {
+    options.addOption(bool, "enable_c_cores", c_cores and tls and h2 and quic);
+    options.addOption(bool, "enable_tls", tls);
+    options.addOption(bool, "enable_h2", h2);
+    options.addOption(bool, "enable_quic", quic);
+}
+
+const ClientModules = struct {
+    core_io: *std.Build.Module,
+    tls: *std.Build.Module,
+    pki: *std.Build.Module,
+    http_wire: *std.Build.Module,
+    client: *std.Build.Module,
+
+    fn addImports(mods: ClientModules, options: *std.Build.Module) void {
+        mods.tls.addImport("core_io", mods.core_io);
+        mods.pki.addImport("tls", mods.tls);
+        mods.pki.addImport("build_options", options);
+        mods.http_wire.addImport("core_io", mods.core_io);
+        mods.http_wire.addImport("build_options", options);
+        mods.client.addImport("core_io", mods.core_io);
+        mods.client.addImport("tls", mods.tls);
+        mods.client.addImport("pki", mods.pki);
+        mods.client.addImport("http_wire", mods.http_wire);
+        mods.client.addImport("build_options", options);
+    }
+
+    fn forCoreTarget(mods: ClientModules, b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, options: *std.Build.Module) ClientModules {
+        var core: ClientModules = undefined;
+        inline for (@typeInfo(ClientModules).@"struct".field_names) |name| {
+            @field(core, name) = b.createModule(.{
+                .root_source_file = @field(mods, name).root_source_file,
+                .target = target,
+                .optimize = optimize,
+            });
+        }
+        core.addImports(options);
+        return core;
+    }
+};
 
 fn buildNghttp2(
     b: *std.Build,
