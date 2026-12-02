@@ -18,6 +18,7 @@ pub const Job = struct {
     allow_origin: ?[]const u8,
     method: wire.Method,
     sequence: u64,
+    retry_safe: bool,
     deadline: i64,
     request: [20480]u8,
     request_len: usize,
@@ -97,27 +98,52 @@ const Frame = struct {
     }
 };
 
-/// Preserve representation length on HEAD and 304. A 204 never carries Content-Length.
-pub fn http1HeadOnly(raw: []const u8, method: wire.Method, allow_origin: ?[]const u8, out: []u8) ![]const u8 {
-    const head = try wire.parseHttp1ResponseHead(raw);
-    std.debug.assert(method == .HEAD or head.status == 204 or head.status == 304);
+pub fn decodeChunkedBodyInPlace(raw: []u8) ![]u8 {
+    var dec = wire.ChunkedDecoder{};
+    var rpos: usize = 0;
+    var wpos: usize = 0;
+    var tmp: [4096]u8 = undefined;
+
+    while (!dec.isDone()) {
+        if (rpos >= raw.len) return error.MalformedChunked;
+        const res = try dec.feed(raw[rpos..], &tmp);
+        if (res.consumed == 0 and res.written == 0 and !dec.isDone()) return error.MalformedChunked;
+        if (res.written > 0) {
+            std.mem.copyForwards(u8, raw[wpos .. wpos + res.written], tmp[0..res.written]);
+            wpos += res.written;
+        }
+        rpos += res.consumed;
+    }
+    if (rpos != raw.len) return error.MalformedChunked;
+    return raw[0..wpos];
+}
+
+/// Relay a framed HTTP/1 response without the generated response header limits.
+pub fn http1Response(raw: []u8, method: wire.Method, allow_origin: ?[]const u8, out: []u8) ![]const u8 {
+    const head = try wire.parseHttp1ResponseHead(raw[0..@min(raw.len, wire.header_bytes_max)]);
+    const bodyless = method == .HEAD or head.status == 204 or head.status == 304;
+    const payload = raw[head.body_offset..];
+    const body = if (bodyless) "" else if (head.chunked) try decodeChunkedBodyInPlace(payload) else payload;
     const status_end = std.mem.indexOf(u8, raw, "\r\n") orelse return error.InvalidResponse;
     var w = std.Io.Writer.fixed(out);
     try w.writeAll(raw[0 .. status_end + 2]);
     var has_cors = false;
     for (head.headers[0..head.header_count]) |field| {
-        if (http.proxy.isHopByHopHeader(field.name) or http.proxy.isNamedInAnyConnectionHeader(raw, field.name)) continue;
+        if (http.proxy.isHopByHopHeader(field.name) or http.proxy.isNamedInAnyConnectionHeader(raw[0..head.body_offset], field.name)) continue;
         if (std.ascii.eqlIgnoreCase(field.name, "Content-Length")) continue;
         has_cors = has_cors or std.ascii.eqlIgnoreCase(field.name, "Access-Control-Allow-Origin");
         try w.print("{s}: {s}\r\n", .{ field.name, field.value });
     }
-    if (head.status != 204) {
+    if (!bodyless) {
+        try w.print("Content-Length: {d}\r\n", .{body.len});
+    } else if (head.status != 204) {
         if (head.content_length) |len| try w.print("Content-Length: {d}\r\n", .{len});
     }
     if (!has_cors) {
         if (allow_origin) |origin| try w.print("Access-Control-Allow-Origin: {s}\r\n", .{origin});
     }
     try w.writeAll("Connection: close\r\n\r\n");
+    try w.writeAll(body);
     return w.buffered();
 }
 
@@ -131,6 +157,7 @@ const Lane = struct {
     last_use: i64 = 0,
     pending: [queue_depth]?Job = @splat(null),
     active: ?usize = null,
+    reused: bool = false,
     written: usize = 0,
     received: usize = 0,
     response: [32768]u8 = undefined,
@@ -161,7 +188,8 @@ const Lane = struct {
         self.phase_since = now;
         // An idle socket with pending bytes or EOF is never lent to a request.
         if (self.fd) |fd| if (try readable(fd, std.posix.POLL.IN)) self.close();
-        if (self.fd != null) {
+        self.reused = self.fd != null;
+        if (self.reused) {
             self.phase = .writing;
             return;
         }
@@ -207,6 +235,7 @@ const Lane = struct {
             else => return error.ReadFailed,
         }
         if (n > dst.len) return error.ResponseTooLarge;
+        if (n == 0 and self.received == 0) return error.UpstreamClosed;
         self.received += n;
         return self.frame.complete(self.response[0..self.received], job.method, n == 0);
     }
@@ -243,6 +272,10 @@ const SocketDriver = struct {
     }
 };
 
+fn staleConnection(err: anyerror) bool {
+    return err == error.ReadFailed or err == error.WriteFailed or err == error.UpstreamClosed;
+}
+
 pub const Scheduler = struct {
     lanes: [2]Lane = .{ .{}, .{} },
     sequence: u64 = 0,
@@ -258,6 +291,16 @@ pub const Scheduler = struct {
     pub fn busy(self: *const Scheduler) bool {
         for (&self.lanes) |*lane| if (lane.busy()) return true;
         return false;
+    }
+
+    pub fn latestDeadline(self: *const Scheduler, now: i96) i96 {
+        var deadline = now;
+        for (&self.lanes) |*lane| {
+            for (&lane.pending) |*slot| if (slot.*) |*job| {
+                deadline = @max(deadline, job.deadline);
+            };
+        }
+        return deadline;
     }
 
     pub fn submit(self: *Scheduler, route: *const http.proxy.ProxyRoute, generation: [34]u8, ev: Event, method: wire.Method, raw: []const u8, allow_origin: ?[]const u8) !void {
@@ -289,6 +332,9 @@ pub const Scheduler = struct {
             job.generation = generation;
             job.allow_origin = allow_origin;
             job.method = method;
+            const head = try wire.parseHttp1Head(raw[0..@min(raw.len, wire.header_bytes_max)]);
+            job.retry_safe = (method == .GET or method == .HEAD) and
+                !head.chunked and (head.content_length orelse 0) == 0 and head.body_offset == raw.len;
             job.deadline = ev.now_ns + request_timeout_ns;
             self.sequence += 1;
             job.sequence = self.sequence;
@@ -346,6 +392,12 @@ pub const Scheduler = struct {
             const i = lane.active.?;
             const job = &lane.pending[i].?;
             const done = driver.advance(lane, job, now) catch |err| {
+                if (lane.reused and job.retry_safe and lane.received == 0 and staleConnection(err)) {
+                    job.retry_safe = false;
+                    lane.close();
+                    lane.active = null;
+                    continue;
+                }
                 complete(ctx, job, if (err == error.Deadline) 504 else 502, null);
                 lane.abandon(i);
                 continue;
@@ -456,6 +508,15 @@ test "held origin leaves capacity for another origin and expires once across rou
     try std.testing.expectEqual(8001, driver.started_on[7]);
     try std.testing.expectEqual(1, receipts.count[7]);
     try std.testing.expect(!scheduler.busy());
+
+    ev.conn_id = 1;
+    ev.now_ns = request_timeout_ns + 20;
+    try scheduler.submit(&slow, new, ev, .GET, raw, null);
+    scheduler.tickWith(ev.now_ns, new, &driver, &receipts, Receipts.live, Receipts.receive);
+    try std.testing.expect(scheduler.busy());
+    scheduler.cancel(ev.conn_id);
+    try std.testing.expect(!scheduler.busy());
+    try std.testing.expectEqual(1, receipts.count[1]);
 }
 
 test "complete persistent and close-delimited replies at their HTTP framing boundaries" {
@@ -474,4 +535,15 @@ test "complete persistent and close-delimited replies at their HTTP framing boun
         try std.testing.expect(try frame.complete(case.bytes, case.method, case.eof));
         try std.testing.expectEqual(case.reusable, frame.reusable);
     }
+}
+
+test "incomplete fixed length and oversized declarations finish with a framing error" {
+    var truncated: Frame = .{};
+    const partial = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok";
+    try std.testing.expect(!try truncated.complete(partial, .GET, false));
+    try std.testing.expectError(error.IncompleteResponse, truncated.complete(partial, .GET, true));
+    var trailing: Frame = .{};
+    try std.testing.expectError(error.InvalidResponse, trailing.complete("HTTP/1.1 204 No Content\r\n\r\nx", .GET, true));
+    var oversized: Frame = .{};
+    try std.testing.expectError(error.ResponseTooLarge, oversized.complete("HTTP/1.1 200 OK\r\nContent-Length: 32768\r\n\r\n", .GET, false));
 }

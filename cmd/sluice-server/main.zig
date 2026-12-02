@@ -86,26 +86,6 @@ fn isHopByHopHeader(name: []const u8) bool {
     return false;
 }
 
-fn decodeChunkedBodyInPlace(raw: []u8) ![]u8 {
-    var dec = http_wire.ChunkedDecoder{};
-    var rpos: usize = 0;
-    var wpos: usize = 0;
-    var tmp: [4096]u8 = undefined;
-
-    while (!dec.isDone()) {
-        if (rpos >= raw.len) return error.MalformedChunked;
-        const res = try dec.feed(raw[rpos..], &tmp);
-        if (res.consumed == 0 and res.written == 0 and !dec.isDone()) return error.MalformedChunked;
-        if (res.written > 0) {
-            std.mem.copyForwards(u8, raw[wpos .. wpos + res.written], tmp[0..res.written]);
-            wpos += res.written;
-        }
-        rpos += res.consumed;
-    }
-    if (rpos != raw.len) return error.MalformedChunked;
-    return raw[0..wpos];
-}
-
 var global_acme_reload_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var global_ephemeral_rotate_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
@@ -723,7 +703,7 @@ var queued_origins: ?*origin_queue.Scheduler = null;
 
 const ProxyResult = struct { wire: []const u8, status: u16, valid_upstream: bool };
 
-fn relayProxyResult(pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, method: http_wire.Method, req_slice: []const u8, slot: *StaticBufSlot, res: ProxyResult, allow_origin: ?[]const u8, normalized: bool) void {
+fn relayProxyResult(pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, method: http_wire.Method, req_slice: []const u8, slot: *StaticBufSlot, res: ProxyResult, allow_origin: ?[]const u8) void {
     if (!res.valid_upstream) {
         StaticBufSlot.releaseFn(slot);
         if (ev.stream_id > 0) {
@@ -737,7 +717,7 @@ fn relayProxyResult(pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEv
         recordTelemetry(req_slice, res.status, 500_000);
         return;
     }
-    if (ev.stream_id > 0 or normalized) {
+    if (ev.stream_id > 0) {
         const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n") orelse {
             StaticBufSlot.releaseFn(slot);
             proxyFailure(pump, ev, method, req_slice, 502, "incomplete upstream headers");
@@ -791,7 +771,7 @@ fn relayProxyResult(pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEv
             decoded_slice = "";
         } else if (!bad_framing and is_chunked) {
             if (wire_in_slot and raw_body_len > 0 and slot_body_start + raw_body_len <= slot.data.len) {
-                decoded_slice = decodeChunkedBodyInPlace(slot.data[slot_body_start .. slot_body_start + raw_body_len]) catch blk: {
+                decoded_slice = origin_queue.decodeChunkedBodyInPlace(slot.data[slot_body_start .. slot_body_start + raw_body_len]) catch blk: {
                     bad_framing = true;
                     break :blk "";
                 };
@@ -1379,21 +1359,24 @@ fn queuedRequestLive(pump: *ServerPump, ev: http_server.stream_pump.HttpRequestE
     return pump.requestBytes(ev) != null;
 }
 
-fn completeQueuedProxy(pump: *ServerPump, job: *const origin_queue.Job, status: u16, response: ?[]const u8) void {
+fn completeQueuedProxy(pump: *ServerPump, job: *const origin_queue.Job, status: u16, response: ?[]u8) void {
     const raw = job.request[0..job.request_len];
     if (response) |bytes| {
         if (acquireStaticBufSlot()) |slot| {
-            if (job.ev.stream_id == 0 and (job.method == .HEAD or status == 204 or status == 304)) {
-                defer StaticBufSlot.releaseFn(slot);
-                const downstream = origin_queue.http1HeadOnly(bytes, job.method, job.allow_origin, &slot.data) catch {
+            if (job.ev.stream_id == 0) {
+                const downstream = origin_queue.http1Response(bytes, job.method, job.allow_origin, &slot.data) catch {
+                    StaticBufSlot.releaseFn(slot);
                     proxyFailure(pump, job.ev, job.method, raw, 502, "invalid upstream response");
                     return;
                 };
-                pump.respondRaw(job.ev.conn_id, downstream) catch {};
+                pump.respondRawOwned(job.ev.conn_id, downstream, slot, StaticBufSlot.releaseFn) catch {
+                    StaticBufSlot.releaseFn(slot);
+                    return;
+                };
                 recordTelemetry(raw, status, 500_000);
             } else {
                 @memcpy(slot.data[0..bytes.len], bytes);
-                relayProxyResult(pump, job.ev, job.method, raw, slot, .{ .wire = slot.data[0..bytes.len], .status = status, .valid_upstream = true }, job.allow_origin, true);
+                relayProxyResult(pump, job.ev, job.method, raw, slot, .{ .wire = slot.data[0..bytes.len], .status = status, .valid_upstream = true }, job.allow_origin);
             }
             _ = global_proxy_forwarded.fetchAdd(1, .monotonic);
             return;
@@ -1541,6 +1524,10 @@ fn dispatchPumpRequest(
         const selected = if (managed_routes) |*control| control.match(req_host, parsed_head.path) else if (global_proxy_config.matchRoute(req_host, parsed_head.path)) |route| route.* else null;
         if (selected) |*proxy_route| {
             if (queued_origins) |scheduler| {
+                if (global_draining.load(.acquire)) {
+                    proxyFailure(pump, ev, parsed_head.method, req_slice, 503, "server draining");
+                    return;
+                }
                 // A successful CORS match is either the configured origin or the configured wildcard.
                 scheduler.submit(proxy_route, managed_routes.?.tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null) catch |err| {
                     const status: u16 = if (err == error.QueueFull) 503 else 400;
@@ -1562,7 +1549,7 @@ fn dispatchPumpRequest(
                 ev.peer_addr.ip_v4,
                 slot.data[0..32768],
             );
-            relayProxyResult(pump, ev, parsed_head.method, req_slice, slot, res, allow_origin, false);
+            relayProxyResult(pump, ev, parsed_head.method, req_slice, slot, res, allow_origin);
             return;
         }
         const nf = http_server.Response{ .status = 404, .body = .{ .slice = "no proxy route" } };
@@ -2084,7 +2071,8 @@ pub fn main(init: std.process.Init) !void {
             pump.stopAccepting();
             const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (drain_deadline_ns == null) {
-                drain_deadline_ns = now_ns + 500 * std.time.ns_per_ms;
+                const admitted = if (queued_origins) |scheduler| scheduler.latestDeadline(now_ns) else now_ns;
+                drain_deadline_ns = admitted + 500 * std.time.ns_per_ms;
             }
             if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) break;
         }

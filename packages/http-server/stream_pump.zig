@@ -89,11 +89,17 @@ pub const StreamPumpEvent = union(enum) {
     closed: struct { conn_id: ConnId, reason: CloseReason },
 };
 
+const SliceOwner = struct {
+    ctx: *anyopaque,
+    releaseFn: *const fn (*anyopaque) void,
+};
+
 const BodyStreamState = union(enum) {
     none,
     slice: struct {
         data: []const u8,
         off: usize,
+        owner: ?SliceOwner = null,
     },
     file_region: struct {
         fd: std.posix.fd_t,
@@ -107,12 +113,12 @@ const BodyStreamState = union(enum) {
     },
 
     fn clear(self: *BodyStreamState) void {
-        if (self.* == .stream) {
-            const st = self.stream;
-            self.* = .none;
-            if (st.releaseFn) |rel| rel(st.ctx);
-        } else {
-            self.* = .none;
+        const old = self.*;
+        self.* = .none;
+        switch (old) {
+            .slice => |sl| if (sl.owner) |owner| owner.releaseFn(owner.ctx),
+            .stream => |st| if (st.releaseFn) |release| release(st.ctx),
+            else => {},
         }
     }
 };
@@ -1431,6 +1437,19 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.pumpBodyStream(slot);
             if (!slot.active) return;
             self.drainFilterIntoTx(slot);
+        }
+
+        /// Transfers ownership on success and releases the buffer after the final write or disconnect.
+        pub fn respondRawOwned(self: *Self, conn_id: ConnId, wire: []const u8, ctx: *anyopaque, releaseFn: *const fn (*anyopaque) void) !void {
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done) return error.HandshakeIncomplete;
+            slot.body_stream.clear();
+            slot.body_stream = .{ .slice = .{ .data = wire, .off = 0, .owner = .{ .ctx = ctx, .releaseFn = releaseFn } } };
+            slot.close_reason = .response_sent;
+            slot.retained_for_drain = false;
+            self.pumpBodyStream(slot);
+            if (slot.active) self.drainFilterIntoTx(slot);
         }
 
         pub fn respondRaw(self: *Self, conn_id: ConnId, wire_bytes: []const u8) !void {

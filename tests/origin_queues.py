@@ -19,6 +19,7 @@ class Origin(ThreadingHTTPServer):
     def __init__(self, label):
         self.label = label.encode()
         self.accepts = 0
+        self.first_reuse = True
         self.entered = Event()
         self.release = Event()
         super().__init__(("127.0.0.1", 0), Handler)
@@ -52,8 +53,23 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/hold":
             self.server.entered.set()
             self.server.release.wait(4)
-        body = self.server.label
+        if self.path == "/near-cap":
+            body = b"z" * 32720
+            self.send_response_only(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/stale-once" and self.server.first_reuse:
+            self.server.first_reuse = False
+            self.close_connection = True
+            return
+        body = b"w" * 17000 if self.path == "/wide" else self.server.label
         self.send_response(200)
+        if self.path == "/wide":
+            for i in range(20):
+                self.send_header(f"Example-{i}", "v" * 640)
+            self.send_header("Example-" + "N" * 64, "present")
         if self.path == "/headers":
             self.send_header("Connection", "example-one")
             self.send_header("Connection", "example-two")
@@ -87,7 +103,8 @@ def run(binary, baseline, rounds):
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
-        args = [binary, "--port", str(port), "--routes-file", str(table), "--admin-token", "fixture"]
+        args = [binary, "--port", str(port), "--routes-file", str(table), "--admin-token", "fixture",
+                "--cors-origin", "https://app.example"]
         if not baseline:
             args.append("--origin-queue-prototype")
         server = subprocess.Popen(args, stderr=subprocess.PIPE)
@@ -163,6 +180,15 @@ def run(binary, baseline, rounds):
             status, body, _, headers = request("fast.test", "/headers")
             assert status == 200 and body == b"fast"
             assert "Example-One" not in headers and "Example-Two" not in headers
+            status, data, _, fields = request("fast.test", "/wide", headers={"Origin": "https://app.example"})
+            assert (status, len(data)) == (200, 17000), (status, len(data))
+            assert fields["Access-Control-Allow-Origin"] == "https://app.example"
+            assert all(fields[f"Example-{i}"] == "v" * 640 for i in range(20))
+            assert fields["Example-" + "N" * 64] == "present"
+            assert request("fast.test", "/near-cap")[:2] == (200, b"z" * 32720)
+            accepts = fast.accepts
+            assert request("fast.test", "/stale-once")[:2] == (200, b"fast")
+            assert fast.accepts == accepts + 1
             slow.release.clear()
             try:
                 # http.client deliberately hides a HEAD body. Read the TLS stream to EOF instead.
@@ -196,6 +222,20 @@ def run(binary, baseline, rounds):
                     assert request("localhost", "/healthz")[:2] == (200, b"ok")
                 finally:
                     slow.release.set()
+
+            fast.entered.clear()
+            fast.release.clear()
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                admitted = workers.submit(request, "fast.test", "/hold")
+                try:
+                    assert fast.entered.wait(3)
+                    server.terminate()
+                    time.sleep(.65)
+                    fast.release.set()
+                    assert admitted.result()[:2] == (200, b"fast")
+                    assert server.wait(timeout=3) == 0
+                finally:
+                    fast.release.set()
 
 
 if __name__ == "__main__":
