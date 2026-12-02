@@ -497,10 +497,12 @@ pub fn loadPemFilesIntoSslCtx(
 
 /// Prepares a server identity from operator-provisioned mutual TLS PEM bytes:
 /// at least one client trust anchor, a server leaf followed by any issuers, and
-/// a private key matching that leaf. Every certificate block must decode; a
-/// malformed block after the first is reported, not treated as the end of the
-/// bundle. Install the result with `copyServerCredentials` and release it with
-/// `deinitServerIdentity`. The PEM bytes are not retained.
+/// a private key matching that leaf. `ca_pem` and `chain_pem` must consist of
+/// complete `CERTIFICATE` blocks separated only by whitespace, and every block
+/// must decode. A partial, malformed or trailing block after the first is
+/// reported, not treated as the end of the bundle. Install the result with
+/// `copyServerCredentials` and release it with `deinitServerIdentity`. The PEM
+/// bytes are not retained.
 pub fn initMtlsServerIdentity(ca_pem: []const u8, chain_pem: []const u8, key_pem: []const u8) !*anyopaque {
     if (!build_options.enable_tls) return error.CryptoDisabled;
     c.ERR_clear_error();
@@ -508,22 +510,20 @@ pub fn initMtlsServerIdentity(ca_pem: []const u8, chain_pem: []const u8, key_pem
     const ctx = c.SSL_CTX_new(c.TLS_method()) orelse return error.SslCtxInitFailed;
     errdefer c.SSL_CTX_free(ctx);
 
-    const ca_bio = c.BIO_new_mem_buf(ca_pem.ptr, @intCast(ca_pem.len)) orelse return error.BioInitFailed;
-    defer _ = c.BIO_free(ca_bio);
     const store = c.SSL_CTX_get_cert_store(ctx) orelse return error.StoreInitFailed;
-    var anchors: usize = 0;
-    while (readNextPemCert(ca_bio) catch return error.CaBundleMalformed) |anchor| : (anchors += 1) {
+    var anchors: PemCertificates = .{ .rest = ca_pem };
+    var anchor_count: usize = 0;
+    while (try anchors.next(if (anchor_count == 0) error.CaLoadFailed else error.CaBundleMalformed)) |anchor| : (anchor_count += 1) {
         defer c.X509_free(anchor);
         if (c.X509_STORE_add_cert(store, anchor) != 1) return error.CaLoadFailed;
     }
-    if (anchors == 0) return error.CaLoadFailed;
+    if (anchor_count == 0) return error.CaLoadFailed;
 
-    const chain_bio = c.BIO_new_mem_buf(chain_pem.ptr, @intCast(chain_pem.len)) orelse return error.BioInitFailed;
-    defer _ = c.BIO_free(chain_bio);
-    const leaf = (readNextPemCert(chain_bio) catch return error.CertLoadFailed) orelse return error.CertLoadFailed;
+    var chain: PemCertificates = .{ .rest = chain_pem };
+    const leaf = (try chain.next(error.CertLoadFailed)) orelse return error.CertLoadFailed;
     defer c.X509_free(leaf);
     if (c.SSL_CTX_use_certificate(ctx, leaf) != 1) return error.CertLoadFailed;
-    while (readNextPemCert(chain_bio) catch return error.CertChainMalformed) |issuer| {
+    while (try chain.next(error.CertChainMalformed)) |issuer| {
         if (c.SSL_CTX_add_extra_chain_cert(ctx, issuer) != 1) {
             c.X509_free(issuer);
             return error.CertLoadFailed;
@@ -547,16 +547,51 @@ pub fn deinitServerIdentity(identity: *anyopaque) void {
     c.SSL_CTX_free(@ptrCast(@alignCast(identity)));
 }
 
-/// Returns the next certificate in `bio`, or null once no further PEM block
-/// begins. Any other decoding failure is `error.MalformedPem`.
-fn readNextPemCert(bio: *c.BIO) !?*c.X509 {
-    if (c.PEM_read_bio_X509(bio, null, null, null)) |cert| return cert;
-    const packed_error = c.ERR_peek_last_error();
-    if (c.ERR_GET_LIB(packed_error) != c.ERR_LIB_PEM or c.ERR_GET_REASON(packed_error) != c.PEM_R_NO_START_LINE)
-        return error.MalformedPem;
-    c.ERR_clear_error();
-    return null;
+/// Returns the SHA-256 digest of the DER leaf certificate in an identity from
+/// `initMtlsServerIdentity`.
+pub fn serverIdentityLeafSha256(identity: *anyopaque) ![32]u8 {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const leaf = c.SSL_CTX_get0_certificate(@ptrCast(@alignCast(identity))) orelse return error.CertLoadFailed;
+    return computeCertSha256(leaf);
 }
+
+/// Walks complete PEM `CERTIFICATE` blocks in caller-owned bytes and decodes
+/// each one with AWS-LC. Only whitespace may surround a block. An opening
+/// delimiter must end its line and a closing delimiter must be followed by
+/// whitespace or the end of input, so a partially copied delimiter or block is
+/// never mistaken for the end of the bundle.
+const PemCertificates = struct {
+    rest: []const u8,
+
+    const begin_line = "-----BEGIN CERTIFICATE-----";
+    const end_line = "-----END CERTIFICATE-----";
+    const whitespace = " \t\r\n";
+
+    const Malformed = error{ CaLoadFailed, CaBundleMalformed, CertLoadFailed, CertChainMalformed };
+
+    /// Returns the next certificate, owned by the caller, or null once only
+    /// whitespace remains. Any other content is reported as `malformed`.
+    fn next(self: *PemCertificates, malformed: Malformed) (Malformed || error{BioInitFailed})!?*c.X509 {
+        const start = std.mem.indexOfNone(u8, self.rest, whitespace) orelse {
+            self.rest = self.rest[self.rest.len..];
+            return null;
+        };
+        const tail = self.rest[start..];
+        if (!std.mem.startsWith(u8, tail, begin_line)) return malformed;
+        const body_end = std.mem.indexOfPos(u8, tail, begin_line.len, end_line) orelse return malformed;
+        const body = tail[begin_line.len..body_end];
+        const opener_ends_line = std.mem.startsWith(u8, body, "\n") or std.mem.startsWith(u8, body, "\r\n");
+        if (!opener_ends_line or !std.mem.endsWith(u8, body, "\n")) return malformed;
+        if (std.mem.indexOf(u8, body, "-----") != null) return malformed;
+        const block = tail[0 .. body_end + end_line.len];
+        if (block.len < tail.len and std.mem.indexOfScalar(u8, whitespace, tail[block.len]) == null) return malformed;
+        self.rest = tail[block.len..];
+
+        const bio = c.BIO_new_mem_buf(block.ptr, @intCast(block.len)) orelse return error.BioInitFailed;
+        defer _ = c.BIO_free(bio);
+        return c.PEM_read_bio_X509(bio, null, null, null) orelse malformed;
+    }
+};
 
 /// Install references to one prepared server identity and trust store on a fresh
 /// listener context. Each transport retains its own TLS and ALPN configuration.
@@ -734,6 +769,7 @@ test "initMtlsServerIdentity installs a CA, server chain and matching key and re
     const truncated_chain = try std.fmt.bufPrint(&truncated_chain_buf, "{s}{s}", .{ leaf, issuer[0 .. issuer.len / 2] });
 
     const identity = try initMtlsServerIdentity(ca, chain, key);
+    try std.testing.expectEqual(try computeCertSha256(harness.server_leaf.cert), try serverIdentityLeafSha256(identity));
     const target = c.SSL_CTX_new(c.TLS_method()) orelse return error.SslCtxInitFailed;
     defer c.SSL_CTX_free(target);
     try copyServerCredentials(identity, target);
@@ -748,6 +784,76 @@ test "initMtlsServerIdentity installs a CA, server chain and matching key and re
     try std.testing.expectError(error.CertChainMalformed, initMtlsServerIdentity(ca, truncated_chain, key));
     try std.testing.expectError(error.KeyLoadFailed, initMtlsServerIdentity(ca, chain, chain));
     try std.testing.expectError(error.KeyCertMismatch, initMtlsServerIdentity(ca, chain, client_key));
+    try std.testing.expectEqual(@as(u32, 0), c.ERR_peek_error());
+}
+
+test "initMtlsServerIdentity accepts only complete certificate blocks separated by whitespace" {
+    if (!build_options.enable_tls) return;
+    var harness = try LoopbackMtlsHarness.init("localhost", "DNS:localhost", "client", "URI:spiffe://sluice/client");
+    defer harness.deinit();
+
+    var ca_buf: [4096]u8 = undefined;
+    var leaf_buf: [4096]u8 = undefined;
+    var issuer_buf: [4096]u8 = undefined;
+    var key_buf: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key_buf);
+    const ca = try exportCertPem(harness.root_ca.cert, &ca_buf);
+    const leaf = try exportCertPem(harness.server_leaf.cert, &leaf_buf);
+    const issuer = try exportCertPem(harness.inter_ca.cert, &issuer_buf);
+    const key = try exportKeyPem(harness.server_leaf.pkey, &key_buf);
+
+    // CRLF line endings and surrounding whitespace around several blocks.
+    var crlf_ca_buf: [16384]u8 = undefined;
+    var crlf_chain_buf: [16384]u8 = undefined;
+    var crlf_ca: std.ArrayList(u8) = .initBuffer(&crlf_ca_buf);
+    var crlf_chain: std.ArrayList(u8) = .initBuffer(&crlf_chain_buf);
+    crlf_ca.appendSliceAssumeCapacity(" \t\r\n");
+    for ([_][]const u8{ ca, issuer }) |pem| {
+        for (pem) |byte| {
+            if (byte == '\n') crlf_ca.appendAssumeCapacity('\r');
+            crlf_ca.appendAssumeCapacity(byte);
+        }
+        crlf_ca.appendSliceAssumeCapacity("\r\n");
+    }
+    for ([_][]const u8{ leaf, issuer }) |pem| {
+        for (pem) |byte| {
+            if (byte == '\n') crlf_chain.appendAssumeCapacity('\r');
+            crlf_chain.appendAssumeCapacity(byte);
+        }
+    }
+    crlf_chain.appendSliceAssumeCapacity("\t \r\n");
+    deinitServerIdentity(try initMtlsServerIdentity(crlf_ca.items, crlf_chain.items, key));
+
+    const Case = struct { suffix: []const u8, ca_err: anyerror, chain_err: anyerror };
+    const cut_issuer = issuer[0 .. issuer.len / 2];
+    const cases = [_]Case{
+        // Partially copied opening delimiters, which AWS-LC skips as unrelated text.
+        .{ .suffix = "-", .ca_err = error.CaBundleMalformed, .chain_err = error.CertChainMalformed },
+        .{ .suffix = "-----BEGIN CERT", .ca_err = error.CaBundleMalformed, .chain_err = error.CertChainMalformed },
+        .{ .suffix = "\r\n-----BEGIN CERTIFICATE-----", .ca_err = error.CaBundleMalformed, .chain_err = error.CertChainMalformed },
+        .{ .suffix = "-----BEGIN CERTIFICATE-----\r\n", .ca_err = error.CaBundleMalformed, .chain_err = error.CertChainMalformed },
+        // Missing or partial closing delimiter, and trailing text.
+        .{ .suffix = cut_issuer, .ca_err = error.CaBundleMalformed, .chain_err = error.CertChainMalformed },
+        .{ .suffix = issuer[0 .. issuer.len - 4], .ca_err = error.CaBundleMalformed, .chain_err = error.CertChainMalformed },
+        .{ .suffix = "\n# operator note\n", .ca_err = error.CaBundleMalformed, .chain_err = error.CertChainMalformed },
+    };
+    var bundle_buf: [16384]u8 = undefined;
+    for (cases) |case| {
+        const bad_ca = try std.fmt.bufPrint(&bundle_buf, "{s}{s}", .{ ca, case.suffix });
+        try std.testing.expectError(case.ca_err, initMtlsServerIdentity(bad_ca, leaf, key));
+        const bad_chain = try std.fmt.bufPrint(&bundle_buf, "{s}{s}", .{ leaf, case.suffix });
+        try std.testing.expectError(case.chain_err, initMtlsServerIdentity(ca, bad_chain, key));
+    }
+    // A cut block followed by a complete one, and a closing delimiter glued to the next block.
+    const resumed = try std.fmt.bufPrint(&bundle_buf, "{s}{s}{s}", .{ leaf, cut_issuer, issuer });
+    try std.testing.expectError(error.CertChainMalformed, initMtlsServerIdentity(ca, resumed, key));
+    const glued = try std.fmt.bufPrint(&bundle_buf, "{s}{s}{s}", .{ leaf, issuer[0 .. issuer.len - 1], issuer });
+    try std.testing.expectError(error.CertChainMalformed, initMtlsServerIdentity(ca, glued, key));
+    // Text before the first block is not a certificate.
+    const prefixed = try std.fmt.bufPrint(&bundle_buf, "subject=Root\n{s}", .{ca});
+    try std.testing.expectError(error.CaLoadFailed, initMtlsServerIdentity(prefixed, leaf, key));
+    try std.testing.expectError(error.CaLoadFailed, initMtlsServerIdentity(" \r\n\t", leaf, key));
+    try std.testing.expectError(error.CertLoadFailed, initMtlsServerIdentity(ca, "\r\n", key));
     try std.testing.expectEqual(@as(u32, 0), c.ERR_peek_error());
 }
 
