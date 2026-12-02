@@ -25,10 +25,12 @@ class Client(QuicConnectionProtocol):
         self.finished = asyncio.get_running_loop().create_future()
         self.body = bytearray()
         self.status = None
+        self.response_headers = []
 
     def quic_event_received(self, event):
         for received in self.http.handle_event(event):
             if isinstance(received, HeadersReceived):
+                self.response_headers.extend(received.headers)
                 self.status = int(dict(received.headers)[b":status"])
             elif isinstance(received, DataReceived):
                 self.body.extend(received.data)
@@ -36,18 +38,23 @@ class Client(QuicConnectionProtocol):
                 self.finished.set_result((self.status, bytes(self.body)))
 
 
-async def get(config, port, path, duplicate_parent=False, authorized=True):
+async def get(config, port, path, duplicate_parent=False, authorized=True, origin=None):
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as client:
         stream = client._quic.get_next_available_stream_id()
         client.http.send_headers(stream, [
             (b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"),
             (b":path", path.encode()),
+            *([(b"origin", origin)] if origin is not None else []),
             *([(b"authorization", b"Bearer fixture-token")] if authorized else []),
             *([(b"traceparent", b"invalid")] if duplicate_parent else []),
             (b"traceparent", f"00-{TRACE}-{PARENT}-01".encode()),
         ], end_stream=True)
         client.transmit()
-        return await asyncio.wait_for(client.finished, 8)
+        result = await asyncio.wait_for(client.finished, 8)
+        if origin is not None:
+            assert [value for name, value in client.response_headers
+                    if name == b"access-control-allow-origin"] == [origin], client.response_headers
+        return result
 
 
 def run(binary, directory, count):
@@ -59,8 +66,9 @@ def run(binary, directory, count):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+    origin = "https://app.example" if count == 1 else "https://" + "a" * (384 - len("https://"))
     proc = subprocess.Popen([binary, "--port", str(port), "--mtls-dir", str(chain), "--routes-file", str(table),
-                             "--admin-token", "fixture-token", "--h3-max", "11"])
+                             "--admin-token", "fixture-token", "--cors-origin", origin, "--h3-max", "12"])
     try:
         for _ in range(300):
             if proc.poll() is not None:
@@ -100,6 +108,7 @@ def run(binary, directory, count):
         spans = json.loads(data)["resourceSpans"][0]["scopeSpans"][0]["spans"]
         assert sum(s["traceId"] == TRACE and s.get("parentSpanId") == PARENT for s in spans) == 8
         assert any(s["traceId"] != TRACE and not s.get("parentSpanId") for s in spans)
+        assert asyncio.run(get(cfg, port, "/healthz", origin=origin.encode()))[0] == 200
         cfg.max_stream_data = 8
         status, data = asyncio.run(get(cfg, port, "/admin/spans", authorized=False))
         assert (status, data) == (401, b"")

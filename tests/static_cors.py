@@ -80,14 +80,15 @@ def check_headers(fields, allowed, vary):
     assert tokens.count("origin") == int(vary), fields
 
 
-def check_wire(binary, directory):
+def check_wire(binary, directory, http1_only):
+    versions = ("1.1",) if http1_only else ("1.1", "2")
     allowed = "https://app.example"
     origin = "Origin: " + allowed
     limit_data = bytes(range(256)) * 256
     (directory / "at-limit").write_bytes(limit_data)
     (directory / "over-limit").write_bytes(limit_data + b"x")
     with service(binary, directory, allowed) as port:
-        for version in ("1.1", "2"):
+        for version in versions:
             def get(**kwargs):
                 return wire(port, version, directory, **kwargs)
 
@@ -132,45 +133,49 @@ def check_wire(binary, directory):
                 series = f'sluice_route_request_duration_seconds_count{{route="{label}",host="",upstream=""}}'
                 assert f"{series} {passes * count}\n".encode() in metrics
 
-    long_origin = "a" * 2048 + "://app.example"
     small = b"static" * 1024
     (directory / "small").write_bytes(small)
-    with service(binary, directory, long_origin) as port:
-        status, fields, data = wire(port, "1.1", directory, "/static/small",
-                                    headers=("Origin: " + long_origin,))
-        assert (status, data) == (200, small)
-        assert fields.get("Transfer-Encoding", "").lower() == "chunked"
-        check_headers(fields, long_origin, True)
+    if http1_only:
+        long_origin = "a" * 2048 + "://app.example"
+        with service(binary, directory, long_origin) as port:
+            status, fields, data = wire(port, "1.1", directory, "/static/small",
+                                        headers=("Origin: " + long_origin,))
+            assert (status, data) == (200, small)
+            assert fields.get("Transfer-Encoding", "").lower() == "chunked"
+            check_headers(fields, long_origin, True)
 
     help_text = subprocess.run([binary, "--help"], capture_output=True, timeout=10).stderr.decode()
     limit = int(re.search(r"--cors-origin .* at most (\d+) bytes", help_text).group(1))
-    assert limit == 8192, help_text
+    assert limit == (8192 if http1_only else 384), help_text
     longest = "https://" + "a" * (limit - len("https://"))
     with service(binary, directory, longest) as port:
         origin_header = "Origin: " + longest
-        status, fields, data = wire(port, "1.1", directory, "/static/small", headers=(origin_header,))
-        assert (status, data) == (200, small)
-        assert fields.get("Transfer-Encoding", "").lower() == "chunked"
-        check_headers(fields, longest, True)
-        status, fields, _ = wire(port, "1.1", directory, "/static/small", "OPTIONS",
-                                 (origin_header, "Access-Control-Request-Method: GET"))
-        assert status == 204
-        check_headers(fields, longest, True)
-        assert fields["Access-Control-Allow-Methods"] == "GET, POST, OPTIONS", fields
-        status, fields, data = wire(port, "1.1", directory, "/api/jobs/42", headers=(origin_header,))
-        assert (status, data) == (200, b"42")
-        assert fields.get_all("Access-Control-Allow-Origin") == [longest], fields
+        for version in versions:
+            status, fields, data = wire(port, version, directory, "/static/small", headers=(origin_header,))
+            assert (status, data) == (200, small)
+            if http1_only:
+                assert fields.get("Transfer-Encoding", "").lower() == "chunked"
+            check_headers(fields, longest, True)
+            status, fields, _ = wire(port, version, directory, "/static/small", "OPTIONS",
+                                     (origin_header, "Access-Control-Request-Method: GET"))
+            assert status == 204
+            check_headers(fields, longest, True)
+            assert fields["Access-Control-Allow-Methods"] == "GET, POST, OPTIONS", fields
+            status, fields, data = wire(port, version, directory, "/api/jobs/42", headers=(origin_header,))
+            assert (status, data) == (200, b"42")
+            assert fields.get_all("Access-Control-Allow-Origin") == [longest], fields
     message = startup_failure(binary, "--cors-origin", longest + "a")
     assert f"--cors-origin is {limit + 1} bytes; the limit is {limit}" in message, message
     assert "CorsOriginTooLong" in message, message
     assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin")
+    assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin", "--h3-once")
     assert "InvalidCorsOrigin" in startup_failure(binary, "--cors-origin", "https://app.example extra")
 
     for root, policy, expected, expected_origin in [(None, allowed, 404, allowed),
                                                     (directory, None, 200, None),
                                                     (directory, "*", 200, "*")]:
         with service(binary, root, policy) as port:
-            for version in ("1.1", "2"):
+            for version in versions:
                 status, fields, _ = wire(port, version, directory, headers=(origin,))
                 assert status == expected
                 check_headers(fields, expected_origin, policy is not None)
@@ -295,12 +300,13 @@ def browser_cache(binary, chrome, directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--http1-only", action="store_true", help="test a TLS build without HTTP/2")
     parser.add_argument("--browser", help="also test cache order and revalidation in headless Chrome")
     args = parser.parse_args()
     with TemporaryDirectory() as tmp:
         directory = Path(tmp)
         (directory / "file").write_bytes(PAYLOAD)
-        check_wire(str(args.binary.resolve()), directory)
+        check_wire(str(args.binary.resolve()), directory, args.http1_only)
         if args.browser:
             browser_cache(str(args.binary.resolve()), args.browser, directory)
     print("Static CORS checks passed.")

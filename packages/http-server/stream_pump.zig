@@ -23,7 +23,7 @@ const h2_method_bytes = 16;
 const h2_path_bytes = 256;
 // A full DNS hostname, optional trailing dot, colon and five-digit port.
 const h2_authority_bytes = http_server.snapshot.host_bytes_max + 7;
-const h2_extra_header_bytes = 512;
+pub const h2_extra_header_bytes = 512;
 const h2_auth_line_bytes = 512;
 const h2_body_bytes = 1024;
 pub const h2_raw_req_bytes: u32 = h2_method_bytes + h2_path_bytes + h2_authority_bytes +
@@ -408,7 +408,7 @@ test "StreamPump formatResponseHead omits Content-Length on 304 and 204 for none
     const h304_explicit = try formatResponseHead(&r304_explicit, &buf);
     try std.testing.expect(std.mem.indexOf(u8, h304_explicit, "Content-Length: 77\r\n") != null);
 
-    // 1xx interim empty responses also omit Content-Length (RFC 9110 §8.6).
+    // 1xx interim empty responses also omit Content-Length (RFC 9110 Â§8.6).
     const r103 = http_server.Response{ .status = 103 };
     const h103 = try formatResponseHead(&r103, &buf);
     try std.testing.expect(std.mem.indexOf(u8, h103, "Content-Length:") == null);

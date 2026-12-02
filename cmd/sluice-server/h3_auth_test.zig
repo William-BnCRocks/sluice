@@ -85,20 +85,3 @@ pub fn run(comptime init_tls: anytype, dispatch: h3.H3RequestFn, auth: *anyopaqu
     try std.testing.expectEqualStrings("200", reply.status[0..reply.status_len]);
     try listener.await(io);
 }
-
-/// Serves one HTTP/3 exchange whose request carries `origin` and expects `status`.
-pub fn runWithOrigin(comptime init_tls: anytype, dispatch: h3.H3RequestFn, auth: *anyopaque, origin: []const u8, status: []const u8) !void {
-    const io = std.testing.io;
-    var chain = try pki.x509.LoopbackMtlsHarness.init("localhost", "DNS:localhost", "operator", "URI:spiffe://sluice/operator");
-    defer chain.deinit();
-    var slot: h3.H3ContextSlot = .{ .current = try serverContext(init_tls, &chain) };
-    defer h3.deinitH3ServerContext(slot.current);
-    var sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
-    defer sock.close(io);
-    var identity: ClientIdentity = .{ .chain = &chain };
-    var server = try io.concurrent(h3.serveOneH3WithSource, .{ io, &sock, .{ .reloadable = &slot }, .{ .request = dispatch }, auth });
-    defer server.cancel(io) catch {};
-    const reply = try h3.h3GetWithOptions(io, sock.bound_addr.port, "/healthz", .{ .configure_tls = ClientIdentity.configure, .ctx = &identity, .origin = origin });
-    try std.testing.expectEqualStrings(status, reply.status[0..reply.status_len]);
-    try server.await(io);
-}
