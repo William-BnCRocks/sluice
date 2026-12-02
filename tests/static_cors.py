@@ -6,6 +6,7 @@ from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import socket
 import ssl
 import subprocess
@@ -51,6 +52,12 @@ def service(binary, directory, origin):
         yield port
     finally:
         stop(proc)
+
+
+def startup_failure(binary, *args):
+    completed = subprocess.run([binary, "--port", "0", *args], capture_output=True, timeout=10)
+    assert completed.returncode != 0, completed
+    return completed.stderr.decode()
 
 
 def wire(port, version, directory, path="/static/file", method="GET", headers=()):
@@ -134,6 +141,30 @@ def check_wire(binary, directory):
         assert (status, data) == (200, small)
         assert fields.get("Transfer-Encoding", "").lower() == "chunked"
         check_headers(fields, long_origin, True)
+
+    help_text = subprocess.run([binary, "--help"], capture_output=True, timeout=10).stderr.decode()
+    limit = int(re.search(r"--cors-origin .* at most (\d+) bytes", help_text).group(1))
+    assert limit == 8192, help_text
+    longest = "https://" + "a" * (limit - len("https://"))
+    with service(binary, directory, longest) as port:
+        origin_header = "Origin: " + longest
+        status, fields, data = wire(port, "1.1", directory, "/static/small", headers=(origin_header,))
+        assert (status, data) == (200, small)
+        assert fields.get("Transfer-Encoding", "").lower() == "chunked"
+        check_headers(fields, longest, True)
+        status, fields, _ = wire(port, "1.1", directory, "/static/small", "OPTIONS",
+                                 (origin_header, "Access-Control-Request-Method: GET"))
+        assert status == 204
+        check_headers(fields, longest, True)
+        assert fields["Access-Control-Allow-Methods"] == "GET, POST, OPTIONS", fields
+        status, fields, data = wire(port, "1.1", directory, "/api/jobs/42", headers=(origin_header,))
+        assert (status, data) == (200, b"42")
+        assert fields.get_all("Access-Control-Allow-Origin") == [longest], fields
+    message = startup_failure(binary, "--cors-origin", longest + "a")
+    assert f"--cors-origin is {limit + 1} bytes; the limit is {limit}" in message, message
+    assert "CorsOriginTooLong" in message, message
+    assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin")
+    assert "InvalidCorsOrigin" in startup_failure(binary, "--cors-origin", "https://app.example extra")
 
     for root, policy, expected, expected_origin in [(None, allowed, 404, allowed),
                                                     (directory, None, 200, None),

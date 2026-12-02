@@ -530,6 +530,28 @@ const AppServer = http_server.Server(.{
     },
 });
 
+/// Longest literal CORS origin accepted at startup. A matching request echoes it in
+/// Access-Control-Allow-Origin. HTTP/2 and HTTP/3 encode fields into library-owned header
+/// blocks, so the fixed HTTP/1 response head is the smallest store that must hold it. The
+/// reserve covers the status line, framing, and every other field added to a CORS reply;
+/// the largest, a managed route reply with its preflight fields, needs under 512 bytes.
+const cors_origin_bytes_max: usize = 8 * 1024;
+const cors_response_reserve_bytes: usize = 4 * 1024;
+
+comptime {
+    std.debug.assert(cors_origin_bytes_max + cors_response_reserve_bytes <= http_server.stream_pump.h1_resp_head_bytes);
+}
+
+const CorsOriginError = error{ EmptyCorsOrigin, InvalidCorsOrigin, CorsOriginTooLong };
+
+/// Rejects an origin that could never be echoed whole, before any traffic is accepted.
+fn validateCorsOrigin(origin: []const u8) CorsOriginError!void {
+    if (origin.len == 0) return error.EmptyCorsOrigin;
+    if (origin.len > cors_origin_bytes_max) return error.CorsOriginTooLong;
+    // A serialized origin has no whitespace or controls, and inbound Origin values are trimmed.
+    for (origin) |ch| if (ch <= 0x20 or ch >= 0x7f) return error.InvalidCorsOrigin;
+}
+
 fn requestCors(allowed: ?[]const u8, method: http_wire.Method, origin: ?[]const u8, preflight: bool) http_middleware.CorsDecision {
     const origins = [_][]const u8{allowed orelse return .{ .allowed = true }};
     return http_middleware.evaluateCors(.{ .allowed_origins = &origins }, method, origin, preflight);
@@ -1385,6 +1407,42 @@ test "HTTP/3 admission refuses guarded state changes before invoking the handler
     try std.testing.expect(!global_draining.load(.acquire));
 }
 
+test "startup CORS origin bound admits ordinary and maximal origins only" {
+    try validateCorsOrigin("https://app.example");
+    try validateCorsOrigin("*");
+    const longest: [cors_origin_bytes_max + 1]u8 = @splat('a');
+    try validateCorsOrigin(longest[0..cors_origin_bytes_max]);
+    try std.testing.expectError(error.CorsOriginTooLong, validateCorsOrigin(&longest));
+    try std.testing.expectError(error.EmptyCorsOrigin, validateCorsOrigin(""));
+    try std.testing.expectError(error.InvalidCorsOrigin, validateCorsOrigin("https://app.example\r\nX: y"));
+    try std.testing.expectError(error.InvalidCorsOrigin, validateCorsOrigin(" https://app.example"));
+}
+
+test "HTTP/3 replies echo the longest accepted CORS origin" {
+    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    var origin_buf: [cors_origin_bytes_max]u8 = @splat('a');
+    @memcpy(origin_buf[0.."https://".len], "https://");
+    const origin: []const u8 = &origin_buf;
+    var auth: H3Auth = .{ .io = std.testing.io, .token = null, .require_client_cert = false, .cors_origin = origin };
+    var placeholder: u8 = 0;
+    var status: [8]u8 = undefined;
+    var body: [256]u8 = undefined;
+    const direct = h3AppDispatch(&auth, .{
+        .method = "GET",
+        .path = "/healthz",
+        .authorization = null,
+        .ssl = &placeholder,
+        .fetch_site = null,
+        .early_data = false,
+        .preflight = false,
+        .origin = origin,
+    }, &status, &body);
+    direct.on_handoff.?(&auth, true);
+    try std.testing.expectEqualStrings(origin, direct.allow_origin.?);
+    // The QUIC listener answers only after its header block, including the full origin, is submitted.
+    try @import("h3_auth_test.zig").runWithOrigin(initH3Tls, h3AppDispatch, &auth, origin, "200");
+}
+
 test {
     _ = meters;
     _ = admin_policy;
@@ -1939,7 +1997,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--proxy-v2")) {
             proxy_v2 = true;
         } else if (std.mem.eql(u8, arg, "--cors-origin")) {
-            cors_origin = args.next();
+            cors_origin = args.next() orelse return error.MissingCorsOrigin;
         } else if (std.mem.eql(u8, arg, "--static-dir")) {
             static_dir = args.next();
         } else if (std.mem.eql(u8, arg, "--cert-dir")) {
@@ -1982,8 +2040,9 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--rate-limit <burst>]\n" ++
                 "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>] [--mtls-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
-                "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n",
-            .{},
+                "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n" ++
+                "  --cors-origin      one exact origin or *, printable ASCII without spaces, at most {d} bytes\n",
+            .{cors_origin_bytes_max},
         );
         return;
     }
@@ -2024,6 +2083,13 @@ pub fn main(init: std.process.Init) !void {
         if (static_dir == null and global_proxy_config.static_dir.len > 0) static_dir = global_proxy_config.static_dir.slice();
         if (cors_origin == null and global_proxy_config.cors_origin.len > 0) cors_origin = global_proxy_config.cors_origin.slice();
     }
+    if (cors_origin) |origin| validateCorsOrigin(origin) catch |err| {
+        switch (err) {
+            error.CorsOriginTooLong => std.debug.print("--cors-origin is {d} bytes; the limit is {d} so every HTTP/1.1, HTTP/2, and HTTP/3 reply can echo it\n", .{ origin.len, cors_origin_bytes_max }),
+            error.EmptyCorsOrigin, error.InvalidCorsOrigin => std.debug.print("--cors-origin must be one origin or *, using printable ASCII without spaces\n", .{}),
+        }
+        return err;
+    };
     if (cli_upstream) |up_spec| {
         const hp = try http_server.proxy.parseHostPort(up_spec);
         try global_proxy_config.addRoute("*", "/", hp.host, hp.port, false);

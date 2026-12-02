@@ -29,6 +29,8 @@ const h2_body_bytes = 1024;
 pub const h2_raw_req_bytes: u32 = h2_method_bytes + h2_path_bytes + h2_authority_bytes +
     h2_extra_header_bytes + h2_auth_line_bytes + h2_body_bytes + "  HTTP/1.1\r\nHost: \r\nContent-Length: 65535\r\n\r\n".len;
 pub const h2_resp_buf_bytes: u32 = 4096;
+/// HTTP/1 status line and header fields are formatted into this fixed buffer.
+pub const h1_resp_head_bytes: u32 = 12 * 1024;
 
 pub const HandshakeResult = enum(u8) {
     ready = 0,
@@ -1655,7 +1657,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const slot = &self.slots[idx];
             if (!slot.handshake_done) return error.HandshakeIncomplete;
 
-            var head_buf: [12 * 1024]u8 = undefined;
+            var head_buf: [h1_resp_head_bytes]u8 = undefined;
             const head = formatResponseHead(resp, &head_buf) catch {
                 try self.respondRaw(
                     conn_id,
