@@ -1393,9 +1393,10 @@ fn serverAcceptsClient(server_ctx: *c.SSL_CTX, leaf: *const KeyCertPair, issuer:
     var cli_net: ?*c.BIO = null;
     if (c.BIO_new_bio_pair(&srv_int, 16384, &srv_net, 16384) != 1) return error.BioInitFailed;
     defer _ = c.BIO_free(srv_net);
+    // srv_ssl owns srv_int from here, so a failed client pair cannot leak it.
+    c.SSL_set_bio(srv_ssl, srv_int, srv_int);
     if (c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384) != 1) return error.BioInitFailed;
     defer _ = c.BIO_free(cli_net);
-    c.SSL_set_bio(srv_ssl, srv_int, srv_int);
     c.SSL_set_bio(cli_ssl, cli_int, cli_int);
     c.SSL_set_accept_state(srv_ssl);
     c.SSL_set_connect_state(cli_ssl);
