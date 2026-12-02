@@ -78,6 +78,7 @@ pub const LocalCa = struct {
                 .subject_cn = subject_cn,
                 .san_uri = san_uri,
                 .serial = serial,
+                .issuer_sha256 = self.key_pair.public_key.bytes,
                 .sha256 = digest,
                 .not_after_epoch = not_after_epoch,
             },
@@ -93,6 +94,11 @@ pub const LocalCa = struct {
     ) error{ Expired, Revoked, InvalidSignature }!void {
         if (id.peer.serial_len != 0 or !std.mem.allEqual(u8, &id.peer.serial_bytes, 0)) {
             return error.InvalidSignature;
+        }
+        if (id.peer.issuer_sha256) |iss| {
+            if (!std.crypto.timing_safe.eql([32]u8, iss, self.key_pair.public_key.bytes)) {
+                return error.InvalidSignature;
+            }
         }
         const expected = computeIdentityDigest(
             id.peer.subject_cn,

@@ -955,7 +955,8 @@ pub fn requestTls13(
         }
         if (tls_opts.revocations) |rev| {
             const raw_serial = try pki.x509.extractCertSerialBytes(peer_cert);
-            if (rev.isRevokedBytes(raw_serial.slice())) return error.PeerCertificateRevoked;
+            const issuer_sha256 = try pki.x509.computeIssuerSha256(peer_cert);
+            if (rev.isRevokedBytesForIssuer(issuer_sha256, raw_serial.slice())) return error.PeerCertificateRevoked;
         }
     }
 

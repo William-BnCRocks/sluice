@@ -139,6 +139,23 @@ pub fn issueLeaf(
     return .{ .pkey = pkey, .cert = cert };
 }
 
+/// Computes the SHA-256 digest over the DER-encoded issuer distinguished name (`X509_get_issuer_name`)
+/// of `cert`. Used to scope certificate serial revocations to a specific issuing CA.
+pub fn computeIssuerSha256(cert_raw: *anyopaque) error{ CryptoDisabled, IssuerEncodeFailed }![32]u8 {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
+    const issuer_name = c.X509_get_issuer_name(cert) orelse return error.IssuerEncodeFailed;
+    var der_buf: [2048]u8 = undefined;
+    const len_i = c.i2d_X509_NAME(issuer_name, null);
+    if (len_i <= 0 or @as(usize, @intCast(len_i)) > der_buf.len) return error.IssuerEncodeFailed;
+    var ptr: [*c]u8 = &der_buf;
+    const written = c.i2d_X509_NAME(issuer_name, &ptr);
+    if (written != len_i) return error.IssuerEncodeFailed;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(der_buf[0..@intCast(len_i)], &digest, .{});
+    return digest;
+}
+
 /// Computes the SHA-256 digest over the full DER-encoded X.509 certificate.
 pub fn computeCertSha256(cert_raw: *anyopaque) ![32]u8 {
     if (!build_options.enable_tls) return error.CryptoDisabled;
@@ -624,4 +641,26 @@ test "generateCsrDer emits valid DER-encoded PKCS#10 CSR" {
     try std.testing.expect(res.der_len > 100);
     // ASN.1 SEQUENCE tag
     try std.testing.expectEqual(@as(u8, 0x30), der_buf[0]);
+}
+
+test "computeIssuerSha256 distinguishes leaves issued by different CAs even when serial numbers match" {
+    if (!build_options.enable_tls) return;
+    var ca_a = try generateCa("Sluice Root CA Alpha", null, 1, 86400);
+    defer ca_a.deinit();
+    var ca_b = try generateCa("Sluice Root CA Beta", null, 1, 86400);
+    defer ca_b.deinit();
+
+    var leaf_a1 = try issueLeaf(&ca_a, "svc.example.com", "DNS:svc.example.com", .client_auth, 42, 3600);
+    defer leaf_a1.deinit();
+    var leaf_a2 = try issueLeaf(&ca_a, "other.example.com", "DNS:other.example.com", .client_auth, 99, 3600);
+    defer leaf_a2.deinit();
+    var leaf_b1 = try issueLeaf(&ca_b, "svc.example.com", "DNS:svc.example.com", .client_auth, 42, 3600);
+    defer leaf_b1.deinit();
+
+    const iss_a1 = try computeIssuerSha256(leaf_a1.cert);
+    const iss_a2 = try computeIssuerSha256(leaf_a2.cert);
+    const iss_b1 = try computeIssuerSha256(leaf_b1.cert);
+
+    try std.testing.expectEqualSlices(u8, &iss_a1, &iss_a2);
+    try std.testing.expect(!std.mem.eql(u8, &iss_a1, &iss_b1));
 }
