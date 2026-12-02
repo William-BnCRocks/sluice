@@ -1125,28 +1125,10 @@ test "TlsPump delivers multiplexed HTTP/2 streams under a 1-slot event ring and 
         .routes = &.{
             .{
                 .method = .GET,
-                .path = "/s1",
+                .path = "/ok",
                 .handler = struct {
                     fn handle(_: *const http_server.RequestContext) http_server.Response {
-                        return .{ .status = 200, .body = .{ .slice = "ok-1" } };
-                    }
-                }.handle,
-            },
-            .{
-                .method = .GET,
-                .path = "/s2",
-                .handler = struct {
-                    fn handle(_: *const http_server.RequestContext) http_server.Response {
-                        return .{ .status = 200, .body = .{ .slice = "ok-2" } };
-                    }
-                }.handle,
-            },
-            .{
-                .method = .GET,
-                .path = "/s3",
-                .handler = struct {
-                    fn handle(_: *const http_server.RequestContext) http_server.Response {
-                        return .{ .status = 200, .body = .{ .slice = "ok-3" } };
+                        return .{ .status = 200, .body = .{ .slice = "ok" } };
                     }
                 }.handle,
             },
@@ -1179,36 +1161,27 @@ test "TlsPump delivers multiplexed HTTP/2 streams under a 1-slot event ring and 
     c.SSL_set_bio(cli_ssl, cli_int, cli_int);
     c.SSL_set_connect_state(cli_ssl);
 
+    const total_streams: usize = 10;
     const CliH2 = struct {
-        b1: [32]u8 = @splat(0),
-        l1: usize = 0,
-        b3: [32]u8 = @splat(0),
-        l3: usize = 0,
-        b5: [32]u8 = @splat(0),
-        l5: usize = 0,
+        ok_count: u32 = 0,
+        refused_count: u32 = 0,
         closed_count: u32 = 0,
+        bytes_total: usize = 0,
 
-        fn onData(_: ?*c.nghttp2_session, _: u8, sid: i32, data: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
+        fn onData(_: ?*c.nghttp2_session, _: u8, _: i32, _: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
             const st: *@This() = @ptrCast(@alignCast(ud.?));
-            if (sid == 1) {
-                const n = @min(len, st.b1.len - st.l1);
-                @memcpy(st.b1[st.l1 .. st.l1 + n], data[0..n]);
-                st.l1 += n;
-            } else if (sid == 3) {
-                const n = @min(len, st.b3.len - st.l3);
-                @memcpy(st.b3[st.l3 .. st.l3 + n], data[0..n]);
-                st.l3 += n;
-            } else if (sid == 5) {
-                const n = @min(len, st.b5.len - st.l5);
-                @memcpy(st.b5[st.l5 .. st.l5 + n], data[0..n]);
-                st.l5 += n;
-            }
+            st.bytes_total += len;
             return 0;
         }
 
-        fn onClose(_: ?*c.nghttp2_session, _: i32, _: u32, ud: ?*anyopaque) callconv(.c) c_int {
+        fn onClose(_: ?*c.nghttp2_session, _: i32, err_code: u32, ud: ?*anyopaque) callconv(.c) c_int {
             const st: *@This() = @ptrCast(@alignCast(ud.?));
             st.closed_count += 1;
+            if (err_code == c.NGHTTP2_NO_ERROR) {
+                st.ok_count += 1;
+            } else if (err_code == c.NGHTTP2_REFUSED_STREAM) {
+                st.refused_count += 1;
+            }
             return 0;
         }
     };
@@ -1224,8 +1197,8 @@ test "TlsPump delivers multiplexed HTTP/2 streams under a 1-slot event ring and 
     try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&cli_sess, cli_cbs, &cli_h2_state));
     defer c.nghttp2_session_del(cli_sess);
 
-    // Note: openConn fills the 1-slot event ring with .connected; we deliberately do NOT drain
-    // pollEvent() until after all 3 multiplexed HTTP/2 streams are fed into the server pump.
+    // openConn fills the 1-slot event ring with .connected; submit 10 concurrent streams (> h2_streams_max = 8)
+    // before receiving the server SETTINGS frame so streams 9 & 10 hit the server-side overflow refusal path.
     const conn_id = try pump.openConn(0);
     var h2_started = false;
     var requests_fed = false;
@@ -1234,41 +1207,41 @@ test "TlsPump delivers multiplexed HTTP/2 streams under a 1-slot event ring and 
     var chunk_buf: [1024]u8 = undefined;
     var ssl_rx: [4096]u8 = undefined;
 
-    for (0..80) |_| {
+    for (0..120) |_| {
         if (!h2_started) {
             if (c.SSL_do_handshake(cli_ssl) == 1) {
                 try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(cli_sess, c.NGHTTP2_FLAG_NONE, null, 0));
-                var r1 = [_]c.nghttp2_nv{
+                var hdrs = [_]c.nghttp2_nv{
                     testMakeNv(":method", "GET"),
                     testMakeNv(":scheme", "https"),
                     testMakeNv(":authority", "sim.local"),
-                    testMakeNv(":path", "/s1"),
+                    testMakeNv(":path", "/ok"),
                 };
-                var r2 = [_]c.nghttp2_nv{
-                    testMakeNv(":method", "GET"),
-                    testMakeNv(":scheme", "https"),
-                    testMakeNv(":authority", "sim.local"),
-                    testMakeNv(":path", "/s2"),
-                };
-                var r3 = [_]c.nghttp2_nv{
-                    testMakeNv(":method", "GET"),
-                    testMakeNv(":scheme", "https"),
-                    testMakeNv(":authority", "sim.local"),
-                    testMakeNv(":path", "/s3"),
-                };
-                try std.testing.expectEqual(@as(i32, 1), c.nghttp2_submit_request2(cli_sess, null, &r1, r1.len, null, null));
-                try std.testing.expectEqual(@as(i32, 3), c.nghttp2_submit_request2(cli_sess, null, &r2, r2.len, null, null));
-                try std.testing.expectEqual(@as(i32, 5), c.nghttp2_submit_request2(cli_sess, null, &r3, r3.len, null, null));
+                for (0..total_streams) |si| {
+                    const expected_sid: i32 = @intCast(si * 2 + 1);
+                    try std.testing.expectEqual(expected_sid, c.nghttp2_submit_request2(cli_sess, null, &hdrs, hdrs.len, null, null));
+                }
                 h2_started = true;
             }
         }
 
         if (h2_started) {
-            for (0..16) |_| {
+            // Coalesce client preface + all 10 HEADERS frames into a single TLS record
+            // so the server receives the full concurrent burst in one nghttp2_session_mem_recv2 call.
+            var burst_buf: [4096]u8 = undefined;
+            var burst_len: usize = 0;
+            for (0..32) |_| {
                 var out_ptr: [*c]const u8 = null;
                 const n = c.nghttp2_session_mem_send2(cli_sess, &out_ptr);
                 if (n <= 0) break;
-                _ = c.SSL_write(cli_ssl, out_ptr, @intCast(n));
+                const un: usize = @intCast(n);
+                if (burst_len + un <= burst_buf.len) {
+                    @memcpy(burst_buf[burst_len .. burst_len + un], out_ptr[0..un]);
+                    burst_len += un;
+                }
+            }
+            if (burst_len > 0) {
+                _ = c.SSL_write(cli_ssl, &burst_buf, @intCast(burst_len));
             }
             const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
             if (rn > 0) {
@@ -1288,7 +1261,7 @@ test "TlsPump delivers multiplexed HTTP/2 streams under a 1-slot event ring and 
             if (h2_started) requests_fed = true;
         }
 
-        if (requests_fed) {
+        if (requests_fed and sim.now_ns >= 30_000_000) {
             while (pump.pollEvent()) |ev| {
                 switch (ev) {
                     .http_request => |req_ev| try pump.dispatchApp(H2BackpressureApp, &app, null, req_ev, &scratch),
@@ -1297,7 +1270,7 @@ test "TlsPump delivers multiplexed HTTP/2 streams under a 1-slot event ring and 
             }
         }
 
-        for (0..8) |_| {
+        for (0..16) |_| {
             const n = pump.drainCiphertext(conn_id, &chunk_buf);
             if (n == 0) break;
             try sim.send(srv_addr, cli_addr, chunk_buf[0..n]);
@@ -1321,12 +1294,176 @@ test "TlsPump delivers multiplexed HTTP/2 streams under a 1-slot event ring and 
             }
         }
 
-        if (cli_h2_state.closed_count >= 3) break;
+        if (cli_h2_state.closed_count >= total_streams) break;
     }
 
-    try std.testing.expectEqual(@as(u32, 3), cli_h2_state.closed_count);
-    try std.testing.expectEqualStrings("ok-1", cli_h2_state.b1[0..cli_h2_state.l1]);
-    try std.testing.expectEqualStrings("ok-2", cli_h2_state.b3[0..cli_h2_state.l3]);
-    try std.testing.expectEqualStrings("ok-3", cli_h2_state.b5[0..cli_h2_state.l5]);
+    try std.testing.expectEqual(@as(u32, total_streams), cli_h2_state.closed_count);
+    try std.testing.expectEqual(@as(u32, 8), cli_h2_state.ok_count);
+    try std.testing.expectEqual(@as(u32, 2), cli_h2_state.refused_count);
+    try std.testing.expectEqual(@as(usize, 8 * 2), cli_h2_state.bytes_total);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+}
+
+test "TlsPump keeps reading HTTP/2 WINDOW_UPDATE while all 8 stream slots are dispatched with large responses" {
+    if (!build_options.enable_tls or !build_options.enable_h2) return;
+    const io = std.testing.io;
+
+    const body_size: usize = 12 * 1024;
+    const large_payload: [body_size]u8 = @splat('Z');
+
+    const LargeH2App = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/big",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .body = .{ .slice = &large_payload } };
+                    }
+                }.handle,
+            },
+        },
+    });
+
+    var app: LargeH2App = .{};
+    var pump = try TlsPump(4, 32).init(io, .{ .idle_timeout_ns = 10_000_000_000, .enable_h2 = true });
+    defer pump.deinit();
+
+    var sim = core_io.SimNet(512).init(0x51C3_00AA, .{
+        .drop_pct = 0,
+        .min_delay_ns = 1_000_000,
+        .max_jitter_ns = 0,
+    });
+    const cli_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 2 }, .port = 50100 };
+    const srv_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 1 }, .port = 443 };
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_ssl);
+    const h2_alpn = "\x02h2";
+    try std.testing.expectEqual(@as(c_int, 0), c.SSL_set_alpn_protos(cli_ssl, h2_alpn.ptr, h2_alpn.len));
+    var cli_int: ?*c.BIO = null;
+    var cli_net: ?*c.BIO = null;
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, bio_buf_bytes, &cli_net, bio_buf_bytes));
+    defer _ = c.BIO_free(cli_net);
+    c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+    c.SSL_set_connect_state(cli_ssl);
+
+    const CliH2Large = struct {
+        ok_count: u32 = 0,
+        bytes_total: usize = 0,
+
+        fn onData(_: ?*c.nghttp2_session, _: u8, _: i32, _: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            st.bytes_total += len;
+            return 0;
+        }
+
+        fn onClose(_: ?*c.nghttp2_session, _: i32, err_code: u32, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            if (err_code == c.NGHTTP2_NO_ERROR) st.ok_count += 1;
+            return 0;
+        }
+    };
+
+    var cli_h2_state = CliH2Large{};
+    var cli_cbs: ?*c.nghttp2_session_callbacks = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cli_cbs));
+    defer c.nghttp2_session_callbacks_del(cli_cbs);
+    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cli_cbs, CliH2Large.onData);
+    c.nghttp2_session_callbacks_set_on_stream_close_callback(cli_cbs, CliH2Large.onClose);
+
+    var cli_sess: ?*c.nghttp2_session = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&cli_sess, cli_cbs, &cli_h2_state));
+    defer c.nghttp2_session_del(cli_sess);
+
+    const conn_id = try pump.openConn(0);
+    var h2_started = false;
+    var scratch: [1024]u8 = undefined;
+    var pkt_buf: [core_io.datagram_bytes_max]u8 = undefined;
+    var chunk_buf: [1024]u8 = undefined;
+    var ssl_rx: [4096]u8 = undefined;
+
+    // 8 concurrent 12 KiB responses = 96 KiB > 65,535-byte default H2 connection window;
+    // requires reading client WINDOW_UPDATE frames while all 8 streams are dispatched.
+    for (0..300) |_| {
+        if (!h2_started) {
+            if (c.SSL_do_handshake(cli_ssl) == 1) {
+                try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(cli_sess, c.NGHTTP2_FLAG_NONE, null, 0));
+                var hdrs = [_]c.nghttp2_nv{
+                    testMakeNv(":method", "GET"),
+                    testMakeNv(":scheme", "https"),
+                    testMakeNv(":authority", "sim.local"),
+                    testMakeNv(":path", "/big"),
+                };
+                for (0..8) |_| {
+                    _ = c.nghttp2_submit_request2(cli_sess, null, &hdrs, hdrs.len, null, null);
+                }
+                h2_started = true;
+            }
+        }
+
+        if (h2_started) {
+            for (0..32) |_| {
+                var out_ptr: [*c]const u8 = null;
+                const n = c.nghttp2_session_mem_send2(cli_sess, &out_ptr);
+                if (n <= 0) break;
+                _ = c.SSL_write(cli_ssl, out_ptr, @intCast(n));
+            }
+            for (0..16) |_| {
+                const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
+                if (rn <= 0) break;
+                _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+            }
+        }
+
+        while (true) {
+            const n = c.BIO_read(cli_net.?, &chunk_buf, chunk_buf.len);
+            if (n <= 0) break;
+            try sim.send(cli_addr, srv_addr, chunk_buf[0..@intCast(n)]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(srv_addr, &pkt_buf)) |pkt| {
+            _ = try pump.feedCiphertext(conn_id, pkt_buf[0..pkt.len], sim.now_ns);
+        }
+
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .http_request => |req_ev| try pump.dispatchApp(LargeH2App, &app, null, req_ev, &scratch),
+                else => {},
+            }
+        }
+
+        for (0..32) |_| {
+            const n = pump.drainCiphertext(conn_id, &chunk_buf);
+            if (n == 0) break;
+            try sim.send(srv_addr, cli_addr, chunk_buf[0..n]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(cli_addr, &pkt_buf)) |pkt| {
+            var off: usize = 0;
+            while (off < pkt.len) {
+                const w = c.BIO_write(cli_net.?, pkt_buf[off..pkt.len].ptr, @intCast(pkt.len - off));
+                if (w > 0) {
+                    off += @intCast(w);
+                } else {
+                    const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
+                    if (rn > 0 and h2_started) {
+                        _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                    } else if (rn <= 0) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (cli_h2_state.ok_count >= 8) break;
+    }
+
+    try std.testing.expectEqual(@as(u32, 8), cli_h2_state.ok_count);
+    try std.testing.expectEqual(@as(usize, 8 * body_size), cli_h2_state.bytes_total);
     try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
 }
