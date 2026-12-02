@@ -11,8 +11,9 @@
 //! host verification and the `Host` header always use the URL host name.
 //!
 //! Without `--ca-file` the server is checked against the OS trust store. With
-//! it, only the file's roots are trusted. Sluice's verified TLS client uses
-//! stock Zig TLS with a shared certificate policy on each link and anchor.
+//! it, only the file's roots are trusted. Sluice's verified TLS client is
+//! Zig's TLS client with every certificate, peer and anchor, decoded and
+//! checked by `packages/tls/certificate_policy.zig` before Zig parses it.
 //!
 //! The example sets no deadlines: a peer that stalls without closing keeps it
 //! waiting. Run it under a supervisor (the fixture test uses a wall-clock
@@ -98,7 +99,8 @@ pub fn parseDialOverride(text: []const u8) error{InvalidDialAddress}!net.IpAddre
 }
 
 pub const Trust = union(enum) {
-    /// Operating-system trust store (`Bundle.rescan`, plus the OS verifier on Windows).
+    /// Operating-system trust store (`Bundle.rescan`; on Windows the OS may
+    /// supply a missing root, which must then pass the same anchor policy).
     system,
     /// Only the PEM roots in this file (a private CA); the OS store is never consulted.
     ca_file: []const u8,
@@ -110,7 +112,7 @@ pub const Roots = struct {
     allocator: std.mem.Allocator,
     lock: Io.RwLock = .init,
     /// True for `.ca_file`: a chain `bundle` does not authorize is rejected
-    /// rather than handed to the OS verifier.
+    /// without asking the OS for a missing root.
     exclusive: bool,
 
     pub fn deinit(self: *Roots) void {

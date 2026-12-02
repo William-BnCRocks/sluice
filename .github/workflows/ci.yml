@@ -21,9 +21,12 @@ jobs:
       - name: Verify exclusive HTTPS roots with a Windows-trusted fixture issuer
         working-directory: examples/core-https
         run: |
+          zig build test -j2 --summary all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           zig build -j2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python fixture_test.py zig-out/bin/core-https.exe --windows-runner-root
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   profile-matrix:
     runs-on: ubuntu-latest
@@ -55,7 +58,7 @@ jobs:
           version: 0.17.1
 
       - name: Check formatting
-        run: zig fmt --check packages cmd build.zig examples/hello-server/main.zig examples/hello-server/build.zig examples/sim-demo/main.zig examples/core-https/main.zig examples/core-https/build.zig examples/core-https/derive_tls_client.zig
+        run: zig fmt --check packages cmd build.zig examples/hello-server/main.zig examples/hello-server/build.zig examples/sim-demo/main.zig examples/core-https/main.zig examples/core-https/build.zig examples/core-https/build.zig.zon
 
       - name: Run all package tests (Debug)
         run: zig build test --summary all

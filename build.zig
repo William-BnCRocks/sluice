@@ -9,15 +9,17 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const derive_tool = b.addExecutable(.{
-        .name = "derive_tls_client",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("packages/tls/derive_client.zig"),
-            .target = b.graph.host,
-        }),
+    // The core HTTPS TLS client is derived at build time from the compiler's
+    // own std source; packages/tls/derive_client.zig refuses unaudited sources.
+    const std_tls_client = std.Build.LazyPath.zig_lib.path(b, "std/crypto/tls/Client.zig");
+    const derive_module = b.createModule(.{
+        .root_source_file = b.path("packages/tls/derive_client.zig"),
+        .target = b.graph.host,
     });
+    derive_module.addAnonymousImport("std_tls_client", .{ .root_source_file = std_tls_client });
+    const derive_tool = b.addExecutable(.{ .name = "derive_tls_client", .root_module = derive_module });
     const derive = b.addRunArtifact(derive_tool);
-    derive.addFileArg(std.Build.LazyPath.zig_lib.path(b, "std/crypto/tls/Client.zig"));
+    derive.addFileArg(std_tls_client);
     _ = b.addModule("verified_tls_client", .{
         .root_source_file = derive.addOutputFileArg("Client.zig"),
         .target = target,
@@ -444,6 +446,9 @@ pub fn build(b: *std.Build) void {
         const run_tests = b.addRunArtifact(unit_tests);
         test_step.dependOn(&run_tests.step);
     }
+    // Certificate policy for the core HTTPS client and its build-time derive tool.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = certificate_policy })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = derive_module })).step);
 
     const audit_step = b.step("audit", "Run standalone mechanical audit (fmt check, full unit/DST tests, and Windows core-io cross-compile)");
     const fmt_check = b.addFmt(.{

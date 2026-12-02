@@ -34,13 +34,16 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_cmd.step);
 
     const unit_tests = b.addTest(.{ .root_module = root_module });
-    const test_step = b.step("test", "Run the example's offline unit tests");
+    const test_step = b.step("test", "Run the example, certificate policy and derive tool unit tests");
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     const policy_tests = b.addTest(.{ .root_module = sluice_dep.module("certificate_policy") });
     test_step.dependOn(&b.addRunArtifact(policy_tests).step);
-    const tool_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const tool_module = b.createModule(.{
         .root_source_file = sluice_dep.path("packages/tls/derive_client.zig"),
         .target = b.graph.host,
-    }) });
-    test_step.dependOn(&b.addRunArtifact(tool_tests).step);
+    });
+    tool_module.addAnonymousImport("std_tls_client", .{
+        .root_source_file = std.Build.LazyPath.zig_lib.path(b, "std/crypto/tls/Client.zig"),
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tool_module })).step);
 }

@@ -5,7 +5,7 @@ A standalone HTTPS consumer for the `core` profile. The `core` profile has no C 
 | Layer | API |
 | --- | --- |
 | Name lookup, TCP dial, ciphertext reader and writer | `std.Io.net.HostName.connect`, `std.Io.net.IpAddress.connect`, `std.Io.net.Stream.reader` / `.writer` |
-| TLS, certificate chain and host name checks | `std.crypto.tls.Client` (derived at build time, see [Certificate verification](#certificate-verification)), `std.crypto.Certificate.Bundle` |
+| TLS, certificate chain and host name checks | `std.crypto.tls.Client` (derived at build time with Sluice's certificate decoder and path policy, see [Certificate verification](#certificate-verification)), `std.crypto.Certificate.Bundle` |
 | HTTP/1.1 request encoding, response framing and size limits | `sluice.Transport`, `sluice.executeOnTransport` |
 
 ## Build and run
@@ -13,7 +13,7 @@ A standalone HTTPS consumer for the `core` profile. The `core` profile has no C 
 ```sh
 cd examples/core-https
 zig build                       # sluice is built with .profile = .core; no C sources are compiled
-zig build test                  # offline unit tests for the example and the derive tool
+zig build test                  # offline unit tests: example, certificate policy and derive tool
 ./zig-out/bin/core-https https://example.com/
 ./zig-out/bin/core-https --ca-file ca.pem --connect 127.0.0.1:8443 https://service.internal.test:8443/healthz
 ```
@@ -54,11 +54,29 @@ This example sets no time limits. A peer that stalls without closing keeps it wa
 
 ## Certificate verification
 
-The example imports Sluice's `verified_tls_client` module. It uses the TLS client from the installed Zig compiler. A build tool derives the client in the build cache from the audited Zig 0.17.0 or 0.17.1 source. A changed source digest stops the build until the new implementation has been reviewed. The compiler installation stays untouched.
+The example imports Sluice's `verified_tls_client` module, the standard `std.crypto.tls.Client` interface. Sluice's build derives it in the build cache from the installed compiler's `lib/std/crypto/tls/Client.zig` with `packages/tls/derive_client.zig`. The tool accepts only the audited Zig 0.17.0 and 0.17.1 source; a changed source digest stops the build until the new implementation has been reviewed. The compiler installation stays untouched. Each changed line in the derived file is marked `sluice`.
 
-Zig verifies each signature, validity period and the requested hostname. Sluice checks every issuing certificate, including the selected trust anchor, for CA authority, signing usage when present and the permitted number of intermediate CAs. Extended key usage must permit TLS server authentication when present. A leaf with key usage must permit digital signatures. The client refuses unsupported critical extensions and chains with name constraints, policy mappings, policy constraints or an inhibit-any-policy restriction. These conservative rules can reject legitimate chains that need more certificate-policy support.
+`packages/tls/certificate_policy.zig` sits between the handshake and Zig's certificate parser. Zig's parser follows DER offsets without bounds checks, never compares a certificate's two signature algorithm fields and selects fields by tag number alone. So every certificate the client uses, each one the server sends and the trust anchor that ends the path, is decoded first with a bounds-checked, strict DER decoder. Zig then parses the same isolated bytes, and every field it returns must be the exact byte range the decoder found. Zig still verifies each signature, validity period and the host name.
 
-The same checks apply with system trust and with `--ca-file`. Under system trust, Windows can retrieve a missing root; the client then rechecks the chain against the refreshed root bundle. With `--ca-file` only the selected PEM anchors participate. When Zig provides equivalent checks, the fixture suite can verify a switch to the stock client.
+Supported certificates (anything else is refused with `TlsCertificateNotVerified`):
+
+- X.509 v3 with definite, minimal DER lengths, at most 64 KiB, and identical inner and outer signature algorithm identifiers.
+- RSA keys of 2048, 3072 or 4096 bits, P-256 and P-384 keys as uncompressed points, Ed25519 keys.
+- Signatures with RSA PKCS #1 v1.5 or ECDSA over SHA-256, SHA-384 or SHA-512, or Ed25519. A trust anchor's own signature is never checked, so an anchor may also be a SHA-1 RSA self-signed root. RSA-PSS keys and signatures, P-521 and SHA-1 or SHA-224 signatures on server-sent certificates are refused.
+- UTCTime or GeneralizedTime validity in whole seconds UTC; serial numbers of at most 20 bytes; subject and issuer attributes with string values.
+- subjectAltName entries carrying their exact context-specific tag. DNS names must be RFC 1123 host names in ASCII (letters, digits, inner hyphens, no trailing dot) with an optional whole leftmost `*` label above at least two labels. IP addresses must be 4 or 16 bytes. One malformed entry rejects the certificate.
+
+Path policy:
+
+- Every issuing certificate, including the selected trust anchor, must be a CA, must allow keyCertSign when key usage is present and must permit the number of intermediate CAs below it. Self-issued intermediates do not count.
+- The leaf must not be a CA. When key usage is present it must allow digitalSignature and must not allow keyCertSign.
+- Extended key usage must permit TLS server authentication (or any purpose) whenever it is present, on the leaf and on every issuer.
+- The host name is matched only against DNS and IP subjectAltName entries. A leaf without one is refused; the subject common name is never used.
+- Unknown critical extensions, duplicate extensions, name constraints, policy mappings, policy constraints, inhibit anyPolicy, and the obsolete subjectAltName (2.5.29.7) and basicConstraints (2.5.29.10) identifiers are refused, critical or not. A critical subjectAltName may only hold DNS and IP entries.
+
+The same checks apply with `--ca-file` and with system trust on Windows, Linux and macOS. With an explicit CA file only its anchors participate. Under system trust, Windows can retrieve a missing root; the client then reloads the system roots and accepts the chain only if the refreshed anchor passes the same anchor policy and signs the last certificate. When several anchors share a subject name, only the one Zig's bundle returns is considered. Zig's `Certificate.Bundle` loads the CA file and the system store itself; those are local, trusted inputs, and only the anchor that ends a path goes through the strict decoder.
+
+These rules are deliberately narrower than a browser's. They can reject legitimate chains, for example those that need name constraints, certificate policies, a CN-only server certificate, underscores in DNS names or algorithms outside the list above. The fixture suite can verify a switch to the stock client once Zig provides equivalent checks.
 
 ## When the TLS profile is simpler
 
@@ -70,15 +88,16 @@ If AWS-LC is acceptable, build sluice with `.profile = .tls` and call `sluice.re
 zig build && python3 fixture_test.py zig-out/bin/core-https
 ```
 
-The test needs `python3`, the `openssl` command, a non-empty OS trust store and a hosts file that maps `localhost` to loopback. It uses no external network. It creates a throwaway CA, an unrelated CA and a certificate for `service.core-https.test`. A single-threaded server runs inside the test on an ephemeral `127.0.0.1` port and records the SNI, handshake result and request line of every connection. Each client run has a wall-clock timeout and is killed if it overruns. The test checks:
+The test needs `python3`, the `openssl` command, a non-empty OS trust store and a hosts file that maps `localhost` to loopback. It uses no external network. It creates a throwaway CA, an unrelated CA, a certificate for `service.core-https.test` directly under the CA, and an intermediate CA that allows no further CA below it with an RSA server certificate, a server certificate for client authentication only and a sub-intermediate below it. `openssl verify -purpose sslserver` judges each chain first and must accept the normal ones and reject the others. It also judges the committed fixtures of `certificate_policy.zig`. Single-threaded servers run inside the test on ephemeral `127.0.0.1` ports and record the SNI, handshake result and request line of every connection. Each client run has a wall-clock timeout and is killed if it overruns. The test checks:
 
 - the configured CA and the URL name are accepted over the loopback override, with matching SNI and `Host`;
 - request targets: `?x=1` becomes `/?x=1`, a fragment-only URL requests `/`, and percent-encoded paths and queries are sent unchanged;
 - complete bodies: a 40 KiB `Content-Length` body spanning several TLS records, a multi-chunk chunked body and a body ended by `close_notify`;
 - reported failures: short `Content-Length` and chunked bodies (`Incomplete`), a TCP close without `close_notify` (`TlsConnectionTruncated`) and a body over `max_body_bytes` (`PayloadTooLarge`);
-- rejections that reach this server, which records the SNI and a failed handshake and receives no request: a different URL name (`CertificateHostMismatch`), an unrelated CA (`TlsCertificateNotVerified`), the OS trust store (`TlsCertificateNotVerified`), and `localhost` resolved without `--connect` (`CertificateHostMismatch`).
+- rejections that reach this server, which records the SNI and a failed handshake and receives no request: a different URL name (`CertificateHostMismatch`), an unrelated CA (`TlsCertificateNotVerified`), the OS trust store (`TlsCertificateNotVerified`), and `localhost` resolved without `--connect` (`CertificateHostMismatch`);
+- paths through the intermediate, with the server sending its intermediates: the RSA server is accepted with the CA file; the same chain is rejected under the unrelated CA (`TlsCertificateNotVerified`) and for a different name (`CertificateHostMismatch`); the client-authentication leaf and the CA below the intermediate are rejected before HTTP (`TlsCertificateNotVerified`). Zig's stock client checks neither of the last two.
 
-The Windows CI job temporarily trusts the fixture issuer on its disposable runner. It checks that system trust accepts the server and an unrelated CA file rejects it before HTTP, then removes the fixture root.
+The Windows CI job runs the unit tests, then temporarily trusts the fixture issuer on its disposable runner. It checks that system trust accepts the direct and intermediate servers, that an unrelated CA file rejects the server, and that system trust rejects the client-authentication leaf and the CA below the intermediate before HTTP, then removes the fixture root.
 
 The case that the derived client exists for, an issuer the OS trusts that the CA file leaves out, needs a really OS-trusted certificate, so the offline test cannot cover it without changing a trust store. It is an opt-in check against a public site, and it only distinguishes the derived client from the stock one on Windows:
 
