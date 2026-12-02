@@ -56,11 +56,12 @@ jobs:
       - name: Verify managed route preview, publication, and control access
         run: python3 tests/managed_routes.py zig-out/bin/sluice-server --http2 --http3
 
-      - name: Exercise two-origin proxy scheduling on loopback
+      - name: Verify queued proxy scheduling and HTTP/3 route metrics
         run: |
-          python3 -m venv "$RUNNER_TEMP/queue-tests"
-          "$RUNNER_TEMP/queue-tests/bin/pip" install h2==4.3.0
-          "$RUNNER_TEMP/queue-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --rounds 3 --http2
+          python3 -m venv "$RUNNER_TEMP/route-tests"
+          "$RUNNER_TEMP/route-tests/bin/pip" install h2==4.3.0 aioquic==1.9.2
+          "$RUNNER_TEMP/route-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --rounds 3 --http2
+          "$RUNNER_TEMP/route-tests/bin/python" tests/route_metrics_h3.py zig-out/bin/sluice-server
 
       - name: Verify downstream consumer package build
         run: |
