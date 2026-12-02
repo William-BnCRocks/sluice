@@ -328,7 +328,7 @@ pub fn recvNonBlocking(sock: SocketHandle, buf: []u8) ReadOutcome {
         if (n > 0) return .{ .bytes = @intCast(n) };
         if (n == 0) return .eof;
         const e = std.posix.errno(rc);
-        if (e == .AGAIN) return .would_block;
+        if (e == .AGAIN or e == .INTR) return .would_block;
         return .err;
     }
 }
@@ -353,7 +353,7 @@ pub fn sendNonBlocking(sock: SocketHandle, data: []const u8) WriteOutcome {
         const n: isize = @bitCast(rc);
         if (n > 0) return .{ .bytes = @intCast(n) };
         const e = std.posix.errno(rc);
-        if (e == .AGAIN) return .would_block;
+        if (e == .AGAIN or e == .INTR) return .would_block;
         return .err;
     }
 }
@@ -423,7 +423,7 @@ pub fn Poller(comptime max_fds: usize) type {
                 return .{
                     .sock = pfd.fd,
                     .token = self.tokens[idx],
-                    .readable = (pfd.revents & (win_poll_rdnorm | win_poll_hup)) != 0,
+                    .readable = (pfd.revents & win_poll_rdnorm) != 0 or ((pfd.events & win_poll_rdnorm) != 0 and (pfd.revents & win_poll_hup) != 0),
                     .writable = (pfd.revents & win_poll_wrnorm) != 0,
                     .err = (pfd.revents & (win_poll_err | win_poll_nval)) != 0,
                 };
