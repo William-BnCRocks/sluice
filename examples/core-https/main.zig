@@ -11,10 +11,8 @@
 //! host verification and the `Host` header always use the URL host name.
 //!
 //! Without `--ca-file` the server is checked against the OS trust store. With
-//! it, only the file's roots are trusted. The TLS client is `std`'s, derived at
-//! build time by `derive_tls_client.zig` with one added switch,
-//! `allow_system_fallback`, so that on Windows a chain the file does not
-//! authorize is not passed on to the OS verifier.
+//! it, only the file's roots are trusted. Sluice's verified TLS client uses
+//! stock Zig TLS with a shared certificate policy on each link and anchor.
 //!
 //! The example sets no deadlines: a peer that stalls without closing keeps it
 //! waiting. Run it under a supervisor (the fixture test uses a wall-clock

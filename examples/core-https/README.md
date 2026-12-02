@@ -5,7 +5,7 @@ A standalone HTTPS consumer for the `core` profile. The `core` profile has no C 
 | Layer | API |
 | --- | --- |
 | Name lookup, TCP dial, ciphertext reader and writer | `std.Io.net.HostName.connect`, `std.Io.net.IpAddress.connect`, `std.Io.net.Stream.reader` / `.writer` |
-| TLS, certificate chain and host name checks | `std.crypto.tls.Client` (derived at build time, see [Exclusive `--ca-file` roots](#exclusive---ca-file-roots)), `std.crypto.Certificate.Bundle` |
+| TLS, certificate chain and host name checks | `std.crypto.tls.Client` (derived at build time, see [Certificate verification](#certificate-verification)), `std.crypto.Certificate.Bundle` |
 | HTTP/1.1 request encoding, response framing and size limits | `sluice.Transport`, `sluice.executeOnTransport` |
 
 ## Build and run
@@ -52,19 +52,13 @@ This example sets no time limits. A peer that stalls without closing keeps it wa
 
 `HostName.connect` dials every address the name resolves to. For URLs from untrusted input, resolve with `HostName.lookup`, check each address with `sluice.client.isSsrfBlockedWithPolicy`, and pass an allowed one as the dial address.
 
-## Exclusive `--ca-file` roots
+## Certificate verification
 
-In Zig 0.17, `std.crypto.tls.Client` on Windows passes a chain that the caller's bundle does not authorize to the OS verifier (`Certificate.Chain`), accepts it if Windows trusts it, and may replace the bundle with a rescan of the OS store. On Linux and macOS `Certificate.Chain` is `void` and the bundle is already the only authority. The client has no option to turn the fallback off and does not expose the peer certificate for a check of our own.
+The example imports Sluice's `verified_tls_client` module. It uses the TLS client from the installed Zig compiler. A build tool derives the client in the build cache from the audited Zig 0.17.0 or 0.17.1 source. A changed source digest stops the build until the new implementation has been reviewed. The compiler installation stays untouched.
 
-So `build.zig` runs `derive_tls_client.zig`, a small host tool, on `std/crypto/tls/Client.zig` from the running compiler's lib directory and writes the result into the build cache as the `tls_client` module. The tool:
+Zig verifies each signature, validity period and the requested hostname. Sluice checks every issuing certificate, including the selected trust anchor, for CA authority, signing usage when present and the permitted number of intermediate CAs. Extended key usage must permit TLS server authentication when present. A leaf with key usage must permit digital signatures. The client refuses unsupported critical extensions and chains with name constraints, policy mappings, policy constraints or an inhibit-any-policy restriction. These conservative rules can reject legitimate chains that need more certificate-policy support.
 
-- normalizes CRLF to LF and refuses any source whose SHA-256 is not in its audited list (currently the identical `Client.zig` of Zig 0.17.0 and 0.17.1). An unknown standard library fails the build with a message naming the digest; it never falls back to stock behavior;
-- requires each edit anchor to match exactly once, then changes `@import("../../std.zig")` to `@import("std")` and adds `Options.ca.bundle.allow_system_fallback: bool = true`. When it is `false`, the chain is not collected for the OS and the handshake fails with `TlsCertificateNotVerified` before `chain.verify` or a rescan. Edited lines are marked `sluice`;
-- prepends Zig's MIT license and the source version and digest.
-
-Everything else, including all cryptography, certificate parsing and `Bundle`, is the compiler's own `std`. Only this example's build runs the tool; sluice's own build and other sluice consumers never do.
-
-When Zig ships native control over the OS fallback, delete `derive_tls_client.zig` and its steps in `build.zig`, import `std.crypto.tls.Client` again, and map `Roots.exclusive` to the native option in `Connection.open`. `Trust`, `Roots`, the CLI and the tests stay the same. A newer Zig before then needs its `Client.zig` audited and its digest added.
+The same checks apply with system trust and with `--ca-file`. Under system trust, Windows can retrieve a missing root; the client then rechecks the chain against the refreshed root bundle. With `--ca-file` only the selected PEM anchors participate. When Zig provides equivalent checks, the fixture suite can verify a switch to the stock client.
 
 ## When the TLS profile is simpler
 
