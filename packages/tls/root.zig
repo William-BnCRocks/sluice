@@ -68,6 +68,9 @@ pub const PeerCert = struct {
     serial: u64,
     serial_bytes: [serial_bytes_max]u8 = @splat(0),
     serial_len: u8 = 0,
+    /// Optional SHA-256 digest of the DER-encoded issuer distinguished name (`X509_get_issuer_name`).
+    /// When present, issuer-scoped revocations in `RevocationList` must match this digest.
+    issuer_sha256: ?[32]u8 = null,
     sha256: [32]u8,
     not_after_epoch: i64,
 
@@ -85,21 +88,101 @@ pub const PeerCert = struct {
 };
 
 /// Fixed-capacity mTLS revocation deny-list storing both canonical 1..20 byte RFC 5280
-/// serial numbers and 64-bit integer serial representations.
+/// serial numbers and optional issuer DN SHA-256 digests so multi-CA trust stores never
+/// collide on identical serial numbers across unrelated CAs.
 pub const RevocationList = struct {
     serials: [revocations_max]u64 = @splat(0),
     serial_bytes: [revocations_max][serial_bytes_max]u8 = @splat(@splat(0)),
     serial_lens: [revocations_max]u8 = @splat(0),
+    issuer_sha256s: [revocations_max][32]u8 = @splat(@splat(0)),
+    has_issuer: [revocations_max]bool = @splat(false),
     count: u32 = 0,
 
-    pub fn revokeBytes(self: *RevocationList, raw_serial: []const u8) error{ InvalidSerial, RevocationListFull }!void {
+    fn entryMatchesSerial(self: *const RevocationList, idx: usize, norm: []const u8, maybe_u64: ?u64) bool {
+        const len = self.serial_lens[idx];
+        if (len == 0) {
+            if (maybe_u64) |v| {
+                return self.serials[idx] != 0 and self.serials[idx] == v;
+            }
+            return false;
+        }
+        return len == norm.len and std.mem.eql(u8, self.serial_bytes[idx][0..len], norm);
+    }
+
+    fn entryMatchesIssuer(self: *const RevocationList, idx: usize, issuer_sha256: ?[32]u8) bool {
+        if (!self.has_issuer[idx]) return true;
+        // Fail closed when a caller omits issuer_sha256 against an issuer-scoped revocation.
+        const actual = issuer_sha256 orelse return true;
+        return std.crypto.timing_safe.eql([32]u8, self.issuer_sha256s[idx], actual);
+    }
+
+    fn hasExactEntry(self: *const RevocationList, norm: []const u8, issuer_sha256: ?[32]u8) bool {
+        const maybe_u64: ?u64 = if (norm.len <= 8) blk: {
+            var v: u64 = 0;
+            for (norm) |b| v = (v << 8) | b;
+            break :blk v;
+        } else null;
+        for (0..self.count) |i| {
+            if (!self.entryMatchesSerial(i, norm, maybe_u64)) continue;
+            if (!self.has_issuer[i]) return true; // wildcard entry already covers all issuers
+            if (issuer_sha256) |iss| {
+                if (std.crypto.timing_safe.eql([32]u8, self.issuer_sha256s[i], iss)) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn revokeBytesForIssuer(
+        self: *RevocationList,
+        issuer_sha256: ?[32]u8,
+        raw_serial: []const u8,
+    ) error{ InvalidSerial, RevocationListFull }!void {
         const norm = try normalizeSerialBytes(raw_serial);
-        if (self.isRevokedBytes(norm)) return;
+        if (self.hasExactEntry(norm, issuer_sha256)) return;
+        if (issuer_sha256 == null) {
+            const maybe_u64: ?u64 = if (norm.len <= 8) blk: {
+                var v: u64 = 0;
+                for (norm) |b| v = (v << 8) | b;
+                break :blk v;
+            } else null;
+            var upgraded = false;
+            var i: usize = 0;
+            while (i < self.count) {
+                if (self.entryMatchesSerial(i, norm, maybe_u64)) {
+                    if (!upgraded) {
+                        self.has_issuer[i] = false;
+                        @memset(&self.issuer_sha256s[i], 0);
+                        upgraded = true;
+                        i += 1;
+                    } else {
+                        const last: usize = self.count - 1;
+                        if (i != last) {
+                            self.serials[i] = self.serials[last];
+                            self.serial_bytes[i] = self.serial_bytes[last];
+                            self.serial_lens[i] = self.serial_lens[last];
+                            self.issuer_sha256s[i] = self.issuer_sha256s[last];
+                            self.has_issuer[i] = self.has_issuer[last];
+                        }
+                        self.count -= 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if (upgraded) return;
+        }
         if (self.count >= revocations_max) return error.RevocationListFull;
         const idx = self.count;
         @memset(&self.serial_bytes[idx], 0);
         @memcpy(self.serial_bytes[idx][0..norm.len], norm);
         self.serial_lens[idx] = @intCast(norm.len);
+        if (issuer_sha256) |iss| {
+            self.issuer_sha256s[idx] = iss;
+            self.has_issuer[idx] = true;
+        } else {
+            @memset(&self.issuer_sha256s[idx], 0);
+            self.has_issuer[idx] = false;
+        }
         if (norm.len <= 8) {
             var v: u64 = 0;
             for (norm) |b| v = (v << 8) | b;
@@ -114,7 +197,29 @@ pub const RevocationList = struct {
         assert(self.count <= revocations_max);
     }
 
-    pub fn isRevokedBytes(self: *const RevocationList, raw_serial: []const u8) bool {
+    pub fn revokeForIssuer(
+        self: *RevocationList,
+        issuer_sha256: [32]u8,
+        serial: u64,
+    ) error{RevocationListFull}!void {
+        assert(serial > 0);
+        var buf: [8]u8 = undefined;
+        const norm = encodeU64SerialBytes(serial, &buf);
+        self.revokeBytesForIssuer(issuer_sha256, norm) catch |err| switch (err) {
+            error.RevocationListFull => return error.RevocationListFull,
+            error.InvalidSerial => unreachable,
+        };
+    }
+
+    pub fn revokeBytes(self: *RevocationList, raw_serial: []const u8) error{ InvalidSerial, RevocationListFull }!void {
+        return self.revokeBytesForIssuer(null, raw_serial);
+    }
+
+    pub fn isRevokedBytesForIssuer(
+        self: *const RevocationList,
+        issuer_sha256: ?[32]u8,
+        raw_serial: []const u8,
+    ) bool {
         assert(self.count <= revocations_max);
         const norm = normalizeSerialBytes(raw_serial) catch return false;
         const maybe_u64: ?u64 = if (norm.len <= 8) blk: {
@@ -123,35 +228,69 @@ pub const RevocationList = struct {
             break :blk v;
         } else null;
         for (0..self.count) |i| {
-            const len = self.serial_lens[i];
-            if (len == 0) {
-                if (maybe_u64) |v| {
-                    if (self.serials[i] != 0 and self.serials[i] == v) return true;
-                }
-            } else if (len == norm.len and std.mem.eql(u8, self.serial_bytes[i][0..len], norm)) {
+            if (self.entryMatchesSerial(i, norm, maybe_u64) and self.entryMatchesIssuer(i, issuer_sha256)) {
                 return true;
             }
         }
         return false;
     }
 
+    pub fn isRevokedBytes(self: *const RevocationList, raw_serial: []const u8) bool {
+        return self.isRevokedBytesForIssuer(null, raw_serial);
+    }
+
     pub fn revoke(self: *RevocationList, serial: u64) error{RevocationListFull}!void {
         assert(serial > 0);
         var buf: [8]u8 = undefined;
         const norm = encodeU64SerialBytes(serial, &buf);
-        self.revokeBytes(norm) catch |err| switch (err) {
+        self.revokeBytesForIssuer(null, norm) catch |err| switch (err) {
             error.RevocationListFull => return error.RevocationListFull,
             error.InvalidSerial => unreachable,
         };
     }
 
-    pub fn isRevoked(self: *const RevocationList, serial: u64) bool {
+    pub fn isRevokedForIssuer(self: *const RevocationList, issuer_sha256: ?[32]u8, serial: u64) bool {
         if (serial == 0) return false;
         var buf: [8]u8 = undefined;
         const norm = encodeU64SerialBytes(serial, &buf);
-        if (self.isRevokedBytes(norm)) return true;
-        for (self.serials[0..self.count], self.serial_lens[0..self.count]) |s, len| {
-            if (len == 0 and s == serial) return true;
+        if (self.isRevokedBytesForIssuer(issuer_sha256, norm)) return true;
+        for (0..self.count) |i| {
+            if (self.serial_lens[i] == 0 and self.serials[i] == serial and self.entryMatchesIssuer(i, issuer_sha256)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn isRevoked(self: *const RevocationList, serial: u64) bool {
+        return self.isRevokedForIssuer(null, serial);
+    }
+
+    pub fn isRevokedBytesWildcard(self: *const RevocationList, raw_serial: []const u8) bool {
+        assert(self.count <= revocations_max);
+        const norm = normalizeSerialBytes(raw_serial) catch return false;
+        const maybe_u64: ?u64 = if (norm.len <= 8) blk: {
+            var v: u64 = 0;
+            for (norm) |b| v = (v << 8) | b;
+            break :blk v;
+        } else null;
+        for (0..self.count) |i| {
+            if (!self.has_issuer[i] and self.entryMatchesSerial(i, norm, maybe_u64)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn isRevokedWildcard(self: *const RevocationList, serial: u64) bool {
+        if (serial == 0) return false;
+        var buf: [8]u8 = undefined;
+        const norm = encodeU64SerialBytes(serial, &buf);
+        if (self.isRevokedBytesWildcard(norm)) return true;
+        for (0..self.count) |i| {
+            if (!self.has_issuer[i] and self.serial_lens[i] == 0 and self.serials[i] == serial) {
+                return true;
+            }
         }
         return false;
     }
@@ -159,8 +298,8 @@ pub const RevocationList = struct {
     pub fn isPeerRevoked(self: *const RevocationList, peer: *const PeerCert) bool {
         var tmp: [8]u8 = undefined;
         const norm = peer.canonicalSerialBytes(&tmp);
-        if (norm.len > 0 and self.isRevokedBytes(norm)) return true;
-        return self.isRevoked(peer.serial);
+        if (norm.len > 0 and self.isRevokedBytesForIssuer(peer.issuer_sha256, norm)) return true;
+        return self.isRevokedForIssuer(peer.issuer_sha256, peer.serial);
     }
 
     /// Parses a `0x`/`0X`-prefixed 1..40 hex-digit RFC 5280 serial or an unprefixed decimal `u64` serial
@@ -284,4 +423,73 @@ test "RevocationList isRevokedBytes matches u64 revoke, direct serials field wri
     try rev.revokeBytes(&s16_a);
     try std.testing.expect(rev.isRevokedBytes(&s16_a));
     try std.testing.expect(!rev.isRevokedBytes(&s16_b));
+}
+
+test "RevocationList scopes revocations by issuer_sha256 across multi-CA trust stores while preserving wildcard revocations" {
+    var rev = RevocationList{};
+    const ca_a: [32]u8 = @splat(0xAA);
+    const ca_b: [32]u8 = @splat(0xBB);
+    const shared_serial = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09 };
+
+    try rev.revokeBytesForIssuer(ca_a, &shared_serial);
+    try std.testing.expect(rev.isRevokedBytesForIssuer(ca_a, &shared_serial));
+    try std.testing.expect(!rev.isRevokedBytesForIssuer(ca_b, &shared_serial));
+    // Omitting issuer_sha256 fails closed against issuer-scoped revocations.
+    try std.testing.expect(rev.isRevokedBytes(&shared_serial));
+
+    const peer_a = PeerCert{
+        .subject_cn = "svc-a",
+        .san_uri = "spiffe://ca-a/svc",
+        .serial = 777,
+        .serial_bytes = blk: {
+            var b: [serial_bytes_max]u8 = @splat(0);
+            @memcpy(b[0..shared_serial.len], &shared_serial);
+            break :blk b;
+        },
+        .serial_len = shared_serial.len,
+        .issuer_sha256 = ca_a,
+        .sha256 = @splat(0x11),
+        .not_after_epoch = 2_000_000_000,
+    };
+    var peer_b = peer_a;
+    peer_b.issuer_sha256 = ca_b;
+
+    try std.testing.expect(rev.isPeerRevoked(&peer_a));
+    try std.testing.expect(!rev.isPeerRevoked(&peer_b));
+
+    // Wildcard revocation (issuer_sha256 = null) revokes across all issuers.
+    try rev.revoke(9001);
+    var peer_b_9001 = peer_b;
+    peer_b_9001.serial = 9001;
+    peer_b_9001.serial_len = 0;
+    try std.testing.expect(rev.isPeerRevoked(&peer_b_9001));
+}
+
+test "RevocationList fails closed on null PeerCert issuer_sha256 and upgrades scoped entries to wildcard when full" {
+    var rev = RevocationList{};
+    const ca_a: [32]u8 = @splat(0x1A);
+    const ca_b: [32]u8 = @splat(0x2B);
+
+    try rev.revokeForIssuer(ca_a, 42);
+    const default_peer = PeerCert{
+        .subject_cn = "svc",
+        .san_uri = "spiffe://svc",
+        .serial = 42,
+        .sha256 = @splat(0x33),
+        .not_after_epoch = 2_000_000_000,
+    };
+    try std.testing.expect(rev.isPeerRevoked(&default_peer));
+    try std.testing.expect(rev.isRevoked(42));
+    try std.testing.expect(!rev.isRevokedForIssuer(ca_b, 42));
+
+    // Fill all revocations_max slots with issuer-scoped entries, then broaden serial 42 to wildcard in place.
+    var serial: u64 = 1000;
+    while (rev.count < revocations_max) : (serial += 1) {
+        try rev.revokeForIssuer(ca_a, serial);
+    }
+    try std.testing.expectEqual(revocations_max, rev.count);
+    try rev.revoke(42);
+    try std.testing.expectEqual(revocations_max, rev.count);
+    try std.testing.expect(rev.isRevokedForIssuer(ca_a, 42));
+    try std.testing.expect(rev.isRevokedForIssuer(ca_b, 42));
 }

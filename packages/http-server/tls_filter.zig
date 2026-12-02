@@ -62,6 +62,7 @@ pub fn extractPeerCertFromSsl(
 
     const serial = pki.x509.extractCertSerialForPeer(peer) catch return null;
     const raw_serial = pki.x509.extractCertSerialBytes(peer) catch return null;
+    const issuer_sha256 = pki.x509.computeIssuerSha256(peer) catch return null;
     const sha256 = pki.x509.computeCertSha256(peer) catch return null;
     const not_after_epoch = pki.x509.extractCertNotAfterEpoch(peer) catch return null;
 
@@ -106,6 +107,7 @@ pub fn extractPeerCertFromSsl(
         .serial = serial,
         .serial_bytes = raw_serial.bytes,
         .serial_len = raw_serial.len,
+        .issuer_sha256 = issuer_sha256,
         .sha256 = sha256,
         .not_after_epoch = not_after_epoch,
     };
@@ -795,6 +797,14 @@ test "Tls13BioFilter.ConnState.extractPeerCert returns verified mTLS CN, SPIFFE 
     try std.testing.expectEqualStrings("agent-7", pc.subject_cn);
     try std.testing.expectEqualStrings("spiffe://cluster.local/agent-7", pc.san_uri);
     try std.testing.expectEqual(@as(u64, 200), pc.serial);
+    const expected_issuer = try pki.x509.computeSubjectSha256(harness.inter_ca.cert);
+    try std.testing.expectEqual(@as(?[32]u8, expected_issuer), pc.issuer_sha256);
+    var rev = tls.RevocationList{};
+    const other_ca: [32]u8 = @splat(0xEE);
+    try rev.revokeForIssuer(other_ca, 200);
+    try std.testing.expect(!rev.isPeerRevoked(&pc));
+    try rev.revokeForIssuer(expected_issuer, 200);
+    try std.testing.expect(rev.isPeerRevoked(&pc));
     try std.testing.expect(pc.not_after_epoch > 1_700_000_000);
     try std.testing.expect(!pc.isExpired(pc.not_after_epoch - 1));
     try std.testing.expect(pc.isExpired(pc.not_after_epoch));

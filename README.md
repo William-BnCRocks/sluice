@@ -111,6 +111,8 @@ zig build -Dtarget=aarch64-linux -Doptimize=ReleaseFast
 zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast
 ```
 
+`--static-dir` serves files up to 64 KiB over HTTP/1.1 and HTTP/2. Larger files receive 413. The HTTP/3 listener does not serve this directory.
+
 ### Quick Start: Reverse Proxy & Zig Library
 
 Run `sluice-server` directly in front of an upstream service (one-liner or declarative JSON config):
@@ -122,6 +124,20 @@ Run `sluice-server` directly in front of an upstream service (one-liner or decla
 # Declarative host/path routing, ACME cert persistence, and systemd LISTEN_FDS
 ./zig-out/bin/sluice-server --config deploy/sluice.example.json --cert-dir /var/lib/sluice/certs
 ```
+
+### Route metrics
+
+The authenticated `/metrics` scrape includes `sluice_route_request_duration_seconds`, a Prometheus histogram in seconds. Its `_count` series counts responses handed to the transport. Its buckets and sum measure elapsed time from admission by the request dispatcher through response handoff, including upstream wait time. For streaming responses the measurement ends at header and body-source handoff. `sluice_route_requests_canceled_total` counts failed handoffs separately. `sluice_tcp_connections_active` reports the active TCP connections.
+
+Proxy series use the configured host pattern, path prefix and upstream endpoint. A wildcard route has one series across all matching hosts and query strings. An upstream change creates a distinct series. Unchanged routes retain their counters through configuration reloads. The bounded registry keeps recently retired meters until their slots are needed and protects any meter with a request in flight.
+
+The existing process-wide histogram remains available. Spans use a wall-clock start, a monotonic duration and the caller's valid W3C trace ID and parent span ID. These spans measure local work. The proxy forwards the caller's trace context unchanged, so the caller span is the parent of both the Sluice and upstream spans.
+
+### Two-origin proxy experiment
+
+On Linux, add `--origin-queue-prototype` to a server started with `--routes-file` and an admin token. The TCP listener uses two upstream HTTP/1.1 connections at most, each with four request slots including the active exchange. Each request keeps its admitted destination and table generation. Capacity exhaustion returns 503. Connects get 500 ms, requests get 1.5 s from admission, and an unused socket expires after 5 s. A connection is reusable only after the proxy consumes a complete self-delimited response. Idle connections from an older route generation are retired. These limits are fixed for the experiment.
+
+Run `python3 tests/origin_queues.py zig-out/bin/sluice-server --baseline`, then run the same command without `--baseline`. Both runs use the same TLS frontend and two loopback origins. The report includes median health and fast-origin latency and counts the sockets accepted upstream. The experiment also checks that a request expiring after live route replacement records its full wait against the original upstream. With the Python `h2` package installed, add `--http2` to check that canceling one stream increments the cancellation counter for its route while another stream on the same connection completes.
 
 ### Preview and publish HTTP proxy routes
 

@@ -58,6 +58,7 @@ pub const TraceContext = struct {
 pub const SpanRecord = struct {
     trace_id: [16]u8,
     span_id: [8]u8,
+    parent_span_id: ?[8]u8 = null,
     start_ns: i64,
     duration_ns: u64,
     status_code: u16,
@@ -492,12 +493,17 @@ pub fn formatOtlpJsonBatch(
         var span_hex: [16]u8 = undefined;
         encodeLowerHex(&rec.trace_id, &trace_hex);
         encodeLowerHex(&rec.span_id, &span_hex);
-        const end_ns: i64 = rec.start_ns + @as(i64, @intCast(rec.duration_ns));
+        var parent_buf: [40]u8 = undefined;
+        const parent_field = if (rec.parent_span_id) |parent|
+            std.fmt.bufPrint(&parent_buf, "\"parentSpanId\":\"{s}\",", .{std.fmt.bytesToHex(parent, .lower)}) catch unreachable
+        else
+            "";
+        const end_ns = rec.start_ns +| (std.math.cast(i64, rec.duration_ns) orelse std.math.maxInt(i64));
 
         const item = try std.fmt.bufPrint(
             out[pos..],
-            "{{\"traceId\":\"{s}\",\"spanId\":\"{s}\",\"startTimeUnixNano\":\"{d}\",\"endTimeUnixNano\":\"{d}\",\"attributes\":[{{\"key\":\"http.response.status_code\",\"value\":{{\"intValue\":\"{d}\"}}}}]}}",
-            .{ trace_hex, span_hex, rec.start_ns, end_ns, rec.status_code },
+            "{{\"traceId\":\"{s}\",\"spanId\":\"{s}\",{s}\"startTimeUnixNano\":\"{d}\",\"endTimeUnixNano\":\"{d}\",\"attributes\":[{{\"key\":\"http.response.status_code\",\"value\":{{\"intValue\":\"{d}\"}}}}]}}",
+            .{ trace_hex, span_hex, parent_field, rec.start_ns, end_ns, rec.status_code },
         );
         pos += item.len;
     }
