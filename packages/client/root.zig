@@ -366,7 +366,8 @@ pub const RequestOptions = struct {
     host: []const u8 = "localhost",
     headers: []const http_wire.Header = &.{},
     body: []const u8 = "",
-    /// When set, body must be empty. Reader storage must be disjoint from wire_scratch.
+    /// When set, body must be empty. Keep the reader and its source storage
+    /// disjoint from both wire_scratch and head_buf.
     upload: ?Upload = null,
     /// Complete exchanges stream the body to this sink and return streamed_bytes.
     /// Its writer storage must be disjoint from both exchange buffers.
@@ -526,6 +527,11 @@ pub fn readResponseHeadOnTransport(
     if ((opts.upload != null or opts.response_sink != null) and buffersOverlap(wire_scratch, head_buf)) {
         return error.OverlappingBuffers;
     }
+    if (opts.upload) |upload| {
+        if (buffersOverlap(upload.reader.buffer, wire_scratch) or buffersOverlap(upload.reader.buffer, head_buf)) {
+            return error.OverlappingBuffers;
+        }
+    }
     var receiver: HeadReader = .{ .head_buf = head_buf };
     if (try sendRequest(transport, opts, wire_scratch, &receiver)) |early| return early;
     return (try receiver.readHead(transport, opts, false)).?;
@@ -601,6 +607,7 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
         std.crypto.secureZero(u8, wire_scratch[0..head.len]);
         var remaining = upload.length;
         while (remaining != 0) {
+            try transport.checkActive();
             if (transport.readAvailableFn != null) {
                 if (try receiver.readHead(transport, opts, true)) |early| {
                     if (early.status < 300) return error.IncompleteUpload;
@@ -1442,7 +1449,8 @@ test "TCP writer selection exhausts the deadline before delivering prefetched bo
     defer stream.close(io);
     var peer = try listener.accept(io);
     defer peer.close(io);
-    try peer.writeAll(io, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx");
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx";
+    try peer.writeAll(io, reply);
 
     var tcp: TcpTransportCtx = .{ .io = io, .stream = &stream, .deadline_ns = null };
     const Sink = struct {
@@ -1452,6 +1460,7 @@ test "TCP writer selection exhausts the deadline before delivering prefetched bo
         fn select(ctx: *anyopaque, head: *const ResponseHead) !*std.Io.Writer {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             try std.testing.expectEqual(200, head.status);
+            try std.testing.expectEqualStrings("x", head.initial_body);
             self.selected = true;
             self.tcp.deadline_ns = std.Io.Clock.awake.now(self.tcp.io).nanoseconds;
             return &self.writer;
@@ -1461,7 +1470,19 @@ test "TCP writer selection exhausts the deadline before delivering prefetched bo
     var sink: Sink = .{ .tcp = &tcp, .writer = .fixed(&out) };
     var wire: [128]u8 = undefined;
     var head: [128]u8 = undefined;
-    try std.testing.expectError(error.ReadTimeout, executeOnTransport(tcp.transport(), .{
+    var transport = tcp.transport();
+    transport.readFn = struct {
+        fn readReply(ctx: *anyopaque, dest: []u8) !usize {
+            var n: usize = 0;
+            while (n < reply.len) {
+                const count = try TcpTransportCtx.read(ctx, dest[n..reply.len]);
+                if (count == 0) return error.Incomplete;
+                n += count;
+            }
+            return n;
+        }
+    }.readReply;
+    try std.testing.expectError(error.ReadTimeout, executeOnTransport(transport, .{
         .response_sink = .{ .ctx = &sink, .selectWriter = Sink.select },
     }, &wire, &head));
     try std.testing.expect(sink.selected);

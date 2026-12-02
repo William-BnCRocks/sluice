@@ -316,8 +316,13 @@ test "streaming rejects overlapping exchange buffers before sending" {
     try expectError(error.OverlappingBuffers, client.readResponseHeadOnTransport(exchange.transport(), upload, &shared, &shared));
     try expectError(error.OverlappingBuffers, client.executeOnTransport(exchange.transport(), .{ .response_sink = sink }, shared[32..], shared[0..64]));
     try expectError(error.OverlappingBuffers, client.executeOnTransport(exchange.transport(), .{ .response_sink = sink }, shared[0..64], shared[32..]));
+    reader = .fixed(shared[16..32]);
+    try expectError(error.OverlappingBuffers, client.readResponseHeadOnTransport(exchange.transport(), upload, shared[0..128], shared[128..]));
+    reader = .fixed(shared[192..224]);
+    try expectError(error.OverlappingBuffers, client.readResponseHeadOnTransport(exchange.transport(), upload, shared[0..128], shared[128..]));
     try expectEqual(0, exchange.writes);
 
+    reader = .fixed("");
     _ = try client.readResponseHeadOnTransport(exchange.transport(), upload, shared[0..128], shared[128..]);
     exchange = .{ .request = .fixed(&request), .response = reply };
     const response = try client.executeOnTransport(exchange.transport(), .{}, &shared, &shared);
