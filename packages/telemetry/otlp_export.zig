@@ -27,6 +27,7 @@ const HostName = net.HostName;
 const HttpClient = std.http.Client;
 const Certificate = std.crypto.Certificate;
 const TlsClient = @import("verified_tls_client");
+const TlsHost = @FieldType(TlsClient.Options, "host");
 const SpanRecord = telemetry.SpanRecord;
 
 /// Collector address parsed from `http[s]://HOST[:PORT][/PATH]`.
@@ -34,7 +35,9 @@ const SpanRecord = telemetry.SpanRecord;
 /// HOST is a DNS name, an IPv4 literal or a bracketed IPv6 literal. The worker
 /// dials resolved addresses but keeps HOST for `Host`, TLS server name and
 /// certificate verification. `https` uses the system root certificates; a
-/// trailing dot is kept in `Host` and left out of the TLS server name.
+/// trailing dot is kept in `Host` and left out of the TLS server name. An IP
+/// HOST sends no server name and must match an iPAddress subjectAltName of
+/// the certificate byte for byte.
 /// PORT defaults to 4318 and PATH defaults to `/v1/traces`.
 pub const Endpoint = struct {
     pub const Scheme = enum { http, https };
@@ -73,6 +76,22 @@ pub const Endpoint = struct {
     fn tlsName(self: *const Endpoint) []const u8 {
         const h = self.host();
         return std.mem.cutSuffix(u8, h, ".") orelse h;
+    }
+
+    /// Identity the collector certificate must prove. An address is never
+    /// matched against DNS names or the common name; `ip` holds its bytes.
+    fn tlsHost(self: *const Endpoint, ip: *[16]u8) TlsHost {
+        const name = self.tlsName();
+        return switch (std.Io.net.IpAddress.parse(name, 0) catch return .{ .explicit = name }) {
+            .ip4 => |a| ip4: {
+                ip[0..4].* = a.bytes;
+                break :ip4 .{ .ip_address = ip[0..4] };
+            },
+            .ip6 => |a| ip6: {
+                ip.* = a.bytes;
+                break :ip6 .{ .ip_address = ip };
+            },
+        };
     }
 
     pub fn parse(text: []const u8) error{InvalidOtlpEndpoint}!Endpoint {
@@ -323,22 +342,25 @@ const Session = struct {
         self.state = .plain;
     }
 
-    /// Authenticates the collector as `server_name` against `roots`.
-    fn handshake(self: *Session, io: std.Io, gpa: std.mem.Allocator, server_name: []const u8, roots: *Roots) !void {
+    /// Authenticates the collector as `endpoint`'s host against `roots`.
+    fn handshake(self: *Session, io: std.Io, gpa: std.mem.Allocator, endpoint: *const Endpoint, roots: *Roots) !void {
         assert(self.state == .plain and roots.loaded);
         var entropy: [TlsClient.Options.entropy_len]u8 = undefined;
         try io.randomSecure(&entropy);
         defer std.crypto.secureZero(u8, &entropy);
+        var ip: [16]u8 = undefined;
         self.tls = try TlsClient.init(&self.socket_reader.interface, &self.socket_writer.interface, .{
-            .host = .{ .explicit = server_name },
-            .ca = .{ .bundle = .{
-                .gpa = gpa,
-                .io = io,
-                .lock = &roots.lock,
-                .bundle = &roots.bundle,
-                // Online root retrieval can outlive the attempt deadline.
-                .allow_system_fallback = false,
-            } },
+            .host = endpoint.tlsHost(&ip),
+            .ca = .{
+                .bundle = .{
+                    .gpa = gpa,
+                    .io = io,
+                    .lock = &roots.lock,
+                    .bundle = &roots.bundle,
+                    // Online root retrieval can outlive the attempt deadline.
+                    .allow_system_fallback = false,
+                },
+            },
             .read_buffer = &self.plain_in,
             .write_buffer = &self.plain_out,
             .entropy = &entropy,
@@ -498,6 +520,11 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
         pub fn trustOnly(self: *Self, bundle: Certificate.Bundle) void {
             assert(!self.roots.loaded);
             self.roots = .{ .bundle = bundle, .loaded = true };
+        }
+
+        /// Frees what `run` would have, for an exporter whose worker never started.
+        pub fn discard(self: *Self) void {
+            self.roots.deinit(self.gpa);
         }
 
         /// Worker body. Returns after `stop` once the queue is flushed or
@@ -749,7 +776,7 @@ fn exchange(
         return err;
     });
     defer session.close(io);
-    if (endpoint.scheme == .https) session.handshake(io, gpa, endpoint.tlsName(), roots) catch |err| {
+    if (endpoint.scheme == .https) session.handshake(io, gpa, endpoint, roots) catch |err| {
         resolver.invalidate();
         return err;
     };
@@ -792,11 +819,11 @@ fn exchange(
     // close is `TlsConnectionTruncated`, reported as `ReadFailed` here.
     const len = reader.readSliceShort(&scratch.body) catch return session.http.body_err orelse error.ReadFailed;
     if (len == scratch.body.len) {
-        const extra = reader.discard(.limited(1)) catch |err| switch (err) {
-            error.EndOfStream => 0,
-            error.ReadFailed => return session.http.body_err orelse error.ReadFailed,
-        };
-        if (extra != 0) return .unconfirmed;
+        // Waits for one more byte or the end of the body; a read that makes
+        // no progress proves neither.
+        var extra: [1]u8 = undefined;
+        const more = reader.readSliceShort(&extra) catch return session.http.body_err orelse error.ReadFailed;
+        if (more != 0) return .unconfirmed;
     }
     // A short Content-Length body ends the stream without an error.
     if (framed and session.http.state != .ready) return error.ResponseTruncated;
@@ -847,20 +874,26 @@ fn parseHead(raw: []const u8, copy: []u8) error{HttpHeadersInvalid}!ParsedHead {
 }
 
 // Preserve the final chunk framing so the reader can verify completeness.
+// A final `chunked` in any case, alone or after other codings, is rewritten
+// as the lowercase token `std.http` expects, keeping status and framing known.
 fn normalizeChunkedCodings(value: []u8) error{HttpHeadersInvalid}!bool {
-    const comma = std.mem.lastIndexOfScalar(u8, value, ',') orelse return false;
-    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, value[comma + 1 ..], " \t"), "chunked")) return false;
+    const comma = std.mem.lastIndexOfScalar(u8, value, ',');
+    const last = if (comma) |c| value[c + 1 ..] else value;
+    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, last, " \t"), "chunked")) return false;
     var encoded = false;
-    var tokens = std.mem.splitScalar(u8, value[0..comma], ',');
-    while (tokens.next()) |raw| {
-        const token = std.mem.trim(u8, raw, " \t");
-        if (token.len == 0 or std.ascii.eqlIgnoreCase(token, "chunked")) return error.HttpHeadersInvalid;
-        for (token) |ch| {
-            if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", ch) == null) return error.HttpHeadersInvalid;
+    if (comma) |c| {
+        var tokens = std.mem.splitScalar(u8, value[0..c], ',');
+        while (tokens.next()) |raw| {
+            const token = std.mem.trim(u8, raw, " \t");
+            if (token.len == 0 or std.ascii.eqlIgnoreCase(token, "chunked")) return error.HttpHeadersInvalid;
+            for (token) |ch| {
+                if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", ch) == null) return error.HttpHeadersInvalid;
+            }
+            if (!std.ascii.eqlIgnoreCase(token, "identity")) encoded = true;
         }
-        if (!std.ascii.eqlIgnoreCase(token, "identity")) encoded = true;
     }
-    @memset(value[0 .. comma + 1], ' ');
+    @memset(value, ' ');
+    value[value.len - "chunked".len ..][0.."chunked".len].* = "chunked".*;
     return encoded;
 }
 
@@ -985,6 +1018,11 @@ test "Endpoint accepts collector URLs with names or literals and rejects unsuppo
     const absolute = try Endpoint.parse("https://collector.example.:4318");
     try std.testing.expectEqualStrings("collector.example.", absolute.host());
     try std.testing.expectEqualStrings("collector.example", absolute.tlsName());
+    // Addresses are verified by their bytes; names by DNS identity.
+    var ip: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("collector.example", absolute.tlsHost(&ip).explicit);
+    try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, (try Endpoint.parse("https://127.0.0.1:4318")).tlsHost(&ip).ip_address);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, (try Endpoint.parse("https://[::1]")).tlsHost(&ip).ip_address);
 
     for ([_][]const u8{
         "ftp://127.0.0.1:4318/v1/traces",
@@ -1082,6 +1120,14 @@ test "collector response status and chunk framing are validated before classific
         try std.testing.expectEqual(.chunked, parsed.head.transfer_encoding);
     }
     try std.testing.expectError(error.HttpHeadersInvalid, parseHead("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", &scratch));
+    // A final chunked coding is matched in any case, alone or after others.
+    for ([_][]const u8{ "Chunked", "CHUNKED", "\tchunked ", "br, Chunked", "identity,CHUNKED" }) |coding| {
+        const raw = try std.fmt.bufPrint(&input, "HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: {s}\r\nRetry-After: 2\r\n\r\n", .{coding});
+        const parsed = try parseHead(raw, &scratch);
+        try std.testing.expectEqual(.chunked, parsed.head.transfer_encoding);
+        try std.testing.expectEqual(std.mem.startsWith(u8, coding, "br"), parsed.encoded);
+        try std.testing.expectEqual(.service_unavailable, parsed.head.status);
+    }
 }
 
 test "export responses report accepted, rejected and warned spans" {
@@ -1144,6 +1190,11 @@ const Collector = struct {
         brotli_truncated,
         transfer_success,
         transfer_failure,
+        /// A lone `chunked` in other cases, on a success, a failure and a 503
+        /// with Retry-After: 1.
+        lone_chunked_success,
+        lone_chunked_failure,
+        lone_chunked_throttled,
         max_body,
         oversized_body,
         /// Chunked partial success written in pieces.
@@ -1237,6 +1288,9 @@ const Collector = struct {
             .brotli_truncated => try out.writeAll("HTTP/1.1 200 OK\r\ncontent-encoding: BR\r\nContent-Length: 9\r\n\r\n\x0b\x01"),
             .transfer_success => try out.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: br, chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n"),
             .transfer_failure => try out.writeAll("HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: br, chunked\r\n\r\n0\r\n\r\n"),
+            .lone_chunked_success => try out.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"),
+            .lone_chunked_failure => try out.writeAll("HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: CHUNKED\r\n\r\n0\r\n\r\n"),
+            .lone_chunked_throttled => try out.writeAll("HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: cHuNkEd \r\nRetry-After: 1\r\n\r\n0\r\n\r\n"),
             .max_body, .oversized_body => {
                 const n: usize = response_bytes_max + @as(usize, @intFromBool(mode == .oversized_body));
                 try out.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{{}}", .{n});
@@ -1518,6 +1572,20 @@ test "worker accounts complete, partial, warned and invalid collector replies" {
     try std.testing.expectEqual(posts + 4, collector.posts.load(.acquire));
     try expectBalanced(exporter.stats());
 
+    // A lone `chunked` in any case keeps its framing and the status: the
+    // success is delivered and the 400 is dropped after one POST.
+    s = exporter.stats();
+    posts = collector.posts.load(.acquire);
+    collector.mode.store(.lone_chunked_success, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "exported", s.exported + 1);
+    collector.mode.store(.lone_chunked_failure, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "dropped_export_failed", s.dropped_export_failed + 1);
+    try std.testing.expectEqual(posts + 2, collector.posts.load(.acquire));
+    try std.testing.expectEqual(s.failed_attempts + 1, exporter.stats().failed_attempts);
+    try expectBalanced(exporter.stats());
+
     worker_live = false;
     exporter.shutdown(io, &worker);
     // Only the first batch started a helper; the cached addresses served the rest.
@@ -1561,20 +1629,29 @@ test "worker honors Retry-After, times out stalled replies, survives an outage, 
     const gap_ns = collector.last_ns[1] - collector.last_ns[0];
     try std.testing.expect(gap_ns >= 900 * std.time.ns_per_ms);
 
+    // The same with a lone chunked coding: the head stays readable, so the
+    // status and Retry-After are honored.
+    collector.mode.store(.lone_chunked_throttled, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "dropped_export_failed", 2);
+    try std.testing.expectEqual(@as(u32, 4), collector.posts.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 4), exporter.stats().failed_attempts);
+    try std.testing.expect(collector.last_ns[1] - collector.last_ns[0] >= 900 * std.time.ns_per_ms);
+
     // A complete head with a stalled body, and a partial status line, both time out.
-    for ([_]Collector.Mode{ .stall_body, .stall_status }, 2..) |mode, round| {
+    for ([_]Collector.Mode{ .stall_body, .stall_status }, 3..) |mode, round| {
         collector.mode.store(mode, .release);
         try std.testing.expect(exporter.offer(io, delivery_span));
         try waitStats(io, exporter, "dropped_export_failed", round);
     }
     var s = exporter.stats();
-    try std.testing.expectEqual(@as(u64, 6), s.failed_attempts);
+    try std.testing.expectEqual(@as(u64, 8), s.failed_attempts);
     try std.testing.expectEqual(@as(u64, 0), s.exported + s.unconfirmed);
 
     // An unavailable collector also fails boundedly while the queue overflows.
     collector.mode.store(.unavailable, .release);
     for (0..20) |_| _ = exporter.offer(io, delivery_span);
-    try waitStats(io, exporter, "failed_attempts", 8);
+    try waitStats(io, exporter, "failed_attempts", 10);
     s = exporter.stats();
     try std.testing.expect(s.dropped_queue_full >= 1);
     try expectBalanced(s);
@@ -1586,7 +1663,7 @@ test "worker honors Retry-After, times out stalled replies, survives an outage, 
     try waitFor(io, &collector.posts, posts_before + 1);
     try waitStats(io, exporter, "exported", 1);
     s = exporter.stats();
-    try std.testing.expectEqual(@as(u64, 24), s.accepted + s.dropped_queue_full);
+    try std.testing.expectEqual(@as(u64, 25), s.accepted + s.dropped_queue_full);
     try expectBalanced(s);
 
     worker_live = false;

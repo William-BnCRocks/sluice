@@ -40,7 +40,11 @@ pub fn main(init: std.process.Init) !void {
         exporter.trustOnly(bundle);
     }
 
-    var worker = try io.concurrent(Exporter.run, .{ exporter, io });
+    var worker = io.concurrent(Exporter.run, .{ exporter, io }) catch |err| {
+        exporter.discard();
+        return err;
+    };
+    defer exporter.shutdown(io, &worker);
     const started = std.Io.Clock.awake.now(io);
     if (!exporter.offer(io, .{ .trace_id = @splat(0x4b), .span_id = @splat(0x0f), .start_ns = 1, .duration_ns = 1, .status_code = 200 })) return error.SpanDropped;
     var s = exporter.stats();
@@ -50,7 +54,6 @@ pub fn main(init: std.process.Init) !void {
         try io.sleep(.fromMilliseconds(5), .awake);
     }
     const elapsed = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-    exporter.shutdown(io, &worker);
 
     var out_buf: [256]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &out_buf);

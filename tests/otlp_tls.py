@@ -3,8 +3,9 @@
 Usage: python3 tests/otlp_tls.py OTLP_TLS_FIXTURE OTLP_RESOLVE_FIXTURE
 (`zig build otlp-tls-test` passes both binaries.)
 
-Generates a throwaway CA, an unrelated CA and a server certificate for
-`collector.otlp-tls.test` with the `openssl` command in a temporary directory.
+Generates a throwaway CA, an unrelated CA and server certificates for
+`collector.otlp-tls.test`, for the address 127.0.0.1 and for another address
+with the `openssl` command in a temporary directory.
 The collector serves HTTPS on an ephemeral 127.0.0.1 port from one thread and
 records the SNI, handshake result, request head and body of each connection.
 A plain TCP listener on [::1] with the same port only counts connections.
@@ -30,6 +31,9 @@ import time
 
 HOST = "collector.otlp-tls.test"
 WRONG_HOST = "other.otlp-tls.test"
+IP_HOST = "127.0.0.1"
+# Mirrors `otlp_export.response_bytes_max`.
+RESPONSE_BYTES_MAX = 16 * 1024
 CHILD_WALL_SECONDS = 30
 OPENSSL_WALL_SECONDS = 30
 SERVER_SOCKET_SECONDS = 5
@@ -50,30 +54,35 @@ def make_ca(directory, name):
     return key, cert
 
 
-def make_leaf(directory, ca_key, ca_cert):
-    key, csr, cert, ext = (directory / n for n in ("leaf.key", "leaf.csr", "leaf.pem", "leaf.ext"))
-    ext.write_text(f"subjectAltName=DNS:{HOST}\nbasicConstraints=critical,CA:FALSE\n"
+def make_leaf(directory, ca_key, ca_cert, name, san, serial):
+    key, csr, cert, ext = (directory / f"{name}.{n}" for n in ("key", "csr", "pem", "ext"))
+    ext.write_text(f"subjectAltName={san}\nbasicConstraints=critical,CA:FALSE\n"
                    "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n")
     openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-            "-keyout", str(key), "-out", str(csr), "-subj", f"/CN={HOST}")
+            "-keyout", str(key), "-out", str(csr), "-subj", f"/CN=otlp-tls {name}")
     openssl("x509", "-req", "-in", str(csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
-            "-set_serial", "4243", "-days", "2", "-sha256", "-extfile", str(ext), "-out", str(cert))
-    return key, cert
+            "-set_serial", str(serial), "-days", "2", "-sha256", "-extfile", str(ext), "-out", str(cert))
+    return cert, key
 
 
 class Collector:
-    """Single-threaded HTTPS collector. `reply` is the raw response, `delay`
-    holds each accepted connection before the handshake and `ending` is
-    "close_notify" or "tcp_close"."""
+    """Single-threaded HTTPS collector. `leaves` maps a name to a certificate
+    and key; `leaf` selects the one presented. `reply` is the raw response, or
+    a tuple of pieces written as separate TLS records with a pause after
+    each. `delay` holds each accepted connection before the handshake and
+    `ending` is "close_notify" or "tcp_close"."""
 
-    def __init__(self, cert, key):
-        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        self.context.load_cert_chain(str(cert), str(key))
-        self.context.sni_callback = self._sni
+    def __init__(self, leaves):
+        self.contexts = {}
+        for name, (cert, key) in leaves.items():
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(str(cert), str(key))
+            context.sni_callback = self._sni
+            self.contexts[name] = context
         self.lock = Lock()
         self.connections = []
         self.current = None
-        self.reply, self.delay, self.ending = OK, 0.0, "close_notify"
+        self.leaf, self.reply, self.delay, self.ending = "dns", OK, 0.0, "close_notify"
         # The spare IPv6 listener shares the port; take one that is free on both.
         for _ in range(20):
             self.listener = socket.create_server(("127.0.0.1", 0))
@@ -108,9 +117,9 @@ class Collector:
         self.spare.close()
         assert not any(t.is_alive() for t in self.threads), "collector thread did not stop"
 
-    def configure(self, reply=OK, delay=0.0, ending="close_notify"):
+    def configure(self, leaf="dns", reply=OK, delay=0.0, ending="close_notify"):
         with self.lock:
-            self.reply, self.delay, self.ending = reply, delay, ending
+            self.leaf, self.reply, self.delay, self.ending = leaf, reply, delay, ending
 
     def snapshot(self):
         with self.lock:
@@ -133,11 +142,11 @@ class Collector:
             except socket.timeout:
                 continue
             with self.lock:
-                reply, delay, ending = self.reply, self.delay, self.ending
+                leaf, reply, delay, ending = self.leaf, self.reply, self.delay, self.ending
             self.current = {"sni": None, "handshake_error": None, "head": None, "body": None}
             time.sleep(delay)
             raw.settimeout(SERVER_SOCKET_SECONDS)
-            tls = self.context.wrap_socket(raw, server_side=True, do_handshake_on_connect=False)
+            tls = self.contexts[leaf].wrap_socket(raw, server_side=True, do_handshake_on_connect=False)
             try:
                 tls.do_handshake()
             except (ssl.SSLError, OSError) as err:
@@ -170,7 +179,11 @@ class Collector:
             body += chunk
         self.current["head"] = (lines[0], fields)
         self.current["body"] = body
-        tls.sendall(reply)
+        pieces = reply if isinstance(reply, tuple) else (reply,)
+        for piece in pieces:
+            tls.sendall(piece)
+            if len(pieces) > 1:
+                time.sleep(0.05)  # the client drains each record before the next arrives
         if ending == "tcp_close":
             tls.shutdown(socket.SHUT_RDWR)  # TCP shutdown without close_notify
         else:
@@ -204,9 +217,11 @@ def main():
         work = Path(tmp)
         ca_key, ca_cert = make_ca(work, "ca")
         make_ca(work, "unrelated")
-        leaf_key, leaf_cert = make_leaf(work, ca_key, ca_cert)
+        leaves = {"dns": make_leaf(work, ca_key, ca_cert, "dns", f"DNS:{HOST}", 4243),
+                  "ip": make_leaf(work, ca_key, ca_cert, "ip", f"IP:{IP_HOST}", 4244),
+                  "other_ip": make_leaf(work, ca_key, ca_cert, "other-ip", "IP:127.0.0.2", 4245)}
 
-        with Collector(leaf_cert, leaf_key) as collector:
+        with Collector(leaves) as collector:
             seen = 0
 
             def run(name, host=HOST, ca="ca.pem", addresses=("127.0.0.1",), attempt_ms=2000, **mode):
@@ -254,6 +269,17 @@ def main():
             expect(counts["exported"] + counts["unconfirmed"] == 0 and counts["failed_attempts"] == 1,
                    "a TCP close without close_notify ended the body", counts)
 
+            # A body that fills the response limit in separate records is
+            # complete only at the following close_notify; one more byte in a
+            # later record makes it too large.
+            for extra in (0, 1):
+                body = b"{}" + b" " * (RESPONSE_BYTES_MAX - 2 + extra)
+                pieces = (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", body[:8000],
+                          body[8000:RESPONSE_BYTES_MAX]) + ((body[RESPONSE_BYTES_MAX:],) if extra else ())
+                counts, _, _ = run(f"unframed limit+{extra}", reply=pieces)
+                expect(counts["failed_attempts"] == 0 and counts["exported"] == 1 - extra
+                       and counts["unconfirmed"] == extra, f"unframed limit+{extra} misread", counts)
+
             # Malformed and oversized replies are failed attempts, never deliveries.
             for name, reply in (("oversized head", b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 9000 + b"\r\n\r\n"),
                                 ("malformed status", b"HTTP/1.1 2x0 OK\r\nContent-Length: 2\r\n\r\n{}"),
@@ -270,6 +296,18 @@ def main():
                 expect(counts["exported"] + counts["unconfirmed"] == 0 and counts["failed_attempts"] == 1,
                        f"{name} was accepted", counts)
                 expect(len(conns) == 1 and conns[0]["sni"] == host and conns[0]["handshake_error"] is not None
+                       and conns[0]["head"] is None, f"{name}: the collector saw a request", conns)
+
+            # An address URL sends no SNI and needs an iPAddress name for it.
+            counts, conns, _ = run("ip address", host=IP_HOST, leaf="ip")
+            expect(counts["exported"] == 1 and counts["failed_attempts"] == 0, "ip address export failed", counts)
+            expect(len(conns) == 1 and conns[0]["sni"] is None, "SNI was sent for an address", conns)
+            expect(conns[0]["head"][1].get("host") == f"{IP_HOST}:{collector.port}", "Host is not the URL authority", conns)
+            for name, leaf in (("other ip address", "other_ip"), ("name for an address", "dns")):
+                counts, conns, _ = run(name, host=IP_HOST, leaf=leaf)
+                expect(counts["exported"] + counts["unconfirmed"] == 0 and counts["failed_attempts"] == 1,
+                       f"{name} was accepted", counts)
+                expect(len(conns) == 1 and conns[0]["sni"] is None and conns[0]["handshake_error"] is not None
                        and conns[0]["head"] is None, f"{name}: the collector saw a request", conns)
 
             # With two candidates the first gets half the attempt to connect.

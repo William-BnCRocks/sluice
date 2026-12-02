@@ -21,6 +21,20 @@ const edits = [_]Edit{
         .replace =
         \\const std = @import("std");
         \\const policy = @import("certificate_policy");
+        \\const ip_identity = @import("ip_identity");
+        ,
+    },
+    .{
+        .find =
+        \\        explicit: []const u8,
+        \\    },
+        ,
+        .replace =
+        \\        explicit: []const u8,
+        \\        /// Verify an iPAddress subjectAltName holding exactly these 4 or 16
+        \\        /// network-order bytes. No server_name is sent for an address.
+        \\        ip_address: []const u8,
+        \\    },
         ,
     },
     .{
@@ -34,6 +48,18 @@ const edits = [_]Edit{
         \\            allow_system_fallback: bool = true,
         \\        },
         ,
+    },
+    .{
+        .find = "        .no_verification => \"\",",
+        .replace = "        .no_verification, .ip_address => \"\",",
+    },
+    .{
+        .find = "        .no_verification => 0,",
+        .replace = "        .no_verification, .ip_address => 0,",
+    },
+    .{
+        .find = "        .no_verification => cleartext_header_buf",
+        .replace = "        .no_verification, .ip_address => cleartext_header_buf",
     },
     .{
         .find = "    var cert_index: usize = 0;",
@@ -55,6 +81,14 @@ const edits = [_]Edit{
         \\                            if (options.ca == .bundle) try cert_path.check(peer_der, cert_index != 0);
         \\                            const subject_cert: Certificate = .{ .buffer = peer_der, .index = 0 };
         \\                            const subject = try subject_cert.parse();
+        ,
+    },
+    .{
+        .find = ".explicit => try subject.verifyHostName(host),",
+        .replace =
+        \\.explicit => try subject.verifyHostName(host),
+        \\                                    .ip_address => |ip| if (!ip_identity.matches(subject.subjectAltName(), ip))
+        \\                                        return error.CertificateHostMismatch,
         ,
     },
     .{

@@ -9,6 +9,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const ip_identity = b.addModule("ip_identity", .{
+        .root_source_file = b.path("packages/tls/ip_identity.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const derive_tool = b.addExecutable(.{
         .name = "derive_tls_client",
         .root_module = b.createModule(.{
@@ -22,7 +27,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = derive.addOutputFileArg("Client.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "certificate_policy", .module = certificate_policy }},
+        .imports = &.{
+            .{ .name = "certificate_policy", .module = certificate_policy },
+            .{ .name = "ip_identity", .module = ip_identity },
+        },
     });
 
     const Profile = enum { core, tls, h2, full };
@@ -471,6 +479,7 @@ pub fn build(b: *std.Build) void {
         http_server_mod,
         sluice_mod,
         server_test_mod,
+        ip_identity,
     };
     for (modules) |mod| {
         const unit_tests = b.addTest(.{ .root_module = mod });
