@@ -123,6 +123,12 @@ Run `sluice-server` directly in front of an upstream service (one-liner or decla
 ./zig-out/bin/sluice-server --config deploy/sluice.example.json --cert-dir /var/lib/sluice/certs
 ```
 
+### Two-origin proxy experiment
+
+On Linux, add `--origin-queue-prototype` to a server started with `--routes-file` and an admin token. The TCP listener uses two upstream HTTP/1.1 connections at most, each with four request slots including the active exchange. Each request keeps its admitted destination and table generation. Capacity exhaustion returns 503. Connects get 500 ms, requests get 1.5 s from admission, and an unused socket expires after 5 s. A connection is reusable only after the proxy consumes a complete self-delimited response. Idle connections from an older route generation are retired. These limits are fixed for the experiment.
+
+Run `python3 tests/origin_queues.py zig-out/bin/sluice-server --baseline`, then run the same command without `--baseline`. Both runs use the same TLS frontend and two loopback origins. The report includes median health and fast-origin latency and counts the sockets accepted upstream. The experiment also checks live route replacement while a request expires at its old origin.
+
 ### Preview and publish HTTP proxy routes
 
 The shipped service keeps public health probes available on `/healthz` and `/readyz`. Sluice-owned `/admin/*` and `/metrics` return 403 until an operator token is configured. With a configured token, a missing or invalid bearer credential returns 401. This applies to HTTP/1.1, HTTP/2, and HTTP/3. Sluice serves `/metrics` locally, including requests with a query string, and keeps its operator bearer out of forwarded requests. Browser clients using the configured CORS origin can preflight an authenticated request. The managed route publication API remains on the TCP listener. HTTP/3 uses the same configured client CA and server certificate chain as TCP when `--mtls-dir` is enabled.

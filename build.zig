@@ -391,6 +391,16 @@ pub fn build(b: *std.Build) void {
     // Unified test step covering all 12 packages.
     const test_step = b.step("test", "Run all package unit and deterministic simulation tests");
     const modules = [_]*std.Build.Module{
+        b.createModule(.{
+            .root_source_file = b.path("cmd/sluice-server/origin_queue.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core_io", .module = core_io_mod },
+                .{ .name = "http_wire", .module = http_wire_mod },
+                .{ .name = "http_server", .module = http_server_mod },
+            },
+        }),
         core_io_mod,
         tls_mod,
         pki_mod,
