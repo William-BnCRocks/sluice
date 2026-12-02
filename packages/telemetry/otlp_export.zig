@@ -1,85 +1,115 @@
 //! Opt-in OTLP/HTTP JSON span push. Request completion copies a `SpanRecord`
 //! into a fixed-capacity export queue; one background worker drains it in
-//! batches and POSTs them to a plain-HTTP collector with bounded attempts.
+//! batches and POSTs them to a collector with bounded attempts.
 //!
 //! Overload behavior: the queue drops the newest span when full (counted as
 //! `dropped_queue_full`). A batch that the collector keeps failing is dropped
 //! after `retry_max` retries (counted as `dropped_export_failed`). Producers
-//! never block and never perform network I/O.
+//! never block and never perform name resolution or network I/O.
+//!
+//! Each attempt reads the complete HTTP response under the attempt deadline.
+//! A 2xx reply counts as delivered only once its body is complete and is a
+//! valid `ExportTraceServiceResponse`; `partialSuccess.rejectedSpans` splits
+//! the batch into exported and collector-rejected spans and is never retried.
 
 const std = @import("std");
 const telemetry = @import("root.zig");
 const assert = std.debug.assert;
+const HostName = std.Io.net.HostName;
+const HttpClient = std.http.Client;
 const SpanRecord = telemetry.SpanRecord;
 
-/// Collector address parsed from `http://HOST[:PORT][/PATH]`.
+/// Collector address parsed from `http[s]://HOST[:PORT][/PATH]`.
 ///
-/// HOST is an IPv4 literal, a bracketed IPv6 literal, or `localhost`
-/// (127.0.0.1). Host names are not resolved and `https` is not supported.
-/// PORT defaults to 4318 and PATH defaults to `/v1/traces`.
+/// HOST is a DNS name, an IPv4 literal or a bracketed IPv6 literal. The worker
+/// resolves names on every attempt. `https` uses the system root certificates
+/// and verifies the host name. PORT defaults to 4318 and PATH defaults to
+/// `/v1/traces`.
 pub const Endpoint = struct {
+    pub const Scheme = enum { http, https };
     pub const default_port: u16 = 4318;
     pub const default_path = "/v1/traces";
-    pub const authority_bytes_max = 64;
-    pub const path_bytes_max = 256;
+    pub const target_bytes_max = 256;
+    // Room for the longest DNS name or a bracketed IPv6 literal.
+    const host_bytes_max = HostName.max_len;
 
-    address: std.Io.net.IpAddress,
-    authority_buf: [authority_bytes_max]u8 = undefined,
-    authority_len: u8 = 0,
-    path_buf: [path_bytes_max]u8 = undefined,
-    path_len: u16 = 0,
+    scheme: Scheme,
+    port: u16,
+    /// IPv6 literals keep their brackets, as in the URL authority.
+    host_buf: [host_bytes_max]u8 = undefined,
+    host_len: u16 = 0,
+    target_buf: [target_bytes_max]u8 = undefined,
+    target_len: u16 = 0,
 
-    pub fn authority(self: *const Endpoint) []const u8 {
-        return self.authority_buf[0..self.authority_len];
+    /// Name or address to connect to, without IPv6 brackets.
+    pub fn host(self: *const Endpoint) []const u8 {
+        const h = self.host_buf[0..self.host_len];
+        return if (h[0] == '[') h[1 .. h.len - 1] else h;
     }
 
+    /// Request target: path plus optional query.
     pub fn path(self: *const Endpoint) []const u8 {
-        return self.path_buf[0..self.path_len];
+        return self.target_buf[0..self.target_len];
+    }
+
+    fn uri(self: *const Endpoint) std.Uri {
+        const target = self.path();
+        const q = std.mem.indexOfScalar(u8, target, '?');
+        return .{
+            .scheme = @tagName(self.scheme),
+            .host = .{ .percent_encoded = self.host_buf[0..self.host_len] },
+            .port = self.port,
+            .path = .{ .percent_encoded = target[0 .. q orelse target.len] },
+            .query = if (q) |i| .{ .percent_encoded = target[i + 1 ..] } else null,
+        };
     }
 
     pub fn parse(text: []const u8) error{InvalidOtlpEndpoint}!Endpoint {
-        const scheme = "http://";
-        if (text.len < scheme.len or !std.ascii.eqlIgnoreCase(text[0..scheme.len], scheme)) return error.InvalidOtlpEndpoint;
-        const rest = text[scheme.len..];
+        const scheme: Scheme = if (std.ascii.startsWithIgnoreCase(text, "http://"))
+            .http
+        else if (std.ascii.startsWithIgnoreCase(text, "https://"))
+            .https
+        else
+            return error.InvalidOtlpEndpoint;
+        const rest = text[@tagName(scheme).len + "://".len ..];
         const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
         const auth = rest[0..slash];
         const target = if (slash == rest.len) default_path else rest[slash..];
-        if (auth.len == 0 or auth.len > authority_bytes_max) return error.InvalidOtlpEndpoint;
-        if (target.len > path_bytes_max) return error.InvalidOtlpEndpoint;
+        if (auth.len == 0 or target.len > target_bytes_max) return error.InvalidOtlpEndpoint;
         for (target) |ch| if (ch <= 0x20 or ch >= 0x7f or ch == '#') return error.InvalidOtlpEndpoint;
 
-        var host: []const u8 = auth;
+        var host_text: []const u8 = auth;
         var port_text: ?[]const u8 = null;
         if (auth[0] == '[') {
             const close = std.mem.indexOfScalar(u8, auth, ']') orelse return error.InvalidOtlpEndpoint;
-            host = auth[1..close];
+            host_text = auth[0 .. close + 1];
+            _ = std.Io.net.IpAddress.parseIp6(auth[1..close], 0) catch return error.InvalidOtlpEndpoint;
             const after = auth[close + 1 ..];
             if (after.len != 0) {
                 if (after[0] != ':') return error.InvalidOtlpEndpoint;
                 port_text = after[1..];
             }
-        } else if (std.mem.indexOfScalar(u8, auth, ':')) |colon| {
-            host = auth[0..colon];
-            port_text = auth[colon + 1 ..];
+        } else {
+            if (std.mem.indexOfScalar(u8, auth, ':')) |colon| {
+                host_text = auth[0..colon];
+                port_text = auth[colon + 1 ..];
+            }
+            // Rejects user info, IPv6 without brackets and other non-host bytes.
+            if (host_text.len == 0) return error.InvalidOtlpEndpoint;
+            HostName.validate(host_text) catch return error.InvalidOtlpEndpoint;
         }
+        if (host_text.len > host_bytes_max) return error.InvalidOtlpEndpoint;
         const port = if (port_text) |p|
             std.fmt.parseInt(u16, p, 10) catch return error.InvalidOtlpEndpoint
         else
             default_port;
         if (port == 0) return error.InvalidOtlpEndpoint;
 
-        const address: std.Io.net.IpAddress = if (std.ascii.eqlIgnoreCase(host, "localhost"))
-            .{ .ip4 = .loopback(port) }
-        else if (auth[0] == '[')
-            std.Io.net.IpAddress.parseIp6(host, port) catch return error.InvalidOtlpEndpoint
-        else
-            std.Io.net.IpAddress.parseIp4(host, port) catch return error.InvalidOtlpEndpoint;
-
-        var out: Endpoint = .{ .address = address };
-        @memcpy(out.authority_buf[0..auth.len], auth);
-        out.authority_len = @intCast(auth.len);
-        @memcpy(out.path_buf[0..target.len], target);
-        out.path_len = @intCast(target.len);
+        var out: Endpoint = .{ .scheme = scheme, .port = port };
+        @memcpy(out.host_buf[0..host_text.len], host_text);
+        out.host_len = @intCast(host_text.len);
+        @memcpy(out.target_buf[0..target.len], target);
+        out.target_len = @intCast(target.len);
         return out;
     }
 };
@@ -89,28 +119,40 @@ pub const Options = struct {
     service_name: []const u8 = "sluice-server",
     /// Longest wait for a partial batch after the queue becomes nonempty.
     flush_interval_ms: u32 = 1_000,
-    /// Bounds connect, request write and status-line read for one POST.
+    /// Bounds name resolution, connect, TLS, request write and the complete
+    /// response read for one POST.
     attempt_timeout_ms: u32 = 2_000,
     /// Retries per batch after the first attempt before the batch is dropped.
     retry_max: u8 = 2,
     /// Delay after a failed attempt; doubles per failure up to `backoff_max_ms`
-    /// and resets after a successful delivery.
+    /// and resets after the collector answers with 2xx.
     backoff_initial_ms: u32 = 250,
     backoff_max_ms: u32 = 5_000,
+    /// Upper bound for a delay requested with `Retry-After`.
+    retry_after_max_ms: u32 = 30_000,
     /// Longest time `shutdown` waits for a final flush before canceling the worker.
     shutdown_timeout_ms: u32 = 2_000,
 };
 
 /// Snapshot of export accounting. Every accepted span ends up in exactly one of
-/// `queued`, `in_flight`, `exported` or `dropped_export_failed`.
+/// `queued`, `in_flight`, `exported`, `collector_rejected`, `unconfirmed` or
+/// `dropped_export_failed`.
 pub const Stats = struct {
     accepted: u64 = 0,
+    /// Accepted by the collector.
     exported: u64 = 0,
+    /// Counted by the collector in `partialSuccess.rejectedSpans`.
+    collector_rejected: u64 = 0,
+    /// Sent in a request answered with 2xx whose body was not a valid
+    /// response for the batch, so delivery could not be confirmed.
+    unconfirmed: u64 = 0,
     /// Rejected at enqueue because the queue was full or already stopped.
     dropped_queue_full: u64 = 0,
-    /// Dropped after a rejected POST, exhausted retries or shutdown.
+    /// Dropped after a non-retryable status, exhausted retries or shutdown.
     dropped_export_failed: u64 = 0,
     failed_attempts: u64 = 0,
+    /// Successful replies whose partial success carried only a message.
+    partial_success_warnings: u64 = 0,
     queued: u32 = 0,
     in_flight: u32 = 0,
 };
@@ -120,13 +162,21 @@ pub fn formatMetrics(stats: Stats, w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.print(
         "# TYPE sluice_otlp_export_spans_total counter\n" ++
             "sluice_otlp_export_spans_total{{outcome=\"exported\"}} {d}\n" ++
+            "sluice_otlp_export_spans_total{{outcome=\"collector_rejected\"}} {d}\n" ++
+            "sluice_otlp_export_spans_total{{outcome=\"unconfirmed\"}} {d}\n" ++
             "sluice_otlp_export_spans_total{{outcome=\"dropped_queue_full\"}} {d}\n" ++
             "sluice_otlp_export_spans_total{{outcome=\"dropped_export_failed\"}} {d}\n" ++
             "# TYPE sluice_otlp_export_failed_attempts_total counter\n" ++
             "sluice_otlp_export_failed_attempts_total {d}\n" ++
+            "# TYPE sluice_otlp_export_partial_success_warnings_total counter\n" ++
+            "sluice_otlp_export_partial_success_warnings_total {d}\n" ++
             "# TYPE sluice_otlp_export_queue_spans gauge\n" ++
             "sluice_otlp_export_queue_spans {d}\n",
-        .{ stats.exported, stats.dropped_queue_full, stats.dropped_export_failed, stats.failed_attempts, stats.queued + stats.in_flight },
+        .{
+            stats.exported,                 stats.collector_rejected,       stats.unconfirmed,
+            stats.dropped_queue_full,       stats.dropped_export_failed,    stats.failed_attempts,
+            stats.partial_success_warnings, stats.queued + stats.in_flight,
+        },
     );
 }
 
@@ -134,9 +184,36 @@ const service_name_bytes_max = 128;
 // Fixed JSON around the spans, excluding the service name.
 const batch_frame_bytes_max = 160;
 // Largest `formatOtlpJsonBatch` span object plus its separator.
-const span_json_bytes_max = 304;
+const span_json_bytes_max = 368;
+/// Largest response body read from the collector.
+pub const response_bytes_max = 16 * 1024;
+// Bounds the parsed response document; a larger document is malformed here.
+const response_parse_bytes_max = 32 * 1024;
 
-const Outcome = enum { delivered, rejected, retry };
+/// A valid `ExportTraceServiceResponse` for one batch.
+const Reply = struct {
+    rejected: u32 = 0,
+    /// `errorMessage` set while no span was rejected.
+    warning: bool = false,
+};
+
+const Outcome = union(enum) {
+    /// 2xx with a complete and valid response body.
+    delivered: Reply,
+    /// 2xx with a complete body that is not a valid response for the batch.
+    unconfirmed,
+    /// Status that must not be retried.
+    rejected,
+    /// Retryable status or transport failure; `Retry-After` in milliseconds, or 0.
+    retry: u64,
+};
+
+const Settlement = union(enum) { delivered: Reply, unconfirmed, dropped };
+
+const ResponseScratch = struct {
+    body: [response_bytes_max]u8,
+    parse: [response_parse_bytes_max]u8,
+};
 
 fn ms(n: u32) std.Io.Timeout {
     return .{ .duration = .{ .raw = .fromMilliseconds(n), .clock = .awake } };
@@ -167,17 +244,26 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
         finished: std.Io.Event = .unset,
 
         // Worker-owned after `configure`.
+        gpa: std.mem.Allocator,
         endpoint: Endpoint,
         options: Options,
         batch: [batch_max]SpanRecord = undefined,
         body: [body_bytes_max]u8 = undefined,
         backoff_ms: u32 = 0,
+        /// Collector-requested delay before the next attempt.
+        hold_ms: u32 = 0,
+        /// Valid while `run` executes. Holds at most one connection, which is
+        /// closed when its attempt ends; `https` loads the system roots once.
+        client: HttpClient = undefined,
+        scratch: ResponseScratch = undefined,
 
-        pub fn configure(self: *Self, endpoint: Endpoint, options: Options) error{InvalidServiceName}!void {
+        /// `gpa` must be thread-safe; the worker allocates one connection per
+        /// attempt and, for `https`, the system certificate bundle.
+        pub fn configure(self: *Self, gpa: std.mem.Allocator, endpoint: Endpoint, options: Options) error{InvalidServiceName}!void {
             const name = options.service_name;
             if (name.len == 0 or name.len > service_name_bytes_max) return error.InvalidServiceName;
             for (name) |ch| if (ch <= 0x20 or ch >= 0x7f or ch == '"' or ch == '\\') return error.InvalidServiceName;
-            self.* = .{ .endpoint = endpoint, .options = options };
+            self.* = .{ .gpa = gpa, .endpoint = endpoint, .options = options };
         }
 
         fn acquire(self: *Self) void {
@@ -224,6 +310,8 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
         /// abandoned, or when canceled; spans it still holds are counted as dropped.
         pub fn run(self: *Self, io: std.Io) void {
             defer self.finished.set(io);
+            self.client = .{ .allocator = self.gpa, .io = io, .connection_pool = .{ .free_size = 0 } };
+            defer self.client.deinit();
             self.loop(io) catch |err| switch (err) {
                 error.Canceled => {},
             };
@@ -276,7 +364,7 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
                 }
                 flush_at = null;
                 // An unhealthy collector gets no further attempts during shutdown.
-                if (stopping and self.backoff_ms != 0) return;
+                if (stopping and (self.backoff_ms != 0 or self.hold_ms != 0)) return;
                 try self.deliver(io, self.take());
             }
         }
@@ -293,10 +381,19 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
             return n;
         }
 
-        fn settle(self: *Self, n: u32, delivered: bool) void {
+        fn settle(self: *Self, n: u32, result: Settlement) void {
             self.acquire();
             defer self.release();
-            if (delivered) self.counts.exported += n else self.counts.dropped_export_failed += n;
+            switch (result) {
+                .delivered => |reply| {
+                    assert(reply.rejected <= n);
+                    self.counts.exported += n - reply.rejected;
+                    self.counts.collector_rejected += reply.rejected;
+                    if (reply.warning) self.counts.partial_success_warnings += 1;
+                },
+                .unconfirmed => self.counts.unconfirmed += n,
+                .dropped => self.counts.dropped_export_failed += n,
+            }
             self.counts.in_flight = 0;
         }
 
@@ -307,28 +404,47 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
         }
 
         fn deliver(self: *Self, io: std.Io, n: u32) std.Io.Cancelable!void {
-            const body = telemetry.formatOtlpJsonBatch(self.options.service_name, self.batch[0..n], &self.body) catch unreachable;
+            const len = (telemetry.formatOtlpJsonBatch(self.options.service_name, self.batch[0..n], &self.body) catch unreachable).len;
+            const body = self.body[0..len];
             var attempt: u32 = 0;
             while (true) : (attempt += 1) {
-                if (self.backoff_ms != 0) {
-                    try self.pause(io, self.backoff_ms);
-                    if (self.isStopping()) return self.settle(n, false);
+                const delay = @max(self.backoff_ms, self.hold_ms);
+                if (delay != 0) {
+                    try self.pause(io, delay);
+                    self.hold_ms = 0;
+                    if (self.isStopping()) return self.settle(n, .dropped);
                 }
-                const outcome = try self.post(io, body);
-                if (outcome == .delivered) {
-                    self.backoff_ms = 0;
-                    return self.settle(n, true);
+                switch (try self.post(io, body, n)) {
+                    // A 2xx reply ends the batch, including a partial success.
+                    .delivered => |reply| {
+                        self.backoff_ms = 0;
+                        return self.settle(n, .{ .delivered = reply });
+                    },
+                    .unconfirmed => {
+                        self.backoff_ms = 0;
+                        return self.settle(n, .unconfirmed);
+                    },
+                    .rejected => {
+                        self.countFailedAttempt();
+                        return self.settle(n, .dropped);
+                    },
+                    .retry => |after_ms| {
+                        self.countFailedAttempt();
+                        self.backoff_ms = if (self.backoff_ms == 0)
+                            self.options.backoff_initial_ms
+                        else
+                            @min(self.backoff_ms *| 2, self.options.backoff_max_ms);
+                        self.hold_ms = @intCast(@min(after_ms, self.options.retry_after_max_ms));
+                        if (attempt >= self.options.retry_max or self.isStopping()) return self.settle(n, .dropped);
+                    },
                 }
-                self.acquire();
-                self.counts.failed_attempts += 1;
-                self.release();
-                if (outcome == .rejected) return self.settle(n, false);
-                self.backoff_ms = if (self.backoff_ms == 0)
-                    self.options.backoff_initial_ms
-                else
-                    @min(self.backoff_ms *| 2, self.options.backoff_max_ms);
-                if (attempt >= self.options.retry_max or self.isStopping()) return self.settle(n, false);
             }
+        }
+
+        fn countFailedAttempt(self: *Self) void {
+            self.acquire();
+            defer self.release();
+            self.counts.failed_attempts += 1;
         }
 
         /// Sleeps for `delay_ms` unless `stop` is requested first.
@@ -341,93 +457,209 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
             }
         }
 
-        /// One POST bounded by `attempt_timeout_ms`; the exchange runs as a
-        /// separate task so a stalled connect, write or read is canceled.
-        fn post(self: *Self, io: std.Io, body: []const u8) std.Io.Cancelable!Outcome {
+        /// One POST bounded by `attempt_timeout_ms`. The exchange runs as a
+        /// separate task so a stalled resolution, connect, write or read is
+        /// canceled; an exchange cut short this way is a failed attempt.
+        fn post(self: *Self, io: std.Io, body: []u8, sent: u32) std.Io.Cancelable!Outcome {
             var done: std.Io.Event = .unset;
-            var task = io.concurrent(attemptTask, .{ self, io, body, &done }) catch return .retry;
+            var task = io.concurrent(attemptTask, .{ self, io, body, sent, &done }) catch return .{ .retry = 0 };
             done.waitTimeout(io, ms(self.options.attempt_timeout_ms)) catch |err| {
                 _ = task.cancel(io);
                 return switch (err) {
-                    error.Timeout => .retry,
+                    error.Timeout => .{ .retry = 0 },
                     error.Canceled => error.Canceled,
                 };
             };
             return task.await(io);
         }
 
-        fn attemptTask(self: *Self, io: std.Io, body: []const u8, done: *std.Io.Event) Outcome {
+        fn attemptTask(self: *Self, io: std.Io, body: []u8, sent: u32, done: *std.Io.Event) Outcome {
             defer done.set(io);
-            return exchange(io, &self.endpoint, body) catch .retry;
+            return exchange(io, &self.client, &self.endpoint, body, sent, &self.scratch) catch .{ .retry = 0 };
         }
     };
 }
 
-fn exchange(io: std.Io, endpoint: *const Endpoint, body: []const u8) !Outcome {
-    const stream = try endpoint.address.connect(io, .{ .mode = .stream });
-    defer stream.close(io);
-    var head_buf: [512]u8 = undefined;
-    const head = try std.fmt.bufPrint(
-        &head_buf,
-        "POST {s} HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-        .{ endpoint.path(), endpoint.authority(), body.len },
-    );
-    var writer = stream.writer(io, &.{});
-    var parts = [_][]const u8{ head, body };
-    try writer.interface.writeVecAll(&parts);
-
-    var buf: [128]u8 = undefined;
-    var len: usize = 0;
-    while (std.mem.indexOf(u8, buf[0..len], "\r\n") == null) {
-        if (len == buf.len) return error.InvalidResponse;
-        var vec = [_][]u8{buf[len..]};
-        const got = try stream.read(io, &vec);
-        if (got == 0) return error.InvalidResponse;
-        len += got;
+/// Sends one request on a fresh connection and reads the complete response.
+/// Every error is a transport or framing failure of this attempt.
+fn exchange(
+    io: std.Io,
+    client: *HttpClient,
+    endpoint: *const Endpoint,
+    body: []u8,
+    sent: u32,
+    scratch: *ResponseScratch,
+) !Outcome {
+    const protocol: HttpClient.Protocol = switch (endpoint.scheme) {
+        .http => .plain,
+        .https => .tls,
+    };
+    if (protocol == .tls and client.now == null) {
+        if (HttpClient.disable_tls) {
+            return error.TlsUnavailable;
+        } else {
+            // Loaded once per worker, then reused by every attempt.
+            const now = std.Io.Clock.real.now(io);
+            try client.ca_bundle.rescan(client.allocator, io, now);
+            client.now = now;
+        }
     }
-    return classify(parseStatus(buf[0..len]) orelse return error.InvalidResponse);
+    // Connecting explicitly also admits IPv6 literals, which `HostName` rejects.
+    const conn = try client.connectTcpOptions(.{ .host = .{ .bytes = endpoint.host() }, .port = endpoint.port, .protocol = protocol });
+    var req = client.request(.POST, endpoint.uri(), .{
+        .connection = conn,
+        .keep_alive = false,
+        .redirect_behavior = .unhandled,
+        .headers = .{
+            .content_type = .{ .override = "application/json" },
+            .user_agent = .{ .override = "sluice-otlp-exporter" },
+            .accept_encoding = .omit,
+        },
+    }) catch |err| {
+        conn.closing = true;
+        client.connection_pool.release(conn, io);
+        return err;
+    };
+    defer req.deinit();
+    try req.sendBodyComplete(body);
+
+    var response = try req.receiveHead(&.{});
+    const status: u16 = @backingInt(response.head.status);
+    // Only 100 Continue is skipped by the client; other interim replies are not handled.
+    if (status < 200) return error.UnexpectedInterimResponse;
+    if (status >= 300) {
+        var retry_after_ms: u64 = 0;
+        var it = response.head.iterateHeaders();
+        while (it.next()) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "retry-after")) retry_after_ms = parseRetryAfterMs(header.value) orelse 0;
+        }
+        return classifyFailure(status, retry_after_ms);
+    }
+    if (response.head.status == .no_content) return .{ .delivered = .{} };
+
+    const framed = response.head.content_length != null or response.head.transfer_encoding == .chunked;
+    const identity = response.head.content_encoding == .identity;
+    var transfer: [64]u8 = undefined;
+    const reader = response.reader(&transfer);
+    const len = reader.readSliceShort(&scratch.body) catch return response.bodyErr() orelse error.ReadFailed;
+    if (len == scratch.body.len) {
+        const extra = reader.discard(.limited(1)) catch |err| switch (err) {
+            error.EndOfStream => 0,
+            error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+        };
+        if (extra != 0) return .unconfirmed;
+    }
+    // A short Content-Length body ends the stream without an error.
+    if (framed and req.reader.state != .ready) return error.ResponseTruncated;
+    if (!identity and len != 0) return .unconfirmed;
+    // A close-delimited body can only prove completeness by parsing as a whole document.
+    if (!framed and std.mem.trim(u8, scratch.body[0..len], " \t\r\n").len == 0) return .unconfirmed;
+    const reply = parseExportResponse(scratch.body[0..len], sent, &scratch.parse) catch return .unconfirmed;
+    return .{ .delivered = reply };
 }
 
-fn parseStatus(line: []const u8) ?u16 {
-    if (line.len < 12 or !std.mem.startsWith(u8, line, "HTTP/1.") or line[8] != ' ') return null;
-    if (line.len > 12 and line[12] != ' ' and line[12] != '\r') return null;
-    return std.fmt.parseInt(u16, line[9..12], 10) catch null;
-}
-
-fn classify(status: u16) Outcome {
+/// OTLP/HTTP retryable statuses. Other failures, including 408 and other 5xx,
+/// drop the batch.
+fn classifyFailure(status: u16, retry_after_ms: u64) Outcome {
     return switch (status) {
-        200...299 => .delivered,
-        408, 429, 500...599 => .retry,
+        429, 502, 503, 504 => .{ .retry = retry_after_ms },
         else => .rejected,
     };
 }
 
-test "Endpoint accepts literal collector URLs and rejects unsupported syntax" {
+/// Accepts the delay-seconds form of `Retry-After`; an HTTP date is ignored.
+fn parseRetryAfterMs(value: []const u8) ?u64 {
+    const v = std.mem.trim(u8, value, " \t");
+    if (v.len == 0 or v.len > 9) return null;
+    for (v) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return (std.fmt.parseInt(u64, v, 10) catch unreachable) * std.time.ms_per_s;
+}
+
+const WirePartialSuccess = struct {
+    rejectedSpans: ?std.json.Value = null,
+    rejected_spans: ?std.json.Value = null,
+    errorMessage: ?[]const u8 = null,
+    error_message: ?[]const u8 = null,
+};
+
+const WireResponse = struct {
+    partialSuccess: ?WirePartialSuccess = null,
+    partial_success: ?WirePartialSuccess = null,
+};
+
+/// Validates a complete 2xx body for a batch of `sent` spans. An empty body
+/// or one without `partialSuccess` accepts every span. Both the JSON and the
+/// protobuf field names are accepted; `rejectedSpans` is an int64 encoded as
+/// a decimal string or a JSON integer.
+fn parseExportResponse(body: []const u8, sent: u32, scratch: []u8) error{ MalformedResponse, ImpossibleRejectedCount }!Reply {
+    if (std.mem.trim(u8, body, " \t\r\n").len == 0) return .{};
+    var fba = std.heap.FixedBufferAllocator.init(scratch);
+    const doc = std.json.parseFromSliceLeaky(WireResponse, fba.allocator(), body, .{ .ignore_unknown_fields = true }) catch
+        return error.MalformedResponse;
+    const partial = try oneOf(WirePartialSuccess, doc.partialSuccess, doc.partial_success) orelse return .{};
+    const message = try oneOf([]const u8, partial.errorMessage, partial.error_message) orelse "";
+    const rejected: i64 = if (try oneOf(std.json.Value, partial.rejectedSpans, partial.rejected_spans)) |value| switch (value) {
+        .integer => |i| i,
+        .string => |s| try parseInt64(s),
+        // An integer outside int64.
+        .number_string => return error.ImpossibleRejectedCount,
+        .null => 0,
+        else => return error.MalformedResponse,
+    } else 0;
+    if (rejected < 0 or rejected > sent) return error.ImpossibleRejectedCount;
+    return .{ .rejected = @intCast(rejected), .warning = rejected == 0 and message.len != 0 };
+}
+
+fn oneOf(comptime T: type, camel: ?T, snake: ?T) error{MalformedResponse}!?T {
+    if (camel != null and snake != null) return error.MalformedResponse;
+    return camel orelse snake;
+}
+
+fn parseInt64(s: []const u8) error{ MalformedResponse, ImpossibleRejectedCount }!i64 {
+    const digits = if (s.len != 0 and s[0] == '-') s[1..] else s;
+    if (digits.len == 0) return error.MalformedResponse;
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.MalformedResponse;
+    return std.fmt.parseInt(i64, s, 10) catch error.ImpossibleRejectedCount;
+}
+
+test "Endpoint accepts collector URLs with names or literals and rejects unsupported syntax" {
     const e = try Endpoint.parse("http://127.0.0.1:4318/v1/traces");
-    try std.testing.expectEqualStrings("127.0.0.1:4318", e.authority());
+    try std.testing.expectEqualStrings("127.0.0.1", e.host());
     try std.testing.expectEqualStrings("/v1/traces", e.path());
-    try std.testing.expectEqual(@as(u16, 4318), e.address.getPort());
+    try std.testing.expectEqual(@as(u16, 4318), e.port);
+    try std.testing.expectEqual(Endpoint.Scheme.http, e.scheme);
 
     const d = try Endpoint.parse("HTTP://localhost");
-    try std.testing.expectEqual(Endpoint.default_port, d.address.getPort());
+    try std.testing.expectEqual(Endpoint.default_port, d.port);
     try std.testing.expectEqualStrings(Endpoint.default_path, d.path());
-    try std.testing.expect(d.address == .ip4);
+    try std.testing.expectEqualStrings("localhost", d.host());
 
-    const v6 = try Endpoint.parse("http://[::1]:9000/otlp/v1/traces");
-    try std.testing.expect(v6.address == .ip6);
-    try std.testing.expectEqual(@as(u16, 9000), v6.address.getPort());
-    try std.testing.expectEqualStrings("[::1]:9000", v6.authority());
+    const v6 = try Endpoint.parse("http://[::1]:9000/otlp/v1/traces?tenant=a");
+    try std.testing.expectEqualStrings("::1", v6.host());
+    try std.testing.expectEqual(@as(u16, 9000), v6.port);
+    var uri_buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&uri_buf);
+    try v6.uri().writeToStream(&w, .{ .scheme = true, .authority = true, .path = true, .query = true });
+    try std.testing.expectEqualStrings("http://[::1]:9000/otlp/v1/traces?tenant=a", w.buffered());
+
+    const named = try Endpoint.parse("https://otel-collector.observability.svc:4318/v1/traces");
+    try std.testing.expectEqual(Endpoint.Scheme.https, named.scheme);
+    try std.testing.expectEqualStrings("otel-collector.observability.svc", named.host());
+    try std.testing.expectEqual(Endpoint.default_port, (try Endpoint.parse("https://collector.example")).port);
 
     for ([_][]const u8{
-        "https://127.0.0.1:4318/v1/traces",
+        "ftp://127.0.0.1:4318/v1/traces",
         "127.0.0.1:4318",
-        "http://collector.internal:4318/v1/traces",
         "http://user@127.0.0.1/v1/traces",
+        "http://user@collector/v1/traces",
         "http://127.0.0.1:0/",
         "http://127.0.0.1:65536/",
         "http://::1/v1/traces",
         "http://[::1]x/v1/traces",
+        "http://[collector]/v1/traces",
         "http:///v1/traces",
+        "http://:4318/v1/traces",
+        "http://bad_host!/v1/traces",
         "http://127.0.0.1/v1/traces#frag",
         "http://127.0.0.1/v1 traces",
     }) |bad| {
@@ -440,6 +672,7 @@ test "the largest span fits the reserved batch body" {
         .trace_id = @splat(0xff),
         .span_id = @splat(0xff),
         .parent_span_id = @splat(0xff),
+        .name = .{ .bytes = @splat('n'), .len = telemetry.SpanName.bytes_max },
         .start_ns = std.math.minInt(i64),
         .duration_ns = std.math.maxInt(u64),
         .status_code = std.math.maxInt(u16),
@@ -456,8 +689,8 @@ test "offer drops the newest span when the export queue is full" {
     const Exporter = SpanExporter(4, 2);
     const exporter = try std.testing.allocator.create(Exporter);
     defer std.testing.allocator.destroy(exporter);
-    try exporter.configure(try Endpoint.parse("http://127.0.0.1:9/"), .{});
-    try std.testing.expectError(error.InvalidServiceName, exporter.configure(exporter.endpoint, .{ .service_name = "a\"b" }));
+    try exporter.configure(std.testing.allocator, try Endpoint.parse("http://127.0.0.1:9/"), .{});
+    try std.testing.expectError(error.InvalidServiceName, exporter.configure(std.testing.allocator, exporter.endpoint, .{ .service_name = "a\"b" }));
 
     var rec = SpanRecord{ .trace_id = @splat(1), .span_id = @splat(2), .start_ns = 10, .duration_ns = 5, .status_code = 200 };
     for (0..6) |i| {
@@ -478,27 +711,96 @@ test "offer drops the newest span when the export queue is full" {
     try std.testing.expectEqual(@as(u64, 3), exporter.stats().dropped_queue_full);
 }
 
-test "parseStatus and classify map collector replies" {
-    try std.testing.expectEqual(@as(?u16, 200), parseStatus("HTTP/1.1 200 OK\r\n"));
-    try std.testing.expectEqual(@as(?u16, 503), parseStatus("HTTP/1.0 503\r\n"));
-    try std.testing.expectEqual(@as(?u16, null), parseStatus("HTTP/2 200\r\n"));
-    try std.testing.expectEqual(@as(?u16, null), parseStatus("HTTP/1.1 2000\r\n"));
-    try std.testing.expectEqual(Outcome.delivered, classify(204));
-    try std.testing.expectEqual(Outcome.retry, classify(429));
-    try std.testing.expectEqual(Outcome.retry, classify(503));
-    try std.testing.expectEqual(Outcome.rejected, classify(400));
-    try std.testing.expectEqual(Outcome.rejected, classify(301));
+test "failure statuses follow the OTLP retry table and delay-seconds Retry-After" {
+    for ([_]u16{ 429, 502, 503, 504 }) |status| {
+        try std.testing.expectEqual(Outcome{ .retry = 7_000 }, classifyFailure(status, 7_000));
+    }
+    for ([_]u16{ 301, 400, 401, 404, 408, 413, 500, 501, 505 }) |status| {
+        try std.testing.expectEqual(Outcome.rejected, classifyFailure(status, 0));
+    }
+    try std.testing.expectEqual(@as(?u64, 2_000), parseRetryAfterMs(" 2 "));
+    try std.testing.expectEqual(@as(?u64, 0), parseRetryAfterMs("0"));
+    try std.testing.expectEqual(@as(?u64, null), parseRetryAfterMs("Wed, 21 Oct 2015 07:28:00 GMT"));
+    try std.testing.expectEqual(@as(?u64, null), parseRetryAfterMs("-1"));
+    try std.testing.expectEqual(@as(?u64, null), parseRetryAfterMs("1234567890"));
+    try std.testing.expectEqual(@as(?u64, null), parseRetryAfterMs(""));
 }
 
-/// Loopback collector for the delivery tests. `mode` is read per connection.
+test "export responses report accepted, rejected and warned spans" {
+    var scratch: [response_parse_bytes_max]u8 = undefined;
+    const ok = [_]struct { []const u8, Reply }{
+        .{ "", .{} },
+        .{ " \r\n", .{} },
+        .{ "{}", .{} },
+        .{ "{\"partialSuccess\":{}}", .{} },
+        .{ "{\"partialSuccess\":null,\"extra\":[1,{\"a\":2}]}", .{} },
+        .{ "{\"partialSuccess\":{\"rejectedSpans\":\"3\",\"errorMessage\":\"bad spans\"}}", .{ .rejected = 3 } },
+        .{ "{\"partialSuccess\":{\"rejectedSpans\":2}}", .{ .rejected = 2 } },
+        .{ "{\"partial_success\":{\"rejected_spans\":\"4\"}}", .{ .rejected = 4 } },
+        .{ "{\"partialSuccess\":{\"rejectedSpans\":\"0\",\"errorMessage\":\"deprecated attribute\"}}", .{ .warning = true } },
+        .{ "{\"partialSuccess\":{\"errorMessage\":\"slow down\"}}", .{ .warning = true } },
+        .{ "{\"partialSuccess\":{\"errorMessage\":\"\"}}", .{} },
+    };
+    for (ok) |case| try std.testing.expectEqual(case[1], try parseExportResponse(case[0], 4, &scratch));
+
+    for ([_][]const u8{
+        "{\"partialSuccess\":{\"rejectedSpans\":\"-1\"}}",
+        "{\"partialSuccess\":{\"rejectedSpans\":\"5\"}}",
+        "{\"partialSuccess\":{\"rejectedSpans\":5}}",
+        "{\"partialSuccess\":{\"rejectedSpans\":\"99999999999999999999\"}}",
+        "{\"partialSuccess\":{\"rejectedSpans\":99999999999999999999}}",
+    }) |body| try std.testing.expectError(error.ImpossibleRejectedCount, parseExportResponse(body, 4, &scratch));
+
+    for ([_][]const u8{
+        "{",
+        "[]",
+        "\"ok\"",
+        "{\"partialSuccess\":{\"rejectedSpans\":\"1x\"}}",
+        "{\"partialSuccess\":{\"rejectedSpans\":\"\"}}",
+        "{\"partialSuccess\":{\"rejectedSpans\":\"+1\"}}",
+        "{\"partialSuccess\":{\"rejectedSpans\":1.5}}",
+        "{\"partialSuccess\":{\"rejectedSpans\":true}}",
+        "{\"partialSuccess\":{\"errorMessage\":7}}",
+        "{\"partialSuccess\":[]}",
+        "{\"partialSuccess\":{},\"partial_success\":{}}",
+        "{\"partialSuccess\":{\"rejectedSpans\":\"1\",\"rejected_spans\":\"1\"}}",
+        "{\"partialSuccess\":{},\"partialSuccess\":{}}",
+        "{} {}",
+    }) |body| try std.testing.expectError(error.MalformedResponse, parseExportResponse(body, 4, &scratch));
+
+    // A document that exceeds the parse bound is malformed, not an allocation failure.
+    var tiny: [16]u8 = undefined;
+    try std.testing.expectError(error.MalformedResponse, parseExportResponse("{\"partialSuccess\":{\"errorMessage\":\"\\u0041 escaped messages are copied into scratch memory\"}}", 4, &tiny));
+}
+
+/// Loopback collector for the delivery tests. `mode` is read per request.
 const Collector = struct {
-    const Mode = enum(u8) { ok, stall, unavailable };
+    const Mode = enum(u8) {
+        ok,
+        /// Chunked partial success written in pieces.
+        partial,
+        warning,
+        impossible,
+        /// Status line split across writes, then 503 with Retry-After: 1.
+        throttled,
+        server_error,
+        /// Complete head, then the body never arrives.
+        stall_body,
+        /// Partial status line, then nothing.
+        stall_status,
+        /// Content-Length promises more than is sent before close.
+        truncated,
+        /// No framing and an empty body before close.
+        unframed_empty,
+        unavailable,
+    };
 
     server: std.Io.net.Server,
     mode: std.atomic.Value(Mode) = .init(.ok),
     posts: std.atomic.Value(u32) = .init(0),
     last: [8192]u8 = undefined,
     last_len: usize = 0,
+    last_ns: [2]i96 = @splat(0),
     last_lock: std.Io.Mutex = .init,
 
     fn port(self: *const Collector) u16 {
@@ -519,19 +821,17 @@ const Collector = struct {
         }
     }
 
-    fn handle(self: *Collector, io: std.Io, conn: std.Io.net.Stream) !void {
-        switch (self.mode.load(.acquire)) {
-            .unavailable => return,
-            // Hold the connection open without replying until the client gives up.
-            .stall => {
-                var scratch: [1024]u8 = undefined;
-                while (true) {
-                    var vec = [_][]u8{&scratch};
-                    if (try conn.read(io, &vec) == 0) return;
-                }
-            },
-            .ok => {},
+    fn holdOpen(io: std.Io, conn: std.Io.net.Stream) !void {
+        var scratch: [1024]u8 = undefined;
+        while (true) {
+            var vec = [_][]u8{&scratch};
+            if (try conn.read(io, &vec) == 0) return;
         }
+    }
+
+    fn handle(self: *Collector, io: std.Io, conn: std.Io.net.Stream) !void {
+        const mode = self.mode.load(.acquire);
+        if (mode == .unavailable) return;
         var buf: [8192]u8 = undefined;
         var len: usize = 0;
         while (true) {
@@ -540,18 +840,52 @@ const Collector = struct {
             if (got == 0) return error.EndOfStream;
             len += got;
             const end = std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") orelse continue;
-            const cl_at = std.mem.indexOf(u8, buf[0..end], "Content-Length: ") orelse return error.MissingLength;
+            const cl_at = std.ascii.findIgnoreCase(buf[0..end], "content-length: ") orelse return error.MissingLength;
             const cl_end = std.mem.indexOfScalarPos(u8, buf[0..end], cl_at, '\r') orelse end;
-            const cl = try std.fmt.parseInt(usize, buf[cl_at + "Content-Length: ".len .. cl_end], 10);
+            const cl = try std.fmt.parseInt(usize, buf[cl_at + "content-length: ".len .. cl_end], 10);
             if (len >= end + 4 + cl) break;
         }
         try self.last_lock.lock(io);
         @memcpy(self.last[0..len], buf[0..len]);
         self.last_len = len;
+        self.last_ns = .{ self.last_ns[1], std.Io.Clock.awake.now(io).nanoseconds };
         self.last_lock.unlock(io);
         _ = self.posts.fetchAdd(1, .release);
+
         var w = conn.writer(io, &.{});
-        try w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        const out = &w.interface;
+        switch (mode) {
+            .unavailable => unreachable,
+            .ok => try out.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"),
+            .partial => for ([_][]const u8{
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+                "28\r\n{\"partialSuccess\":{\"rejected",
+                "Spans\":\"1\",\"\r\n",
+                "1e\r\nerrorMessage\":\"one span bad\"}}\r\n",
+                "0\r\n\r\n",
+            }) |piece| {
+                try out.writeAll(piece);
+                try io.sleep(.fromMilliseconds(5), .awake);
+            },
+            .warning => try out.writeAll("HTTP/1.1 202 Accepted\r\nContent-Length: 54\r\n\r\n{\"partialSuccess\":{\"errorMessage\":\"deprecated field\"}}"),
+            .impossible => try out.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{\"partialSuccess\":{\"rejectedSpans\":\"9\"}}"),
+            .throttled => {
+                try out.writeAll("HTTP/1.1 5");
+                try io.sleep(.fromMilliseconds(5), .awake);
+                try out.writeAll("03 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n");
+            },
+            .server_error => try out.writeAll("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"),
+            .stall_body => {
+                try out.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n");
+                try holdOpen(io, conn);
+            },
+            .stall_status => {
+                try out.writeAll("HTTP/1.1 20");
+                try holdOpen(io, conn);
+            },
+            .truncated => try out.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{\"partialSuccess\":"),
+            .unframed_empty => try out.writeAll("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"),
+        }
     }
 };
 
@@ -571,13 +905,149 @@ fn waitStats(io: std.Io, exporter: anytype, comptime field: []const u8, want: u6
     return error.Timeout;
 }
 
-test "worker POSTs OTLP batches, survives a stalled and unavailable collector, then recovers" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
+fn expectBalanced(s: Stats) !void {
+    try std.testing.expectEqual(s.accepted, s.exported + s.collector_rejected + s.unconfirmed + s.dropped_export_failed + s.queued + s.in_flight);
+}
+
+const delivery_span = SpanRecord{
+    .trace_id = .{ 0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e, 0x47, 0x36 },
+    .span_id = .{ 0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7 },
+    .parent_span_id = .{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 },
+    .start_ns = 1_700_000_000_000_000_000,
+    .duration_ns = 1_500,
+    .status_code = 201,
+};
+
+fn startCollector(io: std.Io, gpa: std.mem.Allocator) !*Collector {
     const collector = try gpa.create(Collector);
-    defer gpa.destroy(collector);
+    errdefer gpa.destroy(collector);
     const any: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     collector.* = .{ .server = try any.listen(io, .{}) };
+    return collector;
+}
+
+test "worker accounts complete, partial, warned and invalid collector replies" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const collector = try startCollector(io, gpa);
+    defer gpa.destroy(collector);
+    defer collector.server.deinit(io);
+    var collector_task = try io.concurrent(Collector.serve, .{ collector, io });
+    defer collector_task.cancel(io);
+
+    const Exporter = SpanExporter(8, 4);
+    const exporter = try gpa.create(Exporter);
+    defer gpa.destroy(exporter);
+    var url_buf: [64]u8 = undefined;
+    // A DNS name: the worker resolves it on every attempt.
+    const url = try std.fmt.bufPrint(&url_buf, "http://localhost:{d}/v1/traces", .{collector.port()});
+    try exporter.configure(gpa, try Endpoint.parse(url), .{
+        .service_name = "fixture",
+        .flush_interval_ms = 20,
+        .attempt_timeout_ms = 1_000,
+        .backoff_initial_ms = 20,
+        .backoff_max_ms = 40,
+        .shutdown_timeout_ms = 300,
+    });
+    var worker = try io.concurrent(Exporter.run, .{ exporter, io });
+    var worker_live = true;
+    defer if (worker_live) exporter.shutdown(io, &worker);
+
+    // A partial batch is sent after the flush interval with caller trace context.
+    var named = delivery_span;
+    named.name = .init("POST", "/api/jobs/:id");
+    try std.testing.expect(exporter.offer(io, named));
+    try std.testing.expect(exporter.offer(io, .{ .trace_id = @splat(7), .span_id = @splat(8), .start_ns = 5, .duration_ns = 1, .status_code = 200 }));
+    try waitStats(io, exporter, "exported", 2);
+    {
+        try collector.last_lock.lock(io);
+        defer collector.last_lock.unlock(io);
+        const req = collector.last[0..collector.last_len];
+        try std.testing.expect(std.mem.startsWith(u8, req, "POST /v1/traces HTTP/1.1\r\n"));
+        try std.testing.expect(std.ascii.findIgnoreCase(req, "\r\ncontent-type: application/json\r\n") != null);
+        const body = req[std.mem.indexOf(u8, req, "\r\n\r\n").? + 4 ..];
+        const Span = struct { traceId: []const u8, spanId: []const u8, parentSpanId: ?[]const u8 = null, name: []const u8, startTimeUnixNano: []const u8, endTimeUnixNano: []const u8 };
+        const Doc = struct { resourceSpans: []const struct { scopeSpans: []const struct { spans: []const Span } } };
+        var parsed = try std.json.parseFromSlice(Doc, gpa, body, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const spans = parsed.value.resourceSpans[0].scopeSpans[0].spans;
+        try std.testing.expectEqual(@as(usize, 2), spans.len);
+        try std.testing.expectEqualStrings("4bf92f3577b34da6a3ce929d0e0e4736", spans[0].traceId);
+        try std.testing.expectEqualStrings("00f067aa0ba902b7", spans[0].spanId);
+        try std.testing.expectEqualStrings("1122334455667788", spans[0].parentSpanId.?);
+        try std.testing.expectEqualStrings("POST /api/jobs/:id", spans[0].name);
+        try std.testing.expectEqualStrings("HTTP", spans[1].name);
+        try std.testing.expectEqualStrings("1700000000000000000", spans[0].startTimeUnixNano);
+        try std.testing.expectEqualStrings("1700000000000001500", spans[0].endTimeUnixNano);
+        try std.testing.expect(spans[1].parentSpanId == null);
+    }
+
+    // A split, chunked partial success: one span rejected, the rest exported, no retry.
+    collector.mode.store(.partial, .release);
+    var posts = collector.posts.load(.acquire);
+    for (0..3) |_| try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "collector_rejected", 1);
+    var s = exporter.stats();
+    try std.testing.expectEqual(@as(u64, 4), s.exported);
+    try std.testing.expectEqual(@as(u64, 0), s.failed_attempts);
+    try std.testing.expectEqual(posts + 1, collector.posts.load(.acquire));
+
+    // A message without rejected spans is a warning; every span is exported.
+    collector.mode.store(.warning, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "partial_success_warnings", 1);
+    try std.testing.expectEqual(@as(u64, 5), exporter.stats().exported);
+
+    // More rejected spans than were sent cannot be accounted and is not retried.
+    collector.mode.store(.impossible, .release);
+    posts = collector.posts.load(.acquire);
+    for (0..2) |_| try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "unconfirmed", 2);
+    s = exporter.stats();
+    try std.testing.expectEqual(@as(u64, 5), s.exported);
+    try std.testing.expectEqual(@as(u64, 0), s.failed_attempts);
+    try std.testing.expectEqual(posts + 1, collector.posts.load(.acquire));
+
+    // An unframed empty body may be a cut-off reply, so it is unconfirmed.
+    collector.mode.store(.unframed_empty, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "unconfirmed", 3);
+
+    // 500 is not retryable: one attempt, then the batch is dropped.
+    collector.mode.store(.server_error, .release);
+    posts = collector.posts.load(.acquire);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "dropped_export_failed", 1);
+    try std.testing.expectEqual(posts + 1, collector.posts.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), exporter.stats().failed_attempts);
+
+    // A truncated 2xx body is a failed attempt, never a delivery.
+    collector.mode.store(.truncated, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "dropped_export_failed", 2);
+    s = exporter.stats();
+    try std.testing.expectEqual(@as(u64, 5), s.exported);
+    try std.testing.expectEqual(@as(u64, 4), s.failed_attempts);
+    try expectBalanced(s);
+
+    collector.mode.store(.ok, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "exported", 6);
+    s = exporter.stats();
+    try std.testing.expectEqual(@as(u64, 1), s.collector_rejected);
+    try std.testing.expectEqual(@as(u64, 3), s.unconfirmed);
+    try std.testing.expectEqual(@as(u64, 1), s.partial_success_warnings);
+    try expectBalanced(s);
+
+    worker_live = false;
+    exporter.shutdown(io, &worker);
+}
+
+test "worker honors Retry-After, times out stalled replies, survives an outage, then recovers" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const collector = try startCollector(io, gpa);
+    defer gpa.destroy(collector);
     defer collector.server.deinit(io);
     var collector_task = try io.concurrent(Collector.serve, .{ collector, io });
     defer collector_task.cancel(io);
@@ -587,7 +1057,7 @@ test "worker POSTs OTLP batches, survives a stalled and unavailable collector, t
     defer gpa.destroy(exporter);
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/traces", .{collector.port()});
-    try exporter.configure(try Endpoint.parse(url), .{
+    try exporter.configure(gpa, try Endpoint.parse(url), .{
         .service_name = "fixture",
         .flush_interval_ms = 20,
         .attempt_timeout_ms = 150,
@@ -600,63 +1070,42 @@ test "worker POSTs OTLP batches, survives a stalled and unavailable collector, t
     var worker_live = true;
     defer if (worker_live) exporter.shutdown(io, &worker);
 
-    // A partial batch is sent after the flush interval with caller trace context.
-    const traced = SpanRecord{
-        .trace_id = .{ 0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e, 0x47, 0x36 },
-        .span_id = .{ 0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7 },
-        .parent_span_id = .{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 },
-        .start_ns = 1_700_000_000_000_000_000,
-        .duration_ns = 1_500,
-        .status_code = 201,
-    };
-    try std.testing.expect(exporter.offer(io, traced));
-    try std.testing.expect(exporter.offer(io, .{ .trace_id = @splat(7), .span_id = @splat(8), .start_ns = 5, .duration_ns = 1, .status_code = 200 }));
-    try waitFor(io, &collector.posts, 1);
-    try waitStats(io, exporter, "exported", 2);
-    {
-        try collector.last_lock.lock(io);
-        defer collector.last_lock.unlock(io);
-        const req = collector.last[0..collector.last_len];
-        try std.testing.expect(std.mem.startsWith(u8, req, "POST /v1/traces HTTP/1.1\r\n"));
-        try std.testing.expect(std.mem.indexOf(u8, req, "\r\nContent-Type: application/json\r\n") != null);
-        const body = req[std.mem.indexOf(u8, req, "\r\n\r\n").? + 4 ..];
-        const Span = struct { traceId: []const u8, spanId: []const u8, parentSpanId: ?[]const u8 = null, startTimeUnixNano: []const u8, endTimeUnixNano: []const u8 };
-        const Doc = struct { resourceSpans: []const struct { scopeSpans: []const struct { spans: []const Span } } };
-        var parsed = try std.json.parseFromSlice(Doc, gpa, body, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        const spans = parsed.value.resourceSpans[0].scopeSpans[0].spans;
-        try std.testing.expectEqual(@as(usize, 2), spans.len);
-        try std.testing.expectEqualStrings("4bf92f3577b34da6a3ce929d0e0e4736", spans[0].traceId);
-        try std.testing.expectEqualStrings("00f067aa0ba902b7", spans[0].spanId);
-        try std.testing.expectEqualStrings("1122334455667788", spans[0].parentSpanId.?);
-        try std.testing.expectEqualStrings("1700000000000000000", spans[0].startTimeUnixNano);
-        try std.testing.expectEqualStrings("1700000000000001500", spans[0].endTimeUnixNano);
-        try std.testing.expect(spans[1].parentSpanId == null);
-    }
-
-    // A stalled collector times out each attempt; the batch is dropped after one retry.
-    collector.mode.store(.stall, .release);
-    try std.testing.expect(exporter.offer(io, traced));
+    // 503 with Retry-After: 1 delays the retry by a second rather than the 20 ms backoff.
+    collector.mode.store(.throttled, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
     try waitStats(io, exporter, "dropped_export_failed", 1);
+    try std.testing.expectEqual(@as(u32, 2), collector.posts.load(.acquire));
     try std.testing.expectEqual(@as(u64, 2), exporter.stats().failed_attempts);
+    const gap_ns = collector.last_ns[1] - collector.last_ns[0];
+    try std.testing.expect(gap_ns >= 900 * std.time.ns_per_ms);
+
+    // A complete head with a stalled body, and a partial status line, both time out.
+    for ([_]Collector.Mode{ .stall_body, .stall_status }, 2..) |mode, round| {
+        collector.mode.store(mode, .release);
+        try std.testing.expect(exporter.offer(io, delivery_span));
+        try waitStats(io, exporter, "dropped_export_failed", round);
+    }
+    var s = exporter.stats();
+    try std.testing.expectEqual(@as(u64, 6), s.failed_attempts);
+    try std.testing.expectEqual(@as(u64, 0), s.exported + s.unconfirmed);
 
     // An unavailable collector also fails boundedly while the queue overflows.
     collector.mode.store(.unavailable, .release);
-    for (0..20) |_| _ = exporter.offer(io, traced);
-    try waitStats(io, exporter, "failed_attempts", 4);
-    var s = exporter.stats();
+    for (0..20) |_| _ = exporter.offer(io, delivery_span);
+    try waitStats(io, exporter, "failed_attempts", 8);
+    s = exporter.stats();
     try std.testing.expect(s.dropped_queue_full >= 1);
-    try std.testing.expectEqual(s.accepted, s.exported + s.dropped_export_failed + s.queued + s.in_flight);
+    try expectBalanced(s);
 
     // Delivery resumes after recovery.
     collector.mode.store(.ok, .release);
     const posts_before = collector.posts.load(.acquire);
-    try std.testing.expect(exporter.offer(io, traced));
+    try std.testing.expect(exporter.offer(io, delivery_span));
     try waitFor(io, &collector.posts, posts_before + 1);
-    try waitStats(io, exporter, "exported", 3);
+    try waitStats(io, exporter, "exported", 1);
     s = exporter.stats();
     try std.testing.expectEqual(@as(u64, 24), s.accepted + s.dropped_queue_full);
-    try std.testing.expectEqual(s.accepted, s.exported + s.dropped_export_failed + s.queued + s.in_flight);
+    try expectBalanced(s);
 
     worker_live = false;
     exporter.shutdown(io, &worker);
@@ -665,11 +1114,10 @@ test "worker POSTs OTLP batches, survives a stalled and unavailable collector, t
 test "shutdown cancels a stalled delivery within its budget" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    const collector = try gpa.create(Collector);
+    const collector = try startCollector(io, gpa);
     defer gpa.destroy(collector);
-    const any: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    collector.* = .{ .server = try any.listen(io, .{}), .mode = .init(.stall) };
     defer collector.server.deinit(io);
+    collector.mode.store(.stall_body, .release);
     var collector_task = try io.concurrent(Collector.serve, .{ collector, io });
     defer collector_task.cancel(io);
 
@@ -678,12 +1126,13 @@ test "shutdown cancels a stalled delivery within its budget" {
     defer gpa.destroy(exporter);
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{collector.port()});
-    try exporter.configure(try Endpoint.parse(url), .{ .attempt_timeout_ms = 30_000, .shutdown_timeout_ms = 200 });
+    try exporter.configure(gpa, try Endpoint.parse(url), .{ .attempt_timeout_ms = 30_000, .shutdown_timeout_ms = 200 });
     var worker = try io.concurrent(Exporter.run, .{ exporter, io });
 
     const rec = SpanRecord{ .trace_id = @splat(1), .span_id = @splat(2), .start_ns = 1, .duration_ns = 1, .status_code = 200 };
     for (0..3) |_| try std.testing.expect(exporter.offer(io, rec));
     try waitStats(io, exporter, "in_flight", 2);
+    try waitFor(io, &collector.posts, 1);
     const started = std.Io.Clock.awake.now(io);
     exporter.shutdown(io, &worker);
     const elapsed = started.durationTo(std.Io.Clock.awake.now(io));
@@ -692,4 +1141,31 @@ test "shutdown cancels a stalled delivery within its budget" {
     try std.testing.expectEqual(@as(u64, 3), s.dropped_export_failed);
     try std.testing.expectEqual(@as(u32, 0), s.queued + s.in_flight);
     try std.testing.expect(!exporter.offer(io, rec));
+}
+
+test "an https collector without a completed TLS handshake is not a delivery" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    // A plain-HTTP listener cannot complete a TLS handshake.
+    const collector = try startCollector(io, gpa);
+    defer gpa.destroy(collector);
+    defer collector.server.deinit(io);
+    var collector_task = try io.concurrent(Collector.serve, .{ collector, io });
+    defer collector_task.cancel(io);
+
+    const Exporter = SpanExporter(8, 2);
+    const exporter = try gpa.create(Exporter);
+    defer gpa.destroy(exporter);
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/v1/traces", .{collector.port()});
+    try exporter.configure(gpa, try Endpoint.parse(url), .{ .flush_interval_ms = 10, .attempt_timeout_ms = 500, .retry_max = 0, .shutdown_timeout_ms = 300 });
+    var worker = try io.concurrent(Exporter.run, .{ exporter, io });
+    defer exporter.shutdown(io, &worker);
+
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "dropped_export_failed", 1);
+    const s = exporter.stats();
+    try std.testing.expectEqual(@as(u64, 1), s.failed_attempts);
+    try std.testing.expectEqual(@as(u64, 0), s.exported + s.unconfirmed);
+    try std.testing.expectEqual(@as(u32, 0), collector.posts.load(.acquire));
 }

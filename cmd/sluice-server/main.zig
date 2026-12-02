@@ -176,6 +176,8 @@ fn checkRateLimit(io: std.Io) bool {
 const Observation = struct {
     admission: meters.Admission,
     status: ?u16 = null,
+    /// Null until the request line parses; the span is then named "HTTP".
+    method: ?http_wire.Method = null,
 
     fn selected(ctx: *const http_server.RequestContext, local: meters.Local) void {
         const raw = ctx.app_ctx orelse return;
@@ -190,6 +192,17 @@ const Observation = struct {
 
     fn begin(io: std.Io) Observation {
         return .{ .admission = .{ .started = std.Io.Clock.awake.now(io), .epoch_ns = @intCast(std.Io.Clock.real.now(io).nanoseconds) } };
+    }
+
+    /// Low-cardinality OTLP span name: `"{method} {route}"` for named local
+    /// routes, otherwise the method alone.
+    fn spanName(self: Observation) telemetry.SpanName {
+        const method = self.method orelse return .{};
+        const route: ?[]const u8 = switch (self.admission.route) {
+            .local => |local| if (std.mem.startsWith(u8, local.label(), "/")) local.label() else null,
+            .proxy => null,
+        };
+        return .init(@tagName(method), route);
     }
 
     fn finish(self: Observation, io: std.Io) void {
@@ -216,6 +229,7 @@ const Observation = struct {
                 .trace_id = trace_id,
                 .span_id = span_id,
                 .parent_span_id = if (self.admission.parent) |p| p.span_id else null,
+                .name = self.spanName(),
                 .start_ns = self.admission.epoch_ns,
                 .duration_ns = elapsed,
                 .status_code = status,
@@ -583,6 +597,7 @@ fn h3AppDispatch(
     var reply_scratch: [8192]u8 = undefined;
     const res: http_server.Response = dispatch: {
         const method = http_wire.Method.parse(request.method) orelse break :dispatch .{ .status = 400 };
+        observation.method = method;
         for (request.path) |ch| if (ch <= 0x20 or ch == 0x7f) break :dispatch .{ .status = 400 };
         const req_line = std.fmt.bufPrint(&synth_req, "{s} {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{ request.method, request.path }) catch
             break :dispatch .{ .status = 414 };
@@ -1400,7 +1415,7 @@ test "completed HTTP/3 responses reach both the push queue and the pull ring" {
     const io = std.testing.io;
     const exporter = try std.testing.allocator.create(SpanExporter);
     defer std.testing.allocator.destroy(exporter);
-    try exporter.configure(try telemetry.otlp_export.Endpoint.parse("http://127.0.0.1:9/v1/traces"), .{});
+    try exporter.configure(std.testing.allocator, try telemetry.otlp_export.Endpoint.parse("http://127.0.0.1:9/v1/traces"), .{});
     global_span_exporter = exporter;
     defer global_span_exporter = null;
     while (global_spans.pop()) |_| {}
@@ -1437,15 +1452,17 @@ test "completed HTTP/3 responses reach both the push queue and the pull ring" {
     try std.testing.expect(!std.mem.eql(u8, &rec.span_id, &rec.parent_span_id.?));
     try std.testing.expect(rec.start_ns >= before_ns);
     try std.testing.expectEqual(@as(u16, 200), rec.status_code);
+    try std.testing.expectEqualStrings("GET /healthz", rec.name.slice());
 
     request.path = "/admin/spans";
     request.authorization = "Bearer fixture-token";
     request.traceparent = null;
     const pull = h3AppDispatch(&auth, request, &status, &body);
     try std.testing.expectEqualStrings("200", status[0..pull.status_len]);
-    try std.testing.expect(std.mem.indexOf(u8, body[0..pull.body_len], "\"parentSpanId\":\"00f067aa0ba902b7\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body[0..pull.body_len], "\"parentSpanId\":\"00f067aa0ba902b7\",\"name\":\"GET /healthz\"") != null);
     pull.on_handoff.?(&auth, true);
     try std.testing.expectEqual(@as(u32, 2), exporter.stats().queued);
+    try std.testing.expectEqualStrings("GET /admin/spans", exporter.items[1].name.slice());
 }
 
 test {
@@ -1558,7 +1575,7 @@ const QueuedProxyHandoff = struct {
     }
 
     pub fn complete(self: QueuedProxyHandoff, job: *const origin_queue.Job, result: origin_queue.Result) void {
-        var observation: Observation = .{ .admission = job.admission };
+        var observation: Observation = .{ .admission = job.admission, .method = job.method };
         defer observation.finish(self.io);
         switch (result) {
             .canceled => {},
@@ -1611,6 +1628,7 @@ fn dispatchPumpRequest(
         return;
     };
 
+    observation.method = parsed_head.method;
     const request_path = http_server.route_preview.pathWithoutQuery(parsed_head.path);
     const routing: admin_policy.Routing = if (managed_routes != null) .managed_proxy else if (global_proxy_config.route_count != 0) .legacy_proxy else .application;
     const operation = admin_policy.resolve(parsed_head.path, routing);
@@ -2054,7 +2072,7 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>] [--mtls-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
                 "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n" ++
-                "                     [--otlp-endpoint http://<ip>[:port][/path]] [--otlp-timeout-ms <n>]\n",
+                "                     [--otlp-endpoint http[s]://<host>[:port][/path]] [--otlp-timeout-ms <n>]\n",
             .{},
         );
         return;
@@ -2127,7 +2145,7 @@ pub fn main(init: std.process.Init) !void {
         const endpoint = try telemetry.otlp_export.Endpoint.parse(text);
         const exporter = try init.gpa.create(SpanExporter);
         errdefer init.gpa.destroy(exporter);
-        try exporter.configure(endpoint, .{
+        try exporter.configure(init.gpa, endpoint, .{
             .attempt_timeout_ms = otlp_timeout_ms,
             .shutdown_timeout_ms = otlp_timeout_ms,
         });

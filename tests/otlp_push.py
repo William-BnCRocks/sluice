@@ -15,11 +15,20 @@ import time
 TOKEN = "fixture-token"
 TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
 PARENT = "00f067aa0ba902b7"
+H3_TRACE = "5ce0e9a56015fec5aadfa328ae398115"
+H3_PARENT = "ab43eef8c1c26b4d"
 RECOVERED = "0af7651916cd43dd8448eb211c80319c"
+OUTCOMES = ("exported", "collector_rejected", "unconfirmed", "dropped_queue_full", "dropped_export_failed")
 
 
 class Collector:
-    """Records OTLP POSTs. In "stall" mode it holds each request past the exporter timeout."""
+    """Records OTLP POSTs and answers according to `mode`.
+
+    ok: 200 with an empty JSON response. partial: a chunked partial success that
+    rejects one span, written in pieces. warning: 202 with a message and no
+    rejected spans. impossible: rejects one more span than was sent. stall: a
+    complete head whose body never arrives before the exporter times out.
+    """
 
     def __init__(self):
         self.mode = "ok"
@@ -32,17 +41,42 @@ class Collector:
         collector = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def do_POST(self):
-                if collector.mode == "stall":
-                    time.sleep(3)
-                    return
                 body = self.rfile.read(int(self.headers["Content-Length"]))
+                doc = json.loads(body)
+                spans = doc["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                mode = collector.mode
                 with collector.lock:
-                    collector.posts.append((self.path, self.headers["Content-Type"], json.loads(body)))
-                self.send_response(200)
-                self.send_header("Content-Length", "2")
-                self.end_headers()
-                self.wfile.write(b"{}")
+                    collector.posts.append((mode, self.path, self.headers["Content-Type"], doc))
+                self.close_connection = True
+                if mode == "stall":
+                    self.raw(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n")
+                    time.sleep(3)
+                elif mode == "partial":
+                    reply = json.dumps({"partialSuccess": {"rejectedSpans": "1", "errorMessage": "one span rejected"}}).encode()
+                    half = len(reply) // 2
+                    self.raw(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    self.raw(b"%x\r\n%s" % (half, reply[:half // 2]))
+                    self.raw(reply[half // 2:half] + b"\r\n")
+                    self.raw(b"%x\r\n%s\r\n0\r\n\r\n" % (len(reply) - half, reply[half:]))
+                elif mode == "impossible":
+                    self.reply(200, {"partialSuccess": {"rejectedSpans": str(len(spans) + 1)}})
+                elif mode == "warning":
+                    self.reply(202, {"partialSuccess": {"errorMessage": "attribute limit reached"}})
+                else:
+                    self.reply(200, {})
+
+            def raw(self, data):
+                self.wfile.write(data)
+                self.wfile.flush()
+                time.sleep(0.01)
+
+            def reply(self, status, doc):
+                data = json.dumps(doc).encode()
+                self.raw(b"HTTP/1.1 %d OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s"
+                         % (status, len(data), data))
 
             def log_message(self, *args):
                 pass
@@ -60,9 +94,28 @@ class Collector:
             self.server.server_close()
             self.server = None
 
-    def spans(self):
+    def spans(self, mode=None):
         with self.lock:
-            return [span for _, _, doc in self.posts for span in doc["resourceSpans"][0]["scopeSpans"][0]["spans"]]
+            return [span for m, _, _, doc in self.posts if mode is None or m == mode
+                    for span in doc["resourceSpans"][0]["scopeSpans"][0]["spans"]]
+
+    def ledger(self):
+        """Exporter outcomes implied by every POST the collector answered."""
+        counts = dict.fromkeys(("exported", "collector_rejected", "unconfirmed", "posts"), 0)
+        with self.lock:
+            for mode, _, _, doc in self.posts:
+                n = len(doc["resourceSpans"][0]["scopeSpans"][0]["spans"])
+                if mode == "stall":
+                    continue
+                counts["posts"] += 1
+                if mode == "partial":
+                    counts["exported"] += n - 1
+                    counts["collector_rejected"] += 1
+                elif mode == "impossible":
+                    counts["unconfirmed"] += n
+                else:
+                    counts["exported"] += n
+        return counts
 
     def wait_span(self, predicate, timeout=15):
         deadline = time.monotonic() + timeout
@@ -114,8 +167,7 @@ class Client:
 
 
 def export_counts(values):
-    return {key: int(values[f'sluice_otlp_export_spans_total{{outcome="{key}"}}'])
-            for key in ("exported", "dropped_queue_full", "dropped_export_failed")}
+    return {key: int(values[f'sluice_otlp_export_spans_total{{outcome="{key}"}}']) for key in OUTCOMES}
 
 
 def wait_metric(client, predicate, timeout=15):
@@ -126,6 +178,55 @@ def wait_metric(client, predicate, timeout=15):
             return values
         time.sleep(0.2)
     raise AssertionError("metric condition not reached")
+
+
+def settled(client, collector, timeout=15):
+    """Metrics taken with nothing in flight and no POST answered meanwhile."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        before = collector.ledger()
+        values = client.metrics()
+        if values["sluice_otlp_export_queue_spans"] == 0 and collector.ledger() == before:
+            return values, before
+        time.sleep(0.2)
+    raise AssertionError("export queue did not settle")
+
+
+def h3_get(port, path, traceparent):
+    """One HTTP/3 GET with aioquic; returns the response status."""
+    import asyncio
+    from aioquic.asyncio import QuicConnectionProtocol, connect
+    from aioquic.h3.connection import H3Connection, H3_ALPN
+    from aioquic.h3.events import HeadersReceived
+    from aioquic.quic.configuration import QuicConfiguration
+
+    class H3Client(QuicConnectionProtocol):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.http = H3Connection(self._quic)
+            self.finished = asyncio.get_running_loop().create_future()
+            self.status = None
+
+        def quic_event_received(self, event):
+            for received in self.http.handle_event(event):
+                if isinstance(received, HeadersReceived):
+                    self.status = int(dict(received.headers)[b":status"])
+                if getattr(received, "stream_ended", False) and not self.finished.done():
+                    self.finished.set_result(self.status)
+
+    async def request():
+        config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="localhost", idle_timeout=6)
+        config.verify_mode = ssl.CERT_NONE
+        async with connect("127.0.0.1", port, configuration=config, create_protocol=H3Client) as quic:
+            stream = quic._quic.get_next_available_stream_id()
+            quic.http.send_headers(stream, [
+                (b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"),
+                (b":path", path.encode()), (b"traceparent", traceparent.encode()),
+            ], end_stream=True)
+            quic.transmit()
+            return await asyncio.wait_for(quic.finished, 8)
+
+    return asyncio.run(request())
 
 
 def stop(proc):
@@ -140,8 +241,9 @@ def run(binary, http3):
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
+    # The collector is addressed by name; the export worker resolves it.
     args = [binary, "--port", str(port), "--admin-token", TOKEN,
-            "--otlp-endpoint", f"http://127.0.0.1:{collector.port}/v1/traces", "--otlp-timeout-ms", "500"]
+            "--otlp-endpoint", f"http://localhost:{collector.port}/v1/traces", "--otlp-timeout-ms", "500"]
     if http3:
         args.extend(["--h3-max", "1"])
     proc = subprocess.Popen(args)
@@ -165,35 +267,66 @@ def run(binary, http3):
         assert client.get("/api/jobs/7")[0] == 200
         span = collector.wait_span(lambda s: s["traceId"] == TRACE)
         assert span["parentSpanId"] == PARENT and span["spanId"] != PARENT and len(span["spanId"]) == 16
+        assert span["name"] == "GET /healthz", span
         start, end = int(span["startTimeUnixNano"]), int(span["endTimeUnixNano"])
         assert before <= start <= after and start <= end <= after + 1_000_000_000, (before, start, end, after)
         assert span["attributes"][0] == {"key": "http.response.status_code", "value": {"intValue": "200"}}
-        collector.wait_span(lambda s: s["traceId"] != TRACE and "parentSpanId" not in s)
-        path, content_type, doc = collector.posts[0]
+        job = collector.wait_span(lambda s: s["name"] == "GET /api/jobs/:id")
+        assert job["traceId"] != TRACE and "parentSpanId" not in job
+        _, path, content_type, doc = collector.posts[0]
         assert (path, content_type) == ("/v1/traces", "application/json")
         assert doc["resourceSpans"][0]["resource"]["attributes"][0]["value"]["stringValue"] == "sluice-server"
+        assert all(s["name"] for s in collector.spans())
 
         # Pull: the operator ring keeps its own copy while push is enabled.
         status, body = client.get("/admin/spans", {"Authorization": "Bearer " + TOKEN})
         assert status == 200
         pulled = json.loads(body)["resourceSpans"][0]["scopeSpans"][0]["spans"]
-        assert any(s["traceId"] == TRACE and s.get("parentSpanId") == PARENT for s in pulled)
+        assert any(s["traceId"] == TRACE and s.get("parentSpanId") == PARENT and s["name"] == "GET /healthz"
+                   for s in pulled)
 
         if http3:
-            exported = len(collector.spans())
-            probe = subprocess.run([binary, "--h3-probe", str(port), "/healthz"], capture_output=True, timeout=20)
-            assert b"HTTP/3 200" in probe.stderr, probe.stderr
-            deadline = time.monotonic() + 10
-            while len(collector.spans()) <= exported and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert len(collector.spans()) > exported, "HTTP/3 span was not exported"
+            # Identify the HTTP/3 span by its own trace and parent, not by span counts.
+            assert h3_get(port, "/healthz", f"00-{H3_TRACE}-{H3_PARENT}-01") == 200
+            h3 = collector.wait_span(lambda s: s["traceId"] == H3_TRACE)
+            assert h3["parentSpanId"] == H3_PARENT and h3["spanId"] != H3_PARENT, h3
+            assert h3["name"] == "GET /healthz", h3
+            assert h3["attributes"][0]["value"]["intValue"] == "200", h3
 
-        # Stalled collector: attempts time out and the batch is dropped after bounded retries.
+        values, ledger = settled(client, collector)
+        counts = export_counts(values)
+        assert counts["exported"] == ledger["exported"] and counts["collector_rejected"] == 0, (counts, ledger)
+        failed = values["sluice_otlp_export_failed_attempts_total"]
+
+        # Partial success over a split chunked reply: one span per POST is rejected, never retried.
+        collector.mode = "partial"
+        for _ in range(3):
+            assert client.get("/healthz")[0] == 200
+        wait_metric(client, lambda v: export_counts(v)["collector_rejected"] >= 1)
+        collector.mode = "warning"
+        assert client.get("/healthz")[0] == 200
+        wait_metric(client, lambda v: v["sluice_otlp_export_partial_success_warnings_total"] >= 1)
+        collector.mode = "impossible"
+        assert client.get("/healthz")[0] == 200
+        wait_metric(client, lambda v: export_counts(v)["unconfirmed"] >= 1)
+        collector.mode = "ok"
+        values, ledger = settled(client, collector)
+        counts = export_counts(values)
+        for key in ("exported", "collector_rejected", "unconfirmed"):
+            assert counts[key] == ledger[key], (key, counts, ledger)
+        assert values["sluice_otlp_export_failed_attempts_total"] == failed
+        assert counts["dropped_export_failed"] == 0, counts
+        ids = [s["spanId"] for s in collector.spans()]
+        assert len(ids) == len(set(ids)), "a span was sent twice"
+
+        # Stalled response: the head arrives but the body does not, so the attempt times out
+        # and is never counted as delivered; the batch is dropped after bounded retries.
         collector.mode = "stall"
         for _ in range(3):
             assert client.get("/healthz")[0] == 200
-        values = wait_metric(client, lambda v: v["sluice_otlp_export_failed_attempts_total"] >= 3
+        values = wait_metric(client, lambda v: v["sluice_otlp_export_failed_attempts_total"] >= failed + 3
                              and export_counts(v)["dropped_export_failed"] >= 1)
+        assert export_counts(values)["exported"] == collector.ledger()["exported"]
 
         # Unavailable collector: the queue overflows while requests keep succeeding.
         # The worker drops failed batches meanwhile, so keep sending until the queue overflows.
@@ -219,6 +352,8 @@ def run(binary, http3):
                     and export_counts(v)["exported"] > counts["exported"], timeout=30)
         assert client.get("/healthz", {"traceparent": f"00-{RECOVERED}-{PARENT}-01"})[0] == 200
         collector.wait_span(lambda s: s["traceId"] == RECOVERED, timeout=30)
+        values, ledger = settled(client, collector, timeout=30)
+        assert export_counts(values)["exported"] == ledger["exported"], (export_counts(values), ledger)
 
         # Shutdown with a stalled delivery in flight finishes within the exporter budget.
         collector.mode = "stall"
@@ -231,8 +366,8 @@ def run(binary, http3):
         code = proc.wait(timeout=10)
         elapsed = time.monotonic() - started
         assert code == 0 and elapsed < 4, (code, elapsed)
-        print(f"Verified OTLP push, pull, outage accounting, recovery and a {elapsed:.2f} s shutdown"
-              + (" including HTTP/3." if http3 else "."))
+        print(f"Verified OTLP push by name, partial success accounting, pull, stalled and unavailable"
+              f" collectors, recovery and a {elapsed:.2f} s shutdown" + (" including HTTP/3." if http3 else "."))
     finally:
         client.close()
         stop(proc)
@@ -242,6 +377,7 @@ def run(binary, http3):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
-    parser.add_argument("--http3", action="store_true", help="also export a span for an HTTP/3 request (full build)")
+    parser.add_argument("--http3", action="store_true",
+                        help="also export a span for an HTTP/3 request (full build, needs aioquic)")
     options = parser.parse_args()
     run(str(Path(options.binary).resolve()), options.http3)
