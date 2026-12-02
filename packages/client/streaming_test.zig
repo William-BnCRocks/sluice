@@ -186,3 +186,95 @@ test "complete exchange selects a writer from the final response head" {
     try expectEqual(0, response.body.len);
     try expect(std.mem.allEqual(u8, &wire, 0));
 }
+
+test "streamed upload handles interim heads and a final rejection before the next block" {
+    const Peer = struct {
+        writes: usize = 0,
+        interim: []const u8 = "HTTP/1.1 100 Continue\r\n\r\n",
+        final: []const u8 = "HTTP/1.1 413 Too Large\r\nContent-Length: 3\r\n\r\nbad",
+        fn send(ctx: *anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.writes += 1;
+        }
+        fn available(ctx: *anyopaque, buf: []u8) !?usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const bytes = if (self.interim.len > 0) &self.interim else if (self.writes >= 2) &self.final else return null;
+            const n = @min(5, bytes.len, buf.len);
+            @memcpy(buf[0..n], bytes.*[0..n]);
+            bytes.* = bytes.*[n..];
+            return n;
+        }
+        fn receive(ctx: *anyopaque, buf: []u8) !usize {
+            return (try available(ctx, buf)) orelse error.UnexpectedRead;
+        }
+    };
+    const body: [512]u8 = @splat('a');
+    var reader: std.Io.Reader = .fixed(&body);
+    var peer: Peer = .{};
+    var wire: [96]u8 = undefined;
+    var buf: [96]u8 = undefined;
+    const response = try client.executeOnTransport(.{ .ctx = &peer, .writeAllFn = Peer.send, .readFn = Peer.receive, .readAvailableFn = Peer.available }, .{
+        .method = .PUT,
+        .upload = .{ .reader = &reader, .length = body.len },
+    }, &wire, &buf);
+    try expectEqual(413, response.status);
+    try expectEqualStrings("bad", response.body);
+    try expectEqual(2, peer.writes);
+    try expectEqual(body.len - wire.len, reader.buffered().len);
+}
+
+test "failed upload body write returns the waiting rejection or original write error" {
+    const Peer = struct {
+        exchange: Exchange,
+        fn send(ctx: *anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.exchange.writes > 0) return error.WriteFailed;
+            self.exchange.writes += 1;
+        }
+        fn receive(ctx: *anyopaque, buf: []u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return Exchange.receive(&self.exchange, buf);
+        }
+    };
+    for ([_][]const u8{ "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", "" }) |reply| {
+        var peer: Peer = .{ .exchange = .{ .request = .fixed(&.{}), .response = reply } };
+        var reader: std.Io.Reader = .fixed("payload");
+        var wire: [96]u8 = undefined;
+        var buf: [96]u8 = undefined;
+        const result = client.executeOnTransport(.{ .ctx = &peer, .writeAllFn = Peer.send, .readFn = Peer.receive }, .{
+            .method = .PUT,
+            .upload = .{ .reader = &reader, .length = 7 },
+        }, &wire, &buf);
+        if (reply.len != 0) {
+            try expectEqual(403, (try result).status);
+        } else try expectError(error.WriteFailed, result);
+        try expect(std.mem.allEqual(u8, &wire, 0));
+    }
+}
+
+test "buffered and streamed responses reject prefetched bytes beyond the message" {
+    for ([_][]const u8{
+        "Content-Length: 0\r\n\r\nextra",
+        "Content-Length: 2\r\n\r\nokextra",
+        "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nextra",
+    }) |framed| {
+        var raw: [128]u8 = undefined;
+        const bytes = try std.fmt.bufPrint(&raw, "HTTP/1.1 200 OK\r\n{s}", .{framed});
+        var wire: [96]u8 = undefined;
+        var request: [96]u8 = undefined;
+        var head_buf: [128]u8 = undefined;
+        var exchange: Exchange = .{ .request = .fixed(&request), .response = bytes };
+        try expectError(error.UnexpectedResponseBytes, client.executeOnTransport(exchange.transport(), .{}, &wire, &head_buf));
+        exchange = .{ .request = .fixed(&request), .response = bytes };
+        var head = try client.readResponseHeadOnTransport(exchange.transport(), .{}, &wire, &head_buf);
+        var sink_buf: [8]u8 = undefined;
+        var sink: std.Io.Writer = .fixed(&sink_buf);
+        try expectError(error.UnexpectedResponseBytes, head.writeBodyTo(exchange.transport(), &sink, wire[0..2], 8));
+        if (head.parsed.chunked) {
+            // Leave the chunk terminator and surplus in a later transport read.
+            exchange = .{ .request = .fixed(&request), .response = bytes };
+            head = try client.readResponseHeadOnTransport(exchange.transport(), .{}, &wire, head_buf[0..head.parsed.body_offset]);
+            try expectError(error.UnexpectedResponseBytes, head.writeBodyTo(exchange.transport(), &sink, &wire, 8));
+        }
+    }
+}
