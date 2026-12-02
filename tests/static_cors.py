@@ -169,6 +169,7 @@ def check_wire(binary, directory, http1_only):
     assert "CorsOriginTooLong" in message, message
     assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin")
     assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin", "--h3-once")
+    assert "MissingCorsOrigin" in startup_failure(binary, "--cors-origin", "-h")
     assert "InvalidCorsOrigin" in startup_failure(binary, "--cors-origin", "https://app.example extra")
 
     for root, policy, expected, expected_origin in [(None, allowed, 404, allowed),

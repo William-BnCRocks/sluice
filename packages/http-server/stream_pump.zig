@@ -408,7 +408,7 @@ test "StreamPump formatResponseHead omits Content-Length on 304 and 204 for none
     const h304_explicit = try formatResponseHead(&r304_explicit, &buf);
     try std.testing.expect(std.mem.indexOf(u8, h304_explicit, "Content-Length: 77\r\n") != null);
 
-    // 1xx interim empty responses also omit Content-Length (RFC 9110 Â§8.6).
+    // 1xx interim empty responses also omit Content-Length (RFC 9110 §8.6).
     const r103 = http_server.Response{ .status = 103 };
     const h103 = try formatResponseHead(&r103, &buf);
     try std.testing.expect(std.mem.indexOf(u8, h103, "Content-Length:") == null);

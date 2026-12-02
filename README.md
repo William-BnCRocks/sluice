@@ -2,7 +2,7 @@
 
 Composable, single-binary Zig 0.17+ networking and application server stack (`v0.3.0`).
 
-`sluice` gives you a single-threaded, zero-allocation-hot-path event pump architecture (`StreamPump(comptime ByteFilter)`, `TcpPump`, and UDP `SluicePump`) with opt-in C protocol cores. Downstream projects can pick only the transport tier they need â€” from pure Zig with zero C dependencies and zero libc (`-Dprofile=core`, the default on Windows) up to full in-process TLS 1.3 + HTTP/2 + QUIC/HTTP/3 (`-Dprofile=full`, the default on POSIX) â€” while keeping deterministic `SimNet` replay and live `Poller` (`poll` / `WSAPoll`) on the same state machine.
+`sluice` gives you a single-threaded, zero-allocation-hot-path event pump architecture (`StreamPump(comptime ByteFilter)`, `TcpPump`, and UDP `SluicePump`) with opt-in C protocol cores. Downstream projects can pick only the transport tier they need — from pure Zig with zero C dependencies and zero libc (`-Dprofile=core`, the default on Windows) up to full in-process TLS 1.3 + HTTP/2 + QUIC/HTTP/3 (`-Dprofile=full`, the default on POSIX) — while keeping deterministic `SimNet` replay and live `Poller` (`poll` / `WSAPoll`) on the same state machine.
 
 ## Opt-In Transport Profiles (`v0.3.0`)
 
@@ -10,8 +10,8 @@ All C dependencies (`ztls`/AWS-LC, `nghttp2`, `ngtcp2`, `nghttp3`) are marked `.
 
 | Profile | C Dependencies | Included Transports & Pumps |
 | --- | --- | --- |
-| `-Dprofile=core` (default on Windows) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)` â€” HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `requestHttp1`, `ChunkedDecoder`, `SseDecoder` |
-| `-Dprofile=tls` | AWS-LC (`ztls`) only | Everything in `core` + `TlsPump` (`StreamPump(Tls13BioFilter)` â€” Memory-BIO TLS 1.3, `wss://`, zero-downtime `reloadPemFiles` / `rotateEphemeralLeaf` cert hot-swap, `serveTlsPump`), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
+| `-Dprofile=core` (default on Windows) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)` — HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `requestHttp1`, `ChunkedDecoder`, `SseDecoder` |
+| `-Dprofile=tls` | AWS-LC (`ztls`) only | Everything in `core` + `TlsPump` (`StreamPump(Tls13BioFilter)` — Memory-BIO TLS 1.3, `wss://`, zero-downtime `reloadPemFiles` / `rotateEphemeralLeaf` cert hot-swap, `serveTlsPump`), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
 | `-Dprofile=h2` | AWS-LC + `nghttp2` | Everything in `tls` + ALPN HTTP/2 stream multiplexing & streaming `BodySource` (`nghttp2_data_provider2`) on `TlsPump` |
 | `-Dprofile=full` (default on POSIX) | AWS-LC + `nghttp2` + `ngtcp2` + `nghttp3` | Full stack including QUIC v1 / HTTP/3 |
 
@@ -143,7 +143,7 @@ Run `python3 tests/origin_queues.py zig-out/bin/sluice-server --baseline`, then 
 
 The shipped service keeps public health probes available on `/healthz` and `/readyz`. Sluice-owned `/admin/*` and `/metrics` return 403 until an operator token is configured. With a configured token, a missing or invalid bearer credential returns 401. This applies to HTTP/1.1, HTTP/2, and HTTP/3. Sluice serves `/metrics` locally, including requests with a query string, and keeps its operator bearer out of forwarded requests. Browser clients using the configured CORS origin can preflight an authenticated request. `--cors-origin` takes one exact origin or `*` in printable ASCII without spaces, at most 384 bytes in builds with HTTP/2 and 8192 bytes in HTTP/1-only TLS builds. HTTP/2 shares its request-header buffer among the origin and other fields. Startup rejects a missing, empty, or oversized value. The managed route publication API remains on the TCP listener. HTTP/3 uses the same configured client CA and server certificate chain as TCP when `--mtls-dir` is enabled.
 
-Use `--admin-token-file PATH` to load an operator token from a protected file at startup. Use 1â€“488 visible ASCII bytes without spaces. A final newline is accepted. The existing `--admin-token TOKEN` flag is also supported. The packaged systemd service can read the token from its credential directory with this optional drop-in.
+Use `--admin-token-file PATH` to load an operator token from a protected file at startup. Use 1–488 visible ASCII bytes without spaces. A final newline is accepted. The existing `--admin-token TOKEN` flag is also supported. The packaged systemd service can read the token from its credential directory with this optional drop-in.
 
 ```ini
 [Service]
@@ -188,4 +188,4 @@ Control requests require the configured bearer token and a loopback connection. 
 
 On startup, `--cert-dir` reuses the active generation or an existing `fullchain.pem` and `privkey.pem` pair. An empty directory gets a self-signed localhost certificate when the filesystem supports file locking. Partial, unreadable or invalid certificate state stops startup so operators can repair it. On Linux Sluice creates its directories with mode 0700 and its keys with mode 0600. Existing directory and file permissions are preserved. An operator key may grant its service group read access. Executable keys, group-writable keys and keys accessible to other users are rejected. An interrupted first publication retries under the same lock using a fresh generation. Install legacy PEM files before starting the service, or hold its `.save.lock` during provisioning.
 
-Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project â€” see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, and [`deploy/`](deploy/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).
+Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project — see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, and [`deploy/`](deploy/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).

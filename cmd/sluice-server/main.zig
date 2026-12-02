@@ -1969,7 +1969,7 @@ pub fn main(init: std.process.Init) !void {
             proxy_v2 = true;
         } else if (std.mem.eql(u8, arg, "--cors-origin")) {
             const value = args.next() orelse return error.MissingCorsOrigin;
-            if (std.mem.startsWith(u8, value, "--")) return error.MissingCorsOrigin;
+            if (value.len != 0 and value[0] == '-') return error.MissingCorsOrigin;
             cors_origin = value;
         } else if (std.mem.eql(u8, arg, "--static-dir")) {
             static_dir = args.next();
@@ -2006,7 +2006,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (show_help) {
         std.debug.print(
-            "sluice-server â€” TlsPump-powered single-binary direct-TLS 1.3 (TCP h2+h1+ws+sse, UDP h3+stun, ACME hot-swap, mTLS, Proxy, Static, Admin) server\n" ++
+            "sluice-server — TlsPump-powered single-binary direct-TLS 1.3 (TCP h2+h1+ws+sse, UDP h3+stun, ACME hot-swap, mTLS, Proxy, Static, Admin) server\n" ++
                 "Usage: sluice-server routes diff OLD.json NEW.json\n" ++
                 "       sluice-server [--routes-file TABLE.json --admin-token TOKEN] [--origin-queue-prototype]\n" ++
                 "       sluice-server [--port <port>] [--workers <1..16>] [--max-requests <n>] [--h3-max <n>]\n" ++
