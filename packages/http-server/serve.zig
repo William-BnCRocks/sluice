@@ -129,16 +129,23 @@ pub const ServeConfig = struct {
     write_buf_bytes: u32 = 64 * 1024,
     scratch_buf_bytes: u32 = 16 * 1024,
     max_body_bytes: u32 = 48 * 1024,
-    /// Per-read idle timeout in milliseconds (`0` disables the per-read timeout).
+    /// Per-read idle timeout in milliseconds (`0` disables the per-read timeout on
+    /// `serveHttp1*` / `serveTls*`; pump listeners `serveHttpPump*` / `serveTlsPump*`
+    /// clamp `read_timeout_ms` to at least `1_000` ms as a sliding idle timeout).
     read_timeout_ms: u32 = 5_000,
-    /// Per-write idle timeout in milliseconds (`0` disables the per-write timeout).
+    /// Per-write idle timeout in milliseconds (`0` disables the per-write timeout on
+    /// `serveHttp1*` / `serveTls*`).
     write_timeout_ms: u32 = 15_000,
-    /// Overall wall-clock deadline in milliseconds for reading an entire HTTP/1.1 request head and body
-    /// (`0` disables the overall request-read deadline and enforces only per-read `read_timeout_ms`).
-    total_read_timeout_ms: u32 = 30_000,
-    /// Overall wall-clock deadline in milliseconds for writing an entire HTTP/1.1 response
-    /// (`0` disables the overall response-write deadline and enforces only per-write `write_timeout_ms`).
-    total_write_timeout_ms: u32 = 60_000,
+    /// Optional overall wall-clock deadline in milliseconds for reading an entire HTTP/1.1
+    /// request head and body (including TLS handshake on `serveTls*`). `0` (default) disables
+    /// the overall deadline and enforces only per-read `read_timeout_ms`. Applies to
+    /// `serveHttp1*` / `serveTls*`; ignored by pump listeners.
+    total_read_timeout_ms: u32 = 0,
+    /// Optional overall socket-write deadline in milliseconds for writing an entire HTTP/1.1
+    /// response (excluding `.stream` producer `nextFn` wait time). `0` (default) disables the
+    /// overall deadline and enforces only per-write `write_timeout_ms`. Applies to
+    /// `serveHttp1*` / `serveTls*`; ignored by pump listeners.
+    total_write_timeout_ms: u32 = 0,
     handle_signals: bool = false,
     drain_grace_ms: u32 = 5_000,
     /// Optional caller-supplied buffers for >64 KiB request bodies or responses
@@ -265,30 +272,111 @@ pub fn formatHttp1Response(resp: *const http_server.Response, out_buf: []u8) For
     return out_buf[0..pos];
 }
 
+fn writePlainAll(
+    io: std.Io,
+    stream: *const core_io.os_driver.TcpStream,
+    data: []const u8,
+    write_timeout_ms: u32,
+    total_deadline_ns: ?i96,
+) bool {
+    if (data.len == 0) return true;
+    if (!core_io.poller.setNonBlocking(stream.handle())) return false;
+
+    var written: usize = 0;
+    var per_op_dl = computeDeadlineFromTimeoutMs(io, write_timeout_ms);
+    while (written < data.len) {
+        if (total_deadline_ns) |dl| {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return false;
+        }
+        switch (core_io.poller.sendNonBlocking(stream.handle(), data[written..])) {
+            .bytes => |n| {
+                if (total_deadline_ns) |dl| {
+                    if (std.Io.Clock.awake.now(io).nanoseconds > dl) return false;
+                }
+                written += n;
+                per_op_dl = computeDeadlineFromTimeoutMs(io, write_timeout_ms);
+            },
+            .would_block => {
+                const eff_dl = combineDeadlines(total_deadline_ns, per_op_dl);
+                if (!waitSocketReady(io, stream.handle(), false, true, eff_dl)) return false;
+            },
+            .err => return false,
+        }
+    }
+    if (total_deadline_ns) |dl| {
+        if (std.Io.Clock.awake.now(io).nanoseconds > dl) return false;
+    }
+    return written == data.len;
+}
+
+fn writePlainStreamSlice(
+    io: std.Io,
+    stream: *const core_io.os_driver.TcpStream,
+    data: []const u8,
+    write_timeout_ms: u32,
+    write_budget_ns: *?i96,
+) bool {
+    const start_ns: i96 = if (write_budget_ns.* != null) std.Io.Clock.awake.now(io).nanoseconds else 0;
+    const burst_dl: ?i96 = if (write_budget_ns.*) |rem| blk: {
+        if (rem <= 0) return false;
+        break :blk start_ns + rem;
+    } else null;
+    const ok = writePlainAll(io, stream, data, write_timeout_ms, burst_dl);
+    if (write_budget_ns.*) |*rem| {
+        const elapsed = @max(@as(i96, 0), std.Io.Clock.awake.now(io).nanoseconds - start_ns);
+        rem.* = @max(@as(i96, 0), rem.* - elapsed);
+    }
+    return ok;
+}
+
+fn writeTlsStreamSlice(
+    io: std.Io,
+    stream: *const core_io.os_driver.TcpStream,
+    ssl: *c.SSL,
+    data: []const u8,
+    write_timeout_ms: u32,
+    write_budget_ns: *?i96,
+) bool {
+    const start_ns: i96 = if (write_budget_ns.* != null) std.Io.Clock.awake.now(io).nanoseconds else 0;
+    const burst_dl: ?i96 = if (write_budget_ns.*) |rem| blk: {
+        if (rem <= 0) return false;
+        break :blk start_ns + rem;
+    } else null;
+    const ok = writeTlsAll(io, stream, ssl, data, write_timeout_ms, burst_dl);
+    if (write_budget_ns.*) |*rem| {
+        const elapsed = @max(@as(i96, 0), std.Io.Clock.awake.now(io).nanoseconds - start_ns);
+        rem.* = @max(@as(i96, 0), rem.* - elapsed);
+    }
+    return ok;
+}
+
 fn writeHttp1Response(
     io: std.Io,
     stream: *const core_io.os_driver.TcpStream,
     resp: *const http_server.Response,
     write_slice: []u8,
+    write_timeout_ms: u32,
+    total_write_timeout_ms: u32,
 ) void {
+    const total_deadline_ns = computeDeadlineFromTimeoutMs(io, total_write_timeout_ms);
     switch (resp.body) {
         .empty, .slice => {
             const wire = formatHttp1Response(resp, write_slice) catch
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
-            stream.writeAll(io, wire) catch {};
+            _ = writePlainAll(io, stream, wire, write_timeout_ms, total_deadline_ns);
         },
         .file_region => |fr| {
             if (comptime builtin.os.tag == .windows) {
                 if (fr.len > 0) {
-                    stream.writeAll(io, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error") catch {};
+                    _ = writePlainAll(io, stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error", write_timeout_ms, total_deadline_ns);
                     return;
                 }
             }
             const head = formatHttp1ResponseHead(resp, write_slice) catch {
-                stream.writeAll(io, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error") catch {};
+                _ = writePlainAll(io, stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error", write_timeout_ms, total_deadline_ns);
                 return;
             };
-            stream.writeAll(io, head) catch return;
+            if (!writePlainAll(io, stream, head, write_timeout_ms, total_deadline_ns)) return;
             if (comptime builtin.os.tag != .windows) {
                 var off: u64 = fr.offset;
                 var rem: u64 = fr.len;
@@ -300,7 +388,7 @@ fn writeHttp1Response(
                     if (r < 0 and std.posix.errno(rc) == .INTR) continue;
                     if (r <= 0) break;
                     const n: usize = @intCast(r);
-                    stream.writeAll(io, fbuf[0..n]) catch break;
+                    if (!writePlainAll(io, stream, fbuf[0..n], write_timeout_ms, total_deadline_ns)) break;
                     off += n;
                     rem -= n;
                 }
@@ -308,11 +396,15 @@ fn writeHttp1Response(
         },
         .stream => |st| {
             defer if (st.releaseFn) |rel| rel(st.ctx);
+            var write_budget_ns: ?i96 = if (total_write_timeout_ms > 0)
+                @as(i96, total_write_timeout_ms) * 1_000_000
+            else
+                null;
             const head = formatHttp1ResponseHead(resp, write_slice) catch {
-                stream.writeAll(io, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error") catch {};
+                _ = writePlainStreamSlice(io, stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error", write_timeout_ms, &write_budget_ns);
                 return;
             };
-            stream.writeAll(io, head) catch return;
+            if (!writePlainStreamSlice(io, stream, head, write_timeout_ms, &write_budget_ns)) return;
 
             var chunk_payload: [4096]u8 = undefined;
             var chunk_hdr: [32]u8 = undefined;
@@ -329,12 +421,12 @@ fn writeHttp1Response(
                 }
                 if (n > chunk_payload.len) break;
                 const hdr = std.fmt.bufPrint(&chunk_hdr, "{x}\r\n", .{n}) catch break;
-                stream.writeAll(io, hdr) catch break;
-                stream.writeAll(io, chunk_payload[0..n]) catch break;
-                stream.writeAll(io, "\r\n") catch break;
+                if (!writePlainStreamSlice(io, stream, hdr, write_timeout_ms, &write_budget_ns)) break;
+                if (!writePlainStreamSlice(io, stream, chunk_payload[0..n], write_timeout_ms, &write_budget_ns)) break;
+                if (!writePlainStreamSlice(io, stream, "\r\n", write_timeout_ms, &write_budget_ns)) break;
             }
             if (finished_cleanly) {
-                stream.writeAll(io, "0\r\n\r\n") catch {};
+                _ = writePlainStreamSlice(io, stream, "0\r\n\r\n", write_timeout_ms, &write_budget_ns);
             }
         },
     }
@@ -387,11 +479,15 @@ fn writeTlsHttp1Response(
         },
         .stream => |st| {
             defer if (st.releaseFn) |rel| rel(st.ctx);
+            var write_budget_ns: ?i96 = if (total_write_timeout_ms > 0)
+                @as(i96, total_write_timeout_ms) * 1_000_000
+            else
+                null;
             const head = formatHttp1ResponseHead(resp, write_slice) catch {
-                _ = writeTlsAll(io, stream, ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error", write_timeout_ms, total_deadline_ns);
+                _ = writeTlsStreamSlice(io, stream, ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error", write_timeout_ms, &write_budget_ns);
                 return;
             };
-            if (!writeTlsAll(io, stream, ssl, head, write_timeout_ms, total_deadline_ns)) return;
+            if (!writeTlsStreamSlice(io, stream, ssl, head, write_timeout_ms, &write_budget_ns)) return;
 
             var chunk_payload: [4096]u8 = undefined;
             var chunk_hdr: [32]u8 = undefined;
@@ -408,12 +504,12 @@ fn writeTlsHttp1Response(
                 }
                 if (n > chunk_payload.len) break;
                 const hdr = std.fmt.bufPrint(&chunk_hdr, "{x}\r\n", .{n}) catch break;
-                if (!writeTlsAll(io, stream, ssl, hdr, write_timeout_ms, total_deadline_ns)) break;
-                if (!writeTlsAll(io, stream, ssl, chunk_payload[0..n], write_timeout_ms, total_deadline_ns)) break;
-                if (!writeTlsAll(io, stream, ssl, "\r\n", write_timeout_ms, total_deadline_ns)) break;
+                if (!writeTlsStreamSlice(io, stream, ssl, hdr, write_timeout_ms, &write_budget_ns)) break;
+                if (!writeTlsStreamSlice(io, stream, ssl, chunk_payload[0..n], write_timeout_ms, &write_budget_ns)) break;
+                if (!writeTlsStreamSlice(io, stream, ssl, "\r\n", write_timeout_ms, &write_budget_ns)) break;
             }
             if (finished_cleanly) {
-                _ = writeTlsAll(io, stream, ssl, "0\r\n\r\n", write_timeout_ms, total_deadline_ns);
+                _ = writeTlsStreamSlice(io, stream, ssl, "0\r\n\r\n", write_timeout_ms, &write_budget_ns);
             }
         },
     }
@@ -563,6 +659,7 @@ fn readHttp1Request(
 ) ReadOutcome {
     assert(read_buf.len >= http_wire.header_bytes_max);
 
+    if (!core_io.poller.setNonBlocking(stream.handle())) return .bad_request;
     const total_deadline_ns = computeDeadlineFromTimeoutMs(io, total_read_timeout_ms);
 
     var total: usize = 0;
@@ -572,22 +669,29 @@ fn readHttp1Request(
     var chunk_dec = http_wire.ChunkedDecoder{};
     var chunk_raw_offset: usize = 0;
     var chunk_write_len: usize = 0;
+    var per_op_dl = computeDeadlineFromTimeoutMs(io, read_timeout_ms);
 
     while (true) {
         if (total_deadline_ns) |dl| {
             if (std.Io.Clock.awake.now(io).nanoseconds >= dl) break;
         }
         if (total >= read_buf.len) break;
-        const per_call_dl = computeDeadlineFromTimeoutMs(io, read_timeout_ms);
-        const eff_dl = combineDeadlines(total_deadline_ns, per_call_dl);
-        if (!waitSocketReady(io, stream.handle(), true, false, eff_dl)) return .bad_request;
 
-        const n = stream.read(io, read_buf[total..]) catch return .bad_request;
+        const n: usize = switch (core_io.poller.recvNonBlocking(stream.handle(), read_buf[total..])) {
+            .bytes => |got| got,
+            .would_block => {
+                const eff_dl = combineDeadlines(total_deadline_ns, per_op_dl);
+                if (!waitSocketReady(io, stream.handle(), true, false, eff_dl)) return .bad_request;
+                continue;
+            },
+            .eof => break,
+            .err => return .bad_request,
+        };
         if (total_deadline_ns) |dl| {
             if (std.Io.Clock.awake.now(io).nanoseconds > dl) return .bad_request;
         }
-        if (n == 0) break;
         total += n;
+        per_op_dl = computeDeadlineFromTimeoutMs(io, read_timeout_ms);
 
         if (expected_total == null and !is_chunked) {
             const head_slice = read_buf[0..@min(total, http_wire.header_bytes_max)];
@@ -662,12 +766,11 @@ fn readTlsHttp1Request(
     read_buf: []u8,
     max_body_bytes: u32,
     read_timeout_ms: u32,
-    total_read_timeout_ms: u32,
+    total_deadline_ns: ?i96,
 ) ReadOutcome {
     assert(read_buf.len >= http_wire.header_bytes_max);
 
     if (!core_io.poller.setNonBlocking(stream.handle())) return .bad_request;
-    const total_deadline_ns = computeDeadlineFromTimeoutMs(io, total_read_timeout_ms);
 
     var total: usize = 0;
     var expected_total: ?usize = null;
@@ -676,14 +779,14 @@ fn readTlsHttp1Request(
     var chunk_dec = http_wire.ChunkedDecoder{};
     var chunk_raw_offset: usize = 0;
     var chunk_write_len: usize = 0;
+    var per_op_dl = computeDeadlineFromTimeoutMs(io, read_timeout_ms);
 
     while (true) {
         if (total_deadline_ns) |dl| {
             if (std.Io.Clock.awake.now(io).nanoseconds >= dl) break;
         }
         if (total >= read_buf.len) break;
-        const per_call_dl = computeDeadlineFromTimeoutMs(io, read_timeout_ms);
-        const eff_dl = combineDeadlines(total_deadline_ns, per_call_dl);
+        const eff_dl = combineDeadlines(total_deadline_ns, per_op_dl);
         const rem = @min(read_buf.len - total, 16384);
         const n = c.SSL_read(ssl, read_buf.ptr + total, @intCast(rem));
         if (total_deadline_ns) |dl| {
@@ -714,6 +817,7 @@ fn readTlsHttp1Request(
             break;
         }
         total += @intCast(n);
+        per_op_dl = computeDeadlineFromTimeoutMs(io, read_timeout_ms);
 
         if (expected_total == null and !is_chunked) {
             const head_slice = read_buf[0..@min(total, http_wire.header_bytes_max)];
@@ -792,11 +896,12 @@ fn writeTlsAll(
     if (!core_io.poller.setNonBlocking(stream.handle())) return false;
 
     var written: usize = 0;
+    var per_op_dl = computeDeadlineFromTimeoutMs(io, write_timeout_ms);
     while (written < data.len) {
         if (total_deadline_ns) |dl| {
             if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return false;
         }
-        const step_dl = combineDeadlines(total_deadline_ns, computeDeadlineFromTimeoutMs(io, write_timeout_ms));
+        const step_dl = combineDeadlines(total_deadline_ns, per_op_dl);
         const rem = @min(data.len - written, 16384);
         while (true) {
             const n = c.SSL_write(ssl, data.ptr + written, @intCast(rem));
@@ -805,6 +910,7 @@ fn writeTlsAll(
             }
             if (n > 0) {
                 written += @intCast(n);
+                per_op_dl = computeDeadlineFromTimeoutMs(io, write_timeout_ms);
                 break;
             }
             const ssl_err = c.SSL_get_error(ssl, n);
@@ -939,7 +1045,7 @@ pub fn serveHttp1Listener(
             .ok => |req_bytes| app.dispatchRawWithContext(req_bytes, null, now_ns, app_ctx, scratch_slice),
         };
 
-        writeHttp1Response(io, &stream, &resp, write_slice);
+        writeHttp1Response(io, &stream, &resp, write_slice, cfg.write_timeout_ms, cfg.total_write_timeout_ms);
     }
 }
 
@@ -1062,17 +1168,24 @@ pub fn serveTlsListener(
             @intCast(stream.handle());
         if (c.SSL_set_fd(ssl, fd_c) != 1) continue;
         if (!core_io.poller.setNonBlocking(stream.handle())) continue;
-        const hs_total_dl = computeDeadlineFromTimeoutMs(io, cfg.serve.total_read_timeout_ms);
+        const total_read_deadline_ns = computeDeadlineFromTimeoutMs(io, cfg.serve.total_read_timeout_ms);
+        var hs_per_op_dl: ?i96 = null;
+        var hs_last_dir: u8 = 0; // 1 = read, 2 = write
         const hs_ok = while (true) {
-            if (hs_total_dl) |dl| {
+            if (total_read_deadline_ns) |dl| {
                 if (std.Io.Clock.awake.now(io).nanoseconds >= dl) break false;
             }
             const rc = c.SSL_accept(ssl);
             if (rc == 1) break true;
             const ssl_err = c.SSL_get_error(ssl, rc);
             if (ssl_err == c.SSL_ERROR_WANT_READ or ssl_err == c.SSL_ERROR_WANT_WRITE) {
-                const per_op_ms = if (ssl_err == c.SSL_ERROR_WANT_READ) cfg.serve.read_timeout_ms else cfg.serve.write_timeout_ms;
-                const step_dl = combineDeadlines(hs_total_dl, computeDeadlineFromTimeoutMs(io, per_op_ms));
+                const dir: u8 = if (ssl_err == c.SSL_ERROR_WANT_READ) 1 else 2;
+                if (dir != hs_last_dir) {
+                    hs_last_dir = dir;
+                    const per_op_ms = if (dir == 1) cfg.serve.read_timeout_ms else cfg.serve.write_timeout_ms;
+                    hs_per_op_dl = computeDeadlineFromTimeoutMs(io, per_op_ms);
+                }
+                const step_dl = combineDeadlines(total_read_deadline_ns, hs_per_op_dl);
                 if (!waitSocketReady(
                     io,
                     stream.handle(),
@@ -1087,7 +1200,11 @@ pub fn serveTlsListener(
                     const err_no = std.c._errno().*;
                     if (err_no == @backingInt(std.posix.E.INTR)) continue;
                     if (err_no == @backingInt(std.posix.E.AGAIN)) {
-                        const step_dl = combineDeadlines(hs_total_dl, computeDeadlineFromTimeoutMs(io, cfg.serve.read_timeout_ms));
+                        if (hs_last_dir != 1) {
+                            hs_last_dir = 1;
+                            hs_per_op_dl = computeDeadlineFromTimeoutMs(io, cfg.serve.read_timeout_ms);
+                        }
+                        const step_dl = combineDeadlines(total_read_deadline_ns, hs_per_op_dl);
                         if (!waitSocketReady(io, stream.handle(), true, false, step_dl)) break false;
                         continue;
                     }
@@ -1103,7 +1220,7 @@ pub fn serveTlsListener(
         const maybe_peer_cert = http_server.tls_filter.extractPeerCertFromSsl(ssl, &peer_cn_buf, &peer_san_buf);
         const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
 
-        const outcome = readTlsHttp1Request(io, &stream, ssl, read_slice, cfg.serve.max_body_bytes, cfg.serve.read_timeout_ms, cfg.serve.total_read_timeout_ms);
+        const outcome = readTlsHttp1Request(io, &stream, ssl, read_slice, cfg.serve.max_body_bytes, cfg.serve.read_timeout_ms, total_read_deadline_ns);
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
 
         const resp: http_server.Response = switch (outcome) {
@@ -2015,19 +2132,151 @@ test "serveHttp1Listener and serveTlsListener treat read_timeout_ms=0 as disable
             try std.testing.expect(std.mem.endsWith(u8, rx[0..n], "xxx"));
         }
 
-        // Request 3: read_timeout_ms = 200, total_read_timeout_ms = 55 with 30 ms intervals -> 400 Bad Request
+        // Request 3: read_timeout_ms = 200, total_read_timeout_ms = 55 with all 4 bytes sent at 25 ms intervals (~100 ms > 55 ms) -> 400 Bad Request
         {
             var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
             defer cli.close(io);
             cli.setTimeouts(3_000, 3_000);
             try cli.writeAll(io, "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n");
-            for (0..3) |_| {
-                io.sleep(std.Io.Duration.fromMilliseconds(30), .awake) catch {};
+            for (0..4) |_| {
+                io.sleep(std.Io.Duration.fromMilliseconds(25), .awake) catch {};
                 cli.writeAll(io, "y") catch break;
             }
             var rx: [256]u8 = undefined;
             const n = try cli.read(io, &rx);
             try std.testing.expect(std.mem.indexOf(u8, rx[0..n], "400 Bad Request") != null);
+        }
+    }
+
+    // 2. TLS 1.3 listener (when TLS is enabled):
+    //    - Request 1: read_timeout_ms = 0, total_read_timeout_ms = 0 succeeds over >135 ms split body.
+    //    - Request 2: read_timeout_ms = 80, total_read_timeout_ms = 400 succeeds across 3 chunks spaced 35 ms apart.
+    //    - Request 3: read_timeout_ms = 200, total_read_timeout_ms = 55 aborts with 400 Bad Request when 4 body bytes arrive at 25 ms intervals.
+    //    - Request 4: stalled TLS handshake (no ClientHello) times out under total_read_timeout_ms = 55 without hanging the listener.
+    if (build_options.enable_tls) {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+        var app = EchoApp{};
+
+        const TlsSrvArgs = struct {
+            io: std.Io,
+            app: *EchoApp,
+            listener: *core_io.os_driver.TcpListener,
+        };
+        const srv = try std.Thread.spawn(.{}, struct {
+            fn run(args: TlsSrvArgs) void {
+                serveTlsListener(args.io, EchoApp, args.app, null, args.listener, .{
+                    .serve = .{
+                        .max_requests = 1,
+                        .read_timeout_ms = 0,
+                        .total_read_timeout_ms = 0,
+                    },
+                }) catch {};
+                serveTlsListener(args.io, EchoApp, args.app, null, args.listener, .{
+                    .serve = .{
+                        .max_requests = 1,
+                        .read_timeout_ms = 80,
+                        .total_read_timeout_ms = 400,
+                    },
+                }) catch {};
+                serveTlsListener(args.io, EchoApp, args.app, null, args.listener, .{
+                    .serve = .{
+                        .max_requests = 1,
+                        .read_timeout_ms = 200,
+                        .total_read_timeout_ms = 55,
+                    },
+                }) catch {};
+                serveTlsListener(args.io, EchoApp, args.app, null, args.listener, .{
+                    .serve = .{
+                        .max_requests = 1,
+                        .read_timeout_ms = 200,
+                        .total_read_timeout_ms = 55,
+                    },
+                }) catch {};
+            }
+        }.run, .{TlsSrvArgs{ .io = io, .app = &app, .listener = &listener }});
+        defer srv.join();
+
+        const ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+        defer c.SSL_CTX_free(ctx);
+
+        // TLS Request 1: read_timeout_ms = 0, total_read_timeout_ms = 0 over 135 ms
+        {
+            var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+            defer cli.close(io);
+            cli.setTimeouts(3_000, 3_000);
+            const ssl = c.SSL_new(ctx) orelse return error.SslInitFailed;
+            defer c.SSL_free(ssl);
+            try std.testing.expectEqual(@as(c_int, 1), c.SSL_set_fd(ssl, cli.handle()));
+            try std.testing.expectEqual(@as(c_int, 1), c.SSL_connect(ssl));
+
+            const p1 = "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\n\r\nabc";
+            const p2 = "def";
+            try std.testing.expect(c.SSL_write(ssl, p1.ptr, @intCast(p1.len)) > 0);
+            io.sleep(std.Io.Duration.fromMilliseconds(135), .awake) catch {};
+            try std.testing.expect(c.SSL_write(ssl, p2.ptr, @intCast(p2.len)) > 0);
+            var rx: [256]u8 = undefined;
+            const n = c.SSL_read(ssl, &rx, @intCast(rx.len));
+            try std.testing.expect(n > 0);
+            try std.testing.expect(std.mem.indexOf(u8, rx[0..@intCast(n)], "200 OK") != null);
+            try std.testing.expect(std.mem.endsWith(u8, rx[0..@intCast(n)], "abcdef"));
+        }
+
+        // TLS Request 2: read_timeout_ms = 80, total_read_timeout_ms = 400 across 35 ms intervals
+        {
+            var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+            defer cli.close(io);
+            cli.setTimeouts(3_000, 3_000);
+            const ssl = c.SSL_new(ctx) orelse return error.SslInitFailed;
+            defer c.SSL_free(ssl);
+            try std.testing.expectEqual(@as(c_int, 1), c.SSL_set_fd(ssl, cli.handle()));
+            try std.testing.expectEqual(@as(c_int, 1), c.SSL_connect(ssl));
+
+            const hdr = "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n";
+            try std.testing.expect(c.SSL_write(ssl, hdr.ptr, @intCast(hdr.len)) > 0);
+            for (0..3) |_| {
+                io.sleep(std.Io.Duration.fromMilliseconds(35), .awake) catch {};
+                const b = "x";
+                try std.testing.expect(c.SSL_write(ssl, b.ptr, 1) > 0);
+            }
+            var rx: [256]u8 = undefined;
+            const n = c.SSL_read(ssl, &rx, @intCast(rx.len));
+            try std.testing.expect(n > 0);
+            try std.testing.expect(std.mem.indexOf(u8, rx[0..@intCast(n)], "200 OK") != null);
+            try std.testing.expect(std.mem.endsWith(u8, rx[0..@intCast(n)], "xxx"));
+        }
+
+        // TLS Request 3: read_timeout_ms = 200, total_read_timeout_ms = 55 with all 4 bytes at 25 ms intervals -> 400 Bad Request
+        {
+            var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+            defer cli.close(io);
+            cli.setTimeouts(3_000, 3_000);
+            const ssl = c.SSL_new(ctx) orelse return error.SslInitFailed;
+            defer c.SSL_free(ssl);
+            try std.testing.expectEqual(@as(c_int, 1), c.SSL_set_fd(ssl, cli.handle()));
+            try std.testing.expectEqual(@as(c_int, 1), c.SSL_connect(ssl));
+
+            const hdr = "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n";
+            try std.testing.expect(c.SSL_write(ssl, hdr.ptr, @intCast(hdr.len)) > 0);
+            for (0..4) |_| {
+                io.sleep(std.Io.Duration.fromMilliseconds(25), .awake) catch {};
+                const b = "y";
+                if (c.SSL_write(ssl, b.ptr, 1) <= 0) break;
+            }
+            var rx: [256]u8 = undefined;
+            const n = c.SSL_read(ssl, &rx, @intCast(rx.len));
+            try std.testing.expect(n > 0);
+            try std.testing.expect(std.mem.indexOf(u8, rx[0..@intCast(n)], "400 Bad Request") != null);
+        }
+
+        // TLS Request 4: stalled handshake times out under total_read_timeout_ms = 55
+        {
+            var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+            defer cli.close(io);
+            cli.setTimeouts(500, 500);
+            var rx: [64]u8 = undefined;
+            const n = cli.read(io, &rx) catch 0;
+            try std.testing.expectEqual(@as(usize, 0), n);
         }
     }
 }
