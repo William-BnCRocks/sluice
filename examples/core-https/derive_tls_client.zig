@@ -144,6 +144,7 @@ pub fn main(init: std.process.Init) !void {
 
     var digest_hex: [Sha256.digest_length * 2]u8 = undefined;
     const derived = derive(gpa, source, &digest_hex) catch |err| {
+        if (err == error.OutOfMemory) return err;
         std.debug.print(
             \\derive_tls_client: {t}: {s} (sha256 {s} after CRLF->LF) is not an audited
             \\std TLS client, so exclusive --ca-file roots cannot be established.

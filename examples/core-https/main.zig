@@ -86,12 +86,14 @@ pub const Trust = union(enum) {
 /// Trust anchors for TLS sessions. Free with `deinit`.
 pub const Roots = struct {
     bundle: Bundle,
+    allocator: std.mem.Allocator,
+    lock: Io.RwLock = .init,
     /// True for `.ca_file`: a chain `bundle` does not authorize is rejected
     /// rather than handed to the OS verifier.
     exclusive: bool,
 
-    pub fn deinit(self: *Roots, gpa: std.mem.Allocator) void {
-        self.bundle.deinit(gpa);
+    pub fn deinit(self: *Roots) void {
+        self.bundle.deinit(self.allocator);
     }
 };
 
@@ -108,7 +110,7 @@ pub fn loadTrust(gpa: std.mem.Allocator, io: Io, trust: Trust) !Roots {
             try bundle.addCertsFromFilePath(gpa, io, now, Io.Dir.cwd(), path),
     }
     if (bundle.map.count() == 0) return error.EmptyTrustStore;
-    return .{ .bundle = bundle, .exclusive = trust == .ca_file };
+    return .{ .bundle = bundle, .allocator = gpa, .exclusive = trust == .ca_file };
 }
 
 /// One TLS connection. The TLS client points at the stream reader and writer,
@@ -126,11 +128,10 @@ pub const Connection = struct {
     plaintext_out: [4096]u8,
 
     /// Dials `dial`, or resolves and dials `target.host` when it is null, then
-    /// runs the TLS handshake. `roots` is read during the handshake only.
+    /// runs the TLS handshake. Concurrent sessions share the lock in `roots`.
     pub fn open(
         self: *Connection,
         io: Io,
-        gpa: std.mem.Allocator,
         target: Target,
         dial: ?net.IpAddress,
         roots: *Roots,
@@ -146,14 +147,12 @@ pub const Connection = struct {
         var entropy: [TlsClient.Options.entropy_len]u8 = undefined;
         try io.randomSecure(&entropy);
         defer std.crypto.secureZero(u8, &entropy);
-        // Nothing else uses the bundle during the handshake.
-        var ca_lock: Io.RwLock = .init;
         self.tls_client = TlsClient.init(&self.stream_reader.interface, &self.stream_writer.interface, .{
             .host = .{ .explicit = target.host },
             .ca = .{ .bundle = .{
-                .gpa = gpa,
+                .gpa = roots.allocator,
                 .io = io,
-                .lock = &ca_lock,
+                .lock = &roots.lock,
                 .bundle = &roots.bundle,
                 .allow_system_fallback = !roots.exclusive,
             } },
@@ -220,7 +219,6 @@ pub const Connection = struct {
 /// hold `response_buffer_len` bytes.
 pub fn fetch(
     io: Io,
-    gpa: std.mem.Allocator,
     target: Target,
     dial: ?net.IpAddress,
     roots: *Roots,
@@ -235,7 +233,7 @@ pub fn fetch(
     else
         try std.fmt.bufPrint(&host_header_buf, "{s}:{d}", .{ target.host, target.port });
 
-    try conn.open(io, gpa, target, dial, roots);
+    try conn.open(io, target, dial, roots);
     defer conn.close(io);
     return sluice.executeOnTransport(conn.transport(), .{
         .method = .GET,
@@ -298,9 +296,9 @@ fn run(init: std.process.Init) !void {
     const target = parseHttpsUrl(url orelse usageExit(), &state.path_buf) catch |err| fail("{t}", .{err});
 
     var roots = try loadTrust(gpa, io, trust);
-    defer roots.deinit(gpa);
+    defer roots.deinit();
 
-    const resp = try fetch(io, gpa, target, dial, &roots, &state.conn, &state.wire_scratch, &state.resp_buf);
+    const resp = try fetch(io, target, dial, &roots, &state.conn, &state.wire_scratch, &state.resp_buf);
 
     var out_buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(io, &out_buf);

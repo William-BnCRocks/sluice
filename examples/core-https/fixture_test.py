@@ -15,6 +15,9 @@ resolved address. This is the case where the stock Windows TLS client would
 fall back to the OS verifier.
 """
 import argparse
+from contextlib import contextmanager
+import hashlib
+import os
 from pathlib import Path
 import socket
 import ssl
@@ -173,26 +176,62 @@ def run_client(binary, *args):
     return proc.returncode, proc.stdout, proc.stderr.decode()
 
 
+@contextmanager
+def windows_runner_root(pem):
+    """Temporarily trust this fixture CA on a disposable hosted Windows runner."""
+    if os.name != "nt" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise RuntimeError("--windows-runner-root requires a GitHub-hosted Windows runner")
+    cert = ssl.PEM_cert_to_DER_cert(pem.read_text(encoding="ascii"))
+    thumbprint = hashlib.sha1(cert).hexdigest()  # Windows certificate store identifier
+    subprocess.run(["certutil.exe", "-f", "-addstore", "Root", str(pem)], check=True, timeout=30)
+    try:
+        yield
+    finally:
+        subprocess.run(["certutil.exe", "-delstore", "Root", thumbprint], check=True, timeout=30)
+
+
 def live_probe(binary, url, excluding_ca):
     """An OS-trusted issuer is accepted by default and excluded by --ca-file."""
-    host = urlsplit(url).hostname
-    port = urlsplit(url).port or 443
-    family, _, _, _, sockaddr = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]
-    dial = f"[{sockaddr[0]}]:{port}" if family == socket.AF_INET6 else f"{sockaddr[0]}:{port}"
-    for label, override in [("resolved", []), (f"--connect {dial}", ["--connect", dial])]:
-        code, out, err = run_client(binary, *override, url)
-        assert code == 0 and out.startswith(b"HTTP "), (label, code, out[:200], err)
-        print(f"live, OS roots, {label}: accepted ({out.splitlines()[0].decode()})")
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("--live-url requires an absolute HTTPS URL")
+    port = parsed.port or 443
+
+    def excluded(label, override):
         code, out, err = run_client(binary, *override, "--ca-file", str(excluding_ca), url)
-        assert code == 1 and out == b"", (label, code, out[:200], err)
+        assert code == 1 and not out, (label, code, out[:200], err)
         assert err.strip() == "core-https: TlsCertificateNotVerified", (label, err)
-        print(f"live, --ca-file without its issuer, {label}: rejected -> TlsCertificateNotVerified")
+        print(f"live, --ca-file without its issuer, {label}: rejected")
+
+    code, out, err = run_client(binary, url)
+    assert code == 0 and out.startswith(b"HTTP "), (code, out[:200], err)
+    excluded("resolved", [])
+
+    # One address family may have no route on this runner. Compare policies on
+    # the same address after establishing it is reachable with the default.
+    addresses = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    errors = []
+    for family, _, _, _, sockaddr in addresses:
+        dial = f"[{sockaddr[0]}]:{port}" if family == socket.AF_INET6 else f"{sockaddr[0]}:{port}"
+        override = ["--connect", dial]
+        try:
+            code, out, err = run_client(binary, *override, url)
+        except subprocess.TimeoutExpired:
+            errors.append((dial, "timeout"))
+            continue
+        if code == 0 and out.startswith(b"HTTP "):
+            excluded(dial, override)
+            return
+        errors.append((dial, err))
+    raise AssertionError(("no reachable system-trusted address", errors))
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--live-url", help="opt-in public HTTPS URL whose issuer the OS trusts")
+    parser.add_argument("--windows-runner-root", action="store_true",
+                        help="also test an OS-trusted private CA on a disposable hosted Windows runner")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
 
@@ -216,8 +255,8 @@ def main():
                 assert wait_until(lambda: len(fixture.snapshot()) == before + 1), (target, fixture.snapshot())
                 return code, out, err, fixture.snapshot()[-1]
 
-            def accepted(target, expected_line, expected_body):
-                code, out, err, conn = fetch(target)
+            def accepted(target, expected_line, expected_body, ca=ca_cert):
+                code, out, err, conn = fetch(target, ca=ca)
                 assert code == 0, (target, code, out[:200], err, conn)
                 assert conn["sni"] == HOST and conn["handshake_error"] is None, conn
                 assert conn["request"] == (expected_line, {"host": origin, "connection": "close"}), conn
@@ -276,6 +315,13 @@ def main():
             # Without --connect the URL host is resolved and dialed (`localhost` from the
             # hosts file); the name check still applies to that host.
             rejected("resolved localhost", "localhost", ca_cert, "CertificateHostMismatch", connect=False)
+
+            if args.windows_runner_root:
+                with windows_runner_root(ca_cert):
+                    accepted("/hello", "GET /hello HTTP/1.1",
+                             f"ok sni={HOST} host={origin} target=/hello".encode(), ca=None)
+                    rejected("OS-trusted issuer absent from CA file", HOST, other_ca,
+                             "TlsCertificateNotVerified")
 
         if args.live_url:
             live_probe(binary, args.live_url, ca_cert)
