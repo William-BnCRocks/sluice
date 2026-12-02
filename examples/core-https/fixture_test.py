@@ -2,10 +2,12 @@
 
 Usage: python3 fixture_test.py zig-out/bin/core-https [--live-url https://example.com/]
 
-Generates a throwaway private CA, an unrelated CA and a server certificate for
-`service.core-https.test`, serves HTTPS on an ephemeral 127.0.0.1 port from a
-single in-process thread, and runs the example binary against it with
-`--connect` pointing at the loopback socket. No external network is used unless
+Generates a throwaway private CA, an unrelated CA and server certificates for
+`service.core-https.test`, some directly under the CA and some below an
+intermediate CA. Each chain is first judged by `openssl verify -purpose
+sslserver`. Each server runs HTTPS on an ephemeral 127.0.0.1 port from a single
+in-process thread, and the example binary connects to it with `--connect`
+pointing at the loopback socket. No external network is used unless
 `--live-url` is given.
 
 `--live-url` names a public HTTPS URL whose issuer the OS trusts. The URL must
@@ -48,15 +50,73 @@ def make_ca(directory, name):
     return key, cert
 
 
-def make_leaf(directory, ca_key, ca_cert):
-    key, csr, cert, ext = (directory / n for n in ("leaf.key", "leaf.csr", "leaf.pem", "leaf.ext"))
-    ext.write_text(f"subjectAltName=DNS:{HOST}\nbasicConstraints=critical,CA:FALSE\n"
-                   "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n")
-    openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-            "-keyout", str(key), "-out", str(csr), "-subj", f"/CN={HOST}")
-    openssl("x509", "-req", "-in", str(csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
-            "-set_serial", "4242", "-days", "2", "-sha256", "-extfile", str(ext), "-out", str(cert))
+SERIALS = iter(range(4242, 1 << 20))
+LEAF_EXT = (f"subjectAltName=DNS:{HOST}\nbasicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature\nextendedKeyUsage={purpose}\n")
+
+
+def issue(directory, name, issuer_key, issuer_cert, subject, extensions, key_type="ec"):
+    """Signs a new key for `subject` with the issuer; returns (key, cert)."""
+    key, csr, cert, ext = (directory / f"{name}.{n}" for n in ("key", "csr", "pem", "ext"))
+    ext.write_text(extensions)
+    new_key = (["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"] if key_type == "ec"
+               else ["-newkey", "rsa:2048"])
+    openssl("req", "-new", *new_key, "-nodes", "-keyout", str(key), "-out", str(csr), "-subj", subject)
+    openssl("x509", "-req", "-in", str(csr), "-CA", str(issuer_cert), "-CAkey", str(issuer_key),
+            "-set_serial", str(next(SERIALS)), "-days", "2", "-sha256", "-extfile", str(ext), "-out", str(cert))
     return key, cert
+
+
+def make_leaf(directory, name, issuer_key, issuer_cert, purpose="serverAuth", key_type="ec"):
+    return issue(directory, name, issuer_key, issuer_cert, f"/CN={HOST}",
+                 LEAF_EXT.format(purpose=purpose), key_type)
+
+
+def make_intermediate(directory, name, issuer_key, issuer_cert, path_len=None):
+    limit = "" if path_len is None else f",pathlen:{path_len}"
+    return issue(directory, name, issuer_key, issuer_cert, f"/CN=core-https {name}",
+                 f"basicConstraints=critical,CA:TRUE{limit}\nkeyUsage=critical,keyCertSign,cRLSign\n")
+
+
+def served_chain(directory, name, *certs):
+    """The certificate list a server sends: leaf first, then its issuers."""
+    path = directory / f"{name}.chain.pem"
+    path.write_text("".join(Path(c).read_text() for c in certs))
+    return path
+
+
+def oracle(ca_cert, leaf_cert, *intermediates):
+    """`openssl verify -purpose sslserver` verdict on the chain for HOST."""
+    with TemporaryDirectory(prefix="core-https-oracle-") as scratch:
+        untrusted = []
+        if intermediates:
+            untrusted = ["-untrusted", str(served_chain(Path(scratch), "untrusted", *intermediates))]
+        proc = subprocess.run(["openssl", "verify", "-purpose", "sslserver", "-verify_hostname", HOST,
+                               "-CAfile", str(ca_cert), *untrusted, str(leaf_cert)],
+                              capture_output=True, text=True, timeout=OPENSSL_WALL_SECONDS)
+    return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
+
+
+def committed_policy_fixtures(testdata):
+    """The certificate_policy.zig fixtures get the expected openssl verdicts."""
+    def verdict(leaf, *intermediates):
+        ok, text = oracle(testdata / "root.pem", testdata / f"{leaf}.pem",
+                          *(testdata / f"{i}.pem" for i in intermediates))
+        return ok, text
+
+    for leaf in ("leaf", "leaf_rsa", "leaf_ed25519"):
+        ok, text = verdict(leaf, "intermediate")
+        assert ok, (leaf, text)
+    for leaf, intermediates, reason in [
+        ("leaf_client_auth", ["intermediate"], "unsuitable certificate purpose"),
+        ("leaf_below_sub", ["sub_intermediate", "intermediate"], "path length constraint exceeded"),
+    ]:
+        ok, text = verdict(leaf, *intermediates)
+        assert not ok and reason in text, (leaf, text)
+    # openssl falls back to the subject common name; the local policy does not.
+    ok, text = verdict("leaf_cn_only", "intermediate")
+    assert ok, text
+    print("oracle: committed policy fixtures match openssl verify -purpose sslserver")
 
 
 def pattern(n):
@@ -88,6 +148,7 @@ class Fixture:
     """Single-threaded HTTPS responder that records every connection it accepts."""
 
     def __init__(self, cert, key):
+        # `cert` may hold the leaf followed by the intermediates the server sends.
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(str(cert), str(key))
         self.context.sni_callback = self._sni
@@ -235,33 +296,71 @@ def main():
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
 
+    committed_policy_fixtures(Path(__file__).resolve().parent.parent.parent / "packages" / "tls" / "testdata")
+
     with TemporaryDirectory(prefix="core-https-") as tmp:
         directory = Path(tmp)
         ca_key, ca_cert = make_ca(directory, "fixture-ca")
         _, other_ca = make_ca(directory, "unrelated-ca")
-        leaf_key, leaf_cert = make_leaf(directory, ca_key, ca_cert)
+        leaf_key, leaf_cert = make_leaf(directory, "leaf", ca_key, ca_cert)
+        # CA -> intermediate (no CA may follow it) -> RSA server, sent with its intermediate.
+        mid_key, mid_cert = make_intermediate(directory, "intermediate", ca_key, ca_cert, path_len=0)
+        chain_key, chain_leaf = make_leaf(directory, "chain-leaf", mid_key, mid_cert, key_type="rsa")
+        client_key, client_leaf = make_leaf(directory, "client-leaf", mid_key, mid_cert, purpose="clientAuth")
+        sub_key, sub_cert = make_intermediate(directory, "sub-intermediate", mid_key, mid_cert)
+        deep_key, deep_leaf = make_leaf(directory, "deep-leaf", sub_key, sub_cert)
 
-        with Fixture(leaf_cert, leaf_key) as fixture:
-            dial = f"127.0.0.1:{fixture.port}"
+        # The reference verifier's verdict on each chain, before any connection.
+        for label, verdict, expected in [
+            ("CA -> server", oracle(ca_cert, leaf_cert), True),
+            ("CA -> intermediate -> server", oracle(ca_cert, chain_leaf, mid_cert), True),
+            ("server under an unrelated CA", oracle(other_ca, chain_leaf, mid_cert), False),
+            ("client-only leaf", oracle(ca_cert, client_leaf, mid_cert), False),
+            ("CA below a pathlen:0 intermediate", oracle(ca_cert, deep_leaf, sub_cert, mid_cert), False),
+        ]:
+            assert verdict[0] == expected, (label, verdict)
+            lines = verdict[1].splitlines()
+            reason = next((line for line in lines if line.startswith("error ") and " at " in line), lines[-1])
+            print(f"oracle: {label}: {'accepted' if expected else 'rejected'} ({reason.rsplit(': ', 1)[-1]})")
+
+        with Fixture(leaf_cert, leaf_key) as fixture, \
+                Fixture(served_chain(directory, "chain", chain_leaf, mid_cert), chain_key) as chain_server, \
+                Fixture(served_chain(directory, "client", client_leaf, mid_cert), client_key) as client_server, \
+                Fixture(served_chain(directory, "deep", deep_leaf, sub_cert, mid_cert), deep_key) as deep_server:
             origin = f"{HOST}:{fixture.port}"
 
-            def fetch(target, ca=ca_cert, host=HOST, connect=True):
+            def fetch(target, ca=ca_cert, host=HOST, connect=True, server=fixture):
                 """Runs the client; returns its result and the one new server-side connection."""
-                before = len(fixture.snapshot())
+                before = len(server.snapshot())
                 trust = ["--ca-file", str(ca)] if ca is not None else []
-                override = ["--connect", dial] if connect else []
+                override = ["--connect", f"127.0.0.1:{server.port}"] if connect else []
                 code, out, err = run_client(binary, *override, *trust,
-                                            f"https://{host}:{fixture.port}{target}")
-                assert wait_until(lambda: len(fixture.snapshot()) == before + 1), (target, fixture.snapshot())
-                return code, out, err, fixture.snapshot()[-1]
+                                            f"https://{host}:{server.port}{target}")
+                assert wait_until(lambda: len(server.snapshot()) == before + 1), (target, server.snapshot())
+                return code, out, err, server.snapshot()[-1]
 
-            def accepted(target, expected_line, expected_body, ca=ca_cert):
-                code, out, err, conn = fetch(target, ca=ca)
+            def accepted(target, expected_line, expected_body, ca=ca_cert, server=fixture):
+                code, out, err, conn = fetch(target, ca=ca, server=server)
                 assert code == 0, (target, code, out[:200], err, conn)
                 assert conn["sni"] == HOST and conn["handshake_error"] is None, conn
-                assert conn["request"] == (expected_line, {"host": origin, "connection": "close"}), conn
+                assert conn["request"] == (expected_line, {"host": f"{HOST}:{server.port}",
+                                                           "connection": "close"}), conn
                 assert out == b"HTTP 200\n" + expected_body, (target, out[:200], len(out))
                 return out
+
+            def rejected(label, host, ca, expected, connect=True, server=fixture):
+                code, out, err, conn = fetch("/hello", ca=ca, host=host, connect=connect, server=server)
+                assert code == 1 and out == b"", (label, code, out, err)
+                assert err.strip() == f"core-https: {expected}", (label, err)
+                # This fixture saw the ClientHello with the URL name, then the client
+                # abandoned the handshake, so no request was ever sent.
+                assert conn["sni"] == host, (label, conn)
+                assert conn["handshake_error"] is not None, (label, conn)
+                assert conn["request"] is None, (label, conn)
+                print(f"rejected before HTTP: {label} -> {expected} (server: {conn['handshake_error']})")
+
+            def hello(server):
+                return f"ok sni={HOST} host={HOST}:{server.port} target=/hello".encode()
 
             out = accepted("/hello?from=core-https", "GET /hello?from=core-https HTTP/1.1",
                            f"ok sni={HOST} host={origin} target=/hello?from=core-https".encode())
@@ -306,17 +405,6 @@ def main():
                 assert conn["request"] is not None and conn["request"][0] == f"GET {path} HTTP/1.1", conn
                 print(f"reported: {path} -> {expected}")
 
-            def rejected(label, host, ca, expected, connect=True):
-                code, out, err, conn = fetch("/hello", ca=ca, host=host, connect=connect)
-                assert code == 1 and out == b"", (label, code, out, err)
-                assert err.strip() == f"core-https: {expected}", (label, err)
-                # This fixture saw the ClientHello with the URL name, then the client
-                # abandoned the handshake, so no request was ever sent.
-                assert conn["sni"] == host, (label, conn)
-                assert conn["handshake_error"] is not None, (label, conn)
-                assert conn["request"] is None, (label, conn)
-                print(f"rejected: {label} -> {expected} (server: {conn['handshake_error']})")
-
             rejected("wrong DNS name", WRONG_HOST, ca_cert, "CertificateHostMismatch")
             rejected("unrelated CA", HOST, other_ca, "TlsCertificateNotVerified")
             # The OS trust store (which must be non-empty) does not know the throwaway CA.
@@ -325,12 +413,29 @@ def main():
             # hosts file); the name check still applies to that host.
             rejected("resolved localhost", "localhost", ca_cert, "CertificateHostMismatch", connect=False)
 
+            # Certificate paths through an intermediate CA, matching the oracle above.
+            accepted("/hello", "GET /hello HTTP/1.1", hello(chain_server), server=chain_server)
+            print("accepted: CA -> intermediate -> RSA server, intermediate sent by the server")
+            rejected("intermediate chain under an unrelated CA", HOST, other_ca, "TlsCertificateNotVerified",
+                     server=chain_server)
+            rejected("intermediate chain, wrong DNS name", WRONG_HOST, ca_cert, "CertificateHostMismatch",
+                     server=chain_server)
+            rejected("leaf for client authentication only", HOST, ca_cert, "TlsCertificateNotVerified",
+                     server=client_server)
+            rejected("CA below a pathlen:0 intermediate", HOST, ca_cert, "TlsCertificateNotVerified",
+                     server=deep_server)
+
             if args.windows_runner_root:
                 with windows_runner_root(ca_cert):
-                    accepted("/hello", "GET /hello HTTP/1.1",
-                             f"ok sni={HOST} host={origin} target=/hello".encode(), ca=None)
+                    accepted("/hello", "GET /hello HTTP/1.1", hello(fixture), ca=None)
                     rejected("OS-trusted issuer absent from CA file", HOST, other_ca,
                              "TlsCertificateNotVerified")
+                    # System trust runs the same path policy as --ca-file.
+                    accepted("/hello", "GET /hello HTTP/1.1", hello(chain_server), ca=None, server=chain_server)
+                    rejected("OS-trusted root, client-only leaf", HOST, None, "TlsCertificateNotVerified",
+                             server=client_server)
+                    rejected("OS-trusted root, CA below a pathlen:0 intermediate", HOST, None,
+                             "TlsCertificateNotVerified", server=deep_server)
 
         if args.live_url:
             live_probe(binary, args.live_url, ca_cert)

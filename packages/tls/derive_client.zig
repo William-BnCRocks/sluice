@@ -1,5 +1,7 @@
-//! Derive a TLS client from an audited Zig source. The local certificate policy
-//! applies to issuer certificates, including the chosen bundle anchor.
+//! Derive a TLS client from an audited Zig source. Every certificate the
+//! client parses, from the peer or from the trust anchor that ends the path, is
+//! decoded and checked by `certificate_policy.zig` first, for an explicit CA
+//! bundle and for the Windows system-root refresh alike.
 
 const std = @import("std");
 
@@ -20,8 +22,8 @@ const edits = [_]Edit{
         .find = "const std = @import(\"../../std.zig\");",
         .replace =
         \\const std = @import("std");
-        \\const policy = @import("certificate_policy");
-        \\const ip_identity = @import("ip_identity");
+        \\const policy = @import("certificate_policy"); // sluice
+        \\const ip_identity = @import("ip_identity"); // sluice
         ,
     },
     .{
@@ -45,7 +47,7 @@ const edits = [_]Edit{
         .replace =
         \\            bundle: *Certificate.Bundle,
         \\            /// Permit Windows to obtain a missing system root before rechecking the bundle.
-        \\            allow_system_fallback: bool = true,
+        \\            allow_system_fallback: bool = true, // sluice
         \\        },
         ,
     },
@@ -65,7 +67,7 @@ const edits = [_]Edit{
         .find = "    var cert_index: usize = 0;",
         .replace =
         \\    var cert_index: usize = 0;
-        \\    var cert_path: policy.Path = .{};
+        \\    var cert_path: policy.Path = .init(options.ca == .bundle, options.host == .explicit); // sluice
         ,
     },
     .{
@@ -77,10 +79,9 @@ const edits = [_]Edit{
         \\                            const subject = try subject_cert.parse();
         ,
         .replace =
-        \\                            const peer_der = certd.rest();
-        \\                            if (options.ca == .bundle) try cert_path.check(peer_der, cert_index != 0);
-        \\                            const subject_cert: Certificate = .{ .buffer = peer_der, .index = 0 };
-        \\                            const subject = try subject_cert.parse();
+        \\                            // sluice: decode strictly and apply the path policy before std
+        \\                            // parses this certificate on its own, isolated bytes.
+        \\                            const subject = try cert_path.peer(certd.rest(), cert_index);
         ,
     },
     .{
@@ -93,7 +94,7 @@ const edits = [_]Edit{
     },
     .{
         .find = "break :verify ca.bundle.verify(subject, now_sec);",
-        .replace = "break :verify cert_path.verifyBundle(ca.bundle.*, subject, now_sec);",
+        .replace = "break :verify cert_path.verifyBundle(ca.bundle.*, subject, now_sec); // sluice",
     },
     .{
         .find =
@@ -101,6 +102,8 @@ const edits = [_]Edit{
         \\                            certs_decoder = certs;
         ,
         .replace =
+        \\                        // sluice: the OS may only supply a missing root; the refreshed
+        \\                        // bundle must then pass the same anchor policy.
         \\                        if (handshake_state == .certificate and Certificate.Chain != void and
         \\                            options.ca == .bundle and options.ca.bundle.allow_system_fallback)
         \\                        {
@@ -117,7 +120,7 @@ const edits = [_]Edit{
         ,
         .replace =
         \\                            }
-        \\                            try refreshAndVerify(&chain, &options, cert_path, prev_cert, now_sec);
+        \\                            try refreshAndVerify(&chain, &options, cert_path, prev_cert, now_sec); // sluice
         \\                            handshake_state = .trust_chain_established;
         \\                        }
         \\
@@ -139,7 +142,7 @@ const edits = [_]Edit{
         \\                        if (cipher_state != .cleartext) return error.TlsUnexpectedMessage;
         \\                        switch (handshake_state) {
         \\                            .trust_chain_established => {},
-        \\                            .certificate => return error.TlsCertificateNotVerified,
+        \\                            .certificate => return error.TlsCertificateNotVerified, // sluice
         ,
     },
     .{
@@ -157,7 +160,7 @@ const edits = [_]Edit{
         \\                        if (cipher_state != .handshake) return error.TlsUnexpectedMessage;
         \\                        switch (handshake_state) {
         \\                            .trust_chain_established => {},
-        \\                            .certificate => return error.TlsCertificateNotVerified,
+        \\                            .certificate => return error.TlsCertificateNotVerified, // sluice
         ,
     },
     .{
@@ -187,6 +190,7 @@ const edits = [_]Edit{
         \\}
         ,
         .replace =
+        \\// sluice: replaces the stock root download, which trusted the OS verdict alone.
         \\fn refreshAndVerify(chain: *Certificate.Chain, options: *const Options, path: policy.Path, subject: Certificate.Parsed, now_sec: i64) !void {
         \\    if (Certificate.Chain == void) return error.TlsCertificateNotVerified;
         \\    const ca = options.ca.bundle;
@@ -317,4 +321,28 @@ test "all edits have distinct anchors" {
         const pos = std.mem.indexOfPos(u8, src.items, at, edit.find).?;
         at = pos + edit.find.len;
     }
+}
+
+test "the compiler's std client derives with a single guarded certificate path" {
+    // build.zig provides the installed lib/std/crypto/tls/Client.zig under this name.
+    const source = @embedFile("std_tls_client");
+    var hex: [Sha256.digest_length * 2]u8 = undefined;
+    const derived = try derive(std.testing.allocator, source, &hex);
+    defer std.testing.allocator.free(derived);
+    const count = struct {
+        fn count(text: []const u8, needle: []const u8) usize {
+            return std.mem.count(u8, text, needle);
+        }
+    }.count;
+    // Peer certificates reach std only through the policy decoder.
+    try std.testing.expectEqual(@as(usize, 1), count(source, ".parse()"));
+    try std.testing.expectEqual(@as(usize, 0), count(derived, ".parse()"));
+    try std.testing.expectEqual(@as(usize, 1), count(derived, "cert_path.peer(certd.rest(), cert_index)"));
+    // The bundle and the refreshed system roots end the path through the same anchor check.
+    try std.testing.expectEqual(@as(usize, 0), count(derived, "bundle.verify("));
+    try std.testing.expectEqual(@as(usize, 1), count(derived, "cert_path.verifyBundle(ca.bundle.*, subject, now_sec)"));
+    try std.testing.expectEqual(@as(usize, 1), count(derived, "path.verifyBundle(bundle, subject, now_sec)"));
+    // The OS verdict alone no longer establishes trust.
+    try std.testing.expectEqual(@as(usize, 0), count(derived, "tryDownloadRootCert"));
+    try std.testing.expectEqual(@as(usize, 0), count(derived, "the os has verified"));
 }
