@@ -126,6 +126,7 @@ def check_wire(binary, directory):
         status, fields, data = wire(port, "1.1", directory, "/static/small",
                                     headers=("Origin: " + long_origin,))
         assert (status, data) == (200, small)
+        assert fields.get("Transfer-Encoding", "").lower() == "chunked"
         check_headers(fields, long_origin, True)
 
     for root, policy, expected, expected_origin in [(None, allowed, 404, allowed),
