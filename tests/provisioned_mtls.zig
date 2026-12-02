@@ -91,6 +91,13 @@ const IdentityStatus = struct {
     rotations_completed: u64,
     generation: u64,
     active_cert: []const u8,
+    client_ca: []const u8,
+
+    fn expect(self: IdentityStatus, generation: u64, active_cert: []const u8, client_ca: []const u8) !void {
+        if (self.generation == generation and std.mem.eql(u8, self.active_cert, active_cert) and std.mem.eql(u8, self.client_ca, client_ca)) return;
+        std.debug.print("expected generation {d}, {s}, client CA {s}; got {d}, {s}, {s}\n", .{ generation, active_cert, client_ca, self.generation, self.active_cert, self.client_ca });
+        return error.UnexpectedIdentity;
+    }
 };
 
 /// Formats the identifier the server reports for an installed leaf.
@@ -115,6 +122,20 @@ fn expectClientRefused(result: anytype, accepted: anyerror) !void {
 fn expectHealthyQuic(response: *const h3.H3Response) !void {
     if (!std.mem.eql(u8, response.status[0..response.status_len], "200") or
         !std.mem.eql(u8, response.body[0..response.body_len], "ok")) return error.UnexpectedQuicResponse;
+}
+
+/// `material` completes a request over both TCP and QUIC.
+fn expectServed(material: *ClientMaterial, port: u16, response: []u8) !void {
+    const tcp = try material.getTcp(port, response);
+    if (tcp.status != 200 or !std.mem.eql(u8, tcp.body, "ok")) return error.UnexpectedTcpResponse;
+    const quic = try material.getQuic(port);
+    try expectHealthyQuic(&quic);
+}
+
+/// The server's TLS checks turn `material` away over both TCP and QUIC.
+fn expectRefusedEverywhere(material: *ClientMaterial, port: u16, response: []u8, accepted: anyerror) !void {
+    try expectClientRefused(material.getTcp(port, response), accepted);
+    try expectClientRefused(material.getQuic(port), accepted);
 }
 
 const Fixture = struct {
@@ -254,12 +275,43 @@ const Pem = struct {
     }
 };
 
+/// Writes certificates owner-writable and world-readable, whatever the umask,
+/// and keys owner-only.
 fn writeMaterial(io: std.Io, parent: std.Io.Dir, sub_path: []const u8, ca: ?*const Pem, cert_name: []const u8, cert: ?*const Pem, key_name: []const u8, key: ?*const Pem) !void {
     var dir = try parent.createDirPathOpen(io, sub_path, .{});
     defer dir.close(io);
-    if (ca) |pem| try acme.storage.writeFileAtomic(io, dir, "ca.pem", pem.slice());
-    if (cert) |pem| try acme.storage.writeFileAtomic(io, dir, cert_name, pem.slice());
+    if (ca) |pem| {
+        try acme.storage.writeFileAtomic(io, dir, "ca.pem", pem.slice());
+        try setMode(io, dir, "ca.pem", 0o644);
+    }
+    if (cert) |pem| {
+        try acme.storage.writeFileAtomic(io, dir, cert_name, pem.slice());
+        try setMode(io, dir, cert_name, 0o644);
+    }
     if (key) |pem| try acme.storage.writeKeyFileAtomic(io, dir, key_name, pem.slice());
+}
+
+/// Publishes a complete staged directory by replacing the `link` symbolic link
+/// in one rename, as an operator rotating a generation directory would.
+fn publishGeneration(io: std.Io, parent: std.Io.Dir, generation: []const u8, link: []const u8) !void {
+    parent.deleteFile(io, "publish.tmp") catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    try parent.symLink(io, generation, "publish.tmp", .{ .is_directory = true });
+    try parent.rename("publish.tmp", parent, link, io);
+}
+
+/// Exports `pkey` as PKCS#8 encrypted with an empty password, which a reader
+/// that supplied an empty password would decrypt.
+fn exportEmptyPasswordKeyPem(pkey: *pki.x509.c.EVP_PKEY, out: []u8) ![]const u8 {
+    const x = pki.x509.c;
+    const bio = x.BIO_new(x.BIO_s_mem()) orelse return error.BioInitFailed;
+    defer _ = x.BIO_free(bio);
+    if (x.PEM_write_bio_PKCS8PrivateKey(bio, pkey, x.EVP_aes_256_cbc(), "", 0, null, null) != 1) return error.PemEncodeFailed;
+    const n = x.BIO_read(bio, out.ptr, @intCast(out.len));
+    if (n <= 0) return error.BufferTooSmall;
+    return out[0..@intCast(n)];
 }
 
 fn setMode(io: std.Io, parent: std.Io.Dir, sub_path: []const u8, mode: std.posix.mode_t) !void {
@@ -358,6 +410,19 @@ pub fn main(init: std.process.Init) !void {
     try cut_opener_chain.append(pki.x509.exportCertPem, server_leaf.cert);
     cut_opener_chain.len += (try std.fmt.bufPrint(cut_opener_chain.buf[cut_opener_chain.len..], "\r\n-----BEG", .{})).len;
 
+    // Refused key encodings: encrypted with an empty password, and a second block.
+    var empty_password_key: Pem = .{};
+    defer std.crypto.secureZero(u8, &empty_password_key.buf);
+    try empty_password_key.append(exportEmptyPasswordKeyPem, server_leaf.pkey);
+    var two_keys: Pem = .{};
+    defer std.crypto.secureZero(u8, &two_keys.buf);
+    try two_keys.append(pki.x509.exportKeyPem, server_leaf.pkey);
+    try two_keys.append(pki.x509.exportKeyPem, outsider.pkey);
+    // The leaf followed by a CA that did not issue it.
+    var broken_chain: Pem = .{};
+    try broken_chain.append(pki.x509.exportCertPem, server_leaf.cert);
+    try broken_chain.append(pki.x509.exportCertPem, other_root.cert);
+
     try writeMaterial(io, scratch, "operator", &ca_pem, "server.crt", &server_chain, "server.key", &server_key);
     try writeMaterial(io, scratch, "client", &ca_pem, "client.crt", &client_chain, "client.key", &client_key);
     try writeMaterial(io, scratch, "outsider", &ca_pem, "client.crt", &outsider_cert, "client.key", &outsider_key);
@@ -449,10 +514,18 @@ pub fn main(init: std.process.Init) !void {
         .{ .dir = "wrong-key", .ca = &ca_pem, .cert = &server_chain, .key = &outsider_key, .expected = "wrong-key: KeyCertMismatch" },
         .{ .dir = "open-key", .ca = &ca_pem, .cert = &server_chain, .key = &server_key, .expected = "open-key/server.key: UnsafePrivateKeyPermissions" },
         .{ .dir = "fifo-key", .ca = &ca_pem, .cert = &server_chain, .key = null, .expected = "fifo-key/server.key: InvalidKeyFile" },
+        .{ .dir = "writable-ca", .ca = &ca_pem, .cert = &server_chain, .key = &server_key, .expected = "writable-ca/ca.pem: UnsafeCertificatePermissions" },
+        .{ .dir = "writable-chain", .ca = &ca_pem, .cert = &server_chain, .key = &server_key, .expected = "writable-chain/server.crt: UnsafeCertificatePermissions" },
+        .{ .dir = "encrypted-key", .ca = &ca_pem, .cert = &server_chain, .key = &empty_password_key, .expected = "encrypted-key: KeyEncrypted" },
+        .{ .dir = "two-keys", .ca = &ca_pem, .cert = &server_chain, .key = &two_keys, .expected = "two-keys: KeyLoadFailed" },
+        .{ .dir = "leaf-ca", .ca = &client_chain, .cert = &server_chain, .key = &server_key, .expected = "leaf-ca: CaNotCertificateAuthority" },
+        .{ .dir = "broken-chain", .ca = &ca_pem, .cert = &broken_chain, .key = &server_key, .expected = "broken-chain: CertChainBroken" },
     };
     for (cases) |case| {
         try writeMaterial(io, scratch, case.dir, case.ca, "server.crt", case.cert, "server.key", case.key);
         if (std.mem.eql(u8, case.dir, "open-key")) try setMode(io, scratch, "open-key/server.key", 0o644);
+        if (std.mem.eql(u8, case.dir, "writable-ca")) try setMode(io, scratch, "writable-ca/ca.pem", 0o664);
+        if (std.mem.eql(u8, case.dir, "writable-chain")) try setMode(io, scratch, "writable-chain/server.crt", 0o646);
         if (std.mem.eql(u8, case.dir, "fifo-key")) {
             var dir = try scratch.openDir(io, case.dir, .{});
             defer dir.close(io);
@@ -499,9 +572,12 @@ pub fn main(init: std.process.Init) !void {
     var admin_reply: AdminReply = .{};
     var id_buf: [71]u8 = undefined;
     const original_id = try certId(server_leaf.cert, &id_buf);
+    // A single-anchor client CA bundle is reported as that certificate's SHA-256.
+    var ca_id_buf: [71]u8 = undefined;
+    const original_ca_id = try certId(root.cert, &ca_id_buf);
     const initial = try trusted.status(rotating.port, &admin_reply);
-    if (initial.rotations_requested != 0 or initial.rotations_completed != 0 or !std.mem.eql(u8, initial.active_cert, original_id))
-        return error.UnexpectedInitialStatus;
+    if (initial.rotations_requested != 0 or initial.rotations_completed != 0) return error.UnexpectedInitialStatus;
+    try initial.expect(initial.generation, original_id, original_ca_id);
     const initial_generation = initial.generation;
 
     const Rotation = struct { cert: *const Pem, key_mode: std.posix.mode_t, expected: []const u8 };
@@ -544,8 +620,8 @@ pub fn main(init: std.process.Init) !void {
     var rotated_id_buf: [71]u8 = undefined;
     const rotated_id = try certId(rotated_leaf.cert, &rotated_id_buf);
     const applied = try rotated_trust.status(rotating.port, &admin_reply);
-    if (applied.rotations_completed != refused_rotations.len + 1 or applied.generation != initial_generation + 1 or !std.mem.eql(u8, applied.active_cert, rotated_id))
-        return error.AppliedRotationReported;
+    if (applied.rotations_completed != refused_rotations.len + 1) return error.AppliedRotationReported;
+    try applied.expect(initial_generation + 1, rotated_id, original_ca_id);
     try expectClientRefused(trusted.getTcp(rotating.port, &response), error.RetiredCertificateServed);
     if (std.mem.count(u8, fx.readLog("rotating.log", &log_buf), reload_refused_marker) != refused_rotations.len) return error.RotationRefused;
     const rotated_tcp = try rotated_trust.getTcp(rotating.port, &response);
@@ -560,6 +636,90 @@ pub fn main(init: std.process.Init) !void {
     if (settled.rotations_completed != refused_rotations.len + 1 or settled.generation != initial_generation + 1) return error.AppliedRotationReported;
     rotating_running = false;
     if (!(try stop(io, &rotating.child)).success()) return error.UnexpectedShutdown;
+
+    // Client CA rotation. The operator publishes each complete set as a staged
+    // generation directory and swaps the configured symbolic link to it in one
+    // rename before requesting the reload.
+    var new_client_root = try pki.x509.generateCa("Rotated Client Root CA", null, 7, 86400);
+    defer new_client_root.deinit();
+    var new_client_leaf = try pki.x509.issueLeaf(&new_client_root, "rotated-client", "URI:spiffe://operator/rotated-client", .client_auth, 500, 3600);
+    defer new_client_leaf.deinit();
+    var new_ca_pem: Pem = .{};
+    try new_ca_pem.append(pki.x509.exportCertPem, new_client_root.cert);
+    var new_client_cert: Pem = .{};
+    try new_client_cert.append(pki.x509.exportCertPem, new_client_leaf.cert);
+    var new_client_key: Pem = .{};
+    defer std.crypto.secureZero(u8, &new_client_key.buf);
+    try new_client_key.append(pki.x509.exportKeyPem, new_client_leaf.pkey);
+    var cut_new_ca: Pem = .{};
+    @memcpy(cut_new_ca.buf[0 .. new_ca_pem.len / 2], new_ca_pem.slice()[0 .. new_ca_pem.len / 2]);
+    cut_new_ca.len = new_ca_pem.len / 2;
+    // The server chain is unchanged, so every client still verifies it with the operator root.
+    try writeMaterial(io, scratch, "new-ca-client", &ca_pem, "client.crt", &new_client_cert, "client.key", &new_client_key);
+    var new_ca_paths: [3][512]u8 = undefined;
+    var new_ca_client: ClientMaterial = .{
+        .io = io,
+        .ca = try std.fmt.bufPrint(&new_ca_paths[0], "{s}/new-ca-client/ca.pem", .{scratch_path}),
+        .cert = try std.fmt.bufPrint(&new_ca_paths[1], "{s}/new-ca-client/client.crt", .{scratch_path}),
+        .key = try std.fmt.bufPrint(&new_ca_paths[2], "{s}/new-ca-client/client.key", .{scratch_path}),
+    };
+
+    try writeMaterial(io, scratch, "ca-gen-1", &ca_pem, "server.crt", &server_chain, "server.key", &server_key);
+    try publishGeneration(io, scratch, "ca-gen-1", "ca-live");
+    var ca_server = try fx.start("ca-rotation.log", &.{ "--port", "0", "--h3-max", "64", "--admin-token", rotation_token, "--mtls-provisioned-dir", "ca-live" });
+    var ca_server_running = true;
+    defer if (ca_server_running) {
+        _ = stop(io, &ca_server.child) catch {};
+    };
+    const port = ca_server.port;
+    const before_ca = try trusted.status(port, &admin_reply);
+    try before_ca.expect(before_ca.generation, original_id, original_ca_id);
+    try expectServed(&trusted, port, &response);
+    try expectRefusedEverywhere(&new_ca_client, port, &response, error.NewCaClientAcceptedEarly);
+
+    try writeMaterial(io, scratch, "ca-gen-2", &new_ca_pem, "server.crt", &server_chain, "server.key", &server_key);
+    try publishGeneration(io, scratch, "ca-gen-2", "ca-live");
+    const ca_queued = try trusted.renew(port, &admin_reply);
+    try ca_queued.expect(before_ca.generation, original_id, original_ca_id);
+    var new_ca_id_buf: [71]u8 = undefined;
+    const new_ca_id = try certId(new_client_root.cert, &new_ca_id_buf);
+    // Only a client issued by the new CA can still reach the admin API.
+    const after_ca = try new_ca_client.status(port, &admin_reply);
+    if (after_ca.rotations_completed != 1) return error.AppliedRotationReported;
+    try after_ca.expect(before_ca.generation + 1, original_id, new_ca_id);
+    try expectServed(&new_ca_client, port, &response);
+    try expectRefusedEverywhere(&trusted, port, &response, error.RetiredCaClientAccepted);
+    try expectRefusedEverywhere(&anonymous, port, &response, error.AnonymousClientAccepted);
+    try expectRefusedEverywhere(&untrusted, port, &response, error.UntrustedClientAccepted);
+
+    // Refused sets keep the applied CA, certificate and generation on both transports.
+    const CaRotation = struct { gen: []const u8, ca: *const Pem, key: *const Pem, ca_mode: std.posix.mode_t, expected: []const u8 };
+    const refused_ca_rotations = [_]CaRotation{
+        .{ .gen = "ca-gen-3", .ca = &cut_new_ca, .key = &server_key, .ca_mode = 0o644, .expected = "ca-live: CaLoadFailed" },
+        .{ .gen = "ca-gen-4", .ca = &ca_pem, .key = &outsider_key, .ca_mode = 0o644, .expected = "ca-live: KeyCertMismatch" },
+        .{ .gen = "ca-gen-5", .ca = &ca_pem, .key = &empty_password_key, .ca_mode = 0o644, .expected = "ca-live: KeyEncrypted" },
+        .{ .gen = "ca-gen-6", .ca = &ca_pem, .key = &server_key, .ca_mode = 0o664, .expected = "ca-live/ca.pem: UnsafeCertificatePermissions" },
+    };
+    for (refused_ca_rotations, 1..) |rotation, refused_count| {
+        try writeMaterial(io, scratch, rotation.gen, rotation.ca, "server.crt", &server_chain, "server.key", rotation.key);
+        var mode_path: [64]u8 = undefined;
+        try setMode(io, scratch, try std.fmt.bufPrint(&mode_path, "{s}/ca.pem", .{rotation.gen}), rotation.ca_mode);
+        try publishGeneration(io, scratch, rotation.gen, "ca-live");
+        _ = try new_ca_client.renew(port, &admin_reply);
+        const kept = try new_ca_client.status(port, &admin_reply);
+        if (kept.rotations_completed != refused_count + 1) return error.RefusedRotationReported;
+        try kept.expect(before_ca.generation + 1, original_id, new_ca_id);
+        const log = fx.readLog("ca-rotation.log", &log_buf);
+        if (std.mem.count(u8, log, reload_refused_marker) != refused_count or std.mem.indexOf(u8, log, rotation.expected) == null) {
+            std.debug.print("CA rotation {d} expected a refusal mentioning {s}:\n{s}\n", .{ refused_count, rotation.expected, log });
+            return error.RotationNotRefused;
+        }
+        try expectServed(&new_ca_client, port, &response);
+        try expectRefusedEverywhere(&trusted, port, &response, error.RetiredCaClientAccepted);
+    }
+    try expectRefusedEverywhere(&anonymous, port, &response, error.AnonymousClientAccepted);
+    ca_server_running = false;
+    if (!(try stop(io, &ca_server.child)).success()) return error.UnexpectedShutdown;
 
     // The generated loopback fixture mode still issues its own client identity.
     var fixture = try fx.start("fixture.log", &.{ "--port", "0", "--mtls-dir", "fixture" });
@@ -582,5 +742,5 @@ pub fn main(init: std.process.Init) !void {
         if (!exists(io, scratch, try std.fmt.bufPrint(&buf, "fixture/{s}", .{name}))) return error.FixtureFileMissing;
     }
 
-    std.debug.print("Provisioned mTLS: two read-only starts over verified TCP and QUIC, refused clients, refused starts, checked rotations and fixture mode passed.\n", .{});
+    std.debug.print("Provisioned mTLS: two read-only starts over verified TCP and QUIC, refused clients, refused starts, checked leaf and client CA rotations and fixture mode passed.\n", .{});
 }

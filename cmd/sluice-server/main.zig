@@ -144,12 +144,15 @@ const ProvisionedIdentity = struct {
     generation: u64,
     /// SHA-256 of the installed leaf certificate.
     leaf_sha256: [32]u8,
+    /// SHA-256 of the installed client CA bundle, from
+    /// `pki.x509.MtlsServerIdentity.client_ca_sha256`.
+    client_ca_sha256: [32]u8,
 
     fn respond(self: ProvisionedIdentity, ctx: *const http_server.RequestContext, status: u16, queued: []const u8) http_server.Response {
         const body = std.fmt.bufPrint(
             ctx.scratch,
-            "{{{s}\"source\":\"provisioned\",\"rotations_requested\":{d},\"rotations_completed\":{d},\"generation\":{d},\"active_cert\":\"sha256:{x}\"}}",
-            .{ queued, self.rotations_requested, self.rotations_completed, self.generation, &self.leaf_sha256 },
+            "{{{s}\"source\":\"provisioned\",\"rotations_requested\":{d},\"rotations_completed\":{d},\"generation\":{d},\"active_cert\":\"sha256:{x}\",\"client_ca\":\"sha256:{x}\"}}",
+            .{ queued, self.rotations_requested, self.rotations_completed, self.generation, &self.leaf_sha256, &self.client_ca_sha256 },
         ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
         return .{ .status = status, .body = .{ .slice = body } };
     }
@@ -1356,20 +1359,16 @@ fn reloadListenerIdentity(io: std.Io, pump: *ServerPump, h3: ?*http_wire.quic_h3
 /// Reads, checks and installs one provisioned snapshot on both listeners and
 /// returns the state to publish. A refused snapshot changes neither listener.
 fn rotateProvisionedIdentity(io: std.Io, pump: *ServerPump, h3: ?*http_wire.quic_h3.H3ContextSlot, dir_path: []const u8) !ProvisionedIdentity {
-    const identity = loadProvisionedIdentity(io, dir_path) catch |err| {
+    var identity = loadProvisionedIdentity(io, dir_path) catch |err| {
         std.debug.print("--mtls-provisioned-dir {s}: reload refused, keeping certificate generation {d}\n", .{ dir_path, pump.filter_ctx.cert_generation });
         return err;
     };
-    defer pki.x509.deinitServerIdentity(identity);
-    const leaf_sha256 = pki.x509.serverIdentityLeafSha256(identity) catch |err| {
+    defer identity.deinit();
+    const generation = reloadListenerIdentity(io, pump, h3, identity.ctx) catch |err| {
         std.debug.print("--mtls-provisioned-dir {s}: reload failed: {t}\n", .{ dir_path, err });
         return err;
     };
-    const generation = reloadListenerIdentity(io, pump, h3, identity) catch |err| {
-        std.debug.print("--mtls-provisioned-dir {s}: reload failed: {t}\n", .{ dir_path, err });
-        return err;
-    };
-    return .{ .generation = generation, .leaf_sha256 = leaf_sha256 };
+    return .{ .generation = generation, .leaf_sha256 = identity.leaf_sha256, .client_ca_sha256 = identity.client_ca_sha256 };
 }
 
 const H3Job = struct {
@@ -1404,12 +1403,13 @@ test "admin replies retain their own formatted response until consumed" {
 
 test "provisioned renewals are queued and report the installed identity" {
     var app = AppServer{};
-    global_provisioned = .{ .generation = 3, .leaf_sha256 = @splat(0xab) };
+    global_provisioned = .{ .generation = 3, .leaf_sha256 = @splat(0xab), .client_ca_sha256 = @splat(0xcd) };
     defer global_provisioned = null;
     defer global_ephemeral_rotate_pending.store(false, .release);
     const demo_generation = global_acme_generation;
     const demo_state = global_acme_client.state;
-    const installed = "\"generation\":3,\"active_cert\":\"sha256:abababababababababababababababababababababababababababababababab\"}";
+    const installed = "\"generation\":3,\"active_cert\":\"sha256:abababababababababababababababababababababababababababababababab\"," ++
+        "\"client_ca\":\"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}";
 
     var buf: [512]u8 = undefined;
     const queued = app.dispatchRawWithContext("POST /admin/acme/renew HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
@@ -1556,33 +1556,34 @@ fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {
 /// Each load reads at most this many bytes of a provisioned PEM file.
 const provisioned_pem_bytes_max: usize = 16 * 1024;
 
-/// Reads one bounded snapshot of an operator-provisioned mTLS directory and
-/// prepares the server identity that both listeners install. The directory is
-/// only read and is never created or modified; no client key is read or
-/// written. Private key bytes are wiped before return.
-fn loadProvisionedIdentity(io: std.Io, dir_path: []const u8) !*anyopaque {
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch |err| {
-        std.debug.print("--mtls-provisioned-dir {s}: {t}\n", .{ dir_path, err });
-        return err;
-    };
-    defer dir.close(io);
-
+/// Reads one coherent, bounded snapshot of an operator-provisioned mTLS
+/// directory and prepares the server identity that both listeners install. A
+/// set replaced while it is read is read again (see
+/// `acme.storage.ProvisionedSet`). The directory is only read and is never
+/// created or modified; no client key is read or written. Private key bytes
+/// are wiped before return.
+fn loadProvisionedIdentity(io: std.Io, dir_path: []const u8) !pki.x509.MtlsServerIdentity {
     var ca_buf: [provisioned_pem_bytes_max]u8 = undefined;
     var chain_buf: [provisioned_pem_bytes_max]u8 = undefined;
     var key_buf: [provisioned_pem_bytes_max]u8 = @splat(0);
     defer std.crypto.secureZero(u8, &key_buf);
-    const ca = try readProvisionedPem(io, dir, dir_path, "ca.pem", .certificate, &ca_buf);
-    const chain = try readProvisionedPem(io, dir, dir_path, "server.crt", .certificate, &chain_buf);
-    const key = try readProvisionedPem(io, dir, dir_path, "server.key", .private_key, &key_buf);
-    return pki.x509.initMtlsServerIdentity(ca, chain, key) catch |err| {
-        std.debug.print("--mtls-provisioned-dir {s}: {t}\n", .{ dir_path, err });
+    var members = [_]acme.storage.ProvisionedMember{
+        .{ .name = "ca.pem", .kind = .certificate, .out = &ca_buf },
+        .{ .name = "server.crt", .kind = .certificate, .out = &chain_buf },
+        .{ .name = "server.key", .kind = .private_key, .out = &key_buf },
+    };
+    var set: acme.storage.ProvisionedSet = .{ .members = &members };
+    set.read(io, std.Io.Dir.cwd(), dir_path) catch |err| {
+        if (set.failed) |name| {
+            std.debug.print("--mtls-provisioned-dir {s}/{s}: {t}\n", .{ dir_path, name, err });
+        } else {
+            std.debug.print("--mtls-provisioned-dir {s}: {t}\n", .{ dir_path, err });
+        }
         return err;
     };
-}
-
-fn readProvisionedPem(io: std.Io, dir: std.Io.Dir, dir_path: []const u8, name: [:0]const u8, kind: acme.storage.ProvisionedPem, out: []u8) ![]u8 {
-    return acme.storage.readProvisionedPem(io, dir, name, kind, out) catch |err| {
-        std.debug.print("--mtls-provisioned-dir {s}/{s}: {t}\n", .{ dir_path, name, err });
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    return pki.x509.initMtlsServerIdentity(members[0].bytes, members[1].bytes, members[2].bytes, now) catch |err| {
+        std.debug.print("--mtls-provisioned-dir {s}: {t}\n", .{ dir_path, err });
         return err;
     };
 }
@@ -2168,7 +2169,7 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
                 "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n" ++
                 "  --mtls-dir              generate a loopback test CA, server identity and client identity into <dir>\n" ++
-                "  --mtls-provisioned-dir  read ca.pem (client CA), server.crt (full chain) and server.key from <dir>;\n" ++
+                "  --mtls-provisioned-dir  read ca.pem (client CA), server.crt (leaf and issuers) and server.key from <dir>;\n" ++
                 "                          nothing is generated or written there\n",
             .{},
         );
@@ -2262,8 +2263,8 @@ pub fn main(init: std.process.Init) !void {
     var cert_pem_path: ?[]const u8 = null;
     var key_pem_path: ?[]const u8 = null;
     var cert_status: []const u8 = "ephemeral";
-    var provisioned_identity: ?*anyopaque = null;
-    defer if (provisioned_identity) |identity| pki.x509.deinitServerIdentity(identity);
+    var provisioned_identity: ?pki.x509.MtlsServerIdentity = null;
+    defer if (provisioned_identity) |*identity| identity.deinit();
 
     if (mtls_dir) |mdir| {
         var root_ca = try pki.x509.generateCa("Sluice Root CA", null, 1, 86400);
@@ -2331,11 +2332,16 @@ pub fn main(init: std.process.Init) !void {
         .enable_h2 = build_options.enable_h2,
     });
     defer pump.deinit();
-    if (provisioned_identity) |identity| {
-        provisioned_identity = null;
-        defer pki.x509.deinitServerIdentity(identity);
-        const leaf_sha256 = try pki.x509.serverIdentityLeafSha256(identity);
-        global_provisioned = .{ .generation = try pump.filter_ctx.reloadServerCredentials(identity), .leaf_sha256 = leaf_sha256 };
+    if (provisioned_identity) |*identity| {
+        defer {
+            identity.deinit();
+            provisioned_identity = null;
+        }
+        global_provisioned = .{
+            .generation = try pump.filter_ctx.reloadServerCredentials(identity.ctx),
+            .leaf_sha256 = identity.leaf_sha256,
+            .client_ca_sha256 = identity.client_ca_sha256,
+        };
     }
     const require_client_cert = cacert_pem_path != null or mtls_provisioned_dir != null;
     if (proxy_v2) {
@@ -2460,6 +2466,7 @@ pub fn main(init: std.process.Init) !void {
                 if (installed) |next| {
                     state.generation = next.generation;
                     state.leaf_sha256 = next.leaf_sha256;
+                    state.client_ca_sha256 = next.client_ca_sha256;
                 } else |_| {}
                 state.rotations_completed = requested;
                 unlockState();

@@ -603,25 +603,151 @@ fn checkPrivateKeyPermissions(st: Io.File.Stat) !void {
     }
 }
 
+/// Provisioned trust anchors and server chains may be world-readable, but only
+/// their owner may change them. On Windows these files carry no POSIX mode;
+/// access is governed by the ACLs of the file and its directory.
+fn checkCertificatePermissions(st: Io.File.Stat) !void {
+    if (comptime builtin.os.tag != .windows) {
+        if (st.permissions.toMode() & 0o022 != 0) return error.UnsafeCertificatePermissions;
+    }
+}
+
 pub const ProvisionedPem = enum { certificate, private_key };
 
 /// Reads one operator-provisioned PEM file without creating or modifying
-/// anything in `dir`. Special files are rejected before any read, and private
-/// keys follow the `loadCertPair` permission policy. Returns
-/// `error.BufferTooSmall` if the file is larger than `out`.
+/// anything in `dir`. Special files are rejected before any read. Certificates
+/// must not be writable by group or other users, and private keys follow the
+/// `loadCertPair` permission policy. Returns `error.BufferTooSmall` if the file
+/// is larger than `out`.
 pub fn readProvisionedPem(io: Io, dir: Dir, filename: [:0]const u8, kind: ProvisionedPem, out: []u8) ![]u8 {
+    return readProvisionedFile(io, dir, filename, kind, out, null);
+}
+
+/// What identifies one provisioned file across a read: a replacement by
+/// rename changes the inode, and a rewrite in place changes size or times.
+const FileIdentity = struct {
+    inode: Io.File.INode,
+    size: u64,
+    mtime: i96,
+    ctime: i96,
+
+    fn of(st: Io.File.Stat) FileIdentity {
+        return .{ .inode = st.inode, .size = st.size, .mtime = st.mtime.nanoseconds, .ctime = st.ctime.nanoseconds };
+    }
+
+    fn eql(a: FileIdentity, b: FileIdentity) bool {
+        return a.inode == b.inode and a.size == b.size and a.mtime == b.mtime and a.ctime == b.ctime;
+    }
+};
+
+/// Reads `filename` and, when `expected` is set, returns `error.MemberChanged`
+/// if the opened file is not that file or changed while it was read.
+fn readProvisionedFile(io: Io, dir: Dir, filename: [:0]const u8, kind: ProvisionedPem, out: []u8, expected: ?FileIdentity) ![]u8 {
     var file = try openPemFile(io, dir, filename);
     defer file.close(io);
     const st = try file.stat(io);
+    if (expected) |identity| {
+        if (!identity.eql(.of(st))) return error.MemberChanged;
+    }
     switch (kind) {
-        .certificate => if (st.kind != .file) return error.InvalidCertFile,
+        .certificate => {
+            if (st.kind != .file) return error.InvalidCertFile;
+            try checkCertificatePermissions(st);
+        },
         .private_key => {
             if (st.kind != .file) return error.InvalidKeyFile;
             try checkPrivateKeyPermissions(st);
         },
     }
-    return out[0..try readOpenFileAll(io, file, out)];
+    const bytes = out[0..try readOpenFileAll(io, file, out)];
+    if (expected) |identity| {
+        if (!identity.eql(.of(try file.stat(io)))) return error.MemberChanged;
+    }
+    return bytes;
 }
+
+/// One file of an operator-provisioned set, read into a caller-owned buffer.
+pub const ProvisionedMember = struct {
+    name: [:0]const u8,
+    kind: ProvisionedPem,
+    out: []u8,
+    /// The bytes read, borrowing `out`, after `ProvisionedSet.read` succeeds.
+    bytes: []u8 = &.{},
+};
+
+/// Reads every member of an operator-provisioned directory as one coherent
+/// snapshot without creating or modifying anything. The directory named by
+/// `dir_path` is opened once, following symbolic links, and every member is
+/// read through that handle. Each member is resolved by name before and after
+/// the whole set is read; together with the opened file, its inode, size and
+/// change times must match, and `dir_path` must still name the directory that
+/// was opened. A set that changed while it was read is read again, at most
+/// `attempts_max` times, and then refused with `error.ProvisionedSetChanged`.
+///
+/// This detects an atomic swap of `dir_path` itself (a renamed directory or a
+/// replaced symbolic link), a swap of a symbolic link that members resolve
+/// through, and a member replaced or rewritten during the read. Independent
+/// files carry no shared generation, so a set whose members are replaced one
+/// at a time between reads is indistinguishable from a complete new set:
+/// operators must publish a complete staged directory atomically, or finish
+/// installing every member before requesting a reload.
+pub const ProvisionedSet = struct {
+    members: []ProvisionedMember,
+    /// Name of the member whose read failed, for diagnostics.
+    failed: ?[:0]const u8 = null,
+    /// Reads started by the last call to `read`.
+    attempts: u8 = 0,
+    /// Called after each member is read, so tests can publish a new set
+    /// partway through a read.
+    after_member_read: ?*const fn (context: ?*anyopaque, attempt: u8, member: usize) void = null,
+    context: ?*anyopaque = null,
+
+    pub const attempts_max: u8 = 4;
+    pub const members_max: usize = 8;
+
+    pub fn read(self: *ProvisionedSet, io: Io, parent: Dir, dir_path: []const u8) !void {
+        assert(self.members.len > 0 and self.members.len <= members_max);
+        self.failed = null;
+        self.attempts = 0;
+        while (self.attempts < attempts_max) {
+            self.attempts += 1;
+            if (try self.readOnce(io, parent, dir_path)) return;
+        }
+        for (self.members) |*member| member.bytes = &.{};
+        return error.ProvisionedSetChanged;
+    }
+
+    /// Returns false when the set changed and should be read again.
+    fn readOnce(self: *ProvisionedSet, io: Io, parent: Dir, dir_path: []const u8) !bool {
+        var dir = try parent.openDir(io, dir_path, .{});
+        defer dir.close(io);
+        const pinned = (try dir.stat(io)).inode;
+
+        var before: [members_max]FileIdentity = undefined;
+        for (self.members, before[0..self.members.len]) |member, *identity| {
+            identity.* = .of(dir.statFile(io, member.name, .{}) catch |err| {
+                self.failed = member.name;
+                return err;
+            });
+        }
+        for (self.members, before[0..self.members.len], 0..) |*member, identity, index| {
+            member.bytes = readProvisionedFile(io, dir, member.name, member.kind, member.out, identity) catch |err| switch (err) {
+                error.MemberChanged, error.FileNotFound => return false,
+                else => {
+                    self.failed = member.name;
+                    return err;
+                },
+            };
+            if (self.after_member_read) |hook| hook(self.context, self.attempts, index);
+        }
+        for (self.members, before[0..self.members.len]) |member, identity| {
+            const after = dir.statFile(io, member.name, .{}) catch return false;
+            if (!identity.eql(.of(after))) return false;
+        }
+        const current = parent.statFile(io, dir_path, .{}) catch return false;
+        return current.inode == pinned;
+    }
+};
 
 /// Loads `fullchain.pem` and `privkey.pem` from the active generation directory
 /// (falling back to legacy root files only when no generation pointer exists)
@@ -985,4 +1111,221 @@ test "concurrent saveCertPairAtomic calls never leave current dangling or serve 
     var final_k: [64]u8 = undefined;
     const loaded_final = try loadCertPair(io, tmp.dir, &final_c, &final_k);
     try std.testing.expectEqualStrings(final_c[5..loaded_final.cert_len], final_k[4..loaded_final.key_len]);
+}
+
+/// Test operator that publishes complete generations of a provisioned set and
+/// swaps them in while `ProvisionedSet.read` is partway through a read.
+const SetPublisher = struct {
+    io: Io,
+    dir: Dir,
+    style: Style,
+    /// Publishes after this member is read, in attempts up to `swap_attempts`.
+    member: usize,
+    swap_attempts: u8,
+    next: u8 = 'b',
+    failed: bool = false,
+
+    const Style = enum {
+        /// The configured path is a symbolic link to a generation directory.
+        directory_link,
+        /// Members are links through a `..data` link, as on Kubernetes volumes.
+        data_link,
+        /// One member is replaced by rename inside the configured directory.
+        replace_member,
+    };
+    const names = [_][:0]const u8{ "ca.pem", "server.crt", "server.key" };
+
+    fn writeGeneration(io: Io, parent: Dir, name: []const u8, generation: u8) !void {
+        var dir = try parent.createDirPathOpen(io, name, .{});
+        defer dir.close(io);
+        for (names) |member| {
+            var buf: [32]u8 = undefined;
+            const content = try std.fmt.bufPrint(&buf, "{s}-{c}", .{ member, generation });
+            if (std.mem.eql(u8, member, "server.key")) {
+                try writeKeyFileAtomic(io, dir, member, content);
+            } else {
+                try writeFileAtomic(io, dir, member, content);
+                var file = try dir.openFile(io, member, .{});
+                defer file.close(io);
+                try file.setPermissions(io, .fromMode(0o644));
+            }
+        }
+    }
+
+    fn swapLink(io: Io, dir: Dir, target: []const u8, link: []const u8) !void {
+        try dir.symLink(io, target, "link.tmp", .{ .is_directory = true });
+        try dir.rename("link.tmp", dir, link, io);
+    }
+
+    fn publish(self: *SetPublisher) !void {
+        defer self.next += 1;
+        var buf: [16]u8 = undefined;
+        switch (self.style) {
+            .directory_link => {
+                const name = try std.fmt.bufPrint(&buf, "gen-{c}", .{self.next});
+                try writeGeneration(self.io, self.dir, name, self.next);
+                try swapLink(self.io, self.dir, name, "live");
+            },
+            .data_link => {
+                var set = try self.dir.openDir(self.io, "live", .{});
+                defer set.close(self.io);
+                const name = try std.fmt.bufPrint(&buf, "..gen-{c}", .{self.next});
+                try writeGeneration(self.io, set, name, self.next);
+                try swapLink(self.io, set, name, "..data");
+            },
+            .replace_member => {
+                var set = try self.dir.openDir(self.io, "live", .{});
+                defer set.close(self.io);
+                const content = try std.fmt.bufPrint(&buf, "ca.pem-{c}", .{self.next});
+                try writeFileAtomic(self.io, set, "ca.pem", content);
+                var file = try set.openFile(self.io, "ca.pem", .{});
+                defer file.close(self.io);
+                try file.setPermissions(self.io, .fromMode(0o644));
+            },
+        }
+    }
+
+    fn afterMemberRead(context: ?*anyopaque, attempt: u8, member: usize) void {
+        const self: *SetPublisher = @ptrCast(@alignCast(context.?));
+        if (attempt > self.swap_attempts or member != self.member) return;
+        self.publish() catch {
+            self.failed = true;
+        };
+    }
+
+    fn init(io: Io, dir: Dir, style: Style) !void {
+        switch (style) {
+            .directory_link => {
+                try writeGeneration(io, dir, "gen-a", 'a');
+                try dir.symLink(io, "gen-a", "live", .{ .is_directory = true });
+            },
+            .data_link => {
+                var set = try dir.createDirPathOpen(io, "live", .{});
+                defer set.close(io);
+                try writeGeneration(io, set, "..gen-a", 'a');
+                try set.symLink(io, "..gen-a", "..data", .{ .is_directory = true });
+                for (names) |member| {
+                    var buf: [32]u8 = undefined;
+                    try set.symLink(io, try std.fmt.bufPrint(&buf, "..data/{s}", .{member}), member, .{});
+                }
+            },
+            .replace_member => try writeGeneration(io, dir, "live", 'a'),
+        }
+    }
+};
+
+const TestSet = struct {
+    bufs: [3][64]u8 = undefined,
+    members: [3]ProvisionedMember = undefined,
+
+    fn init(self: *TestSet) ProvisionedSet {
+        for (&self.members, SetPublisher.names, &self.bufs, 0..) |*member, name, *buf, i| {
+            member.* = .{ .name = name, .kind = if (i == 2) .private_key else .certificate, .out = buf };
+        }
+        return .{ .members = &self.members };
+    }
+
+    fn expectGeneration(self: *const TestSet, generation: u8) !void {
+        for (self.members) |member| {
+            try std.testing.expectEqual(generation, member.bytes[member.bytes.len - 1]);
+        }
+    }
+};
+
+test "provisioned sets are read as one snapshot across atomic generation swaps" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    for ([_]SetPublisher.Style{ .directory_link, .data_link }) |style| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try SetPublisher.init(io, tmp.dir, style);
+
+        // Unchanged: one read.
+        var steady: TestSet = .{};
+        var steady_set = steady.init();
+        try steady_set.read(io, tmp.dir, "live");
+        try std.testing.expectEqual(@as(u8, 1), steady_set.attempts);
+        try steady.expectGeneration('a');
+
+        // A swap after the second member was read: without the identity checks
+        // the key would come from generation b and the certificates from a.
+        var publisher: SetPublisher = .{ .io = io, .dir = tmp.dir, .style = style, .member = 1, .swap_attempts = 1 };
+        var swapped: TestSet = .{};
+        var swapped_set = swapped.init();
+        swapped_set.after_member_read = SetPublisher.afterMemberRead;
+        swapped_set.context = &publisher;
+        try swapped_set.read(io, tmp.dir, "live");
+        try std.testing.expect(!publisher.failed);
+        try std.testing.expectEqual(@as(u8, 2), swapped_set.attempts);
+        try swapped.expectGeneration('b');
+
+        // A set that never settles is refused after a bounded number of reads.
+        var churn: SetPublisher = .{ .io = io, .dir = tmp.dir, .style = style, .member = 0, .swap_attempts = ProvisionedSet.attempts_max, .next = 'c' };
+        var churned: TestSet = .{};
+        var churned_set = churned.init();
+        churned_set.after_member_read = SetPublisher.afterMemberRead;
+        churned_set.context = &churn;
+        try std.testing.expectError(error.ProvisionedSetChanged, churned_set.read(io, tmp.dir, "live"));
+        try std.testing.expect(!churn.failed);
+        try std.testing.expectEqual(ProvisionedSet.attempts_max, churned_set.attempts);
+        try std.testing.expectEqual(@as(usize, 0), churned.members[0].bytes.len);
+    }
+}
+
+test "a member replaced during a provisioned read is read again" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try SetPublisher.init(io, tmp.dir, .replace_member);
+    var publisher: SetPublisher = .{ .io = io, .dir = tmp.dir, .style = .replace_member, .member = 2, .swap_attempts = 1 };
+    var set: TestSet = .{};
+    var reader = set.init();
+    reader.after_member_read = SetPublisher.afterMemberRead;
+    reader.context = &publisher;
+    try reader.read(io, tmp.dir, "live");
+    try std.testing.expect(!publisher.failed);
+    try std.testing.expectEqual(@as(u8, 2), reader.attempts);
+    try std.testing.expectEqualStrings("ca.pem-b", set.members[0].bytes);
+    try std.testing.expectEqualStrings("server.crt-a", set.members[1].bytes);
+}
+
+test "provisioned certificates may not be writable by group or other users" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try SetPublisher.init(io, tmp.dir, .replace_member);
+    var live = try tmp.dir.openDir(io, "live", .{});
+    defer live.close(io);
+
+    const Case = struct { name: [:0]const u8, mode: std.posix.mode_t, expected: ?anyerror };
+    const cases = [_]Case{
+        .{ .name = "ca.pem", .mode = 0o664, .expected = error.UnsafeCertificatePermissions },
+        .{ .name = "ca.pem", .mode = 0o646, .expected = error.UnsafeCertificatePermissions },
+        .{ .name = "ca.pem", .mode = 0o444, .expected = null },
+        .{ .name = "server.crt", .mode = 0o620, .expected = error.UnsafeCertificatePermissions },
+        .{ .name = "server.crt", .mode = 0o600, .expected = null },
+        .{ .name = "server.key", .mode = 0o644, .expected = error.UnsafePrivateKeyPermissions },
+        .{ .name = "server.key", .mode = 0o640, .expected = null },
+    };
+    for (cases) |case| {
+        var file = try live.openFile(io, case.name, .{});
+        defer file.close(io);
+        try file.setPermissions(io, .fromMode(case.mode));
+        var set: TestSet = .{};
+        var reader = set.init();
+        if (case.expected) |expected| {
+            try std.testing.expectError(expected, reader.read(io, tmp.dir, "live"));
+            try std.testing.expectEqualStrings(case.name, reader.failed.?);
+            try file.setPermissions(io, .fromMode(if (std.mem.eql(u8, case.name, "server.key")) 0o600 else 0o644));
+        } else {
+            try reader.read(io, tmp.dir, "live");
+        }
+    }
+    try live.deleteFile(io, "server.crt");
+    var set: TestSet = .{};
+    var reader = set.init();
+    try std.testing.expectError(error.FileNotFound, reader.read(io, tmp.dir, "live"));
+    try std.testing.expectEqualStrings("server.crt", reader.failed.?);
 }
