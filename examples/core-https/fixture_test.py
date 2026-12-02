@@ -267,6 +267,15 @@ def main():
                            f"ok sni={HOST} host={origin} target=/hello?from=core-https".encode())
             print("accepted: configured CA + URL DNS name over loopback dial override:", out.decode().splitlines()[1])
 
+            # An absolute DNS name retains its final dot for HTTP and lookup.
+            # TLS SNI and certificate DNS names omit that root dot.
+            dotted = HOST + "."
+            code, out, err, conn = fetch("/absolute", host=dotted)
+            assert code == 0 and out.startswith(b"HTTP 200\n"), (code, err, conn)
+            assert conn["sni"] == HOST and conn["handshake_error"] is None, conn
+            assert conn["request"] == ("GET /absolute HTTP/1.1",
+                                       {"host": f"{dotted}:{fixture.port}", "connection": "close"}), conn
+
             for url_target, wire_target in [
                 ("?x=1", "/?x=1"),
                 ("#only-fragment", "/"),

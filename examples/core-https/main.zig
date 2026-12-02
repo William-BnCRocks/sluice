@@ -43,6 +43,11 @@ pub const Target = struct {
     path: []const u8,
 };
 
+// RFC 6066 uses DNS presentation form without the final root dot for SNI.
+fn tlsDnsName(host: []const u8) []const u8 {
+    return std.mem.cutSuffix(u8, host, ".") orelse host;
+}
+
 /// Parses an `https://` URL into slices of `url` (or of `path_buf` when an
 /// empty path needs a leading `/`). Percent-encoding is preserved as written.
 pub fn parseHttpsUrl(url: []const u8, path_buf: []u8) error{ InvalidUrl, UnsupportedScheme, UrlTooLong }!Target {
@@ -54,7 +59,9 @@ pub fn parseHttpsUrl(url: []const u8, path_buf: []u8) error{ InvalidUrl, Unsuppo
     };
     // Certificates are checked against a DNS name, so IP literals are refused.
     net.HostName.validate(host) catch return error.InvalidUrl;
-    if (net.IpAddress.parse(host, 0)) |_| return error.InvalidUrl else |_| {}
+    const tls_name = tlsDnsName(host);
+    if (tls_name.len == 0) return error.InvalidUrl;
+    if (net.IpAddress.parse(tls_name, 0)) |_| return error.InvalidUrl else |_| {}
 
     // `std.Uri.parse` has validated the URL; slice the raw text after the
     // authority so the target keeps its original encoding.
@@ -148,7 +155,7 @@ pub const Connection = struct {
         try io.randomSecure(&entropy);
         defer std.crypto.secureZero(u8, &entropy);
         self.tls_client = TlsClient.init(&self.stream_reader.interface, &self.stream_writer.interface, .{
-            .host = .{ .explicit = target.host },
+            .host = .{ .explicit = tlsDnsName(target.host) },
             .ca = .{ .bundle = .{
                 .gpa = roots.allocator,
                 .io = io,
@@ -331,6 +338,14 @@ test "parseHttpsUrl keeps the URL host and origin-form target" {
     try std.testing.expectError(error.InvalidUrl, parseHttpsUrl("https://[::1]/", &buf));
     var tiny: [2]u8 = undefined;
     try std.testing.expectError(error.UrlTooLong, parseHttpsUrl("https://service.example.test?x=1", &tiny));
+}
+
+test "absolute DNS names preserve their authority and exclude IP literals" {
+    var buf: [128]u8 = undefined;
+    const target = try parseHttpsUrl("https://service.example.test./", &buf);
+    try std.testing.expectEqualStrings("service.example.test.", target.host);
+    try std.testing.expectEqualStrings("service.example.test", tlsDnsName(target.host));
+    try std.testing.expectError(error.InvalidUrl, parseHttpsUrl("https://127.0.0.1./", &buf));
 }
 
 test "parseDialOverride needs an IP literal with a port" {
