@@ -184,6 +184,16 @@ fn unlockState() void {
     global_state_lock.store(0, .release);
 }
 
+/// Claims a queued reload and its request count together. A renewal enqueued
+/// during installation stays pending for the next pass of the server loop.
+fn takeRequestedRotation() ?u64 {
+    if (!global_ephemeral_rotate_pending.load(.acquire)) return null;
+    lockState();
+    defer unlockState();
+    if (!global_ephemeral_rotate_pending.swap(false, .acq_rel)) return null;
+    return if (global_provisioned) |state| state.rotations_requested else 0;
+}
+
 fn checkRateLimit(io: std.Io) bool {
     lockState();
     defer unlockState();
@@ -1411,6 +1421,13 @@ test "provisioned renewals are queued and report the installed identity" {
     try std.testing.expectEqualStrings("{\"source\":\"provisioned\",\"rotations_requested\":1,\"rotations_completed\":0," ++ installed, status.body.slice);
     try std.testing.expectEqual(demo_generation, global_acme_generation);
     try std.testing.expectEqual(demo_state, global_acme_client.state);
+
+    const renew = "POST /admin/acme/renew HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+    _ = app.dispatchRawWithContext(renew, null, 0, null, &buf);
+    try std.testing.expectEqual(@as(?u64, 2), takeRequestedRotation());
+    try std.testing.expectEqual(@as(?u64, null), takeRequestedRotation());
+    _ = app.dispatchRawWithContext(renew, null, 0, null, &buf);
+    try std.testing.expectEqual(@as(?u64, 3), takeRequestedRotation());
 }
 
 test "option values never consume the identity-source option" {
@@ -2433,13 +2450,10 @@ pub fn main(init: std.process.Init) !void {
                 } else |_| {}
             } else |_| {}
         }
-        if (global_ephemeral_rotate_pending.swap(false, .acq_rel)) {
+        if (takeRequestedRotation()) |requested| {
             if (mtls_provisioned_dir) |pdir| {
                 // Each rotation reads a fresh checked snapshot; a refused one keeps the
                 // current certificate. Requests that arrive during the reload queue another.
-                lockState();
-                const requested = global_provisioned.?.rotations_requested;
-                unlockState();
                 const installed = rotateProvisionedIdentity(io, pump, h3_reload, pdir);
                 lockState();
                 const state = &global_provisioned.?;

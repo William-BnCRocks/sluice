@@ -172,14 +172,10 @@ pub fn computeSubjectSha256(ca_cert_raw: *anyopaque) error{ CryptoDisabled, Issu
 pub fn computeCertSha256(cert_raw: *anyopaque) ![32]u8 {
     if (!build_options.enable_tls) return error.CryptoDisabled;
     const cert: *c.X509 = @ptrCast(@alignCast(cert_raw));
-    var der_buf: [8192]u8 = undefined;
-    const len_i = c.i2d_X509(cert, null);
-    if (len_i <= 0 or @as(usize, @intCast(len_i)) > der_buf.len) return error.CertEncodeFailed;
-    var ptr: [*c]u8 = &der_buf;
-    const written = c.i2d_X509(cert, &ptr);
-    if (written != len_i) return error.CertEncodeFailed;
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(der_buf[0..@intCast(len_i)], &digest, .{});
+    var digest_len: c_uint = 0;
+    if (c.X509_digest(cert, c.EVP_sha256(), &digest, &digest_len) != 1 or digest_len != digest.len)
+        return error.CertEncodeFailed;
     return digest;
 }
 
@@ -619,6 +615,24 @@ fn pumpBio(src_net: *c.BIO, dst_net: *c.BIO) void {
         const w = c.BIO_write(dst_net, &buf, n);
         assert(w == n);
     }
+}
+
+test "fingerprint covers a large leaf inside the provisioned PEM limit" {
+    if (!build_options.enable_tls) return;
+    const san = "DNS:host-with-a-long-name.fixture.example.test," ** 210 ++ "DNS:localhost";
+    var leaf = try issueLeaf(null, "localhost", san, .server_auth, 1, 3600);
+    defer leaf.deinit();
+
+    var der: [16 * 1024]u8 = undefined;
+    const size = c.i2d_X509(leaf.cert, null);
+    try std.testing.expect(size > 8192 and size <= der.len);
+    var dest: [*c]u8 = &der;
+    try std.testing.expectEqual(size, c.i2d_X509(leaf.cert, &dest));
+    var pem: [16 * 1024]u8 = undefined;
+    _ = try exportCertPem(leaf.cert, &pem);
+    var expected: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(der[0..@intCast(size)], &expected, .{});
+    try std.testing.expectEqual(expected, try computeCertSha256(leaf.cert));
 }
 
 test "X.509 PEM export and import round-trip and 16-byte serial folding" {
