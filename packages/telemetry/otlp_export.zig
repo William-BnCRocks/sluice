@@ -653,7 +653,7 @@ fn exchange(
         if (parsed.head.status.class() != .informational) break parsed;
     };
     const status: u16 = @backingInt(final.head.status);
-    if (status >= 300) {
+    if (final.head.status.class() != .success) {
         var retry_after_ms: u64 = 0;
         var it = final.head.iterateHeaders();
         while (it.next()) |header| {
@@ -700,19 +700,44 @@ fn parseHead(raw: []const u8, copy: []u8) error{HttpHeadersInvalid}!ParsedHead {
     const bytes = copy[0..raw.len];
     @memcpy(bytes, raw);
     var encoded = false;
-    var line_start = (std.mem.indexOf(u8, bytes, "\r\n") orelse return error.HttpHeadersInvalid) + 2;
+    const status_end = std.mem.indexOf(u8, bytes, "\r\n") orelse return error.HttpHeadersInvalid;
+    if (status_end < 12 or bytes[9] < '1' or bytes[9] > '5' or
+        !std.ascii.isDigit(bytes[10]) or !std.ascii.isDigit(bytes[11]) or
+        (status_end > 12 and bytes[12] != ' ')) return error.HttpHeadersInvalid;
+    var line_start = status_end + 2;
     while (std.mem.indexOfPos(u8, bytes, line_start, "\r\n")) |line_end| : (line_start = line_end + 2) {
         const line = bytes[line_start..line_end];
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const name = line[0..colon];
-        if (!std.ascii.eqlIgnoreCase(name, "content-encoding")) continue;
-        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (value.len != 0 and !std.ascii.eqlIgnoreCase(value, "identity")) encoded = true;
-        // Same length, so the rest of the head is unchanged.
-        @memcpy(name, "x-content-coding");
+        const value = line[colon + 1 ..];
+        if (std.ascii.eqlIgnoreCase(name, "content-encoding")) {
+            const coding = std.mem.trim(u8, value, " \t");
+            if (coding.len != 0 and !std.ascii.eqlIgnoreCase(coding, "identity")) encoded = true;
+            @memcpy(name, "x-content-coding");
+        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            if (try normalizeChunkedCodings(value)) encoded = true;
+        }
     }
     const head = HttpClient.Response.Head.parse(bytes) catch return error.HttpHeadersInvalid;
     return .{ .head = head, .encoded = encoded or head.content_encoding != .identity };
+}
+
+// Preserve the final chunk framing so the reader can verify completeness.
+fn normalizeChunkedCodings(value: []u8) error{HttpHeadersInvalid}!bool {
+    const comma = std.mem.lastIndexOfScalar(u8, value, ',') orelse return false;
+    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, value[comma + 1 ..], " \t"), "chunked")) return false;
+    var encoded = false;
+    var tokens = std.mem.splitScalar(u8, value[0..comma], ',');
+    while (tokens.next()) |raw| {
+        const token = std.mem.trim(u8, raw, " \t");
+        if (token.len == 0 or std.ascii.eqlIgnoreCase(token, "chunked")) return error.HttpHeadersInvalid;
+        for (token) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", ch) == null) return error.HttpHeadersInvalid;
+        }
+        if (!std.ascii.eqlIgnoreCase(token, "identity")) encoded = true;
+    }
+    @memset(value[0 .. comma + 1], ' ');
+    return encoded;
 }
 
 /// Connects to the attempt's addresses in turn from `dial.next`. Each address
@@ -935,6 +960,22 @@ test "failure statuses follow the OTLP retry table and delay-seconds Retry-After
     try std.testing.expectEqual(@as(?u64, null), parseRetryAfterMs(""));
 }
 
+test "collector response status and chunk framing are validated before classification" {
+    var scratch: [256]u8 = undefined;
+    var input: [256]u8 = undefined;
+    for ([_][]const u8{ "000", "099", "20a", "00/", "600", "20", "200oops" }) |status| {
+        const line = try std.fmt.bufPrint(&input, "HTTP/1.1 {s} reason\r\n\r\n", .{status});
+        try std.testing.expectError(error.HttpHeadersInvalid, parseHead(line, &scratch));
+    }
+    for ([_][]const u8{ "br, chunked", "identity, br, chunked" }) |coding| {
+        const raw = try std.fmt.bufPrint(&input, "HTTP/1.1 200 OK\r\nTransfer-Encoding: {s}\r\n\r\n", .{coding});
+        const parsed = try parseHead(raw, &scratch);
+        try std.testing.expect(parsed.encoded);
+        try std.testing.expectEqual(.chunked, parsed.head.transfer_encoding);
+    }
+    try std.testing.expectError(error.HttpHeadersInvalid, parseHead("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", &scratch));
+}
+
 test "export responses report accepted, rejected and warned spans" {
     var scratch: [response_parse_bytes_max]u8 = undefined;
     const ok = [_]struct { []const u8, Reply }{
@@ -993,6 +1034,10 @@ const Collector = struct {
         brotli_success,
         brotli_failure,
         brotli_truncated,
+        transfer_success,
+        transfer_failure,
+        max_body,
+        oversized_body,
         /// Chunked partial success written in pieces.
         partial,
         warning,
@@ -1078,6 +1123,13 @@ const Collector = struct {
             .brotli_success => try out.writeAll("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\x0b\x01\r\n0\r\n\r\n"),
             .brotli_failure => try out.writeAll("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\n\x0b\x01"),
             .brotli_truncated => try out.writeAll("HTTP/1.1 200 OK\r\ncontent-encoding: BR\r\nContent-Length: 9\r\n\r\n\x0b\x01"),
+            .transfer_success => try out.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: br, chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n"),
+            .transfer_failure => try out.writeAll("HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: br, chunked\r\n\r\n0\r\n\r\n"),
+            .max_body, .oversized_body => {
+                const n: usize = response_bytes_max + @as(usize, @intFromBool(mode == .oversized_body));
+                try out.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{{}}", .{n});
+                try out.splatByteAll(' ', n - 2);
+            },
             .ok => try out.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"),
             .partial => for ([_][]const u8{
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -1333,6 +1385,22 @@ test "worker accounts complete, partial, warned and invalid collector replies" {
     try std.testing.expectEqual(s.exported, after.exported);
     try std.testing.expectEqual(s.unconfirmed + 1, after.unconfirmed);
     try expectBalanced(after);
+
+    posts = collector.posts.load(.acquire);
+    collector.mode.store(.transfer_success, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "unconfirmed", after.unconfirmed + 1);
+    collector.mode.store(.transfer_failure, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "dropped_export_failed", after.dropped_export_failed + 1);
+    collector.mode.store(.max_body, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "exported", after.exported + 1);
+    collector.mode.store(.oversized_body, .release);
+    try std.testing.expect(exporter.offer(io, delivery_span));
+    try waitStats(io, exporter, "unconfirmed", after.unconfirmed + 2);
+    try std.testing.expectEqual(posts + 4, collector.posts.load(.acquire));
+    try expectBalanced(exporter.stats());
 
     worker_live = false;
     exporter.shutdown(io, &worker);

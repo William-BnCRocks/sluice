@@ -320,10 +320,18 @@ pub const Resolver = struct {
 /// Ends and reaps the helper whether or not it already exited, and closes its
 /// output pipe. Uncancelable.
 fn terminate(io: std.Io, child: *Child) void {
-    // `Child.kill` sends SIGTERM and then waits for this PID only; SIGKILL
-    // first so the wait cannot depend on the helper's signal handling.
-    if (native_os != .windows) std.posix.kill(child.id.?, .KILL) catch {};
-    child.kill(io);
+    if (native_os == .windows) return child.kill(io);
+    const pid = child.id.?;
+    if (native_os == .linux) {
+        linux_spawn.reap(pid);
+    } else if (comptime native_os.isDarwin()) {
+        // An already-exited child still needs its wait even when kill reports ESRCH.
+        while (std.posix.errno(std.c.kill(pid, .KILL)) == .INTR) {}
+        while (std.posix.errno(std.c.waitpid(pid, null, 0)) == .INTR) {}
+    }
+    child.stdout.?.close(io);
+    child.stdout = null;
+    child.id = null;
 }
 
 fn helperId(child: *const Child) HelperId {
@@ -420,6 +428,10 @@ const linux_spawn = struct {
             .NOSYS, .INVAL, .PERM, .ACCES => {},
             else => return rc,
         }
+        return isolateViaProc();
+    }
+
+    fn isolateViaProc() usize {
         // Older kernels lack close_range(CLOEXEC). Enumerating the actual
         // table also covers inherited descriptors above a lowered RLIMIT_NOFILE.
         const opened = linux.open("/proc/self/fd", .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
@@ -731,6 +743,22 @@ test "a resolver helper does not inherit a server descriptor" {
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(duplicated));
     const sentinel: linux.fd_t = @intCast(duplicated);
     defer linux_spawn.close(sentinel);
+    // Exercise the older-kernel path in a private descriptor table.
+    const fork_result = linux.fork();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(fork_result));
+    if (fork_result == 0) {
+        if (linux_spawn.isolateViaProc() != 0) linux.exit(1);
+        const flags = linux.fcntl(sentinel, linux.F.GETFD, 0);
+        linux.exit(if (flags == linux.FD_CLOEXEC) 0 else 1);
+    }
+    var status: i32 = undefined;
+    while (true) {
+        const rc = linux.wait4(@intCast(fork_result), &status, 0, null);
+        if (linux.errno(rc) == .INTR) continue;
+        try std.testing.expectEqual(fork_result, rc);
+        break;
+    }
+    try std.testing.expectEqual(@as(i32, 0), status);
     var buf: [16]u8 = undefined;
     const arg = try std.fmt.bufPrint(&buf, "{d}", .{sentinel});
     var resolver: Resolver = .{ .command = &.{ resolver_fixture, "closed-fd", arg }, .environ = std.testing.environ };
