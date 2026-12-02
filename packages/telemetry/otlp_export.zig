@@ -494,13 +494,13 @@ fn exchange(
         .http => .plain,
         .https => .tls,
     };
-    if (protocol == .tls and client.now == null) {
+    if (protocol == .tls) {
         if (HttpClient.disable_tls) {
             return error.TlsUnavailable;
         } else {
-            // Loaded once per worker, then reused by every attempt.
+            // Reuse the roots, but verify each new connection against the current time.
             const now = std.Io.Clock.real.now(io);
-            try client.ca_bundle.rescan(client.allocator, io, now);
+            if (client.now == null) try client.ca_bundle.rescan(client.allocator, io, now);
             client.now = now;
         }
     }
