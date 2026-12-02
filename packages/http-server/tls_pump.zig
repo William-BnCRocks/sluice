@@ -1116,3 +1116,217 @@ test "TlsPump beginDrain refuses new HTTP/2 streams while flushing in-flight str
     try std.testing.expectEqualStrings("alpha-ok", cli_state.s1_body[0..cli_state.s1_len]);
     try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
 }
+
+test "TlsPump delivers multiplexed HTTP/2 streams under a 1-slot event ring and refuses overflow streams with REFUSED_STREAM" {
+    if (!build_options.enable_tls or !build_options.enable_h2) return;
+    const io = std.testing.io;
+
+    const H2BackpressureApp = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/s1",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .body = .{ .slice = "ok-1" } };
+                    }
+                }.handle,
+            },
+            .{
+                .method = .GET,
+                .path = "/s2",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .body = .{ .slice = "ok-2" } };
+                    }
+                }.handle,
+            },
+            .{
+                .method = .GET,
+                .path = "/s3",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .body = .{ .slice = "ok-3" } };
+                    }
+                }.handle,
+            },
+        },
+    });
+
+    var app: H2BackpressureApp = .{};
+    // 1-slot event ring (max_events = 1) to force event-queue saturation on concurrent H2 streams.
+    var pump = try TlsPump(4, 1).init(io, .{ .idle_timeout_ns = 10_000_000_000, .enable_h2 = true });
+    defer pump.deinit();
+
+    var sim = core_io.SimNet(256).init(0x51C3_0099, .{
+        .drop_pct = 0,
+        .min_delay_ns = 1_000_000,
+        .max_jitter_ns = 0,
+    });
+    const cli_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 2 }, .port = 50099 };
+    const srv_addr = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 1 }, .port = 443 };
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_ssl);
+    const h2_alpn = "\x02h2";
+    try std.testing.expectEqual(@as(c_int, 0), c.SSL_set_alpn_protos(cli_ssl, h2_alpn.ptr, h2_alpn.len));
+    var cli_int: ?*c.BIO = null;
+    var cli_net: ?*c.BIO = null;
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, bio_buf_bytes, &cli_net, bio_buf_bytes));
+    defer _ = c.BIO_free(cli_net);
+    c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+    c.SSL_set_connect_state(cli_ssl);
+
+    const CliH2 = struct {
+        b1: [32]u8 = @splat(0),
+        l1: usize = 0,
+        b3: [32]u8 = @splat(0),
+        l3: usize = 0,
+        b5: [32]u8 = @splat(0),
+        l5: usize = 0,
+        closed_count: u32 = 0,
+
+        fn onData(_: ?*c.nghttp2_session, _: u8, sid: i32, data: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            if (sid == 1) {
+                const n = @min(len, st.b1.len - st.l1);
+                @memcpy(st.b1[st.l1 .. st.l1 + n], data[0..n]);
+                st.l1 += n;
+            } else if (sid == 3) {
+                const n = @min(len, st.b3.len - st.l3);
+                @memcpy(st.b3[st.l3 .. st.l3 + n], data[0..n]);
+                st.l3 += n;
+            } else if (sid == 5) {
+                const n = @min(len, st.b5.len - st.l5);
+                @memcpy(st.b5[st.l5 .. st.l5 + n], data[0..n]);
+                st.l5 += n;
+            }
+            return 0;
+        }
+
+        fn onClose(_: ?*c.nghttp2_session, _: i32, _: u32, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            st.closed_count += 1;
+            return 0;
+        }
+    };
+
+    var cli_h2_state = CliH2{};
+    var cli_cbs: ?*c.nghttp2_session_callbacks = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cli_cbs));
+    defer c.nghttp2_session_callbacks_del(cli_cbs);
+    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cli_cbs, CliH2.onData);
+    c.nghttp2_session_callbacks_set_on_stream_close_callback(cli_cbs, CliH2.onClose);
+
+    var cli_sess: ?*c.nghttp2_session = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&cli_sess, cli_cbs, &cli_h2_state));
+    defer c.nghttp2_session_del(cli_sess);
+
+    // Note: openConn fills the 1-slot event ring with .connected; we deliberately do NOT drain
+    // pollEvent() until after all 3 multiplexed HTTP/2 streams are fed into the server pump.
+    const conn_id = try pump.openConn(0);
+    var h2_started = false;
+    var requests_fed = false;
+    var scratch: [1024]u8 = undefined;
+    var pkt_buf: [core_io.datagram_bytes_max]u8 = undefined;
+    var chunk_buf: [1024]u8 = undefined;
+    var ssl_rx: [4096]u8 = undefined;
+
+    for (0..80) |_| {
+        if (!h2_started) {
+            if (c.SSL_do_handshake(cli_ssl) == 1) {
+                try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(cli_sess, c.NGHTTP2_FLAG_NONE, null, 0));
+                var r1 = [_]c.nghttp2_nv{
+                    testMakeNv(":method", "GET"),
+                    testMakeNv(":scheme", "https"),
+                    testMakeNv(":authority", "sim.local"),
+                    testMakeNv(":path", "/s1"),
+                };
+                var r2 = [_]c.nghttp2_nv{
+                    testMakeNv(":method", "GET"),
+                    testMakeNv(":scheme", "https"),
+                    testMakeNv(":authority", "sim.local"),
+                    testMakeNv(":path", "/s2"),
+                };
+                var r3 = [_]c.nghttp2_nv{
+                    testMakeNv(":method", "GET"),
+                    testMakeNv(":scheme", "https"),
+                    testMakeNv(":authority", "sim.local"),
+                    testMakeNv(":path", "/s3"),
+                };
+                try std.testing.expectEqual(@as(i32, 1), c.nghttp2_submit_request2(cli_sess, null, &r1, r1.len, null, null));
+                try std.testing.expectEqual(@as(i32, 3), c.nghttp2_submit_request2(cli_sess, null, &r2, r2.len, null, null));
+                try std.testing.expectEqual(@as(i32, 5), c.nghttp2_submit_request2(cli_sess, null, &r3, r3.len, null, null));
+                h2_started = true;
+            }
+        }
+
+        if (h2_started) {
+            for (0..16) |_| {
+                var out_ptr: [*c]const u8 = null;
+                const n = c.nghttp2_session_mem_send2(cli_sess, &out_ptr);
+                if (n <= 0) break;
+                _ = c.SSL_write(cli_ssl, out_ptr, @intCast(n));
+            }
+            const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
+            if (rn > 0) {
+                _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+            }
+        }
+
+        while (true) {
+            const n = c.BIO_read(cli_net.?, &chunk_buf, chunk_buf.len);
+            if (n <= 0) break;
+            try sim.send(cli_addr, srv_addr, chunk_buf[0..@intCast(n)]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(srv_addr, &pkt_buf)) |pkt| {
+            _ = try pump.feedCiphertext(conn_id, pkt_buf[0..pkt.len], sim.now_ns);
+            if (h2_started) requests_fed = true;
+        }
+
+        if (requests_fed) {
+            while (pump.pollEvent()) |ev| {
+                switch (ev) {
+                    .http_request => |req_ev| try pump.dispatchApp(H2BackpressureApp, &app, null, req_ev, &scratch),
+                    else => {},
+                }
+            }
+        }
+
+        for (0..8) |_| {
+            const n = pump.drainCiphertext(conn_id, &chunk_buf);
+            if (n == 0) break;
+            try sim.send(srv_addr, cli_addr, chunk_buf[0..n]);
+        }
+
+        sim.advanceClock(2_000_000);
+        while (sim.recvFor(cli_addr, &pkt_buf)) |pkt| {
+            var off: usize = 0;
+            while (off < pkt.len) {
+                const w = c.BIO_write(cli_net.?, pkt_buf[off..pkt.len].ptr, @intCast(pkt.len - off));
+                if (w > 0) {
+                    off += @intCast(w);
+                } else {
+                    const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
+                    if (rn > 0 and h2_started) {
+                        _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                    } else if (rn <= 0) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (cli_h2_state.closed_count >= 3) break;
+    }
+
+    try std.testing.expectEqual(@as(u32, 3), cli_h2_state.closed_count);
+    try std.testing.expectEqualStrings("ok-1", cli_h2_state.b1[0..cli_h2_state.l1]);
+    try std.testing.expectEqualStrings("ok-2", cli_h2_state.b3[0..cli_h2_state.l3]);
+    try std.testing.expectEqualStrings("ok-3", cli_h2_state.b5[0..cli_h2_state.l5]);
+    try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
+}

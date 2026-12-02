@@ -10,6 +10,7 @@ pub const payload_bytes_max: u32 = 1024;
 pub const header_bytes_max: usize = header_fixed_bytes + payload_bytes_max;
 pub const inet4_header_bytes: usize = 28;
 pub const inet6_header_bytes: usize = 52;
+pub const unix_payload_bytes: usize = 216;
 
 pub const Command = enum(u4) {
     local = 0x0,
@@ -184,7 +185,8 @@ pub fn parse(raw: []const u8) ParseError!ProxyHeader {
                 .consumed_bytes = total_bytes,
             };
         },
-        .unix, .unspec => {
+        .unix => {
+            if (payload.len < unix_payload_bytes) return error.TruncatedAddress;
             return .{
                 .command = command,
                 .transport = transport,
@@ -192,6 +194,7 @@ pub fn parse(raw: []const u8) ParseError!ProxyHeader {
                 .consumed_bytes = total_bytes,
             };
         },
+        .unspec => unreachable,
     }
 }
 
@@ -248,6 +251,23 @@ test "PROXY v2 encodes and parses IPv4, IPv6, and LOCAL headers and rejects inva
     var huge = buf4;
     std.mem.writeInt(u16, huge[14..16], 2048, .big);
     try std.testing.expectError(error.PayloadTooLarge, parse(&huge));
+
+    // AF_UNIX PROXY frames require at least 216 payload bytes (two 108-byte sun_path fields).
+    var short_unix: [header_fixed_bytes + 10]u8 = @splat(0);
+    @memcpy(short_unix[0..12], &signature);
+    short_unix[12] = 0x21; // v2, PROXY
+    short_unix[13] = 0x31; // AF_UNIX, STREAM
+    std.mem.writeInt(u16, short_unix[14..16], 10, .big);
+    try std.testing.expectError(error.TruncatedAddress, parse(&short_unix));
+
+    var valid_unix: [header_fixed_bytes + unix_payload_bytes]u8 = @splat(0);
+    @memcpy(valid_unix[0..12], &signature);
+    valid_unix[12] = 0x21; // v2, PROXY
+    valid_unix[13] = 0x31; // AF_UNIX, STREAM
+    std.mem.writeInt(u16, valid_unix[14..16], @intCast(unix_payload_bytes), .big);
+    const hdr_unix = try parse(&valid_unix);
+    try std.testing.expectEqual(Command.proxy, hdr_unix.command);
+    try std.testing.expectEqual(@as(u32, header_fixed_bytes + unix_payload_bytes), hdr_unix.consumed_bytes);
 }
 
 test "fuzz PROXY v2 parser never crashes" {
