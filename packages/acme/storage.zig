@@ -649,6 +649,15 @@ fn readProvisionedFile(io: Io, dir: Dir, filename: [:0]const u8, kind: Provision
     if (expected) |identity| {
         if (!identity.eql(.of(st))) return error.MemberChanged;
     }
+    try checkProvisionedPermissions(st, kind);
+    const bytes = out[0..try readOpenFileAll(io, file, out)];
+    if (expected) |identity| {
+        if (!identity.eql(.of(try file.stat(io)))) return error.MemberChanged;
+    }
+    return bytes;
+}
+
+fn checkProvisionedPermissions(st: Io.File.Stat, kind: ProvisionedPem) !void {
     switch (kind) {
         .certificate => {
             if (st.kind != .file) return error.InvalidCertFile;
@@ -659,11 +668,6 @@ fn readProvisionedFile(io: Io, dir: Dir, filename: [:0]const u8, kind: Provision
             try checkPrivateKeyPermissions(st);
         },
     }
-    const bytes = out[0..try readOpenFileAll(io, file, out)];
-    if (expected) |identity| {
-        if (!identity.eql(.of(try file.stat(io)))) return error.MemberChanged;
-    }
-    return bytes;
 }
 
 /// One file of an operator-provisioned set, read into a caller-owned buffer.
@@ -677,12 +681,12 @@ pub const ProvisionedMember = struct {
 
 /// Reads every member of an operator-provisioned directory as one coherent
 /// snapshot without creating or modifying anything. The directory named by
-/// `dir_path` is opened once, following symbolic links, and every member is
+/// `dir_path` is pinned, following symbolic links, and every member is
 /// read through that handle. Each member is resolved by name before and after
 /// the whole set is read; together with the opened file, its inode, size and
-/// change times must match, and `dir_path` must still name the directory that
-/// was opened. A set that changed while it was read is read again, at most
-/// `attempts_max` times, and then refused with `error.ProvisionedSetChanged`.
+/// change times must match. A second lookup through the configured directory
+/// checks each member's contents and permissions across filesystem boundaries.
+/// A changed set is read again, at most `attempts_max` times, and then refused with `error.ProvisionedSetChanged`.
 ///
 /// This detects an atomic swap of `dir_path` itself (a renamed directory or a
 /// replaced symbolic link), a swap of a symbolic link that members resolve
@@ -721,7 +725,7 @@ pub const ProvisionedSet = struct {
     fn readOnce(self: *ProvisionedSet, io: Io, parent: Dir, dir_path: []const u8) !bool {
         var dir = try parent.openDir(io, dir_path, .{});
         defer dir.close(io);
-        const pinned = (try dir.stat(io)).inode;
+        const pinned = FileIdentity.of(try dir.stat(io));
 
         var before: [members_max]FileIdentity = undefined;
         for (self.members, before[0..self.members.len]) |member, *identity| {
@@ -740,14 +744,39 @@ pub const ProvisionedSet = struct {
             };
             if (self.after_member_read) |hook| hook(self.context, self.attempts, index);
         }
+        var current = parent.openDir(io, dir_path, .{}) catch return false;
+        defer current.close(io);
+        if (!pinned.eql(.of(try current.stat(io)))) return false;
         for (self.members, before[0..self.members.len]) |member, identity| {
-            const after = dir.statFile(io, member.name, .{}) catch return false;
+            var file = openPemFile(io, current, member.name) catch return false;
+            defer file.close(io);
+            const st = try file.stat(io);
+            if (!identity.eql(.of(st)) or st.size != member.bytes.len) return false;
+            try checkProvisionedPermissions(st, member.kind);
+            if (!try fileMatches(io, file, member.bytes)) return false;
+        }
+        for (self.members, before[0..self.members.len]) |member, identity| {
+            const after = current.statFile(io, member.name, .{}) catch return false;
             if (!identity.eql(.of(after))) return false;
         }
-        const current = parent.statFile(io, dir_path, .{}) catch return false;
-        return current.inode == pinned;
+        return pinned.eql(.of(parent.statFile(io, dir_path, .{}) catch return false));
     }
 };
+
+/// Inode numbers are local to a filesystem. Compare the reopened file's
+/// contents as well, using bounded scratch even for a large certificate chain.
+fn fileMatches(io: Io, file: Io.File, expected: []const u8) !bool {
+    var scratch: [2048]u8 = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    var offset: usize = 0;
+    while (offset < expected.len) {
+        const part = scratch[0..@min(scratch.len, expected.len - offset)];
+        if (try file.readPositionalAll(io, part, offset) != part.len) return false;
+        if (!std.mem.eql(u8, part, expected[offset..][0..part.len])) return false;
+        offset += part.len;
+    }
+    return true;
+}
 
 /// Loads `fullchain.pem` and `privkey.pem` from the active generation directory
 /// (falling back to legacy root files only when no generation pointer exists)

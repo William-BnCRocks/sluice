@@ -456,8 +456,15 @@ fn pemReadReachedEnd() bool {
     return (err >> 24) == c.ERR_LIB_PEM and (err & 0xfff) == c.PEM_R_NO_START_LINE;
 }
 
-/// Parses a PEM certificate + PEM private key pair into a `KeyCertPair`. The
-/// key must be one unencrypted block as accepted by `initMtlsServerIdentity`.
+// The existing PEM APIs accept additional input such as OpenSSL EC parameters
+// or bag attributes surrounding the first key. Password input is disabled.
+fn readPrivateKey(pem: []const u8) error{ KeyLoadFailed, PemTooLarge, BioInitFailed }!*c.EVP_PKEY {
+    const bio = try memBio(pem);
+    defer _ = c.BIO_free(bio);
+    return c.PEM_read_bio_PrivateKey(bio, null, refusePemPassword, null) orelse error.KeyLoadFailed;
+}
+
+/// Parses a PEM certificate and an unencrypted PEM private key into a pair.
 pub fn importPem(cert_pem: []const u8, key_pem: []const u8) !KeyCertPair {
     if (!build_options.enable_tls) return error.CryptoDisabled;
     c.ERR_clear_error();
@@ -467,7 +474,7 @@ pub fn importPem(cert_pem: []const u8, key_pem: []const u8) !KeyCertPair {
     const cert = c.PEM_read_bio_X509(cbio, null, refusePemPassword, null) orelse return error.PemDecodeFailed;
     errdefer c.X509_free(cert);
 
-    const pkey = decodePrivateKey(key_pem) catch |err| switch (err) {
+    const pkey = readPrivateKey(key_pem) catch |err| switch (err) {
         error.KeyLoadFailed => return error.PemDecodeFailed,
         else => |e| return e,
     };
@@ -530,7 +537,7 @@ pub fn loadPemFilesIntoSslCtx(
         var buf: [16384]u8 = @splat(0);
         defer std.crypto.secureZero(u8, &buf);
         const pem = try cwd.readFile(io, path, &buf);
-        const pkey = try decodePrivateKey(pem);
+        const pkey = try readPrivateKey(pem);
         defer c.EVP_PKEY_free(pkey);
         if (c.SSL_CTX_use_PrivateKey(ssl_ctx, pkey) != 1) return error.KeyLoadFailed;
     }
@@ -572,6 +579,8 @@ pub const MtlsServerIdentity = struct {
 /// retained.
 pub fn initMtlsServerIdentity(ca_pem: []const u8, chain_pem: []const u8, key_pem: []const u8, now_epoch: i64) !MtlsServerIdentity {
     if (!build_options.enable_tls) return error.CryptoDisabled;
+    const pem_max = std.math.maxInt(c_int);
+    if (ca_pem.len > pem_max or chain_pem.len > pem_max or key_pem.len > pem_max) return error.PemTooLarge;
     c.ERR_clear_error();
     defer c.ERR_clear_error();
     const ctx = c.SSL_CTX_new(c.TLS_method()) orelse return error.SslCtxInitFailed;
@@ -594,10 +603,13 @@ pub fn initMtlsServerIdentity(ca_pem: []const u8, chain_pem: []const u8, key_pem
     const leaf = (try chain.next(error.CertLoadFailed)) orelse return error.CertLoadFailed;
     defer c.X509_free(leaf);
     if (!isValidAt(leaf, now_epoch)) return error.CertNotCurrentlyValid;
+    if (c.X509_get_extension_flags(leaf) & c.EXFLAG_INVALID != 0 or
+        c.X509_check_purpose(leaf, c.X509_PURPOSE_SSL_SERVER, 0) != 1) return error.CertServerPurpose;
     if (c.SSL_CTX_use_certificate(ctx, leaf) != 1) return error.CertLoadFailed;
     // The context may re-encode and release the issuers it is given, so this
     // keeps its own reference to the last one to check the next against.
     var subject = leaf;
+    var intermediates_below: usize = 0;
     var held_issuer: ?*c.X509 = null;
     defer if (held_issuer) |cert| c.X509_free(cert);
     while (try chain.next(error.CertChainMalformed)) |issuer| {
@@ -609,6 +621,11 @@ pub fn initMtlsServerIdentity(ca_pem: []const u8, chain_pem: []const u8, key_pem
         if (!isValidAt(issuer, now_epoch)) return error.CertNotCurrentlyValid;
         if (!isCertificateAuthority(issuer)) return error.CertChainIssuerNotCa;
         if (!issued(issuer, subject)) return error.CertChainBroken;
+        if (c.X509_check_purpose(issuer, c.X509_PURPOSE_SSL_SERVER, 1) != 1) return error.CertServerPurpose;
+        const path_len = c.X509_get_pathlen(issuer);
+        if (path_len >= 0 and intermediates_below > @as(usize, @intCast(path_len))) return error.CertChainPathLength;
+        // RFC 5280 excludes self-issued CA certificates from the path length.
+        if (c.X509_NAME_cmp(c.X509_get_issuer_name(issuer), c.X509_get_subject_name(issuer)) != 0) intermediates_below += 1;
         if (c.X509_up_ref(issuer) != 1) return error.CertLoadFailed;
         if (c.SSL_CTX_add_extra_chain_cert(ctx, issuer) != 1) {
             c.X509_free(issuer);
@@ -688,9 +705,7 @@ fn decodePrivateKey(pem: []const u8) error{ KeyLoadFailed, KeyEncrypted, PemTooL
     } else return error.KeyLoadFailed;
     if (block.hasHeaders()) return error.KeyLoadFailed;
     if ((blocks.next() catch return error.KeyLoadFailed) != null) return error.KeyLoadFailed;
-    const bio = try memBio(block.bytes);
-    defer _ = c.BIO_free(bio);
-    return c.PEM_read_bio_PrivateKey(bio, null, refusePemPassword, null) orelse error.KeyLoadFailed;
+    return readPrivateKey(block.bytes);
 }
 
 /// One complete PEM block found by `PemBlocks.next`, borrowing its input.
@@ -1135,7 +1150,7 @@ test "private keys must be one unencrypted block and are never prompted for" {
     // Encrypted keys are refused, including one with an empty password.
     for ([_][]const u8{ encrypted, empty_password, legacy_encrypted }) |refused| {
         try std.testing.expectError(error.KeyEncrypted, initMtlsServerIdentity(ca, leaf, refused, now));
-        try std.testing.expectError(error.KeyEncrypted, importPem(leaf, refused));
+        try std.testing.expectError(error.PemDecodeFailed, importPem(leaf, refused));
     }
     // The PEM reads themselves refuse the password, not just the label check.
     // An empty password would otherwise decrypt the key.
@@ -1177,10 +1192,12 @@ test "private keys must be one unencrypted block and are never prompted for" {
     try std.testing.expectError(error.KeyLoadFailed, initMtlsServerIdentity(ca, leaf, cut_second, now));
     const params = try std.fmt.bufPrint(&text_buf, "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n{s}", .{ec_key});
     try std.testing.expectError(error.KeyLoadFailed, initMtlsServerIdentity(ca, leaf, params, now));
+    var imported = try importPem(leaf, params);
+    defer imported.deinit();
+    try std.testing.expectEqual(@as(c_int, 1), c.X509_check_private_key(imported.cert, imported.pkey));
     try std.testing.expectError(error.KeyLoadFailed, initMtlsServerIdentity(ca, leaf, key[0 .. key.len - 6], now));
     try std.testing.expectError(error.KeyLoadFailed, initMtlsServerIdentity(ca, leaf, key[0 .. key.len / 2], now));
     try std.testing.expectError(error.KeyLoadFailed, initMtlsServerIdentity(ca, leaf, " \r\n", now));
-    try std.testing.expectError(error.PemDecodeFailed, importPem(leaf, two_keys));
     try std.testing.expectEqual(@as(u32, 0), c.ERR_peek_error());
 
     // Lengths beyond `int` are refused before AWS-LC sees them.
@@ -1252,6 +1269,11 @@ test "provisioned certificates must be current, CA-capable and linked" {
     outlived.deinit();
     try std.testing.expectError(error.CertNotCurrentlyValid, initMtlsServerIdentity(root, outlived_chain, outlived_key, now + 1200));
 
+    var client_key_buf: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &client_key_buf);
+    const client_key = try exportKeyPem(harness.client_leaf.pkey, &client_key_buf);
+    try std.testing.expectError(error.CertServerPurpose, initMtlsServerIdentity(root, client_leaf, client_key, now));
+
     // Client trust anchors must be CA certificates that may sign certificates.
     try std.testing.expectError(error.CaNotCertificateAuthority, initMtlsServerIdentity(client_leaf, chain, key, now));
     const signer_only_pem = try exportCertPem(signer_only.cert, &pem_buf[2]);
@@ -1275,6 +1297,19 @@ test "provisioned certificates must be current, CA-capable and linked" {
     try std.testing.expectError(error.CertChainBroken, initMtlsServerIdentity(root, reversed, key, now));
     const impostor_chain = try std.fmt.bufPrint(&bad_buf, "{s}{s}", .{ leaf, try exportCertPem(impostor.cert, &pem_buf[1]) });
     try std.testing.expectError(error.CertChainBroken, initMtlsServerIdentity(root, impostor_chain, key, now));
+
+    // The harness intermediate permits no non-self-issued CA below it.
+    var subordinate = try generateCa("Subordinate", &harness.inter_ca, 14, 3600);
+    defer subordinate.deinit();
+    var below = try issueLeaf(&subordinate, "localhost", "DNS:localhost", .server_auth, 15, 3600);
+    defer below.deinit();
+    const over_depth = try std.fmt.bufPrint(&bad_buf, "{s}{s}{s}", .{
+        try exportCertPem(below.cert, &pem_buf[0]),
+        try exportCertPem(subordinate.cert, &pem_buf[1]),
+        inter,
+    });
+    const below_key = try exportKeyPem(below.pkey, &client_key_buf);
+    try std.testing.expectError(error.CertChainPathLength, initMtlsServerIdentity(root, over_depth, below_key, now));
 
     // A complete chain may include its root, a leaf may stand alone, and the
     // server chain may belong to a different trust domain than client anchors.
