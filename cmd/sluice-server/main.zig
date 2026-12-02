@@ -219,8 +219,7 @@ const Observation = struct {
     }
 
     fn respond(self: *Observation, pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, resp: *const http_server.Response) !void {
-        try pump.respondStream(ev.conn_id, ev.stream_id, resp);
-        self.status = resp.status;
+        self.status = try pump.respondStreamWithStatus(ev.conn_id, ev.stream_id, resp);
     }
 
     fn respondRaw(self: *Observation, pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, wire: []const u8, status: u16) !void {
