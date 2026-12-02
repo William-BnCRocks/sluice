@@ -496,7 +496,9 @@ pub const ResponseHead = struct {
 /// Encodes and sends `opts` over `transport`, wipes `wire_scratch` with `secureZero`
 /// immediately after write (and on any encoding error), skips 1xx interim response
 /// heads (`100`..`199` except `101 Switching Protocols`), and returns the final
-/// response head plus any initial body bytes already received.
+/// response head plus any initial body bytes already received. A streaming upload
+/// can receive a rejection before sending its full body. Close a caller-owned
+/// connection after an upload rejection.
 pub fn readResponseHeadOnTransport(
     transport: Transport,
     opts: RequestOptions,
@@ -579,18 +581,21 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
         var remaining = upload.length;
         while (remaining != 0) {
             if (transport.readAvailableFn != null) {
-                if (try receiver.readHead(transport, opts, true)) |early| return early;
+                if (try receiver.readHead(transport, opts, true)) |early| {
+                    if (early.status < 300) return error.IncompleteUpload;
+                    return early;
+                }
             }
             const n: usize = @intCast(@min(remaining, wire_scratch.len));
             try upload.reader.readSliceAll(wire_scratch[0..n]);
             transport.writeAllFn(transport.ctx, wire_scratch[0..n]) catch |write_err| {
-                if (write_err == error.Canceled) return write_err;
+                if (write_err == error.Canceled or transport.readAvailableFn == null) return write_err;
                 // A peer can send a final rejection before it stops accepting the body.
-                const response = receiver.readHead(transport, opts, false) catch |read_err| {
+                const response = (receiver.readHead(transport, opts, true) catch |read_err| {
                     if (read_err == error.Canceled) return read_err;
                     return write_err;
-                };
-                if (response.?.status < 300) return write_err;
+                }) orelse return write_err;
+                if (response.status < 300) return write_err;
                 return response;
             };
             remaining -= n;
@@ -714,12 +719,13 @@ fn waitSocketReady(
     want_read: bool,
     want_write: bool,
     step_deadline_ns: ?i96,
-) error{ ReadTimeout, SocketPollFailed }!void {
+) error{ Canceled, ReadTimeout, SocketPollFailed }!void {
+    var poller = core_io.Poller(1){};
+    if (!poller.add(handle, 0, want_read, want_write)) return error.SocketPollFailed;
     while (true) {
+        try io.checkCancel();
         const wait_ms = try computeWaitBudgetMs(io, step_deadline_ns);
-        var poller = core_io.Poller(1){};
-        if (!poller.add(handle, 0, want_read, want_write)) return error.SocketPollFailed;
-        const ready = poller.wait(wait_ms);
+        const ready = poller.wait(@min(wait_ms, 50));
         if (ready > 0) return;
         if (step_deadline_ns) |dl| {
             if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ReadTimeout;
@@ -748,7 +754,6 @@ const TcpTransportCtx = struct {
 
     fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
         const self: *TcpTransportCtx = @ptrCast(@alignCast(ctx_raw));
-        if (self.deadline_ns == null and self.per_write_ms == 0) return self.stream.writeAll(self.io, data);
         const socket = self.stream.handle();
         // Darwin can block in sendto despite MSG_DONTWAIT on a blocking descriptor.
         const needs_nonblock = comptime builtin.os.tag != .windows and builtin.os.tag != .linux;
@@ -763,10 +768,11 @@ const TcpTransportCtx = struct {
 
         var remaining = data;
         while (remaining.len != 0) {
+            try self.io.checkCancel();
             const step = combineDeadlines(self.deadline_ns, computeDeadlineFromTimeoutMs(self.io, self.per_write_ms));
             try checkDeadline(self.io, self.deadline_ns);
             const n = if (comptime builtin.os.tag == .windows)
-                windows_socket.write(self.io, socket, remaining, step.?) catch |err| return writeWaitError(self.io, self.deadline_ns, err)
+                windows_socket.write(self.io, socket, remaining, step) catch |err| return writeWaitError(self.io, self.deadline_ns, err)
             else blk: {
                 while (true) {
                     checkDeadline(self.io, step) catch |err| return writeWaitError(self.io, self.deadline_ns, err);
@@ -785,6 +791,7 @@ const TcpTransportCtx = struct {
 
     fn readAvailable(ctx_raw: *anyopaque, buf: []u8) anyerror!?usize {
         const self: *TcpTransportCtx = @ptrCast(@alignCast(ctx_raw));
+        try self.io.checkCancel();
         try checkDeadline(self.io, self.deadline_ns);
         if (comptime builtin.os.tag == .windows) return windows_socket.readAvailable(self.io, self.stream.handle(), buf, self.deadline_ns);
         if (!socketHasInput(self.stream.handle())) return null;
@@ -795,10 +802,8 @@ const TcpTransportCtx = struct {
         const self: *TcpTransportCtx = @ptrCast(@alignCast(ctx_raw));
         const per_call_dl = computeDeadlineFromTimeoutMs(self.io, self.per_read_ms);
         const eff_dl = combineDeadlines(self.deadline_ns, per_call_dl);
-        if (eff_dl) |dl| {
-            if (comptime builtin.os.tag == .windows) return windows_socket.read(self.io, self.stream.handle(), buf, dl);
-            try waitSocketReady(self.io, self.stream.handle(), true, false, dl);
-        }
+        if (comptime builtin.os.tag == .windows) return windows_socket.read(self.io, self.stream.handle(), buf, eff_dl);
+        try waitSocketReady(self.io, self.stream.handle(), true, false, eff_dl);
         const n = self.stream.read(self.io, buf) catch |err| {
             const any_err: anyerror = err;
             if (any_err == error.WouldBlock or any_err == error.ConnectionTimedOut) {
@@ -870,6 +875,7 @@ pub fn requestHttp1(
         .readFn = TcpTransportCtx.read,
         .readAvailableFn = TcpTransportCtx.readAvailable,
     }, opts, wire_scratch, resp_buf);
+    try io.checkCancel();
     try checkDeadline(io, tctx.deadline_ns);
     return response;
 }
@@ -890,6 +896,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
             const rem = @min(data.len - written, std.math.maxInt(c_int));
             const step_dl = combineDeadlines(self.deadline_ns, computeDeadlineFromTimeoutMs(self.io, self.per_write_ms));
             while (true) {
+                try self.io.checkCancel();
                 checkDeadline(self.io, step_dl) catch |err| return writeWaitError(self.io, self.deadline_ns, err);
                 const n = c.SSL_write(self.ssl, data.ptr + written, @intCast(rem));
                 if (n > 0) {
@@ -925,6 +932,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
 
     fn readAvailable(ctx_raw: *anyopaque, buf: []u8) anyerror!?usize {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+        try self.io.checkCancel();
         try checkDeadline(self.io, self.deadline_ns);
         if (c.SSL_pending(self.ssl) == 0 and !socketHasInput(self.stream.handle())) return null;
         const n = c.SSL_read(self.ssl, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(c_int))));
@@ -963,7 +971,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                     ssl_err == c.SSL_ERROR_WANT_WRITE,
                     eff_dl,
                 ) catch |err| switch (err) {
-                    error.ReadTimeout => return error.ReadTimeout,
+                    error.ReadTimeout, error.Canceled => return err,
                     error.SocketPollFailed => return error.TlsReadFailed,
                 };
                 continue;
@@ -974,7 +982,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                     if (err_no == @backingInt(std.posix.E.INTR)) continue;
                     if (err_no == @backingInt(std.posix.E.AGAIN)) {
                         waitSocketReady(self.io, self.stream.handle(), true, false, eff_dl) catch |err| switch (err) {
-                            error.ReadTimeout => return error.ReadTimeout,
+                            error.ReadTimeout, error.Canceled => return err,
                             error.SocketPollFailed => return error.TlsReadFailed,
                         };
                         continue;
@@ -1092,7 +1100,7 @@ pub fn requestTls13(
                 ssl_err == c.SSL_ERROR_WANT_WRITE,
                 step_dl,
             ) catch |err| switch (err) {
-                error.ReadTimeout => return error.ReadTimeout,
+                error.ReadTimeout, error.Canceled => return err,
                 error.SocketPollFailed => return error.TlsHandshakeFailed,
             };
             continue;
@@ -1107,7 +1115,7 @@ pub fn requestTls13(
                         computeDeadlineFromTimeoutMs(io, tls_opts.request.read_timeout_ms),
                     );
                     waitSocketReady(io, stream.handle(), true, false, step_dl) catch |err| switch (err) {
-                        error.ReadTimeout => return error.ReadTimeout,
+                        error.ReadTimeout, error.Canceled => return err,
                         error.SocketPollFailed => return error.TlsHandshakeFailed,
                     };
                     continue;
@@ -1145,6 +1153,7 @@ pub fn requestTls13(
         .readFn = TlsTransportCtx.read,
         .readAvailableFn = TlsTransportCtx.readAvailable,
     }, tls_opts.request, wire_scratch, resp_buf);
+    try io.checkCancel();
     try checkDeadline(io, tctx.deadline_ns);
     return response;
 }
@@ -1332,6 +1341,28 @@ test "TCP upload enforces its deadline while a socket write is backpressured" {
     const block: [256 * 1024]u8 = @splat('u');
     try std.testing.expectError(error.ReadTimeout, TcpTransportCtx.writeAll(&ctx, &block));
     try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - started.nanoseconds < 3 * std.time.ns_per_s);
+}
+
+test "canceling a POSIX socket wait returns before its deadline" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 1);
+    defer listener.close(io);
+    var stream = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer stream.close(io);
+    var peer = try listener.accept(io);
+    defer peer.close(io);
+    var started: std.Io.Event = .unset;
+    var task = try io.concurrent(struct {
+        fn wait(task_io: std.Io, socket: core_io.poller.SocketHandle, ready: *std.Io.Event) !void {
+            ready.set(task_io);
+            try waitSocketReady(task_io, socket, true, false, computeDeadlineFromTimeoutMs(task_io, 5000));
+        }
+    }.wait, .{ io, stream.handle(), &started });
+    defer _ = task.cancel(io) catch {};
+    try started.wait(io);
+    try io.sleep(.fromMilliseconds(25), .awake);
+    try std.testing.expectError(error.Canceled, task.cancel(io));
 }
 
 test "TCP progress renews the write timeout and preserves caller socket flags" {

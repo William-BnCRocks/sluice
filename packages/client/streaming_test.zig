@@ -221,19 +221,34 @@ test "streamed upload handles interim heads and a final rejection before the nex
     try expectEqualStrings("bad", response.body);
     try expectEqual(2, peer.writes);
     try expectEqual(body.len - wire.len, reader.buffered().len);
+
+    peer = .{ .interim = "", .final = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n" };
+    reader = .fixed(&body);
+    try expectError(error.IncompleteUpload, client.executeOnTransport(.{ .ctx = &peer, .writeAllFn = Peer.send, .readFn = Peer.receive, .readAvailableFn = Peer.available }, .{
+        .method = .PUT,
+        .upload = .{ .reader = &reader, .length = body.len },
+    }, &wire, &buf));
 }
 
 test "failed upload body write returns the waiting rejection or original write error" {
     const Peer = struct {
         exchange: Exchange,
+        failed: bool = false,
         fn send(ctx: *anyopaque, _: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (self.exchange.writes > 0) return error.WriteFailed;
+            if (self.exchange.writes > 0) {
+                self.failed = true;
+                return error.WriteFailed;
+            }
             self.exchange.writes += 1;
         }
-        fn receive(ctx: *anyopaque, buf: []u8) !usize {
+        fn receive(_: *anyopaque, _: []u8) !usize {
+            return error.UnexpectedBlockingRead;
+        }
+        fn available(ctx: *anyopaque, buf: []u8) !?usize {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            return Exchange.receive(&self.exchange, buf);
+            if (!self.failed or self.exchange.response.len == 0) return null;
+            return try Exchange.receive(&self.exchange, buf);
         }
     };
     for ([_][]const u8{ "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", "" }) |reply| {
@@ -241,13 +256,16 @@ test "failed upload body write returns the waiting rejection or original write e
         var reader: std.Io.Reader = .fixed("payload");
         var wire: [96]u8 = undefined;
         var buf: [96]u8 = undefined;
-        const result = client.executeOnTransport(.{ .ctx = &peer, .writeAllFn = Peer.send, .readFn = Peer.receive }, .{
+        const result = client.executeOnTransport(.{ .ctx = &peer, .writeAllFn = Peer.send, .readFn = Peer.receive, .readAvailableFn = Peer.available }, .{
             .method = .PUT,
             .upload = .{ .reader = &reader, .length = 7 },
         }, &wire, &buf);
         if (reply.len != 0) {
             try expectEqual(403, (try result).status);
-        } else try expectError(error.WriteFailed, result);
+        } else {
+            try expectError(error.WriteFailed, result);
+            try expectEqual(0, peer.exchange.reads);
+        }
         try expect(std.mem.allEqual(u8, &wire, 0));
     }
 }

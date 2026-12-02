@@ -3,7 +3,7 @@ const std = @import("std");
 const windows = std.os.windows;
 const nt = windows.ntdll;
 
-pub fn write(io: std.Io, socket: windows.HANDLE, data: []const u8, deadline_ns: i96) !usize {
+pub fn write(io: std.Io, socket: windows.HANDLE, data: []const u8, deadline_ns: ?i96) !usize {
     const buffer = [_]windows.AFD.WSABUF(.@"const"){.{ .buf = data.ptr, .len = @intCast(@min(data.len, std.math.maxInt(u32))) }};
     const info: windows.AFD.SEND_INFO = .{
         .BufferArray = &buffer,
