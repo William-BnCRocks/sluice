@@ -1497,8 +1497,8 @@ test "cached addresses serve every batch and a moved collector is found again by
         first.server.deinit(io);
     };
     const port = first.port();
-    // The same port on another loopback address stands in for the moved collector.
-    const second = try startCollectorAt(io, gpa, .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 2 }, .port = port } });
+    // Both addresses are configured loopbacks on Linux, macOS and Windows.
+    const second = try startCollectorAt(io, gpa, .{ .ip6 = .loopback(port) });
     defer gpa.destroy(second);
     defer second.server.deinit(io);
     var second_task = try io.concurrent(Collector.serve, .{ second, io });
@@ -1535,10 +1535,9 @@ test "cached addresses serve every batch and a moved collector is found again by
     try expectHeader(first, io, "POST /v1/traces?tenant=a HTTP/1.1\r\n");
 
     // The collector moves. The cached address now refuses connections, which
-    // fails one attempt and drops the cache; the next lookup lists IPv6
-    // loopback, where nothing listens on this port, before the new IPv4
-    // address, and both are tried within one attempt.
-    try writeAddresses(io, tmp.dir, "::1\n127.0.0.2\nend\n");
+    // fails one attempt and drops the cache. The next lookup returns the old
+    // IPv4 address first and the new IPv6 address second.
+    try writeAddresses(io, tmp.dir, "127.0.0.1\n::1\nend\n");
     first_live = false;
     first_task.cancel(io);
     first.server.deinit(io);

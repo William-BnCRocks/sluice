@@ -570,9 +570,9 @@ const darwin_wait = struct {
 
 /// Test observation of one helper while this process runs, without reaping
 /// anything. True once `id` is no longer an unreaped child of this process
-/// (POSIX), or no process object with this id remains, so every handle to it
-/// is closed (Windows). A later process that reuses the id makes this false,
-/// never falsely true.
+/// (POSIX), or Windows reports it has exited. Other processes can retain a
+/// reference to an exited Windows process. Parent handle ownership is checked
+/// separately across repeated launches.
 pub fn helperReleased(id: HelperId) bool {
     std.debug.assert(id != 0);
     switch (native_os) {
@@ -585,8 +585,9 @@ pub fn helperReleased(id: HelperId) bool {
             const windows = std.os.windows;
             const handle = win.OpenProcess(win.synchronize | win.process_query_limited_information, .FALSE, id) orelse
                 return windows.GetLastError() == .INVALID_PARAMETER;
-            windows.CloseHandle(handle);
-            return false;
+            defer windows.CloseHandle(handle);
+            const now: windows.LARGE_INTEGER = 0;
+            return windows.ntdll.NtWaitForSingleObject(handle, .FALSE, &now) == windows.NTSTATUS.WAIT_0;
         },
         else => {
             var info = std.mem.zeroes(std.c.siginfo_t);
@@ -739,6 +740,18 @@ test "a resolver helper does not inherit a server descriptor" {
     try std.testing.expectEqual(@as(usize, 0), linux.fcntl(sentinel, linux.F.GETFD, 0));
 }
 
+// Windows initializes shared process and IO handles on first use. Measure
+// subsequent repetitions against the warmed baseline. POSIX counts include
+// the first attempt because the owned spawn path does not initialize a cache.
+fn handleBaseline(io: std.Io) !?usize {
+    return if (native_os == .windows) null else try openHandleCount(io);
+}
+
+fn checkHandleCount(io: std.Io, baseline: *?usize) !void {
+    const count = try openHandleCount(io);
+    if (baseline.*) |old| try std.testing.expectEqual(old, count) else baseline.* = count;
+}
+
 test "helpers that cannot be executed leave no child, zombie or descriptor behind" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -756,7 +769,7 @@ test "helpers that cannot be executed leave no child, zombie or descriptor behin
         .{ .path = directory, .err = error.HelperAccessDenied },
     };
 
-    const before = try openHandleCount(io);
+    var failed_handles = try handleBaseline(io);
     for (0..32) |_| {
         for (cases) |case| {
             var resolver: Resolver = .{ .command = &.{case.path} };
@@ -770,23 +783,24 @@ test "helpers that cannot be executed leave no child, zombie or descriptor behin
             try std.testing.expectEqual(@as(HelperId, 0), resolver.last_helper.load(.acquire));
             try std.testing.expect(!unreapedChildExists());
         }
+        try checkHandleCount(io, &failed_handles);
     }
-    try std.testing.expectEqual(before, try openHandleCount(io));
 
     // The same resolver still starts and reaps a working helper afterwards.
     try tmp.dir.writeFile(io, .{ .sub_path = "addresses", .data = "127.0.0.1\nend\n" });
     var addresses_buf: [128]u8 = undefined;
     const addresses = try std.fmt.bufPrint(&addresses_buf, ".zig-cache/tmp/{s}/addresses", .{tmp.sub_path});
     var resolver: Resolver = .{ .command = &.{ resolver_fixture, "file", addresses }, .environ = std.testing.environ };
+    var working_handles = try handleBaseline(io);
     for (0..8) |_| {
         resolver.invalidate();
         const found = try resolver.lookup(io, "collector.test", testDeadline(io, 2_000));
         try std.testing.expectEqual(@as(u8, 1), found.len);
         try std.testing.expect(helperReleased(resolver.last_helper.load(.acquire)));
         try std.testing.expect(!unreapedChildExists());
+        try checkHandleCount(io, &working_handles);
     }
     try std.testing.expectEqual(@as(u32, 8), resolver.launches.load(.acquire));
-    try std.testing.expectEqual(before, try openHandleCount(io));
 }
 
 fn lookupTask(resolver: *Resolver, io: std.Io, deadline: std.Io.Clock.Timestamp) anyerror!Addresses {
@@ -795,7 +809,7 @@ fn lookupTask(resolver: *Resolver, io: std.Io, deadline: std.Io.Clock.Timestamp)
 
 test "a canceled lookup kills and reaps its running helper" {
     const io = std.testing.io;
-    const before = try openHandleCount(io);
+    var handles = try handleBaseline(io);
     var resolver: Resolver = .{ .command = &.{ resolver_fixture, "stall" }, .environ = std.testing.environ };
     for (1..4) |round| {
         var task = try io.concurrent(lookupTask, .{ &resolver, io, testDeadline(io, 30_000) });
@@ -814,8 +828,8 @@ test "a canceled lookup kills and reaps its running helper" {
         try std.testing.expect(live);
         try std.testing.expect(helperReleased(id));
         try std.testing.expect(!unreapedChildExists());
+        try checkHandleCount(io, &handles);
     }
-    try std.testing.expectEqual(before, try openHandleCount(io));
 }
 
 test "a helper whose lookup never returns ends itself at its lifetime" {
