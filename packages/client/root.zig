@@ -337,12 +337,29 @@ pub const Transport = struct {
     readFn: *const fn (ctx: *anyopaque, buf: []u8) anyerror!usize,
 };
 
+pub const Upload = struct {
+    reader: *std.Io.Reader,
+    length: u64,
+};
+
+pub const ResponseSink = struct {
+    ctx: *anyopaque,
+    /// Inspect final status and headers before selecting the destination.
+    /// Returning an error aborts the exchange without writing to the sink.
+    selectWriter: *const fn (*anyopaque, *const ResponseHead) anyerror!*std.Io.Writer,
+};
+
 pub const RequestOptions = struct {
     method: http_wire.Method = .GET,
     path: []const u8 = "/",
     host: []const u8 = "localhost",
     headers: []const http_wire.Header = &.{},
     body: []const u8 = "",
+    /// When set, body must be empty. Reader storage must be disjoint from wire_scratch.
+    upload: ?Upload = null,
+    /// Complete exchanges stream the body to this sink and return streamed_bytes.
+    /// Its writer storage must be disjoint from both exchange buffers.
+    response_sink: ?ResponseSink = null,
     ssrf_policy: SsrfPolicy = .{},
     enforce_ssrf: bool = true,
     read_timeout_ms: u32 = 5_000,
@@ -354,7 +371,7 @@ pub const RequestOptions = struct {
     /// (`0` disables the call-count cap and relies on `max_body_bytes` plus time deadlines; set `> 0` to bound
     /// deterministic in-memory transports that have no wall-clock advancement).
     max_read_calls: u32 = 0,
-    max_body_bytes: u32 = 48 * 1024,
+    max_body_bytes: u64 = 48 * 1024,
     keep_alive: bool = false,
 };
 
@@ -375,6 +392,8 @@ pub const ClientResponse = struct {
     status: u16,
     parsed: ParsedResponse,
     body: []const u8,
+    /// Present when a response_sink received the body. In that case body is empty.
+    streamed_bytes: ?u64 = null,
 
     pub fn getHeader(self: *const ClientResponse, name: []const u8) ?[]const u8 {
         return self.parsed.getHeader(name);
@@ -385,9 +404,74 @@ pub const ResponseHead = struct {
     status: u16,
     parsed: ParsedResponse,
     initial_body: []const u8,
+    method: http_wire.Method = .GET,
+    max_read_calls: u32 = 0,
+    body_started: bool = false,
 
     pub fn getHeader(self: *const ResponseHead, name: []const u8) ?[]const u8 {
         return self.parsed.getHeader(name);
+    }
+
+    fn isBodyless(self: *const ResponseHead) bool {
+        return self.method == .HEAD or self.status < 200 or self.status == 204 or self.status == 304;
+    }
+
+    /// Copies this response body once, starting with the bytes borrowed from head_buf.
+    /// Keep head_buf, scratch, and writer storage disjoint. Keep head_buf alive
+    /// through the call. Supply at least two scratch bytes for chunked bodies and
+    /// one for other bodies. The caller flushes the writer. Close the transport
+    /// on error, as the writer can already contain a prefix.
+    pub fn writeBodyTo(self: *ResponseHead, transport: Transport, writer: *std.Io.Writer, scratch: []u8, limit: u64) !u64 {
+        if (self.body_started) return error.BodyAlreadyRead;
+        self.body_started = true;
+        var initial = self.initial_body;
+        self.initial_body = &.{};
+        if (self.isBodyless()) return 0;
+        const length = self.parsed.content_length;
+        if (length) |size| {
+            if (size > limit) return error.PayloadTooLarge;
+            if (size == 0) return 0;
+        }
+
+        const chunked = self.parsed.chunked;
+        const raw = if (chunked) scratch[0 .. scratch.len / 2] else scratch;
+        if (raw.len == 0) return error.BufferTooSmall;
+        const decoded = scratch[raw.len..];
+        var decoder = ChunkedDecoder{};
+        var written: u64 = 0;
+        var reads: u32 = 0;
+        while (true) {
+            // One extra byte distinguishes a close-delimited body at its limit from overflow.
+            const capacity: usize = @intCast(if (length) |size|
+                @min(raw.len, size - written)
+            else if (!chunked)
+                @min(raw.len, (limit - written) +| 1)
+            else
+                raw.len);
+            const input = if (initial.len != 0) blk: {
+                const prefix = initial[0..@min(capacity, initial.len)];
+                initial = initial[prefix.len..];
+                break :blk prefix;
+            } else blk: {
+                if (self.max_read_calls > 0 and reads >= self.max_read_calls) return error.ReadTimeout;
+                reads +|= 1;
+                const n = try transport.readFn(transport.ctx, raw[0..capacity]);
+                break :blk raw[0..n];
+            };
+            if (input.len == 0) {
+                if (chunked or length != null) return error.Incomplete;
+                return written;
+            }
+            const payload = if (chunked) blk: {
+                const fed = try decoder.feed(input, decoded);
+                assert(fed.consumed == input.len or fed.done);
+                break :blk decoded[0..fed.written];
+            } else input;
+            if (payload.len > limit - written) return error.PayloadTooLarge;
+            if (payload.len != 0) try writer.writeAll(payload);
+            written += payload.len;
+            if ((chunked and decoder.isDone()) or length == written) return written;
+        }
     }
 };
 
@@ -401,18 +485,7 @@ pub fn readResponseHeadOnTransport(
     wire_scratch: []u8,
     head_buf: []u8,
 ) !ResponseHead {
-    defer std.crypto.secureZero(u8, wire_scratch);
-    const req_wire = try encodeHttp1Request(.{
-        .method = opts.method,
-        .path = opts.path,
-        .host = opts.host,
-        .headers = opts.headers,
-        .body = opts.body,
-        .keep_alive = opts.keep_alive,
-    }, wire_scratch);
-
-    try transport.writeAllFn(transport.ctx, req_wire);
-    std.crypto.secureZero(u8, wire_scratch[0..req_wire.len]);
+    try sendRequest(transport, opts, wire_scratch);
 
     const interim_responses_max: u32 = 8;
     var interim_count: u32 = 0;
@@ -445,6 +518,8 @@ pub fn readResponseHeadOnTransport(
                 .status = parsed.status,
                 .parsed = parsed,
                 .initial_body = head_buf[parsed.body_offset..total],
+                .method = opts.method,
+                .max_read_calls = opts.max_read_calls,
             };
         }
 
@@ -458,6 +533,34 @@ pub fn readResponseHeadOnTransport(
     return error.Incomplete;
 }
 
+fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8) !void {
+    defer std.crypto.secureZero(u8, wire_scratch);
+    const req = OutboundRequest{
+        .method = opts.method,
+        .path = opts.path,
+        .host = opts.host,
+        .headers = opts.headers,
+        .body = opts.body,
+        .keep_alive = opts.keep_alive,
+    };
+    if (opts.upload) |upload| {
+        if (opts.body.len != 0) return error.ConflictingRequestBody;
+        const head = try http_wire.encodeHttp1RequestHead(req, upload.length, wire_scratch);
+        try transport.writeAllFn(transport.ctx, head);
+        std.crypto.secureZero(u8, wire_scratch[0..head.len]);
+        var remaining = upload.length;
+        while (remaining != 0) {
+            const n: usize = @intCast(@min(remaining, wire_scratch.len));
+            try upload.reader.readSliceAll(wire_scratch[0..n]);
+            try transport.writeAllFn(transport.ctx, wire_scratch[0..n]);
+            remaining -= n;
+        }
+    } else {
+        const wire = try encodeHttp1Request(req, wire_scratch);
+        try transport.writeAllFn(transport.ctx, wire);
+    }
+}
+
 /// Executes a complete bounded HTTP/1.1 request/response exchange over `transport`
 /// with automatic `secureZero` wiping of outbound request headers, `Content-Length`
 /// framing, and `Transfer-Encoding: chunked` decoding via `ChunkedDecoder`.
@@ -467,65 +570,28 @@ pub fn executeOnTransport(
     wire_scratch: []u8,
     resp_buf: []u8,
 ) !ClientResponse {
-    const head = try readResponseHeadOnTransport(transport, opts, wire_scratch, resp_buf);
-    const body_offset: usize = head.parsed.body_offset;
-    var total: usize = body_offset + head.initial_body.len;
-
-    const is_bodyless = (opts.method == .HEAD or
-        (head.status >= 100 and head.status < 200) or
-        head.status == 204 or
-        head.status == 304);
-    if (is_bodyless) {
-        return .{
-            .status = head.status,
-            .parsed = head.parsed,
-            .body = resp_buf[body_offset..body_offset],
-        };
+    var head = try readResponseHeadOnTransport(transport, opts, wire_scratch, resp_buf);
+    if (opts.response_sink) |sink| {
+        const writer = try sink.selectWriter(sink.ctx, &head);
+        defer std.crypto.secureZero(u8, wire_scratch);
+        const count = try head.writeBodyTo(transport, writer, wire_scratch, opts.max_body_bytes);
+        return .{ .status = head.status, .parsed = head.parsed, .body = "", .streamed_bytes = count };
     }
-
+    const body_offset: usize = head.parsed.body_offset;
+    var total = body_offset + head.initial_body.len;
+    if (head.isBodyless()) {
+        return .{ .status = head.status, .parsed = head.parsed, .body = resp_buf[body_offset..body_offset] };
+    }
     if (head.parsed.chunked) {
-        var dec = ChunkedDecoder{};
-        var raw_chunk_scratch: [4096]u8 = undefined;
-        var decoded_len: usize = 0;
-
-        // First feed any initial chunked bytes already in `resp_buf[body_offset..total]`
-        // in bounded `raw_chunk_scratch.len` slices so large single-segment responses work.
-        const init_len = total - body_offset;
-        var init_off: usize = 0;
-        while (init_off < init_len and !dec.isDone()) {
-            const n = @min(raw_chunk_scratch.len, init_len - init_off);
-            @memcpy(raw_chunk_scratch[0..n], resp_buf[body_offset + init_off .. body_offset + init_off + n]);
-            const res = try dec.feed(raw_chunk_scratch[0..n], resp_buf[body_offset + decoded_len ..]);
-            if (res.consumed == 0 and res.written == 0) return error.PayloadTooLarge;
-            init_off += res.consumed;
-            decoded_len += res.written;
-            if (decoded_len > opts.max_body_bytes) return error.PayloadTooLarge;
-        }
-
-        var chunk_reads: u32 = 0;
-        while (!dec.isDone()) {
-            if (opts.max_read_calls > 0 and chunk_reads >= opts.max_read_calls) return error.ReadTimeout;
-            chunk_reads += 1;
-            const n = try transport.readFn(transport.ctx, &raw_chunk_scratch);
-            if (n == 0) return error.Incomplete;
-            var fed: usize = 0;
-            while (fed < n and !dec.isDone()) {
-                const res = try dec.feed(raw_chunk_scratch[fed..n], resp_buf[body_offset + decoded_len ..]);
-                if (res.consumed == 0 and res.written == 0) return error.PayloadTooLarge;
-                fed += res.consumed;
-                decoded_len += res.written;
-                if (decoded_len > opts.max_body_bytes) return error.PayloadTooLarge;
-            }
-        }
-        return .{
-            .status = head.status,
-            .parsed = head.parsed,
-            .body = resp_buf[body_offset .. body_offset + decoded_len],
-        };
+        const body_buf = resp_buf[body_offset..];
+        var writer: std.Io.Writer = .fixed(body_buf);
+        var scratch: [2 * 4096]u8 = undefined;
+        _ = try head.writeBodyTo(transport, &writer, &scratch, @min(body_buf.len, opts.max_body_bytes));
+        return .{ .status = head.status, .parsed = head.parsed, .body = writer.buffered() };
     }
 
     if (head.parsed.content_length) |cl| {
-        if (cl > opts.max_body_bytes or body_offset + @as(usize, @intCast(cl)) > resp_buf.len) {
+        if (cl > opts.max_body_bytes or cl > resp_buf.len - body_offset) {
             return error.PayloadTooLarge;
         }
         const target_total = body_offset + @as(usize, @intCast(cl));
@@ -557,7 +623,7 @@ pub fn executeOnTransport(
             if (n == 0) break;
             return error.PayloadTooLarge;
         }
-        const max_rem = @min(resp_buf.len - total, @as(usize, opts.max_body_bytes) - body_len);
+        const max_rem: usize = @intCast(@min(resp_buf.len - total, opts.max_body_bytes - body_len));
         const n = try transport.readFn(transport.ctx, resp_buf[total .. total + max_rem]);
         if (n == 0) break;
         total += n;
@@ -581,6 +647,12 @@ fn combineDeadlines(a: ?i96, b: ?i96) ?i96 {
         return da;
     }
     return b;
+}
+
+fn checkDeadline(io: std.Io, deadline: ?i96) error{ReadTimeout}!void {
+    if (deadline) |dl| {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ReadTimeout;
+    }
 }
 
 fn computeWaitBudgetMs(io: std.Io, step_deadline_ns: ?i96) error{ReadTimeout}!i32 {
@@ -617,24 +689,17 @@ const TcpTransportCtx = struct {
     io: std.Io,
     stream: *core_io.os_driver.TcpStream,
     per_read_ms: u32 = 0,
-    total_timeout_ms: u32 = 0,
-    deadline_ns: ?i96 = null,
-
-    fn ensureReadDeadlineStarted(self: *TcpTransportCtx) void {
-        if (self.deadline_ns == null and self.total_timeout_ms > 0) {
-            self.deadline_ns = computeDeadlineFromTimeoutMs(self.io, self.total_timeout_ms);
-        }
-    }
+    deadline_ns: ?i96,
 
     fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
         const self: *TcpTransportCtx = @ptrCast(@alignCast(ctx_raw));
+        try checkDeadline(self.io, self.deadline_ns);
         try self.stream.writeAll(self.io, data);
-        self.ensureReadDeadlineStarted();
+        try checkDeadline(self.io, self.deadline_ns);
     }
 
     fn read(ctx_raw: *anyopaque, buf: []u8) anyerror!usize {
         const self: *TcpTransportCtx = @ptrCast(@alignCast(ctx_raw));
-        self.ensureReadDeadlineStarted();
         const per_call_dl = computeDeadlineFromTimeoutMs(self.io, self.per_read_ms);
         const eff_dl = combineDeadlines(self.deadline_ns, per_call_dl);
         if (eff_dl != null) {
@@ -671,7 +736,7 @@ pub fn readResponseHead(
         .io = io,
         .stream = stream,
         .per_read_ms = opts.read_timeout_ms,
-        .total_timeout_ms = opts.total_timeout_ms,
+        .deadline_ns = computeDeadlineFromTimeoutMs(io, opts.total_timeout_ms),
     };
     return readResponseHeadOnTransport(.{
         .ctx = &tctx,
@@ -700,7 +765,7 @@ pub fn requestHttp1(
         .io = io,
         .stream = &stream,
         .per_read_ms = opts.read_timeout_ms,
-        .total_timeout_ms = opts.total_timeout_ms,
+        .deadline_ns = computeDeadlineFromTimeoutMs(io, opts.total_timeout_ms),
     };
     return executeOnTransport(.{
         .ctx = &tctx,
@@ -715,23 +780,17 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
     ssl: *c.SSL,
     per_read_ms: u32 = 0,
     per_write_ms: u32 = 0,
-    total_timeout_ms: u32 = 0,
-    deadline_ns: ?i96 = null,
-
-    fn ensureReadDeadlineStarted(self: *@This()) void {
-        if (self.deadline_ns == null and self.total_timeout_ms > 0) {
-            self.deadline_ns = computeDeadlineFromTimeoutMs(self.io, self.total_timeout_ms);
-        }
-    }
+    deadline_ns: ?i96,
 
     fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
         if (!core_io.poller.setNonBlocking(self.stream.handle())) return error.TlsWriteFailed;
         var written: usize = 0;
         while (written < data.len) {
-            const rem = data.len - written;
+            const rem = @min(data.len - written, std.math.maxInt(c_int));
             const step_dl = combineDeadlines(self.deadline_ns, computeDeadlineFromTimeoutMs(self.io, self.per_write_ms));
             while (true) {
+                try checkDeadline(self.io, step_dl);
                 const n = c.SSL_write(self.ssl, data.ptr + written, @intCast(rem));
                 if (n > 0) {
                     written += @intCast(n);
@@ -761,12 +820,11 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                 return error.TlsWriteFailed;
             }
         }
-        self.ensureReadDeadlineStarted();
+        try checkDeadline(self.io, self.deadline_ns);
     }
 
     fn read(ctx_raw: *anyopaque, buf: []u8) anyerror!usize {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
-        self.ensureReadDeadlineStarted();
         if (!core_io.poller.setNonBlocking(self.stream.handle())) return error.TlsReadFailed;
         const per_call_dl = computeDeadlineFromTimeoutMs(self.io, self.per_read_ms);
         const eff_dl = combineDeadlines(self.deadline_ns, per_call_dl);
@@ -775,7 +833,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
             if (eff_dl) |dl| {
                 if (std.Io.Clock.awake.now(self.io).nanoseconds >= dl) return error.ReadTimeout;
             }
-            const n = c.SSL_read(self.ssl, buf.ptr, @intCast(buf.len));
+            const n = c.SSL_read(self.ssl, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(c_int))));
             if (n > 0) {
                 if (self.deadline_ns) |dl| {
                     if (std.Io.Clock.awake.now(self.io).nanoseconds > dl) return error.ReadTimeout;
@@ -966,7 +1024,6 @@ pub fn requestTls13(
         .ssl = ssl,
         .per_read_ms = tls_opts.request.read_timeout_ms,
         .per_write_ms = tls_opts.request.write_timeout_ms,
-        .total_timeout_ms = tls_opts.request.total_timeout_ms,
         .deadline_ns = total_deadline_ns,
     };
     return executeOnTransport(.{
@@ -1114,6 +1171,30 @@ test "executeOnTransport skips 1xx interim responses, decodes chunked/exact-fit 
     }, .{
         .max_body_bytes = 5,
     }, &wire_scratch, &resp_buf));
+}
+
+test "TCP upload checks the exchange deadline before sending the next block" {
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 1);
+    defer listener.close(io);
+    var stream = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    var peer = try listener.accept(io);
+    defer peer.close(io);
+    {
+        defer stream.close(io);
+        var ctx: TcpTransportCtx = .{ .io = io, .stream = &stream, .deadline_ns = null };
+        try TcpTransportCtx.writeAll(&ctx, "head");
+        ctx.deadline_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectError(error.ReadTimeout, TcpTransportCtx.writeAll(&ctx, "late body"));
+    }
+    var received: [16]u8 = undefined;
+    var n: usize = 0;
+    while (n < received.len) {
+        const count = try peer.read(io, received[n..]);
+        if (count == 0) break;
+        n += count;
+    }
+    try std.testing.expectEqualStrings("head", received[0..n]);
 }
 
 test "requestHttp1 enforces SsrfPolicy before connect and completes live loopback exchange" {
@@ -1441,7 +1522,7 @@ test "requestTls13 enforces issuer-scoped RevocationList across two CAs sharing 
     }
 
     // Server B (CA B, same serial 100) must succeed because revocation is scoped to CA A.
-    {
+    for ([_]bool{ false, true }) |stream_response| {
         var listener_b = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
         defer listener_b.close(io);
         const th_b = try std.Thread.spawn(.{}, SrvCtx.run, .{SrvCtx{ .io = io, .listener = &listener_b, .leaf = &leaf_b }});
@@ -1449,18 +1530,41 @@ test "requestTls13 enforces issuer-scoped RevocationList across two CAs sharing 
 
         var wire: [1024]u8 = undefined;
         var rbuf: [1024]u8 = undefined;
+        var body: [2]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&body);
+        const sink = ResponseSink{
+            .ctx = &writer,
+            .selectWriter = struct {
+                fn select(ctx: *anyopaque, head: *const ResponseHead) !*std.Io.Writer {
+                    if (head.status != 200 or head.parsed.content_length != 2) return error.UnexpectedResponse;
+                    return @ptrCast(@alignCast(ctx));
+                }
+            }.select,
+        };
         const resp = try requestTls13(
             io,
             listener_b.bound_addr,
             .{
                 .verify_peer = false,
                 .revocations = &rev,
-                .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2000, .total_timeout_ms = 5000 },
+                .request = .{
+                    .enforce_ssrf = false,
+                    .read_timeout_ms = 2000,
+                    .total_timeout_ms = 5000,
+                    .response_sink = if (stream_response) sink else null,
+                },
             },
             &wire,
             &rbuf,
         );
         try std.testing.expectEqual(@as(u16, 200), resp.status);
-        try std.testing.expectEqualStrings("ok", resp.body);
+        if (stream_response) {
+            try std.testing.expectEqual(2, resp.streamed_bytes.?);
+            try std.testing.expectEqualStrings("ok", writer.buffered());
+        } else try std.testing.expectEqualStrings("ok", resp.body);
     }
+}
+
+test {
+    _ = @import("streaming_test.zig");
 }

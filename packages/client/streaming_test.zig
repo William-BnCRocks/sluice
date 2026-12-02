@@ -1,0 +1,186 @@
+const std = @import("std");
+const client = @import("root.zig");
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+const expectError = std.testing.expectError;
+
+const Exchange = struct {
+    request: std.Io.Writer,
+    response: []const u8,
+    reads: usize = 0,
+    writes: usize = 0,
+
+    fn transport(self: *Exchange) client.Transport {
+        return .{ .ctx = self, .writeAllFn = send, .readFn = receive };
+    }
+
+    fn send(ctx: *anyopaque, data: []const u8) !void {
+        const self: *Exchange = @ptrCast(@alignCast(ctx));
+        self.writes += 1;
+        try self.request.writeAll(data);
+    }
+
+    fn receive(ctx: *anyopaque, dest: []u8) !usize {
+        const self: *Exchange = @ptrCast(@alignCast(ctx));
+        self.reads += 1;
+        const n = @min(self.response.len, dest.len);
+        @memcpy(dest[0..n], self.response[0..n]);
+        self.response = self.response[n..];
+        return n;
+    }
+};
+
+test "reader upload preserves signed wire bytes and stops at the declared length" {
+    const target = "/key%20%2b%2F?sig=ab%2Fdd&x=1+x";
+    const size = 8193;
+    const expected_head = "PUT " ++ target ++ " HTTP/1.1\r\nHost: bucket.test\r\nConnection: close\r\nContent-Length: 8193\r\nif-none-match: *\r\nX-Object: Ab/+%2F\r\n\r\n";
+    var data: [size + 1]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i);
+    var reader: std.Io.Reader = .fixed(&data);
+    var capture: [expected_head.len + size]u8 = undefined;
+    var exchange: Exchange = .{ .request = .fixed(&capture), .response = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n" };
+    var wire: [160]u8 = undefined;
+    var head_buf: [128]u8 = undefined;
+    const head = try client.readResponseHeadOnTransport(exchange.transport(), .{
+        .method = .PUT,
+        .host = "bucket.test",
+        .path = target,
+        .headers = &.{ .{ .name = "if-none-match", .value = "*" }, .{ .name = "X-Object", .value = "Ab/+%2F" } },
+        .upload = .{ .reader = &reader, .length = size },
+    }, &wire, &head_buf);
+    try expectEqual(201, head.status);
+    try expect(exchange.writes > 2);
+    try expectEqualStrings(expected_head, capture[0..expected_head.len]);
+    try expectEqualStrings(data[0..size], capture[expected_head.len..]);
+    try expectEqual(data[size], try reader.takeByte());
+    try expect(std.mem.allEqual(u8, &wire, 0));
+}
+
+test "streamed upload validates framing before writing and reports premature EOF" {
+    var reader: std.Io.Reader = .fixed("x");
+    var capture: [256]u8 = undefined;
+    const reply = "HTTP/1.1 204 No Content\r\n\r\n";
+    var exchange: Exchange = .{ .request = .fixed(&capture), .response = reply };
+    var wire: [128]u8 = undefined;
+    var head_buf: [64]u8 = undefined;
+    var opts: client.RequestOptions = .{ .upload = .{ .reader = &reader, .length = 0 } };
+    opts.body = "ambiguous";
+    try expectError(error.ConflictingRequestBody, client.readResponseHeadOnTransport(exchange.transport(), opts, &wire, &head_buf));
+    opts.body = "";
+    opts.headers = &.{.{ .name = "Content-Length", .value = "0" }};
+    try expectError(error.InvalidHeader, client.readResponseHeadOnTransport(exchange.transport(), opts, &wire, &head_buf));
+    try expectEqual(0, exchange.writes);
+    opts.headers = &.{};
+    _ = try client.readResponseHeadOnTransport(exchange.transport(), opts, &wire, &head_buf);
+    try expectEqualStrings("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", exchange.request.buffered());
+
+    exchange = .{ .request = .fixed(&capture), .response = reply };
+    opts.upload.?.length = 0x1_0000_0001;
+    try expectError(error.EndOfStream, client.readResponseHeadOnTransport(exchange.transport(), opts, &wire, &head_buf));
+    try expectEqualStrings("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 4294967297\r\n\r\n", exchange.request.buffered());
+    try expectEqual(0, exchange.reads);
+    try expect(std.mem.allEqual(u8, &wire, 0));
+}
+
+test "caller inspects response head before streaming fixed, chunked, and close-delimited bodies" {
+    const row = "0123456789abcdef";
+    const payload = row ++ row ++ row ++ row;
+    const Reply = struct { framing: []const u8, body: []const u8 };
+    for ([_]Reply{
+        .{ .framing = "Content-Length: 64\r\n", .body = payload },
+        .{ .framing = "Transfer-Encoding: chunked\r\n", .body = "40;ext=y\r\n" ++ payload ++ "\r\n0\r\nTag: ok\r\n\r\n" },
+        .{ .framing = "", .body = payload },
+    }) |reply| {
+        var response: [512]u8 = undefined;
+        const bytes = try std.fmt.bufPrint(&response, "HTTP/1.1 200 OK\r\nETag: \"abc\"\r\n{s}\r\n{s}", .{ reply.framing, reply.body });
+        var request: [64]u8 = undefined;
+        var exchange: Exchange = .{ .request = .fixed(&request), .response = bytes };
+        var wire: [96]u8 = undefined;
+        var head_buf: [91]u8 = undefined;
+        var output: [payload.len]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&output);
+        var head = try client.readResponseHeadOnTransport(exchange.transport(), .{}, &wire, &head_buf);
+        try expectEqual(200, head.status);
+        try expectEqualStrings("\"abc\"", head.getHeader("etag").?);
+        try expect(head.initial_body.len > 0 and head.initial_body.len < reply.body.len);
+        try expectEqual(0, writer.buffered().len);
+        try expectEqual(payload.len, try head.writeBodyTo(exchange.transport(), &writer, wire[0..7], payload.len));
+        try expectEqualStrings(payload, writer.buffered());
+        try expectEqualStrings("\"abc\"", head.getHeader("etag").?);
+        try expectError(error.BodyAlreadyRead, head.writeBodyTo(exchange.transport(), &writer, &wire, payload.len));
+    }
+}
+
+test "streamed bodies enforce framing, writer limits and read budgets" {
+    const Case = struct { wire: []const u8, limit: u64, err: anyerror, cap: u32 = 0 };
+    for ([_]Case{
+        .{ .wire = "Content-Length: 4\r\n\r\nabc", .limit = 4, .err = error.Incomplete },
+        .{ .wire = "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n", .limit = 3, .err = error.Incomplete },
+        .{ .wire = "Content-Length: 4\r\n\r\nabcd", .limit = 3, .err = error.PayloadTooLarge },
+        .{ .wire = "Transfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n", .limit = 3, .err = error.PayloadTooLarge },
+        .{ .wire = "\r\nabcd", .limit = 3, .err = error.PayloadTooLarge },
+        .{ .wire = "Content-Length: 8\r\n\r\n12345678", .limit = 8, .err = error.WriteFailed },
+        .{ .wire = "Content-Length: 6\r\n\r\n123456", .limit = 6, .cap = 1, .err = error.ReadTimeout },
+    }) |case| {
+        var response: [128]u8 = undefined;
+        const bytes = try std.fmt.bufPrint(&response, "HTTP/1.1 200 OK\r\n{s}", .{case.wire});
+        var request: [64]u8 = undefined;
+        var exchange: Exchange = .{ .request = .fixed(&request), .response = bytes };
+        var wire: [96]u8 = undefined;
+        var head_buf: [96]u8 = undefined;
+        const head_len = std.mem.indexOf(u8, bytes, "\r\n\r\n").? + 4;
+        var head = try client.readResponseHeadOnTransport(exchange.transport(), .{ .max_read_calls = case.cap }, &wire, head_buf[0..head_len]);
+        var output: [4]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&output);
+        try expectError(case.err, head.writeBodyTo(exchange.transport(), &writer, wire[0..3], case.limit));
+        try expect(writer.buffered().len <= case.limit);
+    }
+}
+
+test "bodyless responses leave the writer and transport untouched" {
+    for ([_][]const u8{
+        "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\n\r\n",
+        "HTTP/1.1 304 Not Modified\r\nContent-Length: 50\r\n\r\n",
+    }, 0..) |response, i| {
+        var request: [64]u8 = undefined;
+        var exchange: Exchange = .{ .request = .fixed(&request), .response = response };
+        var wire: [96]u8 = undefined;
+        var head_buf: [96]u8 = undefined;
+        var head = try client.readResponseHeadOnTransport(exchange.transport(), .{ .method = if (i == 0) .HEAD else .GET }, &wire, &head_buf);
+        var writer: std.Io.Writer = .fixed(&.{});
+        try expectEqual(0, try head.writeBodyTo(exchange.transport(), &writer, &.{}, 0));
+        try expectEqual(1, exchange.reads);
+    }
+}
+
+test "complete exchange selects a writer from the final response head" {
+    const Sink = struct {
+        writer: std.Io.Writer,
+        fn select(ctx: *anyopaque, head: *const client.ResponseHead) !*std.Io.Writer {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (head.status != 200) return error.UnexpectedStatus;
+            if (!std.mem.eql(u8, head.getHeader("ETag") orelse "", "ok")) return error.UnexpectedTag;
+            return &self.writer;
+        }
+    };
+    var request: [96]u8 = undefined;
+    var wire: [96]u8 = undefined;
+    var head_buf: [61]u8 = undefined;
+    var output: [256]u8 = undefined;
+    var sink: Sink = .{ .writer = .fixed(&output) };
+    const opts: client.RequestOptions = .{ .response_sink = .{ .ctx = &sink, .selectWriter = Sink.select } };
+    var exchange: Exchange = .{ .request = .fixed(&request), .response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\nignore" };
+    try expectError(error.UnexpectedStatus, client.executeOnTransport(exchange.transport(), opts, &wire, &head_buf));
+    try expectEqual(0, sink.writer.buffered().len);
+
+    const body: [256]u8 = @splat('s');
+    exchange = .{ .request = .fixed(&request), .response = "HTTP/1.1 200 OK\r\nETag: ok\r\nContent-Length: 256\r\n\r\n" ++ body };
+    const response = try client.executeOnTransport(exchange.transport(), opts, &wire, &head_buf);
+    try expectEqualStrings("ok", response.getHeader("etag").?);
+    try expectEqual(body.len, response.streamed_bytes.?);
+    try expectEqualStrings(&body, sink.writer.buffered());
+    try expectEqual(0, response.body.len);
+    try expect(std.mem.allEqual(u8, &wire, 0));
+}
