@@ -72,6 +72,9 @@ jobs:
           test "$(curl -sk --http1.1 -H 'Authorization: Bearer ci-smoke' https://127.0.0.1:18443/admin/health)" = '{"status":"ok"}'
           wait $SRV_PID
 
+      - name: Verify Linux certificate-directory startup and preservation
+        run: python3 tests/cert_directory.py zig-out/bin/sluice-server
+
       - name: Live ReleaseFast 8-probe sluice-audit gate + SIGTERM drain
         run: |
           zig build -Doptimize=ReleaseFast
