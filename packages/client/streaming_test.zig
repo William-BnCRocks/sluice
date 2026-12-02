@@ -296,3 +296,30 @@ test "buffered and streamed responses reject prefetched bytes beyond the message
         }
     }
 }
+
+test "streaming rejects overlapping exchange buffers before sending" {
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    var shared: [256]u8 = undefined;
+    var request: [128]u8 = undefined;
+    var reader: std.Io.Reader = .fixed("");
+    var writer: std.Io.Writer = .fixed(&.{});
+    const sink = client.ResponseSink{
+        .ctx = &writer,
+        .selectWriter = struct {
+            fn select(ctx: *anyopaque, _: *const client.ResponseHead) !*std.Io.Writer {
+                return @ptrCast(@alignCast(ctx));
+            }
+        }.select,
+    };
+    var exchange: Exchange = .{ .request = .fixed(&request), .response = reply };
+    const upload: client.RequestOptions = .{ .upload = .{ .reader = &reader, .length = 0 } };
+    try expectError(error.OverlappingBuffers, client.readResponseHeadOnTransport(exchange.transport(), upload, &shared, &shared));
+    try expectError(error.OverlappingBuffers, client.executeOnTransport(exchange.transport(), .{ .response_sink = sink }, shared[32..], shared[0..64]));
+    try expectError(error.OverlappingBuffers, client.executeOnTransport(exchange.transport(), .{ .response_sink = sink }, shared[0..64], shared[32..]));
+    try expectEqual(0, exchange.writes);
+
+    _ = try client.readResponseHeadOnTransport(exchange.transport(), upload, shared[0..128], shared[128..]);
+    exchange = .{ .request = .fixed(&request), .response = reply };
+    const response = try client.executeOnTransport(exchange.transport(), .{}, &shared, &shared);
+    try expectEqualStrings("ok", response.body);
+}

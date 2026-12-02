@@ -120,11 +120,26 @@ test "bounded Windows TCP operations transfer bytes and cancel a pending read an
     try std.testing.expectEqual(1, try read(io, peer.socket.handle, &bytes, deadline));
     try std.testing.expectEqual(@as(u8, 'b'), bytes[0]);
 
+    const WriteProbe = struct {
+        threadlocal var checks: usize = 0;
+
+        fn checkCancel(userdata: ?*anyopaque) std.Io.Cancelable!void {
+            checks += 1;
+            return std.testing.io.vtable.checkCancel(userdata);
+        }
+    };
+    var write_vtable = io.vtable.*;
+    write_vtable.checkCancel = WriteProbe.checkCancel;
+    const write_io: std.Io = .{ .userdata = io.userdata, .vtable = &write_vtable };
     const block: [128 * 1024]u8 = @splat(1);
-    const write_deadline = std.Io.Clock.awake.now(io).nanoseconds + 100 * std.time.ns_per_ms;
     for (0..1024) |_| {
-        _ = write(io, stream.socket.handle, &block, write_deadline) catch |err| {
+        WriteProbe.checks = 0;
+        const write_deadline = std.Io.Clock.awake.now(io).nanoseconds + 500 * std.time.ns_per_ms;
+        _ = write(write_io, stream.socket.handle, &block, write_deadline) catch |err| {
             try std.testing.expectEqual(error.ReadTimeout, err);
+            // One check precedes submission. Two more require a pending send
+            // whose native event wait timed out and re-entered the wait loop.
+            try std.testing.expect(WriteProbe.checks >= 3);
             return;
         };
     }

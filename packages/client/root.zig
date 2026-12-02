@@ -503,18 +503,29 @@ pub const ResponseHead = struct {
     }
 };
 
+fn buffersOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const start_a = @intFromPtr(a.ptr);
+    const start_b = @intFromPtr(b.ptr);
+    return if (start_a <= start_b) start_b - start_a < a.len else start_a - start_b < b.len;
+}
+
 /// Encodes and sends `opts` over `transport`, wipes `wire_scratch` with `secureZero`
 /// immediately after write (and on any encoding error), skips 1xx interim response
 /// heads (`100`..`199` except `101 Switching Protocols`), and returns the final
 /// response head plus any initial body bytes already received. A streaming upload
 /// can receive a rejection before sending its full body. Close a caller-owned
-/// connection after an upload rejection.
+/// connection after an upload rejection. Streaming uploads and response sinks
+/// require disjoint wire_scratch and head_buf storage.
 pub fn readResponseHeadOnTransport(
     transport: Transport,
     opts: RequestOptions,
     wire_scratch: []u8,
     head_buf: []u8,
 ) !ResponseHead {
+    if ((opts.upload != null or opts.response_sink != null) and buffersOverlap(wire_scratch, head_buf)) {
+        return error.OverlappingBuffers;
+    }
     var receiver: HeadReader = .{ .head_buf = head_buf };
     if (try sendRequest(transport, opts, wire_scratch, &receiver)) |early| return early;
     return (try receiver.readHead(transport, opts, false)).?;
@@ -762,6 +773,16 @@ const TcpTransportCtx = struct {
     per_write_ms: u32 = 0,
     deadline_ns: ?i96,
 
+    fn transport(self: *TcpTransportCtx) Transport {
+        return .{
+            .ctx = self,
+            .writeAllFn = writeAll,
+            .readFn = read,
+            .readAvailableFn = readAvailable,
+            .checkActiveFn = checkActive,
+        };
+    }
+
     fn checkActive(ctx_raw: *anyopaque) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
         try self.io.checkCancel();
@@ -854,13 +875,7 @@ pub fn readResponseHead(
         .per_write_ms = opts.write_timeout_ms,
         .deadline_ns = computeDeadlineFromTimeoutMs(io, opts.total_timeout_ms),
     };
-    return readResponseHeadOnTransport(.{
-        .ctx = &tctx,
-        .writeAllFn = TcpTransportCtx.writeAll,
-        .readFn = TcpTransportCtx.read,
-        .readAvailableFn = TcpTransportCtx.readAvailable,
-        .checkActiveFn = TcpTransportCtx.checkActive,
-    }, opts, wire_scratch, head_buf);
+    return readResponseHeadOnTransport(tctx.transport(), opts, wire_scratch, head_buf);
 }
 
 /// Connects to `addr` (enforcing `opts.ssrf_policy`), applies read/write timeouts,
@@ -886,13 +901,7 @@ pub fn requestHttp1(
         .per_write_ms = opts.write_timeout_ms,
         .deadline_ns = computeDeadlineFromTimeoutMs(io, opts.total_timeout_ms),
     };
-    const response = try executeOnTransport(.{
-        .ctx = &tctx,
-        .writeAllFn = TcpTransportCtx.writeAll,
-        .readFn = TcpTransportCtx.read,
-        .readAvailableFn = TcpTransportCtx.readAvailable,
-        .checkActiveFn = TcpTransportCtx.checkActive,
-    }, opts, wire_scratch, resp_buf);
+    const response = try executeOnTransport(tctx.transport(), opts, wire_scratch, resp_buf);
     try io.checkCancel();
     try checkDeadline(io, tctx.deadline_ns);
     return response;
@@ -1425,35 +1434,38 @@ test "TCP progress renews the write timeout and preserves caller socket flags" {
     try std.testing.expectEqual(flags, std.posix.system.fcntl(stream.handle(), std.posix.F.GETFL, @as(usize, 0)));
 }
 
-test "requestHttp1 rechecks the total deadline after the response sink finishes" {
+test "TCP writer selection exhausts the deadline before delivering prefetched body bytes" {
     const io = std.testing.io;
     var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 1);
     defer listener.close(io);
-    const Server = struct {
-        fn run(l: *core_io.os_driver.TcpListener, thread_io: std.Io) void {
-            var peer = l.accept(thread_io) catch return;
-            defer peer.close(thread_io);
-            var request: [256]u8 = undefined;
-            _ = peer.read(thread_io, &request) catch return;
-            peer.writeAll(thread_io, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx") catch return;
-        }
-        fn select(ctx: *anyopaque, _: *const ResponseHead) !*std.Io.Writer {
-            try std.testing.io.sleep(.fromMilliseconds(150), .awake);
-            return @ptrCast(@alignCast(ctx));
+    var stream = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer stream.close(io);
+    var peer = try listener.accept(io);
+    defer peer.close(io);
+    try peer.writeAll(io, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx");
+
+    var tcp: TcpTransportCtx = .{ .io = io, .stream = &stream, .deadline_ns = null };
+    const Sink = struct {
+        tcp: *TcpTransportCtx,
+        writer: std.Io.Writer,
+        selected: bool = false,
+        fn select(ctx: *anyopaque, head: *const ResponseHead) !*std.Io.Writer {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try std.testing.expectEqual(200, head.status);
+            self.selected = true;
+            self.tcp.deadline_ns = std.Io.Clock.awake.now(self.tcp.io).nanoseconds;
+            return &self.writer;
         }
     };
-    const thread = try std.Thread.spawn(.{}, Server.run, .{ &listener, io });
-    defer thread.join();
     var out: [1]u8 = undefined;
-    var sink: std.Io.Writer = .fixed(&out);
+    var sink: Sink = .{ .tcp = &tcp, .writer = .fixed(&out) };
     var wire: [128]u8 = undefined;
     var head: [128]u8 = undefined;
-    try std.testing.expectError(error.ReadTimeout, requestHttp1(io, listener.bound_addr, .{
-        .ssrf_policy = .{ .allow_loopback = true },
-        .total_timeout_ms = 80,
-        .response_sink = .{ .ctx = &sink, .selectWriter = Server.select },
+    try std.testing.expectError(error.ReadTimeout, executeOnTransport(tcp.transport(), .{
+        .response_sink = .{ .ctx = &sink, .selectWriter = Sink.select },
     }, &wire, &head));
-    try std.testing.expectEqual(0, sink.buffered().len);
+    try std.testing.expect(sink.selected);
+    try std.testing.expectEqual(0, sink.writer.buffered().len);
 }
 
 test "requestHttp1 enforces SsrfPolicy before connect and completes live loopback exchange" {

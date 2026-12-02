@@ -57,7 +57,7 @@ ZIG_GLOBAL_CACHE_DIR=/opt/zig-cache zig build test -Dprofile=full --summary all
 
 ### Streaming HTTP client bodies
 
-Pass a reader and its byte length in `RequestOptions.upload`. The client writes the request head and then reads exactly that many bytes in blocks that fit `wire_scratch`. A short reader returns `error.EndOfStream`. To stream a download on a caller-owned transport, inspect the head before selecting a destination.
+Pass a reader and its byte length in `RequestOptions.upload`. The client writes the request head and then reads exactly that many bytes in blocks that fit `wire_scratch`. A short reader returns `error.EndOfStream`. A reader that can block needs its own cancellation or timeout. The client checks the transport deadline between reader calls. Use separate buffers for `wire_scratch` and `head_buf` when streaming uploads or downloads. To stream a download on a caller-owned transport, inspect the head before selecting a destination.
 
 ```zig
 var head = try sluice.client.readResponseHeadOnTransport(transport, .{
