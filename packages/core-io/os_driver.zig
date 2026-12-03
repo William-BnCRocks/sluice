@@ -291,6 +291,17 @@ pub const TcpStream = struct {
         return connectIp(io, toIpAddress(addr));
     }
 
+    /// Connects a TCP stream to an IPv4 endpoint with an optional wall-clock
+    /// deadline (`deadline_ns` on `std.Io.Clock.awake`) and cooperative `CancelToken`.
+    pub fn connectBounded(
+        io: Io,
+        addr: core_io.Address,
+        deadline_ns: ?i96,
+        cancel: ?*const core_io.poller.CancelToken,
+    ) !TcpStream {
+        return connectIpBounded(io, toIpAddress(addr), deadline_ns, cancel);
+    }
+
     /// Connects a TCP stream to an IPv4 or IPv6 endpoint.
     pub fn connectIp(io: Io, ip: net.IpAddress) !TcpStream {
         if (comptime is_windows) {
@@ -311,6 +322,40 @@ pub const TcpStream = struct {
         core_io.poller.setCloseOnExec(stream.socket.handle);
         return .{
             .stream = stream,
+            .peer_addr = peerAddressFromIp(ip),
+            .owns_wsa = false,
+        };
+    }
+
+    /// Connects a TCP stream to an IPv4 or IPv6 endpoint with an optional
+    /// wall-clock deadline and cooperative `CancelToken` across Linux, macOS, and Windows.
+    pub fn connectIpBounded(
+        io: Io,
+        ip: net.IpAddress,
+        deadline_ns: ?i96,
+        cancel: ?*const core_io.poller.CancelToken,
+    ) !TcpStream {
+        if (comptime is_windows) {
+            const connected = try core_io.poller.windowsConnectTcpBounded(io, ip, deadline_ns, cancel);
+            return .{
+                .stream = .{
+                    .socket = .{
+                        .handle = connected.handle,
+                        .address = connected.local_ip,
+                    },
+                },
+                .peer_addr = peerAddressFromIp(ip),
+                .owns_wsa = true,
+            };
+        }
+        const connected = try core_io.poller.posixConnectTcpBounded(io, ip, deadline_ns, cancel);
+        return .{
+            .stream = .{
+                .socket = .{
+                    .handle = connected.handle,
+                    .address = connected.local_ip,
+                },
+            },
             .peer_addr = peerAddressFromIp(ip),
             .owns_wsa = false,
         };

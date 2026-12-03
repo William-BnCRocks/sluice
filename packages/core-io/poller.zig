@@ -173,18 +173,22 @@ pub fn setTcpNoDelay(sock: SocketHandle) void {
 /// Marks `sock` non-inheritable across child process creation (`FD_CLOEXEC` on
 /// POSIX, clearing `HANDLE_FLAG_INHERIT` on Windows).
 pub fn setCloseOnExec(sock: SocketHandle) void {
-    if (!isValid(sock)) return;
+    _ = setCloseOnExecChecked(sock);
+}
+
+fn setCloseOnExecChecked(sock: SocketHandle) bool {
+    if (!isValid(sock)) return false;
     if (comptime is_windows) {
-        _ = ws2.SetHandleInformation(sock, win_handle_flag_inherit, 0);
-        return;
+        return ws2.SetHandleInformation(sock, win_handle_flag_inherit, 0) != 0;
     }
     const fd_flags = std.posix.system.fcntl(sock, std.posix.F.GETFD, @as(usize, 0));
-    if (std.posix.errno(fd_flags) != .SUCCESS) return;
+    if (std.posix.errno(fd_flags) != .SUCCESS) return false;
     const cur_fd: usize = if (@typeInfo(@TypeOf(fd_flags)).int.signedness == .signed)
         @intCast(fd_flags)
     else
         fd_flags;
-    _ = std.posix.system.fcntl(sock, std.posix.F.SETFD, cur_fd | @as(usize, std.posix.FD_CLOEXEC));
+    const set_rc = std.posix.system.fcntl(sock, std.posix.F.SETFD, cur_fd | @as(usize, std.posix.FD_CLOEXEC));
+    return std.posix.errno(set_rc) == .SUCCESS;
 }
 
 fn openWindowsTcpSocket(af: i32) SocketHandle {
@@ -512,13 +516,20 @@ pub fn windowsAcceptTcpBlocking(
 
 pub const WindowsConnectError = error{
     Canceled,
+    AccessDenied,
+    PermissionDenied,
     ConnectionRefused,
+    ConnectionResetByPeer,
     ConnectionTimedOut,
+    Timeout,
     AddressNotAvailable,
+    AddressUnavailable,
     AddressFamilyUnsupported,
     HostUnreachable,
     NetworkUnreachable,
     NetworkDown,
+    ProcessFdQuotaExceeded,
+    SystemFdQuotaExceeded,
     SystemResources,
     Unexpected,
 };
@@ -527,6 +538,33 @@ pub const WindowsConnectedStream = struct {
     handle: SocketHandle,
     local_ip: std.Io.net.IpAddress,
 };
+
+/// Lock-free cooperative cancellation token for outbound dials and transfers.
+pub const CancelToken = struct {
+    canceled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    pub fn cancel(self: *CancelToken) void {
+        self.canceled.store(true, .release);
+    }
+
+    pub fn reset(self: *CancelToken) void {
+        self.canceled.store(false, .release);
+    }
+
+    pub fn isCanceled(self: *const CancelToken) bool {
+        return self.canceled.load(.acquire);
+    }
+
+    pub fn check(self: *const CancelToken) error{Canceled}!void {
+        if (self.isCanceled()) return error.Canceled;
+    }
+};
+
+/// Checks both `std.Io` task cancellation and an optional `CancelToken`.
+pub fn checkCanceled(io: std.Io, token: ?*const CancelToken) error{Canceled}!void {
+    try io.checkCancel();
+    if (token) |tok| try tok.check();
+}
 
 fn mapWsaConnectError(werr: i32) WindowsConnectError {
     return switch (werr) {
@@ -547,8 +585,20 @@ fn mapWsaConnectError(werr: i32) WindowsConnectError {
 /// unwrapping, and local `getsockname` resolution. Acquires one Winsock2
 /// reference on success.
 pub fn windowsConnectTcp(io: std.Io, raw_ip: std.Io.net.IpAddress) WindowsConnectError!WindowsConnectedStream {
+    return windowsConnectTcpBounded(io, raw_ip, null, null);
+}
+
+pub fn windowsConnectTcpBounded(
+    io: std.Io,
+    raw_ip: std.Io.net.IpAddress,
+    deadline_ns: ?i96,
+    cancel: ?*const CancelToken,
+) WindowsConnectError!WindowsConnectedStream {
     if (comptime !is_windows) unreachable;
-    try io.checkCancel();
+    try checkCanceled(io, cancel);
+    if (deadline_ns) |dl| {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ConnectionTimedOut;
+    }
     try wsaAcquire();
     errdefer wsaRelease();
 
@@ -577,17 +627,23 @@ pub fn windowsConnectTcp(io: std.Io, raw_ip: std.Io.net.IpAddress) WindowsConnec
             return mapWsaConnectError(werr);
         }
         while (true) {
-            try io.checkCancel();
+            try checkCanceled(io, cancel);
+            const wait_ms = computeSliceWaitMs(io, deadline_ns) catch return error.ConnectionTimedOut;
             var pfd = [1]WsaPollFd{.{
                 .fd = sock,
                 .events = win_poll_wrnorm,
                 .revents = 0,
             }};
-            const prc = ws2.WSAPoll(&pfd, 1, 50);
+            const prc = ws2.WSAPoll(&pfd, 1, @min(wait_ms, 25));
             if (prc < 0) return mapWsaConnectError(ws2.WSAGetLastError());
             const so_err: i32 = @bitCast(getWindowsSocketU32Option(sock, win_so_error));
             if (so_err != 0) return mapWsaConnectError(so_err);
-            if (prc == 0) continue;
+            if (prc == 0) {
+                if (deadline_ns) |dl| {
+                    if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ConnectionTimedOut;
+                }
+                continue;
+            }
             if ((pfd[0].revents & (win_poll_err | win_poll_nval)) != 0) {
                 return error.ConnectionRefused;
             }
@@ -596,6 +652,11 @@ pub fn windowsConnectTcp(io: std.Io, raw_ip: std.Io.net.IpAddress) WindowsConnec
                 return error.ConnectionRefused;
             }
         }
+    }
+
+    try checkCanceled(io, cancel);
+    if (deadline_ns) |dl| {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ConnectionTimedOut;
     }
 
     setTcpNoDelay(sock);
@@ -614,6 +675,140 @@ pub fn windowsConnectTcp(io: std.Io, raw_ip: std.Io.net.IpAddress) WindowsConnec
     };
 }
 
+fn mapPosixConnectErrno(err: std.posix.E) WindowsConnectError {
+    return switch (err) {
+        .ACCES => error.AccessDenied,
+        .PERM => error.PermissionDenied,
+        .CONNREFUSED => error.ConnectionRefused,
+        .CONNRESET => error.ConnectionResetByPeer,
+        .TIMEDOUT => error.Timeout,
+        .ADDRNOTAVAIL => error.AddressUnavailable,
+        .AFNOSUPPORT => error.AddressFamilyUnsupported,
+        .HOSTUNREACH => error.HostUnreachable,
+        .NETUNREACH => error.NetworkUnreachable,
+        .NETDOWN => error.NetworkDown,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NOBUFS, .NOMEM => error.SystemResources,
+        else => error.Unexpected,
+    };
+}
+
+pub fn posixConnectTcpBounded(
+    io: std.Io,
+    raw_ip: std.Io.net.IpAddress,
+    deadline_ns: ?i96,
+    cancel: ?*const CancelToken,
+) WindowsConnectError!WindowsConnectedStream {
+    if (comptime is_windows) unreachable;
+    try checkCanceled(io, cancel);
+    if (deadline_ns) |dl| {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ConnectionTimedOut;
+    }
+
+    const af: u32 = switch (raw_ip) {
+        .ip4 => std.posix.AF.INET,
+        .ip6 => std.posix.AF.INET6,
+    };
+    // Zig's Darwin std.c.SOCK defines shim CLOEXEC/NONBLOCK bits (1<<15, 1<<16)
+    // that the Darwin kernel socket(2) syscall rejects with EINVAL.
+    const kernel_has_socket_flags = comptime (!builtin.os.tag.isDarwin() and
+        builtin.os.tag != .haiku and
+        @hasDecl(std.posix.SOCK, "CLOEXEC") and
+        @hasDecl(std.posix.SOCK, "NONBLOCK"));
+    const sock_type: u32 = if (kernel_has_socket_flags)
+        std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC | std.posix.SOCK.NONBLOCK
+    else
+        std.posix.SOCK.STREAM;
+    const sock_rc = std.posix.system.socket(af, sock_type, std.posix.IPPROTO.TCP);
+    const sock_err = std.posix.errno(sock_rc);
+    if (sock_err != .SUCCESS) return mapPosixConnectErrno(sock_err);
+    const fd: SocketHandle = @intCast(sock_rc);
+    errdefer closeSocket(fd);
+
+    if (!kernel_has_socket_flags) {
+        if (!setCloseOnExecChecked(fd)) return error.Unexpected;
+        if (!setNonBlocking(fd)) return error.Unexpected;
+    }
+
+    var sa_in: std.posix.sockaddr.in = undefined;
+    var sa_in6: std.posix.sockaddr.in6 = undefined;
+    const rc = switch (raw_ip) {
+        .ip4 => |v4| blk: {
+            sa_in = .{
+                .family = std.posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, v4.port),
+                .addr = @bitCast(v4.bytes),
+            };
+            break :blk std.posix.system.connect(fd, @ptrCast(&sa_in), @sizeOf(std.posix.sockaddr.in));
+        },
+        .ip6 => |v6| blk: {
+            sa_in6 = .{
+                .family = std.posix.AF.INET6,
+                .port = std.mem.nativeToBig(u16, v6.port),
+                .flowinfo = v6.flow,
+                .addr = v6.bytes,
+                .scope_id = v6.interface.index,
+            };
+            break :blk std.posix.system.connect(fd, @ptrCast(&sa_in6), @sizeOf(std.posix.sockaddr.in6));
+        },
+    };
+    const conn_err = std.posix.errno(rc);
+    if (conn_err != .SUCCESS) {
+        if (conn_err != .INPROGRESS and conn_err != .AGAIN and conn_err != .INTR) {
+            return mapPosixConnectErrno(conn_err);
+        }
+        var p = Poller(1){};
+        if (!p.add(fd, 0, false, true)) return error.Unexpected;
+        while (true) {
+            try checkCanceled(io, cancel);
+            const wait_ms = computeSliceWaitMs(io, deadline_ns) catch return error.ConnectionTimedOut;
+            const ready = p.wait(@min(wait_ms, 25));
+            if (ready == 0) {
+                if (deadline_ns) |dl| {
+                    if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ConnectionTimedOut;
+                }
+                continue;
+            }
+            var so_err_code: c_int = 0;
+            var so_err_len: std.posix.socklen_t = @sizeOf(c_int);
+            const gso_rc = std.posix.system.getsockopt(
+                fd,
+                std.posix.SOL.SOCKET,
+                std.posix.SO.ERROR,
+                std.mem.asBytes(&so_err_code),
+                &so_err_len,
+            );
+            if (std.posix.errno(gso_rc) != .SUCCESS) return error.Unexpected;
+            if (so_err_code != 0) {
+                const e: std.posix.E = @fromBackingInt(@intCast(@as(u16, @intCast(so_err_code))));
+                return mapPosixConnectErrno(e);
+            }
+            break;
+        }
+    }
+
+    try checkCanceled(io, cancel);
+    if (deadline_ns) |dl| {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ConnectionTimedOut;
+    }
+
+    if (!setBlocking(fd)) return error.Unexpected;
+    setTcpNoDelay(fd);
+
+    var local_buf: [128]u8 align(8) = @splat(0);
+    var local_len: std.posix.socklen_t = @intCast(local_buf.len);
+    const local_ip: std.Io.net.IpAddress = if (std.posix.errno(std.posix.system.getsockname(fd, @ptrCast(&local_buf), &local_len)) == .SUCCESS)
+        decodeIpAddressSockaddr(&local_buf, @intCast(local_len)) orelse defaultUnspecifiedIp(raw_ip)
+    else
+        defaultUnspecifiedIp(raw_ip);
+
+    return .{
+        .handle = fd,
+        .local_ip = local_ip,
+    };
+}
+
 fn defaultUnspecifiedIp(ip: std.Io.net.IpAddress) std.Io.net.IpAddress {
     return switch (ip) {
         .ip4 => .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } },
@@ -623,10 +818,11 @@ fn defaultUnspecifiedIp(ip: std.Io.net.IpAddress) std.Io.net.IpAddress {
 
 fn computeSliceWaitMs(io: std.Io, deadline_ns: ?i96) error{WouldBlock}!i32 {
     if (deadline_ns) |dl| {
-        const rem_ns = dl - std.Io.Clock.awake.now(io).nanoseconds;
-        if (rem_ns <= 0) return error.WouldBlock;
+        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        if (now_ns >= dl) return error.WouldBlock;
+        const rem_ns = @min(dl - now_ns, @as(i96, 50) * std.time.ns_per_ms);
         const rem_ms: i96 = @divTrunc(rem_ns + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
-        return @intCast(@min(@as(i96, 50), @max(@as(i96, 1), rem_ms)));
+        return @intCast(@max(@as(i96, 1), rem_ms));
     }
     return 50;
 }

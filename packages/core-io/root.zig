@@ -13,6 +13,7 @@ pub const Poller = poller.Poller;
 pub const AcceptError = poller.AcceptError;
 pub const AcceptOutcome = poller.AcceptOutcome;
 pub const AcceptPeerOutcome = poller.AcceptPeerOutcome;
+pub const CancelToken = poller.CancelToken;
 pub const pump = @import("pump.zig");
 pub const SimStreamPair = @import("sim_stream.zig").SimStreamPair;
 pub const tcp_pump = @import("tcp_pump.zig");
