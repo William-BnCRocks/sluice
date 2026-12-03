@@ -9,6 +9,10 @@
 //! duplicate handling are unchanged. It frees the context of an early exit
 //! exactly once, before the store is closed. Other hosts use `Bundle.rescan`.
 //!
+//! A null from `CertEnumCertificatesInStore` is accepted as the end of the
+//! store only for the documented end-of-store codes; any other last error is
+//! an enumeration failure and the scan fails with `error.Unexpected`.
+//!
 //! On error the bundle is left empty (its capacity is kept, so it still needs
 //! `deinit`); a partly enumerated store is never returned as the system roots.
 const std = @import("std");
@@ -42,8 +46,8 @@ fn rescanWindows(bundle: *Bundle, gpa: std.mem.Allocator, now_sec: i64) Error!vo
     // Runs after the loop's errdefer, so no context is outstanding here.
     defer std.debug.assert(crypt32.CertCloseStore(store, .{ .CHECK = std.debug.runtime_safety }).toBool());
 
-    // Each call frees the context passed to it; a null result ends the walk
-    // with nothing left to free.
+    // Each call frees the context passed to it, even when it fails; a null
+    // result ends the walk with nothing left to free.
     var next = crypt32.CertEnumCertificatesInStore(store, null);
     while (next) |context| : (next = crypt32.CertEnumCertificatesInStore(store, context)) {
         errdefer std.debug.assert(crypt32.CertFreeCertificateContext(context).toBool());
@@ -51,7 +55,21 @@ fn rescanWindows(bundle: *Bundle, gpa: std.mem.Allocator, now_sec: i64) Error!vo
         try bundle.bytes.appendSlice(gpa, context.pbCertEncoded[0..context.cbCertEncoded]);
         try bundle.parseCert(gpa, start, now_sec);
     }
+    // Read the last error of the null result before any other Win32 call.
+    try enumerationEnd(w.GetLastError());
     bundle.bytes.shrinkAndFree(gpa, bundle.bytes.items.len);
+}
+
+/// Whether the last error after a null `CertEnumCertificatesInStore` result
+/// means the whole store was enumerated. `CRYPT_E_NOT_FOUND` is the end of the
+/// store, and `ERROR_NO_MORE_FILES` is its documented form for external
+/// stores. Other codes are not passed to `unexpectedError`, whose trace names
+/// the code and is not meant for values outside `Win32Error`.
+fn enumerationEnd(status: std.os.windows.Win32Error) error{Unexpected}!void {
+    switch (status) {
+        .CRYPT_E_NOT_FOUND, .NO_MORE_FILES => {},
+        else => return error.Unexpected,
+    }
 }
 
 fn expectEmpty(bundle: Bundle) !void {
@@ -68,11 +86,27 @@ test "rescanSystemRoots reports allocation failure and leaves no partial roots" 
     try expectEmpty(bundle);
 }
 
+test "rescanSystemRoots accepts only end-of-store codes after the last root" {
+    try enumerationEnd(.CRYPT_E_NOT_FOUND);
+    try enumerationEnd(.NO_MORE_FILES);
+    try std.testing.expectError(error.Unexpected, enumerationEnd(.SUCCESS));
+    try std.testing.expectError(error.Unexpected, enumerationEnd(.ACCESS_DENIED));
+    try std.testing.expectError(error.Unexpected, enumerationEnd(.NOT_ENOUGH_MEMORY));
+    // E_INVALIDARG, which has no `Win32Error` name.
+    try std.testing.expectError(error.Unexpected, enumerationEnd(@fromBackingInt(@intCast(0x80070057))));
+}
+
 test "rescanSystemRoots on Windows returns OutOfMemory at every allocation instead of aborting" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const now = std.Io.Clock.real.now(io);
+
+    var counter: std.testing.FailingAllocator = .init(gpa, .{});
+    var full: Bundle = .empty;
+    defer full.deinit(gpa);
+    try rescanSystemRoots(&full, counter.allocator(), io, now);
+    if (full.map.count() == 0) return error.SkipZigTest; // empty ROOT store: nothing is allocated
 
     // Allocation failure before, during and after the enumeration of a
     // context. Before the fix the first one aborted in CertCloseStore.
@@ -82,12 +116,6 @@ test "rescanSystemRoots on Windows returns OutOfMemory at every allocation inste
         try std.testing.expectError(error.OutOfMemory, rescanSystemRoots(&bundle, std.testing.failing_allocator, io, now));
         try expectEmpty(bundle);
     }
-
-    var counter: std.testing.FailingAllocator = .init(gpa, .{});
-    var full: Bundle = .empty;
-    defer full.deinit(gpa);
-    try rescanSystemRoots(&full, counter.allocator(), io, now);
-    if (full.map.count() == 0) return error.SkipZigTest; // empty ROOT store: nothing is allocated
 
     for (0..counter.allocations) |fail_index| {
         var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
