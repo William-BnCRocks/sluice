@@ -736,13 +736,11 @@ test "os_driver live UDP loopback batched sendBatch and receiveOne" {
     try std.testing.expectEqual(@as(u32, 2), sent);
 
     var rx1: [core_io.datagram_bytes_max]u8 = undefined;
-    var rx2: [core_io.datagram_batch_max]u8 = undefined;
-    _ = &rx2;
-    var rx2_buf: [core_io.datagram_bytes_max]u8 = undefined;
+    var rx2: [core_io.datagram_bytes_max]u8 = undefined;
     const p1 = try srv.receiveOne(io, &rx1);
-    const p2 = try srv.receiveOne(io, &rx2_buf);
+    const p2 = try srv.receiveOne(io, &rx2);
     try std.testing.expectEqualStrings("quic-pkt-1", rx1[0..p1.len]);
-    try std.testing.expectEqualStrings("quic-pkt-2", rx2_buf[0..p2.len]);
+    try std.testing.expectEqualStrings("quic-pkt-2", rx2[0..p2.len]);
 }
 
 test "acceptIfReady captures client peer_addr, full socket address, and ephemeral port" {
