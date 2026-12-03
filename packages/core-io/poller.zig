@@ -248,10 +248,9 @@ pub fn setNonBlocking(sock: SocketHandle) bool {
 pub fn setBlocking(sock: SocketHandle) bool {
     if (!isValid(sock)) return false;
     if (comptime is_windows) {
-        // Owned Windows sockets remain permanently non-blocking (`FIONBIO = 1`) so
-        // `WSAPoll`-backed accept/read/write wrappers stay cancellable even after
-        // callers such as `serveHttp1Listener` or `serveTlsListener` exit.
-        return setNonBlocking(sock);
+        wsaEnsureInitialized() catch return false;
+        var mode: u32 = 0;
+        return ws2.ioctlsocket(sock, win_fionbio, &mode) == 0;
     }
     const flags_rc = std.posix.system.fcntl(sock, std.posix.F.GETFL, @as(usize, 0));
     if (std.posix.errno(flags_rc) != .SUCCESS) return false;
@@ -299,7 +298,7 @@ pub fn encodeSockaddrWindows(ip: std.Io.net.IpAddress, out: *[128]u8) i32 {
         .ip6 => |v6| {
             std.mem.writeInt(u16, out[0..2], @intCast(win_af_inet6), .little);
             std.mem.writeInt(u16, out[2..4], v6.port, .big);
-            std.mem.writeInt(u32, out[4..8], v6.flow, .big);
+            std.mem.writeInt(u32, out[4..8], v6.flow, native_endian);
             @memcpy(out[8..24], &v6.bytes);
             std.mem.writeInt(u32, out[24..28], v6.interface.index, .little);
             return 28;
@@ -331,7 +330,7 @@ pub fn decodeIpAddressSockaddr(storage: *const [128]u8, len: usize) ?std.Io.net.
     }
     if (isInet6Family(family) and len >= 28) {
         const port = std.mem.readInt(u16, storage[2..4], .big);
-        const flow = std.mem.readInt(u32, storage[4..8], .big);
+        const flow = std.mem.readInt(u32, storage[4..8], native_endian);
         const scope_id = std.mem.readInt(u32, storage[24..28], native_endian);
         return .{ .ip6 = .{
             .bytes = storage[8..24].*,
@@ -1159,20 +1158,36 @@ test "encodeSockaddrWindows, decodeIpAddressSockaddr, and unwrapIpv4MappedIpAddr
     const v6_in = std.Io.net.IpAddress{ .ip6 = .{
         .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
         .port = 9443,
-        .flow = 7,
+        .flow = 0x01020304,
         .interface = .{ .index = 3 },
     } };
     const v6_len = encodeSockaddrWindows(v6_in, &storage);
     try std.testing.expectEqual(@as(i32, 28), v6_len);
     try std.testing.expectEqual(@as(u16, @intCast(win_af_inet6)), std.mem.readInt(u16, storage[0..2], .little));
+    try std.testing.expectEqual(@as(u32, 0x01020304), std.mem.readInt(u32, storage[4..8], native_endian));
     try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, storage[24..28], .little));
     writeNativeTestFamily(&storage, 28, native_af_inet6);
     std.mem.writeInt(u32, storage[24..28], 3, native_endian);
     const v6_out = decodeIpAddressSockaddr(&storage, @intCast(v6_len)) orelse return error.DecodeFailed;
     try std.testing.expectEqual(v6_in.ip6.bytes, v6_out.ip6.bytes);
     try std.testing.expectEqual(@as(u16, 9443), v6_out.ip6.port);
-    try std.testing.expectEqual(@as(u32, 7), v6_out.ip6.flow);
+    try std.testing.expectEqual(@as(u32, 0x01020304), v6_out.ip6.flow);
     try std.testing.expectEqual(@as(u32, 3), v6_out.ip6.interface.index);
+
+    if (comptime !is_windows) {
+        var native_in6: std.posix.sockaddr.in6 = std.mem.zeroes(std.posix.sockaddr.in6);
+        native_in6.family = std.posix.AF.INET6;
+        native_in6.port = std.mem.nativeToBig(u16, 9443);
+        native_in6.flowinfo = 0x12345678;
+        native_in6.addr = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        native_in6.scope_id = 3;
+        storage = @splat(0);
+        @memcpy(storage[0..@sizeOf(std.posix.sockaddr.in6)], std.mem.asBytes(&native_in6));
+        const native_v6 = decodeIpAddressSockaddr(&storage, @sizeOf(std.posix.sockaddr.in6)) orelse return error.DecodeFailed;
+        try std.testing.expectEqual(@as(u16, 9443), native_v6.ip6.port);
+        try std.testing.expectEqual(@as(u32, 0x12345678), native_v6.ip6.flow);
+        try std.testing.expectEqual(@as(u32, 3), native_v6.ip6.interface.index);
+    }
 
     // Foreign-OS AF_INET6 values must be rejected on the current target.
     const foreign_af6: u16 = if (native_af_inet6 == 10) 28 else 10;
