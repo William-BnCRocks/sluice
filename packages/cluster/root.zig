@@ -27,13 +27,15 @@ pub const AcmeLeaseCoordinator = struct {
     /// Attempts to acquire or renew a leader lease for `resource_hash`.
     /// Returns true if `node_id` now holds the active lease. An expired lease
     /// on a different resource is reclaimed only when no free slot remains.
+    /// Returns error.LeaseExpiryOverflow, leaving every lease unchanged, when
+    /// `now_epoch + ttl_sec` does not fit in an i64.
     pub fn tryAcquire(
         self: *AcmeLeaseCoordinator,
         resource_hash: u64,
         node_id: u64,
         now_epoch: i64,
         ttl_sec: u32,
-    ) error{LeaseTableFull}!bool {
+    ) error{ LeaseTableFull, LeaseExpiryOverflow }!bool {
         assert(node_id > 0);
         assert(ttl_sec > 0);
 
@@ -45,8 +47,9 @@ pub const AcmeLeaseCoordinator = struct {
             if (lease.occupied) {
                 if (lease.resource_hash == resource_hash) {
                     if (lease.owner_node_id == node_id or now_epoch >= lease.expires_at_epoch) {
+                        const expires_at_epoch = try leaseExpiry(now_epoch, ttl_sec);
                         lease.owner_node_id = node_id;
-                        lease.expires_at_epoch = now_epoch + @as(i64, @intCast(ttl_sec));
+                        lease.expires_at_epoch = expires_at_epoch;
                         return true;
                     }
                     return false;
@@ -60,13 +63,18 @@ pub const AcmeLeaseCoordinator = struct {
         }
 
         const idx = free_idx orelse expired_idx orelse return error.LeaseTableFull;
+        const expires_at_epoch = try leaseExpiry(now_epoch, ttl_sec);
         self.leases[idx] = .{
             .resource_hash = resource_hash,
             .owner_node_id = node_id,
-            .expires_at_epoch = now_epoch + @as(i64, @intCast(ttl_sec)),
+            .expires_at_epoch = expires_at_epoch,
             .occupied = true,
         };
         return true;
+    }
+
+    fn leaseExpiry(now_epoch: i64, ttl_sec: u32) error{LeaseExpiryOverflow}!i64 {
+        return std.math.add(i64, now_epoch, ttl_sec) catch error.LeaseExpiryOverflow;
     }
 
     pub fn release(self: *AcmeLeaseCoordinator, resource_hash: u64, node_id: u64) bool {
@@ -213,6 +221,44 @@ test "AcmeLeaseCoordinator keeps a live matching lease found after an expired sl
     try std.testing.expect(coord.release(domain_hash, 1));
     try std.testing.expect(!coord.leases[cluster_leases_max - 1].occupied);
     try std.testing.expect(coord.leases[0].occupied);
+}
+
+test "AcmeLeaseCoordinator rejects an unrepresentable expiry when reclaiming a full table" {
+    var coord = AcmeLeaseCoordinator{};
+    for (0..cluster_leases_max) |idx| {
+        try std.testing.expect(try coord.tryAcquire(idx + 1, 1, 1000, 60));
+    }
+    const before = coord.leases;
+    const now_epoch = std.math.maxInt(i64);
+    // Every slot has expired, but the reclaimed lease's expiry overflows.
+    try std.testing.expectError(error.LeaseExpiryOverflow, coord.tryAcquire(0xFFFF, 2, now_epoch, 1));
+    try std.testing.expectEqualDeep(before, coord.leases);
+    // An expired resource cannot be taken over with an overflowing expiry either.
+    try std.testing.expectError(error.LeaseExpiryOverflow, coord.tryAcquire(1, 2, now_epoch, 1));
+    try std.testing.expectEqualDeep(before, coord.leases);
+}
+
+test "AcmeLeaseCoordinator rejects an unrepresentable expiry on renewal" {
+    var coord = AcmeLeaseCoordinator{};
+    const domain_hash: u64 = 0xCAFEBABE;
+    const now_epoch = std.math.maxInt(i64) - 60;
+    try std.testing.expect(try coord.tryAcquire(domain_hash, 1, now_epoch, 60));
+    const before = coord.leases;
+    try std.testing.expectError(error.LeaseExpiryOverflow, coord.tryAcquire(domain_hash, 1, now_epoch + 1, 60));
+    try std.testing.expectEqualDeep(before, coord.leases);
+    // A free slot does not hide the overflow for a new resource.
+    try std.testing.expectError(error.LeaseExpiryOverflow, coord.tryAcquire(domain_hash + 1, 1, now_epoch + 1, 60));
+    try std.testing.expectEqualDeep(before, coord.leases);
+}
+
+test "AcmeLeaseCoordinator denies a live lease held by another node even if expiry would overflow" {
+    var coord = AcmeLeaseCoordinator{};
+    const domain_hash: u64 = 0xCAFEBABE;
+    try std.testing.expect(try coord.tryAcquire(domain_hash, 1, std.math.maxInt(i64) - 1, 1));
+    const before = coord.leases;
+    // Still live at maxInt(i64) - 1: node 2 is denied, not reported as overflow.
+    try std.testing.expect(!try coord.tryAcquire(domain_hash, 2, std.math.maxInt(i64) - 1, 60));
+    try std.testing.expectEqualDeep(before, coord.leases);
 }
 
 test "StekRing rotates 3-slot keys, retains decrypt history, and wipes evicted secrets" {
