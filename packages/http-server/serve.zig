@@ -1469,6 +1469,7 @@ pub fn serveHttpPumpListener(
 
     var handled: u32 = 0;
     var drain_deadline_ns: ?i64 = null;
+    var listener_invalid_draining = false;
     while (true) {
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
         if (cfg.handle_signals and global_serve_signal_draining.load(.acquire)) {
@@ -1477,12 +1478,17 @@ pub fn serveHttpPumpListener(
         const is_draining = app.draining.load(.acquire);
         const hit_max = (cfg.max_requests > 0 and handled >= cfg.max_requests);
 
-        if (is_draining or hit_max) {
+        if (is_draining or hit_max or listener_invalid_draining) {
             pump.beginDrain();
             if (drain_deadline_ns == null) {
                 drain_deadline_ns = now_ns + grace_ns;
             }
-            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) break;
+            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) {
+                if (listener_invalid_draining and !is_draining and !hit_max) {
+                    return error.AcceptFailed;
+                }
+                break;
+            }
         }
 
         pump.stepPoll(io, listener, 10, now_ns);
@@ -1495,9 +1501,13 @@ pub fn serveHttpPumpListener(
                 else => {},
             }
         }
-        if (!is_draining and !hit_max and pump.isListenerInvalid()) {
+        if (!is_draining and !hit_max and !listener_invalid_draining and pump.isListenerInvalid()) {
             if (pump.activeCount() == 0) return error.AcceptFailed;
+            listener_invalid_draining = true;
             pump.beginDrain();
+            if (drain_deadline_ns == null) {
+                drain_deadline_ns = now_ns + grace_ns;
+            }
         }
     }
 }
@@ -1562,6 +1572,7 @@ pub fn serveTlsPumpListener(
 
     var handled: u32 = 0;
     var drain_deadline_ns: ?i64 = null;
+    var listener_invalid_draining = false;
     while (true) {
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
         if (cfg.serve.handle_signals and global_serve_signal_draining.load(.acquire)) {
@@ -1570,12 +1581,17 @@ pub fn serveTlsPumpListener(
         const is_draining = app.draining.load(.acquire);
         const hit_max = (cfg.serve.max_requests > 0 and handled >= cfg.serve.max_requests);
 
-        if (is_draining or hit_max) {
+        if (is_draining or hit_max or listener_invalid_draining) {
             pump.beginDrain();
             if (drain_deadline_ns == null) {
                 drain_deadline_ns = now_ns + grace_ns;
             }
-            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) break;
+            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) {
+                if (listener_invalid_draining and !is_draining and !hit_max) {
+                    return error.AcceptFailed;
+                }
+                break;
+            }
         }
 
         pump.stepPoll(io, listener, 10, now_ns);
@@ -1588,9 +1604,13 @@ pub fn serveTlsPumpListener(
                 else => {},
             }
         }
-        if (!is_draining and !hit_max and pump.isListenerInvalid()) {
+        if (!is_draining and !hit_max and !listener_invalid_draining and pump.isListenerInvalid()) {
             if (pump.activeCount() == 0) return error.AcceptFailed;
+            listener_invalid_draining = true;
             pump.beginDrain();
+            if (drain_deadline_ns == null) {
+                drain_deadline_ns = now_ns + grace_ns;
+            }
         }
     }
 }
@@ -2863,4 +2883,68 @@ test "serveHttp1Listener and serveTlsListener stream 160 KiB slice responses lar
             if (b != expected) return error.TestUnexpectedResult;
         }
     }
+}
+
+test "serveHttpPumpListener bounds drain and returns AcceptFailed when listener becomes invalid" {
+    const io = std.testing.io;
+    const App = http_server.Server(.{
+        .routes = &.{
+            .{ .method = .GET, .path = "/ping", .handler = struct {
+                fn handle(_: *const http_server.RequestContext) http_server.Response {
+                    return .{ .status = 200, .body = .{ .slice = "pong" } };
+                }
+            }.handle },
+        },
+    });
+    var app = App{};
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    const listen_fd = listener.handle();
+    var listener_closed_raw = false;
+    defer {
+        if (!listener_closed_raw) {
+            listener.close(io);
+        } else if (comptime @import("builtin").os.tag == .windows) {
+            listener.server.socket.handle = core_io.poller.invalid_socket;
+            listener.close(io);
+        }
+    }
+
+    // Case 1: Invalid listener with zero active connections returns AcceptFailed immediately.
+    var invalid_immediate = listener;
+    invalid_immediate.server.socket.handle = core_io.poller.invalid_socket;
+    try std.testing.expectError(error.AcceptFailed, serveHttpPumpListener(io, App, &app, null, &invalid_immediate, .{
+        .handle_signals = false,
+        .drain_grace_ms = 50,
+    }));
+
+    // Case 2: Listener invalidated while a keep-alive client is connected drains up to drain_grace_ms
+    // and returns AcceptFailed instead of looping indefinitely.
+    var serve_err: ?anyerror = null;
+    const srv = try std.Thread.spawn(.{}, struct {
+        fn run(l: *core_io.os_driver.TcpListener, a: *App, server_io: std.Io, out_err: *?anyerror) void {
+            serveHttpPumpListener(server_io, App, a, null, l, .{
+                .handle_signals = false,
+                .read_timeout_ms = 5_000,
+                .drain_grace_ms = 80,
+            }) catch |err| {
+                out_err.* = err;
+            };
+        }
+    }.run, .{ &listener, &app, io, &serve_err });
+
+    var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer cli.close(io);
+    cli.setTimeouts(2_000, 2_000);
+    try cli.writeAll(io, "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+    var resp_buf: [256]u8 = undefined;
+    const n = try cli.read(io, &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..n], "pong") != null);
+
+    // Close the OS descriptor without mutating `listener` across threads so the server's
+    // poll loop observes an invalid listener while the keep-alive client stays idle.
+    core_io.poller.closeSocket(listen_fd);
+    listener_closed_raw = true;
+
+    srv.join();
+    try std.testing.expectEqual(@as(?anyerror, error.AcceptFailed), serve_err);
 }
