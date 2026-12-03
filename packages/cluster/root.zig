@@ -141,28 +141,82 @@ pub const StekRing = struct {
     }
 };
 
+/// Most serials one delta may carry. Validation compares each serial with the
+/// ones before it, so the bound keeps that work fixed.
+pub const revocation_delta_serials_max: usize = tls.revocations_max;
+
+/// One cluster revocation step. A delta revokes every serial in `serials`
+/// followed by every serial in `serial_bytes`, under every issuer.
 pub const RevocationDelta = struct {
     version: u64,
-    serials: []const u64,
+    /// Nonzero `u64` serials, as written in decimal on the wire.
+    serials: []const u64 = &.{},
+    /// Big-endian RFC 5280 serials. Leading zero octets are ignored; 1..20
+    /// significant octets must remain.
+    serial_bytes: []const []const u8 = &.{},
+
+    fn serialCount(self: RevocationDelta) usize {
+        return self.serials.len + self.serial_bytes.len;
+    }
+
+    /// Canonical bytes of serial `index`; legacy `u64` serials are encoded into `tmp`.
+    fn canonicalSerial(self: RevocationDelta, index: usize, tmp: *[8]u8) error{InvalidSerial}![]const u8 {
+        assert(index < self.serialCount());
+        if (index < self.serials.len) {
+            const serial = self.serials[index];
+            if (serial == 0) return error.InvalidSerial;
+            return tls.encodeU64SerialBytes(serial, tmp);
+        }
+        return tls.normalizeSerialBytes(self.serial_bytes[index - self.serials.len]);
+    }
+
+    /// Reports whether a serial before `index` has the canonical bytes `norm`.
+    /// Call only after those serials were validated.
+    fn repeatsEarlier(self: RevocationDelta, index: usize, norm: []const u8) bool {
+        for (0..index) |earlier| {
+            var tmp: [8]u8 = undefined;
+            const other = self.canonicalSerial(earlier, &tmp) catch unreachable;
+            if (std.mem.eql(u8, other, norm)) return true;
+        }
+        return false;
+    }
 };
 
 /// Applies monotonic cluster-wide mTLS revocation deltas to a local `tls.RevocationList`.
 pub const RevocationSync = struct {
     applied_version: u64 = 0,
 
+    /// Revokes every serial in a newer `delta` under every issuer and returns
+    /// how many were not already revoked that way; an issuer-scoped entry is
+    /// widened in place. A delta whose version is not newer is ignored and
+    /// returns 0. The whole delta is checked first: on any error neither
+    /// `target` nor the applied version changes.
     pub fn applyDelta(
         self: *RevocationSync,
         delta: RevocationDelta,
         target: *tls.RevocationList,
-    ) error{RevocationListFull}!u32 {
+    ) error{ InvalidSerial, DeltaTooLarge, RevocationListFull }!u32 {
+        const count = delta.serialCount();
+        if (count > revocation_delta_serials_max) return error.DeltaTooLarge;
+        var slots_needed: usize = 0;
+        for (0..count) |index| {
+            var tmp: [8]u8 = undefined;
+            const norm = try delta.canonicalSerial(index, &tmp);
+            if (target.hasSerialEntry(norm) or delta.repeatsEarlier(index, norm)) continue;
+            slots_needed += 1;
+        }
         if (delta.version <= self.applied_version) return 0;
+        assert(target.count <= tls.revocations_max);
+        if (slots_needed > tls.revocations_max - target.count) return error.RevocationListFull;
 
         var added: u32 = 0;
-        for (delta.serials) |serial| {
-            if (!target.isRevokedWildcard(serial)) {
-                try target.revoke(serial);
-                added += 1;
-            }
+        for (0..count) |index| {
+            var tmp: [8]u8 = undefined;
+            const norm = delta.canonicalSerial(index, &tmp) catch unreachable;
+            if (target.isRevokedBytesWildcard(norm)) continue;
+            // Validated above, and the free slots cover every new serial.
+            target.revokeBytes(norm) catch unreachable;
+            added += 1;
         }
         self.applied_version = delta.version;
         return added;
@@ -308,4 +362,105 @@ test "RevocationSync applies monotonic mTLS revocation deltas idempotently" {
     try std.testing.expectEqual(@as(u32, 1), added3);
     try std.testing.expect(list.isRevokedForIssuer(ca_b, 404));
     try std.testing.expect(list.isRevokedWildcard(404));
+}
+
+test "RevocationSync applies canonical 1..20 byte serials and legacy u64 serials in one delta" {
+    var sync = RevocationSync{};
+    var list = tls.RevocationList{};
+    const ca_a: [32]u8 = @splat(0xAA);
+    const s1 = [_]u8{0x2a};
+    const s9 = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09 };
+    const s16 = [_]u8{ 0x7f, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
+    const s20: [tls.serial_bytes_max]u8 = @splat(0x7f);
+    // Leading zero octets name the same serial as their canonical form.
+    const s9_padded = [_]u8{ 0, 0 } ++ s9;
+    try list.revokeBytesForIssuer(ca_a, &s16);
+
+    const added = try sync.applyDelta(.{
+        .version = 1,
+        .serials = &.{ 42, 701 },
+        .serial_bytes = &.{ &s1, &s9_padded, &s16, &s20, &s9 },
+    }, &list);
+    // 42 and s1 are one serial, s9 repeats, and s16 widens its scoped entry.
+    try std.testing.expectEqual(@as(u32, 5), added);
+    try std.testing.expectEqual(@as(u32, 5), list.count);
+    try std.testing.expect(list.isRevokedWildcard(42));
+    try std.testing.expect(list.isRevokedWildcard(701));
+    try std.testing.expect(list.isRevokedBytesWildcard(&s9));
+    try std.testing.expect(list.isRevokedBytesWildcard(&s16));
+    try std.testing.expect(list.isRevokedBytesWildcard(&s20));
+    try std.testing.expect(!list.isRevokedBytes(s20[0..19]));
+
+    // A replay of the same version, or a newer duplicate, adds nothing.
+    try std.testing.expectEqual(@as(u32, 0), try sync.applyDelta(.{ .version = 1, .serial_bytes = &.{&s20} }, &list));
+    try std.testing.expectEqual(@as(u32, 0), try sync.applyDelta(.{ .version = 2, .serials = &.{42}, .serial_bytes = &.{&s20} }, &list));
+    try std.testing.expectEqual(@as(u64, 2), sync.applied_version);
+    try std.testing.expectEqual(@as(u32, 5), list.count);
+}
+
+test "RevocationSync rejects an invalid delta without changing the list or version" {
+    var sync = RevocationSync{};
+    var list = tls.RevocationList{};
+    _ = try sync.applyDelta(.{ .version = 1, .serials = &.{101} }, &list);
+    const before = list;
+    const valid = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09 };
+    const too_long: [tls.serial_bytes_max + 1]u8 = @splat(0x01);
+    const zeros = [_]u8{ 0, 0, 0 };
+    const empty = [_]u8{};
+
+    try std.testing.expectError(error.InvalidSerial, sync.applyDelta(.{ .version = 2, .serials = &.{ 202, 0 } }, &list));
+    try std.testing.expectError(error.InvalidSerial, sync.applyDelta(.{ .version = 2, .serial_bytes = &.{ &valid, &zeros } }, &list));
+    try std.testing.expectError(error.InvalidSerial, sync.applyDelta(.{ .version = 2, .serials = &.{202}, .serial_bytes = &.{&empty} }, &list));
+    try std.testing.expectError(error.InvalidSerial, sync.applyDelta(.{ .version = 2, .serial_bytes = &.{ &valid, &too_long } }, &list));
+    // An invalid serial is refused even in a stale delta.
+    try std.testing.expectError(error.InvalidSerial, sync.applyDelta(.{ .version = 1, .serials = &.{0} }, &list));
+    try std.testing.expectEqual(@as(u64, 1), sync.applied_version);
+    try std.testing.expectEqualDeep(before, list);
+}
+
+test "RevocationSync applies a delta that fills the list exactly and refuses one that overflows it" {
+    var sync = RevocationSync{};
+    var list = tls.RevocationList{};
+    var first: [tls.revocations_max - 2]u64 = undefined;
+    for (&first, 1..) |*serial, value| serial.* = value;
+    try std.testing.expectEqual(@as(u32, first.len), try sync.applyDelta(.{ .version = 1, .serials = &first }, &list));
+
+    // An issuer-scoped entry is widened in place and takes no new slot.
+    const scoped = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09 };
+    try list.revokeBytesForIssuer(@splat(0xAA), &scoped);
+    const before = list;
+    const s20: [tls.serial_bytes_max]u8 = @splat(0x7f);
+    const s19: [tls.serial_bytes_max - 1]u8 = @splat(0x7f);
+    // Three new serials do not fit in the one free slot: nothing changes.
+    try std.testing.expectError(error.RevocationListFull, sync.applyDelta(.{
+        .version = 2,
+        .serials = &.{ 1, 900_000 },
+        .serial_bytes = &.{ &scoped, &s20, &s19 },
+    }, &list));
+    try std.testing.expectEqual(@as(u64, 1), sync.applied_version);
+    try std.testing.expectEqualDeep(before, list);
+
+    // One new serial, repeated, plus a widened and an existing serial fit exactly.
+    try std.testing.expectEqual(@as(u32, 2), try sync.applyDelta(.{
+        .version = 2,
+        .serials = &.{1},
+        .serial_bytes = &.{ &scoped, &s20, &([_]u8{0} ++ s20) },
+    }, &list));
+    try std.testing.expectEqual(tls.revocations_max, list.count);
+    try std.testing.expect(list.isRevokedBytesWildcard(&scoped));
+    try std.testing.expect(list.isRevokedBytesWildcard(&s20));
+
+    // A full list still accepts a delta that needs no new slot.
+    try std.testing.expectEqual(@as(u32, 0), try sync.applyDelta(.{ .version = 3, .serials = &.{2} }, &list));
+    try std.testing.expectError(error.RevocationListFull, sync.applyDelta(.{ .version = 4, .serial_bytes = &.{&s19} }, &list));
+    try std.testing.expectEqual(@as(u64, 3), sync.applied_version);
+}
+
+test "RevocationSync refuses a delta with more serials than the bound" {
+    var sync = RevocationSync{};
+    var list = tls.RevocationList{};
+    const serials: [revocation_delta_serials_max + 1]u64 = @splat(7);
+    try std.testing.expectError(error.DeltaTooLarge, sync.applyDelta(.{ .version = 1, .serials = &serials }, &list));
+    try std.testing.expectEqual(@as(u64, 0), sync.applied_version);
+    try std.testing.expectEqual(@as(u32, 0), list.count);
 }

@@ -568,13 +568,17 @@ fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
             return .{ .status = 400, .body = .{ .slice = "expected /admin/cluster/revoke-sync/<version>/<serial>" } };
         const ver = std.fmt.parseInt(u64, rest[0..slash], 10) catch
             return .{ .status = 400, .body = .{ .slice = "invalid version" } };
-        const serial = std.fmt.parseInt(u64, rest[slash + 1 ..], 10) catch
+        // The same serial forms as /admin/revocations/add, checked before the list or version changes.
+        var serial_buf: [tls.serial_bytes_max]u8 = undefined;
+        const serial = tls.RevocationList.parseSerialText(rest[slash + 1 ..], &serial_buf) catch
             return .{ .status = 400, .body = .{ .slice = "invalid serial" } };
-        const serials = [_]u64{serial};
         const added = global_revocation_sync.applyDelta(
-            .{ .version = ver, .serials = &serials },
+            .{ .version = ver, .serial_bytes = &.{serial} },
             &global_revocations,
-        ) catch return .{ .status = 500, .body = .{ .slice = "revocation list full" } };
+        ) catch |err| switch (err) {
+            error.InvalidSerial, error.DeltaTooLarge => return .{ .status = 400, .body = .{ .slice = "invalid serial" } },
+            error.RevocationListFull => return .{ .status = 500, .body = .{ .slice = "revocation list full" } },
+        };
         const body = std.fmt.bufPrint(
             ctx.scratch,
             "{{\"applied_version\":{d},\"added\":{d},\"revoked_count\":{d}}}",
@@ -1537,6 +1541,39 @@ test "admin revocations reach the per-request peer check" {
     try std.testing.expect(isRevokedPeer(&synced_peer));
     try std.testing.expect(!isRevokedPeer(&valid_peer));
     try std.testing.expectEqual(@as(u32, 2), global_revocations.count);
+}
+
+test "revocation sync takes the operator serial forms and refuses invalid serials before any change" {
+    defer global_revocations = .{};
+    defer global_revocation_sync = .{};
+    var app = AppServer{};
+    var buf: [512]u8 = undefined;
+    const Case = struct { target: []const u8, status: u16, body: []const u8 };
+    for ([_]Case{
+        .{ .target = "/admin/cluster/revoke-sync/1/0", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/0x", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/0x0000", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/+5", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/18446744073709551616", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/701", .status = 200, .body = "{\"applied_version\":1,\"added\":1,\"revoked_count\":1}" },
+        .{ .target = "/admin/cluster/revoke-sync/2/0", .status = 400, .body = "invalid serial" },
+        // A full 20-byte serial in hex.
+        .{ .target = "/admin/cluster/revoke-sync/2/0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", .status = 200, .body = "{\"applied_version\":2,\"added\":1,\"revoked_count\":2}" },
+        // Stale and repeated deltas are acknowledged without change.
+        .{ .target = "/admin/cluster/revoke-sync/2/702", .status = 200, .body = "{\"applied_version\":2,\"added\":0,\"revoked_count\":2}" },
+        .{ .target = "/admin/cluster/revoke-sync/3/0x00000000000002BD", .status = 200, .body = "{\"applied_version\":3,\"added\":0,\"revoked_count\":2}" },
+    }) |case| {
+        var request: [256]u8 = undefined;
+        const raw = try std.fmt.bufPrint(&request, "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", .{case.target});
+        const res = app.dispatchRawWithContext(raw, null, 0, null, &buf);
+        try std.testing.expectEqual(case.status, res.status);
+        try std.testing.expectEqualStrings(case.body, res.body.slice);
+    }
+    const s20: [tls.serial_bytes_max]u8 = @splat(0x7f);
+    try std.testing.expect(global_revocations.isRevokedBytesWildcard(&s20));
+    try std.testing.expect(global_revocations.isRevokedWildcard(701));
+    try std.testing.expect(!global_revocations.isRevoked(702));
 }
 
 test "option values never consume the identity-source option" {

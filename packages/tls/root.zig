@@ -282,6 +282,23 @@ pub const RevocationList = struct {
         return false;
     }
 
+    /// Reports whether any entry, wildcard or issuer-scoped, holds `raw_serial`.
+    /// A wildcard revocation of such a serial reuses that entry, so it never
+    /// needs a free slot. Invalid serials hold no entry.
+    pub fn hasSerialEntry(self: *const RevocationList, raw_serial: []const u8) bool {
+        assert(self.count <= revocations_max);
+        const norm = normalizeSerialBytes(raw_serial) catch return false;
+        const maybe_u64: ?u64 = if (norm.len <= 8) blk: {
+            var v: u64 = 0;
+            for (norm) |b| v = (v << 8) | b;
+            break :blk v;
+        } else null;
+        for (0..self.count) |i| {
+            if (self.entryMatchesSerial(i, norm, maybe_u64)) return true;
+        }
+        return false;
+    }
+
     pub fn isRevokedWildcard(self: *const RevocationList, serial: u64) bool {
         if (serial == 0) return false;
         var buf: [8]u8 = undefined;
@@ -310,6 +327,8 @@ pub const RevocationList = struct {
         if (serial_str.len == 0) return error.InvalidSerial;
         const has_hex_prefix = serial_str.len >= 2 and serial_str[0] == '0' and (serial_str[1] == 'x' or serial_str[1] == 'X');
         if (!has_hex_prefix) {
+            // parseInt also takes a sign and digit separators; a serial is plain digits.
+            for (serial_str) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidSerial;
             const dec_val = std.fmt.parseInt(u64, serial_str, 10) catch return error.InvalidSerial;
             if (dec_val == 0) return error.InvalidSerial;
             var tmp8: [8]u8 = undefined;
@@ -452,6 +471,37 @@ test "RevocationList isRevokedBytes matches u64 revoke, direct serials field wri
     try rev.revokeBytes(&s16_a);
     try std.testing.expect(rev.isRevokedBytes(&s16_a));
     try std.testing.expect(!rev.isRevokedBytes(&s16_b));
+}
+
+test "RevocationList hasSerialEntry finds wildcard, issuer-scoped and legacy entries" {
+    var rev = RevocationList{};
+    const s20: [serial_bytes_max]u8 = @splat(0x7f);
+    try std.testing.expect(!rev.hasSerialEntry(&s20));
+    try rev.revokeBytesForIssuer(@splat(0xAA), &s20);
+    try std.testing.expect(rev.hasSerialEntry(&s20));
+    try std.testing.expect(rev.hasSerialEntry(&([_]u8{ 0, 0 } ++ s20)));
+    try rev.revoke(9);
+    try std.testing.expect(rev.hasSerialEntry(&[_]u8{9}));
+    rev.serials[rev.count] = 0x1234;
+    rev.count += 1;
+    try std.testing.expect(rev.hasSerialEntry(&[_]u8{ 0x12, 0x34 }));
+    try std.testing.expect(!rev.hasSerialEntry(&[_]u8{ 0x12, 0x35 }));
+    try std.testing.expect(!rev.hasSerialEntry(&[_]u8{ 0, 0 }));
+    try std.testing.expect(!rev.hasSerialEntry(&([_]u8{0x01} ++ s20)));
+}
+
+test "RevocationList.parseSerialText accepts decimal u64 and 1..20 byte hex serials only" {
+    var buf: [serial_bytes_max]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, &[_]u8{0x01}, try RevocationList.parseSerialText("1", &buf));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, try RevocationList.parseSerialText("18446744073709551615", &buf));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x02, 0xbc }, try RevocationList.parseSerialText("0x00000000000002BC", &buf));
+    const nine = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09 };
+    try std.testing.expectEqualSlices(u8, &nine, try RevocationList.parseSerialText("0x010203040506070809", &buf));
+    const s20: [serial_bytes_max]u8 = @splat(0x7f);
+    try std.testing.expectEqualSlices(u8, &s20, try RevocationList.parseSerialText("0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", &buf));
+    for ([_][]const u8{ "", "0", "00", "0x", "0x0", "0x0000000000000000000000000000000000000000", "0x10000000000000000000000000000000000000000", "18446744073709551616", "-1", "+1", "1_0", "1 ", "0xg1", "abc" }) |text| {
+        try std.testing.expectError(error.InvalidSerial, RevocationList.parseSerialText(text, &buf));
+    }
 }
 
 test "RevocationList scopes revocations by issuer_sha256 across multi-CA trust stores while preserving wildcard revocations" {
