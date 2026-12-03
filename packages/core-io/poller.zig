@@ -499,7 +499,7 @@ pub fn windowsAcceptTcpBlocking(
                 .listener_invalid => error.AcceptFailed,
             };
         }
-        if (werr != win_wsaewouldblock) continue;
+        if (werr == win_wsaeconnreset or werr == win_wsaeintr) continue;
 
         var pfd = [1]WsaPollFd{.{
             .fd = listen_sock,
@@ -773,7 +773,6 @@ pub fn classifyPosixAcceptErrorWithSocketType(err: anytype, is_linux_stream_list
         isPosixErrnoNamed(EType, err, "INTR") or
         isPosixErrnoNamed(EType, err, "CONNABORTED") or
         isPosixErrnoNamed(EType, err, "PROTO") or
-        isPosixErrnoNamed(EType, err, "PERM") or
         isPosixErrnoNamed(EType, err, "TIMEDOUT") or
         isPosixErrnoNamed(EType, err, "NETDOWN") or
         isPosixErrnoNamed(EType, err, "NOPROTOOPT") or
@@ -788,7 +787,8 @@ pub fn classifyPosixAcceptErrorWithSocketType(err: anytype, is_linux_stream_list
         isPosixErrnoNamed(EType, err, "NFILE") or
         isPosixErrnoNamed(EType, err, "NOBUFS") or
         isPosixErrnoNamed(EType, err, "NOMEM") or
-        isPosixErrnoNamed(EType, err, "NOSR"))
+        isPosixErrnoNamed(EType, err, "NOSR") or
+        isPosixErrnoNamed(EType, err, "PERM"))
     {
         return .resource_exhausted;
     }
@@ -1460,7 +1460,6 @@ test "classifyPosixAcceptError and classifyWindowsAcceptError distinguish transi
         .INTR,
         .CONNABORTED,
         .PROTO,
-        .PERM,
         .TIMEDOUT,
         .NETDOWN,
         .NOPROTOOPT,
@@ -1479,6 +1478,7 @@ test "classifyPosixAcceptError and classifyWindowsAcceptError distinguish transi
         .NOBUFS,
         .NOMEM,
         .NOSR,
+        .PERM,
     };
     for (recoverable_posix) |e| {
         const kind = classifyPosixAcceptError(e) orelse return error.ExpectedAcceptError;
@@ -1575,7 +1575,7 @@ test "classifyPosixAcceptError and classifyWindowsAcceptError distinguish transi
     }
 }
 
-test "acceptNonBlocking reports listener_invalid on invalid or non-listening sockets and recovers after EMFILE" {
+test "acceptNonBlocking reports listener_invalid on invalid, non-listening, and non-stream sockets" {
     const inv_out = acceptNonBlocking(invalid_socket);
     try std.testing.expect(inv_out.isFatalListenerError());
     try std.testing.expect(!inv_out.isRecoverableError());

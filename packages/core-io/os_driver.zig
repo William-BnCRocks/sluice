@@ -736,11 +736,13 @@ test "os_driver live UDP loopback batched sendBatch and receiveOne" {
     try std.testing.expectEqual(@as(u32, 2), sent);
 
     var rx1: [core_io.datagram_bytes_max]u8 = undefined;
-    var rx2: [core_io.datagram_bytes_max]u8 = undefined;
+    var rx2: [core_io.datagram_batch_max]u8 = undefined;
+    _ = &rx2;
+    var rx2_buf: [core_io.datagram_bytes_max]u8 = undefined;
     const p1 = try srv.receiveOne(io, &rx1);
-    const p2 = try srv.receiveOne(io, &rx2);
+    const p2 = try srv.receiveOne(io, &rx2_buf);
     try std.testing.expectEqualStrings("quic-pkt-1", rx1[0..p1.len]);
-    try std.testing.expectEqualStrings("quic-pkt-2", rx2[0..p2.len]);
+    try std.testing.expectEqualStrings("quic-pkt-2", rx2_buf[0..p2.len]);
 }
 
 test "acceptIfReady captures client peer_addr, full socket address, and ephemeral port" {
@@ -779,42 +781,83 @@ test "acceptIfReady and acceptNonBlocking recover from EMFILE on the same listen
     var listener_open = true;
     defer if (listener_open) listener.close(io);
 
-    var client = try TcpStream.connect(io, listener.bound_addr);
-    defer client.close(io);
-
     if (comptime !is_windows) {
+        var orig_rlim: std.posix.rlimit = undefined;
+        if (std.posix.errno(std.posix.system.getrlimit(.NOFILE, &orig_rlim)) != .SUCCESS or orig_rlim.cur == 0) {
+            return error.SkipZigTest;
+        }
+        var filler_fds: [64]core_io.poller.SocketHandle = undefined;
+        var filler_len: usize = 0;
+        var max_seen_fd: core_io.poller.SocketHandle = listener.handle();
+        defer for (filler_fds[0..filler_len]) |ffd| core_io.poller.closeSocket(ffd);
+        while (filler_len < filler_fds.len) {
+            const d_rc = std.posix.system.dup(listener.handle());
+            if (std.posix.errno(d_rc) != .SUCCESS) break;
+            const dfd: core_io.poller.SocketHandle = @intCast(d_rc);
+            filler_fds[filler_len] = dfd;
+            filler_len += 1;
+            if (dfd > max_seen_fd) {
+                max_seen_fd = dfd;
+                break;
+            }
+        }
+        const cap_cur: std.posix.rlim_t = @intCast(max_seen_fd + 1);
+        if (cap_cur > orig_rlim.max) return error.SkipZigTest;
+        const capped_lim = std.posix.rlimit{
+            .cur = cap_cur,
+            .max = orig_rlim.max,
+        };
+
+        // 1. Verify acceptNonBlocking under EMFILE.
+        // Note: on macOS/XNU, accept_nocancel dequeues and closes the pending child
+        // socket from so_comp when falloc fails with EMFILE, so each exhausted
+        // accept assertion queues its own client connection.
+        var client1 = try TcpStream.connect(io, listener.bound_addr);
+        defer client1.close(io);
+
         var p = core_io.Poller(2){};
         try std.testing.expect(p.add(listener.handle(), 1, true, false));
         try std.testing.expect(p.wait(1000) >= 1);
 
-        var orig_rlim: std.posix.rlimit = undefined;
-        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.getrlimit(.NOFILE, &orig_rlim)));
-        if (orig_rlim.cur > 0) {
-            const capped_lim = std.posix.rlimit{
-                .cur = 0,
-                .max = orig_rlim.max,
-            };
-            if (std.posix.errno(std.posix.system.setrlimit(.NOFILE, &capped_lim)) == .SUCCESS) {
-                const exhausted_out = blk: {
-                    defer _ = std.posix.system.setrlimit(.NOFILE, &orig_rlim);
-                    break :blk struct {
-                        nb: core_io.poller.AcceptOutcome,
-                        if_ready: TcpListener.AcceptIfReadyError!?TcpStream,
-                    }{
-                        .nb = core_io.poller.acceptNonBlocking(listener.handle()),
-                        .if_ready = listener.acceptIfReady(),
-                    };
-                };
-
-                try std.testing.expect(exhausted_out.nb.isRecoverableError());
-                try std.testing.expect(!exhausted_out.nb.isFatalListenerError());
-                try std.testing.expectEqual(@as(?core_io.poller.AcceptError, .resource_exhausted), exhausted_out.nb.errorKind());
-                try std.testing.expectError(error.SystemResources, exhausted_out.if_ready);
-            }
+        if (std.posix.errno(std.posix.system.setrlimit(.NOFILE, &capped_lim)) != .SUCCESS) {
+            return error.SkipZigTest;
         }
+        const nb_out = blk: {
+            defer _ = std.posix.system.setrlimit(.NOFILE, &orig_rlim);
+            break :blk core_io.poller.acceptNonBlocking(listener.handle());
+        };
+        try std.testing.expect(nb_out.isRecoverableError());
+        try std.testing.expect(!nb_out.isFatalListenerError());
+        try std.testing.expectEqual(@as(?core_io.poller.AcceptError, .resource_exhausted), nb_out.errorKind());
+
+        // Drain any remaining queued connection from step 1 (Linux keeps client1 queued).
+        if (try listener.acceptIfReady()) |s1| {
+            var stream1 = s1;
+            stream1.close(io);
+        }
+
+        // 2. Verify TcpListener.acceptIfReady under EMFILE with a fresh queued client.
+        var client2 = try TcpStream.connect(io, listener.bound_addr);
+        defer client2.close(io);
+
+        p.clear();
+        try std.testing.expect(p.add(listener.handle(), 1, true, false));
+        try std.testing.expect(p.wait(1000) >= 1);
+
+        if (std.posix.errno(std.posix.system.setrlimit(.NOFILE, &capped_lim)) != .SUCCESS) {
+            return error.SkipZigTest;
+        }
+        const if_ready_out = blk: {
+            defer _ = std.posix.system.setrlimit(.NOFILE, &orig_rlim);
+            break :blk listener.acceptIfReady();
+        };
+        try std.testing.expectError(error.SystemResources, if_ready_out);
     }
 
-    // Without reopening the listener, the queued connection is accepted cleanly.
+    // 3. Without reopening the listener, a subsequent connection is accepted cleanly.
+    var client3 = try TcpStream.connect(io, listener.bound_addr);
+    defer client3.close(io);
+
     var accepted: ?TcpStream = null;
     for (0..40) |_| {
         accepted = try listener.acceptIfReady();
@@ -823,6 +866,10 @@ test "acceptIfReady and acceptNonBlocking recover from EMFILE on the same listen
     }
     var srv_stream = accepted orelse return error.AcceptTimeout;
     srv_stream.close(io);
+    while (try listener.acceptIfReady()) |extra| {
+        var extra_stream = extra;
+        extra_stream.close(io);
+    }
 
     // Once the listener is closed, acceptIfReady reports error.AcceptFailed (.listener_invalid).
     listener.close(io);

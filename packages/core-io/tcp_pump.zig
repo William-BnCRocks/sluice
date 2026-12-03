@@ -83,6 +83,11 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
         ev_head: u32 = 0,
         ev_count: u32 = 0,
         events_dropped: u64 = 0,
+        accept_backoff_until_ns: i64 = 0,
+        last_accept_error: ?poller.AcceptError = null,
+        invalid_listener_fd: poller.SocketHandle = poller.invalid_socket,
+
+        pub const accept_resource_backoff_ns: i64 = 10 * std.time.ns_per_ms;
 
         pub fn init(cfg: TcpPumpConfig) Self {
             assert(cfg.idle_timeout_ns > 0);
@@ -99,6 +104,20 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
 
         pub fn activeCount(self: *const Self) u32 {
             return self.active_conns;
+        }
+
+        pub fn lastAcceptError(self: *const Self) ?poller.AcceptError {
+            return self.last_accept_error;
+        }
+
+        pub fn isListenerInvalid(self: *const Self) bool {
+            return self.invalid_listener_fd != poller.invalid_socket or self.last_accept_error == .listener_invalid;
+        }
+
+        pub fn clearAcceptError(self: *Self) void {
+            self.accept_backoff_until_ns = 0;
+            self.last_accept_error = null;
+            self.invalid_listener_fd = poller.invalid_socket;
         }
 
         pub fn pollEvent(self: *Self) ?TcpPumpEvent {
@@ -152,6 +171,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             if (poller.isValid(slot.fd)) {
                 poller.closeSocket(slot.fd);
                 slot.fd = poller.invalid_socket;
+                self.accept_backoff_until_ns = 0;
             }
             std.crypto.secureZero(u8, &slot.tx_buf);
             slot.tx_off = 0;
@@ -339,11 +359,28 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
         ) void {
             self.flushPendingCloses();
 
-            var p = poller.Poller(max_conns + 1){};
-            const can_accept = self.active_conns < max_conns and self.ev_count < max_events;
-            if (can_accept) {
-                _ = p.add(listener.handle(), std.math.maxInt(usize), true, false);
+            const listen_fd = listener.handle();
+            if (self.invalid_listener_fd != poller.invalid_socket and listen_fd != self.invalid_listener_fd and poller.isValid(listen_fd)) {
+                self.clearAcceptError();
             }
+            if (!poller.isValid(listen_fd)) {
+                self.last_accept_error = .listener_invalid;
+                self.invalid_listener_fd = listen_fd;
+            }
+
+            const listener_token = std.math.maxInt(usize);
+            var p = poller.Poller(max_conns + 1){};
+            const in_backoff = now_ns < self.accept_backoff_until_ns;
+            const can_accept = !self.isListenerInvalid() and !in_backoff and self.active_conns < max_conns and self.ev_count < max_events and poller.isValid(listen_fd);
+            if (can_accept) {
+                _ = p.add(listen_fd, listener_token, true, false);
+            }
+
+            const effective_timeout_ms: i32 = if (in_backoff and poll_timeout_ms > 0) blk: {
+                const rem_ns = self.accept_backoff_until_ns - now_ns;
+                const rem_ms = @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+                break :blk @intCast(@max(@as(i64, 1), @min(@as(i64, poll_timeout_ms), rem_ms)));
+            } else poll_timeout_ms;
 
             const start_cursor: usize = self.rr_cursor;
             const want_read_all = self.ev_count < max_events;
@@ -358,29 +395,39 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             }
 
             if (p.len > 0) {
-                const ready = p.wait(poll_timeout_ms);
+                const ready = p.wait(effective_timeout_ms);
                 if (ready > 0) {
                     var made_progress = false;
-                    var start_idx: usize = 0;
-                    if (can_accept) {
-                        const l_ev = p.entry(0);
-                        start_idx = 1;
-                        if (l_ev.readable and self.active_conns < max_conns and self.ev_count < max_events) {
-                            switch (poller.acceptNonBlocking(listener.handle())) {
-                                .accepted => |fd| {
-                                    made_progress = true;
-                                    _ = self.openConnWithFd(fd, now_ns) catch {
-                                        poller.closeSocket(fd);
-                                    };
-                                },
-                                .would_block, .err => {},
-                            }
-                        }
-                    }
-
                     var rx_buf: [tcp_chunk_bytes_max]u8 = undefined;
-                    for (start_idx..p.len) |fi| {
+                    for (0..p.len) |fi| {
                         const ev = p.entry(fi);
+                        if (ev.token == listener_token) {
+                            if ((ev.readable or ev.err) and self.active_conns < max_conns and self.ev_count < max_events) {
+                                switch (poller.acceptNonBlocking(listen_fd)) {
+                                    .accepted => |fd| {
+                                        made_progress = true;
+                                        self.clearAcceptError();
+                                        _ = self.openConnWithFd(fd, now_ns) catch {
+                                            poller.closeSocket(fd);
+                                        };
+                                    },
+                                    .would_block => {},
+                                    .err => |kind| {
+                                        self.last_accept_error = kind;
+                                        switch (kind) {
+                                            .resource_exhausted => {
+                                                self.accept_backoff_until_ns = now_ns + accept_resource_backoff_ns;
+                                            },
+                                            .listener_invalid => {
+                                                made_progress = true;
+                                                self.invalid_listener_fd = listen_fd;
+                                            },
+                                        }
+                                    },
+                                }
+                            }
+                            continue;
+                        }
                         if (!ev.readable and !ev.writable and !ev.err) continue;
                         const slot = &self.slots[ev.token];
                         if (!slot.active or !poller.isValid(slot.fd)) continue;
@@ -462,12 +509,12 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
 
                     // Guard against spurious readiness wakeups (e.g. Windows WSAPoll reporting POLLHUP
                     // on a half-closed slot while TX is backpressured) spinning without waiting.
-                    if (!made_progress and poll_timeout_ms > 0) {
-                        io.sleep(std.Io.Duration.fromMilliseconds(@intCast(@min(poll_timeout_ms, 5))), .awake) catch {};
+                    if (!made_progress and effective_timeout_ms > 0) {
+                        io.sleep(std.Io.Duration.fromMilliseconds(@intCast(@min(effective_timeout_ms, 5))), .awake) catch {};
                     }
                 }
-            } else if (poll_timeout_ms > 0) {
-                io.sleep(std.Io.Duration.fromMilliseconds(@intCast(poll_timeout_ms)), .awake) catch {};
+            } else if (effective_timeout_ms > 0) {
+                io.sleep(std.Io.Duration.fromMilliseconds(@intCast(effective_timeout_ms)), .awake) catch {};
             }
 
             _ = self.tick(now_ns);
@@ -949,4 +996,82 @@ test "TcpPump stepPoll flushes queued responses after peer write half-close acro
     pump.closeConn(aux1);
     pump.closeConn(aux2);
     try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
+}
+
+test "TcpPump stepPoll backs off on EMFILE resource_exhausted and exposes listener_invalid" {
+    const io = std.testing.io;
+    var pump = TcpPump(4, 16).init(.{ .idle_timeout_ns = 100 * std.time.ns_per_s });
+    defer pump.deinit();
+
+    var listener = try os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    var listener_open = true;
+    defer if (listener_open) listener.close(io);
+
+    if (comptime @import("builtin").os.tag != .windows) {
+        var orig_rlim: std.posix.rlimit = undefined;
+        if (std.posix.errno(std.posix.system.getrlimit(.NOFILE, &orig_rlim)) != .SUCCESS or orig_rlim.cur == 0) {
+            return error.SkipZigTest;
+        }
+        var cli1 = try os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli1.close(io);
+
+        var p = poller.Poller(2){};
+        try std.testing.expect(p.add(listener.handle(), 1, true, false));
+        try std.testing.expect(p.wait(1000) >= 1);
+
+        // Fill any low descriptor gaps up to a small cap >= 1 so poll(nfds=1) succeeds
+        // (Linux poll returns EINVAL when nfds > RLIMIT_NOFILE) while accept hits EMFILE.
+        var filler_fds: [64]poller.SocketHandle = undefined;
+        var filler_len: usize = 0;
+        var max_seen_fd: poller.SocketHandle = listener.handle();
+        defer for (filler_fds[0..filler_len]) |ffd| poller.closeSocket(ffd);
+        while (filler_len < filler_fds.len) {
+            const d_rc = std.posix.system.dup(listener.handle());
+            if (std.posix.errno(d_rc) != .SUCCESS) break;
+            const dfd: poller.SocketHandle = @intCast(d_rc);
+            filler_fds[filler_len] = dfd;
+            filler_len += 1;
+            if (dfd > max_seen_fd) {
+                max_seen_fd = dfd;
+                break;
+            }
+        }
+        const cap_cur: std.posix.rlim_t = @intCast(max_seen_fd + 1);
+        if (cap_cur > orig_rlim.max) return error.SkipZigTest;
+        const capped_lim = std.posix.rlimit{ .cur = cap_cur, .max = orig_rlim.max };
+        if (std.posix.errno(std.posix.system.setrlimit(.NOFILE, &capped_lim)) != .SUCCESS) {
+            return error.SkipZigTest;
+        }
+        {
+            defer _ = std.posix.system.setrlimit(.NOFILE, &orig_rlim);
+            pump.stepPoll(io, &listener, 0, 1000);
+        }
+        try std.testing.expectEqual(@as(?poller.AcceptError, .resource_exhausted), pump.lastAcceptError());
+        try std.testing.expect(!pump.isListenerInvalid());
+        try std.testing.expectEqual(@as(i64, 1000 + TcpPump(4, 16).accept_resource_backoff_ns), pump.accept_backoff_until_ns);
+        try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
+
+        // Stepping before accept_backoff_until_ns skips polling the listener rather than spinning.
+        pump.stepPoll(io, &listener, 0, 1001);
+        try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
+    }
+
+    var cli2 = try os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer cli2.close(io);
+
+    const retry_now = 1000 + TcpPump(4, 16).accept_resource_backoff_ns;
+    for (0..20) |i| {
+        pump.stepPoll(io, &listener, 10, retry_now + @as(i64, @intCast(i)) * std.time.ns_per_ms);
+        if (pump.activeCount() >= 1) break;
+    }
+    try std.testing.expect(pump.activeCount() >= 1);
+    try std.testing.expectEqual(@as(?poller.AcceptError, null), pump.lastAcceptError());
+
+    listener.close(io);
+    listener_open = false;
+    var stale_listener = listener;
+    stale_listener.server.socket.handle = poller.invalid_socket;
+    pump.stepPoll(io, &stale_listener, 0, retry_now + 1000);
+    try std.testing.expect(pump.isListenerInvalid());
+    try std.testing.expectEqual(@as(?poller.AcceptError, .listener_invalid), pump.lastAcceptError());
 }
