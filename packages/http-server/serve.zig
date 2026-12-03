@@ -1458,11 +1458,16 @@ pub fn serveHttpPumpListener(
         releaseServeShutdownSignals();
     };
 
-    var pump = try http_server.HttpPump(32, 64).init(io, .{
+    const pump = try std.heap.page_allocator.create(http_server.HttpPump(32, 64));
+    errdefer std.heap.page_allocator.destroy(pump);
+    try pump.initInPlace(io, .{
         .idle_timeout_ns = idle_ns,
         .max_body_bytes = max_body,
     });
-    defer pump.deinit();
+    defer {
+        pump.deinit();
+        std.heap.page_allocator.destroy(pump);
+    }
 
     var scratch_buf: [16 * 1024]u8 = undefined;
     const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.scratch_buf_bytes)];
@@ -1502,7 +1507,6 @@ pub fn serveHttpPumpListener(
             }
         }
         if (!is_draining and !hit_max and !listener_invalid_draining and pump.isListenerInvalid()) {
-            if (pump.activeCount() == 0) return error.AcceptFailed;
             listener_invalid_draining = true;
             pump.beginDrain();
             if (drain_deadline_ns == null) {
@@ -1556,7 +1560,9 @@ pub fn serveTlsPumpListener(
         releaseServeShutdownSignals();
     };
 
-    var pump = try http_server.TlsPump(32, 64).init(io, .{
+    const pump = try std.heap.page_allocator.create(http_server.TlsPump(32, 64));
+    errdefer std.heap.page_allocator.destroy(pump);
+    try pump.initInPlace(io, .{
         .cacert_pem_path = cfg.cacert_pem_path,
         .cert_pem_path = cfg.cert_pem_path,
         .key_pem_path = cfg.key_pem_path,
@@ -1565,7 +1571,10 @@ pub fn serveTlsPumpListener(
         .idle_timeout_ns = idle_ns,
         .max_body_bytes = max_body,
     });
-    defer pump.deinit();
+    defer {
+        pump.deinit();
+        std.heap.page_allocator.destroy(pump);
+    }
 
     var scratch_buf: [16 * 1024]u8 = undefined;
     const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.serve.scratch_buf_bytes)];
@@ -1605,7 +1614,6 @@ pub fn serveTlsPumpListener(
             }
         }
         if (!is_draining and !hit_max and !listener_invalid_draining and pump.isListenerInvalid()) {
-            if (pump.activeCount() == 0) return error.AcceptFailed;
             listener_invalid_draining = true;
             pump.beginDrain();
             if (drain_deadline_ns == null) {
