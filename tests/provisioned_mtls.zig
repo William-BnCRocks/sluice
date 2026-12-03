@@ -3,9 +3,12 @@
 //! The fixture acts as an operator: it issues a CA, a server chain and a client
 //! identity, places only `ca.pem`, `server.crt` and `server.key` in the server
 //! directory, and keeps the client certificate and key in a separate directory.
+//! It also revokes verified clients through the admin API, including one that
+//! holds an HTTP/2 connection open across the revocation.
 //! Usage: provisioned-mtls-test <sluice-server> (run from the repository root).
 const std = @import("std");
 const build_options = @import("build_options");
+const core_io = @import("core_io");
 const pki = @import("pki");
 const acme = @import("acme");
 const client = @import("client");
@@ -72,10 +75,177 @@ const ClientMaterial = struct {
         return parsed;
     }
 
+    /// Sends an operator request over a new TCP connection. The returned body
+    /// borrows `response`.
+    fn operatorTcp(self: *const ClientMaterial, port: u16, method: http_wire.Method, path: []const u8, response: []u8) !client.ClientResponse {
+        const headers = [_]http_wire.Header{.{ .name = "Authorization", .value = "Bearer " ++ rotation_token }};
+        return self.requestTcp(port, .{ .method = method, .path = path, .headers = &headers, .enforce_ssrf = false }, response);
+    }
+
     fn getQuic(self: *ClientMaterial, port: u16) !h3.H3Response {
         return h3.h3GetWithOptions(self.io, port, "/healthz", .{ .configure_tls = configureQuic, .ctx = self });
     }
 };
+
+/// One verified HTTP/2 connection that carries requests one at a time, so a
+/// test can act between them while the connection stays open.
+const H2Connection = struct {
+    io: std.Io,
+    stream: core_io.os_driver.TcpStream,
+    ssl_ctx: *c.SSL_CTX,
+    ssl: *c.SSL,
+    session: *c.nghttp2_session,
+    /// Response state of the request in flight; the session reports into it.
+    pending: Pending,
+
+    const Pending = struct {
+        stream_id: i32 = 0,
+        status: u16 = 0,
+        closed: bool = false,
+    };
+
+    /// Connects and negotiates h2 in place; `self` must not move until `close`.
+    fn open(self: *H2Connection, material: *const ClientMaterial, port: u16) !void {
+        const ssl_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+        errdefer c.SSL_CTX_free(ssl_ctx);
+        try pki.x509.loadPemFilesIntoSslCtx(material.io, ssl_ctx, material.ca, material.cert, material.key);
+        c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_PEER, null);
+        var stream = try core_io.os_driver.TcpStream.connect(material.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port });
+        errdefer stream.close(material.io);
+        stream.setTimeouts(5_000, 5_000);
+        const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
+        errdefer c.SSL_free(ssl);
+        const alpn = "\x02h2";
+        if (c.SSL_set_alpn_protos(ssl, alpn.ptr, alpn.len) != 0) return error.AlpnConfigFailed;
+        if (c.SSL_set1_host(ssl, "localhost") != 1) return error.SslSetHostFailed;
+        if (c.SSL_set_tlsext_host_name(ssl, "localhost") != 1) return error.SslSetHostFailed;
+        if (c.SSL_set_fd(ssl, @intCast(stream.handle())) != 1) return error.SslSetFdFailed;
+        if (c.SSL_connect(ssl) != 1) return error.TlsHandshakeFailed;
+        var selected: [*c]const u8 = null;
+        var selected_len: c_uint = 0;
+        c.SSL_get0_alpn_selected(ssl, &selected, &selected_len);
+        if (selected_len != 2 or !std.mem.eql(u8, selected[0..2], "h2")) return error.H2NotNegotiated;
+
+        var callbacks: ?*c.nghttp2_session_callbacks = null;
+        if (c.nghttp2_session_callbacks_new(&callbacks) != 0) return error.H2InitFailed;
+        // The session keeps its own copy of the callbacks.
+        defer c.nghttp2_session_callbacks_del(callbacks);
+        c.nghttp2_session_callbacks_set_on_header_callback(callbacks, onHeader);
+        c.nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, onStreamClose);
+        self.pending = .{};
+        var session: ?*c.nghttp2_session = null;
+        if (c.nghttp2_session_client_new(&session, callbacks, &self.pending) != 0) return error.H2InitFailed;
+        errdefer c.nghttp2_session_del(session);
+        if (c.nghttp2_submit_settings(session, c.NGHTTP2_FLAG_NONE, null, 0) != 0) return error.H2InitFailed;
+        self.io = material.io;
+        self.stream = stream;
+        self.ssl_ctx = ssl_ctx;
+        self.ssl = ssl;
+        self.session = session.?;
+    }
+
+    fn close(self: *H2Connection) void {
+        c.nghttp2_session_del(self.session);
+        _ = c.SSL_shutdown(self.ssl);
+        c.SSL_free(self.ssl);
+        c.SSL_CTX_free(self.ssl_ctx);
+        self.stream.close(self.io);
+    }
+
+    /// Sends a GET on a new stream and returns the response status once the
+    /// stream closes. Any connection failure is an error.
+    fn get(self: *H2Connection, path: []const u8) !u16 {
+        var headers = [_]c.nghttp2_nv{
+            headerField(":method", "GET"),
+            headerField(":scheme", "https"),
+            headerField(":authority", "localhost"),
+            headerField(":path", path),
+        };
+        const stream_id = c.nghttp2_submit_request2(self.session, null, &headers, headers.len, null, null);
+        if (stream_id < 0) return error.H2SubmitFailed;
+        self.pending = .{ .stream_id = stream_id };
+        var rx: [16384]u8 = undefined;
+        while (!self.pending.closed) {
+            while (true) {
+                var out: [*c]const u8 = null;
+                const n = c.nghttp2_session_mem_send2(self.session, &out);
+                if (n < 0) return error.H2SendFailed;
+                if (n == 0) break;
+                if (c.SSL_write(self.ssl, out, @intCast(n)) != n) return error.TlsWriteFailed;
+            }
+            const got = c.SSL_read(self.ssl, &rx, rx.len);
+            if (got <= 0) return error.TlsReadFailed;
+            if (c.nghttp2_session_mem_recv2(self.session, &rx, @intCast(got)) != got) return error.H2ReceiveFailed;
+        }
+        return self.pending.status;
+    }
+
+    fn headerField(comptime name: []const u8, value: []const u8) c.nghttp2_nv {
+        return .{
+            .name = @constCast(name.ptr),
+            .value = @constCast(value.ptr),
+            .namelen = name.len,
+            .valuelen = value.len,
+            .flags = c.NGHTTP2_NV_FLAG_NONE,
+        };
+    }
+
+    fn onHeader(
+        _: ?*c.nghttp2_session,
+        frame: [*c]const c.nghttp2_frame,
+        name: [*c]const u8,
+        name_len: usize,
+        value: [*c]const u8,
+        value_len: usize,
+        _: u8,
+        user_data: ?*anyopaque,
+    ) callconv(.c) c_int {
+        const pending: *Pending = @ptrCast(@alignCast(user_data.?));
+        if (frame.*.hd.stream_id != pending.stream_id) return 0;
+        if (!std.mem.eql(u8, name[0..name_len], ":status")) return 0;
+        pending.status = std.fmt.parseInt(u16, value[0..value_len], 10) catch return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+        return 0;
+    }
+
+    fn onStreamClose(_: ?*c.nghttp2_session, stream_id: i32, _: u32, user_data: ?*anyopaque) callconv(.c) c_int {
+        const pending: *Pending = @ptrCast(@alignCast(user_data.?));
+        if (stream_id == pending.stream_id) pending.closed = true;
+        return 0;
+    }
+};
+
+fn expectStatus(actual: u16, expected: u16, what: []const u8) !void {
+    if (actual == expected) return;
+    std.debug.print("{s}: expected status {d}, got {d}\n", .{ what, expected, actual });
+    return error.UnexpectedStatus;
+}
+
+/// Writes a client directory holding `leaf` chained through `issuer` and
+/// returns material whose paths are formatted into `paths`.
+fn writeClient(
+    io: std.Io,
+    scratch: std.Io.Dir,
+    scratch_path: []const u8,
+    name: []const u8,
+    ca: *const Pem,
+    leaf: *const pki.x509.KeyCertPair,
+    issuer: *const pki.x509.KeyCertPair,
+    paths: *[3][512]u8,
+) !ClientMaterial {
+    var chain: Pem = .{};
+    try chain.append(pki.x509.exportCertPem, leaf.cert);
+    try chain.append(pki.x509.exportCertPem, issuer.cert);
+    var key: Pem = .{};
+    defer std.crypto.secureZero(u8, &key.buf);
+    try key.append(pki.x509.exportKeyPem, leaf.pkey);
+    try writeMaterial(io, scratch, name, ca, "client.crt", &chain, "client.key", &key);
+    return .{
+        .io = io,
+        .ca = try std.fmt.bufPrint(&paths[0], "{s}/{s}/ca.pem", .{ scratch_path, name }),
+        .cert = try std.fmt.bufPrint(&paths[1], "{s}/{s}/client.crt", .{ scratch_path, name }),
+        .key = try std.fmt.bufPrint(&paths[2], "{s}/{s}/client.key", .{ scratch_path, name }),
+    };
+}
 
 /// Buffers for one admin reply; parsed strings borrow them.
 const AdminReply = struct {
@@ -795,6 +965,61 @@ pub fn main(init: std.process.Init) !void {
     anchored_running = false;
     if (!(try stop(io, &anchored.child)).success()) return error.UnexpectedShutdown;
 
+    // Revocation through the admin API applies to every later request from the
+    // revoked client, including on a connection opened before the revocation,
+    // and the revoked client's own requests have no effect. Other clients keep working.
+    var revoked_leaf = try pki.x509.issueLeaf(&inter, "revoked-client", "URI:spiffe://operator/revoked", .client_auth, 700, 3600);
+    defer revoked_leaf.deinit();
+    var synced_leaf = try pki.x509.issueLeaf(&inter, "synced-client", "URI:spiffe://operator/synced", .client_auth, 701, 3600);
+    defer synced_leaf.deinit();
+    var revoked_paths: [3][512]u8 = undefined;
+    const revoked_client = try writeClient(io, scratch, scratch_path, "revoked-client", &ca_pem, &revoked_leaf, &inter, &revoked_paths);
+    var synced_paths: [3][512]u8 = undefined;
+    const synced_client = try writeClient(io, scratch, scratch_path, "synced-client", &ca_pem, &synced_leaf, &inter, &synced_paths);
+
+    var revoking = try fx.start("revocation.log", &.{ "--port", "0", "--h3-max", "8", "--admin-token", rotation_token, "--mtls-provisioned-dir", "operator" });
+    var revoking_running = true;
+    defer if (revoking_running) {
+        _ = stop(io, &revoking.child) catch {};
+    };
+    const revoking_port = revoking.port;
+    var held: H2Connection = undefined;
+    try held.open(&revoked_client, revoking_port);
+    var held_open = true;
+    defer if (held_open) held.close();
+    try expectStatus(try held.get("/api/jobs/1"), 200, "held connection before revocation");
+    try expectStatus((try revoked_client.getTcp(revoking_port, &response)).status, 200, "revoked client before revocation");
+    try expectStatus((try synced_client.getTcp(revoking_port, &response)).status, 200, "synced client before revocation");
+
+    // Serial 700 with leading zero octets, which the server canonicalizes.
+    const revoke = try trusted.operatorTcp(revoking_port, .POST, "/admin/revocations/add?serial=0x00000000000002BC", &response);
+    try expectStatus(revoke.status, 200, "revocation");
+    try expectStatus(try held.get("/api/jobs/2"), 403, "held connection after revocation");
+    try expectStatus(try held.get("/healthz"), 403, "held connection probe after revocation");
+    try expectStatus((try revoked_client.getTcp(revoking_port, &response)).status, 403, "revoked client on a new connection");
+    try expectStatus((try revoked_client.operatorTcp(revoking_port, .GET, "/admin/cluster/status", &response)).status, 403, "revoked operator read");
+    // Writes from the revoked client must not reach the list: trusted stays served.
+    try expectStatus((try revoked_client.operatorTcp(revoking_port, .POST, "/admin/revocations/add?serial=200", &response)).status, 403, "revoked operator revocation");
+    try expectStatus((try revoked_client.operatorTcp(revoking_port, .POST, "/admin/cluster/revoke-sync/5/200", &response)).status, 403, "revoked operator sync");
+    try expectServed(&trusted, revoking_port, &response);
+    try expectStatus((try synced_client.getTcp(revoking_port, &response)).status, 200, "synced client after another revocation");
+
+    // The cluster delta path writes the same list.
+    try expectStatus((try trusted.operatorTcp(revoking_port, .POST, "/admin/cluster/revoke-sync/1/701", &response)).status, 200, "revocation sync");
+    try expectStatus((try synced_client.getTcp(revoking_port, &response)).status, 403, "synced client after revocation sync");
+    const cluster = try trusted.operatorTcp(revoking_port, .GET, "/admin/cluster/status", &response);
+    try expectStatus(cluster.status, 200, "cluster status");
+    if (std.mem.indexOf(u8, cluster.body, "\"revocation_version\":1,\"revoked_count\":2,") == null) {
+        std.debug.print("unexpected cluster status: {s}\n", .{cluster.body});
+        return error.UnexpectedRevocationState;
+    }
+    try expectStatus(try held.get("/api/jobs/3"), 403, "held connection after revocation sync");
+    try expectServed(&trusted, revoking_port, &response);
+    held_open = false;
+    held.close();
+    revoking_running = false;
+    if (!(try stop(io, &revoking.child)).success()) return error.UnexpectedShutdown;
+
     // The generated loopback fixture mode still issues its own client identity.
     var fixture = try fx.start("fixture.log", &.{ "--port", "0", "--mtls-dir", "fixture" });
     var fixture_running = true;
@@ -816,5 +1041,5 @@ pub fn main(init: std.process.Init) !void {
         if (!exists(io, scratch, try std.fmt.bufPrint(&buf, "fixture/{s}", .{name}))) return error.FixtureFileMissing;
     }
 
-    std.debug.print("Provisioned mTLS: two read-only starts over verified TCP and QUIC, refused clients, refused starts, checked leaf and client CA rotations, an intermediate client CA after a reload and a start, and fixture mode passed.\n", .{});
+    std.debug.print("Provisioned mTLS: two read-only starts over verified TCP and QUIC, refused clients, refused starts, checked leaf and client CA rotations, an intermediate client CA after a reload and a start, admin revocations on open and new connections, and fixture mode passed.\n", .{});
 }

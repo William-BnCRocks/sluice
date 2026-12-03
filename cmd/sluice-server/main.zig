@@ -203,6 +203,14 @@ fn takeRequestedRotation() ?u64 {
     return if (global_provisioned) |state| state.rotations_requested else 0;
 }
 
+/// Reports whether `peer` is in the revocation list. Admin handlers change the
+/// list while holding `global_state_lock`, so call this without holding it.
+fn isRevokedPeer(peer: *const tls.PeerCert) bool {
+    lockState();
+    defer unlockState();
+    return global_revocations.isPeerRevoked(peer);
+}
+
 fn checkRateLimit(io: std.Io) bool {
     lockState();
     defer unlockState();
@@ -1493,6 +1501,39 @@ test "provisioned renewals are queued and report the installed identity" {
     try std.testing.expectEqual(@as(?u64, 3), takeRequestedRotation());
 }
 
+test "admin revocations reach the per-request peer check" {
+    defer global_revocations = .{};
+    defer global_revocation_sync = .{};
+    var app = AppServer{};
+    var buf: [512]u8 = undefined;
+    const long_serial = [_]u8{ 0x7f, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
+    var long_peer: tls.PeerCert = .{
+        .subject_cn = "long",
+        .san_uri = "",
+        .serial = 0x51C3,
+        .serial_len = long_serial.len,
+        .issuer_sha256 = @splat(0x11),
+        .sha256 = @splat(0),
+        .not_after_epoch = 0,
+    };
+    @memcpy(long_peer.serial_bytes[0..long_serial.len], &long_serial);
+    const synced_peer: tls.PeerCert = .{ .subject_cn = "synced", .san_uri = "", .serial = 701, .issuer_sha256 = @splat(0x22), .sha256 = @splat(0), .not_after_epoch = 0 };
+    const valid_peer: tls.PeerCert = .{ .subject_cn = "valid", .san_uri = "", .serial = 702, .issuer_sha256 = @splat(0x22), .sha256 = @splat(0), .not_after_epoch = 0 };
+    try std.testing.expect(!isRevokedPeer(&long_peer));
+
+    // Leading zero octets in the admin text match the canonical certificate serial.
+    const add = app.dispatchRawWithContext("POST /admin/revocations/add?serial=0x00007f0102030405060708090a0b0c0d0e0f HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
+    try std.testing.expectEqual(@as(u16, 200), add.status);
+    try std.testing.expect(isRevokedPeer(&long_peer));
+    try std.testing.expect(!isRevokedPeer(&synced_peer));
+
+    const sync = app.dispatchRawWithContext("POST /admin/cluster/revoke-sync/1/701 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
+    try std.testing.expectEqual(@as(u16, 200), sync.status);
+    try std.testing.expect(isRevokedPeer(&synced_peer));
+    try std.testing.expect(!isRevokedPeer(&valid_peer));
+    try std.testing.expectEqual(@as(u32, 2), global_revocations.count);
+}
+
 test "option values never consume the identity-source option" {
     const Args = struct {
         items: []const []const u8,
@@ -1904,6 +1945,20 @@ fn dispatchPumpRequest(
     defer if (!queued) observation.finish(io);
     _ = global_requests_total.fetchAdd(1, .acq_rel);
 
+    // Revocation is checked on every request, so a revoked client loses
+    // access on connections it opened before the revocation as well.
+    var peer_cn_buf: [128]u8 = undefined;
+    var peer_san_buf: [256]u8 = undefined;
+    const maybe_peer_cert = pump.extractPeerCert(ev.conn_id, &peer_cn_buf, &peer_san_buf);
+    const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
+    if (peer_cert_ptr) |peer| {
+        if (isRevokedPeer(peer)) {
+            const resp = http_server.Response{ .status = 403, .body = .{ .slice = "client certificate revoked" } };
+            observation.respond(pump, ev, &resp) catch {};
+            return;
+        }
+    }
+
     const head_check = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
     const parsed_head = http_wire.parseHttp1Head(head_check) catch {
         const resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
@@ -2186,11 +2241,6 @@ fn dispatchPumpRequest(
         }
         return;
     }
-
-    var peer_cn_buf: [128]u8 = undefined;
-    var peer_san_buf: [256]u8 = undefined;
-    const maybe_peer_cert = pump.extractPeerCert(ev.conn_id, &peer_cn_buf, &peer_san_buf);
-    const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
 
     var reply_scratch: [8192]u8 = undefined;
     observation.enterApplication(parsed_head.method, request_path);
