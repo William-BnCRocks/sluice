@@ -75,12 +75,15 @@ pub fn extractPeerCertFromSsl(
     return if (verified.names_complete) verified.cert else null;
 }
 
-/// Extracts the verified mTLS client certificate from a live `*c.SSL`, reading
-/// its CN and first URI SAN into caller-owned `cn_buf` and `san_buf`. Returns
-/// null if no verified certificate was presented or if its serial, issuer,
-/// fingerprint, expiry or names cannot be read. A name longer than its buffer
-/// does not hide the certificate: the result then has `names_complete` false
-/// and both names empty.
+/// Extracts the verified mTLS client certificate from a live `*c.SSL`,
+/// reading its CN and first URI SAN into caller-owned `cn_buf` and `san_buf`.
+/// Returns null if no verified certificate was presented or if its serial,
+/// issuer, fingerprint, expiry or names cannot be read. A certificate without
+/// a CN or URI SAN reads that name as empty; a name that is present but cannot
+/// be decoded, or a duplicated or undecodable subjectAltName extension, makes
+/// the result null rather than an empty name. A readable name longer than its
+/// buffer does not hide the certificate: the result then has `names_complete`
+/// false and both names empty.
 pub fn extractVerifiedPeerFromSsl(
     ssl: if (build_options.enable_tls) *c.SSL else *anyopaque,
     cn_buf: []u8,
@@ -90,7 +93,11 @@ pub fn extractVerifiedPeerFromSsl(
     if (c.SSL_get_verify_result(ssl) != c.X509_V_OK) return null;
     const peer = c.SSL_get_peer_certificate(ssl) orelse return null;
     defer c.X509_free(peer);
+    return verifiedPeerFromCert(peer, cn_buf, san_buf);
+}
 
+/// Reads the identity of a certificate the caller has already verified.
+fn verifiedPeerFromCert(peer: *c.X509, cn_buf: []u8, san_buf: []u8) ?VerifiedPeer {
     const serial = pki.x509.extractCertSerialForPeer(peer) catch return null;
     const raw_serial = pki.x509.extractCertSerialBytes(peer) catch return null;
     const issuer_sha256 = pki.x509.computeIssuerSha256(peer) catch return null;
@@ -118,37 +125,56 @@ pub fn extractVerifiedPeerFromSsl(
 
 /// Outcome of copying one certificate name into a caller buffer.
 const NameRead = union(enum) {
-    /// Bytes written; 0 when the certificate has no such name.
+    /// Bytes written; 0 when the certificate has no such name or it is empty.
     text: usize,
+    /// The name was read in full but does not fit the buffer.
     too_long,
+    /// The name is present but could not be read.
     unreadable,
 };
 
+/// Reads the first subject CN as UTF-8. AWS-LC's `X509_NAME_get_text_by_NID`
+/// returns -1 both when there is no CN and when the first CN does not
+/// convert to UTF-8 or contains a NUL byte, so the CN's presence is decided by
+/// `X509_NAME_get_index_by_NID`, which returns -1 only for a missing entry.
 fn readCommonName(peer: *c.X509, buf: []u8) NameRead {
-    const subject = c.X509_get_subject_name(peer) orelse return .{ .text = 0 };
+    const subject = c.X509_get_subject_name(peer) orelse return .unreadable;
+    const index = c.X509_NAME_get_index_by_NID(subject, c.NID_commonName, -1);
+    if (index == -1) return .{ .text = 0 };
+    if (index < 0) return .unreadable;
+    // Same first entry as `index`; the NUL-free UTF-8 length, or -1.
     const len = c.X509_NAME_get_text_by_NID(subject, c.NID_commonName, null, 0);
-    if (len <= 0) return .{ .text = 0 };
+    if (len < 0) return .unreadable;
+    if (len == 0) return .{ .text = 0 };
     // The copy is NUL-terminated, so the buffer needs one spare byte.
     if (@as(usize, @intCast(len)) >= buf.len) return .too_long;
-    const copied = c.X509_NAME_get_text_by_NID(subject, c.NID_commonName, buf.ptr, @intCast(buf.len));
+    const buf_len: c_int = @intCast(@min(buf.len, std.math.maxInt(c_int)));
+    const copied = c.X509_NAME_get_text_by_NID(subject, c.NID_commonName, buf.ptr, buf_len);
     if (copied != len) return .unreadable;
     return .{ .text = @intCast(copied) };
 }
 
+/// Reads the first non-empty URI SAN. `X509_get_ext_d2i` returns null for a
+/// missing, duplicated or undecodable extension and tells them apart through
+/// its criticality out-parameter: -1 missing, -2 duplicated, otherwise the
+/// extension was found but did not decode.
 fn readUriSan(peer: *c.X509, buf: []u8) NameRead {
-    const raw_sans = c.X509_get_ext_d2i(peer, c.NID_subject_alt_name, null, null) orelse return .{ .text = 0 };
+    var critical: c_int = 0;
+    const raw_sans = c.X509_get_ext_d2i(peer, c.NID_subject_alt_name, &critical, null) orelse
+        return if (critical == -1) .{ .text = 0 } else .unreadable;
     const sans: *c.GENERAL_NAMES = @ptrCast(@alignCast(raw_sans));
     defer c.GENERAL_NAMES_free(sans);
     const count = c.sk_GENERAL_NAME_num(sans);
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        const gn = c.sk_GENERAL_NAME_value(sans, i) orelse continue;
+        const gn = c.sk_GENERAL_NAME_value(sans, i) orelse return .unreadable;
         if (gn.*.type != c.GEN_URI) continue;
-        const ia5 = gn.*.d.uniformResourceIdentifier orelse continue;
-        const data_ptr = c.ASN1_STRING_get0_data(ia5) orelse continue;
+        const ia5 = gn.*.d.uniformResourceIdentifier orelse return .unreadable;
         const data_len_i = c.ASN1_STRING_length(ia5);
         if (data_len_i < 0) return .unreadable;
+        // An empty URI names nothing; the next URI SAN, if any, is used.
         if (data_len_i == 0) continue;
+        const data_ptr = c.ASN1_STRING_get0_data(ia5) orelse return .unreadable;
         const data_len: usize = @intCast(data_len_i);
         if (data_len > buf.len) return .too_long;
         @memcpy(buf[0..data_len], data_ptr[0..data_len]);
@@ -886,5 +912,155 @@ test "Tls13BioFilter.ConnState.extractPeerCert returns verified mTLS CN, SPIFFE 
         try std.testing.expectEqual(pc.sha256, named_long.cert.sha256);
         try std.testing.expectEqual(pc.not_after_epoch, named_long.cert.not_after_epoch);
         try std.testing.expect(rev.isPeerRevoked(&named_long.cert));
+    }
+}
+
+const NameFixture = if (build_options.enable_tls) struct {
+    leaf: pki.x509.KeyCertPair,
+
+    /// A self-signed leaf with CN "agent-7" and one URI SAN; the reads below
+    /// never check its signature, so the names can be changed after signing.
+    fn init() !@This() {
+        return .{ .leaf = try pki.x509.issueLeaf(null, "agent-7", "URI:spiffe://cluster.local/agent-7", .client_auth, 200, 3600) };
+    }
+
+    fn deinit(self: *@This()) void {
+        self.leaf.deinit();
+    }
+
+    fn cert(self: *const @This()) *c.X509 {
+        return @ptrCast(self.leaf.cert);
+    }
+
+    fn removeCommonName(self: *@This()) !void {
+        const subject = c.X509_get_subject_name(self.cert()) orelse return error.TestUnexpectedResult;
+        const index = c.X509_NAME_get_index_by_NID(subject, c.NID_commonName, -1);
+        if (index < 0) return error.TestUnexpectedResult;
+        c.X509_NAME_ENTRY_free(c.X509_NAME_delete_entry(subject, index));
+    }
+
+    /// Replaces the CN with `bytes` stored verbatim as ASN.1 string `asn1_type`.
+    fn setCommonName(self: *@This(), asn1_type: c_int, bytes: []const u8) !void {
+        try self.removeCommonName();
+        const subject = c.X509_get_subject_name(self.cert()) orelse return error.TestUnexpectedResult;
+        if (c.X509_NAME_add_entry_by_NID(subject, c.NID_commonName, asn1_type, bytes.ptr, @intCast(bytes.len), -1, 0) != 1) return error.TestUnexpectedResult;
+    }
+
+    fn removeSan(self: *@This()) !void {
+        const index = c.X509_get_ext_by_NID(self.cert(), c.NID_subject_alt_name, -1);
+        if (index < 0) return error.TestUnexpectedResult;
+        c.X509_EXTENSION_free(c.X509_delete_ext(self.cert(), index));
+    }
+
+    /// Appends a subjectAltName extension whose value is `der`, decoded or not.
+    fn addRawSan(self: *@This(), der: []const u8) !void {
+        const value = c.ASN1_OCTET_STRING_new() orelse return error.OutOfMemory;
+        defer c.ASN1_OCTET_STRING_free(value);
+        if (c.ASN1_OCTET_STRING_set(value, der.ptr, @intCast(der.len)) != 1) return error.OutOfMemory;
+        const ext = c.X509_EXTENSION_create_by_NID(null, c.NID_subject_alt_name, 0, value) orelse return error.OutOfMemory;
+        defer c.X509_EXTENSION_free(ext);
+        if (c.X509_add_ext(self.cert(), ext, -1) != 1) return error.OutOfMemory;
+    }
+
+    fn read(self: *const @This(), cn_buf: []u8, san_buf: []u8) ?VerifiedPeer {
+        return verifiedPeerFromCert(self.cert(), cn_buf, san_buf);
+    }
+} else void;
+
+fn expectNames(peer: ?VerifiedPeer, cn: []const u8, san: []const u8) !void {
+    const got = peer orelse return error.TestUnexpectedResult;
+    try std.testing.expect(got.names_complete);
+    const app = got.forApplication() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(cn, app.subject_cn);
+    try std.testing.expectEqualStrings(san, app.san_uri);
+    try std.testing.expectEqual(@as(u64, 200), app.serial);
+}
+
+test "verified peer names: absent and empty names read as empty, unreadable names refuse the peer, long names keep the identity" {
+    if (comptime !build_options.enable_tls) return;
+    var cn_buf: [64]u8 = undefined;
+    var san_buf: [64]u8 = undefined;
+    const uri = "spiffe://cluster.local/agent-7";
+
+    {
+        var f = try NameFixture.init();
+        defer f.deinit();
+        try expectNames(f.read(&cn_buf, &san_buf), "agent-7", uri);
+        // Bounds: the CN copy needs one byte for its NUL, the URI none.
+        try expectNames(f.read(cn_buf[0 .. "agent-7".len + 1], san_buf[0..uri.len]), "agent-7", uri);
+        for ([_]struct { cn: usize, san: usize }{
+            .{ .cn = "agent-7".len, .san = uri.len },
+            .{ .cn = "agent-7".len + 1, .san = uri.len - 1 },
+            .{ .cn = 0, .san = 0 },
+        }) |lens| {
+            const long = f.read(cn_buf[0..lens.cn], san_buf[0..lens.san]) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(!long.names_complete);
+            try std.testing.expect(long.forApplication() == null);
+            try std.testing.expectEqualStrings("", long.cert.subject_cn);
+            try std.testing.expectEqualStrings("", long.cert.san_uri);
+            try std.testing.expectEqual(@as(u64, 200), long.cert.serial);
+            try std.testing.expectEqualSlices(u8, &.{200}, long.cert.serial_bytes[0..long.cert.serial_len]);
+        }
+    }
+    {
+        // No CN and no SAN extension: a complete, nameless identity, even
+        // with no buffer space at all.
+        var f = try NameFixture.init();
+        defer f.deinit();
+        try f.removeCommonName();
+        try f.removeSan();
+        try std.testing.expectEqual(NameRead{ .text = 0 }, readCommonName(f.cert(), cn_buf[0..0]));
+        try std.testing.expectEqual(NameRead{ .text = 0 }, readUriSan(f.cert(), san_buf[0..0]));
+        try expectNames(f.read(cn_buf[0..0], san_buf[0..0]), "", "");
+    }
+    {
+        // A present but empty CN; a SAN with only a DNS name.
+        var f = try NameFixture.init();
+        defer f.deinit();
+        try f.setCommonName(c.V_ASN1_UTF8STRING, "");
+        try f.removeSan();
+        try f.addRawSan("\x30\x0b\x82\x09localhost");
+        try expectNames(f.read(cn_buf[0..0], san_buf[0..0]), "", "");
+    }
+    {
+        // An empty URI SAN is skipped for the next one.
+        var f = try NameFixture.init();
+        defer f.deinit();
+        try f.removeSan();
+        try f.addRawSan("\x30\x0e\x86\x00\x86\x0aspiffe://a");
+        try expectNames(f.read(&cn_buf, &san_buf), "agent-7", "spiffe://a");
+    }
+    // CNs that are present and survive DER decoding but have no NUL-free
+    // UTF-8 form: an embedded NUL, bytes that are not UTF-8, and a BMPString
+    // holding a surrogate.
+    for ([_]struct { asn1_type: c_int, bytes: []const u8 }{
+        .{ .asn1_type = c.V_ASN1_UTF8STRING, .bytes = "agent\x007" },
+        .{ .asn1_type = c.V_ASN1_UTF8STRING, .bytes = "agent\xff" },
+        .{ .asn1_type = c.V_ASN1_BMPSTRING, .bytes = "\x00a\xd8\x00" },
+    }) |bad| {
+        var f = try NameFixture.init();
+        defer f.deinit();
+        try f.setCommonName(bad.asn1_type, bad.bytes);
+        try std.testing.expectEqual(NameRead.unreadable, readCommonName(f.cert(), &cn_buf));
+        try std.testing.expectEqual(NameRead.unreadable, readCommonName(f.cert(), cn_buf[0..0]));
+        try std.testing.expect(f.read(&cn_buf, &san_buf) == null);
+        try std.testing.expect(f.read(cn_buf[0..0], san_buf[0..0]) == null);
+    }
+    // SAN extensions that are present but unusable: undecodable DER, and the
+    // extension twice.
+    for ([_]?[]const u8{ "\x30\x05\x86\x0aspi", null }) |der| {
+        var f = try NameFixture.init();
+        defer f.deinit();
+        if (der) |bytes| {
+            try f.removeSan();
+            try f.addRawSan(bytes);
+        } else {
+            const index = c.X509_get_ext_by_NID(f.cert(), c.NID_subject_alt_name, -1);
+            if (c.X509_add_ext(f.cert(), c.X509_get_ext(f.cert(), index), -1) != 1) return error.OutOfMemory;
+        }
+        try std.testing.expectEqual(NameRead.unreadable, readUriSan(f.cert(), &san_buf));
+        try std.testing.expectEqual(NameRead.unreadable, readUriSan(f.cert(), san_buf[0..0]));
+        try std.testing.expect(f.read(&cn_buf, &san_buf) == null);
+        try std.testing.expect(f.read(cn_buf[0..0], san_buf[0..0]) == null);
     }
 }
