@@ -1736,9 +1736,91 @@ fn stunWorkerMain(job: StunJob) void {
         unlockState();
         if (maybe_resp) |resp| {
             const dgram = core_io.Datagram{ .peer = pkt.peer, .data = resp };
-            _ = job.sock.sendBatch(job.io, &.{dgram}) catch continue;
+            _ = job.sock.sendBatch(job.io, &.{dgram}) catch |err| switch (err) {
+                // Cancelation is reported once; the next receive would block shutdown.
+                error.Canceled => break,
+                else => continue,
+            };
         }
     }
+}
+
+const StunCanceler = struct {
+    io: std.Io,
+    task: *std.Io.Future(void),
+    tid: std.atomic.Value(std.Thread.Id) = .init(0),
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *StunCanceler) void {
+        self.tid.store(std.Thread.getCurrentId(), .release);
+        self.task.cancel(self.io);
+        self.done.store(true, .release);
+    }
+
+    /// True once the thread sleeps in `cancel`, after the request is recorded.
+    fn waiting(self: *StunCanceler, io: std.Io) bool {
+        const tid = self.tid.load(.acquire);
+        if (tid == 0) return false;
+        var path_buf: [64]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "/proc/self/task/{d}/stat", .{tid}) catch unreachable;
+        var stat_buf: [512]u8 = undefined;
+        const stat = std.Io.Dir.cwd().readFile(io, path, &stat_buf) catch return false;
+        const comm_end = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return false;
+        return stat.len > comm_end + 2 and stat[comm_end + 2] == 'S';
+    }
+};
+
+test "a STUN worker canceled while it answers a datagram exits instead of waiting for the next one" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var server = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer server.close(io);
+    var peer = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer peer.close(io);
+    const saved_session = global_webrtc_session;
+    defer global_webrtc_session = saved_session;
+    global_webrtc_session = webrtc.WebRtcSession.init(0);
+
+    // Holding the session lock parks the worker between its receive and its reply.
+    lockState();
+    var locked = true;
+    defer if (locked) unlockState();
+    const stun_max = 4;
+    var task = try io.concurrent(stunWorkerMain, .{StunJob{ .io = io, .sock = &server, .stun_max = stun_max }});
+    var binding_request: [20]u8 = @splat(0x5a);
+    binding_request[0..8].* = .{ 0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42 };
+    const to_server = core_io.Datagram{ .peer = server.bound_addr, .data = &binding_request };
+    _ = try peer.sendBatch(io, &.{to_server});
+    const started = std.Io.Clock.awake.now(io);
+    while (true) {
+        var queued: c_int = 0;
+        const rc = std.os.linux.ioctl(server.socket.handle, std.os.linux.T.FIONREAD, @intFromPtr(&queued));
+        try std.testing.expectEqual(@as(usize, 0), rc);
+        if (queued == 0) break;
+        try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 2_000);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    var canceler: StunCanceler = .{ .io = io, .task = &task };
+    const thread = try std.Thread.spawn(.{}, StunCanceler.run, .{&canceler});
+    while (!canceler.waiting(io)) {
+        try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 2_000);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    locked = false;
+    unlockState();
+
+    const released = std.Io.Clock.awake.now(io);
+    while (!canceler.done.load(.acquire) and released.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1_000) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const exited = canceler.done.load(.acquire);
+    // A worker that missed its cancelation still finishes once its budget is spent.
+    if (!exited) for (1..stun_max) |_| {
+        _ = try peer.sendBatch(io, &.{to_server});
+    };
+    thread.join();
+    try std.testing.expect(exited);
 }
 
 fn openSecureKeyDir(io: std.Io, dir_path: []const u8) !std.Io.Dir {
