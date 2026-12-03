@@ -326,7 +326,7 @@ const Roots = struct {
         if (self.loaded) return;
         var fresh: Certificate.Bundle = .empty;
         defer fresh.deinit(gpa);
-        try fresh.rescan(gpa, io, std.Io.Clock.real.now(io));
+        try TlsClient.rescanSystemRoots(&fresh, gpa, io, std.Io.Clock.real.now(io));
         try self.adopt(&fresh);
     }
 
