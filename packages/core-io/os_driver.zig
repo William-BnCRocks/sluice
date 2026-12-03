@@ -58,12 +58,19 @@ fn peerAddressFromIp(ip: net.IpAddress) core_io.Address {
     };
 }
 
+var next_listener_generation: std.atomic.Value(u64) = .init(1);
+
+fn allocListenerGeneration() u64 {
+    return next_listener_generation.fetchAdd(1, .monotonic);
+}
+
 pub const TcpListener = struct {
     server: net.Server,
     bound_addr: core_io.Address,
     non_blocking: bool = false,
     owns_wsa: bool = false,
     winsock_backed: bool = false,
+    generation: u64 = 0,
 
     pub const BindOptions = core_io.poller.WindowsBindOptions;
 
@@ -104,6 +111,7 @@ pub const TcpListener = struct {
                 .non_blocking = true,
                 .owns_wsa = true,
                 .winsock_backed = true,
+                .generation = allocListenerGeneration(),
             };
         }
         const srv = try ip.listen(io, .{
@@ -115,6 +123,7 @@ pub const TcpListener = struct {
             .bound_addr = fromIpAddress(srv.socket.address),
             .non_blocking = false,
             .owns_wsa = false,
+            .generation = allocListenerGeneration(),
         };
     }
 
@@ -144,6 +153,7 @@ pub const TcpListener = struct {
             .non_blocking = winsock_ok,
             .owns_wsa = false,
             .winsock_backed = winsock_ok,
+            .generation = allocListenerGeneration(),
         };
     }
 

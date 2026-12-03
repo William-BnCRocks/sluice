@@ -997,6 +997,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         accept_backoff_until_ns: i64 = 0,
         last_accept_error: ?core_io.poller.AcceptError = null,
         invalid_listener_fd: core_io.poller.SocketHandle = core_io.poller.invalid_socket,
+        invalid_listener_generation: u64 = 0,
 
         pub const accept_resource_backoff_ns: i64 = 10 * std.time.ns_per_ms;
 
@@ -1084,6 +1085,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.accept_backoff_until_ns = 0;
             self.last_accept_error = null;
             self.invalid_listener_fd = core_io.poller.invalid_socket;
+            self.invalid_listener_generation = 0;
         }
 
         pub fn lastAcceptError(self: *const Self) ?core_io.poller.AcceptError {
@@ -1098,6 +1100,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.accept_backoff_until_ns = 0;
             self.last_accept_error = null;
             self.invalid_listener_fd = core_io.poller.invalid_socket;
+            self.invalid_listener_generation = 0;
         }
 
         pub fn init(io: std.Io, cfg: ByteFilter.Config) !Self {
@@ -3001,12 +3004,14 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.flushPendingEvents();
 
             const listen_fd = listener.handle();
-            if (self.invalid_listener_fd != core_io.poller.invalid_socket and listen_fd != self.invalid_listener_fd and core_io.poller.isValid(listen_fd)) {
+            const listen_gen = listener.generation;
+            if (self.isListenerInvalid() and core_io.poller.isValid(listen_fd) and (listen_fd != self.invalid_listener_fd or listen_gen != self.invalid_listener_generation)) {
                 self.clearAcceptError();
             }
             if (self.accept_enabled and !core_io.poller.isValid(listen_fd)) {
                 self.last_accept_error = .listener_invalid;
                 self.invalid_listener_fd = listen_fd;
+                self.invalid_listener_generation = listen_gen;
             }
 
             const listener_token = std.math.maxInt(usize);
@@ -3076,6 +3081,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                                             .listener_invalid => {
                                                 made_progress = true;
                                                 self.invalid_listener_fd = listen_fd;
+                                                self.invalid_listener_generation = listen_gen;
                                             },
                                         }
                                     },
@@ -3189,4 +3195,38 @@ pub fn HttpPump(comptime max_conns: u32, comptime max_events: u32) type {
 
 test {
     _ = @import("stream_pump_test.zig");
+}
+
+test "StreamPump stepPoll clears listener_invalid when given a valid replacement listener" {
+    const io = std.testing.io;
+    var pump = try HttpPump(4, 16).init(io, .{
+        .idle_timeout_ns = 5 * std.time.ns_per_s,
+        .max_body_bytes = 4096,
+    });
+    defer pump.deinit();
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    listener.close(io);
+    var invalid_listener = listener;
+    invalid_listener.server.socket.handle = core_io.poller.invalid_socket;
+
+    pump.stepPoll(io, &invalid_listener, 0, 1000);
+    try std.testing.expect(pump.isListenerInvalid());
+    try std.testing.expectEqual(@as(?core_io.poller.AcceptError, .listener_invalid), pump.lastAcceptError());
+
+    var replacement = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer replacement.close(io);
+    pump.stepPoll(io, &replacement, 0, 2000);
+    try std.testing.expect(!pump.isListenerInvalid());
+    try std.testing.expectEqual(@as(?core_io.poller.AcceptError, null), pump.lastAcceptError());
+
+    // Simulate descriptor reuse where the prior invalid listener had the same numeric handle
+    // as `replacement.handle()` on an older generation.
+    pump.last_accept_error = .listener_invalid;
+    pump.invalid_listener_fd = replacement.handle();
+    pump.invalid_listener_generation = replacement.generation - 1;
+    try std.testing.expect(pump.isListenerInvalid());
+    pump.stepPoll(io, &replacement, 0, 3000);
+    try std.testing.expect(!pump.isListenerInvalid());
+    try std.testing.expectEqual(@as(?core_io.poller.AcceptError, null), pump.lastAcceptError());
 }

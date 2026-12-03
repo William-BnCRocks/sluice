@@ -3077,6 +3077,7 @@ pub fn main(init: std.process.Init) !void {
     const effective_acme_dir = cert_dir orelse ".sluice-acme";
 
     var acme_thread: ?std.Thread = null;
+    defer if (acme_thread) |t| t.join();
     if (acme_server) |aspec| {
         var check_dir = try openSecureKeyDir(io, effective_acme_dir);
         check_dir.close(io);
@@ -3101,19 +3102,25 @@ pub fn main(init: std.process.Init) !void {
     var rotate_serial: c_long = 2;
 
     var drain_deadline_ns: ?i96 = null;
+    var listener_invalid_draining = false;
     while (true) {
         const is_draining = global_draining.load(.acquire);
         const hit_max = (max_requests > 0 and global_requests_total.load(.acquire) >= max_requests);
         if (is_draining) app.beginDrain();
 
-        if (is_draining or hit_max) {
+        if (is_draining or hit_max or listener_invalid_draining) {
             pump.stopAccepting();
             const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (drain_deadline_ns == null) {
                 const admitted = if (queued_origins) |scheduler| scheduler.latestDeadline(now_ns) else now_ns;
                 drain_deadline_ns = admitted + 500 * std.time.ns_per_ms;
             }
-            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) break;
+            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) {
+                if (listener_invalid_draining and !is_draining and !hit_max) {
+                    return error.AcceptFailed;
+                }
+                break;
+            }
         }
 
         // Race-free live ACME PEM hot-swap on the pump's own thread.
@@ -3203,7 +3210,16 @@ pub fn main(init: std.process.Init) !void {
         }
         if (queued_origins) |scheduler| scheduler.tick(@intCast(std.Io.Clock.awake.now(io).nanoseconds), managed_routes.?.tag, handoff);
         _ = pump.tick(now_ns);
+        const now_draining = global_draining.load(.acquire);
+        const now_hit_max = (max_requests > 0 and global_requests_total.load(.acquire) >= max_requests);
+        if (!now_draining and !now_hit_max and !listener_invalid_draining and pump.isListenerInvalid()) {
+            listener_invalid_draining = true;
+            pump.stopAccepting();
+            const fail_now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+            if (drain_deadline_ns == null) {
+                const admitted = if (queued_origins) |scheduler| scheduler.latestDeadline(fail_now_ns) else fail_now_ns;
+                drain_deadline_ns = admitted + 500 * std.time.ns_per_ms;
+            }
+        }
     }
-
-    if (acme_thread) |t| t.join();
 }
