@@ -69,6 +69,7 @@ def await_exit(proc, started):
         time.sleep(0.005)
     elapsed = time.monotonic() - started
     assert proc.poll() is not None, f"server still running {elapsed * 1000:.0f} ms after shutdown began"
+    assert elapsed <= DRAIN_WINDOW + SLACK, f"server exited after {elapsed * 1000:.0f} ms"
     assert proc.returncode == 0, proc.returncode
     return elapsed
 
