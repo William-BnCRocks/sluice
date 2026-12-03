@@ -2885,7 +2885,7 @@ test "serveHttp1Listener and serveTlsListener stream 160 KiB slice responses lar
     }
 }
 
-test "serveHttpPumpListener bounds drain and returns AcceptFailed when listener becomes invalid" {
+test "serveHttpPumpListener and serveTlsPumpListener bound drain past drain_grace_ms and return AcceptFailed when listener becomes invalid" {
     const io = std.testing.io;
     const App = http_server.Server(.{
         .routes = &.{
@@ -2897,54 +2897,121 @@ test "serveHttpPumpListener bounds drain and returns AcceptFailed when listener 
         },
     });
     var app = App{};
-    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
-    const listen_fd = listener.handle();
-    var listener_closed_raw = false;
-    defer {
-        if (!listener_closed_raw) {
-            listener.close(io);
-        } else if (comptime @import("builtin").os.tag == .windows) {
-            listener.server.socket.handle = core_io.poller.invalid_socket;
-            listener.close(io);
+
+    // Case 1: Invalid listener with zero active connections returns AcceptFailed immediately.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+        var invalid_immediate = listener;
+        invalid_immediate.server.socket.handle = core_io.poller.invalid_socket;
+        try std.testing.expectError(error.AcceptFailed, serveHttpPumpListener(io, App, &app, null, &invalid_immediate, .{
+            .handle_signals = false,
+            .drain_grace_ms = 40,
+        }));
+        if (comptime build_options.enable_tls) {
+            try std.testing.expectError(error.AcceptFailed, serveTlsPumpListener(io, App, &app, null, &invalid_immediate, .{
+                .serve = .{
+                    .handle_signals = false,
+                    .drain_grace_ms = 40,
+                },
+            }));
         }
     }
 
-    // Case 1: Invalid listener with zero active connections returns AcceptFailed immediately.
-    var invalid_immediate = listener;
-    invalid_immediate.server.socket.handle = core_io.poller.invalid_socket;
-    try std.testing.expectError(error.AcceptFailed, serveHttpPumpListener(io, App, &app, null, &invalid_immediate, .{
-        .handle_signals = false,
-        .drain_grace_ms = 50,
-    }));
+    // Case 2: Listener invalidated while an in-flight partial request is retained for drain
+    // waits up to drain_grace_ms, then exits with error.AcceptFailed instead of hanging until read_timeout_ms.
+    if (comptime @import("builtin").os.tag != .windows) {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        const listen_fd = listener.handle();
+        var listener_closed_raw = false;
+        defer if (!listener_closed_raw) listener.close(io);
 
-    // Case 2: Listener invalidated while a keep-alive client is connected drains up to drain_grace_ms
-    // and returns AcceptFailed instead of looping indefinitely.
-    var serve_err: ?anyerror = null;
-    const srv = try std.Thread.spawn(.{}, struct {
-        fn run(l: *core_io.os_driver.TcpListener, a: *App, server_io: std.Io, out_err: *?anyerror) void {
-            serveHttpPumpListener(server_io, App, a, null, l, .{
-                .handle_signals = false,
-                .read_timeout_ms = 5_000,
-                .drain_grace_ms = 80,
-            }) catch |err| {
-                out_err.* = err;
-            };
-        }
-    }.run, .{ &listener, &app, io, &serve_err });
+        var serve_err: ?anyerror = null;
+        const srv = try std.Thread.spawn(.{}, struct {
+            fn run(l: *core_io.os_driver.TcpListener, a: *App, server_io: std.Io, out_err: *?anyerror) void {
+                serveHttpPumpListener(server_io, App, a, null, l, .{
+                    .handle_signals = false,
+                    .read_timeout_ms = 5_000,
+                    .drain_grace_ms = 60,
+                }) catch |err| {
+                    out_err.* = err;
+                };
+            }
+        }.run, .{ &listener, &app, io, &serve_err });
+        var srv_joined = false;
+        defer if (!srv_joined) {
+            app.beginDrain();
+            srv.join();
+        };
 
-    var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
-    defer cli.close(io);
-    cli.setTimeouts(2_000, 2_000);
-    try cli.writeAll(io, "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
-    var resp_buf: [256]u8 = undefined;
-    const n = try cli.read(io, &resp_buf);
-    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..n], "pong") != null);
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli.close(io);
+        cli.setTimeouts(2_000, 2_000);
+        try cli.writeAll(io, "GET /ping HTTP/1.1\r\nHost: local");
+        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
 
-    // Close the OS descriptor without mutating `listener` across threads so the server's
-    // poll loop observes an invalid listener while the keep-alive client stays idle.
-    core_io.poller.closeSocket(listen_fd);
-    listener_closed_raw = true;
+        const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        core_io.poller.closeSocket(listen_fd);
+        listener_closed_raw = true;
 
-    srv.join();
-    try std.testing.expectEqual(@as(?anyerror, error.AcceptFailed), serve_err);
+        srv.join();
+        srv_joined = true;
+        const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start_ns, std.time.ns_per_ms);
+        try std.testing.expectEqual(@as(?anyerror, error.AcceptFailed), serve_err);
+        try std.testing.expect(elapsed_ms >= 40 and elapsed_ms < 2_000);
+    }
+
+    // Case 3: Same bounded drain verification for serveTlsPumpListener when TLS is enabled.
+    if (comptime build_options.enable_tls and @import("builtin").os.tag != .windows) {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        const listen_fd = listener.handle();
+        var listener_closed_raw = false;
+        defer if (!listener_closed_raw) listener.close(io);
+
+        var serve_err: ?anyerror = null;
+        const srv = try std.Thread.spawn(.{}, struct {
+            fn run(l: *core_io.os_driver.TcpListener, a: *App, server_io: std.Io, out_err: *?anyerror) void {
+                serveTlsPumpListener(server_io, App, a, null, l, .{
+                    .serve = .{
+                        .handle_signals = false,
+                        .read_timeout_ms = 5_000,
+                        .drain_grace_ms = 60,
+                    },
+                }) catch |err| {
+                    out_err.* = err;
+                };
+            }
+        }.run, .{ &listener, &app, io, &serve_err });
+        var srv_joined = false;
+        defer if (!srv_joined) {
+            app.beginDrain();
+            srv.join();
+        };
+
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli.close(io);
+        cli.setTimeouts(2_000, 2_000);
+        const method = c.TLS_client_method() orelse return error.TlsInitFailed;
+        const ctx = c.SSL_CTX_new(method) orelse return error.TlsInitFailed;
+        defer c.SSL_CTX_free(ctx);
+        _ = c.SSL_CTX_set_min_proto_version(ctx, c.TLS1_3_VERSION);
+        c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
+        const ssl = c.SSL_new(ctx) orelse return error.TlsInitFailed;
+        defer c.SSL_free(ssl);
+        _ = c.SSL_set_fd(ssl, @intCast(cli.handle()));
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_connect(ssl));
+        const partial = "GET /ping HTTP/1.1\r\nHost: local";
+        try std.testing.expectEqual(@as(c_int, @intCast(partial.len)), c.SSL_write(ssl, partial.ptr, @intCast(partial.len)));
+        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+
+        const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        core_io.poller.closeSocket(listen_fd);
+        listener_closed_raw = true;
+
+        srv.join();
+        srv_joined = true;
+        const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start_ns, std.time.ns_per_ms);
+        try std.testing.expectEqual(@as(?anyerror, error.AcceptFailed), serve_err);
+        try std.testing.expect(elapsed_ms >= 40 and elapsed_ms < 2_000);
+    }
 }
