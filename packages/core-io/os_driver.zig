@@ -449,11 +449,20 @@ pub const UdpSocket = struct {
     /// `error.MessageOversize` (a datagram larger than `out`) each consume one
     /// queued event and leave the socket usable, so the receive is repeated.
     /// Every other error, including cancelation and descriptor or resource
-    /// errors, is returned at once. A `.deadline` bounds the repeated receives.
+    /// errors, is returned at once. The timeout is fixed to one deadline up front
+    /// and bounds all the repeated receives together.
     pub fn receiveListener(self: *const UdpSocket, io: Io, out: []u8, timeout: Io.Timeout) net.Socket.ReceiveTimeoutError!RecvPacket {
+        const deadline = timeout.toDeadline(io);
         while (true) {
-            const msg = self.socket.receiveTimeout(io, out, timeout) catch |err| switch (err) {
-                error.PortUnreachable, error.MessageOversize => continue,
+            const msg = self.socket.receiveTimeout(io, out, deadline) catch |err| switch (err) {
+                error.PortUnreachable, error.MessageOversize => {
+                    // A queued error is ready at once, so the wait itself never times out
+                    // while errors keep arriving. Check the deadline here instead.
+                    if (deadline.toDurationFromNow(io)) |left| {
+                        if (left.raw.nanoseconds <= 0) return error.Timeout;
+                    }
+                    continue;
+                },
                 else => |e| return e,
             };
             return .{
@@ -472,6 +481,7 @@ pub const UdpSocket = struct {
 const ScriptedReceive = struct {
     outcomes: []const ?net.Socket.ReceiveError,
     receives: usize = 0,
+    clock_reads: u32 = 0,
 
     fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
         const self: *ScriptedReceive = @ptrCast(@alignCast(userdata.?));
@@ -491,24 +501,50 @@ const ScriptedReceive = struct {
         return .{ .net_receive = .{ null, 1 } };
     }
 
-    fn run(self: *ScriptedReceive) net.Socket.ReceiveTimeoutError!UdpSocket.RecvPacket {
+    /// Runs the single receive of a timed wait at once, as a ready socket would.
+    fn awaitReady(userdata: ?*anyopaque, batch: *Io.Batch, _: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
+        const index = batch.submitted.head;
+        const result = try operate(userdata, batch.storage[index.toIndex()].submission.operation);
+        batch.submitted = .empty;
+        batch.storage[index.toIndex()] = .{ .completion = .{ .node = .{ .next = .none }, .result = result } };
+        batch.completed = .{ .head = index, .tail = index };
+    }
+
+    /// A clock that advances 40ns each time it is read.
+    fn now(userdata: ?*anyopaque, _: Io.Clock) Io.Timestamp {
+        const self: *ScriptedReceive = @ptrCast(@alignCast(userdata.?));
+        self.clock_reads += 1;
+        return .fromNanoseconds(40 * @as(i96, self.clock_reads));
+    }
+
+    fn run(self: *ScriptedReceive, timeout: Io.Timeout) net.Socket.ReceiveTimeoutError!UdpSocket.RecvPacket {
         var vtable = Io.failing.vtable.*;
         vtable.operate = operate;
+        vtable.batchAwaitConcurrent = awaitReady;
+        vtable.now = now;
         const io: Io = .{ .userdata = self, .vtable = &vtable };
         const sock: UdpSocket = .{
             .socket = .{ .handle = undefined, .address = .{ .ip4 = .loopback(3478) } },
             .bound_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 3478 },
         };
         var out: [16]u8 = undefined;
-        return sock.receiveListener(io, &out, .none);
+        return sock.receiveListener(io, &out, timeout);
     }
 };
 
 test "a UDP listener receive skips per-datagram errors and returns the next datagram" {
     var script: ScriptedReceive = .{ .outcomes = &.{ error.PortUnreachable, error.MessageOversize, null } };
-    const pkt = try script.run();
+    const pkt = try script.run(.none);
     try std.testing.expectEqual(@as(usize, 2), pkt.len);
     try std.testing.expectEqual(@as(u16, 40000), pkt.peer.port);
+    try std.testing.expectEqual(@as(usize, 3), script.receives);
+}
+
+test "a UDP listener receive times out on a relative timeout despite repeated per-datagram errors" {
+    // The 100ns timeout becomes the deadline 140ns once; the third error is read past it.
+    const e = error.PortUnreachable;
+    var script: ScriptedReceive = .{ .outcomes = &.{ e, e, e, e, e } };
+    try std.testing.expectError(error.Timeout, script.run(.{ .duration = .{ .raw = .fromNanoseconds(100), .clock = .awake } }));
     try std.testing.expectEqual(@as(usize, 3), script.receives);
 }
 
@@ -517,7 +553,7 @@ test "a UDP listener receive returns cancelation and fatal errors without retryi
     for (stops) |stop| {
         // A queued per-datagram error first still leaves the stopping error to end the receive.
         var script: ScriptedReceive = .{ .outcomes = &.{ error.PortUnreachable, stop, null } };
-        try std.testing.expectError(stop, script.run());
+        try std.testing.expectError(stop, script.run(.none));
         try std.testing.expectEqual(@as(usize, 2), script.receives);
     }
 }
