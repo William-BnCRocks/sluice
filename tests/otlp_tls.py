@@ -5,7 +5,8 @@ Usage: python3 tests/otlp_tls.py OTLP_TLS_FIXTURE OTLP_RESOLVE_FIXTURE
 
 Generates a throwaway CA, an unrelated CA and server certificates for
 `collector.otlp-tls.test`, for the address 127.0.0.1 and for another address
-with the `openssl` command in a temporary directory.
+with the `openssl` command in a temporary directory, plus a certificate for
+`collector.otlp-tls.test` from the same CA whose validity ended in 2020.
 The collector serves HTTPS on an ephemeral 127.0.0.1 port from one thread and
 records the SNI, handshake result, request head and body of each connection.
 A plain TCP listener on [::1] with the same port only counts connections.
@@ -62,6 +63,26 @@ def make_leaf(directory, ca_key, ca_cert, name, san, serial):
             "-keyout", str(key), "-out", str(csr), "-subj", f"/CN=otlp-tls {name}")
     openssl("x509", "-req", "-in", str(csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
             "-set_serial", str(serial), "-days", "2", "-sha256", "-extfile", str(ext), "-out", str(cert))
+    return cert, key
+
+
+def make_expired_leaf(directory, ca_key, ca_cert, name, san, serial):
+    """Issues a leaf like `make_leaf` with a fixed validity in the past.
+    `openssl ca` takes explicit dates on every OpenSSL version."""
+    key, csr, cert, ext, conf = (directory / f"{name}.{n}" for n in ("key", "csr", "pem", "ext", "cnf"))
+    ext.write_text(f"subjectAltName={san}\nbasicConstraints=critical,CA:FALSE\n"
+                   "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n")
+    (directory / f"{name}.index").write_text("")
+    (directory / f"{name}.serial").write_text(f"{serial:04X}\n")
+    # Forward slashes: the config parser reads a backslash as an escape.
+    conf.write_text(f"[ca]\ndefault_ca = issuer\n[issuer]\ndatabase = {(directory / (name + '.index')).as_posix()}\n"
+                    f"new_certs_dir = {directory.as_posix()}\nserial = {(directory / (name + '.serial')).as_posix()}\n"
+                    "default_md = sha256\npolicy = any\n[any]\ncommonName = supplied\n")
+    openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "-keyout", str(key), "-out", str(csr), "-subj", f"/CN=otlp-tls {name}")
+    openssl("ca", "-batch", "-notext", "-config", str(conf), "-cert", str(ca_cert), "-keyfile", str(ca_key),
+            "-startdate", "200101000000Z", "-enddate", "200102000000Z", "-extfile", str(ext),
+            "-in", str(csr), "-out", str(cert))
     return cert, key
 
 
@@ -219,7 +240,8 @@ def main():
         make_ca(work, "unrelated")
         leaves = {"dns": make_leaf(work, ca_key, ca_cert, "dns", f"DNS:{HOST}", 4243),
                   "ip": make_leaf(work, ca_key, ca_cert, "ip", f"IP:{IP_HOST}", 4244),
-                  "other_ip": make_leaf(work, ca_key, ca_cert, "other-ip", "IP:127.0.0.2", 4245)}
+                  "other_ip": make_leaf(work, ca_key, ca_cert, "other-ip", "IP:127.0.0.2", 4245),
+                  "expired": make_expired_leaf(work, ca_key, ca_cert, "expired", f"DNS:{HOST}", 4246)}
 
         with Collector(leaves) as collector:
             seen = 0
@@ -289,10 +311,12 @@ def main():
                        f"{name} was accepted", counts)
                 expect(conns[0]["head"] is not None, f"{name}: request did not arrive", conns)
 
-            # A different URL name and an unrelated root are refused before HTTP.
-            for name, host, ca in (("wrong host name", WRONG_HOST, "ca.pem"),
-                                   ("unrelated root", HOST, "unrelated.pem")):
-                counts, conns, _ = run(name, host=host, ca=ca)
+            # A different URL name, an unrelated root and a correctly named
+            # certificate whose validity has ended are refused before HTTP.
+            for name, host, ca, leaf in (("wrong host name", WRONG_HOST, "ca.pem", "dns"),
+                                         ("unrelated root", HOST, "unrelated.pem", "dns"),
+                                         ("expired certificate", HOST, "ca.pem", "expired")):
+                counts, conns, _ = run(name, host=host, ca=ca, leaf=leaf)
                 expect(counts["exported"] + counts["unconfirmed"] == 0 and counts["failed_attempts"] == 1,
                        f"{name} was accepted", counts)
                 expect(len(conns) == 1 and conns[0]["sni"] == host and conns[0]["handshake_error"] is not None

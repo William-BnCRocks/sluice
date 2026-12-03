@@ -32,8 +32,10 @@ const SpanRecord = telemetry.SpanRecord;
 
 /// Collector address parsed from `http[s]://HOST[:PORT][/PATH]`.
 ///
-/// HOST is a DNS name, an IPv4 literal or a bracketed IPv6 literal. The worker
-/// dials resolved addresses but keeps HOST for `Host`, TLS server name and
+/// HOST is a DNS name, a dotted-decimal IPv4 literal or a bracketed IPv6
+/// literal. A name whose last label is numeric, such as `127.1`, `0x7f.1` or
+/// `127.0.0.1.`, is refused: resolvers may read it as an IPv4 address that the
+/// certificate check would not see. The worker dials resolved addresses but keeps HOST for `Host`, TLS server name and
 /// certificate verification. `https` uses the system root certificates; a
 /// trailing dot is kept in `Host` and left out of the TLS server name. An IP
 /// HOST sends no server name and must match an iPAddress subjectAltName of
@@ -130,6 +132,11 @@ pub const Endpoint = struct {
             // Rejects user info, IPv6 without brackets and other non-host bytes.
             if (host_text.len == 0) return error.InvalidOtlpEndpoint;
             HostName.validate(host_text) catch return error.InvalidOtlpEndpoint;
+            if (std.Io.net.IpAddress.parseIp4(host_text, 0)) |_| {} else |_| {
+                const name = std.mem.cutSuffix(u8, host_text, ".") orelse host_text;
+                const last_label = if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| name[dot + 1 ..] else name;
+                if (isNumericHostLabel(last_label)) return error.InvalidOtlpEndpoint;
+            }
         }
         if (host_text.len > host_bytes_max) return error.InvalidOtlpEndpoint;
         const port = if (port_text) |p|
@@ -146,6 +153,19 @@ pub const Endpoint = struct {
         return out;
     }
 };
+
+// Resolvers may interpret a numeric last label as an IPv4 address in
+// single-number, abbreviated, octal or hexadecimal notation.
+fn isNumericHostLabel(label: []const u8) bool {
+    if (label.len == 0) return false;
+    if (std.ascii.startsWithIgnoreCase(label, "0x")) {
+        if (label.len == 2) return false;
+        for (label[2..]) |byte| if (!std.ascii.isHex(byte)) return false;
+    } else {
+        for (label) |byte| if (!std.ascii.isDigit(byte)) return false;
+    }
+    return true;
+}
 
 pub const Options = struct {
     /// `service.name` resource attribute: 1-128 visible ASCII bytes without `"` or `\`.
@@ -307,7 +327,16 @@ const Roots = struct {
         var fresh: Certificate.Bundle = .empty;
         defer fresh.deinit(gpa);
         try fresh.rescan(gpa, io, std.Io.Clock.real.now(io));
-        std.mem.swap(Certificate.Bundle, &self.bundle, &fresh);
+        try self.adopt(&fresh);
+    }
+
+    /// Keeps a scanned bundle and leaves the previous one in `fresh`. A scan
+    /// without a usable root is not kept, so roots installed later are found
+    /// by the next attempt.
+    fn adopt(self: *Roots, fresh: *Certificate.Bundle) error{NoTrustAnchors}!void {
+        assert(!self.loaded);
+        if (fresh.map.count() == 0) return error.NoTrustAnchors;
+        std.mem.swap(Certificate.Bundle, &self.bundle, fresh);
         self.loaded = true;
     }
 
@@ -513,7 +542,8 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
         }
 
         /// Trusts exactly the anchors in `bundle` for an `https` collector
-        /// instead of the system roots, for example a private test CA. Every
+        /// instead of the system roots, for example a private test CA. The
+        /// system roots are never read, even when `bundle` is empty. Every
         /// certificate check still applies. Call after `configure` and before
         /// `run`; the exporter frees `bundle`, allocated with its `gpa`, when
         /// `run` returns.
@@ -817,14 +847,8 @@ fn exchange(
     const reader = session.http.bodyReader(&transfer, final.head.transfer_encoding, final.head.content_length);
     // A TLS body without framing ends only at `close_notify`; a bare TCP
     // close is `TlsConnectionTruncated`, reported as `ReadFailed` here.
-    const len = reader.readSliceShort(&scratch.body) catch return session.http.body_err orelse error.ReadFailed;
-    if (len == scratch.body.len) {
-        // Waits for one more byte or the end of the body; a read that makes
-        // no progress proves neither.
-        var extra: [1]u8 = undefined;
-        const more = reader.readSliceShort(&extra) catch return session.http.body_err orelse error.ReadFailed;
-        if (more != 0) return .unconfirmed;
-    }
+    const len = (readBody(reader, &scratch.body) catch return session.http.body_err orelse error.ReadFailed) orelse
+        return .unconfirmed;
     // A short Content-Length body ends the stream without an error.
     if (framed and session.http.state != .ready) return error.ResponseTruncated;
     session.finish();
@@ -834,6 +858,16 @@ fn exchange(
     if (!framed and std.mem.trim(u8, scratch.body[0..len], " \t\r\n").len == 0) return .unconfirmed;
     const reply = parseExportResponse(scratch.body[0..len], sent, &scratch.parse) catch return .unconfirmed;
     return .{ .delivered = reply };
+}
+
+/// Reads a body into `buf` and returns its length, or null when the body is
+/// longer than `buf`. A body that fills `buf` is complete only at the end of
+/// the stream; a read that makes no progress proves neither.
+fn readBody(reader: *std.Io.Reader, buf: []u8) std.Io.Reader.ShortError!?usize {
+    const len = try reader.readSliceShort(buf);
+    if (len < buf.len) return len;
+    var extra: [1]u8 = undefined;
+    return if (try reader.readSliceShort(&extra) == 0) len else null;
 }
 
 const ParsedHead = struct {
@@ -1045,6 +1079,100 @@ test "Endpoint accepts collector URLs with names or literals and rejects unsuppo
     }) |bad| {
         try std.testing.expectError(error.InvalidOtlpEndpoint, Endpoint.parse(bad));
     }
+}
+
+test "Endpoint takes canonical addresses and names but refuses names a resolver may read as an address" {
+    var ip: [16]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, &.{ 10, 0, 0, 255 }, (try Endpoint.parse("https://10.0.0.255")).tlsHost(&ip).ip_address);
+    try std.testing.expectEqualSlices(u8, &.{ 0x20, 0x01, 0x0d, 0xb8 }, (try Endpoint.parse("https://[2001:db8::1]")).tlsHost(&ip).ip_address[0..4]);
+    try std.testing.expectEqualStrings("collector.example", (try Endpoint.parse("https://collector.example")).tlsHost(&ip).explicit);
+    try std.testing.expectEqualStrings("collector.example", (try Endpoint.parse("https://collector.example.")).tlsHost(&ip).explicit);
+    try std.testing.expectEqualStrings("10.collector.example", (try Endpoint.parse("https://10.collector.example")).tlsHost(&ip).explicit);
+
+    for ([_][]const u8{
+        "https://127.1",
+        "https://127.0.1",
+        "https://2130706433",
+        "https://0x7f000001",
+        "https://0x7f.0.0.1",
+        "https://0177.0.0.1",
+        "https://127.000.0.1",
+        "https://127.0.0.1.",
+        "https://1.2.3.4.5",
+        "https://collector.example.0x1",
+    }) |bad| {
+        try std.testing.expectError(error.InvalidOtlpEndpoint, Endpoint.parse(bad));
+    }
+}
+
+test "a body that exactly fills the buffer ends only at the end of the stream" {
+    const Scripted = struct {
+        steps: []const Step,
+        interface: std.Io.Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+
+        const Step = union(enum) { bytes: usize, none, end, fail };
+
+        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("interface", r);
+            const step = self.steps[0];
+            self.steps = self.steps[1..];
+            switch (step) {
+                .bytes => |n| {
+                    assert(limit.minInt(n) == n);
+                    try w.splatByteAll(' ', n);
+                    return n;
+                },
+                .none => return 0,
+                .end => return error.EndOfStream,
+                .fail => return error.ReadFailed,
+            }
+        }
+    };
+    // The buffer fills over two reads; the probe for one more byte first
+    // makes no progress, then sees the outcome.
+    const fill = [_]Scripted.Step{ .{ .bytes = 5 }, .none, .{ .bytes = 3 }, .none };
+    var buf: [8]u8 = undefined;
+
+    var longer: Scripted = .{ .steps = &(fill ++ [_]Scripted.Step{.{ .bytes = 1 }}) };
+    try std.testing.expectEqual(@as(?usize, null), try readBody(&longer.interface, &buf));
+    try std.testing.expectEqual(@as(usize, 0), longer.steps.len);
+
+    var exact: Scripted = .{ .steps = &(fill ++ [_]Scripted.Step{.end}) };
+    try std.testing.expectEqual(@as(?usize, 8), try readBody(&exact.interface, &buf));
+    try std.testing.expectEqual(@as(usize, 0), exact.steps.len);
+
+    var failed: Scripted = .{ .steps = &(fill ++ [_]Scripted.Step{.fail}) };
+    try std.testing.expectError(error.ReadFailed, readBody(&failed.interface, &buf));
+    try std.testing.expectEqual(@as(usize, 0), failed.steps.len);
+
+    var short: Scripted = .{ .steps = &[_]Scripted.Step{ .{ .bytes = 5 }, .none, .end } };
+    try std.testing.expectEqual(@as(?usize, 5), try readBody(&short.interface, &buf));
+}
+
+test "an empty system root scan is not kept, while trusted anchors replace the system roots even when empty" {
+    // An empty scan is a failed attempt and leaves the roots unloaded, so the
+    // next attempt scans again.
+    var roots: Roots = .{};
+    defer roots.deinit(std.testing.allocator);
+    var empty: Certificate.Bundle = .empty;
+    try std.testing.expectError(error.NoTrustAnchors, roots.adopt(&empty));
+    try std.testing.expect(!roots.loaded);
+    // Whatever the host holds, a scan cannot allocate and cannot be kept.
+    try std.testing.expect(std.meta.isError(roots.load(std.testing.failing_allocator, std.testing.io)));
+    try std.testing.expect(!roots.loaded);
+    try std.testing.expectEqual(@as(u32, 0), roots.bundle.map.count());
+
+    // Anchors given to `trustOnly` are never joined or replaced by a scan.
+    const gpa = std.testing.allocator;
+    const Exporter = SpanExporter(8, 2);
+    const exporter = try gpa.create(Exporter);
+    defer gpa.destroy(exporter);
+    try exporter.configure(gpa, try Endpoint.parse("https://127.0.0.1:4318"), .{});
+    exporter.trustOnly(.empty);
+    defer exporter.discard();
+    try exporter.roots.load(std.testing.failing_allocator, std.testing.io);
+    try std.testing.expect(exporter.roots.loaded);
+    try std.testing.expectEqual(@as(u32, 0), exporter.roots.bundle.map.count());
 }
 
 test "the largest span fits the reserved batch body" {
