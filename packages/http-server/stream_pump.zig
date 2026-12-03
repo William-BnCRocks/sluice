@@ -474,6 +474,7 @@ pub const H2StreamSlot = struct {
     method_len: u8 = 0,
     path: [h2_path_bytes]u8 = @splat(0),
     path_len: u16 = 0,
+    target_too_long: bool = false,
     default_port: ?u16 = null,
     saw_authority: bool = false,
     saw_host: bool = false,
@@ -505,6 +506,7 @@ pub const H2StreamSlot = struct {
         self.stream_id = 0;
         self.method_len = 0;
         self.path_len = 0;
+        self.target_too_long = false;
         self.default_port = null;
         self.saw_authority = false;
         self.saw_host = false;
@@ -2498,9 +2500,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 @memcpy(st.method[0..n], v[0..n]);
                 st.method_len = @intCast(n);
             } else if (std.mem.eql(u8, k, ":path")) {
-                const n = @min(v.len, st.path.len);
-                @memcpy(st.path[0..n], v[0..n]);
-                st.path_len = @intCast(n);
+                // A truncated prefix could match a different route, so an overlong target is refused whole.
+                if (v.len > st.path.len) {
+                    st.target_too_long = true;
+                    return 0;
+                }
+                @memcpy(st.path[0..v.len], v);
+                st.path_len = @intCast(v.len);
             } else if (std.mem.eql(u8, k, ":scheme")) {
                 // All pseudo-headers precede Host on a valid request.
                 st.default_port = if (std.ascii.eqlIgnoreCase(v, "https")) 443 else if (std.ascii.eqlIgnoreCase(v, "http")) 80 else null;
@@ -2600,6 +2606,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     return 0;
                 }
                 const st = slot.findH2Stream(frame.*.hd.stream_id) orelse return 0;
+                if (st.target_too_long) {
+                    const err_resp = http_server.Response{ .status = 414, .body = .{ .slice = "uri too long" } };
+                    self.submitH2Response(slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                    return 0;
+                }
                 if (st.body_overflow) {
                     const err_resp = http_server.Response{ .status = 413, .body = .{ .slice = "payload too large" } };
                     self.submitH2Response(slot.conn_id, st.stream_id, &err_resp, false) catch {};
