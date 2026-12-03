@@ -104,6 +104,47 @@ const ClientMaterial = struct {
     }
 };
 
+/// A blocking TLS connection to the loopback server that verifies it as
+/// `localhost` and presents the client's certificate, if any.
+const VerifiedTls = struct {
+    io: std.Io,
+    stream: core_io.os_driver.TcpStream,
+    ssl_ctx: *c.SSL_CTX,
+    ssl: *c.SSL,
+
+    /// Fails unless the server selects `protocol` through ALPN.
+    fn connect(material: *const ClientMaterial, port: u16, comptime protocol: []const u8) !VerifiedTls {
+        const ssl_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+        errdefer c.SSL_CTX_free(ssl_ctx);
+        try pki.x509.loadPemFilesIntoSslCtx(material.io, ssl_ctx, material.ca, material.cert, material.key);
+        c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_PEER, null);
+        var stream = try core_io.os_driver.TcpStream.connect(material.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port });
+        errdefer stream.close(material.io);
+        stream.setTimeouts(5_000, 5_000);
+        const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
+        errdefer c.SSL_free(ssl);
+        const alpn = [_]u8{protocol.len} ++ protocol;
+        if (c.SSL_set_alpn_protos(ssl, alpn.ptr, alpn.len) != 0) return error.AlpnConfigFailed;
+        if (c.SSL_set1_host(ssl, "localhost") != 1) return error.SslSetHostFailed;
+        if (c.SSL_set_tlsext_host_name(ssl, "localhost") != 1) return error.SslSetHostFailed;
+        if (c.SSL_set_fd(ssl, @intCast(stream.handle())) != 1) return error.SslSetFdFailed;
+        if (c.SSL_connect(ssl) != 1) return error.TlsHandshakeFailed;
+        var selected: [*c]const u8 = null;
+        var selected_len: c_uint = 0;
+        c.SSL_get0_alpn_selected(ssl, &selected, &selected_len);
+        if (selected_len != protocol.len or !std.mem.eql(u8, selected[0..protocol.len], protocol)) return error.AlpnNotNegotiated;
+        return .{ .io = material.io, .stream = stream, .ssl_ctx = ssl_ctx, .ssl = ssl };
+    }
+
+    fn close(self: VerifiedTls) void {
+        _ = c.SSL_shutdown(self.ssl);
+        c.SSL_free(self.ssl);
+        c.SSL_CTX_free(self.ssl_ctx);
+        var stream = self.stream;
+        stream.close(self.io);
+    }
+};
+
 /// One verified HTTP/2 connection that carries requests one at a time, so a
 /// test can act between them while the connection stays open.
 const H2Connection = struct {
@@ -123,25 +164,8 @@ const H2Connection = struct {
 
     /// Connects and negotiates h2 in place; `self` must not move until `close`.
     fn open(self: *H2Connection, material: *const ClientMaterial, port: u16) !void {
-        const ssl_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
-        errdefer c.SSL_CTX_free(ssl_ctx);
-        try pki.x509.loadPemFilesIntoSslCtx(material.io, ssl_ctx, material.ca, material.cert, material.key);
-        c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_PEER, null);
-        var stream = try core_io.os_driver.TcpStream.connect(material.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port });
-        errdefer stream.close(material.io);
-        stream.setTimeouts(5_000, 5_000);
-        const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
-        errdefer c.SSL_free(ssl);
-        const alpn = "\x02h2";
-        if (c.SSL_set_alpn_protos(ssl, alpn.ptr, alpn.len) != 0) return error.AlpnConfigFailed;
-        if (c.SSL_set1_host(ssl, "localhost") != 1) return error.SslSetHostFailed;
-        if (c.SSL_set_tlsext_host_name(ssl, "localhost") != 1) return error.SslSetHostFailed;
-        if (c.SSL_set_fd(ssl, @intCast(stream.handle())) != 1) return error.SslSetFdFailed;
-        if (c.SSL_connect(ssl) != 1) return error.TlsHandshakeFailed;
-        var selected: [*c]const u8 = null;
-        var selected_len: c_uint = 0;
-        c.SSL_get0_alpn_selected(ssl, &selected, &selected_len);
-        if (selected_len != 2 or !std.mem.eql(u8, selected[0..2], "h2")) return error.H2NotNegotiated;
+        const tls = try VerifiedTls.connect(material, port, "h2");
+        errdefer tls.close();
 
         var callbacks: ?*c.nghttp2_session_callbacks = null;
         if (c.nghttp2_session_callbacks_new(&callbacks) != 0) return error.H2InitFailed;
@@ -154,19 +178,16 @@ const H2Connection = struct {
         if (c.nghttp2_session_client_new(&session, callbacks, &self.pending) != 0) return error.H2InitFailed;
         errdefer c.nghttp2_session_del(session);
         if (c.nghttp2_submit_settings(session, c.NGHTTP2_FLAG_NONE, null, 0) != 0) return error.H2InitFailed;
-        self.io = material.io;
-        self.stream = stream;
-        self.ssl_ctx = ssl_ctx;
-        self.ssl = ssl;
+        self.io = tls.io;
+        self.stream = tls.stream;
+        self.ssl_ctx = tls.ssl_ctx;
+        self.ssl = tls.ssl;
         self.session = session.?;
     }
 
     fn close(self: *H2Connection) void {
         c.nghttp2_session_del(self.session);
-        _ = c.SSL_shutdown(self.ssl);
-        c.SSL_free(self.ssl);
-        c.SSL_CTX_free(self.ssl_ctx);
-        self.stream.close(self.io);
+        (VerifiedTls{ .io = self.io, .stream = self.stream, .ssl_ctx = self.ssl_ctx, .ssl = self.ssl }).close();
     }
 
     /// Sends a GET on a new stream and returns the response status once the
@@ -319,11 +340,40 @@ fn expectServed(material: *ClientMaterial, port: u16, response: []u8) !void {
     try expectHealthyQuic(&quic);
 }
 
-/// A HEAD over a new TCP connection gets a 403 without a body.
-fn expectBodylessDenial(material: *const ClientMaterial, port: u16, response: []u8, what: []const u8) !void {
-    const head = try material.requestTcp(port, .{ .method = .HEAD, .path = "/healthz", .enforce_ssrf = false }, response);
+/// A HEAD over a new HTTP/1.1 TLS connection gets a 403 and nothing after
+/// its header block. The server closes the connection after a HEAD response,
+/// so every plaintext byte up to its close_notify is read, whichever TLS
+/// records carry it, and must belong to the header block. The shared client
+/// is not used here because it stops reading at the end of a HEAD's headers.
+fn expectBodylessDenial(material: *const ClientMaterial, port: u16, what: []const u8) !void {
+    const tls = try VerifiedTls.connect(material, port, "http/1.1");
+    defer tls.close();
+    const request = "HEAD /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    if (c.SSL_write(tls.ssl, request, request.len) != request.len) return error.TlsWriteFailed;
+    // Each read is bounded by the socket timeout and the exchange by this
+    // deadline; a reply that fills the buffer cannot be a bare 403 head.
+    const deadline = std.Io.Clock.awake.now(tls.io).nanoseconds + 10 * std.time.ns_per_s;
+    var received: [http_wire.header_bytes_max + 1]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        if (std.Io.Clock.awake.now(tls.io).nanoseconds >= deadline) return error.ReadTimeout;
+        if (len == received.len) return error.UnexpectedTcpHeadBody;
+        const space = received[len..];
+        const got = c.SSL_read(tls.ssl, space.ptr, @intCast(space.len));
+        if (got > 0) {
+            len += @intCast(got);
+            continue;
+        }
+        // Only a close_notify proves the server sent nothing more.
+        if (c.SSL_get_error(tls.ssl, got) != c.SSL_ERROR_ZERO_RETURN) return error.TlsReadFailed;
+        break;
+    }
+    const head = http_wire.parseHttp1ResponseHead(received[0..len]) catch return error.UnexpectedTcpHeadResponse;
     try expectStatus(head.status, 403, what);
-    if (head.body.len != 0) return error.UnexpectedTcpHeadBody;
+    if (head.body_offset != len) {
+        std.debug.print("{s}: {d} bytes after the HEAD response headers\n", .{ what, len - head.body_offset });
+        return error.UnexpectedTcpHeadBody;
+    }
 }
 
 /// The server's TLS checks turn `material` away over both TCP and QUIC.
@@ -1050,7 +1100,7 @@ pub fn main(init: std.process.Init) !void {
     const revoked_head_h3 = try revoked_client.requestQuicWithMethod(revoking_port, "HEAD", "/healthz", null);
     try expectStatus(try std.fmt.parseInt(u16, revoked_head_h3.status[0..revoked_head_h3.status_len], 10), 403, "revoked HEAD over QUIC");
     if (revoked_head_h3.body_len != 0) return error.UnexpectedQuicHeadBody;
-    try expectBodylessDenial(&revoked_client, revoking_port, &response, "revoked HEAD over TCP");
+    try expectBodylessDenial(&revoked_client, revoking_port, "revoked HEAD over TCP");
     // Writes from the revoked client must not reach the list: trusted stays served.
     try expectStatus((try revoked_client.operatorTcp(revoking_port, .POST, "/admin/revocations/add?serial=200", &response)).status, 403, "revoked operator revocation");
     try expectStatus((try revoked_client.operatorTcp(revoking_port, .POST, "/admin/cluster/revoke-sync/5/200", &response)).status, 403, "revoked operator sync");
@@ -1074,7 +1124,7 @@ pub fn main(init: std.process.Init) !void {
     const long_name_head_h3 = try long_name_client.requestQuicWithMethod(revoking_port, "HEAD", "/healthz", null);
     try expectStatus(try std.fmt.parseInt(u16, long_name_head_h3.status[0..long_name_head_h3.status_len], 10), 403, "long-name HEAD over QUIC");
     if (long_name_head_h3.body_len != 0) return error.UnexpectedQuicHeadBody;
-    try expectBodylessDenial(&long_name_client, revoking_port, &response, "long-name HEAD over TCP");
+    try expectBodylessDenial(&long_name_client, revoking_port, "long-name HEAD over TCP");
     try expectStatus(try trusted.quicStatus(revoking_port, "/admin/cluster/status", "Bearer " ++ rotation_token), 200, "unrevoked operator over QUIC after revocation");
     const cluster = try trusted.operatorTcp(revoking_port, .GET, "/admin/cluster/status", &response);
     try expectStatus(cluster.status, 200, "cluster status");
