@@ -686,15 +686,19 @@ fn h3AppDispatch(
     var san: [256]u8 = undefined;
     var reply_scratch: [8192]u8 = undefined;
     const res: http_server.Response = dispatch: {
-        const method = http_wire.Method.parse(request.method) orelse break :dispatch .{ .status = 400 };
-        observation.method = method;
+        observation.method = http_wire.Method.parse(request.method);
+        // Each new request rechecks the verified peer, before CORS,
+        // authorization, rate limiting or any handler runs for it.
+        var cert: ?tls.PeerCert = null;
+        if (policy.require_client_cert) {
+            cert = http_server.tls_filter.extractPeerCertFromSsl(@ptrCast(@alignCast(request.ssl)), &cn, &san) orelse
+                break :dispatch .{ .status = 403, .body = .{ .slice = "client certificate unavailable" } };
+            if (isRevokedPeer(&cert.?)) break :dispatch .{ .status = 403, .body = .{ .slice = "client certificate revoked" } };
+        }
+        const method = observation.method orelse break :dispatch .{ .status = 400 };
         for (request.path) |ch| if (ch <= 0x20 or ch == 0x7f) break :dispatch .{ .status = 400 };
         const req_line = std.fmt.bufPrint(&synth_req, "{s} {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{ request.method, request.path }) catch
             break :dispatch .{ .status = 414 };
-        const cert = if (policy.require_client_cert)
-            http_server.tls_filter.extractPeerCertFromSsl(@ptrCast(@alignCast(request.ssl)), &cn, &san)
-        else
-            null;
         cors = requestCors(policy.cors_origin, method, request.origin, request.preflight);
         if (!cors.allowed) break :dispatch .{ .status = 403 };
         if (cors.is_preflight) break :dispatch .{ .status = 204 };

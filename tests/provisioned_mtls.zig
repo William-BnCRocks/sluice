@@ -4,7 +4,8 @@
 //! identity, places only `ca.pem`, `server.crt` and `server.key` in the server
 //! directory, and keeps the client certificate and key in a separate directory.
 //! It also revokes verified clients through the admin API, including one that
-//! holds an HTTP/2 connection open across the revocation.
+//! holds an HTTP/2 connection open across the revocation, and checks that new
+//! HTTP/3 connections from revoked clients are refused.
 //! Usage: provisioned-mtls-test <sluice-server> (run from the repository root).
 const std = @import("std");
 const build_options = @import("build_options");
@@ -83,7 +84,18 @@ const ClientMaterial = struct {
     }
 
     fn getQuic(self: *ClientMaterial, port: u16) !h3.H3Response {
-        return h3.h3GetWithOptions(self.io, port, "/healthz", .{ .configure_tls = configureQuic, .ctx = self });
+        return self.requestQuic(port, "/healthz", null);
+    }
+
+    /// Sends one GET over a new QUIC connection.
+    fn requestQuic(self: *ClientMaterial, port: u16, path: []const u8, authorization: ?[]const u8) !h3.H3Response {
+        return h3.h3GetWithOptions(self.io, port, path, .{ .configure_tls = configureQuic, .ctx = self, .authorization = authorization });
+    }
+
+    /// Returns the status of one GET over a new QUIC connection.
+    fn quicStatus(self: *ClientMaterial, port: u16, path: []const u8, authorization: ?[]const u8) !u16 {
+        const reply = try self.requestQuic(port, path, authorization);
+        return std.fmt.parseInt(u16, reply.status[0..reply.status_len], 10);
     }
 };
 
@@ -966,8 +978,9 @@ pub fn main(init: std.process.Init) !void {
     if (!(try stop(io, &anchored.child)).success()) return error.UnexpectedShutdown;
 
     // Revocation through the admin API applies to every later request from the
-    // revoked client, including on a connection opened before the revocation,
-    // and the revoked client's own requests have no effect. Other clients keep working.
+    // revoked client, including on a connection opened before the revocation
+    // and on new QUIC connections, and the revoked client's own requests have
+    // no effect. Other clients keep working.
     var revoked_leaf = try pki.x509.issueLeaf(&inter, "revoked-client", "URI:spiffe://operator/revoked", .client_auth, 700, 3600);
     defer revoked_leaf.deinit();
     var synced_leaf = try pki.x509.issueLeaf(&inter, "synced-client", "URI:spiffe://operator/synced", .client_auth, 701, 3600);
@@ -982,13 +995,13 @@ pub fn main(init: std.process.Init) !void {
     var oversized_leaf = try pki.x509.issueLeaf(&inter, "oversized-client", oversized_san_z, .client_auth, 702, 3600);
     defer oversized_leaf.deinit();
     var revoked_paths: [3][512]u8 = undefined;
-    const revoked_client = try writeClient(io, scratch, scratch_path, "revoked-client", &ca_pem, &revoked_leaf, &inter, &revoked_paths);
+    var revoked_client = try writeClient(io, scratch, scratch_path, "revoked-client", &ca_pem, &revoked_leaf, &inter, &revoked_paths);
     var synced_paths: [3][512]u8 = undefined;
-    const synced_client = try writeClient(io, scratch, scratch_path, "synced-client", &ca_pem, &synced_leaf, &inter, &synced_paths);
+    var synced_client = try writeClient(io, scratch, scratch_path, "synced-client", &ca_pem, &synced_leaf, &inter, &synced_paths);
     var oversized_paths: [3][512]u8 = undefined;
-    const oversized_client = try writeClient(io, scratch, scratch_path, "oversized-client", &ca_pem, &oversized_leaf, &inter, &oversized_paths);
+    var oversized_client = try writeClient(io, scratch, scratch_path, "oversized-client", &ca_pem, &oversized_leaf, &inter, &oversized_paths);
 
-    var revoking = try fx.start("revocation.log", &.{ "--port", "0", "--h3-max", "8", "--admin-token", rotation_token, "--mtls-provisioned-dir", "operator" });
+    var revoking = try fx.start("revocation.log", &.{ "--port", "0", "--h3-max", "16", "--admin-token", rotation_token, "--mtls-provisioned-dir", "operator" });
     var revoking_running = true;
     defer if (revoking_running) {
         _ = stop(io, &revoking.child) catch {};
@@ -1002,6 +1015,10 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus((try revoked_client.getTcp(revoking_port, &response)).status, 200, "revoked client before revocation");
     try expectStatus((try synced_client.getTcp(revoking_port, &response)).status, 200, "synced client before revocation");
     try expectStatus((try oversized_client.getTcp(revoking_port, &response)).status, 403, "oversized peer metadata refused");
+    try expectStatus(try revoked_client.quicStatus(revoking_port, "/healthz", null), 200, "revoked client over QUIC before revocation");
+    try expectStatus(try synced_client.quicStatus(revoking_port, "/healthz", null), 200, "synced client over QUIC before revocation");
+    try expectStatus(try oversized_client.quicStatus(revoking_port, "/healthz", null), 403, "oversized peer metadata refused over QUIC");
+    try expectServed(&trusted, revoking_port, &response);
 
     // Serial 700 with leading zero octets, which the server canonicalizes.
     const revoke = try trusted.operatorTcp(revoking_port, .POST, "/admin/revocations/add?serial=0x00000000000002BC", &response);
@@ -1010,6 +1027,9 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(try held.get("/healthz"), 403, "held connection probe after revocation");
     try expectStatus((try revoked_client.getTcp(revoking_port, &response)).status, 403, "revoked client on a new connection");
     try expectStatus((try revoked_client.operatorTcp(revoking_port, .GET, "/admin/cluster/status", &response)).status, 403, "revoked operator read");
+    // A new QUIC connection from the revoked client is refused the same way.
+    try expectStatus(try revoked_client.quicStatus(revoking_port, "/healthz", null), 403, "revoked client on a new QUIC connection");
+    try expectStatus(try revoked_client.quicStatus(revoking_port, "/admin/cluster/status", "Bearer " ++ rotation_token), 403, "revoked operator read over QUIC");
     // Writes from the revoked client must not reach the list: trusted stays served.
     try expectStatus((try revoked_client.operatorTcp(revoking_port, .POST, "/admin/revocations/add?serial=200", &response)).status, 403, "revoked operator revocation");
     try expectStatus((try revoked_client.operatorTcp(revoking_port, .POST, "/admin/cluster/revoke-sync/5/200", &response)).status, 403, "revoked operator sync");
@@ -1019,6 +1039,8 @@ pub fn main(init: std.process.Init) !void {
     // The cluster delta path writes the same list.
     try expectStatus((try trusted.operatorTcp(revoking_port, .POST, "/admin/cluster/revoke-sync/1/701", &response)).status, 200, "revocation sync");
     try expectStatus((try synced_client.getTcp(revoking_port, &response)).status, 403, "synced client after revocation sync");
+    try expectStatus(try synced_client.quicStatus(revoking_port, "/healthz", null), 403, "synced client over QUIC after revocation sync");
+    try expectStatus(try oversized_client.quicStatus(revoking_port, "/healthz", null), 403, "oversized peer metadata still refused over QUIC");
     const cluster = try trusted.operatorTcp(revoking_port, .GET, "/admin/cluster/status", &response);
     try expectStatus(cluster.status, 200, "cluster status");
     if (std.mem.indexOf(u8, cluster.body, "\"revocation_version\":1,\"revoked_count\":2,") == null) {
@@ -1053,5 +1075,5 @@ pub fn main(init: std.process.Init) !void {
         if (!exists(io, scratch, try std.fmt.bufPrint(&buf, "fixture/{s}", .{name}))) return error.FixtureFileMissing;
     }
 
-    std.debug.print("Provisioned mTLS: two read-only starts over verified TCP and QUIC, refused clients, refused starts, checked leaf and client CA rotations, an intermediate client CA after a reload and a start, admin revocations on open and new connections, and fixture mode passed.\n", .{});
+    std.debug.print("Provisioned mTLS: two read-only starts over verified TCP and QUIC, refused clients, refused starts, checked leaf and client CA rotations, an intermediate client CA after a reload and a start, admin revocations on open and new TCP connections and new QUIC connections, and fixture mode passed.\n", .{});
 }
