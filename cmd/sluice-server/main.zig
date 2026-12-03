@@ -1745,82 +1745,49 @@ fn stunWorkerMain(job: StunJob) void {
     }
 }
 
-const StunCanceler = struct {
-    io: std.Io,
-    task: *std.Io.Future(void),
-    tid: std.atomic.Value(std.Thread.Id) = .init(0),
-    done: std.atomic.Value(bool) = .init(false),
-
-    fn run(self: *StunCanceler) void {
-        self.tid.store(std.Thread.getCurrentId(), .release);
-        self.task.cancel(self.io);
-        self.done.store(true, .release);
-    }
-
-    /// True once the thread sleeps in `cancel`, after the request is recorded.
-    fn waiting(self: *StunCanceler, io: std.Io) bool {
-        const tid = self.tid.load(.acquire);
-        if (tid == 0) return false;
-        var path_buf: [64]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "/proc/self/task/{d}/stat", .{tid}) catch unreachable;
-        var stat_buf: [512]u8 = undefined;
-        const stat = std.Io.Dir.cwd().readFile(io, path, &stat_buf) catch return false;
-        const comm_end = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return false;
-        return stat.len > comm_end + 2 and stat[comm_end + 2] == 'S';
-    }
-};
-
 test "a STUN worker canceled while it answers a datagram exits instead of waiting for the next one" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    const io = std.testing.io;
-    var server = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
-    defer server.close(io);
-    var peer = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
-    defer peer.close(io);
+    // Scripts one binding request, cancels the reply, and fails any further receive without blocking.
+    const Script = struct {
+        receives: usize = 0,
+        sends: usize = 0,
+
+        fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            switch (operation) {
+                .net_receive => |op| {
+                    self.receives += 1;
+                    // A worker that swallowed the cancelation would block here forever in production.
+                    if (self.receives > 1) return error.Canceled;
+                    var request: [20]u8 = @splat(0x5a);
+                    request[0..8].* = .{ 0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42 };
+                    @memcpy(op.data_buffer[0..request.len], &request);
+                    op.message_buffer[0].from = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 40000 } };
+                    op.message_buffer[0].data = op.data_buffer[0..request.len];
+                    return .{ .net_receive = .{ null, 1 } };
+                },
+                .net_send => {
+                    self.sends += 1;
+                    return error.Canceled;
+                },
+                else => unreachable,
+            }
+        }
+    };
     const saved_session = global_webrtc_session;
     defer global_webrtc_session = saved_session;
     global_webrtc_session = webrtc.WebRtcSession.init(0);
 
-    // Holding the session lock parks the worker between its receive and its reply.
-    lockState();
-    var locked = true;
-    defer if (locked) unlockState();
-    const stun_max = 4;
-    var task = try io.concurrent(stunWorkerMain, .{StunJob{ .io = io, .sock = &server, .stun_max = stun_max }});
-    var binding_request: [20]u8 = @splat(0x5a);
-    binding_request[0..8].* = .{ 0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42 };
-    const to_server = core_io.Datagram{ .peer = server.bound_addr, .data = &binding_request };
-    _ = try peer.sendBatch(io, &.{to_server});
-    const started = std.Io.Clock.awake.now(io);
-    while (true) {
-        var queued: c_int = 0;
-        const rc = std.os.linux.ioctl(server.socket.handle, std.os.linux.T.FIONREAD, @intFromPtr(&queued));
-        try std.testing.expectEqual(@as(usize, 0), rc);
-        if (queued == 0) break;
-        try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 2_000);
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
-
-    var canceler: StunCanceler = .{ .io = io, .task = &task };
-    const thread = try std.Thread.spawn(.{}, StunCanceler.run, .{&canceler});
-    while (!canceler.waiting(io)) {
-        try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 2_000);
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
-    locked = false;
-    unlockState();
-
-    const released = std.Io.Clock.awake.now(io);
-    while (!canceler.done.load(.acquire) and released.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1_000) {
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
-    const exited = canceler.done.load(.acquire);
-    // A worker that missed its cancelation still finishes once its budget is spent.
-    if (!exited) for (1..stun_max) |_| {
-        _ = try peer.sendBatch(io, &.{to_server});
+    var script: Script = .{};
+    var vtable = std.Io.failing.vtable.*;
+    vtable.operate = Script.operate;
+    const scripted_io: std.Io = .{ .userdata = &script, .vtable = &vtable };
+    const sock: core_io.os_driver.UdpSocket = .{
+        .socket = .{ .handle = undefined, .address = .{ .ip4 = .loopback(3478) } },
+        .bound_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 3478 },
     };
-    thread.join();
-    try std.testing.expect(exited);
+    stunWorkerMain(.{ .io = scripted_io, .sock = &sock, .stun_max = 4 });
+    try std.testing.expectEqual(@as(usize, 1), script.sends);
+    try std.testing.expectEqual(@as(usize, 1), script.receives);
 }
 
 fn openSecureKeyDir(io: std.Io, dir_path: []const u8) !std.Io.Dir {
@@ -2333,7 +2300,19 @@ fn nextOperand(args: anytype) error{MissingOptionValue}!?[]const u8 {
     return operand;
 }
 
+/// Threaded I/O interrupts a canceled worker's blocking syscall with SIGIO,
+/// and each worker inherits the signal mask of the thread that spawned it.
+/// A SIGIO blocked by the parent process would leave an idle UDP receive
+/// uncancelable, so shutdown would wait for a datagram that may never come.
+fn unblockCancelationSignal() void {
+    if (builtin.os.tag != .linux) return;
+    var set = std.posix.sigemptyset();
+    std.posix.sigaddset(&set, .IO);
+    std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &set, null);
+}
+
 pub fn main(init: std.process.Init) !void {
+    unblockCancelationSignal();
     const io = init.io;
     initGlobalDefaults();
 
