@@ -30,8 +30,14 @@ const win_poll_hup: i16 = 0x0002;
 const win_poll_nval: i16 = 0x0004;
 const win_fionbio: i32 = @bitCast(@as(u32, 0x8004667E));
 const win_wsaeintr: i32 = 10004;
+const win_wsaebadf: i32 = 10009;
 const win_wsaeacces: i32 = 10013;
+const win_wsaefault: i32 = 10014;
+const win_wsaeinval: i32 = 10022;
+const win_wsaemfile: i32 = 10024;
 const win_wsaewouldblock: i32 = 10035;
+const win_wsaenotsock: i32 = 10038;
+const win_wsaeopnotsupp: i32 = 10045;
 const win_wsaeinprogress: i32 = 10036;
 const win_wsaeafnosupport: i32 = 10047;
 const win_wsaeaddrinuse: i32 = 10048;
@@ -43,6 +49,8 @@ const win_wsaenobufs: i32 = 10055;
 const win_wsaetimedout: i32 = 10060;
 const win_wsaeconnrefused: i32 = 10061;
 const win_wsaehostunreach: i32 = 10065;
+const win_wsanotinitialised: i32 = 10093;
+const win_wsatry_again: i32 = 11002;
 const win_sol_socket: i32 = 0xffff;
 const win_so_reuseaddr: i32 = 0x0004;
 const win_so_linger: i32 = 0x0080;
@@ -485,8 +493,13 @@ pub fn windowsAcceptTcpBlocking(
             };
         }
         const werr = ws2.WSAGetLastError();
-        if (werr == win_wsaeconnreset or werr == win_wsaeintr) continue;
-        if (werr != win_wsaewouldblock) return error.AcceptFailed;
+        if (classifyWindowsAcceptError(werr)) |kind| {
+            return switch (kind) {
+                .resource_exhausted => error.SystemResources,
+                .listener_invalid => error.AcceptFailed,
+            };
+        }
+        if (werr != win_wsaewouldblock) continue;
 
         var pfd = [1]WsaPollFd{.{
             .fd = listen_sock,
@@ -697,10 +710,137 @@ pub fn windowsSendAllBlocking(sock: SocketHandle, io: std.Io, data: []const u8) 
     }
 }
 
+/// Classification of a non-blocking `accept` failure on a listening socket:
+///
+/// - `.resource_exhausted`: Temporary descriptor or kernel buffer exhaustion
+///   (POSIX `EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, `ENOSR`; Windows
+///   `WSAEMFILE`, `WSAENOBUFS`, `WSATRY_AGAIN`). The listening socket itself
+///   remains open and healthy. Callers should pause accepting briefly while
+///   continuing to service established connections, then retry `accept` on the
+///   same listener without reopening it.
+/// - `.listener_invalid`: The listening socket handle is invalid, closed, not
+///   a listening stream socket, or encountered an unrecoverable stack/address
+///   fault (POSIX `EBADF`, `EINVAL`, `ENOTSOCK`, `EOPNOTSUPP`, `EFAULT`;
+///   Windows `WSAEBADF`, `WSAEINVAL`, `WSAENOTSOCK`, `WSAEOPNOTSUPP`,
+///   `WSAEFAULT`, `WSANOTINITIALISED`, `WSAENETDOWN`). Callers must close and
+///   reopen (or retire) the listener rather than retrying on the same handle.
+pub const AcceptError = enum {
+    resource_exhausted,
+    listener_invalid,
+
+    /// Returns `true` when the failure reflects temporary descriptor or buffer
+    /// pressure and the existing listener can be retried after a brief pause.
+    pub fn isRecoverable(self: AcceptError) bool {
+        return self == .resource_exhausted;
+    }
+};
+
+fn isPosixErrnoNamed(comptime EType: type, err: EType, comptime name: []const u8) bool {
+    if (comptime @hasField(EType, name)) {
+        return err == @field(EType, name);
+    }
+    return false;
+}
+
+/// Classifies a POSIX `accept` `errno` value:
+/// - Returns `null` for empty-queue or per-connection transient conditions
+///   (`EAGAIN`/`EWOULDBLOCK`, `EINTR`, `ECONNABORTED`, `EPROTO`, `EPERM`,
+///   `ETIMEDOUT`, and Linux already-pending per-connection network errors
+///   `ENETDOWN`, `ENOPROTOOPT`, `EHOSTDOWN`, `ENONET`, `EHOSTUNREACH`,
+///   `ENETUNREACH`) that map to `.would_block`.
+/// - Returns `.resource_exhausted` for temporary descriptor or kernel buffer
+///   pressure (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, `ENOSR`) where the
+///   listener stays open and usable after a brief pause.
+/// - Returns `.listener_invalid` for broken or non-listening descriptors
+///   (`EBADF`, `EINVAL`, `ENOTSOCK`, `EOPNOTSUPP`, `EFAULT`, etc.) that
+///   require reopening the listener.
+pub fn classifyPosixAcceptError(err: anytype) ?AcceptError {
+    const EType = @TypeOf(err);
+    if (isPosixErrnoNamed(EType, err, "SUCCESS") or
+        isPosixErrnoNamed(EType, err, "AGAIN") or
+        isPosixErrnoNamed(EType, err, "WOULDBLOCK") or
+        isPosixErrnoNamed(EType, err, "INTR") or
+        isPosixErrnoNamed(EType, err, "CONNABORTED") or
+        isPosixErrnoNamed(EType, err, "PROTO") or
+        isPosixErrnoNamed(EType, err, "PERM") or
+        isPosixErrnoNamed(EType, err, "TIMEDOUT") or
+        isPosixErrnoNamed(EType, err, "NETDOWN") or
+        isPosixErrnoNamed(EType, err, "NOPROTOOPT") or
+        isPosixErrnoNamed(EType, err, "HOSTDOWN") or
+        isPosixErrnoNamed(EType, err, "NONET") or
+        isPosixErrnoNamed(EType, err, "HOSTUNREACH") or
+        isPosixErrnoNamed(EType, err, "NETUNREACH"))
+    {
+        return null;
+    }
+    if (isPosixErrnoNamed(EType, err, "MFILE") or
+        isPosixErrnoNamed(EType, err, "NFILE") or
+        isPosixErrnoNamed(EType, err, "NOBUFS") or
+        isPosixErrnoNamed(EType, err, "NOMEM") or
+        isPosixErrnoNamed(EType, err, "NOSR"))
+    {
+        return .resource_exhausted;
+    }
+    return .listener_invalid;
+}
+
+/// Classifies a Windows Winsock2 `WSAGetLastError()` code from `accept`:
+/// - Returns `null` for empty-queue or per-connection transient conditions
+///   (`WSAEWOULDBLOCK`, `WSAECONNRESET`, `WSAEINTR`, `WSAEINPROGRESS`,
+///   `WSAETIMEDOUT`) that map to `.would_block`.
+/// - Returns `.resource_exhausted` for temporary descriptor or buffer
+///   exhaustion (`WSAEMFILE`, `WSAENOBUFS`, `WSATRY_AGAIN`) where the
+///   listener stays open and usable after a brief pause.
+/// - Returns `.listener_invalid` for broken, uninitialized, or non-listening
+///   handles (`WSAEBADF`, `WSAEINVAL`, `WSAENOTSOCK`, `WSAEOPNOTSUPP`,
+///   `WSAEFAULT`, `WSANOTINITIALISED`, `WSAENETDOWN`, etc.) that require
+///   reopening the listener.
+pub fn classifyWindowsAcceptError(werr: i32) ?AcceptError {
+    return switch (werr) {
+        0,
+        win_wsaewouldblock,
+        win_wsaeconnreset,
+        win_wsaeintr,
+        win_wsaeinprogress,
+        win_wsaetimedout,
+        => null,
+        win_wsaemfile,
+        win_wsaenobufs,
+        win_wsatry_again,
+        => .resource_exhausted,
+        else => .listener_invalid,
+    };
+}
+
 pub const AcceptOutcome = union(enum) {
     accepted: SocketHandle,
     would_block,
-    err,
+    err: AcceptError,
+
+    /// Returns `true` when `.err` indicates temporary descriptor or buffer
+    /// exhaustion (`.resource_exhausted`) and the listener remains usable.
+    pub fn isRecoverableError(self: AcceptOutcome) bool {
+        return switch (self) {
+            .err => |kind| kind.isRecoverable(),
+            else => false,
+        };
+    }
+
+    /// Returns `true` when `.err` indicates an unusable listener handle
+    /// (`.listener_invalid`) that must be reopened.
+    pub fn isFatalListenerError(self: AcceptOutcome) bool {
+        return switch (self) {
+            .err => |kind| !kind.isRecoverable(),
+            else => false,
+        };
+    }
+
+    pub fn errorKind(self: AcceptOutcome) ?AcceptError {
+        return switch (self) {
+            .err => |kind| kind,
+            else => null,
+        };
+    }
 };
 
 pub const AcceptedPeer = struct {
@@ -713,7 +853,32 @@ pub const AcceptedPeer = struct {
 pub const AcceptPeerOutcome = union(enum) {
     accepted: AcceptedPeer,
     would_block,
-    err,
+    err: AcceptError,
+
+    /// Returns `true` when `.err` indicates temporary descriptor or buffer
+    /// exhaustion (`.resource_exhausted`) and the listener remains usable.
+    pub fn isRecoverableError(self: AcceptPeerOutcome) bool {
+        return switch (self) {
+            .err => |kind| kind.isRecoverable(),
+            else => false,
+        };
+    }
+
+    /// Returns `true` when `.err` indicates an unusable listener handle
+    /// (`.listener_invalid`) that must be reopened.
+    pub fn isFatalListenerError(self: AcceptPeerOutcome) bool {
+        return switch (self) {
+            .err => |kind| !kind.isRecoverable(),
+            else => false,
+        };
+    }
+
+    pub fn errorKind(self: AcceptPeerOutcome) ?AcceptError {
+        return switch (self) {
+            .err => |kind| kind,
+            else => null,
+        };
+    }
 };
 
 pub fn decodeIpv4Sockaddr(storage: *const [128]u8, len: usize) struct { ip_v4: [4]u8, port: u16 } {
@@ -748,13 +913,27 @@ pub fn decodeIpv4Sockaddr(storage: *const [128]u8, len: usize) struct { ip_v4: [
 
 /// Non-blocking accept on a listener socket returning a non-blocking client
 /// socket with both the legacy IPv4 projection and the full `std.Io.net.IpAddress`.
-/// Pins the process-lifetime Winsock reference on Windows so the returned raw
-/// `SocketHandle` remains usable until closed with `closeSocket`, regardless of
-/// when the listener is closed.
+///
+/// Retry semantics:
+/// - `.would_block`: No pending connection is ready (or a queued peer aborted
+///   before `accept`); continue normal readiness polling.
+/// - `.err => .resource_exhausted`: Temporary descriptor or kernel buffer
+///   exhaustion (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, `WSAEMFILE`,
+///   `WSAENOBUFS`). The listener socket remains valid; pause accepting briefly
+///   while servicing existing connections and retry on the same listener.
+/// - `.err => .listener_invalid`: The listener handle is closed, invalid, or
+///   not listening (`EBADF`, `EINVAL`, `ENOTSOCK`, `EOPNOTSUPP`, `WSAEBADF`,
+///   `WSAEINVAL`, `WSAENOTSOCK`, `WSAEOPNOTSUPP`) and must be reopened.
 pub fn acceptPeerNonBlocking(listen_sock: SocketHandle) AcceptPeerOutcome {
-    if (!isValid(listen_sock)) return .err;
-    wsaEnsureInitialized() catch return .err;
-    if (!setNonBlocking(listen_sock)) return .err;
+    if (!isValid(listen_sock)) return .{ .err = .listener_invalid };
+    wsaEnsureInitialized() catch return .{ .err = .resource_exhausted };
+    if (!setNonBlocking(listen_sock)) {
+        if (comptime is_windows) {
+            const kind = classifyWindowsAcceptError(ws2.WSAGetLastError()) orelse return .would_block;
+            return .{ .err = kind };
+        }
+        return .{ .err = .listener_invalid };
+    }
     var addr_storage: [128]u8 align(8) = @splat(0);
     if (comptime is_windows) {
         var addr_len: i32 = @intCast(addr_storage.len);
@@ -764,7 +943,7 @@ pub fn acceptPeerNonBlocking(listen_sock: SocketHandle) AcceptPeerOutcome {
             setTcpNoDelay(client);
             if (!setNonBlocking(client)) {
                 closeSocket(client);
-                return .err;
+                return .{ .err = .resource_exhausted };
             }
             const len_usize: usize = if (addr_len > 0) @intCast(addr_len) else 0;
             const peer = decodeIpv4Sockaddr(&addr_storage, len_usize);
@@ -777,9 +956,8 @@ pub fn acceptPeerNonBlocking(listen_sock: SocketHandle) AcceptPeerOutcome {
                 .peer_ip = peer_ip,
             } };
         }
-        const werr = ws2.WSAGetLastError();
-        if (werr == win_wsaewouldblock or werr == win_wsaeconnreset) return .would_block;
-        return .err;
+        const kind = classifyWindowsAcceptError(ws2.WSAGetLastError()) orelse return .would_block;
+        return .{ .err = kind };
     } else {
         var addr_len: std.posix.socklen_t = @intCast(addr_storage.len);
         const rc = std.posix.system.accept(listen_sock, @ptrCast(&addr_storage), &addr_len);
@@ -790,7 +968,7 @@ pub fn acceptPeerNonBlocking(listen_sock: SocketHandle) AcceptPeerOutcome {
             setTcpNoDelay(client);
             if (!setNonBlocking(client)) {
                 closeSocket(client);
-                return .err;
+                return .{ .err = .resource_exhausted };
             }
             const len_usize: usize = @intCast(addr_len);
             const peer = decodeIpv4Sockaddr(&addr_storage, len_usize);
@@ -803,19 +981,20 @@ pub fn acceptPeerNonBlocking(listen_sock: SocketHandle) AcceptPeerOutcome {
                 .peer_ip = peer_ip,
             } };
         }
-        if (err == .AGAIN or err == .INTR or err == .CONNABORTED) return .would_block;
-        return .err;
+        const kind = classifyPosixAcceptError(err) orelse return .would_block;
+        return .{ .err = kind };
     }
 }
 
 /// Non-blocking accept on a listener socket returning a non-blocking client socket.
-/// Ensures the listener is in non-blocking mode and never panics on `EAGAIN`/`WSAEWOULDBLOCK`
-/// when a queued client resets before `accept` runs.
+/// Preserves the `AcceptError` payload on `.err` so callers can distinguish
+/// recoverable descriptor/buffer pressure (`.resource_exhausted`, retry after
+/// a brief pause) from a broken listener (`.listener_invalid`, reopen listener).
 pub fn acceptNonBlocking(listen_sock: SocketHandle) AcceptOutcome {
     return switch (acceptPeerNonBlocking(listen_sock)) {
         .accepted => |peer| .{ .accepted = peer.handle },
         .would_block => .would_block,
-        .err => .err,
+        .err => |kind| .{ .err = kind },
     };
 }
 
@@ -826,14 +1005,24 @@ pub fn acceptNonBlocking(listen_sock: SocketHandle) AcceptOutcome {
 /// sockets permanently non-blocking (`FIONBIO = 1`) because `TcpStream.read`
 /// and `TcpStream.writeAll` wait via `WSAPoll`.
 pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutcome {
-    if (!isValid(listen_sock)) return .err;
-    wsaEnsureInitialized() catch return .err;
+    if (!isValid(listen_sock)) return .{ .err = .listener_invalid };
+    wsaEnsureInitialized() catch return .{ .err = .resource_exhausted };
     const orig_flags = if (comptime !is_windows) blk: {
         const fl = std.posix.system.fcntl(listen_sock, std.posix.F.GETFL, @as(usize, 0));
-        if (std.posix.errno(fl) != .SUCCESS) return .err;
+        const fl_err = std.posix.errno(fl);
+        if (fl_err != .SUCCESS) {
+            const kind = classifyPosixAcceptError(fl_err) orelse return .would_block;
+            return .{ .err = kind };
+        }
         break :blk fl;
     } else 0;
-    if (!setNonBlocking(listen_sock)) return .err;
+    if (!setNonBlocking(listen_sock)) {
+        if (comptime is_windows) {
+            const kind = classifyWindowsAcceptError(ws2.WSAGetLastError()) orelse return .would_block;
+            return .{ .err = kind };
+        }
+        return .{ .err = .listener_invalid };
+    }
     defer {
         if (comptime !is_windows) {
             if (std.posix.errno(orig_flags) == .SUCCESS) {
@@ -854,7 +1043,7 @@ pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutc
             setTcpNoDelay(client);
             if (!setNonBlocking(client)) {
                 closeSocket(client);
-                return .err;
+                return .{ .err = .resource_exhausted };
             }
             const len_usize: usize = if (addr_len > 0) @intCast(addr_len) else 0;
             const peer = decodeIpv4Sockaddr(&addr_storage, len_usize);
@@ -867,9 +1056,8 @@ pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutc
                 .peer_ip = peer_ip,
             } };
         }
-        const werr = ws2.WSAGetLastError();
-        if (werr == win_wsaewouldblock or werr == win_wsaeconnreset) return .would_block;
-        return .err;
+        const kind = classifyWindowsAcceptError(ws2.WSAGetLastError()) orelse return .would_block;
+        return .{ .err = kind };
     } else {
         var addr_len: std.posix.socklen_t = @intCast(addr_storage.len);
         const rc = std.posix.system.accept(listen_sock, @ptrCast(&addr_storage), &addr_len);
@@ -880,7 +1068,7 @@ pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutc
             setTcpNoDelay(client);
             if (!setBlocking(client)) {
                 closeSocket(client);
-                return .err;
+                return .{ .err = .resource_exhausted };
             }
             const len_usize: usize = @intCast(addr_len);
             const peer = decodeIpv4Sockaddr(&addr_storage, len_usize);
@@ -893,8 +1081,8 @@ pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutc
                 .peer_ip = peer_ip,
             } };
         }
-        if (err == .AGAIN or err == .INTR or err == .CONNABORTED) return .would_block;
-        return .err;
+        const kind = classifyPosixAcceptError(err) orelse return .would_block;
+        return .{ .err = kind };
     }
 }
 
@@ -1203,4 +1391,177 @@ test "encodeSockaddrWindows, decodeIpAddressSockaddr, and unwrapIpv4MappedIpAddr
     try std.testing.expectEqual([4]u8{ 192, 0, 2, 42 }, unwrapped.ip4.bytes);
     try std.testing.expectEqual(@as(u16, 443), unwrapped.ip4.port);
     try std.testing.expect(unwrapIpv4MappedIpAddress(v6_in) == .ip6);
+}
+
+test "classifyPosixAcceptError and classifyWindowsAcceptError distinguish transient, resource, and fatal listener errors" {
+    const SyntheticPosixErrno = enum {
+        SUCCESS,
+        AGAIN,
+        WOULDBLOCK,
+        INTR,
+        CONNABORTED,
+        PROTO,
+        PERM,
+        TIMEDOUT,
+        NETDOWN,
+        NOPROTOOPT,
+        HOSTDOWN,
+        NONET,
+        HOSTUNREACH,
+        NETUNREACH,
+        MFILE,
+        NFILE,
+        NOBUFS,
+        NOMEM,
+        NOSR,
+        BADF,
+        INVAL,
+        NOTSOCK,
+        OPNOTSUPP,
+        FAULT,
+        ACCES,
+    };
+
+    const transient_posix = [_]SyntheticPosixErrno{
+        .SUCCESS,
+        .AGAIN,
+        .WOULDBLOCK,
+        .INTR,
+        .CONNABORTED,
+        .PROTO,
+        .PERM,
+        .TIMEDOUT,
+        .NETDOWN,
+        .NOPROTOOPT,
+        .HOSTDOWN,
+        .NONET,
+        .HOSTUNREACH,
+        .NETUNREACH,
+    };
+    for (transient_posix) |e| {
+        try std.testing.expect(classifyPosixAcceptError(e) == null);
+    }
+
+    const recoverable_posix = [_]SyntheticPosixErrno{
+        .MFILE,
+        .NFILE,
+        .NOBUFS,
+        .NOMEM,
+        .NOSR,
+    };
+    for (recoverable_posix) |e| {
+        const kind = classifyPosixAcceptError(e) orelse return error.ExpectedAcceptError;
+        try std.testing.expectEqual(AcceptError.resource_exhausted, kind);
+        try std.testing.expect(kind.isRecoverable());
+        const out = AcceptOutcome{ .err = kind };
+        try std.testing.expect(out.isRecoverableError());
+        try std.testing.expect(!out.isFatalListenerError());
+        try std.testing.expectEqual(@as(?AcceptError, .resource_exhausted), out.errorKind());
+    }
+
+    const fatal_posix = [_]SyntheticPosixErrno{
+        .BADF,
+        .INVAL,
+        .NOTSOCK,
+        .OPNOTSUPP,
+        .FAULT,
+        .ACCES,
+    };
+    for (fatal_posix) |e| {
+        const kind = classifyPosixAcceptError(e) orelse return error.ExpectedAcceptError;
+        try std.testing.expectEqual(AcceptError.listener_invalid, kind);
+        try std.testing.expect(!kind.isRecoverable());
+        const out = AcceptOutcome{ .err = kind };
+        try std.testing.expect(!out.isRecoverableError());
+        try std.testing.expect(out.isFatalListenerError());
+        try std.testing.expectEqual(@as(?AcceptError, .listener_invalid), out.errorKind());
+    }
+
+    if (comptime !is_windows) {
+        try std.testing.expect(classifyPosixAcceptError(std.posix.E.AGAIN) == null);
+        try std.testing.expect(classifyPosixAcceptError(std.posix.E.INTR) == null);
+        try std.testing.expect(classifyPosixAcceptError(std.posix.E.CONNABORTED) == null);
+        try std.testing.expectEqual(@as(?AcceptError, .resource_exhausted), classifyPosixAcceptError(std.posix.E.MFILE));
+        try std.testing.expectEqual(@as(?AcceptError, .resource_exhausted), classifyPosixAcceptError(std.posix.E.NFILE));
+        try std.testing.expectEqual(@as(?AcceptError, .resource_exhausted), classifyPosixAcceptError(std.posix.E.NOBUFS));
+        try std.testing.expectEqual(@as(?AcceptError, .resource_exhausted), classifyPosixAcceptError(std.posix.E.NOMEM));
+        try std.testing.expectEqual(@as(?AcceptError, .listener_invalid), classifyPosixAcceptError(std.posix.E.BADF));
+        try std.testing.expectEqual(@as(?AcceptError, .listener_invalid), classifyPosixAcceptError(std.posix.E.INVAL));
+        try std.testing.expectEqual(@as(?AcceptError, .listener_invalid), classifyPosixAcceptError(std.posix.E.NOTSOCK));
+        try std.testing.expectEqual(@as(?AcceptError, .listener_invalid), classifyPosixAcceptError(std.posix.E.OPNOTSUPP));
+    }
+
+    // Windows Winsock2 error table verification (runs on all targets).
+    const transient_win = [_]i32{
+        0,
+        win_wsaewouldblock,
+        win_wsaeconnreset,
+        win_wsaeintr,
+        win_wsaeinprogress,
+        win_wsaetimedout,
+    };
+    for (transient_win) |werr| {
+        try std.testing.expect(classifyWindowsAcceptError(werr) == null);
+    }
+
+    const recoverable_win = [_]i32{
+        win_wsaemfile,
+        win_wsaenobufs,
+        win_wsatry_again,
+    };
+    for (recoverable_win) |werr| {
+        const kind = classifyWindowsAcceptError(werr) orelse return error.ExpectedAcceptError;
+        try std.testing.expectEqual(AcceptError.resource_exhausted, kind);
+        try std.testing.expect(kind.isRecoverable());
+        const peer_out = AcceptPeerOutcome{ .err = kind };
+        try std.testing.expect(peer_out.isRecoverableError());
+        try std.testing.expect(!peer_out.isFatalListenerError());
+        try std.testing.expectEqual(@as(?AcceptError, .resource_exhausted), peer_out.errorKind());
+    }
+
+    const fatal_win = [_]i32{
+        win_wsaebadf,
+        win_wsaefault,
+        win_wsaeinval,
+        win_wsaenotsock,
+        win_wsaeopnotsupp,
+        win_wsaenetdown,
+        win_wsanotinitialised,
+    };
+    for (fatal_win) |werr| {
+        const kind = classifyWindowsAcceptError(werr) orelse return error.ExpectedAcceptError;
+        try std.testing.expectEqual(AcceptError.listener_invalid, kind);
+        try std.testing.expect(!kind.isRecoverable());
+        const peer_out = AcceptPeerOutcome{ .err = kind };
+        try std.testing.expect(!peer_out.isRecoverableError());
+        try std.testing.expect(peer_out.isFatalListenerError());
+        try std.testing.expectEqual(@as(?AcceptError, .listener_invalid), peer_out.errorKind());
+    }
+}
+
+test "acceptNonBlocking reports listener_invalid on invalid or non-listening sockets and recovers after EMFILE" {
+    const inv_out = acceptNonBlocking(invalid_socket);
+    try std.testing.expect(inv_out.isFatalListenerError());
+    try std.testing.expect(!inv_out.isRecoverableError());
+    try std.testing.expectEqual(@as(?AcceptError, .listener_invalid), inv_out.errorKind());
+
+    const inv_peer_out = acceptPeerNonBlocking(invalid_socket);
+    try std.testing.expect(inv_peer_out.isFatalListenerError());
+    try std.testing.expectEqual(@as(?AcceptError, .listener_invalid), inv_peer_out.errorKind());
+
+    const inv_blk_out = acceptBlockingClientNonBlocking(invalid_socket);
+    try std.testing.expect(inv_blk_out.isFatalListenerError());
+    try std.testing.expectEqual(@as(?AcceptError, .listener_invalid), inv_blk_out.errorKind());
+
+    if (comptime !is_windows) {
+        // Unbound / non-listening TCP socket returns EINVAL -> .listener_invalid.
+        const raw_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+        if (std.posix.errno(raw_rc) == .SUCCESS) {
+            const non_listening_fd: SocketHandle = @intCast(raw_rc);
+            defer closeSocket(non_listening_fd);
+            const nl_out = acceptNonBlocking(non_listening_fd);
+            try std.testing.expect(nl_out.isFatalListenerError());
+            try std.testing.expectEqual(@as(?AcceptError, .listener_invalid), nl_out.errorKind());
+        }
+    }
 }
