@@ -199,10 +199,21 @@ pub const TcpListener = struct {
         };
     }
 
+    pub const AcceptIfReadyError = error{
+        SystemResources,
+        AcceptFailed,
+    };
+
     /// Non-blocking accept on the listener socket that returns a blocking `TcpStream`,
     /// or `null` on `EAGAIN`/`WSAEWOULDBLOCK` if a queued connection disappeared between
-    /// `poll` readiness and `accept`. Restores the listener's tracked blocking mode on exit.
-    pub fn acceptIfReady(self: *TcpListener) error{AcceptFailed}!?TcpStream {
+    /// `poll` readiness and `accept`.
+    ///
+    /// Returns `error.SystemResources` on temporary descriptor or kernel buffer
+    /// exhaustion (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, `WSAEMFILE`, `WSAENOBUFS`)
+    /// when the listener remains valid and can be retried after a brief pause, and
+    /// `error.AcceptFailed` when the listener handle itself is invalid or closed and
+    /// must be reopened. Restores the listener's tracked blocking mode on exit.
+    pub fn acceptIfReady(self: *TcpListener) AcceptIfReadyError!?TcpStream {
         defer if (self.non_blocking) {
             _ = core_io.poller.setNonBlocking(self.handle());
         };
@@ -211,7 +222,7 @@ pub const TcpListener = struct {
                 if (comptime is_windows) {
                     core_io.poller.wsaAcquire() catch {
                         core_io.poller.closeSocket(peer.handle);
-                        return error.AcceptFailed;
+                        return error.SystemResources;
                     };
                 }
                 const peer_addr = core_io.Address{
@@ -230,7 +241,10 @@ pub const TcpListener = struct {
                 };
             },
             .would_block => return null,
-            .err => return error.AcceptFailed,
+            .err => |kind| return switch (kind) {
+                .resource_exhausted => error.SystemResources,
+                .listener_invalid => error.AcceptFailed,
+            },
         }
     }
 
@@ -757,4 +771,108 @@ test "acceptIfReady captures client peer_addr, full socket address, and ephemera
     try std.testing.expect(srv_stream.peer_addr.port != listener.bound_addr.port);
     try std.testing.expect(srv_stream.stream.socket.address == .ip4);
     try std.testing.expectEqual(srv_stream.peer_addr.port, srv_stream.stream.socket.address.ip4.port);
+}
+
+test "acceptIfReady and acceptNonBlocking recover from EMFILE on the same listener and fail with AcceptFailed on closed listener" {
+    const io = std.testing.io;
+    var listener = try TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    var listener_open = true;
+    defer if (listener_open) listener.close(io);
+
+    if (comptime !is_windows) {
+        var orig_rlim: std.posix.rlimit = undefined;
+        if (std.posix.errno(std.posix.system.getrlimit(.NOFILE, &orig_rlim)) != .SUCCESS or orig_rlim.cur == 0) {
+            return error.SkipZigTest;
+        }
+        var filler_fds: [64]core_io.poller.SocketHandle = undefined;
+        var filler_len: usize = 0;
+        var max_seen_fd: core_io.poller.SocketHandle = listener.handle();
+        defer for (filler_fds[0..filler_len]) |ffd| core_io.poller.closeSocket(ffd);
+        while (filler_len < filler_fds.len) {
+            const d_rc = std.posix.system.dup(listener.handle());
+            if (std.posix.errno(d_rc) != .SUCCESS) break;
+            const dfd: core_io.poller.SocketHandle = @intCast(d_rc);
+            filler_fds[filler_len] = dfd;
+            filler_len += 1;
+            if (dfd > max_seen_fd) {
+                max_seen_fd = dfd;
+                break;
+            }
+        }
+        const cap_cur: std.posix.rlim_t = @intCast(max_seen_fd + 1);
+        if (cap_cur > orig_rlim.max) return error.SkipZigTest;
+        const capped_lim = std.posix.rlimit{
+            .cur = cap_cur,
+            .max = orig_rlim.max,
+        };
+
+        // 1. Verify acceptNonBlocking under EMFILE.
+        // Note: on macOS/XNU, accept_nocancel dequeues and closes the pending child
+        // socket from so_comp when falloc fails with EMFILE, so each exhausted
+        // accept assertion queues its own client connection.
+        var client1 = try TcpStream.connect(io, listener.bound_addr);
+        defer client1.close(io);
+
+        var p = core_io.Poller(2){};
+        try std.testing.expect(p.add(listener.handle(), 1, true, false));
+        try std.testing.expect(p.wait(1000) >= 1);
+
+        if (std.posix.errno(std.posix.system.setrlimit(.NOFILE, &capped_lim)) != .SUCCESS) {
+            return error.SkipZigTest;
+        }
+        const nb_out = blk: {
+            defer _ = std.posix.system.setrlimit(.NOFILE, &orig_rlim);
+            break :blk core_io.poller.acceptNonBlocking(listener.handle());
+        };
+        try std.testing.expect(nb_out.isRecoverableError());
+        try std.testing.expect(!nb_out.isFatalListenerError());
+        try std.testing.expectEqual(@as(?core_io.poller.AcceptError, .resource_exhausted), nb_out.errorKind());
+
+        // Drain any remaining queued connection from step 1 (Linux keeps client1 queued).
+        if (try listener.acceptIfReady()) |s1| {
+            var stream1 = s1;
+            stream1.close(io);
+        }
+
+        // 2. Verify TcpListener.acceptIfReady under EMFILE with a fresh queued client.
+        var client2 = try TcpStream.connect(io, listener.bound_addr);
+        defer client2.close(io);
+
+        p.clear();
+        try std.testing.expect(p.add(listener.handle(), 1, true, false));
+        try std.testing.expect(p.wait(1000) >= 1);
+
+        if (std.posix.errno(std.posix.system.setrlimit(.NOFILE, &capped_lim)) != .SUCCESS) {
+            return error.SkipZigTest;
+        }
+        const if_ready_out = blk: {
+            defer _ = std.posix.system.setrlimit(.NOFILE, &orig_rlim);
+            break :blk listener.acceptIfReady();
+        };
+        try std.testing.expectError(error.SystemResources, if_ready_out);
+    }
+
+    // 3. Without reopening the listener, a subsequent connection is accepted cleanly.
+    var client3 = try TcpStream.connect(io, listener.bound_addr);
+    defer client3.close(io);
+
+    var accepted: ?TcpStream = null;
+    for (0..40) |_| {
+        accepted = try listener.acceptIfReady();
+        if (accepted != null) break;
+        try io.sleep(Io.Duration.fromMilliseconds(5), .awake);
+    }
+    var srv_stream = accepted orelse return error.AcceptTimeout;
+    srv_stream.close(io);
+    while (try listener.acceptIfReady()) |extra| {
+        var extra_stream = extra;
+        extra_stream.close(io);
+    }
+
+    // Once the listener is closed, acceptIfReady reports error.AcceptFailed (.listener_invalid).
+    listener.close(io);
+    listener_open = false;
+    var stale_listener = listener;
+    stale_listener.server.socket.handle = core_io.poller.invalid_socket;
+    try std.testing.expectError(error.AcceptFailed, stale_listener.acceptIfReady());
 }
