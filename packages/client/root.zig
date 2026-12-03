@@ -537,13 +537,19 @@ const GuardedTransport = struct {
     idle_timeout_ms: u32 = 0,
     idle_deadline_ns: ?i96 = null,
 
+    fn needsWrapping(inner: Transport, opts: RequestOptions) bool {
+        if (inner.checkActiveFn != null) return false;
+        return opts.cancel_token != null or opts.idle_timeout_ms > 0;
+    }
+
     fn init(inner: Transport, opts: RequestOptions) GuardedTransport {
+        const track_idle: u32 = if (inner.checkActiveFn == null) opts.idle_timeout_ms else 0;
         return .{
             .inner = inner,
             .cancel = opts.cancel_token,
-            .idle_timeout_ms = opts.idle_timeout_ms,
-            .idle_deadline_ns = if (opts.idle_timeout_ms > 0)
-                monotonicNowNs() + (@as(i96, opts.idle_timeout_ms) * std.time.ns_per_ms)
+            .idle_timeout_ms = track_idle,
+            .idle_deadline_ns = if (track_idle > 0)
+                monotonicNowNs() + (@as(i96, track_idle) * std.time.ns_per_ms)
             else
                 null,
         };
@@ -583,6 +589,7 @@ const GuardedTransport = struct {
         const self: *GuardedTransport = @ptrCast(@alignCast(ctx_raw));
         try self.checkLocal();
         try self.inner.writeAllFn(self.inner.ctx, data);
+        try self.checkLocal();
         if (data.len > 0) self.noteProgress();
     }
 
@@ -590,6 +597,7 @@ const GuardedTransport = struct {
         const self: *GuardedTransport = @ptrCast(@alignCast(ctx_raw));
         try self.checkLocal();
         try self.inner.writeUploadFn.?(self.inner.ctx, data, probe);
+        try self.checkLocal();
         if (data.len > 0) self.noteProgress();
     }
 
@@ -597,6 +605,7 @@ const GuardedTransport = struct {
         const self: *GuardedTransport = @ptrCast(@alignCast(ctx_raw));
         try self.checkLocal();
         const n = try self.inner.readFn(self.inner.ctx, buf);
+        try self.checkLocal();
         if (n > 0) self.noteProgress();
         return n;
     }
@@ -605,6 +614,7 @@ const GuardedTransport = struct {
         const self: *GuardedTransport = @ptrCast(@alignCast(ctx_raw));
         try self.checkLocal();
         const res = try self.inner.readAvailableFn.?(self.inner.ctx, buf);
+        try self.checkLocal();
         if (res) |n| {
             if (n > 0) self.noteProgress();
         }
@@ -638,7 +648,7 @@ pub fn readResponseHeadOnTransport(
     wire_scratch: []u8,
     head_buf: []u8,
 ) !ResponseHead {
-    if (opts.cancel_token != null or opts.idle_timeout_ms > 0) {
+    if (GuardedTransport.needsWrapping(transport, opts)) {
         var guarded = GuardedTransport.init(transport, opts);
         return readResponseHeadOnTransportInner(guarded.transport(), opts, wire_scratch, head_buf);
     }
@@ -774,7 +784,7 @@ pub fn executeOnTransport(
     wire_scratch: []u8,
     resp_buf: []u8,
 ) !ClientResponse {
-    if (opts.cancel_token != null or opts.idle_timeout_ms > 0) {
+    if (GuardedTransport.needsWrapping(transport, opts)) {
         var guarded = GuardedTransport.init(transport, opts);
         return executeOnTransportInner(guarded.transport(), opts, wire_scratch, resp_buf);
     }
@@ -1377,10 +1387,14 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
         try self.budgetView().checkActive();
         if (c.SSL_has_pending(self.ssl) == 0 and !socketHasInput(self.stream.handle())) return null;
+        const prev_bio = BioCounters.sample(self.ssl);
         const n = c.SSL_read(self.ssl, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(c_int))));
         if (n > 0) {
             self.noteProgress();
             return @intCast(n);
+        }
+        if (BioCounters.sample(self.ssl).advanced(prev_bio)) {
+            self.noteProgress();
         }
         const ssl_err = c.SSL_get_error(self.ssl, n);
         if (comptime builtin.os.tag != .windows) {
@@ -2600,6 +2614,15 @@ test "executeOnTransport and readResponseHeadOnTransport enforce cancel_token an
     }, &wire, &resp));
     try std.testing.expectEqual(@as(usize, 1), d2.writes);
     try std.testing.expectEqual(@as(usize, 0), d2.reads);
+
+    // 3. Stalled custom transport read callback triggers error.IdleTimeout.
+    var d3 = DummyTransport{ .io = io, .sleep_ms_on_read = 120 };
+    try std.testing.expectError(error.IdleTimeout, executeOnTransport(d3.transport(), .{
+        .method = .GET,
+        .path = "/",
+        .host = "example.com",
+        .idle_timeout_ms = 40,
+    }, &wire, &resp));
 }
 
 test "requestTls13 enforces idle_timeout_ms and CancelToken during stalled TLS negotiation" {
