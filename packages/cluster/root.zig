@@ -25,7 +25,8 @@ pub const AcmeLeaseCoordinator = struct {
     leases: [cluster_leases_max]Lease = @splat(.{}),
 
     /// Attempts to acquire or renew a leader lease for `resource_hash`.
-    /// Returns true if `node_id` now holds the active lease.
+    /// Returns true if `node_id` now holds the active lease. An expired lease
+    /// on a different resource is reclaimed only when no free slot remains.
     pub fn tryAcquire(
         self: *AcmeLeaseCoordinator,
         resource_hash: u64,
@@ -36,7 +37,10 @@ pub const AcmeLeaseCoordinator = struct {
         assert(node_id > 0);
         assert(ttl_sec > 0);
 
+        // Scan every slot before reusing one: a matching lease found after an
+        // expired slot must keep its own owner and expiry decision.
         var free_idx: ?usize = null;
+        var expired_idx: ?usize = null;
         for (&self.leases, 0..) |*lease, idx| {
             if (lease.occupied) {
                 if (lease.resource_hash == resource_hash) {
@@ -47,12 +51,15 @@ pub const AcmeLeaseCoordinator = struct {
                     }
                     return false;
                 }
+                if (expired_idx == null and now_epoch >= lease.expires_at_epoch) {
+                    expired_idx = idx;
+                }
             } else if (free_idx == null) {
                 free_idx = idx;
             }
         }
 
-        const idx = free_idx orelse return error.LeaseTableFull;
+        const idx = free_idx orelse expired_idx orelse return error.LeaseTableFull;
         self.leases[idx] = .{
             .resource_hash = resource_hash,
             .owner_node_id = node_id,
@@ -166,6 +173,46 @@ test "AcmeLeaseCoordinator enforces single-leader renewal and failover on TTL ex
     // After expiry (1100), Node 2 cleanly takes over.
     try std.testing.expect(try coord.tryAcquire(domain_hash, 2, 1100, 60));
     try std.testing.expect(coord.release(domain_hash, 2));
+}
+
+test "AcmeLeaseCoordinator reclaims expired slots in a full table" {
+    var coord = AcmeLeaseCoordinator{};
+    for (0..cluster_leases_max) |idx| {
+        try std.testing.expect(try coord.tryAcquire(idx + 1, 1, 1000, 60));
+    }
+    // A live table stays full.
+    try std.testing.expectError(error.LeaseTableFull, coord.tryAcquire(0xFFFF, 2, 1030, 60));
+    // After expiry, a new resource reuses the first expired slot.
+    try std.testing.expect(try coord.tryAcquire(0xFFFF, 2, 1060, 60));
+    try std.testing.expectEqual(@as(u64, 0xFFFF), coord.leases[0].resource_hash);
+    try std.testing.expectEqual(@as(u64, 2), coord.leases[0].owner_node_id);
+    try std.testing.expectEqual(@as(i64, 1120), coord.leases[0].expires_at_epoch);
+    // The reclaimed lease is live: another node cannot steal it.
+    try std.testing.expect(!try coord.tryAcquire(0xFFFF, 3, 1070, 60));
+    try std.testing.expect(coord.release(0xFFFF, 2));
+}
+
+test "AcmeLeaseCoordinator keeps a live matching lease found after an expired slot" {
+    var coord = AcmeLeaseCoordinator{};
+    for (0..cluster_leases_max) |idx| {
+        try std.testing.expect(try coord.tryAcquire(idx + 1, 1, 1000, 60));
+    }
+    const domain_hash: u64 = cluster_leases_max;
+    // Node 1 renews the last slot while slot 0 expires.
+    try std.testing.expect(try coord.tryAcquire(domain_hash, 1, 1050, 60));
+
+    // Node 2 must not take the live lease or duplicate it into slot 0.
+    try std.testing.expect(!try coord.tryAcquire(domain_hash, 2, 1070, 60));
+    try std.testing.expectEqual(@as(u64, 1), coord.leases[0].resource_hash);
+    try std.testing.expectEqual(@as(u64, 1), coord.leases[cluster_leases_max - 1].owner_node_id);
+    try std.testing.expectEqual(@as(i64, 1110), coord.leases[cluster_leases_max - 1].expires_at_epoch);
+
+    // Node 1 renews in place.
+    try std.testing.expect(try coord.tryAcquire(domain_hash, 1, 1080, 60));
+    try std.testing.expectEqual(@as(i64, 1140), coord.leases[cluster_leases_max - 1].expires_at_epoch);
+    try std.testing.expect(coord.release(domain_hash, 1));
+    try std.testing.expect(!coord.leases[cluster_leases_max - 1].occupied);
+    try std.testing.expect(coord.leases[0].occupied);
 }
 
 test "StekRing rotates 3-slot keys, retains decrypt history, and wipes evicted secrets" {
