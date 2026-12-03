@@ -207,104 +207,57 @@ const Disposition = struct {
     filename: ?[]const u8 = null,
 };
 
-const KnownParam = enum { name, filename };
-
-/// Parses the `name` and `filename` parameters of a Content-Disposition value in a single
-/// forward pass. Parameters are recognised only at the start of the value or after `;` and
-/// optional SP/HTAB, and only in the exact form `name="` / `filename="`. The first
-/// occurrence of each parameter wins. Values are borrowed raw (no unescaping).
+/// Parses the `name` and `filename` parameters of a Content-Disposition value. The value is
+/// a `;`-separated list of `token [= (token | quoted-string)]` with optional SP/HTAB around
+/// each item; empty items are ignored. Only quoted `name` and `filename` are known, the first
+/// of each wins, and values are borrowed raw (no unescaping).
 ///
-/// Other parameters' quoted values are RFC 9110 quoted-strings: `\` escapes the next byte
-/// and the value is skipped whole, so a `;` or `name="` inside it never starts a match.
-///
-/// `name` and `filename` values close as `knownValueClose` describes, whether extracted or
-/// skipped as a repeat. Any quoted value without a closing quote is `MalformedPart`.
+/// HTML form submission percent-encodes `"` and sends `\` literally, so the whole value is
+/// first parsed with known values ending at the first `"` (`C:\dir\`). Only if that fails is
+/// it parsed once more with RFC 9110 quoted-pairs in known values too (`a\"b`). Other
+/// parameters always use quoted-pairs. Two forward passes, so linear in the value length.
 fn parseDisposition(header_val: []const u8) ParseError!Disposition {
+    return parseParams(header_val, .html) orelse parseParams(header_val, .rfc) orelse
+        error.MalformedPart;
+}
+
+fn parseParams(s: []const u8, known_values: enum { html, rfc }) ?Disposition {
     var result: Disposition = .{};
     var pos: usize = 0;
-    while (pos < header_val.len) {
-        pos = skipSpaces(header_val, pos);
-        if (knownParamAt(header_val, pos)) |known| {
-            const prefix_len: usize = switch (known) {
-                .name => "name=\"".len,
-                .filename => "filename=\"".len,
-            };
-            const value_start = pos + prefix_len;
-            const close = try knownValueClose(header_val, value_start);
-            assert(close >= value_start);
-            const value = header_val[value_start..close];
-            switch (known) {
-                .name => if (result.name == null) {
-                    result.name = value;
-                },
-                .filename => if (result.filename == null) {
-                    result.filename = value;
-                },
-            }
-            pos = close + 1;
-        }
-        // Skip the rest of this parameter, including any quoted value, up to the next `;`.
-        while (pos < header_val.len and header_val[pos] != ';') {
-            if (header_val[pos] == '"') {
-                const close = quotedStringClose(header_val, pos + 1) orelse
-                    return error.MalformedPart;
+    while (true) {
+        pos = skipSpaces(s, pos);
+        const param_start = pos;
+        while (pos < s.len and isTokenByte(s[pos])) pos += 1;
+        const param = s[param_start..pos];
+        if (pos < s.len and s[pos] == '=') {
+            if (param.len == 0) return null;
+            pos += 1;
+            if (pos < s.len and s[pos] == '"') {
+                const slot: ?*?[]const u8 = if (std.mem.eql(u8, param, "name"))
+                    &result.name
+                else if (std.mem.eql(u8, param, "filename"))
+                    &result.filename
+                else
+                    null;
+                const close = (if (slot != null and known_values == .html)
+                    std.mem.findScalarPos(u8, s, pos + 1, '"')
+                else
+                    quotedStringClose(s, pos + 1)) orelse return null;
+                if (slot) |known| {
+                    if (known.* == null) known.* = s[pos + 1 .. close];
+                }
                 pos = close + 1;
             } else {
-                pos += 1;
+                const value_start = pos;
+                while (pos < s.len and isTokenByte(s[pos])) pos += 1;
+                if (pos == value_start) return null;
             }
         }
+        pos = skipSpaces(s, pos);
+        if (pos == s.len) return result;
+        if (s[pos] != ';') return null;
         pos += 1;
     }
-    return result;
-}
-
-fn knownParamAt(header_val: []const u8, pos: usize) ?KnownParam {
-    assert(pos <= header_val.len);
-    const rest = header_val[pos..];
-    if (std.mem.startsWith(u8, rest, "name=\"")) return .name;
-    if (std.mem.startsWith(u8, rest, "filename=\"")) return .filename;
-    return null;
-}
-
-/// Returns the index of the `"` closing a `name` or `filename` value whose content starts
-/// at `start`, or `MalformedPart` when there is none.
-///
-/// HTML form submission percent-encodes `"` and sends `\` as a literal byte, so a value
-/// such as `C:\dir\` ends at the first `"`. Legacy senders may escape an interior quote as
-/// `\"`. One forward scan serves both: a `"` not preceded by `\` closes the value, and a
-/// `\"` closes it only when followed by optional SP/HTAB and then the end of the header,
-/// or `;` and a valid parameter start (see `endsBrowserValue`). Any other `\"` is an
-/// interior quote, so `name="C:\dir\"; filename=";x"` yields `C:\dir\` while
-/// `filename="q\"; name=\"e\".txt"` stays whole.
-///
-/// Linear: a lookahead reads no `"` before its last byte, so the next candidate quote lies
-/// at or past that byte and lookaheads never overlap.
-fn knownValueClose(header_val: []const u8, start: usize) ParseError!usize {
-    assert(start >= 1);
-    assert(header_val[start - 1] == '"');
-
-    var from = start;
-    while (std.mem.findScalarPos(u8, header_val, from, '"')) |quote| {
-        if (header_val[quote - 1] != '\\' or endsBrowserValue(header_val, quote + 1)) {
-            return quote;
-        }
-        from = quote + 1;
-    }
-    return error.MalformedPart;
-}
-
-/// True when `pos` is followed by optional SP/HTAB and then either the end of `s`, or `;`,
-/// optional SP/HTAB and a parameter start: a token, `=`, then `"` or a token byte.
-fn endsBrowserValue(s: []const u8, pos: usize) bool {
-    assert(pos <= s.len);
-    var i = skipSpaces(s, pos);
-    if (i == s.len) return true;
-    if (s[i] != ';') return false;
-    i = skipSpaces(s, i + 1);
-    const param_name = i;
-    while (i < s.len and isTokenByte(s[i])) i += 1;
-    return i > param_name and i + 1 < s.len and s[i] == '=' and
-        (s[i + 1] == '"' or isTokenByte(s[i + 1]));
 }
 
 fn skipSpaces(s: []const u8, pos: usize) usize {
@@ -447,7 +400,8 @@ test "multipart Content-Disposition skips quoted-pairs in other parameters" {
     try std.testing.expect(p1.filename == null);
     try std.testing.expectEqualStrings("x", p1.body);
 
-    // An escaped quote and `;` inside a filename placed before name never start a match.
+    // `name=\"evil...` is not a valid parameter, so the filename is read with quoted-pairs
+    // and its escaped quote and `;` never start a match.
     const p2 = (try it.next()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("real", p2.name);
     try std.testing.expectEqualStrings("q\\\"; name=\\\"evil\\\".txt", p2.filename.?);
@@ -546,7 +500,7 @@ test "multipart Content-Disposition accepts HTML values ending in a backslash" {
     try std.testing.expectEqualStrings("f", p4.name);
     try std.testing.expectEqualStrings("up\\", p4.filename.?);
 
-    // `;b"` does not start a parameter, so the escaped quote is interior.
+    // `;b"` is not a parameter, so only the quoted-pair reading of the header is valid.
     const p5 = (try it.next()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("a\\\";b", p5.name);
     try std.testing.expect(p5.filename == null);
@@ -589,11 +543,60 @@ test "multipart Content-Disposition does not let a backslash value swallow the n
 
     try std.testing.expect((try it.next()) == null);
 
-    // Without a following parameter or the end of the header, `\"` is interior, so a
-    // value whose only later quote is escaped is unterminated.
+    // ` junk` cannot follow the browser value, and the quoted-pair value is unterminated.
     const trailing = "--b\r\nContent-Disposition: form-data; name=\"x\\\" junk\r\n\r\nv\r\n--b--\r\n";
     var it_trailing = try Iterator.init("b", trailing);
     try std.testing.expectError(error.MalformedPart, it_trailing.next());
+}
+
+test "multipart Content-Disposition falls back to quoted-pairs only when the browser reading fails" {
+    const body =
+        "--b\r\n" ++
+        "Content-Disposition: form-data; name=\"f\"; filename=\"old\\\"; draft=one.txt\"\r\n\r\n" ++
+        "1\r\n" ++
+        "--b\r\n" ++
+        "Content-Disposition: form-data; filename=\"old\\\"; draft=one.txt\"; name=\"f\"\r\n\r\n" ++
+        "2\r\n" ++
+        "--b\r\n" ++
+        "Content-Disposition: form-data; filename=\"C:\\d\\\"; draft=\"x\\\"y\"; name=\"f\\\"\r\n\r\n" ++
+        "3\r\n" ++
+        "--b\r\n" ++
+        "Content-Disposition: form-data; name=\"f\"; filename=\"old\\\"; draft=\"one.txt\"\r\n\r\n" ++
+        "4\r\n" ++
+        "--b--\r\n";
+
+    var it = try Iterator.init("b", body);
+    // `draft=one.txt"` is not a parameter, so the legacy quoted-pair reading applies.
+    const p1 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("f", p1.name);
+    try std.testing.expectEqualStrings("old\\\"; draft=one.txt", p1.filename.?);
+    const p2 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("f", p2.name);
+    try std.testing.expectEqualStrings("old\\\"; draft=one.txt", p2.filename.?);
+    const body_start = @intFromPtr(body.ptr);
+    try std.testing.expect(@intFromPtr(p2.filename.?.ptr) >= body_start);
+    try std.testing.expect(@intFromPtr(p2.filename.?.ptr) + p2.filename.?.len <= body_start + body.len);
+
+    // Browser values beside a quoted extension, which keeps its own quoted-pairs.
+    const p3 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("f\\", p3.name);
+    try std.testing.expectEqualStrings("C:\\d\\", p3.filename.?);
+
+    // Both readings are valid here; the browser one wins and `draft` is an extension.
+    const p4 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("f", p4.name);
+    try std.testing.expectEqualStrings("old\\", p4.filename.?);
+
+    try std.testing.expect((try it.next()) == null);
+
+    // Token and bare items are fine; a token value cannot be followed by stray bytes.
+    const tokens = "--b\r\nContent-Disposition: form-data; size=12; x; name=\"t\";\r\n\r\nv\r\n--b--\r\n";
+    var it_tokens = try Iterator.init("b", tokens);
+    const p_tokens = (try it_tokens.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("t", p_tokens.name);
+    const stray = "--b\r\nContent-Disposition: form-data; size=1 2; name=\"t\"\r\n\r\nv\r\n--b--\r\n";
+    var it_stray = try Iterator.init("b", stray);
+    try std.testing.expectError(error.MalformedPart, it_stray.next());
 }
 
 test "multipart delimiter lines must be exact" {

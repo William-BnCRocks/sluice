@@ -786,12 +786,47 @@ fn handleMultipartUpload(req_slice: []const u8, out_buf: []u8) http_server.Respo
         total_bytes += part.body.len;
     }
 
-    const json = std.fmt.bufPrint(
-        out_buf,
-        "{{\"parts\":{d},\"total_bytes\":{d},\"first_field\":\"{s}\",\"last_filename\":\"{s}\"}}",
-        .{ parts_count, total_bytes, first_name, last_filename },
-    ) catch return .{ .status = 500, .body = .{ .slice = "format error" } };
-    return .{ .status = 200, .content_type = "application/json", .body = .{ .slice = json } };
+    // The values are raw form bytes; std.json would write invalid UTF-8 as a number array.
+    if (!std.unicode.utf8ValidateSlice(first_name) or !std.unicode.utf8ValidateSlice(last_filename)) {
+        return .{ .status = 400, .body = .{ .slice = "field is not utf-8" } };
+    }
+    var json: std.Io.Writer = .fixed(out_buf);
+    std.json.Stringify.value(.{
+        .parts = parts_count,
+        .total_bytes = total_bytes,
+        .first_field = first_name,
+        .last_filename = last_filename,
+    }, .{}, &json) catch return .{ .status = 500, .body = .{ .slice = "format error" } };
+    return .{ .status = 200, .content_type = "application/json", .body = .{ .slice = json.buffered() } };
+}
+
+test "upload summary is valid JSON holding raw browser backslash values" {
+    const head = "POST /upload HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\n\r\n";
+    const req = head ++
+        "--b\r\nContent-Disposition: form-data; name=\"C:\\dir\\\"\r\n\r\nab\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\\b.txt\\\"\r\n" ++
+        "Content-Type: text/plain\r\n\r\ncde\r\n--b--\r\n";
+    var out: [512]u8 = undefined;
+    const resp = handleMultipartUpload(req, &out);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("application/json", resp.content_type.?);
+    const json = resp.body.slice;
+    try std.testing.expectEqualStrings(
+        "{\"parts\":2,\"total_bytes\":5,\"first_field\":\"C:\\\\dir\\\\\",\"last_filename\":\"a\\\\b.txt\\\\\"}",
+        json,
+    );
+    const Summary = struct { parts: u32, total_bytes: usize, first_field: []const u8, last_filename: []const u8 };
+    const parsed = try std.json.parseFromSlice(Summary, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u32, 2), parsed.value.parts);
+    try std.testing.expectEqual(@as(usize, 5), parsed.value.total_bytes);
+    try std.testing.expectEqualStrings("C:\\dir\\", parsed.value.first_field);
+    try std.testing.expectEqualStrings("a\\b.txt\\", parsed.value.last_filename);
+
+    var small: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(u16, 500), handleMultipartUpload(req, &small).status);
+    const latin1 = head ++ "--b\r\nContent-Disposition: form-data; name=\"caf\xe9\"\r\n\r\nx\r\n--b--\r\n";
+    try std.testing.expectEqual(@as(u16, 400), handleMultipartUpload(latin1, &out).status);
 }
 
 fn handleWhipEndpoint(

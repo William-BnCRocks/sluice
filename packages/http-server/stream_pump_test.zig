@@ -1621,3 +1621,24 @@ test "broadcastSse propagates formatting errors instead of reporting zero recipi
     try std.testing.expectError(error.NoSpaceLeft, pump.broadcastSse(null, null, &crs, null));
     try std.testing.expectEqual(@as(usize, 0), pump.drainRaw(conn, &out));
 }
+
+test "broadcastSse validates the event before looking for subscribers" {
+    var pump = try HttpPump(2, 8).init(std.testing.io, .{ .idle_timeout_ns = 10_000_000_000 });
+    defer pump.deinit();
+
+    // No SSE connection exists, yet invalid or oversized events still fail.
+    try std.testing.expectError(error.InvalidHeader, pump.broadcastSse("a\x00b", null, "ok", null));
+    try std.testing.expectError(error.InvalidHeader, pump.broadcastSse("a\nb", null, "ok", null));
+    const long_id: [stream_pump.sse_event_bytes_max]u8 = @splat('7');
+    try std.testing.expectError(error.NoSpaceLeft, pump.broadcastSse(&long_id, null, "ok", null));
+    try std.testing.expectEqual(@as(u32, 0), try pump.broadcastSse("1", "tick", "ok", null));
+
+    // A plain HTTP connection is not a subscriber.
+    const conn = try pump.openConn(0);
+    _ = try pump.feedRaw(conn, "GET /events HTTP/1.1\r\nHost: local\r\n\r\n", 1);
+    while (pump.pollEvent()) |_| {}
+    try std.testing.expectError(error.InvalidHeader, pump.broadcastSse("a\x00b", null, "ok", null));
+    try std.testing.expectEqual(@as(u32, 0), try pump.broadcastSse("1", "tick", "ok", null));
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), pump.drainRaw(conn, &out));
+}
