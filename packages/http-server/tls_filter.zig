@@ -47,6 +47,22 @@ pub const TlsPumpConfig = struct {
     reject_unknown_sni: bool = false,
 };
 
+/// A verified client certificate whose identity was read in full.
+pub const VerifiedPeer = struct {
+    /// Serial, issuer digest, fingerprint and expiry are always complete.
+    /// `subject_cn` and `san_uri` are empty unless `names_complete`.
+    cert: tls.PeerCert,
+    /// False when the CN or URI SAN did not fit the caller's buffer.
+    names_complete: bool,
+
+    /// The certificate for application code, which may decide on its names:
+    /// null unless both names were read in full, so no handler sees a cut or
+    /// missing name as the client's identity.
+    pub fn forApplication(self: *const VerifiedPeer) ?*const tls.PeerCert {
+        return if (self.names_complete) &self.cert else null;
+    }
+};
+
 /// Extracts verified mTLS client certificate identity (`PeerCert`) from a live `*c.SSL`
 /// into caller-owned `cn_buf` and `san_buf`. Fails closed (`null`) if no verified peer
 /// certificate was presented or if CN/SAN exceeds the caller's buffers.
@@ -55,6 +71,21 @@ pub fn extractPeerCertFromSsl(
     cn_buf: []u8,
     san_buf: []u8,
 ) ?tls.PeerCert {
+    const verified = extractVerifiedPeerFromSsl(ssl, cn_buf, san_buf) orelse return null;
+    return if (verified.names_complete) verified.cert else null;
+}
+
+/// Extracts the verified mTLS client certificate from a live `*c.SSL`, reading
+/// its CN and first URI SAN into caller-owned `cn_buf` and `san_buf`. Returns
+/// null if no verified certificate was presented or if its serial, issuer,
+/// fingerprint, expiry or names cannot be read. A name longer than its buffer
+/// does not hide the certificate: the result then has `names_complete` false
+/// and both names empty.
+pub fn extractVerifiedPeerFromSsl(
+    ssl: if (build_options.enable_tls) *c.SSL else *anyopaque,
+    cn_buf: []u8,
+    san_buf: []u8,
+) ?VerifiedPeer {
     if (comptime !build_options.enable_tls) return null;
     if (c.SSL_get_verify_result(ssl) != c.X509_V_OK) return null;
     const peer = c.SSL_get_peer_certificate(ssl) orelse return null;
@@ -66,51 +97,64 @@ pub fn extractPeerCertFromSsl(
     const sha256 = pki.x509.computeCertSha256(peer) catch return null;
     const not_after_epoch = pki.x509.extractCertNotAfterEpoch(peer) catch return null;
 
-    var cn_len: usize = 0;
-    if (c.X509_get_subject_name(peer)) |subj| {
-        const req_len = c.X509_NAME_get_text_by_NID(subj, c.NID_commonName, null, 0);
-        if (req_len > 0) {
-            if (@as(usize, @intCast(req_len)) >= cn_buf.len) return null;
-            const n = c.X509_NAME_get_text_by_NID(subj, c.NID_commonName, cn_buf.ptr, @intCast(cn_buf.len));
-            if (n != req_len) return null;
-            cn_len = @intCast(n);
-        }
-    }
-
-    var san_len: usize = 0;
-    if (c.X509_get_ext_d2i(peer, c.NID_subject_alt_name, null, null)) |raw_sans| {
-        const sans: *c.GENERAL_NAMES = @ptrCast(@alignCast(raw_sans));
-        defer c.GENERAL_NAMES_free(sans);
-        const count = c.sk_GENERAL_NAME_num(sans);
-        var i: usize = 0;
-        while (i < count) : (i += 1) {
-            const gn = c.sk_GENERAL_NAME_value(sans, i) orelse continue;
-            if (gn.*.type == c.GEN_URI) {
-                const ia5 = gn.*.d.uniformResourceIdentifier orelse continue;
-                const data_ptr = c.ASN1_STRING_get0_data(ia5) orelse continue;
-                const data_len_i = c.ASN1_STRING_length(ia5);
-                if (data_len_i < 0) return null;
-                if (data_len_i > 0) {
-                    const data_len: usize = @intCast(data_len_i);
-                    if (data_len > san_buf.len) return null;
-                    @memcpy(san_buf[0..data_len], data_ptr[0..data_len]);
-                    san_len = data_len;
-                    break;
-                }
-            }
-        }
-    }
-
+    const cn = readCommonName(peer, cn_buf);
+    const san = readUriSan(peer, san_buf);
+    if (cn == .unreadable or san == .unreadable) return null;
+    const names_complete = cn != .too_long and san != .too_long;
     return .{
-        .subject_cn = cn_buf[0..cn_len],
-        .san_uri = san_buf[0..san_len],
-        .serial = serial,
-        .serial_bytes = raw_serial.bytes,
-        .serial_len = raw_serial.len,
-        .issuer_sha256 = issuer_sha256,
-        .sha256 = sha256,
-        .not_after_epoch = not_after_epoch,
+        .cert = .{
+            .subject_cn = if (names_complete) cn_buf[0..cn.text] else "",
+            .san_uri = if (names_complete) san_buf[0..san.text] else "",
+            .serial = serial,
+            .serial_bytes = raw_serial.bytes,
+            .serial_len = raw_serial.len,
+            .issuer_sha256 = issuer_sha256,
+            .sha256 = sha256,
+            .not_after_epoch = not_after_epoch,
+        },
+        .names_complete = names_complete,
     };
+}
+
+/// Outcome of copying one certificate name into a caller buffer.
+const NameRead = union(enum) {
+    /// Bytes written; 0 when the certificate has no such name.
+    text: usize,
+    too_long,
+    unreadable,
+};
+
+fn readCommonName(peer: *c.X509, buf: []u8) NameRead {
+    const subject = c.X509_get_subject_name(peer) orelse return .{ .text = 0 };
+    const len = c.X509_NAME_get_text_by_NID(subject, c.NID_commonName, null, 0);
+    if (len <= 0) return .{ .text = 0 };
+    // The copy is NUL-terminated, so the buffer needs one spare byte.
+    if (@as(usize, @intCast(len)) >= buf.len) return .too_long;
+    const copied = c.X509_NAME_get_text_by_NID(subject, c.NID_commonName, buf.ptr, @intCast(buf.len));
+    if (copied != len) return .unreadable;
+    return .{ .text = @intCast(copied) };
+}
+
+fn readUriSan(peer: *c.X509, buf: []u8) NameRead {
+    const raw_sans = c.X509_get_ext_d2i(peer, c.NID_subject_alt_name, null, null) orelse return .{ .text = 0 };
+    const sans: *c.GENERAL_NAMES = @ptrCast(@alignCast(raw_sans));
+    defer c.GENERAL_NAMES_free(sans);
+    const count = c.sk_GENERAL_NAME_num(sans);
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const gn = c.sk_GENERAL_NAME_value(sans, i) orelse continue;
+        if (gn.*.type != c.GEN_URI) continue;
+        const ia5 = gn.*.d.uniformResourceIdentifier orelse continue;
+        const data_ptr = c.ASN1_STRING_get0_data(ia5) orelse continue;
+        const data_len_i = c.ASN1_STRING_length(ia5);
+        if (data_len_i < 0) return .unreadable;
+        if (data_len_i == 0) continue;
+        const data_len: usize = @intCast(data_len_i);
+        if (data_len > buf.len) return .too_long;
+        @memcpy(buf[0..data_len], data_ptr[0..data_len]);
+        return .{ .text = data_len };
+    }
+    return .{ .text = 0 };
 }
 
 fn alpnSelectH2OrHttp1(
@@ -539,6 +583,14 @@ pub const Tls13BioFilter = struct {
             return extractPeerCertFromSsl(ssl, cn_buf, san_buf);
         }
 
+        /// Extracts the verified client certificate after a successful
+        /// handshake; see `extractVerifiedPeerFromSsl`.
+        pub fn extractVerifiedPeer(self: *const ConnState, cn_buf: []u8, san_buf: []u8) ?VerifiedPeer {
+            if (comptime !build_options.enable_tls) return null;
+            const ssl = self.ssl orelse return null;
+            return extractVerifiedPeerFromSsl(ssl, cn_buf, san_buf);
+        }
+
         pub fn readPlain(self: *ConnState, out: []u8) stream_pump.ReadResult {
             if (comptime !build_options.enable_tls) return .err;
             const ssl = self.ssl orelse return .err;
@@ -812,4 +864,27 @@ test "Tls13BioFilter.ConnState.extractPeerCert returns verified mTLS CN, SPIFFE 
     // Oversized SAN/CN relative to caller buffer must fail closed (return null) rather than truncating.
     try std.testing.expect(srv.extractPeerCert(&cn_buf, san_buf[0..10]) == null);
     try std.testing.expect(srv.extractPeerCert(cn_buf[0..4], &san_buf) == null);
+
+    // The verified identity survives names that do not fit, without exposing them.
+    const full = srv.extractVerifiedPeer(&cn_buf, &san_buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(full.names_complete);
+    try std.testing.expect(full.forApplication() != null);
+    try std.testing.expectEqualStrings("spiffe://cluster.local/agent-7", full.cert.san_uri);
+    for ([_]struct { cn: []u8, san: []u8 }{
+        .{ .cn = &cn_buf, .san = san_buf[0..10] },
+        .{ .cn = cn_buf[0..4], .san = &san_buf },
+        .{ .cn = cn_buf[0..0], .san = san_buf[0..0] },
+    }) |bufs| {
+        const named_long = srv.extractVerifiedPeer(bufs.cn, bufs.san) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(!named_long.names_complete);
+        try std.testing.expect(named_long.forApplication() == null);
+        try std.testing.expectEqualStrings("", named_long.cert.subject_cn);
+        try std.testing.expectEqualStrings("", named_long.cert.san_uri);
+        try std.testing.expectEqual(pc.serial, named_long.cert.serial);
+        try std.testing.expectEqualSlices(u8, pc.serial_bytes[0..pc.serial_len], named_long.cert.serial_bytes[0..named_long.cert.serial_len]);
+        try std.testing.expectEqual(pc.issuer_sha256, named_long.cert.issuer_sha256);
+        try std.testing.expectEqual(pc.sha256, named_long.cert.sha256);
+        try std.testing.expectEqual(pc.not_after_epoch, named_long.cert.not_after_epoch);
+        try std.testing.expect(rev.isPeerRevoked(&named_long.cert));
+    }
 }
