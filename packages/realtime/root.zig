@@ -158,7 +158,8 @@ pub fn formatSseEvent(
     var pos: usize = 0;
 
     if (id) |v| {
-        if (std.mem.indexOfAny(u8, v, "\r\n") != null) return error.InvalidHeader;
+        // EventSource ignores an id containing NUL, so reject it like CR and LF.
+        if (std.mem.indexOfAny(u8, v, "\r\n\x00") != null) return error.InvalidHeader;
         const s = try std.fmt.bufPrint(out[pos..], "id: {s}\n", .{v});
         pos += s.len;
     }
@@ -283,6 +284,14 @@ test "SSE data splits on CR, LF and CRLF without dropping lines" {
         try std.testing.expectEqualStrings(case.expected, sse);
         // The record carries no CR, so a client cannot see a split the server did not write.
         try std.testing.expect(std.mem.indexOfScalar(u8, sse, '\r') == null);
+    }
+
+    // CR, LF and NUL in an id are rejected rather than emitted.
+    for ([_][]const u8{ "1\x002", "\x00", "a\rb", "a\nb" }) |bad_id| {
+        try std.testing.expectError(
+            error.InvalidHeader,
+            formatSseEvent(&buf, bad_id, null, "x", null),
+        );
     }
 
     // A buffer one byte short of the record fails instead of truncating it.
