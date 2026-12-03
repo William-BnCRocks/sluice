@@ -1677,11 +1677,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const slot = &self.slots[idx];
             if (!slot.handshake_done) return error.HandshakeIncomplete;
 
-            const is_head_req = isHeadRequestBytes(slot.req_buf[0..slot.req_len]);
             var head_buf: [h1_resp_head_bytes]u8 = undefined;
             const head = formatResponseHead(resp, &head_buf) catch {
                 releaseResponseBodyIfStream(resp);
-                const err_500_wire = if (is_head_req)
+                const err_500_wire = if (isHeadRequestBytes(slot.req_buf[0..slot.req_len]))
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
                 else
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
@@ -1690,6 +1689,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             };
 
             slot.body_stream.clear();
+            const is_head_req = isHeadRequestBytes(slot.req_buf[0..slot.req_len]);
             if (resp.status >= 100 and resp.status < 200) {
                 releaseResponseBodyIfStream(resp);
                 const err_500_wire = if (is_head_req)
