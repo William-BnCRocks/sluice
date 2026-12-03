@@ -18,19 +18,10 @@ pub const bio_buf_bytes: usize = 32 * 1024;
 pub const sni_hosts_max: usize = 64;
 pub const sni_name_bytes_max: usize = 253;
 
-pub const TlsMinVersion = enum(u8) {
-    tls1_2 = 0,
-    tls1_3 = 1,
-};
+pub const TlsMinVersion = tls.ctx.MinVersion;
 
 /// Curated TLS 1.2 ECDHE AEAD cipher suite list (6 suites).
-pub const default_tls12_cipher_list: [:0]const u8 =
-    "ECDHE-ECDSA-AES128-GCM-SHA256:" ++
-    "ECDHE-RSA-AES128-GCM-SHA256:" ++
-    "ECDHE-ECDSA-AES256-GCM-SHA384:" ++
-    "ECDHE-RSA-AES256-GCM-SHA384:" ++
-    "ECDHE-ECDSA-CHACHA20-POLY1305:" ++
-    "ECDHE-RSA-CHACHA20-POLY1305";
+pub const default_tls12_cipher_list: [:0]const u8 = tls.ctx.default_tls12_cipher_list;
 
 pub const TlsPumpConfig = struct {
     cacert_pem_path: ?[]const u8 = null,
@@ -309,17 +300,12 @@ pub const Tls13BioFilter = struct {
         sni_entries: [sni_hosts_max]SniEntry = @splat(.{}),
 
         fn buildBaseSslCtx(enable_h2: bool, min_version: TlsMinVersion, tls12_ciphers: [:0]const u8) !*c.SSL_CTX {
-            const ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
+            const raw_ctx = tls.ctx.createServerCtx(.{
+                .min_version = min_version,
+                .tls12_cipher_list = tls12_ciphers,
+            }) catch return error.SslCtxInitFailed;
+            const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(raw_ctx));
             errdefer c.SSL_CTX_free(ssl_ctx);
-            const min_proto: u16 = switch (min_version) {
-                .tls1_2 => c.TLS1_2_VERSION,
-                .tls1_3 => c.TLS1_3_VERSION,
-            };
-            if (c.SSL_CTX_set_min_proto_version(ssl_ctx, min_proto) != 1) return error.SslCtxInitFailed;
-            if (min_version == .tls1_2) {
-                if (c.SSL_CTX_set_cipher_list(ssl_ctx, tls12_ciphers.ptr) != 1) return error.SslCtxInitFailed;
-            }
-            _ = c.SSL_CTX_set_options(ssl_ctx, c.SSL_OP_NO_COMPRESSION);
             if (build_options.enable_h2 and enable_h2) {
                 c.SSL_CTX_set_alpn_select_cb(ssl_ctx, alpnSelectH2OrHttp1, null);
             }
@@ -1072,5 +1058,57 @@ test "verified peer names: absent and empty names read as empty, unreadable name
         try std.testing.expectEqual(NameRead.unreadable, readUriSan(f.cert(), san_buf[0..0]));
         try std.testing.expect(f.read(&cn_buf, &san_buf) == null);
         try std.testing.expect(f.read(cn_buf[0..0], san_buf[0..0]) == null);
+    }
+}
+
+test "Tls13BioFilter negotiates X25519MLKEM768 by default and falls back for classical-only peers" {
+    if (comptime !build_options.enable_tls) return;
+    const io = std.testing.io;
+
+    var ctx = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = false });
+    defer ctx.deinit();
+
+    for ([_]struct { groups: [:0]const u8, expect_hybrid: bool }{
+        .{ .groups = tls.ctx.default_pq_groups, .expect_hybrid = true },
+        .{ .groups = "X25519:P-256", .expect_hybrid = false },
+    }) |tc| {
+        var srv = try Tls13BioFilter.ConnState.init(&ctx);
+        defer srv.deinit();
+
+        const cli_ctx_raw = try tls.ctx.createClientCtx(.{
+            .verify_peer = false,
+            .insecure_skip_verify = true,
+            .groups = tc.groups,
+        });
+        defer tls.ctx.freeCtx(cli_ctx_raw);
+        const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(cli_ctx_raw));
+        const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(cli_ssl);
+
+        var cli_int: ?*c.BIO = null;
+        var cli_net: ?*c.BIO = null;
+        try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384));
+        defer _ = c.BIO_free(cli_net);
+        c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+        c.SSL_set_connect_state(cli_ssl);
+
+        var buf: [16384]u8 = undefined;
+        var cli_done = false;
+        var srv_done = false;
+        for (0..64) |_| {
+            if (!cli_done) {
+                if (c.SSL_do_handshake(cli_ssl) == 1) cli_done = true;
+            }
+            const c2s = c.BIO_read(cli_net, &buf, buf.len);
+            if (c2s > 0) _ = srv.feedRaw(buf[0..@intCast(c2s)]);
+            if (!srv_done and srv.stepHandshake() == .ready) srv_done = true;
+            const s2c = srv.drainRaw(&buf);
+            if (s2c > 0) _ = c.BIO_write(cli_net, &buf, @intCast(s2c));
+            if (cli_done and srv_done) break;
+        }
+        try std.testing.expect(cli_done and srv_done);
+        const gid = tls.ctx.negotiatedGroupId(cli_ssl);
+        try std.testing.expect(gid != 0);
+        try std.testing.expectEqual(tc.expect_hybrid, tls.ctx.isHybridPqGroup(gid));
     }
 }
