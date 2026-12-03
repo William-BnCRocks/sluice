@@ -796,6 +796,10 @@ const TlsBioSession = if (build_options.enable_tls) struct {
     ssl: *c.SSL,
     net_bio: *c.BIO,
     peer_eof: bool = false,
+    rx_err: bool = false,
+    tx_stash: [4096]u8 = undefined,
+    tx_stash_off: usize = 0,
+    tx_stash_len: usize = 0,
 
     const bio_buf_bytes: usize = 32 * 1024;
 
@@ -821,7 +825,7 @@ const TlsBioSession = if (build_options.enable_tls) struct {
     fn pullAvailableCiphertext(self: *@This()) ?bool {
         var moved = false;
         var raw_buf: [16 * 1024]u8 = undefined;
-        while (!self.peer_eof) {
+        while (!self.peer_eof and !self.rx_err) {
             const space = c.BIO_ctrl_get_write_guarantee(self.net_bio);
             if (space == 0) break;
             const cap = @min(raw_buf.len, space);
@@ -838,10 +842,43 @@ const TlsBioSession = if (build_options.enable_tls) struct {
                     _ = c.BIO_shutdown_wr(self.net_bio);
                     break;
                 },
-                .err => return null,
+                .err => {
+                    // Defer surfacing ECONNRESET/socket errors until any ciphertext already
+                    // buffered in net_bio has been decrypted by SSL_read (critical on BSD/macOS
+                    // when a peer closes with unread bytes after sending an early error response).
+                    self.rx_err = true;
+                    _ = c.BIO_shutdown_wr(self.net_bio);
+                    break;
+                },
             }
         }
         return moved;
+    }
+
+    fn tryFlushNetBioNonBlocking(self: *@This()) void {
+        while (self.tx_stash_off < self.tx_stash_len) {
+            switch (self.stream.sendNonBlocking(self.tx_stash[self.tx_stash_off..self.tx_stash_len])) {
+                .bytes => |sent| self.tx_stash_off += sent,
+                .would_block, .err => return,
+            }
+        }
+        self.tx_stash_off = 0;
+        self.tx_stash_len = 0;
+
+        while (c.BIO_ctrl_pending(self.net_bio) > 0) {
+            const n = c.BIO_read(self.net_bio, &self.tx_stash, self.tx_stash.len);
+            if (n <= 0) break;
+            self.tx_stash_off = 0;
+            self.tx_stash_len = @intCast(n);
+            while (self.tx_stash_off < self.tx_stash_len) {
+                switch (self.stream.sendNonBlocking(self.tx_stash[self.tx_stash_off..self.tx_stash_len])) {
+                    .bytes => |sent| self.tx_stash_off += sent,
+                    .would_block, .err => return,
+                }
+            }
+            self.tx_stash_off = 0;
+            self.tx_stash_len = 0;
+        }
     }
 
     fn flushNetBio(
@@ -850,6 +887,11 @@ const TlsBioSession = if (build_options.enable_tls) struct {
         write_timeout_ms: u32,
         total_deadline_ns: ?i96,
     ) bool {
+        if (self.tx_stash_off < self.tx_stash_len) {
+            if (!writePlainAll(io, self.stream, self.tx_stash[self.tx_stash_off..self.tx_stash_len], write_timeout_ms, total_deadline_ns)) return false;
+            self.tx_stash_off = 0;
+            self.tx_stash_len = 0;
+        }
         var out_buf: [16 * 1024]u8 = undefined;
         while (c.BIO_ctrl_pending(self.net_bio) > 0) {
             const n = c.BIO_read(self.net_bio, &out_buf, out_buf.len);
@@ -883,7 +925,7 @@ const TlsBioSession = if (build_options.enable_tls) struct {
                     per_read_dl = computeDeadlineFromTimeoutMs(io, read_timeout_ms);
                     continue;
                 }
-                if (self.peer_eof) return false;
+                if (self.peer_eof or self.rx_err) return false;
                 const step_dl = combineDeadlines(total_deadline_ns, per_read_dl);
                 if (!waitStreamReady(io, self.stream, true, false, step_dl)) return false;
                 const pulled_after = self.pullAvailableCiphertext() orelse return false;
@@ -898,6 +940,14 @@ const TlsBioSession = if (build_options.enable_tls) struct {
 
     fn shutdownBestEffort(self: *@This()) void {
         _ = c.SSL_shutdown(self.ssl);
+        while (self.tx_stash_off < self.tx_stash_len) {
+            switch (self.stream.sendNonBlocking(self.tx_stash[self.tx_stash_off..self.tx_stash_len])) {
+                .bytes => |sent| self.tx_stash_off += sent,
+                .would_block, .err => return,
+            }
+        }
+        self.tx_stash_off = 0;
+        self.tx_stash_len = 0;
         var out_buf: [4096]u8 = undefined;
         while (c.BIO_ctrl_pending(self.net_bio) > 0) {
             const n = c.BIO_read(self.net_bio, &out_buf, out_buf.len);
@@ -1054,13 +1104,14 @@ fn readTlsHttp1Request(
         const eff_dl = combineDeadlines(total_deadline_ns, per_op_dl);
         const rem = @min(read_buf.len - total, 16384);
         const n = c.SSL_read(tls_sess.ssl, read_buf.ptr + total, @intCast(rem));
-        if (!tls_sess.flushNetBio(io, read_timeout_ms, total_deadline_ns)) return .bad_request;
+        tls_sess.tryFlushNetBioNonBlocking();
         if (total_deadline_ns) |dl| {
             if (std.Io.Clock.awake.now(io).nanoseconds > dl) return .bad_request;
         }
         if (n <= 0) {
             const ssl_err = c.SSL_get_error(tls_sess.ssl, n);
             if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
+                if (!tls_sess.flushNetBio(io, read_timeout_ms, total_deadline_ns)) return .bad_request;
                 if (eff_dl) |dl| {
                     if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return .bad_request;
                 }
@@ -1069,7 +1120,7 @@ fn readTlsHttp1Request(
             if (ssl_err == c.SSL_ERROR_WANT_READ) {
                 const pulled = tls_sess.pullAvailableCiphertext() orelse return .bad_request;
                 if (pulled) continue;
-                if (tls_sess.peer_eof) break;
+                if (tls_sess.peer_eof or tls_sess.rx_err) break;
                 if (!waitStreamReady(io, tls_sess.stream, true, false, eff_dl)) return .bad_request;
                 _ = tls_sess.pullAvailableCiphertext() orelse return .bad_request;
                 continue;
@@ -1183,7 +1234,7 @@ fn writeTlsAll(
             if (ssl_err == c.SSL_ERROR_WANT_READ) {
                 const pulled = tls_sess.pullAvailableCiphertext() orelse return false;
                 if (pulled) continue;
-                if (tls_sess.peer_eof) return false;
+                if (tls_sess.peer_eof or tls_sess.rx_err) return false;
                 if (!waitStreamReady(io, tls_sess.stream, true, false, step_dl)) return false;
                 _ = tls_sess.pullAvailableCiphertext() orelse return false;
                 continue;
@@ -1689,7 +1740,7 @@ const TestBioClient = if (build_options.enable_tls) struct {
             if (ssl_err == c.SSL_ERROR_WANT_READ) {
                 const pulled = self.sess.pullAvailableCiphertext() orelse return false;
                 if (pulled) continue;
-                if (self.sess.peer_eof) return false;
+                if (self.sess.peer_eof or self.sess.rx_err) return false;
                 if (!waitStreamReady(self.io, self.sess.stream, true, false, dl)) return false;
                 _ = self.sess.pullAvailableCiphertext() orelse return false;
                 continue;
@@ -1708,15 +1759,18 @@ const TestBioClient = if (build_options.enable_tls) struct {
         while (true) {
             _ = self.sess.pullAvailableCiphertext() orelse return -1;
             const n = c.SSL_read(self.sess.ssl, buf.ptr, @intCast(buf.len));
-            if (!self.sess.flushNetBio(self.io, 3_000, dl)) return -1;
             if (n > 0) return n;
             const ssl_err = c.SSL_get_error(self.sess.ssl, n);
             if (ssl_err == c.SSL_ERROR_ZERO_RETURN) return 0;
-            if (ssl_err == c.SSL_ERROR_WANT_WRITE) continue;
+            if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
+                if (!self.sess.flushNetBio(self.io, 3_000, dl)) return -1;
+                continue;
+            }
             if (ssl_err == c.SSL_ERROR_WANT_READ) {
                 const pulled = self.sess.pullAvailableCiphertext() orelse return -1;
                 if (pulled) continue;
                 if (self.sess.peer_eof) return 0;
+                if (self.sess.rx_err) return -1;
                 if (!waitStreamReady(self.io, self.sess.stream, true, false, dl)) return -1;
                 _ = self.sess.pullAvailableCiphertext() orelse return -1;
                 continue;
@@ -1832,6 +1886,7 @@ test "serveHttp1Listener handles live TCP loopback with app_ctx, scratch, CSP, c
         .listener = &listener,
     }});
     defer srv_thread.join();
+    defer app.beginDrain();
 
     // Request 1: /healthz built-in
     {
@@ -2116,6 +2171,7 @@ test "serveTlsListener serves TLS 1.3 sandboxedHtml, rejects TLS 1.2 downgrade, 
         .listener = &listener,
     }});
     defer srv_thread.join();
+    defer app.beginDrain();
 
     // 1. TLS 1.3 request succeeds and returns sandboxedHtml headers.
     {
@@ -2350,6 +2406,7 @@ test "serveTlsListener decodes split-read Transfer-Encoding: chunked request bod
         }
     }.run, .{Args{ .io = io, .app = &app, .listener = &listener }});
     defer srv_thread.join();
+    defer app.beginDrain();
 
     const ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
     defer c.SSL_CTX_free(ctx);
@@ -2427,6 +2484,7 @@ test "serveHttp1Listener and serveTlsListener treat read_timeout_ms=0 as disable
             }
         }.run, .{SrvArgs{ .io = io, .app = &app, .listener = &listener }});
         defer srv.join();
+        defer app.beginDrain();
 
         // Request 1: read_timeout_ms = 0, total_read_timeout_ms = 0 over 135 ms
         {
@@ -2522,6 +2580,7 @@ test "serveHttp1Listener and serveTlsListener treat read_timeout_ms=0 as disable
             }
         }.run, .{TlsSrvArgs{ .io = io, .app = &app, .listener = &listener }});
         defer srv.join();
+        defer app.beginDrain();
 
         const ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
         defer c.SSL_CTX_free(ctx);
