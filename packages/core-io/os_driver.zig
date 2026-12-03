@@ -1,7 +1,21 @@
-//! os_driver: Cross-platform Zig 0.17 `std.Io.net` TCP & UDP socket driver
-//! wrapping `IpAddress.listen`, `connect`, `bind`, `fromInheritedFd`
-//! (`LISTEN_FDS` socket activation), `TCP_NODELAY`, batched UDP `sendMany`,
-//! and live kernel loopback tests. Zero heap allocation on the hot path.
+//! os_driver: Cross-platform Zig 0.17 TCP & UDP socket driver wrapping
+//! `IpAddress.listen` (POSIX) and Winsock2 (`ws2_32`, Windows) for TCP so
+//! listener and stream handles interoperate seamlessly with `core_io.poller`,
+//! `fromInheritedFd` (`LISTEN_FDS` socket activation), `TCP_NODELAY`, batched
+//! UDP `sendMany`, and live kernel loopback tests. Zero heap allocation on the
+//! hot path.
+//!
+//! Handle ownership on Windows:
+//! - `core_io.poller.wsaEnsureInitialized()` pins a base process-lifetime
+//!   `WSAStartup(2.2)` reference on first use so raw sockets returned by
+//!   `acceptPeerNonBlocking` / `acceptNonBlocking` and listeners adopted via
+//!   `fromInheritedFd` remain valid even after a `TcpListener` closes.
+//! - `TcpListener.bind` / `bindIp` and `TcpStream.connect` / `connectIp` /
+//!   `accept` / `acceptIfReady` each open a non-inheritable Winsock2 `SOCKET`
+//!   and acquire a paired `wsaAcquire()` reference (`owns_wsa = true`).
+//! - `close(io)` closes the socket via `closesocket` first and then releases
+//!   its `wsaRelease()` reference, so listeners and accepted streams can be
+//!   closed in any order and double-close is a safe no-op.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -10,10 +24,10 @@ const net = Io.net;
 const assert = std.debug.assert;
 const core_io = @import("root.zig");
 
+const is_windows = builtin.os.tag == .windows;
+
 fn setTcpNoDelay(fd: net.Socket.Handle) void {
-    if (builtin.os.tag == .windows) return;
-    const one: c_int = 1;
-    std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(one)) catch {};
+    core_io.poller.setTcpNoDelay(fd);
 }
 
 pub fn toIpAddress(addr: core_io.Address) net.IpAddress {
@@ -27,13 +41,71 @@ pub fn fromIpAddress(ip: net.IpAddress) core_io.Address {
     };
 }
 
+fn peerAddressFromIp(ip: net.IpAddress) core_io.Address {
+    return switch (ip) {
+        .ip4 => |v4| .{ .ip_v4 = v4.bytes, .port = v4.port },
+        .ip6 => |v6| blk: {
+            const is_loopback = std.mem.allEqual(u8, v6.bytes[0..15], 0) and v6.bytes[15] == 1;
+            if (is_loopback) break :blk .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = v6.port };
+            const is_v4_mapped = std.mem.allEqual(u8, v6.bytes[0..10], 0) and
+                v6.bytes[10] == 0xff and v6.bytes[11] == 0xff;
+            if (is_v4_mapped) break :blk .{
+                .ip_v4 = .{ v6.bytes[12], v6.bytes[13], v6.bytes[14], v6.bytes[15] },
+                .port = v6.port,
+            };
+            break :blk .{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = v6.port };
+        },
+    };
+}
+
 pub const TcpListener = struct {
     server: net.Server,
     bound_addr: core_io.Address,
     non_blocking: bool = false,
+    owns_wsa: bool = false,
+    winsock_backed: bool = false,
 
+    pub const BindOptions = core_io.poller.WindowsBindOptions;
+
+    /// Binds an IPv4 TCP listener. On Windows this opens a Winsock2 `SOCKET`
+    /// with `SO_EXCLUSIVEADDRUSE` by default so `handle()` works directly with
+    /// `core_io.poller`; on POSIX this delegates to `std.Io.net.IpAddress.listen`.
     pub fn bind(io: Io, addr: core_io.Address, backlog: u31) !TcpListener {
-        const ip = toIpAddress(addr);
+        return bindIp(io, toIpAddress(addr), backlog);
+    }
+
+    pub fn bindWithOptions(io: Io, addr: core_io.Address, backlog: u31, opts: BindOptions) !TcpListener {
+        return bindIpWithOptions(io, toIpAddress(addr), backlog, opts);
+    }
+
+    /// Binds an IPv4 or IPv6 TCP listener.
+    pub fn bindIp(io: Io, ip: net.IpAddress, backlog: u31) !TcpListener {
+        return bindIpWithOptions(io, ip, backlog, .{});
+    }
+
+    /// Binds an IPv4 or IPv6 TCP listener with explicit `BindOptions`. Set
+    /// `opts.exclusive_address_use = false` on Windows to bind with `SO_REUSEADDR`
+    /// when a service needs immediate fixed-port restart while prior accepted
+    /// connections are still open or draining in `TIME_WAIT`.
+    pub fn bindIpWithOptions(io: Io, ip: net.IpAddress, backlog: u31, opts: BindOptions) !TcpListener {
+        if (comptime is_windows) {
+            const bound = try core_io.poller.windowsBindTcpListenerWithOptions(ip, backlog, opts);
+            const Opts = @TypeOf(@as(net.Server, undefined).options);
+            const default_opts: Opts = if (Opts == void) {} else .{ .mode = .stream, .protocol = .tcp };
+            return .{
+                .server = .{
+                    .socket = .{
+                        .handle = bound.handle,
+                        .address = bound.bound_ip,
+                    },
+                    .options = default_opts,
+                },
+                .bound_addr = fromIpAddress(bound.bound_ip),
+                .non_blocking = true,
+                .owns_wsa = true,
+                .winsock_backed = true,
+            };
+        }
         const srv = try ip.listen(io, .{
             .kernel_backlog = backlog,
             .reuse_address = true,
@@ -42,13 +114,24 @@ pub const TcpListener = struct {
             .server = srv,
             .bound_addr = fromIpAddress(srv.socket.address),
             .non_blocking = false,
+            .owns_wsa = false,
         };
+    }
+
+    /// Returns the full bound IPv4 or IPv6 address (including assigned ephemeral port).
+    pub fn boundIp(self: *const TcpListener) net.IpAddress {
+        return self.server.socket.address;
     }
 
     /// Adopts an already-bound listening socket FD (e.g. systemd `LISTEN_FDS`).
     pub fn fromInheritedFd(fd: net.Socket.Handle, addr: core_io.Address) TcpListener {
+        var winsock_ok = false;
+        if (comptime is_windows) {
+            core_io.poller.wsaEnsureInitialized() catch {};
+            winsock_ok = core_io.poller.setNonBlocking(fd);
+        }
         const Opts = @TypeOf(@as(net.Server, undefined).options);
-        const default_opts: Opts = if (Opts == void) {} else .{};
+        const default_opts: Opts = if (Opts == void) {} else .{ .mode = .stream, .protocol = .tcp };
         return .{
             .server = .{
                 .socket = .{
@@ -58,7 +141,9 @@ pub const TcpListener = struct {
                 .options = default_opts,
             },
             .bound_addr = addr,
-            .non_blocking = false,
+            .non_blocking = winsock_ok,
+            .owns_wsa = false,
+            .winsock_backed = winsock_ok,
         };
     }
 
@@ -71,6 +156,14 @@ pub const TcpListener = struct {
     }
 
     pub fn setListenerBlocking(self: *TcpListener) bool {
+        if (comptime is_windows) {
+            // Owned Windows listeners stay permanently non-blocking so WSAPoll-backed
+            // accept calls remain cancellable.
+            if (self.winsock_backed) {
+                self.non_blocking = true;
+            }
+            return false;
+        }
         if (core_io.poller.setBlocking(self.handle())) {
             self.non_blocking = false;
             return true;
@@ -79,12 +172,30 @@ pub const TcpListener = struct {
     }
 
     pub fn accept(self: *TcpListener, io: Io) !TcpStream {
+        if (comptime is_windows) {
+            if (!self.winsock_backed) return error.AcceptFailed;
+            const accepted = try core_io.poller.windowsAcceptTcpBlocking(
+                self.handle(),
+                io,
+            );
+            return .{
+                .stream = .{
+                    .socket = .{
+                        .handle = accepted.handle,
+                        .address = accepted.peer_ip,
+                    },
+                },
+                .peer_addr = peerAddressFromIp(accepted.peer_ip),
+                .owns_wsa = true,
+            };
+        }
         const stream = try self.server.accept(io);
         setTcpNoDelay(stream.socket.handle);
         core_io.poller.setCloseOnExec(stream.socket.handle);
         return .{
             .stream = stream,
-            .peer_addr = fromIpAddress(stream.socket.address),
+            .peer_addr = peerAddressFromIp(stream.socket.address),
+            .owns_wsa = false,
         };
     }
 
@@ -97,6 +208,12 @@ pub const TcpListener = struct {
         };
         switch (core_io.poller.acceptBlockingClientNonBlocking(self.handle())) {
             .accepted => |peer| {
+                if (comptime is_windows) {
+                    core_io.poller.wsaAcquire() catch {
+                        core_io.poller.closeSocket(peer.handle);
+                        return error.AcceptFailed;
+                    };
+                }
                 const peer_addr = core_io.Address{
                     .ip_v4 = peer.ip_v4,
                     .port = peer.port,
@@ -105,10 +222,11 @@ pub const TcpListener = struct {
                     .stream = .{
                         .socket = .{
                             .handle = peer.handle,
-                            .address = toIpAddress(peer_addr),
+                            .address = peer.peer_ip,
                         },
                     },
                     .peer_addr = peer_addr,
+                    .owns_wsa = is_windows,
                 };
             },
             .would_block => return null,
@@ -121,6 +239,21 @@ pub const TcpListener = struct {
     }
 
     pub fn close(self: *TcpListener, io: Io) void {
+        if (comptime is_windows) {
+            if (self.winsock_backed) {
+                if (core_io.poller.isValid(self.server.socket.handle)) {
+                    core_io.poller.closeSocket(self.server.socket.handle);
+                    self.server.socket.handle = core_io.poller.invalid_socket;
+                }
+                if (self.owns_wsa) {
+                    self.owns_wsa = false;
+                    core_io.poller.wsaRelease();
+                }
+                return;
+            }
+            self.server.deinit(io);
+            return;
+        }
         self.server.deinit(io);
     }
 };
@@ -128,15 +261,34 @@ pub const TcpListener = struct {
 pub const TcpStream = struct {
     stream: net.Stream,
     peer_addr: core_io.Address,
+    owns_wsa: bool = false,
 
     pub fn connect(io: Io, addr: core_io.Address) !TcpStream {
-        const ip = toIpAddress(addr);
+        return connectIp(io, toIpAddress(addr));
+    }
+
+    /// Connects a TCP stream to an IPv4 or IPv6 endpoint.
+    pub fn connectIp(io: Io, ip: net.IpAddress) !TcpStream {
+        if (comptime is_windows) {
+            const connected = try core_io.poller.windowsConnectTcp(io, ip);
+            return .{
+                .stream = .{
+                    .socket = .{
+                        .handle = connected.handle,
+                        .address = connected.local_ip,
+                    },
+                },
+                .peer_addr = peerAddressFromIp(ip),
+                .owns_wsa = true,
+            };
+        }
         const stream = try ip.connect(io, .{ .mode = .stream });
         setTcpNoDelay(stream.socket.handle);
         core_io.poller.setCloseOnExec(stream.socket.handle);
         return .{
             .stream = stream,
-            .peer_addr = addr,
+            .peer_addr = peerAddressFromIp(ip),
+            .owns_wsa = false,
         };
     }
 
@@ -144,7 +296,7 @@ pub const TcpStream = struct {
     /// to defeat slowloris and idle stalls.
     pub fn setTimeouts(self: *const TcpStream, recv_ms: u32, send_ms: u32) void {
         const fd = self.stream.socket.handle;
-        if (comptime builtin.os.tag == .windows) {
+        if (comptime is_windows) {
             core_io.poller.setWindowsTimeouts(fd, recv_ms, send_ms);
             return;
         }
@@ -172,9 +324,8 @@ pub const TcpStream = struct {
     /// `error.WouldBlock` on `EAGAIN`/`SO_RCVTIMEO` expiry without panicking in Debug builds.
     pub fn read(self: *const TcpStream, io: Io, buf: []u8) !usize {
         if (buf.len == 0) return 0;
-        if (comptime builtin.os.tag == .windows) {
-            var iov = [_][]u8{buf};
-            return self.stream.read(io, &iov);
+        if (comptime is_windows) {
+            return core_io.poller.windowsRecvBlocking(self.stream.socket.handle, io, buf);
         } else {
             const fd = self.stream.socket.handle;
             while (true) {
@@ -196,11 +347,8 @@ pub const TcpStream = struct {
     /// `error.WouldBlock` on `EAGAIN`/`SO_SNDTIMEO` expiry without panicking in Debug builds.
     pub fn writeAll(self: *const TcpStream, io: Io, data: []const u8) !void {
         if (data.len == 0) return;
-        if (comptime builtin.os.tag == .windows) {
-            var write_buf: [512]u8 = undefined;
-            var w = self.stream.writer(io, &write_buf);
-            try w.interface.writeAll(data);
-            try w.interface.flush();
+        if (comptime is_windows) {
+            return core_io.poller.windowsSendAllBlocking(self.stream.socket.handle, io, data);
         } else {
             const fd = self.stream.socket.handle;
             const send_flags: u32 = if (@hasDecl(std.posix.MSG, "NOSIGNAL")) std.posix.MSG.NOSIGNAL else 0;
@@ -224,6 +372,17 @@ pub const TcpStream = struct {
     }
 
     pub fn close(self: *TcpStream, io: Io) void {
+        if (comptime is_windows) {
+            if (core_io.poller.isValid(self.stream.socket.handle)) {
+                core_io.poller.closeSocket(self.stream.socket.handle);
+                self.stream.socket.handle = core_io.poller.invalid_socket;
+            }
+            if (self.owns_wsa) {
+                self.owns_wsa = false;
+                core_io.poller.wsaRelease();
+            }
+            return;
+        }
         self.stream.close(io);
     }
 };
@@ -276,8 +435,135 @@ pub const UdpSocket = struct {
     }
 };
 
+fn readExactWithTimeout(stream: *const TcpStream, io: Io, out: []u8) !void {
+    stream.setTimeouts(2000, 2000);
+    var total: usize = 0;
+    while (total < out.len) {
+        const n = try stream.read(io, out[total..]);
+        if (n == 0) return error.UnexpectedEof;
+        total += n;
+    }
+}
+
+fn runPollerLoopbackExchange(io: Io, bind_ip: net.IpAddress, req_msg: []const u8, resp_msg: []const u8) anyerror!void {
+    var listener = try TcpListener.bindIp(io, bind_ip, 8);
+    var listener_open = true;
+    defer if (listener_open) listener.close(io);
+
+    const bound_ip = listener.boundIp();
+    const bound_port: u16 = switch (bound_ip) {
+        .ip4 => |v4| v4.port,
+        .ip6 => |v6| v6.port,
+    };
+    try std.testing.expect(bound_port > 0);
+    if (bound_ip == .ip6) {
+        // IPv6-only listeners report 0.0.0.0 in legacy IPv4 bound_addr so callers do not dial 127.0.0.1.
+        try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, listener.bound_addr.ip_v4);
+    }
+
+    // On Windows, SO_EXCLUSIVEADDRUSE rejects a second listener bound to the same IP:port.
+    if (comptime is_windows) {
+        if (TcpListener.bindIp(io, bound_ip, 8)) |dup| {
+            var dup_listener = dup;
+            dup_listener.close(io);
+            return error.ExpectedExclusiveBindFailure;
+        } else |err| {
+            try std.testing.expect(err == error.AddressInUse or err == error.AccessDenied);
+        }
+    }
+
+    try std.testing.expect(listener.setListenerNonBlocking());
+
+    var p = core_io.poller.Poller(4){};
+    try std.testing.expect(p.add(listener.handle(), 1, true, false));
+    try std.testing.expectEqual(@as(usize, 0), p.wait(0));
+
+    var client = try TcpStream.connectIp(io, bound_ip);
+    var client_open = true;
+    defer if (client_open) client.close(io);
+
+    p.clear();
+    try std.testing.expect(p.add(listener.handle(), 1, true, false));
+    try std.testing.expect(p.wait(1000) >= 1);
+    const ev_accept = p.entry(0);
+    try std.testing.expect(ev_accept.readable);
+    try std.testing.expect(!ev_accept.err);
+
+    const accepted = switch (core_io.poller.acceptPeerNonBlocking(listener.handle())) {
+        .accepted => |peer| peer,
+        else => return error.ExpectedAcceptedPeer,
+    };
+    const srv_sock = accepted.handle;
+    var srv_open = true;
+    defer if (srv_open) core_io.poller.closeSocket(srv_sock);
+
+    // Close the listener while the raw accepted socket is still active to verify
+    // that closing the listener does not tear down active poller connections.
+    listener.close(io);
+    listener_open = false;
+
+    try client.writeAll(io, req_msg);
+
+    var rx_buf: [64]u8 = undefined;
+    var rx_len: usize = 0;
+    for (0..16) |_| {
+        p.clear();
+        try std.testing.expect(p.add(srv_sock, 2, true, false));
+        try std.testing.expect(p.wait(1000) >= 1);
+        switch (core_io.poller.recvNonBlocking(srv_sock, rx_buf[rx_len..])) {
+            .bytes => |n| {
+                rx_len += n;
+                if (rx_len >= req_msg.len) break;
+            },
+            .would_block => continue,
+            else => return error.UnexpectedRecvOutcome,
+        }
+    }
+    try std.testing.expectEqualStrings(req_msg, rx_buf[0..rx_len]);
+
+    var tx_off: usize = 0;
+    for (0..16) |_| {
+        p.clear();
+        try std.testing.expect(p.add(srv_sock, 3, false, true));
+        try std.testing.expect(p.wait(1000) >= 1);
+        switch (core_io.poller.sendNonBlocking(srv_sock, resp_msg[tx_off..])) {
+            .bytes => |n| {
+                tx_off += n;
+                if (tx_off >= resp_msg.len) break;
+            },
+            .would_block => continue,
+            else => return error.UnexpectedSendOutcome,
+        }
+    }
+    try std.testing.expectEqual(resp_msg.len, tx_off);
+
+    var cli_rx: [64]u8 = undefined;
+    try readExactWithTimeout(&client, io, cli_rx[0..resp_msg.len]);
+    try std.testing.expectEqualStrings(resp_msg, cli_rx[0..resp_msg.len]);
+
+    // Close accepted socket and client, then open a fresh listener afterward.
+    core_io.poller.closeSocket(srv_sock);
+    srv_open = false;
+    client.close(io);
+    client_open = false;
+
+    var rebound = try TcpListener.bindIp(io, bind_ip, 8);
+    defer rebound.close(io);
+    try std.testing.expect(rebound.setListenerNonBlocking());
+    var client2 = try TcpStream.connectIp(io, rebound.boundIp());
+    defer client2.close(io);
+
+    p.clear();
+    try std.testing.expect(p.add(rebound.handle(), 4, true, false));
+    try std.testing.expect(p.wait(1000) >= 1);
+    const accepted2 = switch (core_io.poller.acceptPeerNonBlocking(rebound.handle())) {
+        .accepted => |peer| peer,
+        else => return error.ExpectedAcceptedPeerAfterRebind,
+    };
+    core_io.poller.closeSocket(accepted2.handle);
+}
+
 test "os_driver live TCP loopback accept, connect, echo, and read timeout without Debug panic" {
-    if (builtin.os.tag == .windows) return;
     const io = std.testing.io;
 
     var listener = try TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
@@ -294,18 +580,129 @@ test "os_driver live TCP loopback accept, connect, echo, and read timeout withou
     var server = try listener.accept(io);
     defer server.close(io);
 
-    try client.writeAll(io, "ping-sluice-tcp");
+    const ping = "ping-sluice-tcp";
+    try client.writeAll(io, ping);
     var rx: [64]u8 = undefined;
-    const n = try server.read(io, &rx);
-    try std.testing.expectEqualStrings("ping-sluice-tcp", rx[0..n]);
+    try readExactWithTimeout(&server, io, rx[0..ping.len]);
+    try std.testing.expectEqualStrings(ping, rx[0..ping.len]);
 
-    try server.writeAll(io, "pong-sluice-tcp");
-    const m = try client.read(io, &rx);
-    try std.testing.expectEqualStrings("pong-sluice-tcp", rx[0..m]);
+    const pong = "pong-sluice-tcp";
+    try server.writeAll(io, pong);
+    try readExactWithTimeout(&client, io, rx[0..pong.len]);
+    try std.testing.expectEqualStrings(pong, rx[0..pong.len]);
 
     // Idle peer timeout returns error.WouldBlock instead of panicking in Debug builds.
     server.setTimeouts(20, 20);
     try std.testing.expectError(error.WouldBlock, server.read(io, &rx));
+}
+
+test "os_driver IPv4 and IPv6 loopback poller exchange, exclusive bind, and re-bind after close" {
+    const io = std.testing.io;
+
+    try runPollerLoopbackExchange(
+        io,
+        .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } },
+        "hello-sluice-v4",
+        "reply-sluice-v4",
+    );
+
+    runPollerLoopbackExchange(
+        io,
+        .{ .ip6 = net.Ip6Address.loopback(0) },
+        "hello-sluice-v6",
+        "reply-sluice-v6",
+    ) catch |err| switch (err) {
+        // Environments without an IPv6 loopback interface skip the IPv6 leg cleanly.
+        error.AddressNotAvailable, error.NetworkUnreachable, error.AddressFamilyUnsupported => {},
+        else => return err,
+    };
+}
+
+test "os_driver listener rebinds the same saved port after close and supports drain-restart opt-out" {
+    const io = std.testing.io;
+
+    // 1. Default bindIp uses exclusive binding and rebinds the same port after client-initiated close.
+    var first = try TcpListener.bindIp(io, .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, 8);
+    var first_open = true;
+    defer if (first_open) first.close(io);
+    const saved_ip = first.boundIp();
+    try std.testing.expect(saved_ip.ip4.port > 0);
+
+    var client1 = try TcpStream.connectIp(io, saved_ip);
+    var client1_open = true;
+    defer if (client1_open) client1.close(io);
+    var server1 = try first.accept(io);
+    var server1_open = true;
+    defer if (server1_open) server1.close(io);
+
+    try client1.writeAll(io, "rebind-check");
+    var rx: [32]u8 = undefined;
+    try readExactWithTimeout(&server1, io, rx[0.."rebind-check".len]);
+    try std.testing.expectEqualStrings("rebind-check", rx[0.."rebind-check".len]);
+
+    // Client initiates active close so TIME_WAIT is held by the client's ephemeral port.
+    client1.close(io);
+    client1_open = false;
+    server1.setTimeouts(1000, 1000);
+    try std.testing.expectEqual(@as(usize, 0), try server1.read(io, &rx));
+    server1.close(io);
+    server1_open = false;
+    first.close(io);
+    first_open = false;
+
+    var second = try TcpListener.bindIp(io, saved_ip, 8);
+    defer second.close(io);
+    try std.testing.expectEqual(saved_ip.ip4.port, second.boundIp().ip4.port);
+
+    // 2. With exclusive_address_use = false, fixed-port restart succeeds while an accepted
+    // connection from the closed listener is still open AND after the server closes it into TIME_WAIT.
+    var drain_first = try TcpListener.bindIpWithOptions(
+        io,
+        .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } },
+        8,
+        .{ .exclusive_address_use = false },
+    );
+    var drain_first_open = true;
+    defer if (drain_first_open) drain_first.close(io);
+    const drain_ip = drain_first.boundIp();
+
+    var drain_cli = try TcpStream.connectIp(io, drain_ip);
+    var drain_cli_open = true;
+    defer if (drain_cli_open) drain_cli.close(io);
+    var drain_srv = try drain_first.accept(io);
+    var drain_srv_open = true;
+    defer if (drain_srv_open) drain_srv.close(io);
+
+    // Close the first listener while drain_srv is still actively open.
+    drain_first.close(io);
+    drain_first_open = false;
+
+    var drain_second = try TcpListener.bindIpWithOptions(
+        io,
+        drain_ip,
+        8,
+        .{ .exclusive_address_use = false },
+    );
+    var drain_second_open = true;
+    defer if (drain_second_open) drain_second.close(io);
+    try std.testing.expectEqual(drain_ip.ip4.port, drain_second.boundIp().ip4.port);
+    drain_second.close(io);
+    drain_second_open = false;
+
+    // Now have the server initiate active close (entering TIME_WAIT on drain_ip) and rebind again.
+    drain_srv.close(io);
+    drain_srv_open = false;
+    drain_cli.close(io);
+    drain_cli_open = false;
+
+    var drain_third = try TcpListener.bindIpWithOptions(
+        io,
+        drain_ip,
+        8,
+        .{ .exclusive_address_use = false },
+    );
+    defer drain_third.close(io);
+    try std.testing.expectEqual(drain_ip.ip4.port, drain_third.boundIp().ip4.port);
 }
 
 test "os_driver live UDP loopback batched sendBatch and receiveOne" {
@@ -332,8 +729,7 @@ test "os_driver live UDP loopback batched sendBatch and receiveOne" {
     try std.testing.expectEqualStrings("quic-pkt-2", rx2[0..p2.len]);
 }
 
-test "acceptIfReady captures client peer_addr and ephemeral port" {
-    if (builtin.os.tag == .windows) return;
+test "acceptIfReady captures client peer_addr, full socket address, and ephemeral port" {
     const io = std.testing.io;
     var listener = try TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
     defer listener.close(io);
@@ -342,6 +738,9 @@ test "acceptIfReady captures client peer_addr and ephemeral port" {
 
     var client = try TcpStream.connect(io, listener.bound_addr);
     defer client.close(io);
+    try std.testing.expect(client.stream.socket.address == .ip4);
+    try std.testing.expect(client.stream.socket.address.ip4.port != 0);
+    try std.testing.expect(client.stream.socket.address.ip4.port != listener.bound_addr.port);
 
     var accepted: ?TcpStream = null;
     var tries: u32 = 0;
@@ -356,4 +755,6 @@ test "acceptIfReady captures client peer_addr and ephemeral port" {
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, srv_stream.peer_addr.ip_v4);
     try std.testing.expect(srv_stream.peer_addr.port != 0);
     try std.testing.expect(srv_stream.peer_addr.port != listener.bound_addr.port);
+    try std.testing.expect(srv_stream.stream.socket.address == .ip4);
+    try std.testing.expectEqual(srv_stream.peer_addr.port, srv_stream.stream.socket.address.ip4.port);
 }
