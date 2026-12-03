@@ -203,6 +203,11 @@ fn takeRequestedRotation() ?u64 {
     return if (global_provisioned) |state| state.rotations_requested else 0;
 }
 
+/// Buffers for a verified client's CN and first URI SAN. A longer name does
+/// not change the revocation check, which uses the full serial and issuer.
+const peer_cn_bytes_max = 128;
+const peer_san_bytes_max = 256;
+
 /// Reports whether `peer` is in the revocation list. Admin handlers change the
 /// list while holding `global_state_lock`, so call this without holding it.
 fn isRevokedPeer(peer: *const tls.PeerCert) bool {
@@ -684,19 +689,22 @@ fn h3AppDispatch(
     if (global_draining.load(.acquire)) app.beginDrain();
     var synth_req: [512]u8 = undefined;
     var cors: http_middleware.CorsDecision = .{ .allowed = true };
-    var cn: [128]u8 = undefined;
-    var san: [256]u8 = undefined;
+    var cn: [peer_cn_bytes_max]u8 = undefined;
+    var san: [peer_san_bytes_max]u8 = undefined;
     var reply_scratch: [8192]u8 = undefined;
     var decision: admin_policy.Decision = .forbidden;
     const res: http_server.Response = dispatch: {
         observation.method = http_wire.Method.parse(request.method);
         // Each new request rechecks the verified peer, before CORS,
-        // authorization, rate limiting or any handler runs for it.
-        var cert: ?tls.PeerCert = null;
+        // authorization, rate limiting or any handler runs for it. As on TCP,
+        // a name too long for the buffers keeps the request served but out
+        // of the handler's view.
+        var peer: ?http_server.tls_filter.VerifiedPeer = null;
         if (policy.require_client_cert) {
-            cert = http_server.tls_filter.extractPeerCertFromSsl(@ptrCast(@alignCast(request.ssl)), &cn, &san) orelse
-                break :dispatch .{ .status = 403, .body = if (std.mem.eql(u8, request.method, "HEAD")) .empty else .{ .slice = "client certificate unavailable" } };
-            if (isRevokedPeer(&cert.?)) break :dispatch .{ .status = 403, .body = if (std.mem.eql(u8, request.method, "HEAD")) .empty else .{ .slice = "client certificate revoked" } };
+            const is_head = std.mem.eql(u8, request.method, "HEAD");
+            peer = http_server.tls_filter.extractVerifiedPeerFromSsl(@ptrCast(@alignCast(request.ssl)), &cn, &san) orelse
+                break :dispatch .{ .status = 403, .body = if (is_head) .empty else .{ .slice = "client certificate unavailable" } };
+            if (isRevokedPeer(&peer.?.cert)) break :dispatch .{ .status = 403, .body = if (is_head) .empty else .{ .slice = "client certificate revoked" } };
         }
         const operation = admin_policy.resolve(request.path, .application);
         decision = admin_policy.authorize(operation, policy.token, request.authorization);
@@ -718,7 +726,7 @@ fn h3AppDispatch(
         if (request.early_data and !method.isIdempotent()) break :dispatch .{ .status = 425 };
         if (!http_middleware.checkCsrf(method, request.fetch_site)) break :dispatch .{ .status = 403 };
         observation.enterApplication(method, http_server.route_preview.pathWithoutQuery(request.path));
-        break :dispatch app.dispatchRawWithContext(req_line, if (cert) |*peer| peer else null, 0, &observation, &reply_scratch);
+        break :dispatch app.dispatchRawWithContext(req_line, if (peer) |*verified| verified.forApplication() else null, 0, &observation, &reply_scratch);
     };
     observation.status = res.status;
     policy.pending = observation;
@@ -2038,12 +2046,14 @@ fn dispatchPumpRequest(
     _ = global_requests_total.fetchAdd(1, .acq_rel);
 
     // Read the verified peer once; the same certificate is used for routing.
-    var peer_cn_buf: [128]u8 = undefined;
-    var peer_san_buf: [256]u8 = undefined;
-    const maybe_peer_cert = pump.extractPeerCert(ev.conn_id, &peer_cn_buf, &peer_san_buf);
-    const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
-    const missing_peer = require_client_cert and peer_cert_ptr == null;
-    const revoked_peer = if (peer_cert_ptr) |peer| isRevokedPeer(peer) else false;
+    // Its full serial and issuer decide revocation even when a name is too
+    // long for the buffers, but such a certificate is not passed to handlers.
+    var peer_cn_buf: [peer_cn_bytes_max]u8 = undefined;
+    var peer_san_buf: [peer_san_bytes_max]u8 = undefined;
+    const maybe_peer = pump.extractVerifiedPeer(ev.conn_id, &peer_cn_buf, &peer_san_buf);
+    const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer) |*peer| peer.forApplication() else null;
+    const missing_peer = require_client_cert and maybe_peer == null;
+    const revoked_peer = if (maybe_peer) |*peer| isRevokedPeer(&peer.cert) else false;
     if (missing_peer or revoked_peer) {
         // Recover tracing where possible without letting route resolution,
         // operator authorization, or any handler run for this client.

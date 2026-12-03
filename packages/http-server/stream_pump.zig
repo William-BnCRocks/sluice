@@ -1260,6 +1260,17 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return slot.filter.extractPeerCert(cn_buf, san_buf);
         }
 
+        /// Extracts the verified client certificate for `conn_id`, keeping its
+        /// identity when a name does not fit `cn_buf` or `san_buf`. Null when
+        /// `ByteFilter.ConnState` has no TLS peer verification.
+        pub fn extractVerifiedPeer(self: *const Self, conn_id: ConnId, cn_buf: []u8, san_buf: []u8) ?http_server.tls_filter.VerifiedPeer {
+            if (comptime !@hasDecl(ByteFilter.ConnState, "extractVerifiedPeer")) return null;
+            const idx = self.findSlotIndex(conn_id) orelse return null;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done) return null;
+            return slot.filter.extractVerifiedPeer(cn_buf, san_buf);
+        }
+
         /// Kernel peer before any PROXY header rewrites.
         pub fn transportIsLoopback(self: *const Self, conn_id: ConnId) bool {
             const idx = self.findSlotIndex(conn_id) orelse return false;
