@@ -1940,17 +1940,21 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.drainFilterIntoTx(slot);
         }
 
+        /// Sends one event to every SSE connection and returns how many received it.
+        /// Returns the formatting error (e.g. NoSpaceLeft) instead of silently sending nothing.
         pub fn broadcastSse(
             self: *Self,
             id: ?[]const u8,
             event_name: ?[]const u8,
             data: []const u8,
             retry_ms: ?u32,
-        ) u32 {
+        ) !u32 {
             var sent: u32 = 0;
             for (&self.slots) |*slot| {
                 if (!slot.active or slot.mode != .sse) continue;
-                self.sendSseEvent(slot.conn_id, id, event_name, data, retry_ms) catch continue;
+                // Formatting depends only on the event, so an oversized or invalid event fails on
+                // the first SSE slot before any connection receives a partial broadcast.
+                try self.sendSseEvent(slot.conn_id, id, event_name, data, retry_ms);
                 sent += 1;
             }
             return sent;

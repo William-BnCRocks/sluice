@@ -1593,3 +1593,31 @@ test "WebSocket sendWsFrameFin rejects frames after Close and marks outbound Clo
     try std.testing.expectEqual(realtime.WsOpcode.close, parsed_c2_close.opcode);
     try std.testing.expectEqual(c2_tx_n, parsed_c2_close.header_len + @as(usize, @intCast(parsed_c2_close.payload_len)));
 }
+
+test "broadcastSse propagates formatting errors instead of reporting zero recipients" {
+    var pump = try HttpPump(2, 8).init(std.testing.io, .{ .idle_timeout_ns = 10_000_000_000 });
+    defer pump.deinit();
+
+    const conn = try pump.openConn(0);
+    _ = try pump.feedRaw(conn, "GET /events HTTP/1.1\r\nHost: local\r\n\r\n", 1);
+    var saw_request = false;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .http_request and ev.http_request.conn_id == conn) {
+            try pump.beginSse(conn);
+            saw_request = true;
+        }
+    }
+    try std.testing.expect(saw_request);
+    var out: [4096]u8 = undefined;
+    const head_len = pump.drainRaw(conn, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out[0..head_len], "text/event-stream") != null);
+
+    try std.testing.expectEqual(@as(u32, 1), try pump.broadcastSse("1", "tick", "ok", null));
+    const ok_len = pump.drainRaw(conn, &out);
+    try std.testing.expectEqualStrings("id: 1\nevent: tick\ndata: ok\n\n", out[0..ok_len]);
+
+    // Each lone CR becomes its own `data: \n` line, so 1024 bytes expand past the 4096-byte event buffer.
+    const crs: [1024]u8 = @splat('\r');
+    try std.testing.expectError(error.NoSpaceLeft, pump.broadcastSse(null, null, &crs, null));
+    try std.testing.expectEqual(@as(usize, 0), pump.drainRaw(conn, &out));
+}
