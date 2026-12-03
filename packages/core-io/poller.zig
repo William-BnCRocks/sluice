@@ -742,20 +742,31 @@ fn isPosixErrnoNamed(comptime EType: type, err: EType, comptime name: []const u8
     return false;
 }
 
-/// Classifies a POSIX `accept` `errno` value:
-/// - Returns `null` for empty-queue or per-connection transient conditions
-///   (`EAGAIN`/`EWOULDBLOCK`, `EINTR`, `ECONNABORTED`, `EPROTO`, `EPERM`,
-///   `ETIMEDOUT`, and Linux already-pending per-connection network errors
-///   `ENETDOWN`, `ENOPROTOOPT`, `EHOSTDOWN`, `ENONET`, `EHOSTUNREACH`,
-///   `ENETUNREACH`) that map to `.would_block`.
-/// - Returns `.resource_exhausted` for temporary descriptor or kernel buffer
-///   pressure (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, `ENOSR`) where the
-///   listener stays open and usable after a brief pause.
-/// - Returns `.listener_invalid` for broken or non-listening descriptors
-///   (`EBADF`, `EINVAL`, `ENOTSOCK`, `EOPNOTSUPP`, `EFAULT`, etc.) that
-///   require reopening the listener.
-pub fn classifyPosixAcceptError(err: anytype) ?AcceptError {
+fn isPosixStreamSocket(sock: SocketHandle) bool {
+    if (comptime is_windows) return false;
+    if (!isValid(sock)) return false;
+    var sock_type: c_int = 0;
+    var opt_len: std.posix.socklen_t = @sizeOf(c_int);
+    const rc = std.posix.system.getsockopt(
+        sock,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.TYPE,
+        @ptrCast(&sock_type),
+        &opt_len,
+    );
+    if (std.posix.errno(rc) != .SUCCESS or opt_len != @sizeOf(c_int)) return false;
+    return sock_type == std.posix.SOCK.STREAM;
+}
+
+/// Classifies a POSIX `accept` `errno` value with explicit knowledge of whether
+/// the listening descriptor is a valid `SOCK_STREAM` socket on Linux (where
+/// `accept(2)` can surface an already-pending `EOPNOTSUPP` from a queued TCP
+/// connection while the listener itself remains valid).
+pub fn classifyPosixAcceptErrorWithSocketType(err: anytype, is_linux_stream_listener: bool) ?AcceptError {
     const EType = @TypeOf(err);
+    if (isPosixErrnoNamed(EType, err, "OPNOTSUPP")) {
+        return if (is_linux_stream_listener) null else .listener_invalid;
+    }
     if (isPosixErrnoNamed(EType, err, "SUCCESS") or
         isPosixErrnoNamed(EType, err, "AGAIN") or
         isPosixErrnoNamed(EType, err, "WOULDBLOCK") or
@@ -782,6 +793,26 @@ pub fn classifyPosixAcceptError(err: anytype) ?AcceptError {
         return .resource_exhausted;
     }
     return .listener_invalid;
+}
+
+/// Classifies a POSIX `accept` `errno` value without inspecting a live socket
+/// descriptor (treating `EOPNOTSUPP` as `.listener_invalid`; use
+/// `classifyPosixAcceptErrorForSocket` or `classifyPosixAcceptErrorWithSocketType`
+/// when `SO_TYPE` is available).
+pub fn classifyPosixAcceptError(err: anytype) ?AcceptError {
+    return classifyPosixAcceptErrorWithSocketType(err, false);
+}
+
+/// Classifies a POSIX `accept` `errno` for `listen_sock`, querying `SO_TYPE`
+/// on Linux when `EOPNOTSUPP` occurs so a pending per-connection error on a
+/// `SOCK_STREAM` listener maps to `null` (`.would_block`) while a non-stream
+/// descriptor (such as `SOCK_DGRAM`) maps to `.listener_invalid`.
+pub fn classifyPosixAcceptErrorForSocket(listen_sock: SocketHandle, err: anytype) ?AcceptError {
+    const EType = @TypeOf(err);
+    const is_linux_stream = (comptime builtin.os.tag == .linux) and
+        isPosixErrnoNamed(EType, err, "OPNOTSUPP") and
+        isPosixStreamSocket(listen_sock);
+    return classifyPosixAcceptErrorWithSocketType(err, is_linux_stream);
 }
 
 /// Classifies a Windows Winsock2 `WSAGetLastError()` code from `accept`:
@@ -981,7 +1012,7 @@ pub fn acceptPeerNonBlocking(listen_sock: SocketHandle) AcceptPeerOutcome {
                 .peer_ip = peer_ip,
             } };
         }
-        const kind = classifyPosixAcceptError(err) orelse return .would_block;
+        const kind = classifyPosixAcceptErrorForSocket(listen_sock, err) orelse return .would_block;
         return .{ .err = kind };
     }
 }
@@ -1081,7 +1112,7 @@ pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutc
                 .peer_ip = peer_ip,
             } };
         }
-        const kind = classifyPosixAcceptError(err) orelse return .would_block;
+        const kind = classifyPosixAcceptErrorForSocket(listen_sock, err) orelse return .would_block;
         return .{ .err = kind };
     }
 }
@@ -1459,11 +1490,16 @@ test "classifyPosixAcceptError and classifyWindowsAcceptError distinguish transi
         try std.testing.expectEqual(@as(?AcceptError, .resource_exhausted), out.errorKind());
     }
 
+    try std.testing.expect(classifyPosixAcceptErrorWithSocketType(SyntheticPosixErrno.OPNOTSUPP, true) == null);
+    try std.testing.expectEqual(
+        @as(?AcceptError, .listener_invalid),
+        classifyPosixAcceptErrorWithSocketType(SyntheticPosixErrno.OPNOTSUPP, false),
+    );
+
     const fatal_posix = [_]SyntheticPosixErrno{
         .BADF,
         .INVAL,
         .NOTSOCK,
-        .OPNOTSUPP,
         .FAULT,
         .ACCES,
     };
@@ -1562,6 +1598,15 @@ test "acceptNonBlocking reports listener_invalid on invalid or non-listening soc
             const nl_out = acceptNonBlocking(non_listening_fd);
             try std.testing.expect(nl_out.isFatalListenerError());
             try std.testing.expectEqual(@as(?AcceptError, .listener_invalid), nl_out.errorKind());
+        }
+        // Non-stream UDP socket returns EOPNOTSUPP with SO_TYPE != SOCK_STREAM -> .listener_invalid.
+        const udp_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
+        if (std.posix.errno(udp_rc) == .SUCCESS) {
+            const udp_fd: SocketHandle = @intCast(udp_rc);
+            defer closeSocket(udp_fd);
+            const udp_out = acceptNonBlocking(udp_fd);
+            try std.testing.expect(udp_out.isFatalListenerError());
+            try std.testing.expectEqual(@as(?AcceptError, .listener_invalid), udp_out.errorKind());
         }
     }
 }
