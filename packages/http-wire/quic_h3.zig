@@ -1571,6 +1571,7 @@ test "an HTTP/3 listener waiting for an Initial skips per-datagram receive error
                     @memcpy(op.data_buffer[0..datagram.len], &datagram);
                     op.message_buffer[0].from = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 40000 } };
                     op.message_buffer[0].data = op.data_buffer[0..datagram.len];
+                    op.message_buffer[0].flags = .{ .eor = false, .trunc = false, .ctrunc = false, .oob = false, .errqueue = false };
                     return .{ .net_receive = .{ null, 1 } };
                 },
                 else => return error.Canceled,
