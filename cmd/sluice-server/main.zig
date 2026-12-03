@@ -1951,6 +1951,29 @@ fn dispatchPumpRequest(
     var peer_san_buf: [256]u8 = undefined;
     const maybe_peer_cert = pump.extractPeerCert(ev.conn_id, &peer_cn_buf, &peer_san_buf);
     const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
+    const missing_peer = require_client_cert and peer_cert_ptr == null;
+    const revoked_peer = if (peer_cert_ptr) |peer| isRevokedPeer(peer) else false;
+    if (missing_peer or revoked_peer) {
+        // Recover tracing where possible without letting route resolution,
+        // operator authorization, or any handler run for this client.
+        const rejected_head = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
+        if (http_wire.parseHttp1Head(rejected_head)) |parsed| {
+            observation.method = parsed.method;
+            var saw_traceparent = false;
+            for (parsed.headers[0..parsed.header_count]) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, "traceparent")) {
+                    observation.admission.parent = if (saw_traceparent) null else telemetry.TraceContext.parseTraceparent(header.value);
+                    saw_traceparent = true;
+                }
+            }
+        } else |_| {}
+        const resp = http_server.Response{
+            .status = 403,
+            .body = .{ .slice = if (missing_peer) "client certificate unavailable" else "client certificate revoked" },
+        };
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
 
     const head_check = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
     const parsed_head = http_wire.parseHttp1Head(head_check) catch {
@@ -1976,21 +1999,6 @@ fn dispatchPumpRequest(
             authorization_count += 1;
             authorization = if (authorization_count == 1) header.value else null;
             if (operation == .upstream and admin_policy.authorize(.admin, admin_token, header.value) == .allow) proxy_operator_credential = true;
-        }
-    }
-    // Check on every request, including connections opened before revocation.
-    // Parse first so a denial retains its method and trace context, but deny
-    // before CORS, authorization, proxying, or any handler runs.
-    if (require_client_cert and peer_cert_ptr == null) {
-        const resp = http_server.Response{ .status = 403, .body = .{ .slice = "client certificate unavailable" } };
-        observation.respond(pump, ev, &resp) catch {};
-        return;
-    }
-    if (peer_cert_ptr) |peer| {
-        if (isRevokedPeer(peer)) {
-            const resp = http_server.Response{ .status = 403, .body = .{ .slice = "client certificate revoked" } };
-            observation.respond(pump, ev, &resp) catch {};
-            return;
         }
     }
     const auth_decision: admin_policy.Decision = if (proxy_operator_credential) .forbidden else admin_policy.authorize(operation, admin_token, authorization);
