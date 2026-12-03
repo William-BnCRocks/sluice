@@ -1,10 +1,14 @@
 //! telemetry: Pure-Zig W3C traceparent parser/formatter, bounded span ring
 //! buffer with drop-on-full backpressure, fixed-bucket latency histogram,
 //! lock-protected atomic latency histogram, Prometheus text exposition formatter
-//! with optional custom metric lines, and OTLP/HTTP JSON span serializer.
+//! with optional custom metric lines, OTLP/HTTP JSON span serializer, and an
+//! opt-in bounded OTLP/HTTP span exporter (`otlp_export`).
 
 const std = @import("std");
 const assert = std.debug.assert;
+
+pub const otlp_export = @import("otlp_export.zig");
+pub const otlp_resolve = @import("otlp_resolve.zig");
 
 pub const TraceContext = struct {
     trace_id: [16]u8,
@@ -55,10 +59,48 @@ pub const TraceContext = struct {
     }
 };
 
+/// Bounded OTLP span name stored inline so span records stay fixed-size and
+/// own their bytes. Holds 1-`bytes_max` visible ASCII bytes without `"` or `\`.
+pub const SpanName = struct {
+    pub const bytes_max = 48;
+    pub const default = "HTTP";
+
+    bytes: [bytes_max]u8 = default.* ++ @as([bytes_max - default.len]u8, @splat(0)),
+    len: u8 = default.len,
+
+    /// Returns `"{method} {route}"`, or `method` alone when `route` is null or
+    /// does not fit, or `"HTTP"` when `method` is not a valid name.
+    pub fn init(method: []const u8, route: ?[]const u8) SpanName {
+        var out: SpanName = .{};
+        if (method.len == 0 or method.len > bytes_max or !validBytes(method)) return out;
+        @memcpy(out.bytes[0..method.len], method);
+        out.len = @intCast(method.len);
+        const r = route orelse return out;
+        if (r.len == 0 or method.len + 1 + r.len > bytes_max or !validBytes(r)) return out;
+        out.bytes[method.len] = ' ';
+        @memcpy(out.bytes[method.len + 1 ..][0..r.len], r);
+        out.len = @intCast(method.len + 1 + r.len);
+        return out;
+    }
+
+    /// Always a nonempty JSON-safe name, even if the fields were set directly.
+    pub fn slice(self: *const SpanName) []const u8 {
+        if (self.len == 0 or self.len > bytes_max) return default;
+        const name = self.bytes[0..self.len];
+        return if (validBytes(name)) name else default;
+    }
+
+    fn validBytes(bytes: []const u8) bool {
+        for (bytes) |ch| if (ch < 0x20 or ch >= 0x7f or ch == '"' or ch == '\\') return false;
+        return true;
+    }
+};
+
 pub const SpanRecord = struct {
     trace_id: [16]u8,
     span_id: [8]u8,
     parent_span_id: ?[8]u8 = null,
+    name: SpanName = .{},
     start_ns: i64,
     duration_ns: u64,
     status_code: u16,
@@ -502,8 +544,8 @@ pub fn formatOtlpJsonBatch(
 
         const item = try std.fmt.bufPrint(
             out[pos..],
-            "{{\"traceId\":\"{s}\",\"spanId\":\"{s}\",{s}\"startTimeUnixNano\":\"{d}\",\"endTimeUnixNano\":\"{d}\",\"attributes\":[{{\"key\":\"http.response.status_code\",\"value\":{{\"intValue\":\"{d}\"}}}}]}}",
-            .{ trace_hex, span_hex, parent_field, rec.start_ns, end_ns, rec.status_code },
+            "{{\"traceId\":\"{s}\",\"spanId\":\"{s}\",{s}\"name\":\"{s}\",\"startTimeUnixNano\":\"{d}\",\"endTimeUnixNano\":\"{d}\",\"attributes\":[{{\"key\":\"http.response.status_code\",\"value\":{{\"intValue\":\"{d}\"}}}}]}}",
+            .{ trace_hex, span_hex, parent_field, rec.name.slice(), rec.start_ns, end_ns, rec.status_code },
         );
         pos += item.len;
     }
@@ -753,6 +795,23 @@ test "LatencyHistogram, Prometheus exposition, and OTLP JSON batch serialization
     try std.testing.expect(std.mem.indexOf(u8, otlp, "\"service.name\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, otlp, "\"endTimeUnixNano\":\"1500000\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, otlp, "\"intValue\":\"201\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, otlp, "\"name\":\"HTTP\"") != null);
+}
+
+test "SpanName stays bounded, nonempty and JSON-safe" {
+    try std.testing.expectEqualStrings("HTTP", (SpanName{}).slice());
+    try std.testing.expectEqualStrings("GET /healthz", SpanName.init("GET", "/healthz").slice());
+    try std.testing.expectEqualStrings("POST", SpanName.init("POST", null).slice());
+    const long: [SpanName.bytes_max]u8 = @splat('a');
+    try std.testing.expectEqualStrings("GET", SpanName.init("GET", &long).slice());
+    try std.testing.expectEqualStrings("GET", SpanName.init("GET", "/a\"b").slice());
+    try std.testing.expectEqualStrings("HTTP", SpanName.init("", "/x").slice());
+    try std.testing.expectEqualStrings("HTTP", SpanName.init(&long ++ "a", null).slice());
+    var forged: SpanName = .{ .len = 2 };
+    forged.bytes[0] = '"';
+    try std.testing.expectEqualStrings("HTTP", forged.slice());
+    forged.len = 0;
+    try std.testing.expectEqualStrings("HTTP", forged.slice());
 }
 
 test "AtomicLatencyHistogram and formatPrometheusWithMetrics validate label grammar and group families" {
@@ -920,4 +979,9 @@ test "AccessLogHook dispatches per-request completion metadata" {
     try std.testing.expectEqual(@as(u32, 1), cap.count);
     try std.testing.expectEqual(@as(u16, 200), cap.last_status);
     try std.testing.expectEqual(@as(usize, 12), cap.last_route_len);
+}
+
+test {
+    _ = otlp_export;
+    _ = otlp_resolve;
 }

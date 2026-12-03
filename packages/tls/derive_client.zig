@@ -25,6 +25,23 @@ const edits = [_]Edit{
         .replace =
         \\const std = @import("std");
         \\const policy = @import("certificate_policy"); // sluice
+        \\const ip_identity = @import("ip_identity"); // sluice
+        \\/// Loads the OS roots like `Certificate.Bundle.rescan`, without its Windows
+        \\/// certificate context leak on error. Use it for `.ca = .bundle` system roots.
+        \\pub const rescanSystemRoots = policy.rescanSystemRoots; // sluice
+        ,
+    },
+    .{
+        .find =
+        \\        explicit: []const u8,
+        \\    },
+        ,
+        .replace =
+        \\        explicit: []const u8,
+        \\        /// Verify an iPAddress subjectAltName holding exactly these 4 or 16
+        \\        /// network-order bytes. No server_name is sent for an address.
+        \\        ip_address: []const u8,
+        \\    },
         ,
     },
     .{
@@ -38,6 +55,18 @@ const edits = [_]Edit{
         \\            allow_system_fallback: bool = true, // sluice
         \\        },
         ,
+    },
+    .{
+        .find = "        .no_verification => \"\",",
+        .replace = "        .no_verification, .ip_address => \"\",",
+    },
+    .{
+        .find = "        .no_verification => 0,",
+        .replace = "        .no_verification, .ip_address => 0,",
+    },
+    .{
+        .find = "        .no_verification => cleartext_header_buf",
+        .replace = "        .no_verification, .ip_address => cleartext_header_buf",
     },
     .{
         .find = "    var cert_index: usize = 0;",
@@ -58,6 +87,14 @@ const edits = [_]Edit{
         \\                            // sluice: decode strictly and apply the path policy before std
         \\                            // parses this certificate on its own, isolated bytes.
         \\                            const subject = try cert_path.peer(certd.rest(), cert_index);
+        ,
+    },
+    .{
+        .find = ".explicit => try subject.verifyHostName(host),",
+        .replace =
+        \\.explicit => try subject.verifyHostName(host),
+        \\                                    .ip_address => |ip| if (!ip_identity.matches(subject.subjectAltName(), ip))
+        \\                                        return error.CertificateHostMismatch,
         ,
     },
     .{
@@ -189,7 +226,7 @@ const edits = [_]Edit{
         \\    };
         \\    var bundle: Certificate.Bundle = .empty;
         \\    defer bundle.deinit(ca.gpa);
-        \\    bundle.rescan(ca.gpa, ca.io, options.realtime_now) catch |err| switch (err) {
+        \\    rescanSystemRoots(&bundle, ca.gpa, ca.io, options.realtime_now) catch |err| switch (err) {
         \\        error.Canceled => return error.Canceled,
         \\        else => return error.TlsCertificateNotVerified,
         \\    };
@@ -331,6 +368,11 @@ test "the compiler's std client derives with a single guarded certificate path" 
     try std.testing.expectEqual(@as(usize, 0), count(derived, "bundle.verify("));
     try std.testing.expectEqual(@as(usize, 1), count(derived, "cert_path.verifyBundle(ca.bundle.*, subject, now_sec)"));
     try std.testing.expectEqual(@as(usize, 1), count(derived, "path.verifyBundle(bundle, subject, now_sec)"));
+    // The Windows refresh loads roots through the shared loader, not stock rescan.
+    try std.testing.expectEqual(@as(usize, 1), count(source, "bundle.rescan("));
+    try std.testing.expectEqual(@as(usize, 0), count(derived, ".rescan("));
+    try std.testing.expectEqual(@as(usize, 1), count(derived, "pub const rescanSystemRoots = policy.rescanSystemRoots;"));
+    try std.testing.expectEqual(@as(usize, 1), count(derived, "rescanSystemRoots(&bundle, ca.gpa, ca.io, options.realtime_now)"));
     // The OS verdict alone no longer establishes trust.
     try std.testing.expectEqual(@as(usize, 0), count(derived, "tryDownloadRootCert"));
     try std.testing.expectEqual(@as(usize, 0), count(derived, "the os has verified"));

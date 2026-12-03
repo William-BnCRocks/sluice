@@ -93,6 +93,12 @@ var global_ephemeral_rotate_pending: std.atomic.Value(bool) = std.atomic.Value(b
 var global_hist = telemetry.LatencyHistogram{};
 var global_meters: meters.Registry = .{};
 var global_spans = telemetry.SpanRing(64){};
+const SpanExporter = telemetry.otlp_export.SpanExporter(1024, 64);
+/// Private first argument that turns this executable into the exporter's
+/// short-lived resolver helper: `__otlp-resolve HOST LIFETIME_MS`.
+const otlp_resolve_subcommand = "__otlp-resolve";
+// Set before listeners start and cleared after they stop; null keeps push disabled.
+var global_span_exporter: ?*SpanExporter = null;
 var global_rate_limiter: ?http_middleware.TokenBucketTable(64) = null;
 var global_state_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 var global_requests_total: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
@@ -210,6 +216,8 @@ fn checkRateLimit(io: std.Io) bool {
 const Observation = struct {
     admission: meters.Admission,
     status: ?u16 = null,
+    /// Null until the request line parses; the span is then named "HTTP".
+    method: ?http_wire.Method = null,
 
     fn selected(ctx: *const http_server.RequestContext, local: meters.Local) void {
         const raw = ctx.app_ctx orelse return;
@@ -226,6 +234,17 @@ const Observation = struct {
         return .{ .admission = .{ .started = std.Io.Clock.awake.now(io), .epoch_ns = @intCast(std.Io.Clock.real.now(io).nanoseconds) } };
     }
 
+    /// Low-cardinality OTLP span name: `"{method} {route}"` for named local
+    /// routes, otherwise the method alone.
+    fn spanName(self: Observation) telemetry.SpanName {
+        const method = self.method orelse return .{};
+        const route: ?[]const u8 = switch (self.admission.route) {
+            .local => |local| if (std.mem.startsWith(u8, local.label(), "/")) local.label() else null,
+            .proxy => null,
+        };
+        return .init(@tagName(method), route);
+    }
+
     fn finish(self: Observation, io: std.Io) void {
         const elapsed: u64 = @intCast(@max(0, self.admission.started.durationTo(std.Io.Clock.awake.now(io)).nanoseconds));
         var span_id: [8]u8 = undefined;
@@ -240,19 +259,26 @@ const Observation = struct {
                 if (std.mem.allEqual(u8, &trace_id, 0)) trace_id[15] = 1;
             }
         }
-        lockState();
-        defer unlockState();
-        global_meters.finish(self.admission.route, elapsed, self.status == null);
-        const status = self.status orelse return;
-        global_hist.record(elapsed);
-        _ = global_spans.push(.{
-            .trace_id = trace_id,
-            .span_id = span_id,
-            .parent_span_id = if (self.admission.parent) |p| p.span_id else null,
-            .start_ns = self.admission.epoch_ns,
-            .duration_ns = elapsed,
-            .status_code = status,
-        });
+        const rec: telemetry.SpanRecord = blk: {
+            lockState();
+            defer unlockState();
+            global_meters.finish(self.admission.route, elapsed, self.status == null);
+            const status = self.status orelse return;
+            global_hist.record(elapsed);
+            const span: telemetry.SpanRecord = .{
+                .trace_id = trace_id,
+                .span_id = span_id,
+                .parent_span_id = if (self.admission.parent) |p| p.span_id else null,
+                .name = self.spanName(),
+                .start_ns = self.admission.epoch_ns,
+                .duration_ns = elapsed,
+                .status_code = status,
+            };
+            _ = global_spans.push(span);
+            break :blk span;
+        };
+        // The push queue is independent of the pull ring and never blocks.
+        if (global_span_exporter) |exporter| _ = exporter.offer(io, rec);
     }
 
     fn respond(self: *Observation, pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, resp: *const http_server.Response) !void {
@@ -302,6 +328,7 @@ fn buildMetricsScrape() !*meters.Scrape {
     const active = global_inflight_conns.load(.acquire);
     unlockState();
     try snapshot.format(&aggregate, dropped, active, &result.bytes.writer);
+    if (global_span_exporter) |exporter| try telemetry.otlp_export.formatMetrics(exporter.stats(), &result.bytes.writer);
     return result;
 }
 
@@ -652,6 +679,7 @@ fn h3AppDispatch(
     var reply_scratch: [8192]u8 = undefined;
     const res: http_server.Response = dispatch: {
         const method = http_wire.Method.parse(request.method) orelse break :dispatch .{ .status = 400 };
+        observation.method = method;
         for (request.path) |ch| if (ch <= 0x20 or ch == 0x7f) break :dispatch .{ .status = 400 };
         const req_line = std.fmt.bufPrint(&synth_req, "{s} {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{ request.method, request.path }) catch
             break :dispatch .{ .status = 414 };
@@ -1550,6 +1578,141 @@ test "startup CORS origin bound admits ordinary and maximal origins only" {
     try std.testing.expectError(error.InvalidCorsOrigin, validateCorsOrigin(" https://app.example"));
 }
 
+test "completed HTTP/3 responses reach both the push queue and the pull ring" {
+    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    const io = std.testing.io;
+    const exporter = try std.testing.allocator.create(SpanExporter);
+    defer std.testing.allocator.destroy(exporter);
+    try exporter.configure(std.testing.allocator, try telemetry.otlp_export.Endpoint.parse("http://127.0.0.1:9/v1/traces"), .{});
+    global_span_exporter = exporter;
+    defer global_span_exporter = null;
+    while (global_spans.pop()) |_| {}
+
+    var auth: H3Auth = .{ .io = io, .token = "fixture-token", .require_client_cert = false, .cors_origin = null };
+    var placeholder: u8 = 0;
+    var request: http_wire.quic_h3.H3Request = .{
+        .method = "GET",
+        .path = "/healthz",
+        .authorization = null,
+        .ssl = &placeholder,
+        .fetch_site = null,
+        .early_data = false,
+        .preflight = false,
+        .origin = null,
+        .traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    };
+    var status: [8]u8 = undefined;
+    var body: [4096]u8 = undefined;
+    const before_ns: i64 = @intCast(std.Io.Clock.real.now(io).nanoseconds);
+    const health = h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("200", status[0..health.status_len]);
+    health.on_handoff.?(&auth, true);
+    // A failed handoff counts as canceled and produces no span.
+    const dropped = h3AppDispatch(&auth, request, &status, &body);
+    dropped.on_handoff.?(&auth, false);
+
+    const s = exporter.stats();
+    try std.testing.expectEqual(@as(u64, 1), s.accepted);
+    try std.testing.expectEqual(@as(u32, 1), s.queued);
+    const rec = exporter.items[0];
+    try std.testing.expectEqualStrings("4bf92f3577b34da6a3ce929d0e0e4736", &std.fmt.bytesToHex(rec.trace_id, .lower));
+    try std.testing.expectEqualStrings("00f067aa0ba902b7", &std.fmt.bytesToHex(rec.parent_span_id.?, .lower));
+    try std.testing.expect(!std.mem.eql(u8, &rec.span_id, &rec.parent_span_id.?));
+    try std.testing.expect(rec.start_ns >= before_ns);
+    try std.testing.expectEqual(@as(u16, 200), rec.status_code);
+    try std.testing.expectEqualStrings("GET /healthz", rec.name.slice());
+
+    request.path = "/admin/spans";
+    request.authorization = "Bearer fixture-token";
+    request.traceparent = null;
+    const pull = h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("200", status[0..pull.status_len]);
+    try std.testing.expect(std.mem.indexOf(u8, body[0..pull.body_len], "\"parentSpanId\":\"00f067aa0ba902b7\",\"name\":\"GET /healthz\"") != null);
+    pull.on_handoff.?(&auth, true);
+    try std.testing.expectEqual(@as(u32, 2), exporter.stats().queued);
+    try std.testing.expectEqualStrings("GET /admin/spans", exporter.items[1].name.slice());
+}
+
+test "a stalled collector lookup leaves requests, metrics and pulls responsive and is reaped on shutdown" {
+    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const exporter = try gpa.create(SpanExporter);
+    defer gpa.destroy(exporter);
+    // The fixture helper stalls for 20 s, far beyond the 300 ms attempt timeout.
+    const command = [_][]const u8{ @import("otlp_test_options").resolver_fixture, "stall" };
+    try exporter.configure(gpa, try telemetry.otlp_export.Endpoint.parse("http://collector.test:4318/v1/traces"), .{
+        .flush_interval_ms = 10,
+        .attempt_timeout_ms = 300,
+        .shutdown_timeout_ms = 300,
+        .resolver_command = &command,
+    });
+    var worker = try io.concurrent(SpanExporter.run, .{ exporter, io });
+    var worker_live = true;
+    defer if (worker_live) exporter.shutdown(io, &worker);
+    global_span_exporter = exporter;
+    defer global_span_exporter = null;
+    while (global_spans.pop()) |_| {}
+
+    var auth: H3Auth = .{ .io = io, .token = "fixture-token", .require_client_cert = false, .cors_origin = null };
+    var placeholder: u8 = 0;
+    var request: http_wire.quic_h3.H3Request = .{
+        .method = "GET",
+        .path = "/healthz",
+        .authorization = null,
+        .ssl = &placeholder,
+        .fetch_site = null,
+        .early_data = false,
+        .preflight = false,
+        .origin = null,
+        .traceparent = null,
+    };
+    var status: [8]u8 = undefined;
+    var body: [8192]u8 = undefined;
+    const first = h3AppDispatch(&auth, request, &status, &body);
+    first.on_handoff.?(&auth, true);
+    for (0..500) |_| {
+        if (exporter.resolver.launches.load(.acquire) != 0) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(exporter.resolver.launches.load(.acquire) != 0);
+
+    // Local work completes while lookups stall and are killed at each deadline.
+    const started = std.Io.Clock.awake.now(io);
+    for (0..20) |_| {
+        const health = h3AppDispatch(&auth, request, &status, &body);
+        try std.testing.expectEqualStrings("200", status[0..health.status_len]);
+        health.on_handoff.?(&auth, true);
+        try io.sleep(.fromMilliseconds(40), .awake);
+    }
+    request.authorization = "Bearer fixture-token";
+    request.path = "/metrics";
+    const metrics = h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("200", status[0..metrics.status_len]);
+    const scrape = metrics.external_body.?;
+    try std.testing.expect(std.mem.indexOf(u8, scrape.bytes, "sluice_otlp_export_failed_attempts_total ") != null);
+    scrape.release(scrape.ctx);
+    metrics.on_handoff.?(&auth, true);
+    request.path = "/admin/spans";
+    const pull = h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("200", status[0..pull.status_len]);
+    try std.testing.expect(std.mem.indexOf(u8, body[0..pull.body_len], "\"name\":\"GET /healthz\"") != null);
+    pull.on_handoff.?(&auth, true);
+    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 3_000);
+    try std.testing.expect(exporter.stats().failed_attempts >= 1);
+    try std.testing.expectEqual(@as(u64, 0), exporter.stats().exported);
+
+    const stopping = std.Io.Clock.awake.now(io);
+    worker_live = false;
+    exporter.shutdown(io, &worker);
+    try std.testing.expect(stopping.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 2_000);
+    try std.testing.expect(telemetry.otlp_resolve.helperReleased(exporter.resolver.last_helper.load(.acquire)));
+    try std.testing.expect(!telemetry.otlp_resolve.unreapedChildExists());
+    const s = exporter.stats();
+    try std.testing.expectEqual(s.accepted, s.dropped_export_failed);
+    try std.testing.expectEqual(@as(u64, 23), s.accepted);
+}
+
 test {
     _ = meters;
     _ = admin_policy;
@@ -1695,7 +1858,7 @@ const QueuedProxyHandoff = struct {
     }
 
     pub fn complete(self: QueuedProxyHandoff, job: *const origin_queue.Job, result: origin_queue.Result) void {
-        var observation: Observation = .{ .admission = job.admission };
+        var observation: Observation = .{ .admission = job.admission, .method = job.method };
         defer observation.finish(self.io);
         switch (result) {
             .canceled => {},
@@ -1748,6 +1911,7 @@ fn dispatchPumpRequest(
         return;
     };
 
+    observation.method = parsed_head.method;
     const request_path = http_server.route_preview.pathWithoutQuery(parsed_head.path);
     const routing: admin_policy.Routing = if (managed_routes != null) .managed_proxy else if (global_proxy_config.route_count != 0) .legacy_proxy else .application;
     const operation = admin_policy.resolve(parsed_head.path, routing);
@@ -2117,13 +2281,22 @@ pub fn main(init: std.process.Init) !void {
     var admin_token_path: ?[]const u8 = null;
     var h3_probe_port: ?u16 = null;
     var h3_probe_path: []const u8 = "/healthz";
+    var otlp_endpoint: ?[]const u8 = null;
+    var otlp_timeout_ms: u32 = 2_000;
 
-    // Windows decodes the whole command line into one buffer; option values borrow it until exit.
+    // Parsed once. Option values point into the iterator's storage on
+    // Windows, so it lives until main returns, after every consumer.
     var args = try init.minimal.args.iterateAllocator(init.gpa);
     defer args.deinit();
     _ = args.next();
     var first_arg = true;
     while (args.next()) |arg| {
+        if (first_arg and std.mem.eql(u8, arg, otlp_resolve_subcommand)) {
+            const host = args.next() orelse return error.MissingResolverHost;
+            const lifetime_ms = args.next() orelse return error.MissingResolverLifetime;
+            if (args.next() != null) return error.UnexpectedArgument;
+            return telemetry.otlp_resolve.helperMain(io, host, lifetime_ms);
+        }
         if (first_arg and std.mem.eql(u8, arg, "routes")) {
             if (!std.mem.eql(u8, args.next() orelse "", "diff")) return error.ExpectedRoutesDiff;
             const old = args.next() orelse return error.MissingOldTable;
@@ -2200,8 +2373,14 @@ pub fn main(init: std.process.Init) !void {
             admin_token = try nextOperand(&args) orelse return error.MissingAdminToken;
             if (admin_token.?.len == 0) return error.EmptyAdminToken;
         } else if (std.mem.eql(u8, arg, "--h3-probe")) {
-            if (try nextOperand(&args)) |p_str| h3_probe_port = std.fmt.parseInt(u16, p_str, 10) catch null;
-            if (try nextOperand(&args)) |path_str| h3_probe_path = path_str;
+            if ((try nextOperand(&args))) |p_str| h3_probe_port = std.fmt.parseInt(u16, p_str, 10) catch null;
+            if ((try nextOperand(&args))) |path_str| h3_probe_path = path_str;
+        } else if (std.mem.eql(u8, arg, "--otlp-endpoint")) {
+            otlp_endpoint = (try nextOperand(&args)) orelse return error.MissingOtlpEndpoint;
+        } else if (std.mem.eql(u8, arg, "--otlp-timeout-ms")) {
+            const t_str = (try nextOperand(&args)) orelse return error.MissingOtlpTimeout;
+            otlp_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch return error.InvalidOtlpTimeout;
+            if (otlp_timeout_ms == 0) return error.InvalidOtlpTimeout;
         }
     }
 
@@ -2217,6 +2396,7 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--mtls-dir <dir> | --mtls-provisioned-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
                 "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n" ++
+                "                     [--otlp-endpoint http[s]://<host>[:port][/path]] [--otlp-timeout-ms <n>]\n" ++
                 "  --cors-origin      one exact origin or *, printable ASCII without spaces, at most {d} bytes\n" ++
                 "  --mtls-dir              generate a loopback test CA, server identity and client identity into <dir>\n" ++
                 "  --mtls-provisioned-dir  read ca.pem (client CA), server.crt (leaf and issuers) and server.key from <dir>;\n" ++
@@ -2288,6 +2468,39 @@ pub fn main(init: std.process.Init) !void {
     }
     defer if (managed_routes) |*control| control.deinit();
     installRouteMeters();
+
+    // The resolver helper re-executes this binary. On Linux `/proc/self/exe`
+    // still names the running image after the file is replaced on disk.
+    var self_exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const self_exe: []const u8 = if (builtin.os.tag == .linux)
+        "/proc/self/exe"
+    else if (otlp_endpoint != null)
+        self_exe_buf[0..try std.process.executablePath(io, &self_exe_buf)]
+    else
+        "";
+    const otlp_resolver_command = [_][]const u8{ self_exe, otlp_resolve_subcommand };
+    // Declared before the listeners so its shutdown runs after every request path stops.
+    var otlp_worker: ?std.Io.Future(void) = null;
+    defer if (otlp_worker) |*worker| {
+        const exporter = global_span_exporter.?;
+        exporter.shutdown(io, worker);
+        global_span_exporter = null;
+        init.gpa.destroy(exporter);
+    };
+    if (otlp_endpoint) |text| {
+        const endpoint = try telemetry.otlp_export.Endpoint.parse(text);
+        const exporter = try init.gpa.create(SpanExporter);
+        errdefer init.gpa.destroy(exporter);
+        try exporter.configure(init.gpa, endpoint, .{
+            .attempt_timeout_ms = otlp_timeout_ms,
+            .shutdown_timeout_ms = otlp_timeout_ms,
+            .resolver_command = &otlp_resolver_command,
+            .resolver_environ = init.minimal.environ,
+        });
+        otlp_worker = try io.concurrent(SpanExporter.run, .{ exporter, io });
+        global_span_exporter = exporter;
+        std.debug.print("sluice-server exporting spans to {s} (OTLP/HTTP JSON)\n", .{text});
+    }
 
     const handoff = QueuedProxyHandoff{ .io = io, .pump = &global_pump };
     if (origin_queue_prototype) {

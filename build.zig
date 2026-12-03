@@ -9,6 +9,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const ip_identity = b.addModule("ip_identity", .{
+        .root_source_file = b.path("packages/tls/ip_identity.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     // The core HTTPS TLS client is derived at build time from the compiler's
     // own std source; packages/tls/derive_client.zig refuses unaudited sources.
     const std_tls_client = std.Build.LazyPath.zig_lib.path(b, "std/crypto/tls/Client.zig");
@@ -24,7 +29,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = derive.addOutputFileArg("Client.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "certificate_policy", .module = certificate_policy }},
+        .imports = &.{
+            .{ .name = "certificate_policy", .module = certificate_policy },
+            .{ .name = "ip_identity", .module = ip_identity },
+        },
     });
 
     const Profile = enum { core, tls, h2, full };
@@ -168,10 +176,13 @@ pub fn build(b: *std.Build) void {
         http_wire_mod.addImport("c_proto", tc.createModule());
     }
 
+    // The OTLP exporter authenticates `https` collectors with the verified client.
+    const telemetry_tls_import: std.Build.Module.Import = .{ .name = "verified_tls_client", .module = b.modules.get("verified_tls_client").? };
     const telemetry_mod = b.addModule("telemetry", .{
         .root_source_file = b.path("packages/telemetry/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{telemetry_tls_import},
     });
 
     const http_middleware_mod = b.addModule("http_middleware", .{
@@ -296,27 +307,28 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(demo_exe);
 
     // Runnable single-binary direct-TLS 1.3 server CLI.
+    const server_imports = [_]std.Build.Module.Import{
+        .{ .name = "core_io", .module = core_io_mod },
+        .{ .name = "tls", .module = tls_mod },
+        .{ .name = "pki", .module = pki_mod },
+        .{ .name = "acme", .module = acme_mod },
+        .{ .name = "client", .module = client_mod },
+        .{ .name = "realtime", .module = realtime_mod },
+        .{ .name = "webrtc", .module = webrtc_mod },
+        .{ .name = "cluster", .module = cluster_mod },
+        .{ .name = "http_wire", .module = http_wire_mod },
+        .{ .name = "http_middleware", .module = http_middleware_mod },
+        .{ .name = "http_server", .module = http_server_mod },
+        .{ .name = "telemetry", .module = telemetry_mod },
+        .{ .name = "build_options", .module = build_options_mod },
+    };
     const server_exe = b.addExecutable(.{
         .name = "sluice-server",
         .root_module = b.createModule(.{
             .root_source_file = b.path("cmd/sluice-server/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{
-                .{ .name = "core_io", .module = core_io_mod },
-                .{ .name = "tls", .module = tls_mod },
-                .{ .name = "pki", .module = pki_mod },
-                .{ .name = "acme", .module = acme_mod },
-                .{ .name = "client", .module = client_mod },
-                .{ .name = "realtime", .module = realtime_mod },
-                .{ .name = "webrtc", .module = webrtc_mod },
-                .{ .name = "cluster", .module = cluster_mod },
-                .{ .name = "http_wire", .module = http_wire_mod },
-                .{ .name = "http_middleware", .module = http_middleware_mod },
-                .{ .name = "http_server", .module = http_server_mod },
-                .{ .name = "telemetry", .module = telemetry_mod },
-                .{ .name = "build_options", .module = build_options_mod },
-            },
+            .imports = &server_imports,
         }),
     });
     b.installArtifact(server_exe);
@@ -427,6 +439,43 @@ pub fn build(b: *std.Build) void {
 
     // Unified test step covering all 12 packages.
     const test_step = b.step("test", "Run all package unit and deterministic simulation tests");
+    // OTLP exporter tests launch this resolver helper instead of the test binary.
+    const otlp_resolve_fixture = b.addExecutable(.{
+        .name = "otlp-resolve-fixture",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/telemetry/otlp_resolve_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "telemetry", .module = telemetry_mod }},
+        }),
+    });
+    // `zig build otlp-tls-test`: exports to a loopback HTTPS collector that
+    // presents a certificate from a throwaway CA trusted only by the fixture.
+    const otlp_tls_fixture = b.addExecutable(.{
+        .name = "otlp-tls-fixture",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/telemetry/otlp_tls_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "telemetry", .module = telemetry_mod }},
+        }),
+    });
+    const run_otlp_tls = b.addSystemCommand(&.{"python3"});
+    run_otlp_tls.addFileArg(b.path("tests/otlp_tls.py"));
+    run_otlp_tls.addArtifactArg(otlp_tls_fixture);
+    run_otlp_tls.addArtifactArg(otlp_resolve_fixture);
+    run_otlp_tls.has_side_effects = true;
+    const otlp_tls_step = b.step("otlp-tls-test", "Export spans to a loopback HTTPS collector with a private test CA (needs python3 and openssl)");
+    otlp_tls_step.dependOn(&run_otlp_tls.step);
+    const otlp_test_options = b.addOptions();
+    otlp_test_options.addOptionPath("resolver_fixture", otlp_resolve_fixture.getEmittedBin());
+    const otlp_test_import: std.Build.Module.Import = .{ .name = "otlp_test_options", .module = otlp_test_options.createModule() };
+    const server_test_mod = b.createModule(.{
+        .root_source_file = b.path("cmd/sluice-server/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &(server_imports ++ .{otlp_test_import}),
+    });
     const modules = [_]*std.Build.Module{
         b.createModule(.{
             .root_source_file = b.path("cmd/sluice-server/origin_queue.zig"),
@@ -443,7 +492,12 @@ pub fn build(b: *std.Build) void {
         tls_mod,
         pki_mod,
         http_wire_mod,
-        telemetry_mod,
+        b.createModule(.{
+            .root_source_file = b.path("packages/telemetry/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ otlp_test_import, telemetry_tls_import },
+        }),
         http_middleware_mod,
         acme_mod,
         client_mod,
@@ -452,7 +506,8 @@ pub fn build(b: *std.Build) void {
         cluster_mod,
         http_server_mod,
         sluice_mod,
-        server_exe.root_module,
+        server_test_mod,
+        ip_identity,
     };
     for (modules) |mod| {
         const unit_tests = b.addTest(.{ .root_module = mod });

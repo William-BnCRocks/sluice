@@ -23,7 +23,7 @@ pub const Local = enum(u8) {
     whip,
     multipart,
 
-    fn label(self: Local) []const u8 {
+    pub fn label(self: Local) []const u8 {
         return switch (self) {
             .unmatched => "unmatched",
             .rejected => "rejected",
