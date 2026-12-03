@@ -710,19 +710,24 @@ pub fn posixConnectTcpBounded(
         .ip4 => std.posix.AF.INET,
         .ip6 => std.posix.AF.INET6,
     };
-    const sock_type: u32 = std.posix.SOCK.STREAM |
-        (if (@hasDecl(std.posix.SOCK, "CLOEXEC")) std.posix.SOCK.CLOEXEC else 0) |
-        (if (@hasDecl(std.posix.SOCK, "NONBLOCK")) std.posix.SOCK.NONBLOCK else 0);
+    // Zig's Darwin std.c.SOCK defines shim CLOEXEC/NONBLOCK bits (1<<15, 1<<16)
+    // that the Darwin kernel socket(2) syscall rejects with EINVAL.
+    const kernel_has_socket_flags = comptime (!builtin.os.tag.isDarwin() and
+        builtin.os.tag != .haiku and
+        @hasDecl(std.posix.SOCK, "CLOEXEC") and
+        @hasDecl(std.posix.SOCK, "NONBLOCK"));
+    const sock_type: u32 = if (kernel_has_socket_flags)
+        std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC | std.posix.SOCK.NONBLOCK
+    else
+        std.posix.SOCK.STREAM;
     const sock_rc = std.posix.system.socket(af, sock_type, std.posix.IPPROTO.TCP);
     const sock_err = std.posix.errno(sock_rc);
     if (sock_err != .SUCCESS) return mapPosixConnectErrno(sock_err);
     const fd: SocketHandle = @intCast(sock_rc);
     errdefer closeSocket(fd);
 
-    if (comptime !@hasDecl(std.posix.SOCK, "CLOEXEC")) {
+    if (!kernel_has_socket_flags) {
         if (!setCloseOnExecChecked(fd)) return error.Unexpected;
-    }
-    if (comptime !@hasDecl(std.posix.SOCK, "NONBLOCK")) {
         if (!setNonBlocking(fd)) return error.Unexpected;
     }
 
