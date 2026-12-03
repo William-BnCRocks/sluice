@@ -8,7 +8,6 @@ const http_wire = @import("http_wire");
 const realtime = @import("realtime");
 const http_server = @import("root.zig");
 const stream_pump = @import("stream_pump.zig");
-const sp_wire = @import("stream_pump_wire.zig");
 
 const ConnId = stream_pump.ConnId;
 const HttpPump = stream_pump.HttpPump;
@@ -21,10 +20,9 @@ const ReadResult = stream_pump.ReadResult;
 const req_buf_bytes = stream_pump.req_buf_bytes;
 const tx_buf_bytes = stream_pump.tx_buf_bytes;
 const ws_payload_bytes_max = stream_pump.ws_payload_bytes_max;
-const formatResponseHead = sp_wire.formatResponseHead;
-const H2StreamSlot = sp_wire.H2StreamSlot;
-const c = sp_wire.c;
-const h2DataReadCb = sp_wire.h2DataReadCb;
+const H2StreamSlot = stream_pump.H2StreamSlot;
+const c = stream_pump.c;
+const h2DataReadCb = stream_pump.h2DataReadCb;
 const normalizeDechunkedRequest = stream_pump.normalizeDechunkedRequest;
 
 test "HTTP/1 response handoff reports its formatted status and releases the replaced stream" {
