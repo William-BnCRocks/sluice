@@ -58,6 +58,9 @@ pub fn run(comptime init_tls: anytype, dispatch: h3.H3RequestFn, auth: *anyopaqu
         .{ .path = "/admin/health", .credential = "Bearer fixture-token", .origin = "https://outside.example", .status = "403" },
         .{ .path = "/metrics?view=operator", .credential = null, .status = "401" },
         .{ .path = "/metrics?view=operator", .credential = "Bearer fixture-token", .status = "200" },
+        // The 129-byte target would reach the public health route if cut to its first 128 bytes.
+        .{ .path = &("/healthz?".* ++ @as([119]u8, @splat('p'))), .credential = null, .status = "200" },
+        .{ .path = &("/healthz?".* ++ @as([120]u8, @splat('p'))), .credential = null, .status = "400" },
     }, 0..) |case, index| {
         var server = try io.concurrent(h3.serveOneH3WithSource, .{ io, &sock, .{ .reloadable = &slot }, .{ .request = dispatch }, auth });
         defer server.cancel(io) catch {};

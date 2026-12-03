@@ -471,9 +471,21 @@ fn testMakeNv(name: []const u8, value: []const u8) c.nghttp2_nv {
     };
 }
 
-test "TlsPump negotiates ALPN h2 and multiplexes concurrent HTTP/2 streams inside SimNet (zero OS sockets)" {
+test "TlsPump negotiates ALPN h2, multiplexes concurrent HTTP/2 streams and refuses overlong targets inside SimNet (zero OS sockets)" {
     if (!build_options.enable_tls or !build_options.enable_h2) return;
     const io = std.testing.io;
+
+    // The 256-byte route is the exact prefix of the 257-byte target, so truncation would reach it.
+    const full_path: []const u8 = &("/".* ++ @as([255]u8, @splat('t')));
+    const long_path: []const u8 = &(full_path[0..256].* ++ "x".*);
+    const FullTarget = struct {
+        var hits: u32 = 0;
+        fn handle(_: *const http_server.RequestContext) http_server.Response {
+            hits += 1;
+            return .{ .status = 200, .content_type = "text/plain", .body = .{ .slice = "resp-full" } };
+        }
+    };
+    FullTarget.hits = 0;
 
     const H2App = http_server.Server(.{
         .routes = &.{
@@ -495,6 +507,7 @@ test "TlsPump negotiates ALPN h2 and multiplexes concurrent HTTP/2 streams insid
                     }
                 }.handle,
             },
+            .{ .method = .GET, .path = full_path, .handler = FullTarget.handle },
         },
     });
 
@@ -528,6 +541,10 @@ test "TlsPump negotiates ALPN h2 and multiplexes concurrent HTTP/2 streams insid
         s1_len: usize = 0,
         s3_body: [64]u8 = @splat(0),
         s3_len: usize = 0,
+        s5_status: [3]u8 = @splat(0),
+        s7_status: [3]u8 = @splat(0),
+        s7_body: [64]u8 = @splat(0),
+        s7_len: usize = 0,
         closed_count: u32 = 0,
 
         fn onData(_: ?*c.nghttp2_session, _: u8, sid: i32, data: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
@@ -540,7 +557,23 @@ test "TlsPump negotiates ALPN h2 and multiplexes concurrent HTTP/2 streams insid
                 const n = @min(len, st.s3_body.len - st.s3_len);
                 @memcpy(st.s3_body[st.s3_len .. st.s3_len + n], data[0..n]);
                 st.s3_len += n;
+            } else if (sid == 7) {
+                const n = @min(len, st.s7_body.len - st.s7_len);
+                @memcpy(st.s7_body[st.s7_len .. st.s7_len + n], data[0..n]);
+                st.s7_len += n;
             }
+            return 0;
+        }
+
+        fn onHeader(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, name: [*c]const u8, namelen: usize, value: [*c]const u8, valuelen: usize, _: u8, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            if (!std.mem.eql(u8, name[0..namelen], ":status") or valuelen != 3) return 0;
+            const dest = switch (frame.*.hd.stream_id) {
+                5 => &st.s5_status,
+                7 => &st.s7_status,
+                else => return 0,
+            };
+            @memcpy(dest, value[0..3]);
             return 0;
         }
 
@@ -557,6 +590,7 @@ test "TlsPump negotiates ALPN h2 and multiplexes concurrent HTTP/2 streams insid
     defer c.nghttp2_session_callbacks_del(cli_cbs);
     c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cli_cbs, CliH2.onData);
     c.nghttp2_session_callbacks_set_on_stream_close_callback(cli_cbs, CliH2.onClose);
+    c.nghttp2_session_callbacks_set_on_header_callback(cli_cbs, CliH2.onHeader);
 
     var cli_sess: ?*c.nghttp2_session = null;
     try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&cli_sess, cli_cbs, &cli_h2_state));
@@ -595,7 +629,21 @@ test "TlsPump negotiates ALPN h2 and multiplexes concurrent HTTP/2 streams insid
                     testMakeNv(":path", "/beta"),
                 };
                 try std.testing.expectEqual(@as(i32, 1), c.nghttp2_submit_request2(cli_sess, null, &req1, req1.len, null, null));
+                var req3 = [_]c.nghttp2_nv{
+                    testMakeNv(":method", "GET"),
+                    testMakeNv(":scheme", "https"),
+                    testMakeNv(":authority", "sim.local"),
+                    testMakeNv(":path", long_path),
+                };
+                var req4 = [_]c.nghttp2_nv{
+                    testMakeNv(":method", "GET"),
+                    testMakeNv(":scheme", "https"),
+                    testMakeNv(":authority", "sim.local"),
+                    testMakeNv(":path", full_path),
+                };
                 try std.testing.expectEqual(@as(i32, 3), c.nghttp2_submit_request2(cli_sess, null, &req2, req2.len, null, null));
+                try std.testing.expectEqual(@as(i32, 5), c.nghttp2_submit_request2(cli_sess, null, &req3, req3.len, null, null));
+                try std.testing.expectEqual(@as(i32, 7), c.nghttp2_submit_request2(cli_sess, null, &req4, req4.len, null, null));
                 h2_started = true;
             }
         }
@@ -655,12 +703,16 @@ test "TlsPump negotiates ALPN h2 and multiplexes concurrent HTTP/2 streams insid
             }
         }
 
-        if (cli_h2_state.closed_count >= 2) break;
+        if (cli_h2_state.closed_count >= 4) break;
     }
 
-    try std.testing.expectEqual(@as(u32, 2), cli_h2_state.closed_count);
+    try std.testing.expectEqual(@as(u32, 4), cli_h2_state.closed_count);
     try std.testing.expectEqualStrings("resp-alpha", cli_h2_state.s1_body[0..cli_h2_state.s1_len]);
     try std.testing.expectEqualStrings("resp-beta", cli_h2_state.s3_body[0..cli_h2_state.s3_len]);
+    try std.testing.expectEqualStrings("414", &cli_h2_state.s5_status);
+    try std.testing.expectEqualStrings("200", &cli_h2_state.s7_status);
+    try std.testing.expectEqualStrings("resp-full", cli_h2_state.s7_body[0..cli_h2_state.s7_len]);
+    try std.testing.expectEqual(@as(u32, 1), FullTarget.hits);
 }
 
 test "TlsPump hot-swaps SSL_CTX certificate without disrupting in-flight TLS 1.3 connections" {
