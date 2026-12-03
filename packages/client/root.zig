@@ -1950,18 +1950,53 @@ test "requestHttp1 enforces SsrfPolicy before connect and completes live loopbac
     ));
 
     var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
-    defer listener.close(io);
+    var listener_closed = false;
+    defer if (!listener_closed) listener.close(io);
 
+    var stop = std.atomic.Value(bool).init(false);
     const srv_thread = try std.Thread.spawn(.{}, struct {
-        fn run(l: *core_io.os_driver.TcpListener, thread_io: std.Io) void {
-            var s = l.accept(thread_io) catch return;
-            defer s.close(thread_io);
+        fn run(l: *core_io.os_driver.TcpListener, thread_io: std.Io, done: *std.atomic.Value(bool)) void {
+            _ = core_io.poller.setNonBlocking(l.handle());
+            var accepted_sock: ?core_io.poller.SocketHandle = null;
+            while (!done.load(.acquire)) {
+                switch (core_io.poller.acceptNonBlocking(l.handle())) {
+                    .accepted => |a| {
+                        accepted_sock = a;
+                        break;
+                    },
+                    .would_block => thread_io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch return,
+                    .err => return,
+                }
+            }
+            const sock = accepted_sock orelse return;
+            defer core_io.poller.closeSocket(sock);
             var rx: [512]u8 = undefined;
-            _ = s.read(thread_io, &rx) catch return;
-            s.writeAll(thread_io, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nclient-ok") catch {};
+            while (!done.load(.acquire)) {
+                switch (core_io.poller.recvNonBlocking(sock, &rx)) {
+                    .bytes => |n| if (n > 0) break,
+                    .would_block => thread_io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch return,
+                    .eof, .err => return,
+                }
+            }
+            const reply = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nclient-ok";
+            var written: usize = 0;
+            while (written < reply.len and !done.load(.acquire)) {
+                switch (core_io.poller.sendNonBlocking(sock, reply[written..])) {
+                    .bytes => |n| written += n,
+                    .would_block => thread_io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch return,
+                    .err => return,
+                }
+            }
         }
-    }.run, .{ &listener, io });
-    defer srv_thread.join();
+    }.run, .{ &listener, io, &stop });
+    defer {
+        stop.store(true, .release);
+        if (!listener_closed) {
+            listener.close(io);
+            listener_closed = true;
+        }
+        srv_thread.join();
+    }
 
     const resp = try requestHttp1(
         io,
