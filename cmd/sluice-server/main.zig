@@ -138,6 +138,33 @@ var global_tls_bundle_b = tls.CertBundle{
 };
 var global_host_policy: tls.HostTlsPolicy = undefined;
 
+/// Identity installed from --mtls-provisioned-dir, guarded by
+/// `global_state_lock`. In that mode the ACME admin endpoints report and
+/// request this state and leave the demo ACME state untouched.
+const ProvisionedIdentity = struct {
+    /// Rotations requested through POST /admin/acme/renew.
+    rotations_requested: u64 = 0,
+    /// Requested rotations the server loop has finished, applied or refused.
+    rotations_completed: u64 = 0,
+    /// TLS generation installed on both listeners.
+    generation: u64,
+    /// SHA-256 of the installed leaf certificate.
+    leaf_sha256: [32]u8,
+    /// SHA-256 of the installed client CA bundle, from
+    /// `pki.x509.MtlsServerIdentity.client_ca_sha256`.
+    client_ca_sha256: [32]u8,
+
+    fn respond(self: ProvisionedIdentity, ctx: *const http_server.RequestContext, status: u16, queued: []const u8) http_server.Response {
+        const body = std.fmt.bufPrint(
+            ctx.scratch,
+            "{{{s}\"source\":\"provisioned\",\"rotations_requested\":{d},\"rotations_completed\":{d},\"generation\":{d},\"active_cert\":\"sha256:{x}\",\"client_ca\":\"sha256:{x}\"}}",
+            .{ queued, self.rotations_requested, self.rotations_completed, self.generation, &self.leaf_sha256, &self.client_ca_sha256 },
+        ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
+        return .{ .status = status, .body = .{ .slice = body } };
+    }
+};
+var global_provisioned: ?ProvisionedIdentity = null;
+
 var global_acme_token_buf: [128]u8 = @splat(0);
 var global_acme_token_len: usize = 7;
 var global_acme_keyauth_buf: [256]u8 = @splat(0);
@@ -164,6 +191,16 @@ fn lockState() void {
 
 fn unlockState() void {
     global_state_lock.store(0, .release);
+}
+
+/// Claims a queued reload and its request count together. A renewal enqueued
+/// during installation stays pending for the next pass of the server loop.
+fn takeRequestedRotation() ?u64 {
+    if (!global_ephemeral_rotate_pending.load(.acquire)) return null;
+    lockState();
+    defer unlockState();
+    if (!global_ephemeral_rotate_pending.swap(false, .acq_rel)) return null;
+    return if (global_provisioned) |state| state.rotations_requested else 0;
 }
 
 fn checkRateLimit(io: std.Io) bool {
@@ -417,6 +454,7 @@ fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
     }
 
     if (ctx.parsed.method == .GET and std.mem.eql(u8, path, "/admin/acme/status")) {
+        if (global_provisioned) |state| return state.respond(ctx, 200, "");
         const renew_23 = acme.nextRenewalEpoch(global_acme_not_before, global_acme_not_after, null, 42);
         const renew_ari = acme.nextRenewalEpoch(
             global_acme_not_before,
@@ -441,6 +479,12 @@ fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
     }
 
     if (ctx.parsed.method == .POST and std.mem.eql(u8, path, "/admin/acme/renew")) {
+        if (global_provisioned) |*state| {
+            // The server loop rereads the directory; status reports the outcome.
+            state.rotations_requested += 1;
+            global_ephemeral_rotate_pending.store(true, .release);
+            return state.respond(ctx, 202, "\"queued\":true,");
+        }
         global_acme_client = acme.AcmeClient.init("localhost", "/acme/directory", .http_01) catch
             return .{ .status = 500, .body = .{ .slice = "acme init failed" } };
         var steps: u32 = 0;
@@ -1362,6 +1406,34 @@ fn reloadListenerTls(io: std.Io, pump: *ServerPump, h3: ?*http_wire.quic_h3.H3Co
         pump.rotateEphemeralLeaf("localhost", "DNS:localhost,IP:127.0.0.1", serial);
 }
 
+// Installs one prepared identity on fresh TCP and QUIC contexts. A failure
+// before either replacement leaves both listeners on their current generation.
+fn reloadListenerIdentity(io: std.Io, pump: *ServerPump, h3: ?*http_wire.quic_h3.H3ContextSlot, identity: *anyopaque) !u64 {
+    const slot = h3 orelse return pump.filter_ctx.reloadServerCredentials(identity);
+    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    const next = try http_wire.quic_h3.initH3ServerContext();
+    errdefer http_wire.quic_h3.deinitH3ServerContext(next);
+    try pki.x509.copyServerCredentials(identity, next);
+    const generation = try pump.filter_ctx.reloadServerCredentials(identity);
+    slot.replace(io, next);
+    return generation;
+}
+
+/// Reads, checks and installs one provisioned snapshot on both listeners and
+/// returns the state to publish. A refused snapshot changes neither listener.
+fn rotateProvisionedIdentity(io: std.Io, pump: *ServerPump, h3: ?*http_wire.quic_h3.H3ContextSlot, dir_path: []const u8) !ProvisionedIdentity {
+    var identity = loadProvisionedIdentity(io, dir_path) catch |err| {
+        std.debug.print("--mtls-provisioned-dir {s}: reload refused, keeping certificate generation {d}\n", .{ dir_path, pump.filter_ctx.cert_generation });
+        return err;
+    };
+    defer identity.deinit();
+    const generation = reloadListenerIdentity(io, pump, h3, identity.ctx) catch |err| {
+        std.debug.print("--mtls-provisioned-dir {s}: reload failed: {t}\n", .{ dir_path, err });
+        return err;
+    };
+    return .{ .generation = generation, .leaf_sha256 = identity.leaf_sha256, .client_ca_sha256 = identity.client_ca_sha256 };
+}
+
 const H3Job = struct {
     io: std.Io,
     sock: *const core_io.os_driver.UdpSocket,
@@ -1390,6 +1462,53 @@ test "admin replies retain their own formatted response until consumed" {
     try std.testing.expectEqual(@as(u16, 200), second.status);
     try std.testing.expect(!std.mem.eql(u8, first.body.slice, second.body.slice));
     try std.testing.expectEqualStrings(saved, first.body.slice);
+}
+
+test "provisioned renewals are queued and report the installed identity" {
+    var app = AppServer{};
+    global_provisioned = .{ .generation = 3, .leaf_sha256 = @splat(0xab), .client_ca_sha256 = @splat(0xcd) };
+    defer global_provisioned = null;
+    defer global_ephemeral_rotate_pending.store(false, .release);
+    const demo_generation = global_acme_generation;
+    const demo_state = global_acme_client.state;
+    const installed = "\"generation\":3,\"active_cert\":\"sha256:abababababababababababababababababababababababababababababababab\"," ++
+        "\"client_ca\":\"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}";
+
+    var buf: [512]u8 = undefined;
+    const queued = app.dispatchRawWithContext("POST /admin/acme/renew HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
+    try std.testing.expectEqual(@as(u16, 202), queued.status);
+    try std.testing.expectEqualStrings("{\"queued\":true,\"source\":\"provisioned\",\"rotations_requested\":1,\"rotations_completed\":0," ++ installed, queued.body.slice);
+    try std.testing.expect(global_ephemeral_rotate_pending.load(.acquire));
+    const status = app.dispatchRawWithContext("GET /admin/acme/status HTTP/1.1\r\nHost: localhost\r\n\r\n", null, 0, null, &buf);
+    try std.testing.expectEqual(@as(u16, 200), status.status);
+    try std.testing.expectEqualStrings("{\"source\":\"provisioned\",\"rotations_requested\":1,\"rotations_completed\":0," ++ installed, status.body.slice);
+    try std.testing.expectEqual(demo_generation, global_acme_generation);
+    try std.testing.expectEqual(demo_state, global_acme_client.state);
+
+    const renew = "POST /admin/acme/renew HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+    _ = app.dispatchRawWithContext(renew, null, 0, null, &buf);
+    try std.testing.expectEqual(@as(?u64, 2), takeRequestedRotation());
+    try std.testing.expectEqual(@as(?u64, null), takeRequestedRotation());
+    _ = app.dispatchRawWithContext(renew, null, 0, null, &buf);
+    try std.testing.expectEqual(@as(?u64, 3), takeRequestedRotation());
+}
+
+test "option values never consume the identity-source option" {
+    const Args = struct {
+        items: []const []const u8,
+        fn next(self: *@This()) ?[]const u8 {
+            if (self.items.len == 0) return null;
+            defer self.items = self.items[1..];
+            return self.items[0];
+        }
+    };
+    var args: Args = .{ .items = &.{ "8444", "-token-", "--mtls-provisioned-dir", "operator" } };
+    try std.testing.expectEqualStrings("8444", (try nextOperand(&args)).?);
+    // Other values keep their existing syntax, including a leading '-'.
+    try std.testing.expectEqualStrings("-token-", (try nextOperand(&args)).?);
+    try std.testing.expectError(error.MissingOptionValue, nextOperand(&args));
+    try std.testing.expectEqualStrings("operator", args.next().?);
+    try std.testing.expectEqual(null, try nextOperand(&args));
 }
 
 test "authenticated HTTP/3 requests use the deployed trust and route policy" {
@@ -1641,6 +1760,41 @@ fn ensureCertDirPemFiles(io: std.Io, cert_dir_path: []const u8) !bool {
     var key_buf: [acme.storage.pem_bytes_max]u8 = @splat(0);
     defer std.crypto.secureZero(u8, &key_buf);
     return acme.storage.loadOrCreateCertPair(io, dir, &cert_buf, &key_buf, generateLocalCertPair);
+}
+
+/// Each load reads at most this many bytes of a provisioned PEM file.
+const provisioned_pem_bytes_max: usize = 16 * 1024;
+
+/// Reads one coherent, bounded snapshot of an operator-provisioned mTLS
+/// directory and prepares the server identity that both listeners install. A
+/// set replaced while it is read is read again (see
+/// `acme.storage.ProvisionedSet`). The directory is only read and is never
+/// created or modified; no client key is read or written. Private key bytes
+/// are wiped before return.
+fn loadProvisionedIdentity(io: std.Io, dir_path: []const u8) !pki.x509.MtlsServerIdentity {
+    var ca_buf: [provisioned_pem_bytes_max]u8 = undefined;
+    var chain_buf: [provisioned_pem_bytes_max]u8 = undefined;
+    var key_buf: [provisioned_pem_bytes_max]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &key_buf);
+    var members = [_]acme.storage.ProvisionedMember{
+        .{ .name = "ca.pem", .kind = .certificate, .out = &ca_buf },
+        .{ .name = "server.crt", .kind = .certificate, .out = &chain_buf },
+        .{ .name = "server.key", .kind = .private_key, .out = &key_buf },
+    };
+    var set: acme.storage.ProvisionedSet = .{ .members = &members };
+    set.read(io, std.Io.Dir.cwd(), dir_path) catch |err| {
+        if (set.failed) |name| {
+            std.debug.print("--mtls-provisioned-dir {s}/{s}: {t}\n", .{ dir_path, name, err });
+        } else {
+            std.debug.print("--mtls-provisioned-dir {s}: {t}\n", .{ dir_path, err });
+        }
+        return err;
+    };
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    return pki.x509.initMtlsServerIdentity(members[0].bytes, members[1].bytes, members[2].bytes, now) catch |err| {
+        std.debug.print("--mtls-provisioned-dir {s}: {t}\n", .{ dir_path, err });
+        return err;
+    };
 }
 
 fn generateLocalCertPair(cert: *[acme.storage.pem_bytes_max]u8, key: *[acme.storage.pem_bytes_max]u8) !acme.storage.LoadedCertPair {
@@ -2081,6 +2235,22 @@ fn dispatchPumpRequest(
     };
 }
 
+/// Options that select the served identity. A value-taking option never takes
+/// one of these as its value, so a missing value cannot drop the identity
+/// source the operator asked for.
+const identity_source_options = [_][]const u8{"--mtls-provisioned-dir"};
+
+/// Returns the value for the option just read, or null when the arguments end.
+/// Values are otherwise returned as given, including ones that begin with '-';
+/// an identity-source option in that position is refused, not consumed.
+fn nextOperand(args: anytype) error{MissingOptionValue}!?[]const u8 {
+    const operand = args.next() orelse return null;
+    for (identity_source_options) |source| {
+        if (std.mem.eql(u8, operand, source)) return error.MissingOptionValue;
+    }
+    return operand;
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     initGlobalDefaults();
@@ -2096,6 +2266,7 @@ pub fn main(init: std.process.Init) !void {
     var show_help = false;
     var cert_dir: ?[]const u8 = null;
     var mtls_dir: ?[]const u8 = null;
+    var mtls_provisioned_dir: ?[]const u8 = null;
     var static_dir: ?[]const u8 = null;
     var cors_origin: ?[]const u8 = null;
     var origin_queue_prototype = false;
@@ -2134,27 +2305,29 @@ pub fn main(init: std.process.Init) !void {
             return routes.offlineDiff(init, old, new);
         }
         first_arg = false;
+        // Every error below is an option without a usable value.
+        errdefer std.debug.print("{s} requires a value\n", .{arg});
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             show_help = true;
         } else if (std.mem.eql(u8, arg, "--port")) {
-            if (args.next()) |p_str| port = std.fmt.parseInt(u16, p_str, 10) catch 8443;
+            if (try nextOperand(&args)) |p_str| port = std.fmt.parseInt(u16, p_str, 10) catch 8443;
         } else if (std.mem.eql(u8, arg, "--workers")) {
-            if (args.next()) |w_str| {
+            if (try nextOperand(&args)) |w_str| {
                 const parsed = std.fmt.parseInt(u32, w_str, 10) catch 1;
                 workers = std.math.clamp(parsed, 1, workers_max);
             }
         } else if (std.mem.eql(u8, arg, "--max-requests")) {
-            if (args.next()) |n_str| max_requests = std.fmt.parseInt(u32, n_str, 10) catch 0;
+            if (try nextOperand(&args)) |n_str| max_requests = std.fmt.parseInt(u32, n_str, 10) catch 0;
         } else if (std.mem.eql(u8, arg, "--h3-once")) {
             h3_max = 1;
         } else if (std.mem.eql(u8, arg, "--h3-max")) {
-            if (args.next()) |h_str| h3_max = std.fmt.parseInt(u32, h_str, 10) catch 0;
+            if (try nextOperand(&args)) |h_str| h3_max = std.fmt.parseInt(u32, h_str, 10) catch 0;
         } else if (std.mem.eql(u8, arg, "--stun-max")) {
-            if (args.next()) |s_str| stun_max = std.fmt.parseInt(u32, s_str, 10) catch 0;
+            if (try nextOperand(&args)) |s_str| stun_max = std.fmt.parseInt(u32, s_str, 10) catch 0;
         } else if (std.mem.eql(u8, arg, "--stun-port")) {
-            if (args.next()) |sp_str| stun_port = std.fmt.parseInt(u16, sp_str, 10) catch webrtc.default_media_port_base;
+            if (try nextOperand(&args)) |sp_str| stun_port = std.fmt.parseInt(u16, sp_str, 10) catch webrtc.default_media_port_base;
         } else if (std.mem.eql(u8, arg, "--rate-limit")) {
-            if (args.next()) |r_str| rate_limit_burst = std.fmt.parseInt(u32, r_str, 10) catch 0;
+            if (try nextOperand(&args)) |r_str| rate_limit_burst = std.fmt.parseInt(u32, r_str, 10) catch 0;
         } else if (std.mem.eql(u8, arg, "--proxy-v2")) {
             proxy_v2 = true;
         } else if (std.mem.eql(u8, arg, "--cors-origin")) {
@@ -2162,39 +2335,50 @@ pub fn main(init: std.process.Init) !void {
             if (value.len != 0 and value[0] == '-') return error.MissingCorsOrigin;
             cors_origin = value;
         } else if (std.mem.eql(u8, arg, "--static-dir")) {
-            static_dir = args.next();
+            static_dir = try nextOperand(&args);
         } else if (std.mem.eql(u8, arg, "--cert-dir")) {
-            cert_dir = args.next();
+            const value = args.next() orelse return error.MissingCertDir;
+            if (value.len == 0 or value[0] == '-') return error.MissingCertDir;
+            cert_dir = value;
         } else if (std.mem.eql(u8, arg, "--mtls-dir")) {
-            mtls_dir = args.next();
+            const value = args.next() orelse return error.MissingMtlsDir;
+            if (value.len == 0 or value[0] == '-') return error.MissingMtlsDir;
+            mtls_dir = value;
+        } else if (std.mem.eql(u8, arg, "--mtls-provisioned-dir")) {
+            const dir_arg = args.next() orelse return error.MissingMtlsProvisionedDir;
+            if (dir_arg.len == 0) return error.EmptyMtlsProvisionedDir;
+            if (dir_arg[0] == '-') return error.MissingMtlsProvisionedDir;
+            mtls_provisioned_dir = dir_arg;
         } else if (std.mem.eql(u8, arg, "--origin-queue-prototype")) {
             origin_queue_prototype = true;
         } else if (std.mem.eql(u8, arg, "--routes-file")) {
-            routes_path = args.next() orelse return error.MissingRouteTable;
+            routes_path = try nextOperand(&args) orelse return error.MissingRouteTable;
         } else if (std.mem.eql(u8, arg, "--config")) {
-            config_path = args.next();
+            config_path = try nextOperand(&args);
         } else if (std.mem.eql(u8, arg, "--upstream")) {
-            cli_upstream = args.next();
+            cli_upstream = try nextOperand(&args);
         } else if (std.mem.eql(u8, arg, "--acme-server")) {
-            acme_server = args.next();
+            const value = args.next() orelse return error.MissingAcmeServer;
+            if (value.len == 0 or value[0] == '-') return error.MissingAcmeServer;
+            acme_server = value;
         } else if (std.mem.eql(u8, arg, "--acme-domain")) {
-            if (args.next()) |d| acme_domain = d;
+            if (try nextOperand(&args)) |d| acme_domain = d;
         } else if (std.mem.eql(u8, arg, "--io-timeout-ms")) {
-            if (args.next()) |t_str| io_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch 5_000;
+            if (try nextOperand(&args)) |t_str| io_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch 5_000;
         } else if (std.mem.eql(u8, arg, "--max-body-bytes")) {
-            if (args.next()) |b_str| max_body_bytes = std.fmt.parseInt(u32, b_str, 10) catch 12_288;
+            if (try nextOperand(&args)) |b_str| max_body_bytes = std.fmt.parseInt(u32, b_str, 10) catch 12_288;
         } else if (std.mem.eql(u8, arg, "--admin-token-file")) {
-            admin_token_path = args.next() orelse return error.MissingAdminTokenFile;
+            admin_token_path = try nextOperand(&args) orelse return error.MissingAdminTokenFile;
         } else if (std.mem.eql(u8, arg, "--admin-token")) {
-            admin_token = args.next() orelse return error.MissingAdminToken;
+            admin_token = try nextOperand(&args) orelse return error.MissingAdminToken;
             if (admin_token.?.len == 0) return error.EmptyAdminToken;
         } else if (std.mem.eql(u8, arg, "--h3-probe")) {
-            if (args.next()) |p_str| h3_probe_port = std.fmt.parseInt(u16, p_str, 10) catch null;
-            if (args.next()) |path_str| h3_probe_path = path_str;
+            if ((try nextOperand(&args))) |p_str| h3_probe_port = std.fmt.parseInt(u16, p_str, 10) catch null;
+            if ((try nextOperand(&args))) |path_str| h3_probe_path = path_str;
         } else if (std.mem.eql(u8, arg, "--otlp-endpoint")) {
-            otlp_endpoint = args.next() orelse return error.MissingOtlpEndpoint;
+            otlp_endpoint = (try nextOperand(&args)) orelse return error.MissingOtlpEndpoint;
         } else if (std.mem.eql(u8, arg, "--otlp-timeout-ms")) {
-            const t_str = args.next() orelse return error.MissingOtlpTimeout;
+            const t_str = (try nextOperand(&args)) orelse return error.MissingOtlpTimeout;
             otlp_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch return error.InvalidOtlpTimeout;
             if (otlp_timeout_ms == 0) return error.InvalidOtlpTimeout;
         }
@@ -2208,11 +2392,15 @@ pub fn main(init: std.process.Init) !void {
                 "       sluice-server [--routes-file TABLE.json --admin-token TOKEN] [--origin-queue-prototype]\n" ++
                 "       sluice-server [--port <port>] [--workers <1..16>] [--max-requests <n>] [--h3-max <n>]\n" ++
                 "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--rate-limit <burst>]\n" ++
-                "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>] [--mtls-dir <dir>]\n" ++
+                "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>]\n" ++
+                "                     [--mtls-dir <dir> | --mtls-provisioned-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
                 "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n" ++
                 "                     [--otlp-endpoint http[s]://<host>[:port][/path]] [--otlp-timeout-ms <n>]\n" ++
-                "  --cors-origin      one exact origin or *, printable ASCII without spaces, at most {d} bytes\n",
+                "  --cors-origin      one exact origin or *, printable ASCII without spaces, at most {d} bytes\n" ++
+                "  --mtls-dir              generate a loopback test CA, server identity and client identity into <dir>\n" ++
+                "  --mtls-provisioned-dir  read ca.pem (client CA), server.crt (leaf and issuers) and server.key from <dir>;\n" ++
+                "                          nothing is generated or written there\n",
             .{cors_origin_bytes_max},
         );
         return;
@@ -2257,6 +2445,10 @@ pub fn main(init: std.process.Init) !void {
             try checkConfiguredCorsOrigin(origin);
             cors_origin = origin;
         }
+    }
+    if (mtls_provisioned_dir != null) {
+        if (mtls_dir != null) return error.ConflictingMtlsDirectories;
+        if (cert_dir != null or acme_server != null) return error.ConflictingCertificateSources;
     }
     if (cli_upstream) |up_spec| {
         const hp = try http_server.proxy.parseHostPort(up_spec);
@@ -2338,6 +2530,8 @@ pub fn main(init: std.process.Init) !void {
     var cert_pem_path: ?[]const u8 = null;
     var key_pem_path: ?[]const u8 = null;
     var cert_status: []const u8 = "ephemeral";
+    var provisioned_identity: ?pki.x509.MtlsServerIdentity = null;
+    defer if (provisioned_identity) |*identity| identity.deinit();
 
     if (mtls_dir) |mdir| {
         var root_ca = try pki.x509.generateCa("Sluice Root CA", null, 1, 86400);
@@ -2378,6 +2572,9 @@ pub fn main(init: std.process.Init) !void {
         cert_pem_path = try std.fmt.bufPrint(&cert_path_buf, "{s}/server.crt", .{mdir});
         key_pem_path = try std.fmt.bufPrint(&key_path_buf, "{s}/server.key", .{mdir});
         cert_status = "mtls-ca-chain";
+    } else if (mtls_provisioned_dir) |pdir| {
+        provisioned_identity = try loadProvisionedIdentity(io, pdir);
+        cert_status = "mtls-provisioned";
     } else if (cert_dir) |cdir| {
         const reloaded = try ensureCertDirPemFiles(io, cdir);
         var dir = try openSecureKeyDir(io, cdir);
@@ -2402,6 +2599,18 @@ pub fn main(init: std.process.Init) !void {
         .enable_h2 = build_options.enable_h2,
     });
     defer pump.deinit();
+    if (provisioned_identity) |*identity| {
+        defer {
+            identity.deinit();
+            provisioned_identity = null;
+        }
+        global_provisioned = .{
+            .generation = try pump.filter_ctx.reloadServerCredentials(identity.ctx),
+            .leaf_sha256 = identity.leaf_sha256,
+            .client_ca_sha256 = identity.client_ca_sha256,
+        };
+    }
+    const require_client_cert = cacert_pem_path != null or mtls_provisioned_dir != null;
     if (proxy_v2) {
         pump.setProxyV2Mode(.required);
         // Trust loopback proxy peers (127.0.0.0/8) on the local listener by default.
@@ -2437,7 +2646,7 @@ pub fn main(init: std.process.Init) !void {
             .io = io,
             .sock = &h3_udp.?,
             .tls_slot = &h3_slot.?,
-            .auth = .{ .io = io, .token = admin_token, .require_client_cert = cacert_pem_path != null, .cors_origin = cors_origin },
+            .auth = .{ .io = io, .token = admin_token, .require_client_cert = require_client_cert, .cors_origin = cors_origin },
             .h3_max = h3_max,
         }});
     }
@@ -2514,8 +2723,21 @@ pub fn main(init: std.process.Init) !void {
                 } else |_| {}
             } else |_| {}
         }
-        if (global_ephemeral_rotate_pending.swap(false, .acq_rel)) {
-            if (mtls_dir == null and cert_dir != null) {
+        if (takeRequestedRotation()) |requested| {
+            if (mtls_provisioned_dir) |pdir| {
+                // Each rotation reads a fresh checked snapshot; a refused one keeps the
+                // current certificate. Requests that arrive during the reload queue another.
+                const installed = rotateProvisionedIdentity(io, pump, h3_reload, pdir);
+                lockState();
+                const state = &global_provisioned.?;
+                if (installed) |next| {
+                    state.generation = next.generation;
+                    state.leaf_sha256 = next.leaf_sha256;
+                    state.client_ca_sha256 = next.client_ca_sha256;
+                } else |_| {}
+                state.rotations_completed = requested;
+                unlockState();
+            } else if (mtls_dir == null and cert_dir != null) {
                 const cdir = cert_dir.?;
                 if (openSecureKeyDir(io, cdir)) |opened| {
                     var cdir_handle = opened;
