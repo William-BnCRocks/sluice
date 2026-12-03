@@ -176,8 +176,12 @@ fn readUriSan(peer: *c.X509, buf: []u8) NameRead {
         if (data_len_i == 0) continue;
         const data_ptr = c.ASN1_STRING_get0_data(ia5) orelse return .unreadable;
         const data_len: usize = @intCast(data_len_i);
-        if (data_len > buf.len) return .too_long;
-        @memcpy(buf[0..data_len], data_ptr[0..data_len]);
+        const uri = data_ptr[0..data_len];
+        // AWS-LC copies IA5String bytes without checking their encoding. Check
+        // the entire selected URI before deciding whether its display fits.
+        for (uri) |ch| if (ch < 0x21 or ch > 0x7e) return .unreadable;
+        if (uri.len > buf.len) return .too_long;
+        @memcpy(buf[0..uri.len], uri);
         return .{ .text = data_len };
     }
     return .{ .text = 0 };
@@ -1046,9 +1050,15 @@ test "verified peer names: absent and empty names read as empty, unreadable name
         try std.testing.expect(f.read(&cn_buf, &san_buf) == null);
         try std.testing.expect(f.read(cn_buf[0..0], san_buf[0..0]) == null);
     }
-    // SAN extensions that are present but unusable: undecodable DER, and the
-    // extension twice.
-    for ([_]?[]const u8{ "\x30\x05\x86\x0aspi", null }) |der| {
+    // Reject invalid DER, control or non-ASCII bytes in the selected URI,
+    // and repeated extensions even when the caller has no space for the name.
+    for ([_]?[]const u8{
+        "\x30\x05\x86\x0aspi",
+        "\x30\x05\x86\x03a\x00b",
+        "\x30\x05\x86\x03a\x7fb",
+        "\x30\x05\x86\x03a\x80b",
+        null,
+    }) |der| {
         var f = try NameFixture.init();
         defer f.deinit();
         if (der) |bytes| {

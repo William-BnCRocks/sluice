@@ -245,9 +245,11 @@ const H2Connection = struct {
         return 0;
     }
 
-    fn onStreamClose(_: ?*c.nghttp2_session, stream_id: i32, _: u32, user_data: ?*anyopaque) callconv(.c) c_int {
+    fn onStreamClose(_: ?*c.nghttp2_session, stream_id: i32, error_code: u32, user_data: ?*anyopaque) callconv(.c) c_int {
         const pending: *Pending = @ptrCast(@alignCast(user_data.?));
-        if (stream_id == pending.stream_id) pending.closed = true;
+        if (stream_id != pending.stream_id) return 0;
+        if (error_code != c.NGHTTP2_NO_ERROR) return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+        pending.closed = true;
         return 0;
     }
 };
@@ -350,8 +352,8 @@ fn expectBodylessDenial(material: *const ClientMaterial, port: u16, what: []cons
     defer tls.close();
     const request = "HEAD /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     if (c.SSL_write(tls.ssl, request, request.len) != request.len) return error.TlsWriteFailed;
-    // Each read is bounded by the socket timeout and the exchange by this
-    // deadline; a reply that fills the buffer cannot be a bare 403 head.
+    // TLS may need several records, all within the same read deadline.
+    if (!core_io.poller.setNonBlocking(tls.stream.handle())) return error.TlsReadFailed;
     const deadline = std.Io.Clock.awake.now(tls.io).nanoseconds + 10 * std.time.ns_per_s;
     var received: [http_wire.header_bytes_max + 1]u8 = undefined;
     var len: usize = 0;
@@ -364,9 +366,14 @@ fn expectBodylessDenial(material: *const ClientMaterial, port: u16, what: []cons
             len += @intCast(got);
             continue;
         }
-        // Only a close_notify proves the server sent nothing more.
-        if (c.SSL_get_error(tls.ssl, got) != c.SSL_ERROR_ZERO_RETURN) return error.TlsReadFailed;
-        break;
+        const ssl_err = c.SSL_get_error(tls.ssl, got);
+        const remaining = deadline - std.Io.Clock.awake.now(tls.io).nanoseconds;
+        if (remaining <= 0) return error.ReadTimeout;
+        if (ssl_err == c.SSL_ERROR_ZERO_RETURN) break;
+        if (ssl_err != c.SSL_ERROR_WANT_READ and ssl_err != c.SSL_ERROR_WANT_WRITE) return error.TlsReadFailed;
+        var poller = core_io.Poller(1){};
+        if (!poller.add(tls.stream.handle(), 0, ssl_err == c.SSL_ERROR_WANT_READ, ssl_err == c.SSL_ERROR_WANT_WRITE)) return error.SocketPollFailed;
+        _ = poller.wait(@intCast(@divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
     }
     const head = http_wire.parseHttp1ResponseHead(received[0..len]) catch return error.UnexpectedTcpHeadResponse;
     try expectStatus(head.status, 403, what);
