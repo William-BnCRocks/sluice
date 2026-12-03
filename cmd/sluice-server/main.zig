@@ -1768,6 +1768,7 @@ const ScriptedStun = struct {
                 @memcpy(op.data_buffer[0..request.len], &request);
                 op.message_buffer[0].from = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 40000 } };
                 op.message_buffer[0].data = op.data_buffer[0..request.len];
+                op.message_buffer[0].flags = .{ .eor = false, .trunc = false, .ctrunc = false, .oob = false, .errqueue = false };
                 return .{ .net_receive = .{ null, 1 } };
             },
             .net_send => {
