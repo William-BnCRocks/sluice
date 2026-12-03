@@ -3,6 +3,30 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    const certificate_policy = b.addModule("certificate_policy", .{
+        .root_source_file = b.path("packages/tls/certificate_policy.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    // The core HTTPS TLS client is derived at build time from the compiler's
+    // own std source; packages/tls/derive_client.zig refuses unaudited sources.
+    const std_tls_client = std.Build.LazyPath.zig_lib.path(b, "std/crypto/tls/Client.zig");
+    const derive_module = b.createModule(.{
+        .root_source_file = b.path("packages/tls/derive_client.zig"),
+        .target = b.graph.host,
+    });
+    derive_module.addAnonymousImport("std_tls_client", .{ .root_source_file = std_tls_client });
+    const derive_tool = b.addExecutable(.{ .name = "derive_tls_client", .root_module = derive_module });
+    const derive = b.addRunArtifact(derive_tool);
+    derive.addFileArg(std_tls_client);
+    _ = b.addModule("verified_tls_client", .{
+        .root_source_file = derive.addOutputFileArg("Client.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "certificate_policy", .module = certificate_policy }},
+    });
+
     const Profile = enum { core, tls, h2, full };
     const default_profile: Profile = if (target.result.os.tag == .windows) .core else .full;
     const explicit_profile = b.option(Profile, "profile", "Opt-in transport profile: core (0 C deps; default on Windows), tls (AWS-LC only), h2 (AWS-LC + nghttp2), full (all C cores; default on POSIX)");
@@ -409,6 +433,9 @@ pub fn build(b: *std.Build) void {
         const run_tests = b.addRunArtifact(unit_tests);
         test_step.dependOn(&run_tests.step);
     }
+    // Certificate policy for the core HTTPS client and its build-time derive tool.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = certificate_policy })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = derive_module })).step);
 
     const audit_step = b.step("audit", "Check formatting, run package tests, and cross-compile Windows core-io and client tests");
     const fmt_check = b.addFmt(.{
