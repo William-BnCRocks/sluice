@@ -353,6 +353,7 @@ pub const Transport = struct {
 
 pub const Upload = @import("upload.zig").Upload;
 pub const ResponseProbe = @import("upload.zig").ResponseProbe;
+pub const CancelToken = core_io.CancelToken;
 
 pub const ResponseSink = struct {
     ctx: *anyopaque,
@@ -379,8 +380,14 @@ pub const RequestOptions = struct {
     read_timeout_ms: u32 = 5_000,
     write_timeout_ms: u32 = 5_000,
     /// Overall wall-clock deadline in milliseconds across the entire HTTP/1.1 or TLS 1.3 exchange
-    /// (`0` disables the overall wall-clock deadline and enforces only per-operation `read_timeout_ms` / `write_timeout_ms`).
+    /// (`0` disables the overall wall-clock deadline and enforces only per-operation `read_timeout_ms` / `write_timeout_ms`
+    /// plus `idle_timeout_ms` when set).
     total_timeout_ms: u32 = 30_000,
+    /// Progress-based idle timeout in milliseconds across dial, TLS negotiation, request/upload writes,
+    /// and response reads. Resets whenever bytes are transferred (`0` disables progress-based idle tracking).
+    idle_timeout_ms: u32 = 0,
+    /// Optional lock-free cooperative cancellation token checked alongside `std.Io.checkCancel()`.
+    cancel_token: ?*const CancelToken = null,
     /// Optional cap on the number of `transport.readFn` calls allowed across a single response head or body phase
     /// (`0` disables the call-count cap and relies on `max_body_bytes` plus time deadlines; set `> 0` to bound
     /// deterministic in-memory transports that have no wall-clock advancement).
@@ -765,30 +772,104 @@ fn computeWaitBudgetMs(io: std.Io, step_deadline_ns: ?i96) error{ReadTimeout}!i3
     return 60_000;
 }
 
+const TransferBudget = struct {
+    io: std.Io,
+    cancel: ?*const CancelToken = null,
+    total_deadline_ns: ?i96 = null,
+    idle_timeout_ms: u32 = 0,
+    idle_deadline_ns: ?i96 = null,
+    per_read_ms: u32 = 0,
+    per_write_ms: u32 = 0,
+
+    fn init(io: std.Io, opts: RequestOptions) TransferBudget {
+        return .{
+            .io = io,
+            .cancel = opts.cancel_token,
+            .total_deadline_ns = computeDeadlineFromTimeoutMs(io, opts.total_timeout_ms),
+            .idle_timeout_ms = opts.idle_timeout_ms,
+            .idle_deadline_ns = computeDeadlineFromTimeoutMs(io, opts.idle_timeout_ms),
+            .per_read_ms = opts.read_timeout_ms,
+            .per_write_ms = opts.write_timeout_ms,
+        };
+    }
+
+    fn noteProgress(self: *TransferBudget) void {
+        if (self.idle_timeout_ms > 0) {
+            self.idle_deadline_ns = computeDeadlineFromTimeoutMs(self.io, self.idle_timeout_ms);
+        }
+    }
+
+    fn checkActive(self: *const TransferBudget) error{ Canceled, ReadTimeout, IdleTimeout }!void {
+        try core_io.poller.checkCanceled(self.io, self.cancel);
+        const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+        if (self.total_deadline_ns) |dl| {
+            if (now_ns >= dl) return error.ReadTimeout;
+        }
+        if (self.idle_deadline_ns) |dl| {
+            if (now_ns >= dl) return error.IdleTimeout;
+        }
+    }
+
+    fn combinedBaseDeadline(self: *const TransferBudget) ?i96 {
+        return combineDeadlines(self.total_deadline_ns, self.idle_deadline_ns);
+    }
+
+    fn effectiveReadDeadline(self: *const TransferBudget) ?i96 {
+        return combineDeadlines(self.combinedBaseDeadline(), computeDeadlineFromTimeoutMs(self.io, self.per_read_ms));
+    }
+
+    fn effectiveWriteDeadline(self: *const TransferBudget) ?i96 {
+        return combineDeadlines(self.combinedBaseDeadline(), computeDeadlineFromTimeoutMs(self.io, self.per_write_ms));
+    }
+
+    fn effectiveStepDeadline(self: *const TransferBudget, per_op_ms: u32) ?i96 {
+        return combineDeadlines(self.combinedBaseDeadline(), computeDeadlineFromTimeoutMs(self.io, per_op_ms));
+    }
+
+    fn classifyTimeoutError(self: *const TransferBudget, is_write: bool, err: anyerror) anyerror {
+        if (err != error.ReadTimeout) return err;
+        const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+        if (self.total_deadline_ns) |dl| {
+            if (now_ns >= dl) return error.ReadTimeout;
+        }
+        if (self.idle_deadline_ns) |dl| {
+            if (now_ns >= dl) return error.IdleTimeout;
+        }
+        return if (is_write) error.WriteTimeout else error.ReadTimeout;
+    }
+
+    fn classifyConnectError(self: *const TransferBudget, err: anyerror) anyerror {
+        if (err != error.ConnectionTimedOut) return err;
+        const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+        if (self.total_deadline_ns) |dl| {
+            if (now_ns >= dl) return error.ReadTimeout;
+        }
+        if (self.idle_deadline_ns) |dl| {
+            if (now_ns >= dl) return error.IdleTimeout;
+        }
+        return err;
+    }
+};
+
 fn waitSocketReady(
     io: std.Io,
     handle: core_io.poller.SocketHandle,
     want_read: bool,
     want_write: bool,
     step_deadline_ns: ?i96,
+    cancel: ?*const CancelToken,
 ) error{ Canceled, ReadTimeout, SocketPollFailed }!void {
     var poller = core_io.Poller(1){};
     if (!poller.add(handle, 0, want_read, want_write)) return error.SocketPollFailed;
     while (true) {
-        try io.checkCancel();
+        try core_io.poller.checkCanceled(io, cancel);
         const wait_ms = try computeWaitBudgetMs(io, step_deadline_ns);
-        const ready = poller.wait(@min(wait_ms, 50));
+        const ready = poller.wait(@min(wait_ms, 25));
         if (ready > 0) return;
         if (step_deadline_ns) |dl| {
             if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ReadTimeout;
         }
     }
-}
-
-fn writeWaitError(io: std.Io, total_deadline: ?i96, err: anyerror) anyerror {
-    if (err != error.ReadTimeout) return err;
-    checkDeadline(io, total_deadline) catch return error.ReadTimeout;
-    return error.WriteTimeout;
 }
 
 fn socketHasInput(socket: core_io.poller.SocketHandle) bool {
@@ -802,7 +883,41 @@ const TcpTransportCtx = struct {
     stream: *core_io.os_driver.TcpStream,
     per_read_ms: u32 = 0,
     per_write_ms: u32 = 0,
-    deadline_ns: ?i96,
+    deadline_ns: ?i96 = null,
+    idle_timeout_ms: u32 = 0,
+    idle_deadline_ns: ?i96 = null,
+    cancel: ?*const CancelToken = null,
+
+    fn fromBudget(stream: *core_io.os_driver.TcpStream, budget: TransferBudget) TcpTransportCtx {
+        return .{
+            .io = budget.io,
+            .stream = stream,
+            .per_read_ms = budget.per_read_ms,
+            .per_write_ms = budget.per_write_ms,
+            .deadline_ns = budget.total_deadline_ns,
+            .idle_timeout_ms = budget.idle_timeout_ms,
+            .idle_deadline_ns = budget.idle_deadline_ns,
+            .cancel = budget.cancel,
+        };
+    }
+
+    fn budgetView(self: *const TcpTransportCtx) TransferBudget {
+        return .{
+            .io = self.io,
+            .cancel = self.cancel,
+            .total_deadline_ns = self.deadline_ns,
+            .idle_timeout_ms = self.idle_timeout_ms,
+            .idle_deadline_ns = self.idle_deadline_ns,
+            .per_read_ms = self.per_read_ms,
+            .per_write_ms = self.per_write_ms,
+        };
+    }
+
+    fn noteProgress(self: *TcpTransportCtx) void {
+        if (self.idle_timeout_ms > 0) {
+            self.idle_deadline_ns = computeDeadlineFromTimeoutMs(self.io, self.idle_timeout_ms);
+        }
+    }
 
     fn transport(self: *TcpTransportCtx) Transport {
         return .{
@@ -817,8 +932,7 @@ const TcpTransportCtx = struct {
 
     fn checkActive(ctx_raw: *anyopaque) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
-        try self.io.checkCancel();
-        try checkDeadline(self.io, self.deadline_ns);
+        try self.budgetView().checkActive();
     }
 
     fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
@@ -846,23 +960,24 @@ const TcpTransportCtx = struct {
 
         var remaining = data;
         while (remaining.len != 0) {
-            try self.io.checkCancel();
-            const step = combineDeadlines(self.deadline_ns, computeDeadlineFromTimeoutMs(self.io, self.per_write_ms));
-            try checkDeadline(self.io, self.deadline_ns);
+            const b = self.budgetView();
+            try b.checkActive();
+            const step = b.effectiveWriteDeadline();
             if (remaining.len != data.len) if (probe) |p| try p.check();
             const n = if (comptime builtin.os.tag == .windows) blk: {
                 const result = if (probe) |p|
-                    windows_socket.writeWatching(self.io, socket, remaining, step, p)
+                    windows_socket.writeWatchingWithCancel(self.io, socket, remaining, step, p, self.cancel)
                 else
-                    windows_socket.write(self.io, socket, remaining, step);
-                break :blk result catch |err| return writeWaitError(self.io, self.deadline_ns, err);
+                    windows_socket.writeWithCancel(self.io, socket, remaining, step, self.cancel);
+                break :blk result catch |err| return b.classifyTimeoutError(true, err);
             } else blk: {
                 while (true) {
-                    checkDeadline(self.io, step) catch |err| return writeWaitError(self.io, self.deadline_ns, err);
+                    try core_io.poller.checkCanceled(self.io, self.cancel);
+                    checkDeadline(self.io, step) catch |err| return b.classifyTimeoutError(true, err);
                     switch (core_io.poller.sendNonBlocking(socket, remaining)) {
                         .bytes => |n| break :blk n,
                         .would_block => {
-                            waitSocketReady(self.io, socket, probe != null, true, step) catch |err| return writeWaitError(self.io, self.deadline_ns, err);
+                            waitSocketReady(self.io, socket, probe != null, true, step, self.cancel) catch |err| return b.classifyTimeoutError(true, err);
                             if (probe) |p| try p.check();
                         },
                         .err => return error.WriteFailed,
@@ -870,36 +985,59 @@ const TcpTransportCtx = struct {
                 }
             };
             if (n == 0) return error.WriteFailed;
+            self.noteProgress();
             remaining = remaining[n..];
         }
-        try checkDeadline(self.io, self.deadline_ns);
+        try self.budgetView().checkActive();
     }
 
     fn readAvailable(ctx_raw: *anyopaque, buf: []u8) anyerror!?usize {
         const self: *TcpTransportCtx = @ptrCast(@alignCast(ctx_raw));
-        try self.io.checkCancel();
-        try checkDeadline(self.io, self.deadline_ns);
-        if (comptime builtin.os.tag == .windows) return windows_socket.readAvailable(self.io, self.stream.handle(), buf, self.deadline_ns);
+        const b = self.budgetView();
+        try b.checkActive();
+        if (comptime builtin.os.tag == .windows) {
+            const res = windows_socket.readAvailableWithCancel(self.io, self.stream.handle(), buf, b.combinedBaseDeadline(), self.cancel) catch |err| {
+                return b.classifyTimeoutError(false, err);
+            };
+            if (res) |n| {
+                if (n > 0) self.noteProgress();
+            }
+            return res;
+        }
         if (!socketHasInput(self.stream.handle())) return null;
-        return try self.stream.read(self.io, buf);
+        const n = try self.stream.read(self.io, buf);
+        if (n > 0) self.noteProgress();
+        return n;
     }
 
     fn read(ctx_raw: *anyopaque, buf: []u8) anyerror!usize {
         const self: *TcpTransportCtx = @ptrCast(@alignCast(ctx_raw));
-        const per_call_dl = computeDeadlineFromTimeoutMs(self.io, self.per_read_ms);
-        const eff_dl = combineDeadlines(self.deadline_ns, per_call_dl);
-        if (comptime builtin.os.tag == .windows) return windows_socket.read(self.io, self.stream.handle(), buf, eff_dl);
-        try waitSocketReady(self.io, self.stream.handle(), true, false, eff_dl);
+        const b = self.budgetView();
+        try b.checkActive();
+        const eff_dl = b.effectiveReadDeadline();
+        if (comptime builtin.os.tag == .windows) {
+            const n = windows_socket.readWithCancel(self.io, self.stream.handle(), buf, eff_dl, self.cancel) catch |err| {
+                return b.classifyTimeoutError(false, err);
+            };
+            if (n > 0) self.noteProgress();
+            return n;
+        }
+        waitSocketReady(self.io, self.stream.handle(), true, false, eff_dl, self.cancel) catch |err| {
+            return b.classifyTimeoutError(false, err);
+        };
         const n = self.stream.read(self.io, buf) catch |err| {
             const any_err: anyerror = err;
             if (any_err == error.WouldBlock or any_err == error.ConnectionTimedOut) {
-                return error.ReadTimeout;
+                return b.classifyTimeoutError(false, error.ReadTimeout);
             }
             if (eff_dl) |dl| {
-                if (std.Io.Clock.awake.now(self.io).nanoseconds >= dl) return error.ReadTimeout;
+                if (std.Io.Clock.awake.now(self.io).nanoseconds >= dl) {
+                    return b.classifyTimeoutError(false, error.ReadTimeout);
+                }
             }
             return err;
         };
+        if (n > 0) self.noteProgress();
         if (self.deadline_ns) |dl| {
             if (std.Io.Clock.awake.now(self.io).nanoseconds > dl) return error.ReadTimeout;
         }
@@ -917,18 +1055,15 @@ pub fn readResponseHead(
     wire_scratch: []u8,
     head_buf: []u8,
 ) !ResponseHead {
-    var tctx = TcpTransportCtx{
-        .io = io,
-        .stream = stream,
-        .per_read_ms = opts.read_timeout_ms,
-        .per_write_ms = opts.write_timeout_ms,
-        .deadline_ns = computeDeadlineFromTimeoutMs(io, opts.total_timeout_ms),
-    };
+    const budget = TransferBudget.init(io, opts);
+    try budget.checkActive();
+    var tctx = TcpTransportCtx.fromBudget(stream, budget);
     return readResponseHeadOnTransport(tctx.transport(), opts, wire_scratch, head_buf);
 }
 
-/// Connects to `addr` (enforcing `opts.ssrf_policy`), applies read/write timeouts,
-/// wipes outbound credential headers after write, and returns the decoded `ClientResponse`.
+/// Connects to `addr` (enforcing `opts.ssrf_policy`), applies read/write/idle timeouts
+/// and cooperative cancellation, wipes outbound credential headers after write, and
+/// returns the decoded `ClientResponse`.
 pub fn requestHttp1(
     io: std.Io,
     addr: core_io.Address,
@@ -939,20 +1074,20 @@ pub fn requestHttp1(
     if (opts.enforce_ssrf and isSsrfBlockedWithPolicy(.{ .v4 = addr.ip_v4 }, opts.ssrf_policy)) {
         return error.SsrfBlocked;
     }
-    var stream = try core_io.os_driver.TcpStream.connect(io, addr);
+    var budget = TransferBudget.init(io, opts);
+    try budget.checkActive();
+
+    const dial_deadline = budget.combinedBaseDeadline();
+    var stream = core_io.os_driver.TcpStream.connectBounded(io, addr, dial_deadline, budget.cancel) catch |err| {
+        return budget.classifyConnectError(err);
+    };
     defer stream.close(io);
+    budget.noteProgress();
     stream.setTimeouts(opts.read_timeout_ms, opts.write_timeout_ms);
 
-    var tctx = TcpTransportCtx{
-        .io = io,
-        .stream = &stream,
-        .per_read_ms = opts.read_timeout_ms,
-        .per_write_ms = opts.write_timeout_ms,
-        .deadline_ns = computeDeadlineFromTimeoutMs(io, opts.total_timeout_ms),
-    };
+    var tctx = TcpTransportCtx.fromBudget(&stream, budget);
     const response = try executeOnTransport(tctx.transport(), opts, wire_scratch, resp_buf);
-    try io.checkCancel();
-    try checkDeadline(io, tctx.deadline_ns);
+    try tctx.budgetView().checkActive();
     return response;
 }
 
@@ -962,12 +1097,46 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
     ssl: *c.SSL,
     per_read_ms: u32 = 0,
     per_write_ms: u32 = 0,
-    deadline_ns: ?i96,
+    deadline_ns: ?i96 = null,
+    idle_timeout_ms: u32 = 0,
+    idle_deadline_ns: ?i96 = null,
+    cancel: ?*const CancelToken = null,
+
+    fn fromBudget(stream: *const core_io.os_driver.TcpStream, ssl: *c.SSL, budget: TransferBudget) @This() {
+        return .{
+            .io = budget.io,
+            .stream = stream,
+            .ssl = ssl,
+            .per_read_ms = budget.per_read_ms,
+            .per_write_ms = budget.per_write_ms,
+            .deadline_ns = budget.total_deadline_ns,
+            .idle_timeout_ms = budget.idle_timeout_ms,
+            .idle_deadline_ns = budget.idle_deadline_ns,
+            .cancel = budget.cancel,
+        };
+    }
+
+    fn budgetView(self: *const @This()) TransferBudget {
+        return .{
+            .io = self.io,
+            .cancel = self.cancel,
+            .total_deadline_ns = self.deadline_ns,
+            .idle_timeout_ms = self.idle_timeout_ms,
+            .idle_deadline_ns = self.idle_deadline_ns,
+            .per_read_ms = self.per_read_ms,
+            .per_write_ms = self.per_write_ms,
+        };
+    }
+
+    fn noteProgress(self: *@This()) void {
+        if (self.idle_timeout_ms > 0) {
+            self.idle_deadline_ns = computeDeadlineFromTimeoutMs(self.io, self.idle_timeout_ms);
+        }
+    }
 
     fn checkActive(ctx_raw: *anyopaque) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
-        try self.io.checkCancel();
-        try checkDeadline(self.io, self.deadline_ns);
+        try self.budgetView().checkActive();
     }
 
     fn writeAll(ctx_raw: *anyopaque, data: []const u8) anyerror!void {
@@ -986,13 +1155,15 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
         while (written < data.len) {
             if (written != 0) if (probe) |p| try p.check();
             const rem = @min(data.len - written, std.math.maxInt(c_int));
-            const step_dl = combineDeadlines(self.deadline_ns, computeDeadlineFromTimeoutMs(self.io, self.per_write_ms));
+            const b = self.budgetView();
+            const step_dl = b.effectiveWriteDeadline();
             while (true) {
-                try self.io.checkCancel();
-                checkDeadline(self.io, step_dl) catch |err| return writeWaitError(self.io, self.deadline_ns, err);
+                try core_io.poller.checkCanceled(self.io, self.cancel);
+                checkDeadline(self.io, step_dl) catch |err| return b.classifyTimeoutError(true, err);
                 const n = c.SSL_write(self.ssl, data.ptr + written, @intCast(rem));
                 if (n > 0) {
                     written += @intCast(n);
+                    self.noteProgress();
                     break;
                 }
                 const ssl_err = c.SSL_get_error(self.ssl, n);
@@ -1003,7 +1174,8 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                         ssl_err == c.SSL_ERROR_WANT_READ or probe != null,
                         ssl_err == c.SSL_ERROR_WANT_WRITE,
                         step_dl,
-                    ) catch |err| return writeWaitError(self.io, self.deadline_ns, err);
+                        self.cancel,
+                    ) catch |err| return b.classifyTimeoutError(true, err);
                     if (probe) |p| try p.check();
                     continue;
                 }
@@ -1012,7 +1184,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                         const err_no = std.c._errno().*;
                         if (err_no == @backingInt(std.posix.E.INTR)) continue;
                         if (err_no == @backingInt(std.posix.E.AGAIN)) {
-                            waitSocketReady(self.io, self.stream.handle(), probe != null, true, step_dl) catch |err| return writeWaitError(self.io, self.deadline_ns, err);
+                            waitSocketReady(self.io, self.stream.handle(), probe != null, true, step_dl, self.cancel) catch |err| return b.classifyTimeoutError(true, err);
                             if (probe) |p| try p.check();
                             continue;
                         }
@@ -1021,16 +1193,18 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                 return error.TlsWriteFailed;
             }
         }
-        try checkDeadline(self.io, self.deadline_ns);
+        try self.budgetView().checkActive();
     }
 
     fn readAvailable(ctx_raw: *anyopaque, buf: []u8) anyerror!?usize {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
-        try self.io.checkCancel();
-        try checkDeadline(self.io, self.deadline_ns);
+        try self.budgetView().checkActive();
         if (c.SSL_has_pending(self.ssl) == 0 and !socketHasInput(self.stream.handle())) return null;
         const n = c.SSL_read(self.ssl, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(c_int))));
-        if (n > 0) return @intCast(n);
+        if (n > 0) {
+            self.noteProgress();
+            return @intCast(n);
+        }
         const ssl_err = c.SSL_get_error(self.ssl, n);
         if (comptime builtin.os.tag != .windows) {
             if (ssl_err == c.SSL_ERROR_SYSCALL) {
@@ -1048,16 +1222,19 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
     fn read(ctx_raw: *anyopaque, buf: []u8) anyerror!usize {
         const self: *@This() = @ptrCast(@alignCast(ctx_raw));
         if (!core_io.poller.setNonBlocking(self.stream.handle())) return error.TlsReadFailed;
-        const per_call_dl = computeDeadlineFromTimeoutMs(self.io, self.per_read_ms);
-        const eff_dl = combineDeadlines(self.deadline_ns, per_call_dl);
+        const b = self.budgetView();
+        const eff_dl = b.effectiveReadDeadline();
 
         while (true) {
-            try self.io.checkCancel();
+            try core_io.poller.checkCanceled(self.io, self.cancel);
             if (eff_dl) |dl| {
-                if (std.Io.Clock.awake.now(self.io).nanoseconds >= dl) return error.ReadTimeout;
+                if (std.Io.Clock.awake.now(self.io).nanoseconds >= dl) {
+                    return b.classifyTimeoutError(false, error.ReadTimeout);
+                }
             }
             const n = c.SSL_read(self.ssl, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(c_int))));
             if (n > 0) {
+                self.noteProgress();
                 if (self.deadline_ns) |dl| {
                     if (std.Io.Clock.awake.now(self.io).nanoseconds > dl) return error.ReadTimeout;
                 }
@@ -1072,8 +1249,10 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                     ssl_err == c.SSL_ERROR_WANT_READ,
                     ssl_err == c.SSL_ERROR_WANT_WRITE,
                     eff_dl,
+                    self.cancel,
                 ) catch |err| switch (err) {
-                    error.ReadTimeout, error.Canceled => return err,
+                    error.ReadTimeout => return b.classifyTimeoutError(false, error.ReadTimeout),
+                    error.Canceled => return err,
                     error.SocketPollFailed => return error.TlsReadFailed,
                 };
                 continue;
@@ -1083,8 +1262,9 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                     const err_no = std.c._errno().*;
                     if (err_no == @backingInt(std.posix.E.INTR)) continue;
                     if (err_no == @backingInt(std.posix.E.AGAIN)) {
-                        waitSocketReady(self.io, self.stream.handle(), true, false, eff_dl) catch |err| switch (err) {
-                            error.ReadTimeout, error.Canceled => return err,
+                        waitSocketReady(self.io, self.stream.handle(), true, false, eff_dl, self.cancel) catch |err| switch (err) {
+                            error.ReadTimeout => return b.classifyTimeoutError(false, error.ReadTimeout),
+                            error.Canceled => return err,
                             error.SocketPollFailed => return error.TlsReadFailed,
                         };
                         continue;
@@ -1092,7 +1272,9 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                 }
             }
             if (eff_dl) |dl| {
-                if (std.Io.Clock.awake.now(self.io).nanoseconds >= dl) return error.ReadTimeout;
+                if (std.Io.Clock.awake.now(self.io).nanoseconds >= dl) {
+                    return b.classifyTimeoutError(false, error.ReadTimeout);
+                }
             }
             return error.TlsReadFailed;
         }
@@ -1146,8 +1328,14 @@ pub fn requestTls13(
         c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_PEER, null);
     }
 
-    var stream = try core_io.os_driver.TcpStream.connect(io, addr);
+    var budget = TransferBudget.init(io, tls_opts.request);
+    try budget.checkActive();
+
+    var stream = core_io.os_driver.TcpStream.connectBounded(io, addr, budget.combinedBaseDeadline(), budget.cancel) catch |err| {
+        return budget.classifyConnectError(err);
+    };
     defer stream.close(io);
+    budget.noteProgress();
     stream.setTimeouts(tls_opts.request.read_timeout_ms, tls_opts.request.write_timeout_ms);
 
     const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
@@ -1180,12 +1368,9 @@ pub fn requestTls13(
         }
     }
 
-    const total_deadline_ns = computeDeadlineFromTimeoutMs(io, tls_opts.request.total_timeout_ms);
     if (!core_io.poller.setNonBlocking(stream.handle())) return error.TlsHandshakeFailed;
     while (true) {
-        if (total_deadline_ns) |dl| {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ReadTimeout;
-        }
+        try budget.checkActive();
         const rc = c.SSL_connect(ssl);
         if (rc == 1) break;
         const ssl_err = c.SSL_get_error(ssl, rc);
@@ -1194,15 +1379,17 @@ pub fn requestTls13(
                 tls_opts.request.read_timeout_ms
             else
                 tls_opts.request.write_timeout_ms;
-            const step_dl = combineDeadlines(total_deadline_ns, computeDeadlineFromTimeoutMs(io, per_op_ms));
+            const step_dl = budget.effectiveStepDeadline(per_op_ms);
             waitSocketReady(
                 io,
                 stream.handle(),
                 ssl_err == c.SSL_ERROR_WANT_READ,
                 ssl_err == c.SSL_ERROR_WANT_WRITE,
                 step_dl,
+                budget.cancel,
             ) catch |err| switch (err) {
-                error.ReadTimeout, error.Canceled => return err,
+                error.ReadTimeout => return budget.classifyTimeoutError(ssl_err == c.SSL_ERROR_WANT_WRITE, error.ReadTimeout),
+                error.Canceled => return err,
                 error.SocketPollFailed => return error.TlsHandshakeFailed,
             };
             continue;
@@ -1212,12 +1399,10 @@ pub fn requestTls13(
                 const err_no = std.c._errno().*;
                 if (err_no == @backingInt(std.posix.E.INTR)) continue;
                 if (err_no == @backingInt(std.posix.E.AGAIN)) {
-                    const step_dl = combineDeadlines(
-                        total_deadline_ns,
-                        computeDeadlineFromTimeoutMs(io, tls_opts.request.read_timeout_ms),
-                    );
-                    waitSocketReady(io, stream.handle(), true, false, step_dl) catch |err| switch (err) {
-                        error.ReadTimeout, error.Canceled => return err,
+                    const step_dl = budget.effectiveReadDeadline();
+                    waitSocketReady(io, stream.handle(), true, false, step_dl, budget.cancel) catch |err| switch (err) {
+                        error.ReadTimeout => return budget.classifyTimeoutError(false, error.ReadTimeout),
+                        error.Canceled => return err,
                         error.SocketPollFailed => return error.TlsHandshakeFailed,
                     };
                     continue;
@@ -1226,6 +1411,7 @@ pub fn requestTls13(
         }
         return error.TlsHandshakeFailed;
     }
+    budget.noteProgress();
     defer _ = c.SSL_shutdown(ssl);
 
     if (tls_opts.expected_spki_sha256 != null or tls_opts.revocations != null) {
@@ -1241,14 +1427,7 @@ pub fn requestTls13(
         }
     }
 
-    var tctx = TlsTransportCtx{
-        .io = io,
-        .stream = &stream,
-        .ssl = ssl,
-        .per_read_ms = tls_opts.request.read_timeout_ms,
-        .per_write_ms = tls_opts.request.write_timeout_ms,
-        .deadline_ns = total_deadline_ns,
-    };
+    var tctx = TlsTransportCtx.fromBudget(&stream, ssl, budget);
     const response = try executeOnTransport(.{
         .ctx = &tctx,
         .writeAllFn = TlsTransportCtx.writeAll,
@@ -1257,8 +1436,7 @@ pub fn requestTls13(
         .readAvailableFn = TlsTransportCtx.readAvailable,
         .checkActiveFn = TlsTransportCtx.checkActive,
     }, tls_opts.request, wire_scratch, resp_buf);
-    try io.checkCancel();
-    try checkDeadline(io, tctx.deadline_ns);
+    try tctx.budgetView().checkActive();
     return response;
 }
 
@@ -1460,7 +1638,7 @@ test "canceling a POSIX socket wait returns before its deadline" {
     var task = try io.concurrent(struct {
         fn wait(task_io: std.Io, socket: core_io.poller.SocketHandle, ready: *std.Io.Event) !void {
             ready.set(task_io);
-            try waitSocketReady(task_io, socket, true, false, computeDeadlineFromTimeoutMs(task_io, 5000));
+            try waitSocketReady(task_io, socket, true, false, computeDeadlineFromTimeoutMs(task_io, 5000), null);
         }
     }.wait, .{ io, stream.handle(), &started });
     defer _ = task.cancel(io) catch {};
@@ -1923,4 +2101,284 @@ test {
     _ = windows_socket;
     _ = @import("streaming_test.zig");
     _ = @import("streaming_socket_test.zig");
+}
+
+test "requestHttp1 progressing transfer exceeds idle_timeout_ms when bytes keep flowing" {
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+    defer listener.close(io);
+
+    const Server = struct {
+        fn run(srv_io: std.Io, l: *core_io.os_driver.TcpListener) void {
+            var conn = l.accept(srv_io) catch return;
+            defer conn.close(srv_io);
+            var req_buf: [512]u8 = undefined;
+            _ = conn.read(srv_io, &req_buf) catch return;
+            conn.writeAll(srv_io, "HTTP/1.1 200 OK\r\nContent-Length: 24\r\nConnection: close\r\n\r\n") catch return;
+            for (0..6) |_| {
+                srv_io.sleep(std.Io.Duration.fromMilliseconds(40), .awake) catch return;
+                conn.writeAll(srv_io, "abcd") catch return;
+            }
+        }
+    };
+    const thr = try std.Thread.spawn(.{}, Server.run, .{ io, &listener });
+    defer thr.join();
+
+    var wire: [512]u8 = undefined;
+    var resp: [512]u8 = undefined;
+    const r = try requestHttp1(io, listener.bound_addr, .{
+        .method = .GET,
+        .path = "/progress",
+        .host = "127.0.0.1",
+        .enforce_ssrf = false,
+        .read_timeout_ms = 0,
+        .write_timeout_ms = 0,
+        .total_timeout_ms = 0,
+        .idle_timeout_ms = 140,
+    }, &wire, &resp);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expectEqualStrings("abcdabcdabcdabcdabcdabcd", r.body);
+}
+
+test "requestHttp1 exits with IdleTimeout when peer never replies" {
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+    defer listener.close(io);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const Server = struct {
+        fn run(srv_io: std.Io, l: *core_io.os_driver.TcpListener, done: *std.atomic.Value(bool)) void {
+            var conn = l.accept(srv_io) catch return;
+            defer conn.close(srv_io);
+            while (!done.load(.acquire)) {
+                srv_io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+            }
+        }
+    };
+    const thr = try std.Thread.spawn(.{}, Server.run, .{ io, &listener, &stop });
+    defer {
+        stop.store(true, .release);
+        thr.join();
+    }
+
+    var wire: [512]u8 = undefined;
+    var resp: [512]u8 = undefined;
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.IdleTimeout, requestHttp1(io, listener.bound_addr, .{
+        .method = .GET,
+        .path = "/silent",
+        .host = "127.0.0.1",
+        .enforce_ssrf = false,
+        .read_timeout_ms = 5_000,
+        .write_timeout_ms = 5_000,
+        .total_timeout_ms = 5_000,
+        .idle_timeout_ms = 100,
+    }, &wire, &resp));
+    const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start_ns, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 1_500);
+}
+
+test "requestHttp1 exits with IdleTimeout when upload peer stops reading" {
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+    defer listener.close(io);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const Server = struct {
+        fn run(srv_io: std.Io, l: *core_io.os_driver.TcpListener, done: *std.atomic.Value(bool)) void {
+            var conn = l.accept(srv_io) catch return;
+            defer conn.close(srv_io);
+            while (!done.load(.acquire)) {
+                srv_io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+            }
+        }
+    };
+    const thr = try std.Thread.spawn(.{}, Server.run, .{ io, &listener, &stop });
+    defer {
+        stop.store(true, .release);
+        thr.join();
+    }
+
+    const BigUpload = struct {
+        remaining: u64 = 16 * 1024 * 1024,
+        reader: std.Io.Reader,
+
+        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("reader", r);
+            if (self.remaining == 0) return error.EndOfStream;
+            const chunk = limit.minInt(@intCast(@min(self.remaining, 16 * 1024)));
+            var zeros: [16 * 1024]u8 = @splat('Z');
+            const n = try w.write(zeros[0..chunk]);
+            self.remaining -= n;
+            return n;
+        }
+    };
+    var reader_buf: [1024]u8 = undefined;
+    var up = BigUpload{
+        .reader = .{
+            .vtable = &.{ .stream = BigUpload.stream },
+            .buffer = &reader_buf,
+            .seek = 0,
+            .end = 0,
+        },
+    };
+    var wire: [16 * 1024]u8 = undefined;
+    var resp: [1024]u8 = undefined;
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.IdleTimeout, requestHttp1(io, listener.bound_addr, .{
+        .method = .POST,
+        .path = "/upload",
+        .host = "127.0.0.1",
+        .enforce_ssrf = false,
+        .upload = .{ .reader = &up.reader, .length = up.remaining },
+        .read_timeout_ms = 5_000,
+        .write_timeout_ms = 5_000,
+        .total_timeout_ms = 5_000,
+        .idle_timeout_ms = 120,
+    }, &wire, &resp));
+    const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start_ns, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 2_000);
+}
+
+test "CancelToken aborts stalled requestHttp1 promptly and releases the socket" {
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+    defer listener.close(io);
+
+    var peer_saw_eof = std.atomic.Value(bool).init(false);
+    const Server = struct {
+        fn run(srv_io: std.Io, l: *core_io.os_driver.TcpListener, saw_eof: *std.atomic.Value(bool)) void {
+            var conn = l.accept(srv_io) catch return;
+            defer conn.close(srv_io);
+            var req_buf: [512]u8 = undefined;
+            _ = conn.read(srv_io, &req_buf) catch return;
+            // Block waiting for the canceled client to close the socket.
+            var eof_buf: [16]u8 = undefined;
+            const n = conn.read(srv_io, &eof_buf) catch 0;
+            if (n == 0) saw_eof.store(true, .release);
+        }
+    };
+    const srv_thr = try std.Thread.spawn(.{}, Server.run, .{ io, &listener, &peer_saw_eof });
+    defer srv_thr.join();
+
+    var token = CancelToken{};
+    const Canceler = struct {
+        fn run(c_io: std.Io, tok: *CancelToken) void {
+            c_io.sleep(std.Io.Duration.fromMilliseconds(45), .awake) catch {};
+            tok.cancel();
+        }
+    };
+    const cancel_thr = try std.Thread.spawn(.{}, Canceler.run, .{ io, &token });
+    defer cancel_thr.join();
+
+    var wire: [512]u8 = undefined;
+    var resp: [512]u8 = undefined;
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.Canceled, requestHttp1(io, listener.bound_addr, .{
+        .method = .GET,
+        .path = "/cancel-me",
+        .host = "127.0.0.1",
+        .enforce_ssrf = false,
+        .read_timeout_ms = 5_000,
+        .write_timeout_ms = 5_000,
+        .total_timeout_ms = 5_000,
+        .cancel_token = &token,
+    }, &wire, &resp));
+    const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start_ns, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 1_000);
+
+    // Pre-canceled token aborts dial immediately without connecting.
+    try std.testing.expectError(error.Canceled, core_io.os_driver.TcpStream.connectBounded(io, listener.bound_addr, null, &token));
+    try std.testing.expectError(error.Canceled, requestHttp1(io, listener.bound_addr, .{
+        .method = .GET,
+        .path = "/pre-canceled",
+        .host = "127.0.0.1",
+        .enforce_ssrf = false,
+        .cancel_token = &token,
+    }, &wire, &resp));
+
+    for (0..40) |_| {
+        if (peer_saw_eof.load(.acquire)) break;
+        try io.sleep(std.Io.Duration.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(peer_saw_eof.load(.acquire));
+}
+
+test "requestTls13 enforces idle_timeout_ms and CancelToken during stalled TLS negotiation" {
+    if (!build_options.enable_tls) return error.SkipZigTest;
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+    defer listener.close(io);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const SilentTlsPeer = struct {
+        fn run(srv_io: std.Io, l: *core_io.os_driver.TcpListener, done: *std.atomic.Value(bool)) void {
+            for (0..2) |_| {
+                var conn = l.accept(srv_io) catch return;
+                defer conn.close(srv_io);
+                var buf: [512]u8 = undefined;
+                _ = conn.read(srv_io, &buf) catch {};
+                while (!done.load(.acquire)) {
+                    srv_io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+                    if (core_io.poller.recvNonBlocking(conn.handle(), &buf) == .eof) break;
+                }
+            }
+        }
+    };
+    const thr = try std.Thread.spawn(.{}, SilentTlsPeer.run, .{ io, &listener, &stop });
+    defer {
+        stop.store(true, .release);
+        thr.join();
+    }
+
+    var wire: [512]u8 = undefined;
+    var resp: [512]u8 = undefined;
+
+    // 1. Stalled TLS handshake hits IdleTimeout.
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.IdleTimeout, requestTls13(io, listener.bound_addr, .{
+        .server_name = "localhost",
+        .verify_peer = false,
+        .request = .{
+            .method = .GET,
+            .path = "/tls-idle",
+            .host = "localhost",
+            .enforce_ssrf = false,
+            .read_timeout_ms = 5_000,
+            .write_timeout_ms = 5_000,
+            .total_timeout_ms = 5_000,
+            .idle_timeout_ms = 100,
+        },
+    }, &wire, &resp));
+    const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start_ns, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 1_500);
+
+    // 2. Explicit CancelToken aborts stalled TLS handshake promptly.
+    var token = CancelToken{};
+    const Canceler = struct {
+        fn run(c_io: std.Io, tok: *CancelToken) void {
+            c_io.sleep(std.Io.Duration.fromMilliseconds(45), .awake) catch {};
+            tok.cancel();
+        }
+    };
+    const cancel_thr = try std.Thread.spawn(.{}, Canceler.run, .{ io, &token });
+    defer cancel_thr.join();
+
+    const cancel_start = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.Canceled, requestTls13(io, listener.bound_addr, .{
+        .server_name = "localhost",
+        .verify_peer = false,
+        .request = .{
+            .method = .GET,
+            .path = "/tls-cancel",
+            .host = "localhost",
+            .enforce_ssrf = false,
+            .read_timeout_ms = 5_000,
+            .write_timeout_ms = 5_000,
+            .total_timeout_ms = 5_000,
+            .cancel_token = &token,
+        },
+    }, &wire, &resp));
+    const cancel_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - cancel_start, std.time.ns_per_ms);
+    try std.testing.expect(cancel_ms < 1_000);
 }
