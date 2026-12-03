@@ -319,6 +319,13 @@ fn expectServed(material: *ClientMaterial, port: u16, response: []u8) !void {
     try expectHealthyQuic(&quic);
 }
 
+/// A HEAD over a new TCP connection gets a 403 without a body.
+fn expectBodylessDenial(material: *const ClientMaterial, port: u16, response: []u8, what: []const u8) !void {
+    const head = try material.requestTcp(port, .{ .method = .HEAD, .path = "/healthz", .enforce_ssrf = false }, response);
+    try expectStatus(head.status, 403, what);
+    if (head.body.len != 0) return error.UnexpectedTcpHeadBody;
+}
+
 /// The server's TLS checks turn `material` away over both TCP and QUIC.
 fn expectRefusedEverywhere(material: *ClientMaterial, port: u16, response: []u8, accepted: anyerror) !void {
     try expectClientRefused(material.getTcp(port, response), accepted);
@@ -990,23 +997,24 @@ pub fn main(init: std.process.Init) !void {
     defer revoked_leaf.deinit();
     var synced_leaf = try pki.x509.issueLeaf(&inter, "synced-client", "URI:spiffe://operator/synced", .client_auth, 701, 3600);
     defer synced_leaf.deinit();
-    // The TLS chain verifies, but its URI SAN cannot fit the server's peer
-    // metadata buffer. It must be refused instead of treated as anonymous.
-    var oversized_san: [301]u8 = @splat('x');
+    // The TLS chain verifies, but its 296-byte URI SAN is longer than the
+    // server's 256-byte name buffer. Its verified serial and issuer still
+    // identify it, so ordinary routes serve it until serial 702 is revoked.
+    var long_name_san: [301]u8 = @splat('x');
     const uri_prefix = "URI:spiffe://operator/";
-    @memcpy(oversized_san[0..uri_prefix.len], uri_prefix);
-    oversized_san[oversized_san.len - 1] = 0;
-    const oversized_san_z: [*:0]const u8 = @ptrCast(&oversized_san);
-    var oversized_leaf = try pki.x509.issueLeaf(&inter, "oversized-client", oversized_san_z, .client_auth, 702, 3600);
-    defer oversized_leaf.deinit();
+    @memcpy(long_name_san[0..uri_prefix.len], uri_prefix);
+    long_name_san[long_name_san.len - 1] = 0;
+    const long_name_san_z: [*:0]const u8 = @ptrCast(&long_name_san);
+    var long_name_leaf = try pki.x509.issueLeaf(&inter, "long-name-client", long_name_san_z, .client_auth, 702, 3600);
+    defer long_name_leaf.deinit();
     var revoked_paths: [3][512]u8 = undefined;
     var revoked_client = try writeClient(io, scratch, scratch_path, "revoked-client", &ca_pem, &revoked_leaf, &inter, &revoked_paths);
     var synced_paths: [3][512]u8 = undefined;
     var synced_client = try writeClient(io, scratch, scratch_path, "synced-client", &ca_pem, &synced_leaf, &inter, &synced_paths);
-    var oversized_paths: [3][512]u8 = undefined;
-    var oversized_client = try writeClient(io, scratch, scratch_path, "oversized-client", &ca_pem, &oversized_leaf, &inter, &oversized_paths);
+    var long_name_paths: [3][512]u8 = undefined;
+    var long_name_client = try writeClient(io, scratch, scratch_path, "long-name-client", &ca_pem, &long_name_leaf, &inter, &long_name_paths);
 
-    var revoking = try fx.start("revocation.log", &.{ "--port", "0", "--h3-max", "16", "--admin-token", rotation_token, "--mtls-provisioned-dir", "operator" });
+    var revoking = try fx.start("revocation.log", &.{ "--port", "0", "--h3-max", "32", "--admin-token", rotation_token, "--mtls-provisioned-dir", "operator" });
     var revoking_running = true;
     defer if (revoking_running) {
         _ = stop(io, &revoking.child) catch {};
@@ -1019,11 +1027,12 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(try held.get("/api/jobs/1"), 200, "held connection before revocation");
     try expectStatus((try revoked_client.getTcp(revoking_port, &response)).status, 200, "revoked client before revocation");
     try expectStatus((try synced_client.getTcp(revoking_port, &response)).status, 200, "synced client before revocation");
-    try expectStatus((try oversized_client.getTcp(revoking_port, &response)).status, 403, "oversized peer metadata refused");
+    try expectServed(&long_name_client, revoking_port, &response);
+    try expectStatus((try long_name_client.operatorTcp(revoking_port, .GET, "/admin/cluster/status", &response)).status, 200, "long-name operator before revocation");
     try expectStatus(try revoked_client.quicStatus(revoking_port, "/healthz", null), 200, "revoked client over QUIC before revocation");
     try expectStatus(try revoked_client.quicStatus(revoking_port, "/admin/cluster/status", "Bearer " ++ rotation_token), 200, "revoked operator over QUIC before revocation");
     try expectStatus(try synced_client.quicStatus(revoking_port, "/healthz", null), 200, "synced client over QUIC before revocation");
-    try expectStatus(try oversized_client.quicStatus(revoking_port, "/healthz", null), 403, "oversized peer metadata refused over QUIC");
+    try expectStatus(try long_name_client.quicStatus(revoking_port, "/admin/cluster/status", "Bearer " ++ rotation_token), 200, "long-name operator over QUIC before revocation");
     try expectServed(&trusted, revoking_port, &response);
 
     // Serial 700 with leading zero octets, which the server canonicalizes.
@@ -1041,6 +1050,7 @@ pub fn main(init: std.process.Init) !void {
     const revoked_head_h3 = try revoked_client.requestQuicWithMethod(revoking_port, "HEAD", "/healthz", null);
     try expectStatus(try std.fmt.parseInt(u16, revoked_head_h3.status[0..revoked_head_h3.status_len], 10), 403, "revoked HEAD over QUIC");
     if (revoked_head_h3.body_len != 0) return error.UnexpectedQuicHeadBody;
+    try expectBodylessDenial(&revoked_client, revoking_port, &response, "revoked HEAD over TCP");
     // Writes from the revoked client must not reach the list: trusted stays served.
     try expectStatus((try revoked_client.operatorTcp(revoking_port, .POST, "/admin/revocations/add?serial=200", &response)).status, 403, "revoked operator revocation");
     try expectStatus((try revoked_client.operatorTcp(revoking_port, .POST, "/admin/cluster/revoke-sync/5/200", &response)).status, 403, "revoked operator sync");
@@ -1051,14 +1061,24 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus((try trusted.operatorTcp(revoking_port, .POST, "/admin/cluster/revoke-sync/1/701", &response)).status, 200, "revocation sync");
     try expectStatus((try synced_client.getTcp(revoking_port, &response)).status, 403, "synced client after revocation sync");
     try expectStatus(try synced_client.quicStatus(revoking_port, "/healthz", null), 403, "synced client over QUIC after revocation sync");
-    try expectStatus(try oversized_client.quicStatus(revoking_port, "/healthz", null), 403, "oversized peer metadata still refused over QUIC");
-    const oversized_head_h3 = try oversized_client.requestQuicWithMethod(revoking_port, "HEAD", "/healthz", null);
-    try expectStatus(try std.fmt.parseInt(u16, oversized_head_h3.status[0..oversized_head_h3.status_len], 10), 403, "unreadable peer HEAD over QUIC");
-    if (oversized_head_h3.body_len != 0) return error.UnexpectedQuicHeadBody;
+    try expectServed(&long_name_client, revoking_port, &response);
+
+    // Sync takes the same serial forms as the admin route; invalid serials
+    // change nothing. Hex 0x2BE is serial 702 of the long-name client.
+    try expectStatus((try trusted.operatorTcp(revoking_port, .POST, "/admin/cluster/revoke-sync/2/0", &response)).status, 400, "zero sync serial");
+    try expectStatus((try trusted.operatorTcp(revoking_port, .POST, "/admin/cluster/revoke-sync/2/0x", &response)).status, 400, "empty hex sync serial");
+    try expectServed(&long_name_client, revoking_port, &response);
+    try expectStatus((try trusted.operatorTcp(revoking_port, .POST, "/admin/cluster/revoke-sync/2/0x02BE", &response)).status, 200, "hex revocation sync");
+    try expectStatus((try long_name_client.getTcp(revoking_port, &response)).status, 403, "long-name client after revocation sync");
+    try expectStatus(try long_name_client.quicStatus(revoking_port, "/healthz", null), 403, "long-name client over QUIC after revocation sync");
+    const long_name_head_h3 = try long_name_client.requestQuicWithMethod(revoking_port, "HEAD", "/healthz", null);
+    try expectStatus(try std.fmt.parseInt(u16, long_name_head_h3.status[0..long_name_head_h3.status_len], 10), 403, "long-name HEAD over QUIC");
+    if (long_name_head_h3.body_len != 0) return error.UnexpectedQuicHeadBody;
+    try expectBodylessDenial(&long_name_client, revoking_port, &response, "long-name HEAD over TCP");
     try expectStatus(try trusted.quicStatus(revoking_port, "/admin/cluster/status", "Bearer " ++ rotation_token), 200, "unrevoked operator over QUIC after revocation");
     const cluster = try trusted.operatorTcp(revoking_port, .GET, "/admin/cluster/status", &response);
     try expectStatus(cluster.status, 200, "cluster status");
-    if (std.mem.indexOf(u8, cluster.body, "\"revocation_version\":1,\"revoked_count\":2,") == null) {
+    if (std.mem.indexOf(u8, cluster.body, "\"revocation_version\":2,\"revoked_count\":3,") == null) {
         std.debug.print("unexpected cluster status: {s}\n", .{cluster.body});
         return error.UnexpectedRevocationState;
     }
