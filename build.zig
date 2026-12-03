@@ -396,6 +396,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
+                .{ .name = "core_io", .module = core_io_mod },
                 .{ .name = "pki", .module = pki_mod },
                 .{ .name = "acme", .module = acme_mod },
                 .{ .name = "client", .module = client_mod },
@@ -407,7 +408,7 @@ pub fn build(b: *std.Build) void {
     const run_provisioned_mtls = b.addRunArtifact(provisioned_mtls_exe);
     run_provisioned_mtls.setCwd(b.path("."));
     run_provisioned_mtls.addArtifactArg(server_exe);
-    const provisioned_mtls_step = b.step("provisioned-mtls", "Run live --mtls-provisioned-dir server starts with verified loopback TCP and QUIC clients");
+    const provisioned_mtls_step = b.step("provisioned-mtls", "Run live --mtls-provisioned-dir server starts with verified loopback TCP and QUIC clients and admin revocations");
     if (target.result.os.tag == .linux) {
         provisioned_mtls_step.dependOn(&run_provisioned_mtls.step);
     } else {
