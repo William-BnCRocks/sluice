@@ -103,9 +103,12 @@ pub const Iterator = struct {
 
 /// Returns the quoted value of the first parameter that starts exactly with `prefix`
 /// (`name="` or `filename="`) at the start of `header_val` or after a `;` and optional
-/// whitespace. The value runs to the next `"` and is borrowed from `header_val`. Quoted
-/// values of other parameters are skipped whole, so `filename="name=..."` or a `;` inside a
-/// quoted value never starts a match. An unterminated quote yields null.
+/// whitespace. Quoted strings are scanned as RFC 9110 quoted-strings: a `\` quoted-pair
+/// escapes the next byte, so `\"` and `\;` never end a value or a parameter. The value is
+/// borrowed from `header_val` as raw bytes between the quotes (quoted-pairs are not
+/// unescaped). Quoted values of other parameters are skipped whole, so `filename="name=..."`
+/// or a `;` inside a quoted value never starts a match. An unterminated quote, including one
+/// whose closing `"` is escaped, yields null.
 fn extractParam(header_val: []const u8, prefix: []const u8) ?[]const u8 {
     assert(prefix.len >= 2);
     assert(prefix[prefix.len - 1] == '"');
@@ -117,21 +120,41 @@ fn extractParam(header_val: []const u8, prefix: []const u8) ?[]const u8 {
         }
         if (std.mem.startsWith(u8, header_val[pos..], prefix)) {
             const val_start = pos + prefix.len;
-            const end_rel = std.mem.indexOfScalar(u8, header_val[val_start..], '"') orelse
-                return null;
-            return header_val[val_start .. val_start + end_rel];
+            const close = quotedStringClose(header_val, val_start) orelse return null;
+            return header_val[val_start..close];
         }
         // Skip the rest of this parameter, including any quoted value, up to the next `;`.
         while (pos < header_val.len and header_val[pos] != ';') {
             if (header_val[pos] == '"') {
-                const close_rel = std.mem.indexOfScalar(u8, header_val[pos + 1 ..], '"') orelse
-                    return null;
-                pos += close_rel + 2;
+                const close = quotedStringClose(header_val, pos + 1) orelse return null;
+                pos = close + 1;
             } else {
                 pos += 1;
             }
         }
         pos += 1;
+    }
+    return null;
+}
+
+/// Returns the index of the `"` closing a quoted-string whose content starts at `start`
+/// (just past the opening `"`), honouring `\` quoted-pairs, or null if it is unterminated.
+fn quotedStringClose(s: []const u8, start: usize) ?usize {
+    assert(start >= 1);
+    assert(start <= s.len);
+    assert(s[start - 1] == '"');
+
+    var i = start;
+    while (i < s.len) {
+        switch (s[i]) {
+            '"' => return i,
+            '\\' => {
+                // A trailing backslash has no byte to escape: the string is unterminated.
+                if (i + 1 >= s.len) return null;
+                i += 2;
+            },
+            else => i += 1,
+        }
     }
     return null;
 }
@@ -219,6 +242,79 @@ test "multipart Content-Disposition keeps malformed parameter handling" {
     var it_bare = try Iterator.init("b", bare);
     const p = (try it_bare.next()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("bare", p.name);
+}
+
+test "multipart Content-Disposition skips quoted-pairs in other parameters" {
+    const body =
+        "--b\r\n" ++
+        "Content-Disposition: form-data; custom=\"a\\\"b\"; name=\"field\"\r\n\r\n" ++
+        "x\r\n" ++
+        "--b\r\n" ++
+        "Content-Disposition: form-data; filename=\"q\\\"; name=\\\"evil\\\".txt\"; name=\"real\"\r\n\r\n" ++
+        "y\r\n" ++
+        "--b\r\n" ++
+        "Content-Disposition: form-data; custom=\"x\\;y\\\\\"; filename=\"f.bin\"; name=\"up\"\r\n\r\n" ++
+        "z\r\n" ++
+        "--b\r\n" ++
+        "Content-Disposition: form-data; name=\"a\\\"b\"; filename=\"c\\\"d.txt\"\r\n\r\n" ++
+        "w\r\n" ++
+        "--b--\r\n";
+
+    var it = try Iterator.init("b", body);
+    const p1 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("field", p1.name);
+    try std.testing.expect(p1.filename == null);
+    try std.testing.expectEqualStrings("x", p1.body);
+
+    // An escaped quote and `;` inside a filename placed before name never start a match.
+    const p2 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("real", p2.name);
+    try std.testing.expectEqualStrings("q\\\"; name=\\\"evil\\\".txt", p2.filename.?);
+    try std.testing.expectEqualStrings("y", p2.body);
+
+    // An escaped `;` and an escaped backslash right before the closing quote.
+    const p3 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("up", p3.name);
+    try std.testing.expectEqualStrings("f.bin", p3.filename.?);
+
+    // Matched values run to the unescaped closing quote and stay raw and borrowed.
+    const p4 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("a\\\"b", p4.name);
+    try std.testing.expectEqualStrings("c\\\"d.txt", p4.filename.?);
+    const body_start = @intFromPtr(body.ptr);
+    try std.testing.expect(@intFromPtr(p4.name.ptr) >= body_start);
+    try std.testing.expect(@intFromPtr(p4.name.ptr) + p4.name.len <= body_start + body.len);
+
+    try std.testing.expect((try it.next()) == null);
+}
+
+test "multipart Content-Disposition rejects quoted-strings closed only by an escape" {
+    // The escaped quote does not close `custom`, so `name="` lies inside its value.
+    const escaped_close =
+        "--b\r\n" ++
+        "Content-Disposition: form-data; custom=\"a\\\"; name=\"x\r\n\r\n" ++
+        "x\r\n" ++
+        "--b--\r\n";
+    var it_close = try Iterator.init("b", escaped_close);
+    try std.testing.expectError(error.MalformedPart, it_close.next());
+
+    // A backslash as the final header byte inside a quoted name.
+    const trailing_backslash =
+        "--b\r\n" ++
+        "Content-Disposition: form-data; name=\"x\\\r\n\r\n" ++
+        "x\r\n" ++
+        "--b--\r\n";
+    var it_trail = try Iterator.init("b", trailing_backslash);
+    try std.testing.expectError(error.MalformedPart, it_trail.next());
+
+    // An escaped closing quote on name itself leaves it unterminated.
+    const escaped_name =
+        "--b\r\n" ++
+        "Content-Disposition: form-data; name=\"x\\\"\r\n\r\n" ++
+        "x\r\n" ++
+        "--b--\r\n";
+    var it_name = try Iterator.init("b", escaped_name);
+    try std.testing.expectError(error.MalformedPart, it_name.next());
 }
 
 test "fuzz multipart Iterator never crashes" {
