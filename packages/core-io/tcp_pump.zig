@@ -360,7 +360,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             self.flushPendingCloses();
 
             const listen_fd = listener.handle();
-            if (self.invalid_listener_fd != poller.invalid_socket and listen_fd != self.invalid_listener_fd and poller.isValid(listen_fd)) {
+            if (self.isListenerInvalid() and poller.isValid(listen_fd) and listen_fd != self.invalid_listener_fd) {
                 self.clearAcceptError();
             }
             if (!poller.isValid(listen_fd)) {
@@ -1074,4 +1074,12 @@ test "TcpPump stepPoll backs off on EMFILE resource_exhausted and exposes listen
     pump.stepPoll(io, &stale_listener, 0, retry_now + 1000);
     try std.testing.expect(pump.isListenerInvalid());
     try std.testing.expectEqual(@as(?poller.AcceptError, .listener_invalid), pump.lastAcceptError());
+
+    // Passing a valid replacement listener clears `.listener_invalid` even when the prior
+    // invalid handle was `invalid_socket`.
+    var replacement = try os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer replacement.close(io);
+    pump.stepPoll(io, &replacement, 0, retry_now + 2000);
+    try std.testing.expect(!pump.isListenerInvalid());
+    try std.testing.expectEqual(@as(?poller.AcceptError, null), pump.lastAcceptError());
 }
