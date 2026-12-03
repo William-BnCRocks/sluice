@@ -1150,7 +1150,7 @@ pub fn serveHttp1Listener(
         releaseServeShutdownSignals();
     };
     var listener_mode_changed = false;
-    defer if (listener_mode_changed) {
+    defer if (listener_mode_changed and comptime builtin.os.tag != .windows) {
         _ = core_io.poller.setBlocking(listener.handle());
     };
 
@@ -1262,7 +1262,7 @@ pub fn serveTlsListener(
         releaseServeShutdownSignals();
     };
     var listener_mode_changed = false;
-    defer if (listener_mode_changed) {
+    defer if (listener_mode_changed and comptime builtin.os.tag != .windows) {
         _ = core_io.poller.setBlocking(listener.handle());
     };
 

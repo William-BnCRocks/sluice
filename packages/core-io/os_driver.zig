@@ -63,6 +63,7 @@ pub const TcpListener = struct {
     bound_addr: core_io.Address,
     non_blocking: bool = false,
     owns_wsa: bool = false,
+    winsock_backed: bool = false,
 
     pub const BindOptions = core_io.poller.WindowsBindOptions;
 
@@ -102,6 +103,7 @@ pub const TcpListener = struct {
                 .bound_addr = fromIpAddress(bound.bound_ip),
                 .non_blocking = true,
                 .owns_wsa = true,
+                .winsock_backed = true,
             };
         }
         const srv = try ip.listen(io, .{
@@ -123,9 +125,10 @@ pub const TcpListener = struct {
 
     /// Adopts an already-bound listening socket FD (e.g. systemd `LISTEN_FDS`).
     pub fn fromInheritedFd(fd: net.Socket.Handle, addr: core_io.Address) TcpListener {
+        var winsock_ok = false;
         if (comptime is_windows) {
             core_io.poller.wsaEnsureInitialized() catch {};
-            _ = core_io.poller.setNonBlocking(fd);
+            winsock_ok = core_io.poller.setNonBlocking(fd);
         }
         const Opts = @TypeOf(@as(net.Server, undefined).options);
         const default_opts: Opts = if (Opts == void) {} else .{ .mode = .stream, .protocol = .tcp };
@@ -138,8 +141,9 @@ pub const TcpListener = struct {
                 .options = default_opts,
             },
             .bound_addr = addr,
-            .non_blocking = is_windows,
+            .non_blocking = winsock_ok,
             .owns_wsa = false,
+            .winsock_backed = winsock_ok,
         };
     }
 
@@ -153,9 +157,10 @@ pub const TcpListener = struct {
 
     pub fn setListenerBlocking(self: *TcpListener) bool {
         if (comptime is_windows) {
-            if (core_io.poller.setNonBlocking(self.handle())) {
+            // Owned Windows listeners stay permanently non-blocking so WSAPoll-backed
+            // accept calls remain cancellable.
+            if (self.winsock_backed) {
                 self.non_blocking = true;
-                return true;
             }
             return false;
         }
@@ -168,6 +173,7 @@ pub const TcpListener = struct {
 
     pub fn accept(self: *TcpListener, io: Io) !TcpStream {
         if (comptime is_windows) {
+            if (!self.winsock_backed) return error.AcceptFailed;
             const accepted = try core_io.poller.windowsAcceptTcpBlocking(
                 self.handle(),
                 io,
@@ -234,14 +240,18 @@ pub const TcpListener = struct {
 
     pub fn close(self: *TcpListener, io: Io) void {
         if (comptime is_windows) {
-            if (core_io.poller.isValid(self.server.socket.handle)) {
-                core_io.poller.closeSocket(self.server.socket.handle);
-                self.server.socket.handle = core_io.poller.invalid_socket;
+            if (self.winsock_backed) {
+                if (core_io.poller.isValid(self.server.socket.handle)) {
+                    core_io.poller.closeSocket(self.server.socket.handle);
+                    self.server.socket.handle = core_io.poller.invalid_socket;
+                }
+                if (self.owns_wsa) {
+                    self.owns_wsa = false;
+                    core_io.poller.wsaRelease();
+                }
+                return;
             }
-            if (self.owns_wsa) {
-                self.owns_wsa = false;
-                core_io.poller.wsaRelease();
-            }
+            self.server.deinit(io);
             return;
         }
         self.server.deinit(io);
