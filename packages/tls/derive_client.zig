@@ -25,6 +25,9 @@ const edits = [_]Edit{
         .replace =
         \\const std = @import("std");
         \\const policy = @import("certificate_policy"); // sluice
+        \\/// Loads the OS roots like `Certificate.Bundle.rescan`, without its Windows
+        \\/// certificate context leak on error. Use it for `.ca = .bundle` system roots.
+        \\pub const rescanSystemRoots = policy.rescanSystemRoots; // sluice
         ,
     },
     .{
@@ -189,7 +192,7 @@ const edits = [_]Edit{
         \\    };
         \\    var bundle: Certificate.Bundle = .empty;
         \\    defer bundle.deinit(ca.gpa);
-        \\    bundle.rescan(ca.gpa, ca.io, options.realtime_now) catch |err| switch (err) {
+        \\    rescanSystemRoots(&bundle, ca.gpa, ca.io, options.realtime_now) catch |err| switch (err) {
         \\        error.Canceled => return error.Canceled,
         \\        else => return error.TlsCertificateNotVerified,
         \\    };
@@ -331,6 +334,11 @@ test "the compiler's std client derives with a single guarded certificate path" 
     try std.testing.expectEqual(@as(usize, 0), count(derived, "bundle.verify("));
     try std.testing.expectEqual(@as(usize, 1), count(derived, "cert_path.verifyBundle(ca.bundle.*, subject, now_sec)"));
     try std.testing.expectEqual(@as(usize, 1), count(derived, "path.verifyBundle(bundle, subject, now_sec)"));
+    // The Windows refresh loads roots through the shared loader, not stock rescan.
+    try std.testing.expectEqual(@as(usize, 1), count(source, "bundle.rescan("));
+    try std.testing.expectEqual(@as(usize, 0), count(derived, ".rescan("));
+    try std.testing.expectEqual(@as(usize, 1), count(derived, "pub const rescanSystemRoots = policy.rescanSystemRoots;"));
+    try std.testing.expectEqual(@as(usize, 1), count(derived, "rescanSystemRoots(&bundle, ca.gpa, ca.io, options.realtime_now)"));
     // The OS verdict alone no longer establishes trust.
     try std.testing.expectEqual(@as(usize, 0), count(derived, "tryDownloadRootCert"));
     try std.testing.expectEqual(@as(usize, 0), count(derived, "the os has verified"));
