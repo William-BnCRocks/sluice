@@ -86,6 +86,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
         accept_backoff_until_ns: i64 = 0,
         last_accept_error: ?poller.AcceptError = null,
         invalid_listener_fd: poller.SocketHandle = poller.invalid_socket,
+        invalid_listener_generation: u64 = 0,
 
         pub const accept_resource_backoff_ns: i64 = 10 * std.time.ns_per_ms;
 
@@ -118,6 +119,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             self.accept_backoff_until_ns = 0;
             self.last_accept_error = null;
             self.invalid_listener_fd = poller.invalid_socket;
+            self.invalid_listener_generation = 0;
         }
 
         pub fn pollEvent(self: *Self) ?TcpPumpEvent {
@@ -360,12 +362,14 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             self.flushPendingCloses();
 
             const listen_fd = listener.handle();
-            if (self.isListenerInvalid() and poller.isValid(listen_fd) and listen_fd != self.invalid_listener_fd) {
+            const listen_gen = listener.generation;
+            if (self.isListenerInvalid() and poller.isValid(listen_fd) and (listen_fd != self.invalid_listener_fd or listen_gen != self.invalid_listener_generation)) {
                 self.clearAcceptError();
             }
             if (!poller.isValid(listen_fd)) {
                 self.last_accept_error = .listener_invalid;
                 self.invalid_listener_fd = listen_fd;
+                self.invalid_listener_generation = listen_gen;
             }
 
             const listener_token = std.math.maxInt(usize);
@@ -421,6 +425,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
                                             .listener_invalid => {
                                                 made_progress = true;
                                                 self.invalid_listener_fd = listen_fd;
+                                                self.invalid_listener_generation = listen_gen;
                                             },
                                         }
                                     },
@@ -1076,10 +1081,20 @@ test "TcpPump stepPoll backs off on EMFILE resource_exhausted and exposes listen
     try std.testing.expectEqual(@as(?poller.AcceptError, .listener_invalid), pump.lastAcceptError());
 
     // Passing a valid replacement listener clears `.listener_invalid` even when the prior
-    // invalid handle was `invalid_socket`.
+    // invalid handle was `invalid_socket` or when the replacement reuses the same numeric descriptor.
     var replacement = try os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
     defer replacement.close(io);
     pump.stepPoll(io, &replacement, 0, retry_now + 2000);
+    try std.testing.expect(!pump.isListenerInvalid());
+    try std.testing.expectEqual(@as(?poller.AcceptError, null), pump.lastAcceptError());
+
+    // Simulate an accept-time `.listener_invalid` recording the exact same numeric descriptor
+    // as `replacement.handle()` on an older listener generation, and verify `replacement` clears it.
+    pump.last_accept_error = .listener_invalid;
+    pump.invalid_listener_fd = replacement.handle();
+    pump.invalid_listener_generation = replacement.generation - 1;
+    try std.testing.expect(pump.isListenerInvalid());
+    pump.stepPoll(io, &replacement, 0, retry_now + 3000);
     try std.testing.expect(!pump.isListenerInvalid());
     try std.testing.expectEqual(@as(?poller.AcceptError, null), pump.lastAcceptError());
 }
