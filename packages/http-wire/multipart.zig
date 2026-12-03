@@ -208,9 +208,9 @@ const Disposition = struct {
 };
 
 /// Parses the `name` and `filename` parameters of a Content-Disposition value. The value is
-/// a `;`-separated list of `token [= (token | quoted-string)]` with optional SP/HTAB around
-/// each item; empty items are ignored. Only quoted `name` and `filename` are known, the first
-/// of each wins, and values are borrowed raw (no unescaping).
+/// a `;`-separated list of RFC 2045 `token [= (token | quoted-string)]` with optional SP/HTAB
+/// around each item and `=`; empty items are ignored. Only `name="` and `filename="` written
+/// exactly so are known, the first of each wins, and values are borrowed raw (no unescaping).
 ///
 /// HTML form submission percent-encodes `"` and sends `\` literally, so the whole value is
 /// first parsed with known values ending at the first `"` (`C:\dir\`). Only if that fails is
@@ -229,11 +229,16 @@ fn parseParams(s: []const u8, known_values: enum { html, rfc }) ?Disposition {
         const param_start = pos;
         while (pos < s.len and isTokenByte(s[pos])) pos += 1;
         const param = s[param_start..pos];
+        pos = skipSpaces(s, pos);
         if (pos < s.len and s[pos] == '=') {
             if (param.len == 0) return null;
-            pos += 1;
+            // Known names need exactly `name="`; with whitespace around `=` they are extensions.
+            const tight = pos == param_start + param.len and pos + 1 < s.len and s[pos + 1] == '"';
+            pos = skipSpaces(s, pos + 1);
             if (pos < s.len and s[pos] == '"') {
-                const slot: ?*?[]const u8 = if (std.mem.eql(u8, param, "name"))
+                const slot: ?*?[]const u8 = if (!tight)
+                    null
+                else if (std.mem.eql(u8, param, "name"))
                     &result.name
                 else if (std.mem.eql(u8, param, "filename"))
                     &result.filename
@@ -266,9 +271,9 @@ fn skipSpaces(s: []const u8, pos: usize) usize {
     return i;
 }
 
-/// RFC 9110 tchar.
+/// RFC 2045 MIME token byte: printable US-ASCII except SPACE and tspecials.
 fn isTokenByte(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
+    return c > ' ' and c < 0x7f and std.mem.findScalar(u8, "()<>@,;:\\\"/[]?=", c) == null;
 }
 
 /// Returns the index of the `"` closing a quoted-string whose content starts at `start`
@@ -597,6 +602,42 @@ test "multipart Content-Disposition falls back to quoted-pairs only when the bro
     const stray = "--b\r\nContent-Disposition: form-data; size=1 2; name=\"t\"\r\n\r\nv\r\n--b--\r\n";
     var it_stray = try Iterator.init("b", stray);
     try std.testing.expectError(error.MalformedPart, it_stray.next());
+}
+
+test "multipart Content-Disposition tokens follow RFC 2045" {
+    // Exhaustive ASCII: printable bytes except SPACE and tspecials are token bytes.
+    for (0..128) |i| {
+        const c: u8 = @intCast(i);
+        const tspecial = std.mem.findScalar(u8, "()<>@,;:\\\"/[]?=", c) != null;
+        try std.testing.expectEqual(c > ' ' and c < 0x7f and !tspecial, isTokenByte(c));
+    }
+    try std.testing.expect(!isTokenByte(0x80));
+    try std.testing.expect(!isTokenByte(0xff));
+
+    // MIME-token extensions, with optional whitespace around `=`, leave name and filename alone.
+    const body =
+        "--b\r\n" ++
+        "Content-Disposition: form-data; revision={draft}; name=\"f\"; x{1}~ =\t{a}|b; " ++
+        "filename=\"a.txt\"; q = \"z\"\r\n\r\n" ++
+        "1\r\n" ++
+        "--b\r\n" ++
+        "Content-Disposition: form-data; name = \"ext\"; name=\"real\"\r\n\r\n" ++
+        "2\r\n" ++
+        "--b--\r\n";
+    var it = try Iterator.init("b", body);
+    const p1 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("f", p1.name);
+    try std.testing.expectEqualStrings("a.txt", p1.filename.?);
+    // Known names must be written exactly `name="`; the spaced one is an extension.
+    const p2 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("real", p2.name);
+    try std.testing.expect(p2.filename == null);
+    try std.testing.expect((try it.next()) == null);
+
+    // A tspecial is still not a token byte.
+    const bad = "--b\r\nContent-Disposition: form-data; v=a/b; name=\"t\"\r\n\r\nv\r\n--b--\r\n";
+    var it_bad = try Iterator.init("b", bad);
+    try std.testing.expectError(error.MalformedPart, it_bad.next());
 }
 
 test "multipart delimiter lines must be exact" {
