@@ -572,11 +572,11 @@ fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
         var serial_buf: [tls.serial_bytes_max]u8 = undefined;
         const serial = tls.RevocationList.parseSerialText(rest[slash + 1 ..], &serial_buf) catch
             return .{ .status = 400, .body = .{ .slice = "invalid serial" } };
-        const added = global_revocation_sync.applyDelta(
+        const added = global_revocation_sync.applyCheckedDelta(
             .{ .version = ver, .serial_bytes = &.{serial} },
             &global_revocations,
         ) catch |err| switch (err) {
-            error.InvalidSerial, error.DeltaTooLarge => return .{ .status = 400, .body = .{ .slice = "invalid serial" } },
+            error.InvalidSerial => return .{ .status = 400, .body = .{ .slice = "invalid serial" } },
             error.RevocationListFull => return .{ .status = 500, .body = .{ .slice = "revocation list full" } },
         };
         const body = std.fmt.bufPrint(
@@ -1553,7 +1553,7 @@ test "revocation sync takes the operator serial forms and refuses invalid serial
         .{ .target = "/admin/cluster/revoke-sync/1/0", .status = 400, .body = "invalid serial" },
         .{ .target = "/admin/cluster/revoke-sync/1/0x", .status = 400, .body = "invalid serial" },
         .{ .target = "/admin/cluster/revoke-sync/1/0x0000", .status = 400, .body = "invalid serial" },
-        .{ .target = "/admin/cluster/revoke-sync/1/+5", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/5q", .status = 400, .body = "invalid serial" },
         .{ .target = "/admin/cluster/revoke-sync/1/18446744073709551616", .status = 400, .body = "invalid serial" },
         .{ .target = "/admin/cluster/revoke-sync/1/0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", .status = 400, .body = "invalid serial" },
         .{ .target = "/admin/cluster/revoke-sync/1/701", .status = 200, .body = "{\"applied_version\":1,\"added\":1,\"revoked_count\":1}" },
