@@ -158,7 +158,8 @@ pub fn formatSseEvent(
     var pos: usize = 0;
 
     if (id) |v| {
-        if (std.mem.indexOfAny(u8, v, "\r\n") != null) return error.InvalidHeader;
+        // EventSource ignores an id containing NUL, so reject it like CR and LF.
+        if (std.mem.indexOfAny(u8, v, "\r\n\x00") != null) return error.InvalidHeader;
         const s = try std.fmt.bufPrint(out[pos..], "id: {s}\n", .{v});
         pos += s.len;
     }
@@ -172,12 +173,25 @@ pub fn formatSseEvent(
         pos += s.len;
     }
 
-    var line_it = std.mem.splitScalar(u8, data, '\n');
-    while (line_it.next()) |line| {
-        const clean_line = std.mem.trimEnd(u8, line, "\r");
-        const s = try std.fmt.bufPrint(out[pos..], "data: {s}\n", .{clean_line});
+    // EventSource ends a line at CRLF, a lone LF, or a lone CR, so each of them starts a
+    // new `data:` line. A trailing separator yields a final empty `data:` line, which keeps
+    // the line break in the payload the client reassembles.
+    var line_start: usize = 0;
+    var i: usize = 0;
+    while (i < data.len) {
+        const c = data[i];
+        if (c != '\r' and c != '\n') {
+            i += 1;
+            continue;
+        }
+        const s = try std.fmt.bufPrint(out[pos..], "data: {s}\n", .{data[line_start..i]});
         pos += s.len;
+        i += if (c == '\r' and i + 1 < data.len and data[i + 1] == '\n') 2 else 1;
+        line_start = i;
     }
+    assert(line_start <= data.len);
+    const last = try std.fmt.bufPrint(out[pos..], "data: {s}\n", .{data[line_start..]});
+    pos += last.len;
 
     if (pos >= out.len) return error.NoSpaceLeft;
     out[pos] = '\n';
@@ -248,6 +262,47 @@ test "RFC 6455 Sec-WebSocket-Accept vector and masked frame round-trip" {
     const enc = try encodeServerFrame(.text, true, "pong", &enc_buf);
     const dec = try parseFrameHeader(enc, false);
     try std.testing.expectEqualStrings("pong", enc[dec.header_len..]);
+}
+
+test "SSE data splits on CR, LF and CRLF without dropping lines" {
+    const cases = [_]struct { data: []const u8, expected: []const u8 }{
+        .{ .data = "", .expected = "data: \n\n" },
+        .{ .data = "a\nb", .expected = "data: a\ndata: b\n\n" },
+        .{ .data = "a\r\nb", .expected = "data: a\ndata: b\n\n" },
+        .{ .data = "a\rb", .expected = "data: a\ndata: b\n\n" },
+        .{ .data = "a\r", .expected = "data: a\ndata: \n\n" },
+        .{ .data = "a\n", .expected = "data: a\ndata: \n\n" },
+        .{ .data = "a\r\n", .expected = "data: a\ndata: \n\n" },
+        .{ .data = "\r", .expected = "data: \ndata: \n\n" },
+        .{ .data = "a\n\rb", .expected = "data: a\ndata: \ndata: b\n\n" },
+        .{ .data = "a\r\r\nb", .expected = "data: a\ndata: \ndata: b\n\n" },
+        .{ .data = "a\r\n\nb\r", .expected = "data: a\ndata: \ndata: b\ndata: \n\n" },
+    };
+    var buf: [128]u8 = undefined;
+    for (cases) |case| {
+        const sse = try formatSseEvent(&buf, null, null, case.data, null);
+        try std.testing.expectEqualStrings(case.expected, sse);
+        // The record carries no CR, so a client cannot see a split the server did not write.
+        try std.testing.expect(std.mem.indexOfScalar(u8, sse, '\r') == null);
+    }
+
+    // CR, LF and NUL in an id are rejected rather than emitted.
+    for ([_][]const u8{ "1\x002", "\x00", "a\rb", "a\nb" }) |bad_id| {
+        try std.testing.expectError(
+            error.InvalidHeader,
+            formatSseEvent(&buf, bad_id, null, "x", null),
+        );
+    }
+
+    // A buffer one byte short of the record fails instead of truncating it.
+    const full = try formatSseEvent(&buf, "7", null, "a\rb\r", null);
+    try std.testing.expectEqualStrings("id: 7\ndata: a\ndata: b\ndata: \n\n", full);
+    for (0..full.len) |len| {
+        try std.testing.expectError(
+            error.NoSpaceLeft,
+            formatSseEvent(buf[0..len], "7", null, "a\rb\r", null),
+        );
+    }
 }
 
 test "SSE multi-line formatting, keepalive comments, and WHIP 201 response" {

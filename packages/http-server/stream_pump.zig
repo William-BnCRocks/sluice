@@ -18,6 +18,8 @@ pub const events_max_cap: u32 = 512;
 pub const req_buf_bytes: u32 = http_wire.header_bytes_max;
 pub const tx_buf_bytes: u32 = 32 * 1024;
 pub const ws_payload_bytes_max: u32 = 4096;
+/// Largest formatted SSE event, including its trailing blank line.
+pub const sse_event_bytes_max: usize = 4096;
 pub const h2_streams_max: u32 = 8;
 const h2_method_bytes = 16;
 const h2_path_bytes = 256;
@@ -1959,26 +1961,37 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const slot = &self.slots[idx];
             if (slot.mode != .sse) return error.InvalidConnMode;
 
-            var ev_buf: [4096]u8 = undefined;
+            var ev_buf: [sse_event_bytes_max]u8 = undefined;
             const ev = try realtime.formatSseEvent(&ev_buf, id, event_name, data, retry_ms);
-            slot.filter.writePlain(ev);
-            self.drainFilterIntoTx(slot);
+            self.writeSse(slot, ev);
         }
 
+        /// Sends one event to every SSE connection and returns how many received it.
+        /// The event is formatted once up front, so an invalid or oversized event returns
+        /// its formatting error (e.g. NoSpaceLeft) even with no subscribers, and never
+        /// reaches only some of them.
         pub fn broadcastSse(
             self: *Self,
             id: ?[]const u8,
             event_name: ?[]const u8,
             data: []const u8,
             retry_ms: ?u32,
-        ) u32 {
+        ) !u32 {
+            var ev_buf: [sse_event_bytes_max]u8 = undefined;
+            const ev = try realtime.formatSseEvent(&ev_buf, id, event_name, data, retry_ms);
             var sent: u32 = 0;
             for (&self.slots) |*slot| {
                 if (!slot.active or slot.mode != .sse) continue;
-                self.sendSseEvent(slot.conn_id, id, event_name, data, retry_ms) catch continue;
+                self.writeSse(slot, ev);
                 sent += 1;
             }
             return sent;
+        }
+
+        fn writeSse(self: *Self, slot: *ConnSlot, ev: []const u8) void {
+            assert(slot.mode == .sse);
+            slot.filter.writePlain(ev);
+            self.drainFilterIntoTx(slot);
         }
 
         pub fn respondStream(self: *Self, conn_id: ConnId, stream_id: i32, resp: *const http_server.Response) !void {

@@ -518,12 +518,13 @@ pub fn formatOtlpJsonBatch(
     out: []u8,
 ) error{NoSpaceLeft}![]const u8 {
     var pos: usize = 0;
-    const prefix = try std.fmt.bufPrint(
-        out[pos..],
-        "{{\"resourceSpans\":[{{\"resource\":{{\"attributes\":[{{\"key\":\"service.name\",\"value\":{{\"stringValue\":\"{s}\"}}}}]}},\"scopeSpans\":[{{\"spans\":[",
-        .{service_name},
+    try appendSlice(
+        out,
+        &pos,
+        "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":",
     );
-    pos += prefix.len;
+    try appendJsonString(out, &pos, service_name);
+    try appendSlice(out, &pos, "}}]},\"scopeSpans\":[{\"spans\":[");
 
     for (spans, 0..) |rec, i| {
         if (i > 0) {
@@ -796,6 +797,41 @@ test "LatencyHistogram, Prometheus exposition, and OTLP JSON batch serialization
     try std.testing.expect(std.mem.indexOf(u8, otlp, "\"endTimeUnixNano\":\"1500000\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, otlp, "\"intValue\":\"201\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, otlp, "\"name\":\"HTTP\"") != null);
+}
+
+test "OTLP JSON batch escapes the service name and fails cleanly when short" {
+    const spans = [_]SpanRecord{.{
+        .trace_id = @splat(0x01),
+        .span_id = @splat(0x02),
+        .start_ns = 10,
+        .duration_ns = 5,
+        .status_code = 200,
+    }};
+    const service = "edge \"a\"\\b\n\x01\x7f caf\xc3\xa9 \xe2\x82\xac";
+    var buf: [1024]u8 = undefined;
+    const otlp = try formatOtlpJsonBatch(service, &spans, &buf);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        otlp,
+        "\"stringValue\":\"edge \\\"a\\\"\\\\b\\n\\u0001\x7f caf\xc3\xa9 \xe2\x82\xac\"}",
+    ) != null);
+
+    // The payload is one valid JSON document whose service name round-trips exactly.
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, otlp, .{});
+    defer parsed.deinit();
+    const resource = parsed.value.object.get("resourceSpans").?.array.items[0].object.get("resource").?;
+    const attribute = resource.object.get("attributes").?.array.items[0];
+    try std.testing.expectEqualStrings("service.name", attribute.object.get("key").?.string);
+    try std.testing.expectEqualStrings(
+        service,
+        attribute.object.get("value").?.object.get("stringValue").?.string,
+    );
+    const otlp_len = otlp.len;
+
+    // Every shorter buffer reports NoSpaceLeft rather than a truncated payload.
+    for (0..otlp_len) |len| {
+        try std.testing.expectError(error.NoSpaceLeft, formatOtlpJsonBatch(service, &spans, buf[0..len]));
+    }
 }
 
 test "SpanName stays bounded, nonempty and JSON-safe" {

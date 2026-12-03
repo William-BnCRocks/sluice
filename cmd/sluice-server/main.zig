@@ -760,6 +760,18 @@ fn extractMultipartBoundary(ct_raw: ?[]const u8) ?[]const u8 {
     return b;
 }
 
+/// /upload echoes two raw metadata strings: the first part's name and the last filename.
+/// Their combined raw length is capped; larger summaries are refused with 413 rather than
+/// failing JSON formatting with a 500.
+const upload_metadata_bytes_max: usize = 512;
+/// std.json escapes a raw byte to at most 6 bytes (`\u00XX` for control bytes).
+const upload_json_escape_bytes_max: usize = 6;
+/// Keys, quotes, punctuation and both decimal counts (u32 + usize ≤ 30 digits) fit in this.
+const upload_json_envelope_bytes_max: usize = 128;
+/// Production /upload response buffer: worst-case escaped metadata plus the envelope.
+const upload_json_bytes_max: usize =
+    upload_metadata_bytes_max * upload_json_escape_bytes_max + upload_json_envelope_bytes_max;
+
 fn handleMultipartUpload(req_slice: []const u8, out_buf: []u8) http_server.Response {
     const boundary = extractMultipartBoundary(findHeaderValue(req_slice, "Content-Type")) orelse
         return .{ .status = 400, .body = .{ .slice = "missing boundary" } };
@@ -786,12 +798,153 @@ fn handleMultipartUpload(req_slice: []const u8, out_buf: []u8) http_server.Respo
         total_bytes += part.body.len;
     }
 
-    const json = std.fmt.bufPrint(
-        out_buf,
-        "{{\"parts\":{d},\"total_bytes\":{d},\"first_field\":\"{s}\",\"last_filename\":\"{s}\"}}",
-        .{ parts_count, total_bytes, first_name, last_filename },
-    ) catch return .{ .status = 500, .body = .{ .slice = "format error" } };
-    return .{ .status = 200, .content_type = "application/json", .body = .{ .slice = json } };
+    // Both lengths are slices of req_slice, so this sum cannot overflow; the first comparison
+    // also keeps the subtraction from underflowing.
+    if (first_name.len > upload_metadata_bytes_max or
+        last_filename.len > upload_metadata_bytes_max - first_name.len)
+    {
+        return .{ .status = 413, .body = .{ .slice = "upload metadata too large" } };
+    }
+    // The values are raw form bytes; std.json would write invalid UTF-8 as a number array.
+    if (!std.unicode.utf8ValidateSlice(first_name) or !std.unicode.utf8ValidateSlice(last_filename)) {
+        return .{ .status = 400, .body = .{ .slice = "field is not utf-8" } };
+    }
+    // Only a caller buffer smaller than upload_json_bytes_max can make this fail (500).
+    var json: std.Io.Writer = .fixed(out_buf);
+    std.json.Stringify.value(.{
+        .parts = parts_count,
+        .total_bytes = total_bytes,
+        .first_field = first_name,
+        .last_filename = last_filename,
+    }, .{}, &json) catch return .{ .status = 500, .body = .{ .slice = "format error" } };
+    return .{ .status = 200, .content_type = "application/json", .body = .{ .slice = json.buffered() } };
+}
+
+test "upload summary is valid JSON holding raw browser backslash values" {
+    const head = "POST /upload HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\n\r\n";
+    const req = head ++
+        "--b\r\nContent-Disposition: form-data; name=\"C:\\dir\\\"\r\n\r\nab\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\\b.txt\\\"\r\n" ++
+        "Content-Type: text/plain\r\n\r\ncde\r\n--b--\r\n";
+    var out: [upload_json_bytes_max]u8 = undefined;
+    const resp = handleMultipartUpload(req, &out);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("application/json", resp.content_type.?);
+    const json = resp.body.slice;
+    try std.testing.expectEqualStrings(
+        "{\"parts\":2,\"total_bytes\":5,\"first_field\":\"C:\\\\dir\\\\\",\"last_filename\":\"a\\\\b.txt\\\\\"}",
+        json,
+    );
+    const Summary = struct { parts: u32, total_bytes: usize, first_field: []const u8, last_filename: []const u8 };
+    const parsed = try std.json.parseFromSlice(Summary, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u32, 2), parsed.value.parts);
+    try std.testing.expectEqual(@as(usize, 5), parsed.value.total_bytes);
+    try std.testing.expectEqualStrings("C:\\dir\\", parsed.value.first_field);
+    try std.testing.expectEqualStrings("a\\b.txt\\", parsed.value.last_filename);
+
+    var small: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(u16, 500), handleMultipartUpload(req, &small).status);
+    const latin1 = head ++ "--b\r\nContent-Disposition: form-data; name=\"caf\xe9\"\r\n\r\nx\r\n--b--\r\n";
+    try std.testing.expectEqual(@as(u16, 400), handleMultipartUpload(latin1, &out).status);
+}
+
+const UploadSummary = struct { parts: u32, total_bytes: usize, first_field: []const u8, last_filename: []const u8 };
+
+/// Writes a multipart /upload request into `buf`. Each part is (name byte, name length,
+/// optional filename byte and length, body length); names and filenames are runs of one byte.
+fn writeUploadRequest(buf: []u8, parts: []const struct {
+    name: u8,
+    name_len: usize,
+    filename: ?struct { byte: u8, len: usize } = null,
+    body_len: usize = 1,
+}) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try w.writeAll("POST /upload HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\n\r\n");
+    for (parts) |part| {
+        try w.writeAll("--b\r\nContent-Disposition: form-data; name=\"");
+        try w.splatByteAll(part.name, part.name_len);
+        try w.writeByte('"');
+        if (part.filename) |f| {
+            try w.writeAll("; filename=\"");
+            try w.splatByteAll(f.byte, f.len);
+            try w.writeByte('"');
+        }
+        try w.writeAll("\r\n\r\n");
+        try w.splatByteAll('x', part.body_len);
+        try w.writeAll("\r\n");
+    }
+    try w.writeAll("--b--\r\n");
+    return w.buffered();
+}
+
+test "upload JSON envelope with maximal counts fits its reserved bytes" {
+    var buf: [upload_json_envelope_bytes_max]u8 = undefined;
+    var json: std.Io.Writer = .fixed(&buf);
+    try std.json.Stringify.value(UploadSummary{
+        .parts = std.math.maxInt(u32),
+        .total_bytes = std.math.maxInt(usize),
+        .first_field = "",
+        .last_filename = "",
+    }, .{}, &json);
+    try std.testing.expect(json.buffered().len <= upload_json_envelope_bytes_max);
+}
+
+test "upload 240-backslash first name fits the production buffer" {
+    var req_buf: [1024]u8 = undefined;
+    const req = try writeUploadRequest(&req_buf, &.{.{ .name = '\\', .name_len = 240, .body_len = 7 }});
+    var out: [upload_json_bytes_max]u8 = undefined;
+    const resp = handleMultipartUpload(req, &out);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("application/json", resp.content_type.?);
+    const parsed = try std.json.parseFromSlice(UploadSummary, std.testing.allocator, resp.body.slice, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u32, 1), parsed.value.parts);
+    try std.testing.expectEqual(@as(usize, 7), parsed.value.total_bytes);
+    const backslashes: [240]u8 = @splat('\\');
+    try std.testing.expectEqualStrings(&backslashes, parsed.value.first_field);
+    try std.testing.expectEqualStrings("", parsed.value.last_filename);
+}
+
+test "upload metadata at the combined limit with worst-case escapes is accepted" {
+    // 0x01 escapes to `\u0001` (6 bytes), the widest std.json escape; the HTML pass admits it.
+    // The limit is split between the two emitted strings. The middle part's long filename and
+    // body are not emitted, so they do not count toward the limit.
+    const first_len = 300;
+    const last_len = upload_metadata_bytes_max - first_len;
+    var req_buf: [8192]u8 = undefined;
+    const req = try writeUploadRequest(&req_buf, &.{
+        .{ .name = 0x01, .name_len = first_len },
+        .{ .name = 'm', .name_len = 1, .filename = .{ .byte = 'z', .len = 2000 }, .body_len = 4000 },
+        .{ .name = '\t', .name_len = 3, .filename = .{ .byte = 0x01, .len = last_len }, .body_len = 2 },
+    });
+    var out: [upload_json_bytes_max]u8 = undefined;
+    const resp = handleMultipartUpload(req, &out);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expect(resp.body.slice.len > upload_metadata_bytes_max * upload_json_escape_bytes_max);
+    const parsed = try std.json.parseFromSlice(UploadSummary, std.testing.allocator, resp.body.slice, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u32, 3), parsed.value.parts);
+    try std.testing.expectEqual(@as(usize, 1 + 4000 + 2), parsed.value.total_bytes);
+    const first_expected: [first_len]u8 = @splat(0x01);
+    const last_expected: [last_len]u8 = @splat(0x01);
+    try std.testing.expectEqualStrings(&first_expected, parsed.value.first_field);
+    try std.testing.expectEqualStrings(&last_expected, parsed.value.last_filename);
+}
+
+test "upload metadata one byte over the combined limit is 413" {
+    var req_buf: [2048]u8 = undefined;
+    var out: [upload_json_bytes_max]u8 = undefined;
+    const split = try writeUploadRequest(&req_buf, &.{
+        .{ .name = 0x01, .name_len = 300 },
+        .{ .name = 'f', .name_len = 1, .filename = .{ .byte = 0x01, .len = upload_metadata_bytes_max - 300 + 1 } },
+    });
+    const resp = handleMultipartUpload(split, &out);
+    try std.testing.expectEqual(@as(u16, 413), resp.status);
+    try std.testing.expectEqualStrings("upload metadata too large", resp.body.slice);
+
+    const single = try writeUploadRequest(&req_buf, &.{.{ .name = '\\', .name_len = upload_metadata_bytes_max + 1 }});
+    try std.testing.expectEqual(@as(u16, 413), handleMultipartUpload(single, &out).status);
 }
 
 fn handleWhipEndpoint(
@@ -2131,7 +2284,7 @@ fn dispatchPumpRequest(
 
     if (parsed_head.method == .POST and std.mem.eql(u8, parsed_head.path, "/upload")) {
         observation.admission.route = .{ .local = .multipart };
-        var json_buf: [512]u8 = undefined;
+        var json_buf: [upload_json_bytes_max]u8 = undefined;
         const resp = handleMultipartUpload(req_slice, &json_buf);
         observation.respond(pump, ev, &resp) catch {};
         return;
