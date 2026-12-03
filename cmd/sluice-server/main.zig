@@ -691,8 +691,8 @@ fn h3AppDispatch(
         var cert: ?tls.PeerCert = null;
         if (policy.require_client_cert) {
             cert = http_server.tls_filter.extractPeerCertFromSsl(@ptrCast(@alignCast(request.ssl)), &cn, &san) orelse
-                break :dispatch .{ .status = 403, .body = .{ .slice = "client certificate unavailable" } };
-            if (isRevokedPeer(&cert.?)) break :dispatch .{ .status = 403, .body = .{ .slice = "client certificate revoked" } };
+                break :dispatch .{ .status = 403, .body = if (std.mem.eql(u8, request.method, "HEAD")) .empty else .{ .slice = "client certificate unavailable" } };
+            if (isRevokedPeer(&cert.?)) break :dispatch .{ .status = 403, .body = if (std.mem.eql(u8, request.method, "HEAD")) .empty else .{ .slice = "client certificate revoked" } };
         }
         const operation = admin_policy.resolve(request.path, .application);
         decision = admin_policy.authorize(operation, policy.token, request.authorization);

@@ -1380,6 +1380,7 @@ pub fn h3GetOverUdp(io: std.Io, server_port: u16, path: []const u8) !H3Response 
 }
 
 pub const H3ClientOptions = struct {
+    method: []const u8 = "GET",
     authorization: ?[]const u8 = null,
     origin: ?[]const u8 = null,
     configure_tls: ?*const fn (ctx: ?*anyopaque, ssl_ctx: *anyopaque) anyerror!void = null,
@@ -1512,7 +1513,7 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
                 return error.QuicStreamOpenFailed;
             }
             var req_hdrs = [_]c.nghttp3_nv{
-                makeH3Nv(":method", "GET"),
+                makeH3Nv(":method", options.method),
                 makeH3Nv(":scheme", "https"),
                 makeH3Nv(":authority", "localhost"),
                 makeH3Nv(":path", path),

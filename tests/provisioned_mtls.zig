@@ -89,7 +89,12 @@ const ClientMaterial = struct {
 
     /// Sends one GET over a new QUIC connection.
     fn requestQuic(self: *ClientMaterial, port: u16, path: []const u8, authorization: ?[]const u8) !h3.H3Response {
-        return h3.h3GetWithOptions(self.io, port, path, .{ .configure_tls = configureQuic, .ctx = self, .authorization = authorization });
+        return self.requestQuicWithMethod(port, "GET", path, authorization);
+    }
+
+    /// Sends one request over a new QUIC connection.
+    fn requestQuicWithMethod(self: *ClientMaterial, port: u16, method: []const u8, path: []const u8, authorization: ?[]const u8) !h3.H3Response {
+        return h3.h3GetWithOptions(self.io, port, path, .{ .method = method, .configure_tls = configureQuic, .ctx = self, .authorization = authorization });
     }
 
     /// Returns the status of one GET over a new QUIC connection.
@@ -1030,7 +1035,12 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus((try revoked_client.operatorTcp(revoking_port, .GET, "/admin/cluster/status", &response)).status, 403, "revoked operator read");
     // A new QUIC connection from the revoked client is refused the same way.
     try expectStatus(try revoked_client.quicStatus(revoking_port, "/healthz", null), 403, "revoked client on a new QUIC connection");
-    try expectStatus(try revoked_client.quicStatus(revoking_port, "/admin/cluster/status", "Bearer " ++ rotation_token), 403, "revoked operator read over QUIC");
+    const revoked_admin_h3 = try revoked_client.requestQuic(revoking_port, "/admin/cluster/status", "Bearer " ++ rotation_token);
+    try expectStatus(try std.fmt.parseInt(u16, revoked_admin_h3.status[0..revoked_admin_h3.status_len], 10), 403, "revoked operator read over QUIC");
+    if (!std.mem.eql(u8, revoked_admin_h3.body[0..revoked_admin_h3.body_len], "client certificate revoked")) return error.UnexpectedQuicRevocationBody;
+    const revoked_head_h3 = try revoked_client.requestQuicWithMethod(revoking_port, "HEAD", "/healthz", null);
+    try expectStatus(try std.fmt.parseInt(u16, revoked_head_h3.status[0..revoked_head_h3.status_len], 10), 403, "revoked HEAD over QUIC");
+    if (revoked_head_h3.body_len != 0) return error.UnexpectedQuicHeadBody;
     // Writes from the revoked client must not reach the list: trusted stays served.
     try expectStatus((try revoked_client.operatorTcp(revoking_port, .POST, "/admin/revocations/add?serial=200", &response)).status, 403, "revoked operator revocation");
     try expectStatus((try revoked_client.operatorTcp(revoking_port, .POST, "/admin/cluster/revoke-sync/5/200", &response)).status, 403, "revoked operator sync");
@@ -1042,6 +1052,9 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus((try synced_client.getTcp(revoking_port, &response)).status, 403, "synced client after revocation sync");
     try expectStatus(try synced_client.quicStatus(revoking_port, "/healthz", null), 403, "synced client over QUIC after revocation sync");
     try expectStatus(try oversized_client.quicStatus(revoking_port, "/healthz", null), 403, "oversized peer metadata still refused over QUIC");
+    const oversized_head_h3 = try oversized_client.requestQuicWithMethod(revoking_port, "HEAD", "/healthz", null);
+    try expectStatus(try std.fmt.parseInt(u16, oversized_head_h3.status[0..oversized_head_h3.status_len], 10), 403, "unreadable peer HEAD over QUIC");
+    if (oversized_head_h3.body_len != 0) return error.UnexpectedQuicHeadBody;
     try expectStatus(try trusted.quicStatus(revoking_port, "/admin/cluster/status", "Bearer " ++ rotation_token), 200, "unrevoked operator over QUIC after revocation");
     const cluster = try trusted.operatorTcp(revoking_port, .GET, "/admin/cluster/status", &response);
     try expectStatus(cluster.status, 200, "cluster status");
