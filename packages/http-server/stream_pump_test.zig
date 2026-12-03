@@ -1488,7 +1488,7 @@ test "WebSocket rejects invalid UTF-8 in single and fragmented text messages" {
     try std.testing.expect(!c2_ws);
     try std.testing.expect(c2_closed);
 
-    // Case 3: Valid multi-byte UTF-8 rune split across fragments succeeds.
+    // Case 3: Valid multibyte UTF-8 character split across fragments succeeds.
     const c3 = try pump.openConn(0);
     _ = try pump.feedRaw(c3, "GET /ws HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", 0);
     while (pump.pollEvent()) |_| {}
