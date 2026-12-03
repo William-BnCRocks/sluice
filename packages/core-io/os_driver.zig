@@ -444,10 +444,83 @@ pub const UdpSocket = struct {
         };
     }
 
+    /// Receives the next datagram for a listener that must outlive one bad datagram.
+    /// `error.PortUnreachable` (an ICMP report queued by an earlier send) and
+    /// `error.MessageOversize` (a datagram larger than `out`) each consume one
+    /// queued event and leave the socket usable, so the receive is repeated.
+    /// Every other error, including cancelation and descriptor or resource
+    /// errors, is returned at once. A `.deadline` bounds the repeated receives.
+    pub fn receiveListener(self: *const UdpSocket, io: Io, out: []u8, timeout: Io.Timeout) net.Socket.ReceiveTimeoutError!RecvPacket {
+        while (true) {
+            const msg = self.socket.receiveTimeout(io, out, timeout) catch |err| switch (err) {
+                error.PortUnreachable, error.MessageOversize => continue,
+                else => |e| return e,
+            };
+            return .{
+                .peer = fromIpAddress(msg.from),
+                .len = msg.data.len,
+            };
+        }
+    }
+
     pub fn close(self: *UdpSocket, io: Io) void {
         self.socket.close(io);
     }
 };
+
+/// Replays scripted receive outcomes so a test can drive `receiveListener` without a socket.
+const ScriptedReceive = struct {
+    outcomes: []const ?net.Socket.ReceiveError,
+    receives: usize = 0,
+
+    fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+        const self: *ScriptedReceive = @ptrCast(@alignCast(userdata.?));
+        const op = operation.net_receive;
+        // A test that reads past its script fails instead of blocking.
+        if (self.receives >= self.outcomes.len) return error.Canceled;
+        const outcome = self.outcomes[self.receives];
+        self.receives += 1;
+        if (outcome) |err| {
+            if (err == error.Canceled) return error.Canceled;
+            return .{ .net_receive = .{ err, 0 } };
+        }
+        const payload = "ok";
+        @memcpy(op.data_buffer[0..payload.len], payload);
+        op.message_buffer[0].from = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 40000 } };
+        op.message_buffer[0].data = op.data_buffer[0..payload.len];
+        return .{ .net_receive = .{ null, 1 } };
+    }
+
+    fn run(self: *ScriptedReceive) net.Socket.ReceiveTimeoutError!UdpSocket.RecvPacket {
+        var vtable = Io.failing.vtable.*;
+        vtable.operate = operate;
+        const io: Io = .{ .userdata = self, .vtable = &vtable };
+        const sock: UdpSocket = .{
+            .socket = .{ .handle = undefined, .address = .{ .ip4 = .loopback(3478) } },
+            .bound_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 3478 },
+        };
+        var out: [16]u8 = undefined;
+        return sock.receiveListener(io, &out, .none);
+    }
+};
+
+test "a UDP listener receive skips per-datagram errors and returns the next datagram" {
+    var script: ScriptedReceive = .{ .outcomes = &.{ error.PortUnreachable, error.MessageOversize, null } };
+    const pkt = try script.run();
+    try std.testing.expectEqual(@as(usize, 2), pkt.len);
+    try std.testing.expectEqual(@as(u16, 40000), pkt.peer.port);
+    try std.testing.expectEqual(@as(usize, 3), script.receives);
+}
+
+test "a UDP listener receive returns cancelation and fatal errors without retrying" {
+    const stops = [_]net.Socket.ReceiveError{ error.Canceled, error.SystemResources, error.ProcessFdQuotaExceeded, error.NetworkDown };
+    for (stops) |stop| {
+        // A queued per-datagram error first still leaves the stopping error to end the receive.
+        var script: ScriptedReceive = .{ .outcomes = &.{ error.PortUnreachable, stop, null } };
+        try std.testing.expectError(stop, script.run());
+        try std.testing.expectEqual(@as(usize, 2), script.receives);
+    }
+}
 
 fn readExactWithTimeout(stream: *const TcpStream, io: Io, out: []u8) !void {
     stream.setTimeouts(2000, 2000);
