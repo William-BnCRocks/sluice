@@ -298,7 +298,9 @@ pub const RevocationList = struct {
     pub fn isPeerRevoked(self: *const RevocationList, peer: *const PeerCert) bool {
         var tmp: [8]u8 = undefined;
         const norm = peer.canonicalSerialBytes(&tmp);
-        if (norm.len > 0 and self.isRevokedBytesForIssuer(peer.issuer_sha256, norm)) return true;
+        // Verified X.509 peers carry their full serial. Their u64 field is a
+        // hash for serials longer than eight bytes, not a second serial to match.
+        if (peer.serial_len > 0) return self.isRevokedBytesForIssuer(peer.issuer_sha256, norm);
         return self.isRevokedForIssuer(peer.issuer_sha256, peer.serial);
     }
 
@@ -402,6 +404,33 @@ test "RevocationList stores and matches full 16-byte RFC 5280 certificate serial
     try rev.revokeBytes(parsed);
     try std.testing.expect(rev.isRevokedBytes(&s16_a));
     try std.testing.expect(!rev.isRevokedBytes(&s16_b));
+}
+
+test "RevocationList does not match a long peer serial through its u64 hash" {
+    const raw = [_]u8{ 0x7f, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&raw, &digest, .{});
+    const folded = std.mem.readInt(u64, digest[0..8], .big);
+    const short_serial = if (folded == 0) @as(u64, 1) else folded;
+    var serial_bytes: [serial_bytes_max]u8 = @splat(0);
+    @memcpy(serial_bytes[0..raw.len], &raw);
+    var peer: PeerCert = .{
+        .subject_cn = "long-serial",
+        .san_uri = "",
+        .serial = short_serial,
+        .serial_bytes = serial_bytes,
+        .serial_len = raw.len,
+        .sha256 = @splat(0),
+        .not_after_epoch = 0,
+    };
+    var rev = RevocationList{};
+    try rev.revoke(short_serial);
+    try std.testing.expect(!rev.isPeerRevoked(&peer));
+    peer.serial_len = 0;
+    try std.testing.expect(rev.isPeerRevoked(&peer));
+    peer.serial_len = raw.len;
+    try rev.revokeBytes(&raw);
+    try std.testing.expect(rev.isPeerRevoked(&peer));
 }
 
 test "RevocationList isRevokedBytes matches u64 revoke, direct serials field writes, and 16-byte serials" {
