@@ -2,20 +2,29 @@
 const std = @import("std");
 const windows = std.os.windows;
 const nt = windows.ntdll;
+const core_io = @import("core_io");
 const ResponseProbe = @import("upload.zig").ResponseProbe;
 
 extern "ntdll" fn NtWaitForMultipleObjects(count: u32, handles: [*]const windows.HANDLE, wait_type: windows.WAIT_TYPE, alertable: windows.BOOLEAN, timeout: *const i64) callconv(.winapi) windows.NTSTATUS;
 
 pub fn write(io: std.Io, socket: windows.HANDLE, data: []const u8, deadline_ns: ?i96) !usize {
-    return send(io, socket, data, deadline_ns, null);
+    return send(io, socket, data, deadline_ns, null, null);
+}
+
+pub fn writeWithCancel(io: std.Io, socket: windows.HANDLE, data: []const u8, deadline_ns: ?i96, cancel: ?*const core_io.CancelToken) !usize {
+    return send(io, socket, data, deadline_ns, null, cancel);
 }
 
 /// While a send is blocked, the probe drains readable response bytes.
 pub fn writeWatching(io: std.Io, socket: windows.HANDLE, data: []const u8, deadline_ns: ?i96, probe: ResponseProbe) !usize {
-    return send(io, socket, data, deadline_ns, probe);
+    return send(io, socket, data, deadline_ns, probe, null);
 }
 
-fn send(io: std.Io, socket: windows.HANDLE, data: []const u8, deadline_ns: ?i96, probe: ?ResponseProbe) !usize {
+pub fn writeWatchingWithCancel(io: std.Io, socket: windows.HANDLE, data: []const u8, deadline_ns: ?i96, probe: ResponseProbe, cancel: ?*const core_io.CancelToken) !usize {
+    return send(io, socket, data, deadline_ns, probe, cancel);
+}
+
+fn send(io: std.Io, socket: windows.HANDLE, data: []const u8, deadline_ns: ?i96, probe: ?ResponseProbe, cancel: ?*const core_io.CancelToken) !usize {
     const buffer = [_]windows.AFD.WSABUF(.@"const"){.{ .buf = data.ptr, .len = @intCast(@min(data.len, std.math.maxInt(u32))) }};
     const info: windows.AFD.SEND_INFO = .{
         .BufferArray = &buffer,
@@ -23,10 +32,14 @@ fn send(io: std.Io, socket: windows.HANDLE, data: []const u8, deadline_ns: ?i96,
         .AfdFlags = .{ .NO_FAST_IO = true, .OVERLAPPED = true },
         .TdiFlags = .{},
     };
-    return transfer(io, socket, windows.IOCTL.AFD.SEND, std.mem.asBytes(&info), &.{}, deadline_ns, probe);
+    return transfer(io, socket, windows.IOCTL.AFD.SEND, std.mem.asBytes(&info), &.{}, deadline_ns, probe, cancel);
 }
 
 pub fn read(io: std.Io, socket: windows.HANDLE, data: []u8, deadline_ns: ?i96) !usize {
+    return readWithCancel(io, socket, data, deadline_ns, null);
+}
+
+pub fn readWithCancel(io: std.Io, socket: windows.HANDLE, data: []u8, deadline_ns: ?i96, cancel: ?*const core_io.CancelToken) !usize {
     const buffer = [_]windows.AFD.WSABUF(.@"var"){.{ .buf = data.ptr, .len = @intCast(@min(data.len, std.math.maxInt(u32))) }};
     const info: windows.AFD.RECV_INFO = .{
         .BufferArray = &buffer,
@@ -34,17 +47,21 @@ pub fn read(io: std.Io, socket: windows.HANDLE, data: []u8, deadline_ns: ?i96) !
         .AfdFlags = .{ .NO_FAST_IO = true, .OVERLAPPED = true },
         .TdiFlags = .{ .NORMAL = true },
     };
-    return transfer(io, socket, windows.IOCTL.AFD.RECEIVE, std.mem.asBytes(&info), &.{}, deadline_ns, null);
+    return transfer(io, socket, windows.IOCTL.AFD.RECEIVE, std.mem.asBytes(&info), &.{}, deadline_ns, null, cancel);
 }
 
 /// Reads only data already queued on a TCP socket with a single reader.
 pub fn readAvailable(io: std.Io, socket: windows.HANDLE, data: []u8, deadline_ns: ?i96) !?usize {
+    return readAvailableWithCancel(io, socket, data, deadline_ns, null);
+}
+
+pub fn readAvailableWithCancel(io: std.Io, socket: windows.HANDLE, data: []u8, deadline_ns: ?i96, cancel: ?*const core_io.CancelToken) !?usize {
     if (data.len == 0) return null;
     var info: windows.AFD.RECEIVE_INFORMATION = undefined;
-    const n = try transfer(io, socket, windows.IOCTL.AFD.QUERY_RECEIVE_INFO, &.{}, std.mem.asBytes(&info), deadline_ns, null);
+    const n = try transfer(io, socket, windows.IOCTL.AFD.QUERY_RECEIVE_INFO, &.{}, std.mem.asBytes(&info), deadline_ns, null, cancel);
     if (n != @sizeOf(windows.AFD.RECEIVE_INFORMATION)) return error.SocketIoFailed;
     if (info.BytesAvailable == 0) return null;
-    return try read(io, socket, data[0..@min(data.len, info.BytesAvailable)], deadline_ns);
+    return try readWithCancel(io, socket, data[0..@min(data.len, info.BytesAvailable)], deadline_ns, cancel);
 }
 
 fn createEvent() !windows.HANDLE {
@@ -61,11 +78,11 @@ fn cancelAndWait(socket: windows.HANDLE, iosb: *windows.IO_STATUS_BLOCK, event: 
     if (nt.NtWaitForSingleObject(event, .FALSE, null) != .SUCCESS) unreachable;
 }
 
-fn waitForEvent(io: std.Io, events: []const windows.HANDLE, deadline_ns: ?i96) !usize {
-    // Native events wake immediately on completion. Bound the sleep for std.Io cancellation.
-    const cancel_interval_ns = 50 * std.time.ns_per_ms;
+fn waitForEvent(io: std.Io, events: []const windows.HANDLE, deadline_ns: ?i96, cancel: ?*const core_io.CancelToken) !usize {
+    // Native events wake immediately on completion. Bound the sleep for std.Io and CancelToken cancellation.
+    const cancel_interval_ns = 25 * std.time.ns_per_ms;
     while (true) {
-        try io.checkCancel();
+        try core_io.poller.checkCanceled(io, cancel);
         const ns = if (deadline_ns) |dl| @min(dl - std.Io.Clock.awake.now(io).nanoseconds, cancel_interval_ns) else cancel_interval_ns;
         if (ns <= 0) return error.ReadTimeout;
         const wait_100ns: i64 = -@as(i64, @intCast(@divTrunc(ns + 99, 100)));
@@ -90,7 +107,7 @@ fn isSignaled(event: windows.HANDLE) !bool {
     };
 }
 
-fn waitForSend(io: std.Io, socket: windows.HANDLE, send_event: windows.HANDLE, deadline_ns: ?i96, probe: ResponseProbe) !void {
+fn waitForSend(io: std.Io, socket: windows.HANDLE, send_event: windows.HANDLE, deadline_ns: ?i96, probe: ResponseProbe, cancel: ?*const core_io.CancelToken) !void {
     var byte: [1]u8 = undefined;
     const buffer = [_]windows.AFD.WSABUF(.@"var"){.{ .buf = &byte, .len = 1 }};
     const peek: windows.AFD.RECV_INFO = .{
@@ -108,7 +125,7 @@ fn waitForSend(io: std.Io, socket: windows.HANDLE, send_event: windows.HANDLE, d
             .PENDING => {
                 errdefer cancelAndWait(socket, &iosb, read_event);
                 // A completed send leaves the response for the ordinary post-send reader.
-                if (try waitForEvent(io, &.{ send_event, read_event }, deadline_ns) == 0) {
+                if (try waitForEvent(io, &.{ send_event, read_event }, deadline_ns, cancel) == 0) {
                     cancelAndWait(socket, &iosb, read_event);
                     return;
                 }
@@ -126,13 +143,13 @@ fn waitForSend(io: std.Io, socket: windows.HANDLE, send_event: windows.HANDLE, d
             if (err == error.IncompleteUpload and try isSignaled(send_event)) return;
             return err;
         };
-        try io.checkCancel();
+        try core_io.poller.checkCanceled(io, cancel);
         if (deadline_ns) |dl| if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ReadTimeout;
     }
 }
 
-fn transfer(io: std.Io, socket: windows.HANDLE, code: windows.CTL_CODE, input: []const u8, output: []u8, deadline_ns: ?i96, probe: ?ResponseProbe) !usize {
-    try io.checkCancel();
+fn transfer(io: std.Io, socket: windows.HANDLE, code: windows.CTL_CODE, input: []const u8, output: []u8, deadline_ns: ?i96, probe: ?ResponseProbe, cancel: ?*const core_io.CancelToken) !usize {
+    try core_io.poller.checkCanceled(io, cancel);
     if (deadline_ns) |dl| if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ReadTimeout;
     const event = try createEvent();
     defer _ = nt.NtClose(event);
@@ -154,8 +171,8 @@ fn transfer(io: std.Io, socket: windows.HANDLE, code: windows.CTL_CODE, input: [
         .PENDING => {
             errdefer cancelAndWait(socket, &iosb, event);
             if (probe) |watch| {
-                try waitForSend(io, socket, event, deadline_ns, watch);
-            } else _ = try waitForEvent(io, &.{event}, deadline_ns);
+                try waitForSend(io, socket, event, deadline_ns, watch, cancel);
+            } else _ = try waitForEvent(io, &.{event}, deadline_ns, cancel);
         },
         else => return error.SocketIoFailed,
     }
@@ -345,6 +362,6 @@ test "Windows accounts for a send completed while inspecting an interim response
     var probe: Probe = .{ .event = event };
     const deadline = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
     try std.testing.expectEqual(1, try write(io, peer.socket.handle, "H", deadline));
-    try waitForSend(io, stream.socket.handle, event, deadline, .{ .ctx = &probe, .checkFn = Probe.check });
+    try waitForSend(io, stream.socket.handle, event, deadline, .{ .ctx = &probe, .checkFn = Probe.check }, null);
     try std.testing.expect(probe.checked);
 }
