@@ -173,18 +173,22 @@ pub fn setTcpNoDelay(sock: SocketHandle) void {
 /// Marks `sock` non-inheritable across child process creation (`FD_CLOEXEC` on
 /// POSIX, clearing `HANDLE_FLAG_INHERIT` on Windows).
 pub fn setCloseOnExec(sock: SocketHandle) void {
-    if (!isValid(sock)) return;
+    _ = setCloseOnExecChecked(sock);
+}
+
+fn setCloseOnExecChecked(sock: SocketHandle) bool {
+    if (!isValid(sock)) return false;
     if (comptime is_windows) {
-        _ = ws2.SetHandleInformation(sock, win_handle_flag_inherit, 0);
-        return;
+        return ws2.SetHandleInformation(sock, win_handle_flag_inherit, 0) != 0;
     }
     const fd_flags = std.posix.system.fcntl(sock, std.posix.F.GETFD, @as(usize, 0));
-    if (std.posix.errno(fd_flags) != .SUCCESS) return;
+    if (std.posix.errno(fd_flags) != .SUCCESS) return false;
     const cur_fd: usize = if (@typeInfo(@TypeOf(fd_flags)).int.signedness == .signed)
         @intCast(fd_flags)
     else
         fd_flags;
-    _ = std.posix.system.fcntl(sock, std.posix.F.SETFD, cur_fd | @as(usize, std.posix.FD_CLOEXEC));
+    const set_rc = std.posix.system.fcntl(sock, std.posix.F.SETFD, cur_fd | @as(usize, std.posix.FD_CLOEXEC));
+    return std.posix.errno(set_rc) == .SUCCESS;
 }
 
 fn openWindowsTcpSocket(af: i32) SocketHandle {
@@ -512,13 +516,20 @@ pub fn windowsAcceptTcpBlocking(
 
 pub const WindowsConnectError = error{
     Canceled,
+    AccessDenied,
+    PermissionDenied,
     ConnectionRefused,
+    ConnectionResetByPeer,
     ConnectionTimedOut,
+    Timeout,
     AddressNotAvailable,
+    AddressUnavailable,
     AddressFamilyUnsupported,
     HostUnreachable,
     NetworkUnreachable,
     NetworkDown,
+    ProcessFdQuotaExceeded,
+    SystemFdQuotaExceeded,
     SystemResources,
     Unexpected,
 };
@@ -643,6 +654,11 @@ pub fn windowsConnectTcpBounded(
         }
     }
 
+    try checkCanceled(io, cancel);
+    if (deadline_ns) |dl| {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ConnectionTimedOut;
+    }
+
     setTcpNoDelay(sock);
 
     var local_buf: [128]u8 align(8) = @splat(0);
@@ -661,14 +677,19 @@ pub fn windowsConnectTcpBounded(
 
 fn mapPosixConnectErrno(err: std.posix.E) WindowsConnectError {
     return switch (err) {
+        .ACCES => error.AccessDenied,
+        .PERM => error.PermissionDenied,
         .CONNREFUSED => error.ConnectionRefused,
-        .TIMEDOUT => error.ConnectionTimedOut,
-        .ADDRNOTAVAIL => error.AddressNotAvailable,
+        .CONNRESET => error.ConnectionResetByPeer,
+        .TIMEDOUT => error.Timeout,
+        .ADDRNOTAVAIL => error.AddressUnavailable,
         .AFNOSUPPORT => error.AddressFamilyUnsupported,
         .HOSTUNREACH => error.HostUnreachable,
         .NETUNREACH => error.NetworkUnreachable,
         .NETDOWN => error.NetworkDown,
-        .MFILE, .NFILE, .NOBUFS, .NOMEM => error.SystemResources,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NOBUFS, .NOMEM => error.SystemResources,
         else => error.Unexpected,
     };
 }
@@ -689,14 +710,21 @@ pub fn posixConnectTcpBounded(
         .ip4 => std.posix.AF.INET,
         .ip6 => std.posix.AF.INET6,
     };
-    const sock_rc = std.posix.system.socket(af, std.posix.SOCK.STREAM, std.posix.IPPROTO.TCP);
+    const sock_type: u32 = std.posix.SOCK.STREAM |
+        (if (@hasDecl(std.posix.SOCK, "CLOEXEC")) std.posix.SOCK.CLOEXEC else 0) |
+        (if (@hasDecl(std.posix.SOCK, "NONBLOCK")) std.posix.SOCK.NONBLOCK else 0);
+    const sock_rc = std.posix.system.socket(af, sock_type, std.posix.IPPROTO.TCP);
     const sock_err = std.posix.errno(sock_rc);
     if (sock_err != .SUCCESS) return mapPosixConnectErrno(sock_err);
     const fd: SocketHandle = @intCast(sock_rc);
     errdefer closeSocket(fd);
 
-    setCloseOnExec(fd);
-    if (!setNonBlocking(fd)) return error.Unexpected;
+    if (comptime !@hasDecl(std.posix.SOCK, "CLOEXEC")) {
+        if (!setCloseOnExecChecked(fd)) return error.Unexpected;
+    }
+    if (comptime !@hasDecl(std.posix.SOCK, "NONBLOCK")) {
+        if (!setNonBlocking(fd)) return error.Unexpected;
+    }
 
     var sa_in: std.posix.sockaddr.in = undefined;
     var sa_in6: std.posix.sockaddr.in6 = undefined;
@@ -755,6 +783,11 @@ pub fn posixConnectTcpBounded(
         }
     }
 
+    try checkCanceled(io, cancel);
+    if (deadline_ns) |dl| {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ConnectionTimedOut;
+    }
+
     if (!setBlocking(fd)) return error.Unexpected;
     setTcpNoDelay(fd);
 
@@ -780,10 +813,11 @@ fn defaultUnspecifiedIp(ip: std.Io.net.IpAddress) std.Io.net.IpAddress {
 
 fn computeSliceWaitMs(io: std.Io, deadline_ns: ?i96) error{WouldBlock}!i32 {
     if (deadline_ns) |dl| {
-        const rem_ns = dl - std.Io.Clock.awake.now(io).nanoseconds;
-        if (rem_ns <= 0) return error.WouldBlock;
+        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        if (now_ns >= dl) return error.WouldBlock;
+        const rem_ns = @min(dl - now_ns, @as(i96, 50) * std.time.ns_per_ms);
         const rem_ms: i96 = @divTrunc(rem_ns + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
-        return @intCast(@min(@as(i96, 50), @max(@as(i96, 1), rem_ms)));
+        return @intCast(@max(@as(i96, 1), rem_ms));
     }
     return 50;
 }
