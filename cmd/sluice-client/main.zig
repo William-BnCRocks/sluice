@@ -3,6 +3,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const core_io = @import("core_io");
+const tls = @import("tls");
 const pki = @import("pki");
 const client = @import("client");
 const http_wire = @import("http_wire");
@@ -20,13 +21,6 @@ fn parseIpv4(raw: []const u8) ![4]u8 {
     }
     if (idx != 4) return error.InvalidIpv4;
     return out;
-}
-
-fn copyCstr(src: []const u8, dst: []u8) [*:0]const u8 {
-    const n = @min(src.len, dst.len - 1);
-    @memcpy(dst[0..n], src[0..n]);
-    dst[n] = 0;
-    return @ptrCast(dst.ptr);
 }
 
 fn parseContentLength(head: []const u8) usize {
@@ -73,6 +67,7 @@ pub fn main(init: std.process.Init) !void {
     var fallback_port: ?u16 = null;
     var path: []const u8 = "/";
     var sni: []const u8 = "localhost";
+    var sni_explicit = false;
     var traceparent: ?[]const u8 = null;
     var cacert: ?[]const u8 = null;
     var cert: ?[]const u8 = null;
@@ -102,7 +97,10 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--path")) {
             if (args.next()) |v| path = v;
         } else if (std.mem.eql(u8, arg, "--sni")) {
-            if (args.next()) |v| sni = v;
+            if (args.next()) |v| {
+                sni = v;
+                sni_explicit = true;
+            }
         } else if (std.mem.eql(u8, arg, "--traceparent")) {
             traceparent = args.next();
         } else if (std.mem.eql(u8, arg, "--cacert")) {
@@ -209,21 +207,16 @@ pub fn main(init: std.process.Init) !void {
     var stream = connected_stream orelse return error.ConnectFailed;
     defer stream.close(io);
 
-    const ssl_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
-    defer c.SSL_CTX_free(ssl_ctx);
-
-    if (cacert != null or !insecure) {
-        c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_PEER, null);
-    } else {
-        c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_NONE, null);
-    }
-    try pki.x509.loadPemFilesIntoSslCtx(io, @ptrCast(ssl_ctx), cacert, cert, key);
+    const verify_peer = (cacert != null or !insecure);
+    const verify_identity_name = resolveVerifyName(host, sni, sni_explicit);
+    const ssl_ctx_raw = try buildClientTlsCtx(io, cacert, cert, key, insecure);
+    defer tls.ctx.freeCtx(ssl_ctx_raw);
+    const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
 
     const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
     defer c.SSL_free(ssl);
 
-    var sni_buf: [256]u8 = @splat(0);
-    _ = c.SSL_set_tlsext_host_name(ssl, copyCstr(sni, &sni_buf));
+    try tls.ctx.bindPeerIdentity(ssl, verify_identity_name, verify_peer);
 
     if (c.SSL_set_fd(ssl, stream.handle()) != 1) return error.SslFdFailed;
     if (c.SSL_connect(ssl) != 1) return error.TlsHandshakeFailed;
@@ -276,4 +269,131 @@ pub fn main(init: std.process.Init) !void {
     } else {
         std.debug.print("{s} | {s}\n", .{ status_line, body });
     }
+}
+
+fn resolveVerifyName(host: []const u8, sni: []const u8, sni_explicit: bool) []const u8 {
+    if (sni_explicit) return sni;
+    if (std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "localhost")) return sni;
+    return host;
+}
+
+fn buildClientTlsCtx(
+    io: std.Io,
+    cacert: ?[]const u8,
+    cert: ?[]const u8,
+    key: ?[]const u8,
+    insecure: bool,
+) !*anyopaque {
+    const verify_peer = (cacert != null or !insecure);
+    const ssl_ctx_raw = try tls.ctx.createClientCtx(.{
+        .verify_peer = verify_peer,
+        .use_default_verify_paths = verify_peer and cacert == null,
+        .insecure_skip_verify = !verify_peer,
+    });
+    errdefer tls.ctx.freeCtx(ssl_ctx_raw);
+    try pki.x509.loadPemFilesIntoSslCtx(io, ssl_ctx_raw, cacert, cert, key);
+    return ssl_ctx_raw;
+}
+
+fn runBioPairHandshake(srv_ctx: *c.SSL_CTX, cli_ctx: *c.SSL_CTX, verify_name: []const u8, verify_identity: bool) !void {
+    const srv_ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(srv_ssl);
+    const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_ssl);
+
+    try tls.ctx.bindPeerIdentity(cli_ssl, verify_name, verify_identity);
+
+    var srv_int: ?*c.BIO = null;
+    var srv_net: ?*c.BIO = null;
+    var cli_int: ?*c.BIO = null;
+    var cli_net: ?*c.BIO = null;
+    if (c.BIO_new_bio_pair(&srv_int, 16384, &srv_net, 16384) != 1) return error.BioPairFailed;
+    defer _ = c.BIO_free(srv_net);
+    if (c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384) != 1) return error.BioPairFailed;
+    defer _ = c.BIO_free(cli_net);
+
+    c.SSL_set_bio(srv_ssl, srv_int, srv_int);
+    c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+    c.SSL_set_accept_state(srv_ssl);
+    c.SSL_set_connect_state(cli_ssl);
+
+    var buf: [16384]u8 = undefined;
+    var cli_done = false;
+    var srv_done = false;
+    for (0..64) |_| {
+        if (!cli_done) {
+            const rc = c.SSL_do_handshake(cli_ssl);
+            if (rc == 1) {
+                cli_done = true;
+            } else {
+                const err = c.SSL_get_error(cli_ssl, rc);
+                if (err != c.SSL_ERROR_WANT_READ and err != c.SSL_ERROR_WANT_WRITE) return error.TlsHandshakeFailed;
+            }
+        }
+        const c2s = c.BIO_read(cli_net, &buf, buf.len);
+        if (c2s > 0) _ = c.BIO_write(srv_net, &buf, c2s);
+        if (!srv_done) {
+            const rc = c.SSL_do_handshake(srv_ssl);
+            if (rc == 1) {
+                srv_done = true;
+            } else {
+                const err = c.SSL_get_error(srv_ssl, rc);
+                if (err != c.SSL_ERROR_WANT_READ and err != c.SSL_ERROR_WANT_WRITE) return error.TlsHandshakeFailed;
+            }
+        }
+        const s2c = c.BIO_read(srv_net, &buf, buf.len);
+        if (s2c > 0) _ = c.BIO_write(cli_net, &buf, s2c);
+        if (cli_done and srv_done) return;
+    }
+    return error.TlsHandshakeFailed;
+}
+
+test "sluice-client verifies requested DNS and IP SAN identity and fails closed on mismatch" {
+    if (comptime !build_options.enable_tls) return;
+
+    var harness = try pki.x509.LoopbackMtlsHarness.init("localhost", "DNS:localhost,IP:127.0.0.1", "sluice-client", "URI:spiffe://sluice/client");
+    defer harness.deinit();
+
+    const srv_ctx_raw = try tls.ctx.createServerCtx(.{});
+    defer tls.ctx.freeCtx(srv_ctx_raw);
+    const srv_ctx: *c.SSL_CTX = @ptrCast(@alignCast(srv_ctx_raw));
+    try harness.configureServerSslCtx(srv_ctx, false);
+
+    const cli_ctx_raw = try tls.ctx.createClientCtx(.{
+        .verify_peer = true,
+        .use_default_verify_paths = false,
+    });
+    defer tls.ctx.freeCtx(cli_ctx_raw);
+    const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(cli_ctx_raw));
+    try harness.configureClientSslCtx(cli_ctx, false);
+
+    // 1. Matching DNS SAN ("localhost") succeeds.
+    try runBioPairHandshake(srv_ctx, cli_ctx, "localhost", true);
+
+    // 2. Mismatched DNS hostname fails closed even when CA chain is trusted.
+    try std.testing.expectError(
+        error.TlsHandshakeFailed,
+        runBioPairHandshake(srv_ctx, cli_ctx, "wrong.example.test", true),
+    );
+
+    // 3. Matching IP SAN ("127.0.0.1") succeeds.
+    try runBioPairHandshake(srv_ctx, cli_ctx, "127.0.0.1", true);
+
+    // 4. Mismatched IP SAN ("127.0.0.2") fails closed even when CA chain is trusted.
+    try std.testing.expectError(
+        error.TlsHandshakeFailed,
+        runBioPairHandshake(srv_ctx, cli_ctx, "127.0.0.2", true),
+    );
+
+    // 5. Untrusted CA fails closed when using default verify paths without --insecure.
+    const default_cli_raw = try tls.ctx.createClientCtx(.{
+        .verify_peer = true,
+        .use_default_verify_paths = true,
+    });
+    defer tls.ctx.freeCtx(default_cli_raw);
+    const default_cli: *c.SSL_CTX = @ptrCast(@alignCast(default_cli_raw));
+    try std.testing.expectError(
+        error.TlsHandshakeFailed,
+        runBioPairHandshake(srv_ctx, default_cli, "localhost", true),
+    );
 }

@@ -31,6 +31,7 @@
         "packages",
         "cmd",
         "examples",
+        "tools",
         "LICENSE",
         "README.md",
     },

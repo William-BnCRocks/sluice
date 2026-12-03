@@ -118,8 +118,20 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/tls/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = enable_tls,
     });
     if (ztls_mod) |zm| tls_mod.addImport("ztls", zm);
+    if (enable_tls and libcrypto != null and libssl != null) {
+        const tls_tc = b.addTranslateC(.{
+            .root_source_file = b.path("packages/tls/tls_c.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        tls_tc.addIncludePath(libcrypto.?.getEmittedIncludeTree());
+        tls_mod.addImport("tls_c", tls_tc.createModule());
+        tls_mod.linkLibrary(libssl.?);
+        tls_mod.linkLibrary(libcrypto.?);
+    }
 
     const pki_mod = b.addModule("pki", .{
         .root_source_file = b.path("packages/pki/root.zig"),
@@ -334,20 +346,22 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(server_exe);
 
     // Runnable hardened outbound TLS 1.3 HTTP/1.1 client with SSRF IP guard & mTLS.
+    const client_cli_mod = b.createModule(.{
+        .root_source_file = b.path("cmd/sluice-client/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
+            .{ .name = "tls", .module = tls_mod },
+            .{ .name = "client", .module = client_mod },
+            .{ .name = "pki", .module = pki_mod },
+            .{ .name = "http_wire", .module = http_wire_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
     const client_exe = b.addExecutable(.{
         .name = "sluice-client",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("cmd/sluice-client/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "core_io", .module = core_io_mod },
-                .{ .name = "client", .module = client_mod },
-                .{ .name = "pki", .module = pki_mod },
-                .{ .name = "http_wire", .module = http_wire_mod },
-                .{ .name = "build_options", .module = build_options_mod },
-            },
-        }),
+        .root_module = client_cli_mod,
     });
     b.installArtifact(client_exe);
 
@@ -508,6 +522,7 @@ pub fn build(b: *std.Build) void {
         http_server_mod,
         sluice_mod,
         server_test_mod,
+        client_cli_mod,
         ip_identity,
     };
     for (modules) |mod| {
@@ -519,12 +534,23 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = certificate_policy })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = derive_module })).step);
 
-    const audit_step = b.step("audit", "Check formatting, run package tests, and cross-compile Windows core-io and client tests");
+    const audit_step = b.step("audit", "Check formatting, boundary invariants, package tests, and cross-compile Windows core-io and client tests");
     const fmt_check = b.addFmt(.{
-        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("packages"), b.path("cmd"), b.path("examples") },
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("packages"), b.path("cmd"), b.path("examples"), b.path("tools") },
         .check = true,
     });
     audit_step.dependOn(&fmt_check.step);
+    const boundary_audit_exe = b.addExecutable(.{
+        .name = "audit-boundaries",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/audit_boundaries.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run_boundary_audit = b.addRunArtifact(boundary_audit_exe);
+    run_boundary_audit.setCwd(b.path("."));
+    audit_step.dependOn(&run_boundary_audit.step);
     audit_step.dependOn(test_step);
     const windows = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows });
     const win_options = b.addOptions();
@@ -553,9 +579,11 @@ const ClientModules = struct {
 
     fn addImports(mods: ClientModules, options: *std.Build.Module) void {
         mods.tls.addImport("core_io", mods.core_io);
+        mods.tls.addImport("build_options", options);
         mods.pki.addImport("tls", mods.tls);
         mods.pki.addImport("build_options", options);
         mods.http_wire.addImport("core_io", mods.core_io);
+        mods.http_wire.addImport("tls", mods.tls);
         mods.http_wire.addImport("build_options", options);
         mods.client.addImport("core_io", mods.core_io);
         mods.client.addImport("tls", mods.tls);
