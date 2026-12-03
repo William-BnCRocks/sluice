@@ -1946,26 +1946,11 @@ fn dispatchPumpRequest(
     defer if (!queued) observation.finish(io);
     _ = global_requests_total.fetchAdd(1, .acq_rel);
 
-    // Revocation is checked on every request, so a revoked client loses
-    // access on connections it opened before the revocation as well.
+    // Read the verified peer once; the same certificate is used for routing.
     var peer_cn_buf: [128]u8 = undefined;
     var peer_san_buf: [256]u8 = undefined;
     const maybe_peer_cert = pump.extractPeerCert(ev.conn_id, &peer_cn_buf, &peer_san_buf);
     const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
-    // A verified mTLS peer whose metadata cannot be extracted (for example,
-    // an oversized CN or URI SAN) must not bypass revocation as anonymous.
-    if (require_client_cert and peer_cert_ptr == null) {
-        const resp = http_server.Response{ .status = 403, .body = .{ .slice = "client certificate unavailable" } };
-        observation.respond(pump, ev, &resp) catch {};
-        return;
-    }
-    if (peer_cert_ptr) |peer| {
-        if (isRevokedPeer(peer)) {
-            const resp = http_server.Response{ .status = 403, .body = .{ .slice = "client certificate revoked" } };
-            observation.respond(pump, ev, &resp) catch {};
-            return;
-        }
-    }
 
     const head_check = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
     const parsed_head = http_wire.parseHttp1Head(head_check) catch {
@@ -1991,6 +1976,21 @@ fn dispatchPumpRequest(
             authorization_count += 1;
             authorization = if (authorization_count == 1) header.value else null;
             if (operation == .upstream and admin_policy.authorize(.admin, admin_token, header.value) == .allow) proxy_operator_credential = true;
+        }
+    }
+    // Check on every request, including connections opened before revocation.
+    // Parse first so a denial retains its method and trace context, but deny
+    // before CORS, authorization, proxying, or any handler runs.
+    if (require_client_cert and peer_cert_ptr == null) {
+        const resp = http_server.Response{ .status = 403, .body = .{ .slice = "client certificate unavailable" } };
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
+    if (peer_cert_ptr) |peer| {
+        if (isRevokedPeer(peer)) {
+            const resp = http_server.Response{ .status = 403, .body = .{ .slice = "client certificate revoked" } };
+            observation.respond(pump, ev, &resp) catch {};
+            return;
         }
     }
     const auth_decision: admin_policy.Decision = if (proxy_operator_credential) .forbidden else admin_policy.authorize(operation, admin_token, authorization);
