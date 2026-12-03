@@ -1229,6 +1229,9 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
     ssl: *c.SSL,
     net_bio: *c.BIO,
     peer_eof: bool = false,
+    tx_stash: [4096]u8 = undefined,
+    tx_stash_off: usize = 0,
+    tx_stash_len: usize = 0,
     per_read_ms: u32 = 0,
     per_write_ms: u32 = 0,
     deadline_ns: ?i96 = null,
@@ -1314,22 +1317,47 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
         return moved;
     }
 
-    /// Flushes all pending outbound ciphertext from `self.net_bio` onto `self.stream`.
+    /// Non-blocking drain of pending outbound ciphertext using `self.tx_stash` so
+    /// partial writes on `.would_block` are preserved in order for subsequent flushes.
+    fn tryFlushNetBioNonBlocking(self: *@This()) void {
+        while (true) {
+            if (self.tx_stash_off >= self.tx_stash_len) {
+                self.tx_stash_off = 0;
+                self.tx_stash_len = 0;
+                if (c.BIO_ctrl_pending(self.net_bio) == 0) break;
+                const n = c.BIO_read(self.net_bio, &self.tx_stash, self.tx_stash.len);
+                if (n <= 0) break;
+                self.tx_stash_len = @intCast(n);
+            }
+            switch (self.stream.sendNonBlocking(self.tx_stash[self.tx_stash_off..self.tx_stash_len])) {
+                .bytes => |sent| {
+                    self.tx_stash_off += sent;
+                    self.noteProgress();
+                },
+                .would_block, .err => break,
+            }
+        }
+    }
+
+    /// Flushes all pending outbound ciphertext from `self.tx_stash` and `self.net_bio` onto `self.stream`.
     fn flushNetBio(self: *@This(), fixed_dl: ?i96, is_write_op: bool, probe: ?ResponseProbe) !void {
-        var out_buf: [16 * 1024]u8 = undefined;
-        while (c.BIO_ctrl_pending(self.net_bio) > 0) {
-            const n = c.BIO_read(self.net_bio, &out_buf, out_buf.len);
-            if (n <= 0) break;
-            var off: usize = 0;
-            const total_n: usize = @intCast(n);
-            while (off < total_n) {
+        while (true) {
+            if (self.tx_stash_off >= self.tx_stash_len) {
+                self.tx_stash_off = 0;
+                self.tx_stash_len = 0;
+                if (c.BIO_ctrl_pending(self.net_bio) == 0) break;
+                const n = c.BIO_read(self.net_bio, &self.tx_stash, self.tx_stash.len);
+                if (n <= 0) break;
+                self.tx_stash_len = @intCast(n);
+            }
+            while (self.tx_stash_off < self.tx_stash_len) {
                 const b = self.budgetView();
                 try core_io.poller.checkCanceled(self.io, self.cancel);
                 const step_dl = combineDeadlines(fixed_dl, b.idle_deadline_ns);
                 checkDeadline(self.io, step_dl) catch |err| return b.classifyTimeoutError(is_write_op, err);
-                switch (self.stream.sendNonBlocking(out_buf[off..total_n])) {
+                switch (self.stream.sendNonBlocking(self.tx_stash[self.tx_stash_off..self.tx_stash_len])) {
                     .bytes => |sent| {
-                        off += sent;
+                        self.tx_stash_off += sent;
                         self.noteProgress();
                     },
                     .would_block => {
@@ -1383,19 +1411,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
 
     fn shutdownBestEffort(self: *@This()) void {
         _ = c.SSL_shutdown(self.ssl);
-        var out_buf: [4096]u8 = undefined;
-        while (c.BIO_ctrl_pending(self.net_bio) > 0) {
-            const n = c.BIO_read(self.net_bio, &out_buf, out_buf.len);
-            if (n <= 0) break;
-            var off: usize = 0;
-            const total_n: usize = @intCast(n);
-            while (off < total_n) {
-                switch (self.stream.sendNonBlocking(out_buf[off..total_n])) {
-                    .bytes => |sent| off += sent,
-                    .would_block, .err => return,
-                }
-            }
-        }
+        self.tryFlushNetBioNonBlocking();
     }
 
     fn writeBytes(self: *@This(), data: []const u8, probe: ?ResponseProbe) !void {
@@ -1465,24 +1481,9 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
             return null;
         }
         const n = c.SSL_read(self.ssl, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(c_int))));
-        // Best-effort non-blocking drain of any alert or post-handshake control record queued by SSL_read.
-        if (c.BIO_ctrl_pending(self.net_bio) > 0) {
-            var ctrl_buf: [4096]u8 = undefined;
-            const ctrl_n = c.BIO_read(self.net_bio, &ctrl_buf, ctrl_buf.len);
-            if (ctrl_n > 0) {
-                var off: usize = 0;
-                const total_ctrl: usize = @intCast(ctrl_n);
-                while (off < total_ctrl) {
-                    switch (self.stream.sendNonBlocking(ctrl_buf[off..total_ctrl])) {
-                        .bytes => |sent| {
-                            off += sent;
-                            self.noteProgress();
-                        },
-                        .would_block, .err => break,
-                    }
-                }
-            }
-        }
+        // Non-blocking drain of any alert or post-handshake control record queued by SSL_read,
+        // retaining any unsent suffix in `self.tx_stash` for subsequent flushes.
+        self.tryFlushNetBioNonBlocking();
         if (n > 0) {
             self.noteProgress();
             return @intCast(n);
@@ -1490,7 +1491,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
         const ssl_err = c.SSL_get_error(self.ssl, n);
         return switch (ssl_err) {
             c.SSL_ERROR_ZERO_RETURN => 0,
-            c.SSL_ERROR_WANT_READ => if (self.peer_eof) @as(?usize, 0) else null,
+            c.SSL_ERROR_WANT_READ => if (self.peer_eof) error.TlsReadFailed else null,
             c.SSL_ERROR_WANT_WRITE => null,
             else => error.TlsReadFailed,
         };
@@ -1532,7 +1533,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
             if (ssl_err == c.SSL_ERROR_WANT_READ) {
                 const pulled = self.pullAvailableCiphertext() catch return error.TlsReadFailed;
                 if (pulled) continue;
-                if (self.peer_eof) return 0;
+                if (self.peer_eof) return error.TlsReadFailed;
                 self.stream.waitReady(
                     self.io,
                     true,
@@ -2811,4 +2812,105 @@ test "requestTls13 enforces idle_timeout_ms and CancelToken during stalled TLS n
     }, &wire, &resp));
     const cancel_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - cancel_start, std.time.ns_per_ms);
     try std.testing.expect(cancel_ms < 1_000);
+}
+
+test "requestTls13 requires TLS close_notify for close-delimited responses and rejects raw TCP EOF" {
+    if (!build_options.enable_tls) return error.SkipZigTest;
+    const io = std.testing.io;
+    var ca = try pki.x509.generateCa("client-eof-ca", null, 1, 3600);
+    defer ca.deinit();
+    var leaf = try pki.x509.issueLeaf(&ca, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 200, 3600);
+    defer leaf.deinit();
+
+    const CloseDelimitSrv = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        leaf: *pki.x509.KeyCertPair,
+        send_close_notify: bool,
+
+        fn run(ctx: @This()) void {
+            const ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return;
+            defer c.SSL_CTX_free(ssl_ctx);
+            if (c.SSL_CTX_use_certificate(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.cert))) != 1) return;
+            if (c.SSL_CTX_use_PrivateKey(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.pkey))) != 1) return;
+            var peer = ctx.listener.accept(ctx.io) catch return;
+            defer peer.close(ctx.io);
+            const ssl = c.SSL_new(ssl_ctx) orelse return;
+            defer c.SSL_free(ssl);
+            var int_bio: ?*c.BIO = null;
+            var net_bio_opt: ?*c.BIO = null;
+            if (c.BIO_new_bio_pair(&int_bio, 32 * 1024, &net_bio_opt, 32 * 1024) != 1) return;
+            const net_bio = net_bio_opt orelse return;
+            defer _ = c.BIO_free(net_bio);
+            c.SSL_set_bio(ssl, int_bio, int_bio);
+            var tctx = TlsTransportCtx.fromBudget(&peer, ssl, net_bio, TransferBudget.init(ctx.io, .{ .read_timeout_ms = 3_000, .write_timeout_ms = 3_000 }));
+            if (!peer.setNonBlocking()) return;
+            while (true) {
+                const rc = c.SSL_accept(ssl);
+                tctx.flushNetBio(null, true, null) catch return;
+                if (rc == 1) break;
+                const ssl_err = c.SSL_get_error(ssl, rc);
+                if (ssl_err == c.SSL_ERROR_WANT_WRITE) continue;
+                if (ssl_err == c.SSL_ERROR_WANT_READ) {
+                    const pulled = tctx.pullAvailableCiphertext() catch return;
+                    if (pulled) continue;
+                    if (tctx.peer_eof) return;
+                    peer.waitReady(ctx.io, true, false, tctx.budgetView().effectiveReadDeadline(), null) catch return;
+                    _ = tctx.pullAvailableCiphertext() catch return;
+                    continue;
+                }
+                return;
+            }
+            var req_buf: [512]u8 = undefined;
+            const n = TlsTransportCtx.read(&tctx, &req_buf) catch 0;
+            if (n > 0) {
+                const resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nclose-delimited-ok";
+                TlsTransportCtx.writeAll(&tctx, resp) catch {};
+            }
+            if (ctx.send_close_notify) {
+                tctx.shutdownBestEffort();
+            }
+        }
+    };
+
+    var wire: [1024]u8 = undefined;
+    var rbuf: [1024]u8 = undefined;
+
+    // 1. Raw TCP FIN without TLS close_notify must fail with error.TlsReadFailed.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener.close(io);
+        const th = try std.Thread.spawn(.{}, CloseDelimitSrv.run, .{CloseDelimitSrv{
+            .io = io,
+            .listener = &listener,
+            .leaf = &leaf,
+            .send_close_notify = false,
+        }});
+        defer th.join();
+
+        try std.testing.expectError(error.TlsReadFailed, requestTls13(io, listener.bound_addr, .{
+            .verify_peer = false,
+            .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2_000, .total_timeout_ms = 5_000 },
+        }, &wire, &rbuf));
+    }
+
+    // 2. Clean TLS close_notify completes the close-delimited response with status 200.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener.close(io);
+        const th = try std.Thread.spawn(.{}, CloseDelimitSrv.run, .{CloseDelimitSrv{
+            .io = io,
+            .listener = &listener,
+            .leaf = &leaf,
+            .send_close_notify = true,
+        }});
+        defer th.join();
+
+        const resp = try requestTls13(io, listener.bound_addr, .{
+            .verify_peer = false,
+            .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2_000, .total_timeout_ms = 5_000 },
+        }, &wire, &rbuf);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("close-delimited-ok", resp.body);
+    }
 }
