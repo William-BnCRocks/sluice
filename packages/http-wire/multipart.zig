@@ -217,17 +217,13 @@ const KnownParam = enum { name, filename };
 /// Other parameters' quoted values are RFC 9110 quoted-strings: `\` escapes the next byte
 /// and the value is skipped whole, so a `;` or `name="` inside it never starts a match.
 ///
-/// `name` and `filename` values follow `knownValueClose`, which also accepts the HTML form
-/// encoding where `\` is a literal byte. The same rule applies whether the parameter is
-/// being extracted or merely skipped, so recognition does not depend on which one a caller
-/// wants. Any quoted value without a closing quote is `MalformedPart`.
+/// `name` and `filename` values close as `knownValueClose` describes, whether extracted or
+/// skipped as a repeat. Any quoted value without a closing quote is `MalformedPart`.
 fn parseDisposition(header_val: []const u8) ParseError!Disposition {
     var result: Disposition = .{};
     var pos: usize = 0;
     while (pos < header_val.len) {
-        while (pos < header_val.len and (header_val[pos] == ' ' or header_val[pos] == '\t')) {
-            pos += 1;
-        }
+        pos = skipSpaces(header_val, pos);
         if (knownParamAt(header_val, pos)) |known| {
             const prefix_len: usize = switch (known) {
                 .name => "name=\"".len,
@@ -270,49 +266,56 @@ fn knownParamAt(header_val: []const u8, pos: usize) ?KnownParam {
     return null;
 }
 
-/// Returns the index of the `"` closing a `name` or `filename` value that starts at
-/// `start`, or `MalformedPart` when there is no `"` at all.
+/// Returns the index of the `"` closing a `name` or `filename` value whose content starts
+/// at `start`, or `MalformedPart` when there is none.
 ///
-/// Two readings exist. HTML form submission escapes only CR, LF and `"` (as `%0D`, `%0A`,
-/// `%22`), so `\` is literal and the value ends at the first `"`, which is how a value
-/// such as `C:\dir\` arrives. RFC 9110 treats `\"` as a quoted-pair, so the value ends at
-/// the first unescaped `"`. When the two disagree, the precedence is:
+/// HTML form submission percent-encodes `"` and sends `\` as a literal byte, so a value
+/// such as `C:\dir\` ends at the first `"`. Legacy senders may escape an interior quote as
+/// `\"`. One forward scan serves both: a `"` not preceded by `\` closes the value, and a
+/// `\"` closes it only when followed by optional SP/HTAB and then the end of the header,
+/// or `;` and a valid parameter start (see `endsBrowserValue`). Any other `\"` is an
+/// interior quote, so `name="C:\dir\"; filename=";x"` yields `C:\dir\` while
+/// `filename="q\"; name=\"e\".txt"` stays whole.
 ///
-/// 1. the quoted-pair close, if it exists and is followed by optional SP/HTAB and then `;`
-///    or the end of the header (keeps `name="a\"b"` and `filename="x\"; y\".txt"` whole);
-/// 2. otherwise the first `"`, if it is followed the same way (so `name="x\"` and
-///    `filename="C:\dir\"; name="f"` yield `x\` and `C:\dir\`);
-/// 3. otherwise the quoted-pair close if it exists, else the first `"`; any trailing bytes
-///    up to the next `;` are then skipped as part of this parameter.
-///
-/// A value where both readings end cleanly, such as `name="a\";b"`, is genuinely
-/// ambiguous; rule 1 resolves it to the longer quoted-pair value `a\";b`.
-///
-/// Linear overall: a `name="`/`filename="` opener always has an unescaped `"`, so the
-/// quoted-pair scan from one known value never crosses the opening quote of a later one,
-/// and the scans from different known values cover disjoint ranges.
+/// Linear: a lookahead reads no `"` before its last byte, so the next candidate quote lies
+/// at or past that byte and lookaheads never overlap.
 fn knownValueClose(header_val: []const u8, start: usize) ParseError!usize {
     assert(start >= 1);
     assert(header_val[start - 1] == '"');
 
-    const first_quote = std.mem.findScalarPos(u8, header_val, start, '"') orelse
-        return error.MalformedPart;
-    const unescaped = quotedStringClose(header_val, start);
-    if (unescaped) |close| {
-        assert(close >= first_quote);
-        if (close == first_quote) return close;
-        if (endsParameter(header_val, close + 1)) return close;
+    var from = start;
+    while (std.mem.findScalarPos(u8, header_val, from, '"')) |quote| {
+        if (header_val[quote - 1] != '\\' or endsBrowserValue(header_val, quote + 1)) {
+            return quote;
+        }
+        from = quote + 1;
     }
-    if (endsParameter(header_val, first_quote + 1)) return first_quote;
-    return unescaped orelse first_quote;
+    return error.MalformedPart;
 }
 
-/// True when only SP/HTAB lie between `pos` and the next `;` or the end of `s`.
-fn endsParameter(s: []const u8, pos: usize) bool {
+/// True when `pos` is followed by optional SP/HTAB and then either the end of `s`, or `;`,
+/// optional SP/HTAB and a parameter start: a token, `=`, then `"` or a token byte.
+fn endsBrowserValue(s: []const u8, pos: usize) bool {
     assert(pos <= s.len);
+    var i = skipSpaces(s, pos);
+    if (i == s.len) return true;
+    if (s[i] != ';') return false;
+    i = skipSpaces(s, i + 1);
+    const param_name = i;
+    while (i < s.len and isTokenByte(s[i])) i += 1;
+    return i > param_name and i + 1 < s.len and s[i] == '=' and
+        (s[i + 1] == '"' or isTokenByte(s[i + 1]));
+}
+
+fn skipSpaces(s: []const u8, pos: usize) usize {
     var i = pos;
     while (i < s.len and (s[i] == ' ' or s[i] == '\t')) i += 1;
-    return i == s.len or s[i] == ';';
+    return i;
+}
+
+/// RFC 9110 tchar.
+fn isTokenByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
 }
 
 /// Returns the index of the `"` closing a quoted-string whose content starts at `start`
@@ -543,12 +546,54 @@ test "multipart Content-Disposition accepts HTML values ending in a backslash" {
     try std.testing.expectEqualStrings("f", p4.name);
     try std.testing.expectEqualStrings("up\\", p4.filename.?);
 
-    // Both readings end cleanly: the quoted-pair reading takes precedence.
+    // `;b"` does not start a parameter, so the escaped quote is interior.
     const p5 = (try it.next()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("a\\\";b", p5.name);
     try std.testing.expect(p5.filename == null);
 
     try std.testing.expect((try it.next()) == null);
+}
+
+test "multipart Content-Disposition does not let a backslash value swallow the next parameter" {
+    const body =
+        "--b\r\n" ++
+        "Content-Disposition: form-data; name=\"field\\\"; filename=\";notes.txt\"\r\n\r\n" ++
+        "1\r\n" ++
+        "--b\r\n" ++
+        "Content-Disposition: form-data; filename=\"C:\\dir\\\";name=\" \t;notes\"\r\n\r\n" ++
+        "2\r\n" ++
+        "--b\r\n" ++
+        "Content-Disposition: form-data; name=\"a\\\" \t; filename=\"\"  \r\n\r\n" ++
+        "3\r\n" ++
+        "--b\r\n" ++
+        "Content-Disposition: form-data; filename=\"\" ;  name=\"d\\\" \t\r\n\r\n" ++
+        "4\r\n" ++
+        "--b--\r\n";
+
+    var it = try Iterator.init("b", body);
+    const p1 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("field\\", p1.name);
+    try std.testing.expectEqualStrings(";notes.txt", p1.filename.?);
+
+    const p2 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(" \t;notes", p2.name);
+    try std.testing.expectEqualStrings("C:\\dir\\", p2.filename.?);
+
+    const p3 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("a\\", p3.name);
+    try std.testing.expectEqualStrings("", p3.filename.?);
+
+    const p4 = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("d\\", p4.name);
+    try std.testing.expectEqualStrings("", p4.filename.?);
+
+    try std.testing.expect((try it.next()) == null);
+
+    // Without a following parameter or the end of the header, `\"` is interior, so a
+    // value whose only later quote is escaped is unterminated.
+    const trailing = "--b\r\nContent-Disposition: form-data; name=\"x\\\" junk\r\n\r\nv\r\n--b--\r\n";
+    var it_trailing = try Iterator.init("b", trailing);
+    try std.testing.expectError(error.MalformedPart, it_trailing.next());
 }
 
 test "multipart delimiter lines must be exact" {
