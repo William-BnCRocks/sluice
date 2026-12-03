@@ -225,6 +225,16 @@ fn parseTransferEncodingValue(value: []const u8, chunked_out: *bool) error{ Inva
 /// Zero-allocation sans-IO HTTP/1.1 outbound request encoder with strict header
 /// token and CR/LF/NUL injection rejection.
 pub fn encodeHttp1Request(req: OutboundRequest, out: []u8) EncodeError![]const u8 {
+    const content_length: ?u64 = if (req.body.len > 0 or !req.method.isIdempotent()) req.body.len else null;
+    const head = try encodeHttp1RequestHead(req, content_length, out);
+    if (req.body.len > out.len - head.len) return error.BufferTooSmall;
+    @memcpy(out[head.len..][0..req.body.len], req.body);
+    return out[0 .. head.len + req.body.len];
+}
+
+/// Encodes just the request line and headers. A supplied length, including zero,
+/// emits one Content-Length field. The caller supplies the body separately.
+pub fn encodeHttp1RequestHead(req: OutboundRequest, content_length: ?u64, out: []u8) EncodeError![]const u8 {
     if (!isCleanTargetOrHost(req.path) or (req.path[0] != '/' and !std.mem.eql(u8, req.path, "*"))) {
         return error.InvalidRequestTarget;
     }
@@ -239,8 +249,8 @@ pub fn encodeHttp1Request(req: OutboundRequest, out: []u8) EncodeError![]const u
     ) catch return error.BufferTooSmall;
     pos += head.len;
 
-    if (req.body.len > 0 or !req.method.isIdempotent()) {
-        const cl = std.fmt.bufPrint(out[pos..], "Content-Length: {d}\r\n", .{req.body.len}) catch return error.BufferTooSmall;
+    if (content_length) |length| {
+        const cl = std.fmt.bufPrint(out[pos..], "Content-Length: {d}\r\n", .{length}) catch return error.BufferTooSmall;
         pos += cl.len;
     }
 
@@ -257,15 +267,9 @@ pub fn encodeHttp1Request(req: OutboundRequest, out: []u8) EncodeError![]const u
         pos += line.len;
     }
 
-    if (pos + 2 + req.body.len > out.len) return error.BufferTooSmall;
-    out[pos] = '\r';
-    out[pos + 1] = '\n';
-    pos += 2;
-    if (req.body.len > 0) {
-        @memcpy(out[pos .. pos + req.body.len], req.body);
-        pos += req.body.len;
-    }
-    return out[0..pos];
+    if (out.len - pos < 2) return error.BufferTooSmall;
+    @memcpy(out[pos..][0..2], "\r\n");
+    return out[0 .. pos + 2];
 }
 
 pub const ParsedResponse = struct {

@@ -55,6 +55,27 @@ ZIG_GLOBAL_CACHE_DIR=/opt/zig-cache zig build test -Dprofile=full --summary all
 | `packages/webrtc` | Sans-IO WebRTC session adapter on isolated per-worker UDP media ports (`--stun-max`, `--stun-port`), live RFC 8489 STUN Binding responder, and TURN REST HMAC-SHA1 ephemeral credentials (`GET /webrtc/turn-credentials`). |
 | `packages/cluster` | Multi-node coordination (`/admin/cluster/*`): single-leader ACME renewal leases, 3-slot STEK rotation ring with `secureZero`, and monotonic mTLS revocation delta sync (`/admin/cluster/revoke-sync/:version/:serial`). |
 
+### Streaming HTTP client bodies
+
+Pass a reader and its byte length in `RequestOptions.upload`. The client writes the request head first. A completed upload consumes exactly the declared length in blocks that fit `wire_scratch`. An early rejection can return with unread bytes in the source. A short reader returns `error.EndOfStream`. A reader that can block needs its own cancellation or timeout. The live TCP and TLS clients check the exchange deadline between upload blocks. Use separate storage for the reader source, `wire_scratch`, and `head_buf`. To stream a download on a caller-owned transport, inspect the head before selecting a destination.
+
+```zig
+var head = try sluice.client.readResponseHeadOnTransport(transport, .{
+    .method = .PUT,
+    .host = host,
+    .path = signed_target,
+    .headers = signed_headers,
+    .upload = .{ .reader = source, .length = file_size },
+}, &wire_scratch, &head_buf);
+if (head.status != 200) return error.UnexpectedStatus;
+const bytes_written = try head.writeBodyTo(transport, sink, &wire_scratch, max_download_bytes);
+try sink.flush();
+```
+
+With `requestHttp1` or `requestTls13`, set `response_sink.selectWriter` to inspect the final head and choose a writer while the connection is open. Set `max_body_bytes` to the download limit. The result reports `streamed_bytes`. The caller flushes the writer.
+
+Keep the head buffer alive until the transfer finishes. The limit counts decoded bytes. Use a single outstanding request on the transport. A custom transport can supply `readAvailableFn` to detect an early response between upload blocks. Its optional `writeUploadFn` can poll for responses while a write waits for socket space. The built-in TCP and TLS transports do both. A framed response with surplus bytes already read returns `error.UnexpectedResponseBytes`. On a transfer error the sink can contain a partial body. Close a caller-owned connection after an upload rejection or when abandoning a response.
+
 ### Deterministic duplex streams
 
 Use `sluice.core_io.SimStreamPair` to test code that reads and writes a TCP-like byte stream. The pair borrows a caller-provided buffer and divides it between the two directions.
@@ -141,7 +162,7 @@ Run `python3 tests/origin_queues.py zig-out/bin/sluice-server --baseline`, then 
 
 ### Preview and publish HTTP proxy routes
 
-The shipped service keeps public health probes available on `/healthz` and `/readyz`. Sluice-owned `/admin/*` and `/metrics` return 403 until an operator token is configured. With a configured token, a missing or invalid bearer credential returns 401. This applies to HTTP/1.1, HTTP/2, and HTTP/3. Sluice serves `/metrics` locally, including requests with a query string, and keeps its operator bearer out of forwarded requests. Browser clients using the configured CORS origin can preflight an authenticated request. The managed route publication API remains on the TCP listener. HTTP/3 uses the same configured client CA and server certificate chain as TCP when `--mtls-dir` is enabled.
+The shipped service keeps public health probes available on `/healthz` and `/readyz`. Sluice-owned `/admin/*` and `/metrics` return 403 until an operator token is configured. With a configured token, a missing or invalid bearer credential returns 401. This applies to HTTP/1.1, HTTP/2, and HTTP/3. Sluice serves `/metrics` locally, including requests with a query string, and keeps its operator bearer out of forwarded requests. Browser clients using the configured CORS origin can preflight an authenticated request. `--cors-origin` takes one exact origin or `*` in printable ASCII without spaces, at most 384 bytes in builds with HTTP/2 and 7680 bytes in HTTP/1-only TLS builds. The HTTP/1 limit reserves 1024 bytes of the request head for the request line, field framing and other preflight fields when the origin also appears in the Referer. HTTP/2 shares a 1536-byte per-stream buffer among ordinary request fields. With 384-byte values for both `Origin` and `Referer`, 747 bytes remain for other fields, including their names and separators. Requests that exceed the shared limit are rejected. Startup rejects a missing, empty, or oversized value. The managed route publication API remains on the TCP listener. HTTP/3 uses the same configured client CA and server certificate chain as TCP when `--mtls-dir` is enabled.
 
 Use `--admin-token-file PATH` to load an operator token from a protected file at startup. Use 1–488 visible ASCII bytes without spaces. A final newline is accepted. The existing `--admin-token TOKEN` flag is also supported. The packaged systemd service can read the token from its credential directory with this optional drop-in.
 
@@ -188,4 +209,4 @@ Control requests require the configured bearer token and a loopback connection. 
 
 On startup, `--cert-dir` reuses the active generation or an existing `fullchain.pem` and `privkey.pem` pair. An empty directory gets a self-signed localhost certificate when the filesystem supports file locking. Partial, unreadable or invalid certificate state stops startup so operators can repair it. On Linux Sluice creates its directories with mode 0700 and its keys with mode 0600. Existing directory and file permissions are preserved. An operator key may grant its service group read access. Executable keys, group-writable keys and keys accessible to other users are rejected. An interrupted first publication retries under the same lock using a fresh generation. Install legacy PEM files before starting the service, or hold its `.save.lock` during provisioning.
 
-Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project — see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, and [`deploy/`](deploy/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).
+Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project — see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, [`examples/core-https/`](examples/core-https/) for an HTTPS client on the zero-C-dependency `core` profile using the Zig standard-library TLS client, and [`deploy/`](deploy/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).

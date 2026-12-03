@@ -228,6 +228,15 @@ fn isHeadRequestBytes(raw_req: []const u8) bool {
     return raw_req.len >= 5 and std.mem.eql(u8, raw_req[0..5], "HEAD ");
 }
 
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const a_end = a_start + a.len;
+    const b_start = @intFromPtr(b.ptr);
+    const b_end = b_start + b.len;
+    return a_start < b_end and b_start < a_end;
+}
+
 /// Formats an HTTP/1.1 response head (for `.empty`, `.slice`, `.file_region`, or chunked `.stream`).
 /// Per RFC 9110 §8.6 and RFC 9112 §6.1, omits `Content-Length` and `Transfer-Encoding` on `1xx`, `204`,
 /// and empty `304` responses, and allows `304` with a positive `.slice` or `.file_region` (or explicit
@@ -453,10 +462,29 @@ fn writeHttp1Response(
         return;
     }
     switch (resp.body) {
-        .empty, .slice => {
-            const wire = formatHttp1Response(resp, write_slice) catch
-                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
-            _ = writePlainAll(io, stream, wire, write_timeout_ms, total_deadline_ns);
+        .empty => {
+            const head = formatHttp1ResponseHead(resp, write_slice) catch {
+                _ = writePlainAll(io, stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error", write_timeout_ms, total_deadline_ns);
+                return;
+            };
+            _ = writePlainAll(io, stream, head, write_timeout_ms, total_deadline_ns);
+        },
+        .slice => |s| {
+            var overlap_head_buf: [12 * 1024]u8 = undefined;
+            const head_dst = if (slicesOverlap(s, write_slice)) &overlap_head_buf else write_slice;
+            const head = formatHttp1ResponseHead(resp, head_dst) catch {
+                _ = writePlainAll(io, stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error", write_timeout_ms, total_deadline_ns);
+                return;
+            };
+            if (s.len > 0 and head.len + s.len <= head_dst.len and !slicesOverlap(s, head_dst)) {
+                @memcpy(head_dst[head.len .. head.len + s.len], s);
+                _ = writePlainAll(io, stream, head_dst[0 .. head.len + s.len], write_timeout_ms, total_deadline_ns);
+            } else {
+                if (!writePlainAll(io, stream, head, write_timeout_ms, total_deadline_ns)) return;
+                if (s.len > 0) {
+                    _ = writePlainAll(io, stream, s, write_timeout_ms, total_deadline_ns);
+                }
+            }
         },
         .file_region => |fr| {
             if (comptime builtin.os.tag == .windows) {
@@ -560,10 +588,29 @@ fn writeTlsHttp1Response(
         return;
     }
     switch (resp.body) {
-        .empty, .slice => {
-            const wire = formatHttp1Response(resp, write_slice) catch
-                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
-            _ = writeTlsAll(io, stream, ssl, wire, write_timeout_ms, total_deadline_ns);
+        .empty => {
+            const head = formatHttp1ResponseHead(resp, write_slice) catch {
+                _ = writeTlsAll(io, stream, ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error", write_timeout_ms, total_deadline_ns);
+                return;
+            };
+            _ = writeTlsAll(io, stream, ssl, head, write_timeout_ms, total_deadline_ns);
+        },
+        .slice => |s| {
+            var overlap_head_buf: [12 * 1024]u8 = undefined;
+            const head_dst = if (slicesOverlap(s, write_slice)) &overlap_head_buf else write_slice;
+            const head = formatHttp1ResponseHead(resp, head_dst) catch {
+                _ = writeTlsAll(io, stream, ssl, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error", write_timeout_ms, total_deadline_ns);
+                return;
+            };
+            if (s.len > 0 and head.len + s.len <= head_dst.len and !slicesOverlap(s, head_dst)) {
+                @memcpy(head_dst[head.len .. head.len + s.len], s);
+                _ = writeTlsAll(io, stream, ssl, head_dst[0 .. head.len + s.len], write_timeout_ms, total_deadline_ns);
+            } else {
+                if (!writeTlsAll(io, stream, ssl, head, write_timeout_ms, total_deadline_ns)) return;
+                if (s.len > 0) {
+                    _ = writeTlsAll(io, stream, ssl, s, write_timeout_ms, total_deadline_ns);
+                }
+            }
         },
         .file_region => |fr| {
             if (comptime builtin.os.tag == .windows) {
@@ -1103,7 +1150,7 @@ pub fn serveHttp1Listener(
         releaseServeShutdownSignals();
     };
     var listener_mode_changed = false;
-    defer if (listener_mode_changed) {
+    defer if (listener_mode_changed and comptime builtin.os.tag != .windows) {
         _ = core_io.poller.setBlocking(listener.handle());
     };
 
@@ -1215,7 +1262,7 @@ pub fn serveTlsListener(
         releaseServeShutdownSignals();
     };
     var listener_mode_changed = false;
-    defer if (listener_mode_changed) {
+    defer if (listener_mode_changed and comptime builtin.os.tag != .windows) {
         _ = core_io.poller.setBlocking(listener.handle());
     };
 
@@ -2588,6 +2635,212 @@ test "formatHttp1ResponseHead and serveHttp1Listener omit Content-Length on 304 
             }
             const resp = rx[0..total];
             try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 500 Internal Server Error\r\n"));
+        }
+    }
+}
+
+test "serveHttp1Listener and serveTlsListener stream 160 KiB slice responses larger than the default 64 KiB write buffer to slow readers and enforce write timeouts" {
+    if (comptime builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+    const large_len: usize = 160 * 1024; // 163,840 bytes (> 144 KiB and > 64 KiB default write_buf)
+
+    const LargeSliceApp = http_server.Server(.{
+        .routes = &[_]http_server.RouteDef{
+            .{
+                .method = .GET,
+                .path = "/large-meta",
+                .handler = struct {
+                    fn handle(ctx: *const http_server.RequestContext) http_server.Response {
+                        assert(ctx.scratch.len >= large_len);
+                        const out = ctx.scratch[0..large_len];
+                        for (out, 0..) |*b, idx| {
+                            b.* = 'A' + @as(u8, @intCast((idx *% 31 + 17) % 26));
+                        }
+                        var resp = http_server.Response{
+                            .status = 201,
+                            .content_type = "application/json",
+                            .body = .{ .slice = out },
+                        };
+                        _ = resp.addHeader("X-Meta-Version", "7");
+                        _ = resp.addHeader("Cache-Control", "no-store");
+                        return resp;
+                    }
+                }.handle,
+            },
+        },
+    });
+
+    // 1. Plain HTTP/1.1 with default 64 KiB write buffer, 192 KiB scratch storage, and a slow reader.
+    {
+        var app = LargeSliceApp{};
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+
+        const scratch_mem = try std.testing.allocator.alloc(u8, 192 * 1024);
+        defer std.testing.allocator.free(scratch_mem);
+        @memset(scratch_mem, 0);
+
+        const srv = try std.Thread.spawn(.{}, struct {
+            fn run(l: *core_io.os_driver.TcpListener, a: *LargeSliceApp, t_io: std.Io, ext_scratch: []u8) void {
+                if (comptime builtin.os.tag == .linux) {
+                    const sndbuf: c_int = 4096;
+                    std.posix.setsockopt(l.handle(), std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&sndbuf)) catch {};
+                }
+                _ = serveHttp1Listener(t_io, LargeSliceApp, a, null, l, .{
+                    .max_requests = 1,
+                    .external_scratch_buf = ext_scratch,
+                    .write_timeout_ms = 2_000,
+                    .total_write_timeout_ms = 5_000,
+                }) catch {};
+            }
+        }.run, .{ &listener, &app, io, scratch_mem });
+
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli.close(io);
+        if (comptime builtin.os.tag == .linux) {
+            const rcvbuf: c_int = 4096;
+            std.posix.setsockopt(cli.handle(), std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&rcvbuf)) catch {};
+        }
+        cli.setTimeouts(3_000, 3_000);
+        try cli.writeAll(io, "GET /large-meta HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+        const rx_buf = try std.testing.allocator.alloc(u8, large_len + 4096);
+        defer std.testing.allocator.free(rx_buf);
+        var total: usize = 0;
+        var reads: usize = 0;
+        while (total < rx_buf.len) {
+            const chunk_cap = @min(@as(usize, 4096), rx_buf.len - total);
+            const n = cli.read(io, rx_buf[total .. total + chunk_cap]) catch break;
+            if (n == 0) break;
+            total += n;
+            reads += 1;
+            if (reads <= 6) {
+                std.Io.sleep(io, .fromMilliseconds(3), .awake) catch {};
+            }
+        }
+        srv.join();
+
+        const raw_resp = rx_buf[0..total];
+        const parsed = try http_wire.parseHttp1ResponseHead(raw_resp[0..@min(raw_resp.len, http_wire.header_bytes_max)]);
+        try std.testing.expectEqual(@as(u16, 201), parsed.status);
+        try std.testing.expectEqual(@as(?u64, large_len), parsed.content_length);
+        try std.testing.expectEqualStrings("application/json", parsed.getHeader("Content-Type").?);
+        try std.testing.expectEqualStrings("7", parsed.getHeader("X-Meta-Version").?);
+        try std.testing.expectEqualStrings("no-store", parsed.getHeader("Cache-Control").?);
+
+        const body = raw_resp[parsed.body_offset..];
+        try std.testing.expectEqual(large_len, body.len);
+        for (body, 0..) |b, idx| {
+            const expected: u8 = 'A' + @as(u8, @intCast((idx *% 31 + 17) % 26));
+            if (b != expected) return error.TestUnexpectedResult;
+        }
+        // Verify scratch storage was zeroed only after the response write finished.
+        for (scratch_mem[0..64]) |b| {
+            try std.testing.expectEqual(@as(u8, 0), b);
+        }
+    }
+
+    // 2. Stalled reader on a large slice response triggers write timeout within bounded time.
+    if (comptime builtin.os.tag == .linux) {
+        var app = LargeSliceApp{};
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+
+        const scratch_mem = try std.testing.allocator.alloc(u8, 192 * 1024);
+        defer std.testing.allocator.free(scratch_mem);
+
+        const srv = try std.Thread.spawn(.{}, struct {
+            fn run(l: *core_io.os_driver.TcpListener, a: *LargeSliceApp, t_io: std.Io, ext_scratch: []u8) void {
+                _ = serveHttp1Listener(t_io, LargeSliceApp, a, null, l, .{
+                    .max_requests = 1,
+                    .external_scratch_buf = ext_scratch,
+                    .write_timeout_ms = 50,
+                    .total_write_timeout_ms = 120,
+                }) catch {};
+            }
+        }.run, .{ &listener, &app, io, scratch_mem });
+
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli.close(io);
+        const rcvbuf: c_int = 2048;
+        std.posix.setsockopt(cli.handle(), std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&rcvbuf)) catch {};
+        const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        try cli.writeAll(io, "GET /large-meta HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        // Do not read from cli; wait for server thread to time out the backpressured 160 KiB write and exit.
+        srv.join();
+        const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start_ns, std.time.ns_per_ms);
+        try std.testing.expect(elapsed_ms < 2_500);
+    }
+
+    // 3. TLS 1.3 (serveTlsListener) with a 160 KiB slice response, default 64 KiB write buffer, and slow reader.
+    if (comptime build_options.enable_tls) {
+        var app = LargeSliceApp{};
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+
+        const scratch_mem = try std.testing.allocator.alloc(u8, 192 * 1024);
+        defer std.testing.allocator.free(scratch_mem);
+
+        const srv = try std.Thread.spawn(.{}, struct {
+            fn run(l: *core_io.os_driver.TcpListener, a: *LargeSliceApp, t_io: std.Io, ext_scratch: []u8) void {
+                _ = serveTlsListener(t_io, LargeSliceApp, a, null, l, .{
+                    .serve = .{
+                        .max_requests = 1,
+                        .external_scratch_buf = ext_scratch,
+                        .write_timeout_ms = 2_000,
+                        .total_write_timeout_ms = 5_000,
+                    },
+                }) catch {};
+            }
+        }.run, .{ &listener, &app, io, scratch_mem });
+
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli.close(io);
+        cli.setTimeouts(3_000, 3_000);
+
+        const method = c.TLS_client_method() orelse return error.TlsInitFailed;
+        const ctx = c.SSL_CTX_new(method) orelse return error.TlsInitFailed;
+        defer c.SSL_CTX_free(ctx);
+        _ = c.SSL_CTX_set_min_proto_version(ctx, c.TLS1_3_VERSION);
+        c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
+
+        const ssl = c.SSL_new(ctx) orelse return error.TlsInitFailed;
+        defer c.SSL_free(ssl);
+        _ = c.SSL_set_fd(ssl, @intCast(cli.handle()));
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_connect(ssl));
+
+        const req = "GET /large-meta HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        try std.testing.expectEqual(@as(c_int, @intCast(req.len)), c.SSL_write(ssl, req.ptr, @intCast(req.len)));
+
+        const rx_buf = try std.testing.allocator.alloc(u8, large_len + 4096);
+        defer std.testing.allocator.free(rx_buf);
+        var total: usize = 0;
+        var reads: usize = 0;
+        while (total < rx_buf.len) {
+            const chunk_cap = @min(@as(usize, 4096), rx_buf.len - total);
+            const n = c.SSL_read(ssl, rx_buf.ptr + total, @intCast(chunk_cap));
+            if (n <= 0) break;
+            total += @intCast(n);
+            reads += 1;
+            if (reads <= 6) {
+                std.Io.sleep(io, .fromMilliseconds(3), .awake) catch {};
+            }
+        }
+        srv.join();
+
+        const raw_resp = rx_buf[0..total];
+        const parsed = try http_wire.parseHttp1ResponseHead(raw_resp[0..@min(raw_resp.len, http_wire.header_bytes_max)]);
+        try std.testing.expectEqual(@as(u16, 201), parsed.status);
+        try std.testing.expectEqual(@as(?u64, large_len), parsed.content_length);
+        try std.testing.expectEqualStrings("application/json", parsed.getHeader("Content-Type").?);
+        try std.testing.expectEqualStrings("7", parsed.getHeader("X-Meta-Version").?);
+        try std.testing.expectEqualStrings("no-store", parsed.getHeader("Cache-Control").?);
+
+        const body = raw_resp[parsed.body_offset..];
+        try std.testing.expectEqual(large_len, body.len);
+        for (body, 0..) |b, idx| {
+            const expected: u8 = 'A' + @as(u8, @intCast((idx *% 31 + 17) % 26));
+            if (b != expected) return error.TestUnexpectedResult;
         }
     }
 }

@@ -530,6 +530,41 @@ const AppServer = http_server.Server(.{
     },
 });
 
+// The HTTP/1 request can carry the origin twice, in Origin and Referer.
+// Reserve 1 KiB for the request line, field names and other preflight fields.
+// The response echoes it once and needs room for its other fields.
+const h1_cors_origin_bytes_max = @min(
+    (http_wire.header_bytes_max - 1024) / 2,
+    http_server.stream_pump.h1_resp_head_bytes - 4096,
+);
+const cors_origin_bytes_max: usize = if (build_options.enable_h2)
+    @min(
+        h1_cors_origin_bytes_max,
+        (http_server.stream_pump.h2_extra_header_bytes - http_server.stream_pump.h2_extra_header_reserve_bytes) / 2,
+    )
+else
+    h1_cors_origin_bytes_max;
+
+const CorsOriginError = error{ EmptyCorsOrigin, InvalidCorsOrigin, CorsOriginTooLong };
+
+/// Rejects an origin that could never be echoed whole, before any traffic is accepted.
+fn validateCorsOrigin(origin: []const u8) CorsOriginError!void {
+    if (origin.len == 0) return error.EmptyCorsOrigin;
+    if (origin.len > cors_origin_bytes_max) return error.CorsOriginTooLong;
+    // A serialized origin has no whitespace or controls, and inbound Origin values are trimmed.
+    for (origin) |ch| if (ch <= 0x20 or ch >= 0x7f) return error.InvalidCorsOrigin;
+}
+
+fn checkConfiguredCorsOrigin(origin: []const u8) CorsOriginError!void {
+    validateCorsOrigin(origin) catch |err| {
+        switch (err) {
+            error.CorsOriginTooLong => std.debug.print("--cors-origin is {d} bytes; the limit is {d} bytes for this build\n", .{ origin.len, cors_origin_bytes_max }),
+            error.EmptyCorsOrigin, error.InvalidCorsOrigin => std.debug.print("--cors-origin must be one origin or *, using printable ASCII without spaces\n", .{}),
+        }
+        return err;
+    };
+}
+
 fn requestCors(allowed: ?[]const u8, method: http_wire.Method, origin: ?[]const u8, preflight: bool) http_middleware.CorsDecision {
     const origins = [_][]const u8{allowed orelse return .{ .allowed = true }};
     return http_middleware.evaluateCors(.{ .allowed_origins = &origins }, method, origin, preflight);
@@ -1385,6 +1420,17 @@ test "HTTP/3 admission refuses guarded state changes before invoking the handler
     try std.testing.expect(!global_draining.load(.acquire));
 }
 
+test "startup CORS origin bound admits ordinary and maximal origins only" {
+    try validateCorsOrigin("https://app.example");
+    try validateCorsOrigin("*");
+    const longest: [cors_origin_bytes_max + 1]u8 = @splat('a');
+    try validateCorsOrigin(longest[0..cors_origin_bytes_max]);
+    try std.testing.expectError(error.CorsOriginTooLong, validateCorsOrigin(&longest));
+    try std.testing.expectError(error.EmptyCorsOrigin, validateCorsOrigin(""));
+    try std.testing.expectError(error.InvalidCorsOrigin, validateCorsOrigin("https://app.example\r\nX: y"));
+    try std.testing.expectError(error.InvalidCorsOrigin, validateCorsOrigin(" https://app.example"));
+}
+
 test {
     _ = meters;
     _ = admin_policy;
@@ -1901,9 +1947,9 @@ pub fn main(init: std.process.Init) !void {
     var h3_probe_port: ?u16 = null;
     var h3_probe_path: []const u8 = "/healthz";
 
-    var arg_buf: [8192]u8 = undefined;
-    var arg_fba = std.heap.FixedBufferAllocator.init(&arg_buf);
-    var args = try init.minimal.args.iterateAllocator(arg_fba.allocator());
+    // Windows decodes the whole command line into one buffer; option values borrow it until exit.
+    var args = try init.minimal.args.iterateAllocator(init.gpa);
+    defer args.deinit();
     _ = args.next();
     var first_arg = true;
     while (args.next()) |arg| {
@@ -1939,7 +1985,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--proxy-v2")) {
             proxy_v2 = true;
         } else if (std.mem.eql(u8, arg, "--cors-origin")) {
-            cors_origin = args.next();
+            const value = args.next() orelse return error.MissingCorsOrigin;
+            if (value.len != 0 and value[0] == '-') return error.MissingCorsOrigin;
+            cors_origin = value;
         } else if (std.mem.eql(u8, arg, "--static-dir")) {
             static_dir = args.next();
         } else if (std.mem.eql(u8, arg, "--cert-dir")) {
@@ -1973,6 +2021,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (cors_origin) |origin| try checkConfiguredCorsOrigin(origin);
     if (show_help) {
         std.debug.print(
             "sluice-server — TlsPump-powered single-binary direct-TLS 1.3 (TCP h2+h1+ws+sse, UDP h3+stun, ACME hot-swap, mTLS, Proxy, Static, Admin) server\n" ++
@@ -1982,8 +2031,9 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--rate-limit <burst>]\n" ++
                 "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>] [--mtls-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
-                "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n",
-            .{},
+                "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n" ++
+                "  --cors-origin      one exact origin or *, printable ASCII without spaces, at most {d} bytes\n",
+            .{cors_origin_bytes_max},
         );
         return;
     }
@@ -2022,7 +2072,11 @@ pub fn main(init: std.process.Init) !void {
         if (global_proxy_config.workers) |w| workers = std.math.clamp(w, 1, workers_max);
         if (cert_dir == null and global_proxy_config.cert_dir.len > 0) cert_dir = global_proxy_config.cert_dir.slice();
         if (static_dir == null and global_proxy_config.static_dir.len > 0) static_dir = global_proxy_config.static_dir.slice();
-        if (cors_origin == null and global_proxy_config.cors_origin.len > 0) cors_origin = global_proxy_config.cors_origin.slice();
+        if (cors_origin == null and global_proxy_config.cors_origin.len > 0) {
+            const origin = global_proxy_config.cors_origin.slice();
+            try checkConfiguredCorsOrigin(origin);
+            cors_origin = origin;
+        }
     }
     if (cli_upstream) |up_spec| {
         const hp = try http_server.proxy.parseHostPort(up_spec);
