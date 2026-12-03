@@ -1459,15 +1459,12 @@ pub fn serveHttpPumpListener(
     };
 
     const pump = try std.heap.page_allocator.create(http_server.HttpPump(32, 64));
-    errdefer std.heap.page_allocator.destroy(pump);
+    defer std.heap.page_allocator.destroy(pump);
     try pump.initInPlace(io, .{
         .idle_timeout_ns = idle_ns,
         .max_body_bytes = max_body,
     });
-    defer {
-        pump.deinit();
-        std.heap.page_allocator.destroy(pump);
-    }
+    defer pump.deinit();
 
     var scratch_buf: [16 * 1024]u8 = undefined;
     const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.scratch_buf_bytes)];
@@ -1561,7 +1558,7 @@ pub fn serveTlsPumpListener(
     };
 
     const pump = try std.heap.page_allocator.create(http_server.TlsPump(32, 64));
-    errdefer std.heap.page_allocator.destroy(pump);
+    defer std.heap.page_allocator.destroy(pump);
     try pump.initInPlace(io, .{
         .cacert_pem_path = cfg.cacert_pem_path,
         .cert_pem_path = cfg.cert_pem_path,
@@ -1571,10 +1568,7 @@ pub fn serveTlsPumpListener(
         .idle_timeout_ns = idle_ns,
         .max_body_bytes = max_body,
     });
-    defer {
-        pump.deinit();
-        std.heap.page_allocator.destroy(pump);
-    }
+    defer pump.deinit();
 
     var scratch_buf: [16 * 1024]u8 = undefined;
     const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.serve.scratch_buf_bytes)];
