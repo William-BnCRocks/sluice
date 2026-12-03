@@ -1229,6 +1229,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
     ssl: *c.SSL,
     net_bio: *c.BIO,
     peer_eof: bool = false,
+    rx_err: bool = false,
     tx_stash: [4096]u8 = undefined,
     tx_stash_off: usize = 0,
     tx_stash_len: usize = 0,
@@ -1293,7 +1294,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
     fn pullAvailableCiphertext(self: *@This()) !bool {
         var moved = false;
         var raw_buf: [16 * 1024]u8 = undefined;
-        while (!self.peer_eof) {
+        while (!self.peer_eof and !self.rx_err) {
             const space = c.BIO_ctrl_get_write_guarantee(self.net_bio);
             if (space == 0) break;
             const cap = @min(raw_buf.len, space);
@@ -1311,7 +1312,13 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                     _ = c.BIO_shutdown_wr(self.net_bio);
                     break;
                 },
-                .err => return error.TlsIoFailed,
+                .err => {
+                    // Defer surfacing socket read errors (such as ECONNRESET after an early
+                    // error response) until any ciphertext already pulled into net_bio is drained.
+                    self.rx_err = true;
+                    _ = c.BIO_shutdown_wr(self.net_bio);
+                    break;
+                },
             }
         }
         return moved;
@@ -1393,7 +1400,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
             if (ssl_err == c.SSL_ERROR_WANT_READ) {
                 const pulled = self.pullAvailableCiphertext() catch return error.TlsHandshakeFailed;
                 if (pulled) continue;
-                if (self.peer_eof) return error.TlsHandshakeFailed;
+                if (self.peer_eof or self.rx_err) return error.TlsHandshakeFailed;
 
                 const cur_b = self.budgetView();
                 const step_dl = cur_b.effectiveReadDeadline();
@@ -1452,7 +1459,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
                         if (probe) |p| try p.check();
                         continue;
                     }
-                    if (self.peer_eof) return error.TlsWriteFailed;
+                    if (self.peer_eof or self.rx_err) return error.TlsWriteFailed;
                     self.stream.waitReady(
                         self.io,
                         true,
@@ -1477,7 +1484,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
         _ = self.pullAvailableCiphertext() catch return error.TlsReadFailed;
         const rbio = c.SSL_get_rbio(self.ssl);
         const rbio_pending = if (rbio != null) c.BIO_ctrl_pending(rbio) else 0;
-        if (c.SSL_has_pending(self.ssl) == 0 and rbio_pending == 0 and !self.peer_eof) {
+        if (c.SSL_has_pending(self.ssl) == 0 and rbio_pending == 0 and !self.peer_eof and !self.rx_err) {
             return null;
         }
         const n = c.SSL_read(self.ssl, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(c_int))));
@@ -1491,7 +1498,7 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
         const ssl_err = c.SSL_get_error(self.ssl, n);
         return switch (ssl_err) {
             c.SSL_ERROR_ZERO_RETURN => 0,
-            c.SSL_ERROR_WANT_READ => if (self.peer_eof) error.TlsReadFailed else null,
+            c.SSL_ERROR_WANT_READ => if (self.peer_eof or self.rx_err) error.TlsReadFailed else null,
             c.SSL_ERROR_WANT_WRITE => null,
             else => error.TlsReadFailed,
         };
@@ -1514,10 +1521,9 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
             }
             _ = self.pullAvailableCiphertext() catch return error.TlsReadFailed;
             const n = c.SSL_read(self.ssl, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(c_int))));
-            self.flushNetBio(fixed_read_dl, false, null) catch |err| switch (err) {
-                error.TlsIoFailed => return error.TlsReadFailed,
-                else => |e| return e,
-            };
+            // Best-effort non-blocking drain of control records without blocking on leftover
+            // upload ciphertext in `tx_stash` / `net_bio` when reading an early error response.
+            self.tryFlushNetBioNonBlocking();
             if (n > 0) {
                 self.noteProgress();
                 if (self.deadline_ns) |dl| {
@@ -1529,11 +1535,17 @@ const TlsTransportCtx = if (build_options.enable_tls) struct {
             const cur_eff_dl = combineDeadlines(fixed_read_dl, cur_b.idle_deadline_ns);
             const ssl_err = c.SSL_get_error(self.ssl, n);
             if (ssl_err == c.SSL_ERROR_ZERO_RETURN) return 0;
-            if (ssl_err == c.SSL_ERROR_WANT_WRITE) continue;
+            if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
+                self.flushNetBio(fixed_read_dl, false, null) catch |err| switch (err) {
+                    error.TlsIoFailed => return error.TlsReadFailed,
+                    else => |e| return e,
+                };
+                continue;
+            }
             if (ssl_err == c.SSL_ERROR_WANT_READ) {
                 const pulled = self.pullAvailableCiphertext() catch return error.TlsReadFailed;
                 if (pulled) continue;
-                if (self.peer_eof) return error.TlsReadFailed;
+                if (self.peer_eof or self.rx_err) return error.TlsReadFailed;
                 self.stream.waitReady(
                     self.io,
                     true,
@@ -2303,7 +2315,7 @@ test "requestTls13 enforces issuer-scoped RevocationList across two CAs sharing 
                 if (ssl_err == c.SSL_ERROR_WANT_READ) {
                     const pulled = tctx.pullAvailableCiphertext() catch return;
                     if (pulled) continue;
-                    if (tctx.peer_eof) return;
+                    if (tctx.peer_eof or tctx.rx_err) return;
                     peer.waitReady(ctx.io, true, false, tctx.budgetView().effectiveReadDeadline(), null) catch return;
                     _ = tctx.pullAvailableCiphertext() catch return;
                     continue;
@@ -2854,7 +2866,7 @@ test "requestTls13 requires TLS close_notify for close-delimited responses and r
                 if (ssl_err == c.SSL_ERROR_WANT_READ) {
                     const pulled = tctx.pullAvailableCiphertext() catch return;
                     if (pulled) continue;
-                    if (tctx.peer_eof) return;
+                    if (tctx.peer_eof or tctx.rx_err) return;
                     peer.waitReady(ctx.io, true, false, tctx.budgetView().effectiveReadDeadline(), null) catch return;
                     _ = tctx.pullAvailableCiphertext() catch return;
                     continue;
@@ -2913,4 +2925,173 @@ test "requestTls13 requires TLS close_notify for close-delimited responses and r
         try std.testing.expectEqual(@as(u16, 200), resp.status);
         try std.testing.expectEqualStrings("close-delimited-ok", resp.body);
     }
+}
+
+test "requestTls13 reads multi-record early 413 response while upload socket is backpressured" {
+    if (builtin.os.tag == .windows or !build_options.enable_tls) return error.SkipZigTest;
+    const io = std.testing.io;
+
+    var ca = try pki.x509.generateCa("client-413-ca", null, 1, 3600);
+    defer ca.deinit();
+    var leaf = try pki.x509.issueLeaf(&ca, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 201, 3600);
+    defer leaf.deinit();
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+    defer listener.close(io);
+
+    const body_len: usize = 20 * 1024;
+    const ServerCtx = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        leaf: *pki.x509.KeyCertPair,
+
+        fn run(ctx: *@This()) void {
+            const ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return;
+            defer c.SSL_CTX_free(ssl_ctx);
+            _ = c.SSL_CTX_set_min_proto_version(ssl_ctx, c.TLS1_3_VERSION);
+            if (c.SSL_CTX_use_certificate(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.cert))) != 1) return;
+            if (c.SSL_CTX_use_PrivateKey(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.pkey))) != 1) return;
+
+            var conn = ctx.listener.accept(ctx.io) catch return;
+            defer conn.close(ctx.io);
+
+            const ssl = c.SSL_new(ssl_ctx) orelse return;
+            defer c.SSL_free(ssl);
+            var int_bio: ?*c.BIO = null;
+            var net_bio_opt: ?*c.BIO = null;
+            if (c.BIO_new_bio_pair(&int_bio, 32 * 1024, &net_bio_opt, 32 * 1024) != 1) return;
+            const net_bio = net_bio_opt orelse return;
+            defer _ = c.BIO_free(net_bio);
+            c.SSL_set_bio(ssl, int_bio, int_bio);
+
+            _ = conn.setNonBlocking();
+            var raw_buf: [16 * 1024]u8 = undefined;
+            const dl = computeDeadlineFromTimeoutMs(ctx.io, 5_000);
+            while (true) {
+                const rc = c.SSL_accept(ssl);
+                while (c.BIO_ctrl_pending(net_bio) > 0) {
+                    const out_n = c.BIO_read(net_bio, &raw_buf, raw_buf.len);
+                    if (out_n <= 0) break;
+                    var off: usize = 0;
+                    const total: usize = @intCast(out_n);
+                    while (off < total) {
+                        switch (conn.sendNonBlocking(raw_buf[off..total])) {
+                            .bytes => |sent| off += sent,
+                            .would_block => conn.waitReady(ctx.io, false, true, dl, null) catch return,
+                            .err => return,
+                        }
+                    }
+                }
+                if (rc == 1) break;
+                const err = c.SSL_get_error(ssl, rc);
+                if (err == c.SSL_ERROR_WANT_WRITE) continue;
+                if (err == c.SSL_ERROR_WANT_READ) {
+                    const space = c.BIO_ctrl_get_write_guarantee(net_bio);
+                    if (space == 0) return;
+                    switch (conn.recvNonBlocking(raw_buf[0..@min(raw_buf.len, space)])) {
+                        .bytes => |n| {
+                            if (n > 0) _ = c.BIO_write(net_bio, &raw_buf, @intCast(n));
+                        },
+                        .would_block => conn.waitReady(ctx.io, true, false, dl, null) catch return,
+                        .eof, .err => return,
+                    }
+                    continue;
+                }
+                return;
+            }
+
+            // Do not drain the client's 4 MiB upload body; let the client's send buffer fill,
+            // then send a multi-record (>16 KiB) 413 response so follow-up reads must run while
+            // upload ciphertext remains queued on the client side.
+            ctx.io.sleep(std.Io.Duration.fromMilliseconds(80), .awake) catch {};
+
+            var resp_head: [128]u8 = undefined;
+            const head = std.fmt.bufPrint(
+                &resp_head,
+                "HTTP/1.1 413 Payload Too Large\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                .{body_len},
+            ) catch return;
+            var payload: [body_len]u8 = @splat('R');
+
+            const parts = [_][]const u8{ head, &payload };
+            for (parts) |part| {
+                var off: usize = 0;
+                while (off < part.len) {
+                    const wn = c.SSL_write(ssl, part.ptr + off, @intCast(@min(part.len - off, 8192)));
+                    while (c.BIO_ctrl_pending(net_bio) > 0) {
+                        const out_n = c.BIO_read(net_bio, &raw_buf, raw_buf.len);
+                        if (out_n <= 0) break;
+                        var boff: usize = 0;
+                        const total: usize = @intCast(out_n);
+                        while (boff < total) {
+                            switch (conn.sendNonBlocking(raw_buf[boff..total])) {
+                                .bytes => |sent| boff += sent,
+                                .would_block => conn.waitReady(ctx.io, false, true, dl, null) catch return,
+                                .err => return,
+                            }
+                        }
+                    }
+                    if (wn > 0) {
+                        off += @intCast(wn);
+                    } else {
+                        const err = c.SSL_get_error(ssl, wn);
+                        if (err == c.SSL_ERROR_WANT_WRITE) continue;
+                        return;
+                    }
+                }
+            }
+            _ = c.SSL_shutdown(ssl);
+            while (c.BIO_ctrl_pending(net_bio) > 0) {
+                const out_n = c.BIO_read(net_bio, &raw_buf, raw_buf.len);
+                if (out_n <= 0) break;
+                var boff: usize = 0;
+                const total: usize = @intCast(out_n);
+                while (boff < total) {
+                    switch (conn.sendNonBlocking(raw_buf[boff..total])) {
+                        .bytes => |sent| boff += sent,
+                        .would_block => break,
+                        .err => return,
+                    }
+                }
+            }
+        }
+    };
+
+    var sctx = ServerCtx{ .io = io, .listener = &listener, .leaf = &leaf };
+    var th = try std.Thread.spawn(.{}, ServerCtx.run, .{&sctx});
+    defer th.join();
+
+    const upload_buf = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer std.testing.allocator.free(upload_buf);
+    @memset(upload_buf, 'U');
+    var fixed_reader = std.Io.Reader.fixed(upload_buf);
+
+    var resp_buf: [body_len + 4096]u8 = undefined;
+    var wire_scratch: [4096]u8 = undefined;
+    const resp = try requestTls13(
+        io,
+        listener.bound_addr,
+        .{
+            .verify_peer = false,
+            .request = .{
+                .method = .POST,
+                .host = "localhost",
+                .path = "/upload",
+                .upload = .{
+                    .reader = &fixed_reader,
+                    .length = upload_buf.len,
+                },
+                .enforce_ssrf = false,
+                .read_timeout_ms = 2_000,
+                .write_timeout_ms = 2_000,
+                .total_timeout_ms = 5_000,
+                .max_body_bytes = body_len,
+            },
+        },
+        &wire_scratch,
+        &resp_buf,
+    );
+    try std.testing.expectEqual(@as(u16, 413), resp.status);
+    try std.testing.expectEqual(body_len, resp.body.len);
+    try std.testing.expect(std.mem.allEqual(u8, resp.body, 'R'));
 }
