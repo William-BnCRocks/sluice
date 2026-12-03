@@ -444,10 +444,188 @@ pub const UdpSocket = struct {
         };
     }
 
+    /// Receives the next datagram for a listener that must outlive one bad datagram.
+    /// `error.PortUnreachable` (an ICMP report queued by an earlier send),
+    /// `error.MessageOversize` (a datagram larger than `out`) and a datagram
+    /// flagged `trunc` (cut to fit `out`, as POSIX `std.Io.Threaded` reports it)
+    /// each consume one queued event and leave the socket usable, so the receive
+    /// is repeated. Every other error, including cancelation and descriptor or
+    /// resource errors, is returned at once. The timeout is fixed to one deadline
+    /// up front and bounds all the repeated receives together.
+    pub fn receiveListener(self: *const UdpSocket, io: Io, out: []u8, timeout: Io.Timeout) net.Socket.ReceiveTimeoutError!RecvPacket {
+        const deadline = timeout.toDeadline(io);
+        while (true) {
+            if (self.socket.receiveTimeout(io, out, deadline)) |msg| {
+                if (!msg.flags.trunc) return .{
+                    .peer = fromIpAddress(msg.from),
+                    .len = msg.data.len,
+                };
+            } else |err| switch (err) {
+                error.PortUnreachable, error.MessageOversize => {},
+                else => |e| return e,
+            }
+            // A skipped datagram is ready at once, so the wait itself never times out
+            // while they keep arriving. Check the deadline here instead.
+            if (deadline.toDurationFromNow(io)) |left| {
+                if (left.raw.nanoseconds <= 0) return error.Timeout;
+            }
+        }
+    }
+
     pub fn close(self: *UdpSocket, io: Io) void {
         self.socket.close(io);
     }
 };
+
+/// Replays scripted receive outcomes so a test can drive `receiveListener` without a socket.
+const ScriptedReceive = struct {
+    outcomes: []const Outcome,
+    receives: usize = 0,
+    clock_reads: u32 = 0,
+    /// Receives that ran straight through `operate`, which `Io` does only for `.none`.
+    untimed_receives: usize = 0,
+    /// The timeout handed to each receive that ran through the timed batch path.
+    timeouts: [8]Io.Timeout = undefined,
+    timed_receives: usize = 0,
+
+    const Outcome = union(enum) {
+        /// A complete two-byte datagram.
+        datagram,
+        /// A datagram cut to fit the buffer, flagged `trunc`.
+        truncated,
+        failure: net.Socket.ReceiveError,
+    };
+
+    fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+        const self: *ScriptedReceive = @ptrCast(@alignCast(userdata.?));
+        self.untimed_receives += 1;
+        return self.replay(operation);
+    }
+
+    fn replay(self: *ScriptedReceive, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+        const op = operation.net_receive;
+        // A test that reads past its script fails instead of blocking.
+        if (self.receives >= self.outcomes.len) return error.Canceled;
+        const outcome = self.outcomes[self.receives];
+        self.receives += 1;
+        const msg = &op.message_buffer[0];
+        msg.from = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 40000 } };
+        msg.flags = .{ .eor = false, .trunc = false, .ctrunc = false, .oob = false, .errqueue = false };
+        switch (outcome) {
+            .failure => |err| {
+                if (err == error.Canceled) return error.Canceled;
+                return .{ .net_receive = .{ err, 0 } };
+            },
+            .datagram => {
+                const payload = "ok";
+                @memcpy(op.data_buffer[0..payload.len], payload);
+                msg.data = op.data_buffer[0..payload.len];
+            },
+            .truncated => {
+                @memset(op.data_buffer, 'x');
+                msg.data = op.data_buffer;
+                msg.flags.trunc = true;
+            },
+        }
+        return .{ .net_receive = .{ null, 1 } };
+    }
+
+    /// Runs the single receive of a timed wait at once, as a ready socket would,
+    /// and records the timeout it was given.
+    fn awaitReady(userdata: ?*anyopaque, batch: *Io.Batch, timeout: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
+        const self: *ScriptedReceive = @ptrCast(@alignCast(userdata.?));
+        // A test that times more receives than it can record fails instead of overflowing.
+        if (self.timed_receives >= self.timeouts.len) return error.Canceled;
+        self.timeouts[self.timed_receives] = timeout;
+        self.timed_receives += 1;
+        const index = batch.submitted.head;
+        const result = try self.replay(batch.storage[index.toIndex()].submission.operation);
+        batch.submitted = .empty;
+        batch.storage[index.toIndex()] = .{ .completion = .{ .node = .{ .next = .none }, .result = result } };
+        batch.completed = .{ .head = index, .tail = index };
+    }
+
+    /// A clock that advances 40ns each time it is read.
+    fn now(userdata: ?*anyopaque, _: Io.Clock) Io.Timestamp {
+        const self: *ScriptedReceive = @ptrCast(@alignCast(userdata.?));
+        self.clock_reads += 1;
+        return .fromNanoseconds(40 * @as(i96, self.clock_reads));
+    }
+
+    fn run(self: *ScriptedReceive, timeout: Io.Timeout) net.Socket.ReceiveTimeoutError!UdpSocket.RecvPacket {
+        var vtable = Io.failing.vtable.*;
+        vtable.operate = operate;
+        vtable.batchAwaitConcurrent = awaitReady;
+        vtable.now = now;
+        const io: Io = .{ .userdata = self, .vtable = &vtable };
+        const sock: UdpSocket = .{
+            .socket = .{ .handle = undefined, .address = .{ .ip4 = .loopback(3478) } },
+            .bound_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 3478 },
+        };
+        var out: [16]u8 = undefined;
+        return sock.receiveListener(io, &out, timeout);
+    }
+
+    /// Asserts every receive took the timed batch path with the same absolute deadline.
+    fn expectDeadlineOnEveryReceive(self: *const ScriptedReceive, deadline_ns: i96) !void {
+        try std.testing.expectEqual(@as(usize, 0), self.untimed_receives);
+        try std.testing.expectEqual(self.receives, self.timed_receives);
+        for (self.timeouts[0..self.timed_receives]) |t| {
+            try std.testing.expectEqual(Io.Clock.awake, t.deadline.clock);
+            try std.testing.expectEqual(deadline_ns, t.deadline.raw.nanoseconds);
+        }
+    }
+};
+
+test "a UDP listener receive skips per-datagram errors and returns the next datagram" {
+    var script: ScriptedReceive = .{ .outcomes = &.{ .{ .failure = error.PortUnreachable }, .{ .failure = error.MessageOversize }, .datagram } };
+    const pkt = try script.run(.none);
+    try std.testing.expectEqual(@as(usize, 2), pkt.len);
+    try std.testing.expectEqual(@as(u16, 40000), pkt.peer.port);
+    try std.testing.expectEqual(@as(usize, 3), script.receives);
+    // Without a timeout every receive waits untimed and no deadline is checked.
+    try std.testing.expectEqual(@as(usize, 3), script.untimed_receives);
+    try std.testing.expectEqual(@as(usize, 0), script.timed_receives);
+    try std.testing.expectEqual(@as(u32, 0), script.clock_reads);
+}
+
+test "a UDP listener receive skips a truncated datagram and returns the next complete one" {
+    // The 1000ns timeout becomes the deadline 1040ns once; the clock never reaches it.
+    var script: ScriptedReceive = .{ .outcomes = &.{ .truncated, .datagram } };
+    const pkt = try script.run(.{ .duration = .{ .raw = .fromNanoseconds(1000), .clock = .awake } });
+    try std.testing.expectEqual(@as(usize, 2), pkt.len);
+    try std.testing.expectEqual(@as(u16, 40000), pkt.peer.port);
+    try std.testing.expectEqual(@as(usize, 2), script.receives);
+    try script.expectDeadlineOnEveryReceive(1040);
+}
+
+test "a UDP listener receive times out on a relative timeout despite repeated per-datagram errors" {
+    // The 100ns timeout becomes the deadline 140ns once; the third error is read past it.
+    const e: ScriptedReceive.Outcome = .{ .failure = error.PortUnreachable };
+    var script: ScriptedReceive = .{ .outcomes = &.{ e, e, e, e, e } };
+    try std.testing.expectError(error.Timeout, script.run(.{ .duration = .{ .raw = .fromNanoseconds(100), .clock = .awake } }));
+    try std.testing.expectEqual(@as(usize, 3), script.receives);
+    try script.expectDeadlineOnEveryReceive(140);
+}
+
+test "a UDP listener receive times out on an absolute deadline despite truncated datagrams and errors" {
+    // The deadline 160ns stays fixed; the clock reads 40, 80, 120 and 160 after the four
+    // skipped receives, so the complete datagram queued behind them is never read.
+    var script: ScriptedReceive = .{ .outcomes = &.{ .truncated, .{ .failure = error.MessageOversize }, .truncated, .{ .failure = error.PortUnreachable }, .datagram } };
+    try std.testing.expectError(error.Timeout, script.run(.{ .deadline = .{ .raw = .fromNanoseconds(160), .clock = .awake } }));
+    try std.testing.expectEqual(@as(usize, 4), script.receives);
+    try script.expectDeadlineOnEveryReceive(160);
+}
+
+test "a UDP listener receive returns cancelation and fatal errors without retrying" {
+    const stops = [_]net.Socket.ReceiveError{ error.Canceled, error.SystemResources, error.ProcessFdQuotaExceeded, error.NetworkDown };
+    for (stops) |stop| {
+        // A skipped datagram first still leaves the stopping error to end the receive.
+        var script: ScriptedReceive = .{ .outcomes = &.{ .{ .failure = error.PortUnreachable }, .truncated, .{ .failure = stop }, .datagram } };
+        try std.testing.expectError(stop, script.run(.none));
+        try std.testing.expectEqual(@as(usize, 3), script.receives);
+    }
+}
 
 fn readExactWithTimeout(stream: *const TcpStream, io: Io, out: []u8) !void {
     stream.setTimeouts(2000, 2000);

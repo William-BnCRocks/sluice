@@ -203,6 +203,19 @@ fn takeRequestedRotation() ?u64 {
     return if (global_provisioned) |state| state.rotations_requested else 0;
 }
 
+/// Buffers for a verified client's CN and first URI SAN. A longer name does
+/// not change the revocation check, which uses the full serial and issuer.
+const peer_cn_bytes_max = 128;
+const peer_san_bytes_max = 256;
+
+/// Reports whether `peer` is in the revocation list. Admin handlers change the
+/// list while holding `global_state_lock`, so call this without holding it.
+fn isRevokedPeer(peer: *const tls.PeerCert) bool {
+    lockState();
+    defer unlockState();
+    return global_revocations.isPeerRevoked(peer);
+}
+
 fn checkRateLimit(io: std.Io) bool {
     lockState();
     defer unlockState();
@@ -560,13 +573,17 @@ fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
             return .{ .status = 400, .body = .{ .slice = "expected /admin/cluster/revoke-sync/<version>/<serial>" } };
         const ver = std.fmt.parseInt(u64, rest[0..slash], 10) catch
             return .{ .status = 400, .body = .{ .slice = "invalid version" } };
-        const serial = std.fmt.parseInt(u64, rest[slash + 1 ..], 10) catch
+        // The same serial forms as /admin/revocations/add, checked before the list or version changes.
+        var serial_buf: [tls.serial_bytes_max]u8 = undefined;
+        const serial = tls.RevocationList.parseSerialText(rest[slash + 1 ..], &serial_buf) catch
             return .{ .status = 400, .body = .{ .slice = "invalid serial" } };
-        const serials = [_]u64{serial};
-        const added = global_revocation_sync.applyDelta(
-            .{ .version = ver, .serials = &serials },
+        const added = global_revocation_sync.applyCheckedDelta(
+            .{ .version = ver, .serial_bytes = &.{serial} },
             &global_revocations,
-        ) catch return .{ .status = 500, .body = .{ .slice = "revocation list full" } };
+        ) catch |err| switch (err) {
+            error.InvalidSerial => return .{ .status = 400, .body = .{ .slice = "invalid serial" } },
+            error.RevocationListFull => return .{ .status = 500, .body = .{ .slice = "revocation list full" } },
+        };
         const body = std.fmt.bufPrint(
             ctx.scratch,
             "{{\"applied_version\":{d},\"added\":{d},\"revoked_count\":{d}}}",
@@ -668,25 +685,33 @@ fn h3AppDispatch(
     std.debug.assert(policy.pending == null);
     var observation = Observation.begin(policy.io);
     if (request.traceparent) |tp| observation.admission.parent = telemetry.TraceContext.parseTraceparent(tp);
-    const operation = admin_policy.resolve(request.path, .application);
-    const decision = admin_policy.authorize(operation, policy.token, request.authorization);
     var app = AppServer{};
     if (global_draining.load(.acquire)) app.beginDrain();
     var synth_req: [512]u8 = undefined;
     var cors: http_middleware.CorsDecision = .{ .allowed = true };
-    var cn: [128]u8 = undefined;
-    var san: [256]u8 = undefined;
+    var cn: [peer_cn_bytes_max]u8 = undefined;
+    var san: [peer_san_bytes_max]u8 = undefined;
     var reply_scratch: [8192]u8 = undefined;
+    var decision: admin_policy.Decision = .forbidden;
     const res: http_server.Response = dispatch: {
-        const method = http_wire.Method.parse(request.method) orelse break :dispatch .{ .status = 400 };
-        observation.method = method;
+        observation.method = http_wire.Method.parse(request.method);
+        // Each new request rechecks the verified peer, before CORS,
+        // authorization, rate limiting or any handler runs for it. As on TCP,
+        // a name too long for the buffers keeps the request served but out
+        // of the handler's view.
+        var peer: ?http_server.tls_filter.VerifiedPeer = null;
+        if (policy.require_client_cert) {
+            const is_head = std.mem.eql(u8, request.method, "HEAD");
+            peer = http_server.tls_filter.extractVerifiedPeerFromSsl(@ptrCast(@alignCast(request.ssl)), &cn, &san) orelse
+                break :dispatch .{ .status = 403, .body = if (is_head) .empty else .{ .slice = "client certificate unavailable" } };
+            if (isRevokedPeer(&peer.?.cert)) break :dispatch .{ .status = 403, .body = if (is_head) .empty else .{ .slice = "client certificate revoked" } };
+        }
+        const operation = admin_policy.resolve(request.path, .application);
+        decision = admin_policy.authorize(operation, policy.token, request.authorization);
+        const method = observation.method orelse break :dispatch .{ .status = 400 };
         for (request.path) |ch| if (ch <= 0x20 or ch == 0x7f) break :dispatch .{ .status = 400 };
         const req_line = std.fmt.bufPrint(&synth_req, "{s} {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{ request.method, request.path }) catch
             break :dispatch .{ .status = 414 };
-        const cert = if (policy.require_client_cert)
-            http_server.tls_filter.extractPeerCertFromSsl(@ptrCast(@alignCast(request.ssl)), &cn, &san)
-        else
-            null;
         cors = requestCors(policy.cors_origin, method, request.origin, request.preflight);
         if (!cors.allowed) break :dispatch .{ .status = 403 };
         if (cors.is_preflight) break :dispatch .{ .status = 204 };
@@ -701,7 +726,7 @@ fn h3AppDispatch(
         if (request.early_data and !method.isIdempotent()) break :dispatch .{ .status = 425 };
         if (!http_middleware.checkCsrf(method, request.fetch_site)) break :dispatch .{ .status = 403 };
         observation.enterApplication(method, http_server.route_preview.pathWithoutQuery(request.path));
-        break :dispatch app.dispatchRawWithContext(req_line, if (cert) |*peer| peer else null, 0, &observation, &reply_scratch);
+        break :dispatch app.dispatchRawWithContext(req_line, if (peer) |*verified| verified.forApplication() else null, 0, &observation, &reply_scratch);
     };
     observation.status = res.status;
     policy.pending = observation;
@@ -1646,6 +1671,72 @@ test "provisioned renewals are queued and report the installed identity" {
     try std.testing.expectEqual(@as(?u64, 3), takeRequestedRotation());
 }
 
+test "admin revocations reach the per-request peer check" {
+    defer global_revocations = .{};
+    defer global_revocation_sync = .{};
+    var app = AppServer{};
+    var buf: [512]u8 = undefined;
+    const long_serial = [_]u8{ 0x7f, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
+    var long_peer: tls.PeerCert = .{
+        .subject_cn = "long",
+        .san_uri = "",
+        .serial = 0x51C3,
+        .serial_len = long_serial.len,
+        .issuer_sha256 = @splat(0x11),
+        .sha256 = @splat(0),
+        .not_after_epoch = 0,
+    };
+    @memcpy(long_peer.serial_bytes[0..long_serial.len], &long_serial);
+    const synced_peer: tls.PeerCert = .{ .subject_cn = "synced", .san_uri = "", .serial = 701, .issuer_sha256 = @splat(0x22), .sha256 = @splat(0), .not_after_epoch = 0 };
+    const valid_peer: tls.PeerCert = .{ .subject_cn = "valid", .san_uri = "", .serial = 702, .issuer_sha256 = @splat(0x22), .sha256 = @splat(0), .not_after_epoch = 0 };
+    try std.testing.expect(!isRevokedPeer(&long_peer));
+
+    // Leading zero octets in the admin text match the canonical certificate serial.
+    const add = app.dispatchRawWithContext("POST /admin/revocations/add?serial=0x00007f0102030405060708090a0b0c0d0e0f HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
+    try std.testing.expectEqual(@as(u16, 200), add.status);
+    try std.testing.expect(isRevokedPeer(&long_peer));
+    try std.testing.expect(!isRevokedPeer(&synced_peer));
+
+    const sync = app.dispatchRawWithContext("POST /admin/cluster/revoke-sync/1/701 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
+    try std.testing.expectEqual(@as(u16, 200), sync.status);
+    try std.testing.expect(isRevokedPeer(&synced_peer));
+    try std.testing.expect(!isRevokedPeer(&valid_peer));
+    try std.testing.expectEqual(@as(u32, 2), global_revocations.count);
+}
+
+test "revocation sync takes the operator serial forms and refuses invalid serials before any change" {
+    defer global_revocations = .{};
+    defer global_revocation_sync = .{};
+    var app = AppServer{};
+    var buf: [512]u8 = undefined;
+    const Case = struct { target: []const u8, status: u16, body: []const u8 };
+    for ([_]Case{
+        .{ .target = "/admin/cluster/revoke-sync/1/0", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/0x", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/0x0000", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/5q", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/18446744073709551616", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/701", .status = 200, .body = "{\"applied_version\":1,\"added\":1,\"revoked_count\":1}" },
+        .{ .target = "/admin/cluster/revoke-sync/2/0", .status = 400, .body = "invalid serial" },
+        // A full 20-byte serial in hex.
+        .{ .target = "/admin/cluster/revoke-sync/2/0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", .status = 200, .body = "{\"applied_version\":2,\"added\":1,\"revoked_count\":2}" },
+        // Stale and repeated deltas are acknowledged without change.
+        .{ .target = "/admin/cluster/revoke-sync/2/702", .status = 200, .body = "{\"applied_version\":2,\"added\":0,\"revoked_count\":2}" },
+        .{ .target = "/admin/cluster/revoke-sync/3/0x00000000000002BD", .status = 200, .body = "{\"applied_version\":3,\"added\":0,\"revoked_count\":2}" },
+    }) |case| {
+        var request: [256]u8 = undefined;
+        const raw = try std.fmt.bufPrint(&request, "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", .{case.target});
+        const res = app.dispatchRawWithContext(raw, null, 0, null, &buf);
+        try std.testing.expectEqual(case.status, res.status);
+        try std.testing.expectEqualStrings(case.body, res.body.slice);
+    }
+    const s20: [tls.serial_bytes_max]u8 = @splat(0x7f);
+    try std.testing.expect(global_revocations.isRevokedBytesWildcard(&s20));
+    try std.testing.expect(global_revocations.isRevokedWildcard(701));
+    try std.testing.expect(!global_revocations.isRevoked(702));
+}
+
 test "option values never consume the identity-source option" {
     const Args = struct {
         items: []const []const u8,
@@ -1883,7 +1974,9 @@ fn stunWorkerMain(job: StunJob) void {
     var tx_buf: [256]u8 = undefined;
     var served: u32 = 0;
     while (served < job.stun_max) : (served += 1) {
-        const pkt = job.sock.receiveOne(job.io, &rx_buf) catch break;
+        // Per-datagram receive errors are skipped inside and do not spend the budget;
+        // cancelation and descriptor or resource errors end the worker.
+        const pkt = job.sock.receiveListener(job.io, &rx_buf, .none) catch break;
         lockState();
         const maybe_resp = global_webrtc_session.onDatagram(pkt.peer, rx_buf[0..pkt.len], &tx_buf);
         unlockState();
@@ -1898,49 +1991,74 @@ fn stunWorkerMain(job: StunJob) void {
     }
 }
 
-test "a STUN worker canceled while it answers a datagram exits instead of waiting for the next one" {
-    // Scripts one binding request, cancels the reply, and fails any further receive without blocking.
-    const Script = struct {
-        receives: usize = 0,
-        sends: usize = 0,
+/// Drives `stunWorkerMain` without a socket. Receive outcomes play in order; null delivers one
+/// binding request. Every receive is counted, and one past the script is canceled.
+const ScriptedStun = struct {
+    outcomes: []const ?std.Io.net.Socket.ReceiveError,
+    cancel_sends: bool = false,
+    receives: usize = 0,
+    sends: usize = 0,
 
-        fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
-            const self: *@This() = @ptrCast(@alignCast(userdata.?));
-            switch (operation) {
-                .net_receive => |op| {
-                    self.receives += 1;
-                    // A worker that swallowed the cancelation would block here forever in production.
-                    if (self.receives > 1) return error.Canceled;
-                    var request: [20]u8 = @splat(0x5a);
-                    request[0..8].* = .{ 0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42 };
-                    @memcpy(op.data_buffer[0..request.len], &request);
-                    op.message_buffer[0].from = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 40000 } };
-                    op.message_buffer[0].data = op.data_buffer[0..request.len];
-                    return .{ .net_receive = .{ null, 1 } };
-                },
-                .net_send => {
-                    self.sends += 1;
-                    return error.Canceled;
-                },
-                else => unreachable,
-            }
+    fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        const self: *ScriptedStun = @ptrCast(@alignCast(userdata.?));
+        switch (operation) {
+            .net_receive => |op| {
+                self.receives += 1;
+                // A worker that swallowed a cancelation would block here forever in production.
+                if (self.receives > self.outcomes.len) return error.Canceled;
+                if (self.outcomes[self.receives - 1]) |err| return .{ .net_receive = .{ err, 0 } };
+                var request: [20]u8 = @splat(0x5a);
+                request[0..8].* = .{ 0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42 };
+                @memcpy(op.data_buffer[0..request.len], &request);
+                op.message_buffer[0].from = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 40000 } };
+                op.message_buffer[0].data = op.data_buffer[0..request.len];
+                op.message_buffer[0].flags = .{ .eor = false, .trunc = false, .ctrunc = false, .oob = false, .errqueue = false };
+                return .{ .net_receive = .{ null, 1 } };
+            },
+            .net_send => {
+                self.sends += 1;
+                if (self.cancel_sends) return error.Canceled;
+                return .{ .net_send = .{ null, 1 } };
+            },
+            else => unreachable,
         }
-    };
-    const saved_session = global_webrtc_session;
-    defer global_webrtc_session = saved_session;
-    global_webrtc_session = webrtc.WebRtcSession.init(0);
+    }
 
-    var script: Script = .{};
-    var vtable = std.Io.failing.vtable.*;
-    vtable.operate = Script.operate;
-    const scripted_io: std.Io = .{ .userdata = &script, .vtable = &vtable };
-    const sock: core_io.os_driver.UdpSocket = .{
-        .socket = .{ .handle = undefined, .address = .{ .ip4 = .loopback(3478) } },
-        .bound_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 3478 },
-    };
-    stunWorkerMain(.{ .io = scripted_io, .sock = &sock, .stun_max = 4 });
+    fn run(self: *ScriptedStun, stun_max: u32) void {
+        const saved_session = global_webrtc_session;
+        defer global_webrtc_session = saved_session;
+        global_webrtc_session = webrtc.WebRtcSession.init(0);
+
+        var vtable = std.Io.failing.vtable.*;
+        vtable.operate = operate;
+        const scripted_io: std.Io = .{ .userdata = self, .vtable = &vtable };
+        const sock: core_io.os_driver.UdpSocket = .{
+            .socket = .{ .handle = undefined, .address = .{ .ip4 = .loopback(3478) } },
+            .bound_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 3478 },
+        };
+        stunWorkerMain(.{ .io = scripted_io, .sock = &sock, .stun_max = stun_max });
+    }
+};
+
+test "a STUN worker canceled while it answers a datagram exits instead of waiting for the next one" {
+    var script: ScriptedStun = .{ .outcomes = &.{null}, .cancel_sends = true };
+    script.run(4);
     try std.testing.expectEqual(@as(usize, 1), script.sends);
     try std.testing.expectEqual(@as(usize, 1), script.receives);
+}
+
+test "a STUN worker skips per-datagram receive errors without spending its budget, and stops on fatal ones" {
+    // A budget of one still answers the request behind two per-datagram errors, then stops.
+    var transient: ScriptedStun = .{ .outcomes = &.{ error.PortUnreachable, error.MessageOversize, null, null } };
+    transient.run(1);
+    try std.testing.expectEqual(@as(usize, 3), transient.receives);
+    try std.testing.expectEqual(@as(usize, 1), transient.sends);
+
+    // A descriptor or resource error ends the worker on the spot, budget left or not.
+    var fatal: ScriptedStun = .{ .outcomes = &.{ error.MessageOversize, error.SystemResources, null } };
+    fatal.run(4);
+    try std.testing.expectEqual(@as(usize, 2), fatal.receives);
+    try std.testing.expectEqual(@as(usize, 0), fatal.sends);
 }
 
 fn openSecureKeyDir(io: std.Io, dir_path: []const u8) !std.Io.Dir {
@@ -2099,12 +2217,44 @@ fn dispatchPumpRequest(
     static_dir: ?[]const u8,
     cors_origin: ?[]const u8,
     admin_token: ?[]const u8,
+    require_client_cert: bool,
 ) void {
     const req_slice = pump.requestBytes(ev) orelse return;
     var observation = Observation.begin(io);
     var queued = false;
     defer if (!queued) observation.finish(io);
     _ = global_requests_total.fetchAdd(1, .acq_rel);
+
+    // Read the verified peer once; the same certificate is used for routing.
+    // Its full serial and issuer decide revocation even when a name is too
+    // long for the buffers, but such a certificate is not passed to handlers.
+    var peer_cn_buf: [peer_cn_bytes_max]u8 = undefined;
+    var peer_san_buf: [peer_san_bytes_max]u8 = undefined;
+    const maybe_peer = pump.extractVerifiedPeer(ev.conn_id, &peer_cn_buf, &peer_san_buf);
+    const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer) |*peer| peer.forApplication() else null;
+    const missing_peer = require_client_cert and maybe_peer == null;
+    const revoked_peer = if (maybe_peer) |*peer| isRevokedPeer(&peer.cert) else false;
+    if (missing_peer or revoked_peer) {
+        // Recover tracing where possible without letting route resolution,
+        // operator authorization, or any handler run for this client.
+        const rejected_head = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
+        if (http_wire.parseHttp1Head(rejected_head)) |parsed| {
+            observation.method = parsed.method;
+            var saw_traceparent = false;
+            for (parsed.headers[0..parsed.header_count]) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, "traceparent")) {
+                    observation.admission.parent = if (saw_traceparent) null else telemetry.TraceContext.parseTraceparent(header.value);
+                    saw_traceparent = true;
+                }
+            }
+        } else |_| {}
+        const resp = http_server.Response{
+            .status = 403,
+            .body = .{ .slice = if (missing_peer) "client certificate unavailable" else "client certificate revoked" },
+        };
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
 
     const head_check = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
     const parsed_head = http_wire.parseHttp1Head(head_check) catch {
@@ -2389,11 +2539,6 @@ fn dispatchPumpRequest(
         return;
     }
 
-    var peer_cn_buf: [128]u8 = undefined;
-    var peer_san_buf: [256]u8 = undefined;
-    const maybe_peer_cert = pump.extractPeerCert(ev.conn_id, &peer_cn_buf, &peer_san_buf);
-    const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
-
     var reply_scratch: [8192]u8 = undefined;
     observation.enterApplication(parsed_head.method, request_path);
     var resp = app.dispatchRawWithContext(req_slice, peer_cert_ptr, ev.now_ns, &observation, &reply_scratch);
@@ -2458,18 +2603,62 @@ fn nextOperand(args: anytype) error{MissingOptionValue}!?[]const u8 {
 /// A SIGIO blocked by the parent process would leave an idle UDP receive
 /// uncancelable, so shutdown would wait for a datagram that may never come.
 /// Linux and macOS both cancel with SIGIO; other targets are left alone.
-fn unblockCancelationSignal() void {
-    switch (builtin.os.tag) {
-        .linux, .macos => {},
-        else => return,
+const CancelationSignalMask = struct {
+    /// Only Linux and macOS change the mask; other targets keep theirs.
+    const supported = switch (builtin.os.tag) {
+        .linux, .macos => true,
+        else => false,
+    };
+
+    /// The mask in place before `unblock`.
+    previous: if (supported) std.posix.sigset_t else void,
+
+    fn unblock() CancelationSignalMask {
+        if (!supported) return .{ .previous = {} };
+        var set = std.posix.sigemptyset();
+        std.posix.sigaddset(&set, .IO);
+        var previous: std.posix.sigset_t = undefined;
+        std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &set, &previous);
+        return .{ .previous = previous };
     }
-    var set = std.posix.sigemptyset();
-    std.posix.sigaddset(&set, .IO);
-    std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &set, null);
+
+    /// Hands the inherited mask back once every worker that needed SIGIO is gone.
+    fn restore(self: CancelationSignalMask) void {
+        if (!supported) return;
+        std.posix.sigprocmask(std.posix.SIG.SETMASK, &self.previous, null);
+    }
+};
+
+test "the cancelation signal mask is unblocked for workers and restored as inherited" {
+    if (!CancelationSignalMask.supported) return error.SkipZigTest;
+    // The mask is per thread, so this changes only the test runner's own thread, and the
+    // runner's mask is put back on every path. No signal is raised.
+    var original: std.posix.sigset_t = undefined;
+    std.posix.sigprocmask(std.posix.SIG.SETMASK, null, &original);
+    defer std.posix.sigprocmask(std.posix.SIG.SETMASK, &original, null);
+
+    var io_only = std.posix.sigemptyset();
+    std.posix.sigaddset(&io_only, .IO);
+    for ([_]bool{ true, false }) |inherited_blocked| {
+        const how: u32 = if (inherited_blocked) std.posix.SIG.BLOCK else std.posix.SIG.UNBLOCK;
+        std.posix.sigprocmask(how, &io_only, null);
+
+        const mask = CancelationSignalMask.unblock();
+        var current: std.posix.sigset_t = undefined;
+        std.posix.sigprocmask(std.posix.SIG.SETMASK, null, &current);
+        try std.testing.expect(!std.posix.sigismember(&current, .IO));
+
+        mask.restore();
+        std.posix.sigprocmask(std.posix.SIG.SETMASK, null, &current);
+        try std.testing.expectEqual(inherited_blocked, std.posix.sigismember(&current, .IO));
+    }
 }
 
 pub fn main(init: std.process.Init) !void {
-    unblockCancelationSignal();
+    // Deferred first so it runs last: after the UDP worker cancel defers below,
+    // and before the runtime restores signal dispositions when main returns.
+    const cancelation_mask = CancelationSignalMask.unblock();
+    defer cancelation_mask.restore();
     const io = init.io;
     initGlobalDefaults();
 
@@ -2999,7 +3188,7 @@ pub fn main(init: std.process.Init) !void {
             switch (ev) {
                 .http_request => |req_ev| {
                     if (max_requests == 0 or global_requests_total.load(.acquire) < max_requests) {
-                        dispatchPumpRequest(io, pump, &app, req_ev, static_dir, cors_origin, admin_token);
+                        dispatchPumpRequest(io, pump, &app, req_ev, static_dir, cors_origin, admin_token, require_client_cert);
                     } else {
                         var observation = Observation.begin(io);
                         if (req_ev.stream_id > 0) {

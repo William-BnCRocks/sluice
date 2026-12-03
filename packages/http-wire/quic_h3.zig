@@ -1219,10 +1219,11 @@ pub fn serveOneH3WithSource(
     srv_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
     srv_cbs.extend_max_stream_data = streamCreditExtended;
 
-    // Ignore trailing 1-RTT packets, short/spoofed UDP datagrams (< 1200 bytes), or
-    // malformed Initial packets without terminating the listener worker.
+    // Ignore trailing 1-RTT packets, short/spoofed UDP datagrams (< 1200 bytes),
+    // malformed Initial packets, or per-datagram receive errors without
+    // terminating the listener worker.
     accept: while (true) {
-        const first = try srv_sock.receiveOne(io, &rx_buf);
+        const first = try srv_sock.receiveListener(io, &rx_buf, .none);
         const decoded_cids = acceptCheckedQuicV1Initial(rx_buf[0..first.len]) orelse continue;
 
         const orig_dcid = decoded_cids.dcid;
@@ -1332,16 +1333,16 @@ pub fn serveOneH3WithSource(
                 try flushPeerToUdp(io, &srv_peer, srv_sock, first.peer, ts);
                 continue;
             }
-            const pkt = srv_sock.socket.receiveTimeout(io, &rx_buf, .{ .deadline = .{
+            const pkt = srv_sock.receiveListener(io, &rx_buf, .{ .deadline = .{
                 .clock = .awake,
                 .raw = .{ .nanoseconds = @min(expiry, limit) },
             } }) catch |err| switch (err) {
                 error.Timeout => continue,
                 else => return err,
             };
-            if (!@import("core_io").os_driver.fromIpAddress(pkt.from).eql(first.peer)) continue;
+            if (!pkt.peer.eql(first.peer)) continue;
             ts = quicTimestamp(io);
-            const rrc = c.ngtcp2_conn_read_pkt(srv_peer.conn, &srv_path, &pi, &rx_buf, pkt.data.len, ts);
+            const rrc = c.ngtcp2_conn_read_pkt(srv_peer.conn, &srv_path, &pi, &rx_buf, pkt.len, ts);
             if (rrc == c.NGTCP2_ERR_CRYPTO) {
                 var reason: c.ngtcp2_ccerr = undefined;
                 c.ngtcp2_ccerr_default(&reason);
@@ -1380,6 +1381,7 @@ pub fn h3GetOverUdp(io: std.Io, server_port: u16, path: []const u8) !H3Response 
 }
 
 pub const H3ClientOptions = struct {
+    method: []const u8 = "GET",
     authorization: ?[]const u8 = null,
     origin: ?[]const u8 = null,
     configure_tls: ?*const fn (ctx: ?*anyopaque, ssl_ctx: *anyopaque) anyerror!void = null,
@@ -1512,7 +1514,7 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
                 return error.QuicStreamOpenFailed;
             }
             var req_hdrs = [_]c.nghttp3_nv{
-                makeH3Nv(":method", "GET"),
+                makeH3Nv(":method", options.method),
                 makeH3Nv(":scheme", "https"),
                 makeH3Nv(":authority", "localhost"),
                 makeH3Nv(":path", path),
@@ -1550,6 +1552,45 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
         .body_len = cli_peer.resp_body_len,
         .body = cli_peer.resp_body,
     };
+}
+
+test "an HTTP/3 listener waiting for an Initial skips per-datagram receive errors and returns cancelation" {
+    if (!build_options.enable_c_cores) return;
+    // Two per-datagram errors, a short datagram that is not an Initial, then cancelation.
+    const Script = struct {
+        receives: usize = 0,
+
+        fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            const op = operation.net_receive;
+            self.receives += 1;
+            switch (self.receives) {
+                1 => return .{ .net_receive = .{ error.PortUnreachable, 0 } },
+                2 => return .{ .net_receive = .{ error.MessageOversize, 0 } },
+                3 => {
+                    const datagram: [32]u8 = @splat(0x40);
+                    @memcpy(op.data_buffer[0..datagram.len], &datagram);
+                    op.message_buffer[0].from = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 40000 } };
+                    op.message_buffer[0].data = op.data_buffer[0..datagram.len];
+                    op.message_buffer[0].flags = .{ .eor = false, .trunc = false, .ctrunc = false, .oob = false, .errqueue = false };
+                    return .{ .net_receive = .{ null, 1 } };
+                },
+                else => return error.Canceled,
+            }
+        }
+    };
+    var script: Script = .{};
+    var vtable = std.Io.failing.vtable.*;
+    vtable.operate = Script.operate;
+    const scripted_io: std.Io = .{ .userdata = &script, .vtable = &vtable };
+    const sock: @import("core_io").os_driver.UdpSocket = .{
+        .socket = .{ .handle = undefined, .address = .{ .ip4 = .loopback(4433) } },
+        .bound_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 4433 },
+    };
+    // The context is never used: no Initial arrives, so no TLS session is created.
+    var never_used: u8 = 0;
+    try std.testing.expectError(error.Canceled, serveOneH3WithSource(scripted_io, &sock, .{ .fixed = &never_used }, .health, null));
+    try std.testing.expectEqual(@as(usize, 4), script.receives);
 }
 
 test "decodeCheckedQuicV1Cids and acceptCheckedQuicV1Initial reject oversized CIDs, version 0, and short Initial datagrams" {

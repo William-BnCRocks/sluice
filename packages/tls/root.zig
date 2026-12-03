@@ -137,7 +137,11 @@ pub const RevocationList = struct {
         issuer_sha256: ?[32]u8,
         raw_serial: []const u8,
     ) error{ InvalidSerial, RevocationListFull }!void {
-        const norm = try normalizeSerialBytes(raw_serial);
+        // The caller may borrow a list entry that compaction or insertion overwrites.
+        const normalized = try normalizeSerialBytes(raw_serial);
+        var serial_copy: [serial_bytes_max]u8 = undefined;
+        const norm = serial_copy[0..normalized.len];
+        @memcpy(norm, normalized);
         if (self.hasExactEntry(norm, issuer_sha256)) return;
         if (issuer_sha256 == null) {
             const maybe_u64: ?u64 = if (norm.len <= 8) blk: {
@@ -298,7 +302,9 @@ pub const RevocationList = struct {
     pub fn isPeerRevoked(self: *const RevocationList, peer: *const PeerCert) bool {
         var tmp: [8]u8 = undefined;
         const norm = peer.canonicalSerialBytes(&tmp);
-        if (norm.len > 0 and self.isRevokedBytesForIssuer(peer.issuer_sha256, norm)) return true;
+        // Verified X.509 peers carry their full serial. Their u64 field is a
+        // hash for serials longer than eight bytes, not a second serial to match.
+        if (peer.serial_len > 0) return self.isRevokedBytesForIssuer(peer.issuer_sha256, norm);
         return self.isRevokedForIssuer(peer.issuer_sha256, peer.serial);
     }
 
@@ -404,6 +410,33 @@ test "RevocationList stores and matches full 16-byte RFC 5280 certificate serial
     try std.testing.expect(!rev.isRevokedBytes(&s16_b));
 }
 
+test "RevocationList does not match a long peer serial through its u64 hash" {
+    const raw = [_]u8{ 0x7f, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&raw, &digest, .{});
+    const folded = std.mem.readInt(u64, digest[0..8], .big);
+    const short_serial = if (folded == 0) @as(u64, 1) else folded;
+    var serial_bytes: [serial_bytes_max]u8 = @splat(0);
+    @memcpy(serial_bytes[0..raw.len], &raw);
+    var peer: PeerCert = .{
+        .subject_cn = "long-serial",
+        .san_uri = "",
+        .serial = short_serial,
+        .serial_bytes = serial_bytes,
+        .serial_len = raw.len,
+        .sha256 = @splat(0),
+        .not_after_epoch = 0,
+    };
+    var rev = RevocationList{};
+    try rev.revoke(short_serial);
+    try std.testing.expect(!rev.isPeerRevoked(&peer));
+    peer.serial_len = 0;
+    try std.testing.expect(rev.isPeerRevoked(&peer));
+    peer.serial_len = raw.len;
+    try rev.revokeBytes(&raw);
+    try std.testing.expect(rev.isPeerRevoked(&peer));
+}
+
 test "RevocationList isRevokedBytes matches u64 revoke, direct serials field writes, and 16-byte serials" {
     var rev = RevocationList{};
     try rev.revoke(42);
@@ -423,6 +456,20 @@ test "RevocationList isRevokedBytes matches u64 revoke, direct serials field wri
     try rev.revokeBytes(&s16_a);
     try std.testing.expect(rev.isRevokedBytes(&s16_a));
     try std.testing.expect(!rev.isRevokedBytes(&s16_b));
+}
+
+test "RevocationList.parseSerialText accepts decimal u64 and 1..20 byte hex serials only" {
+    var buf: [serial_bytes_max]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, &[_]u8{0x01}, try RevocationList.parseSerialText("1", &buf));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, try RevocationList.parseSerialText("18446744073709551615", &buf));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x02, 0xbc }, try RevocationList.parseSerialText("0x00000000000002BC", &buf));
+    const nine = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09 };
+    try std.testing.expectEqualSlices(u8, &nine, try RevocationList.parseSerialText("0x010203040506070809", &buf));
+    const s20: [serial_bytes_max]u8 = @splat(0x7f);
+    try std.testing.expectEqualSlices(u8, &s20, try RevocationList.parseSerialText("0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", &buf));
+    for ([_][]const u8{ "", "0", "00", "0x", "0x0", "0x0000000000000000000000000000000000000000", "0x10000000000000000000000000000000000000000", "18446744073709551616", "-1", "1 ", "0xg1", "abc" }) |text| {
+        try std.testing.expectError(error.InvalidSerial, RevocationList.parseSerialText(text, &buf));
+    }
 }
 
 test "RevocationList scopes revocations by issuer_sha256 across multi-CA trust stores while preserving wildcard revocations" {
@@ -463,6 +510,21 @@ test "RevocationList scopes revocations by issuer_sha256 across multi-CA trust s
     peer_b_9001.serial = 9001;
     peer_b_9001.serial_len = 0;
     try std.testing.expect(rev.isPeerRevoked(&peer_b_9001));
+}
+
+test "RevocationList preserves other entries when upgrading a borrowed serial" {
+    var rev = RevocationList{};
+    const ca_a: [32]u8 = @splat(1);
+    const ca_b: [32]u8 = @splat(2);
+    try rev.revokeForIssuer(ca_a, 42);
+    try rev.revokeForIssuer(ca_b, 42);
+    try rev.revokeForIssuer(ca_a, 99);
+
+    try rev.revokeBytes(rev.serial_bytes[1][0..rev.serial_lens[1]]);
+    try std.testing.expectEqual(2, rev.count);
+    try std.testing.expect(rev.isRevokedWildcard(42));
+    try std.testing.expect(rev.isRevokedForIssuer(ca_a, 99));
+    try std.testing.expect(!rev.isRevokedForIssuer(ca_b, 99));
 }
 
 test "RevocationList fails closed on null PeerCert issuer_sha256 and upgrades scoped entries to wildcard when full" {
