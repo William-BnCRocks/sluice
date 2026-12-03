@@ -6,6 +6,7 @@ Every run is repeated with SIGIO blocked in the server's inherited signal mask, 
 interrupts a canceled worker's blocking receive with SIGIO. Linux only.
 """
 import argparse
+import contextlib
 from http.client import HTTPSConnection
 import os
 import re
@@ -25,6 +26,8 @@ SLACK = 0.25
 STARTUP = 10
 BUDGET = 3
 SIGIO_BIT = 1 << (signal.SIGIO - 1)
+# Bounds the joins of helper threads once the server they talk to is gone.
+JOIN = 5
 
 
 def stop(proc):
@@ -33,8 +36,20 @@ def stop(proc):
         proc.wait()
 
 
-def block_sigio():
-    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
+@contextlib.contextmanager
+def sigio_blocked(enabled=True):
+    """Block SIGIO in this thread only while a child is spawned, so it inherits the mask.
+
+    Changing the launching thread's mask avoids a preexec_fn, which is unsafe once other threads run.
+    """
+    if not enabled:
+        yield
+        return
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def blocked_signals(status):
@@ -44,10 +59,12 @@ def blocked_signals(status):
 
 
 def check_inherited_mask():
-    """Confirm the variant's preexec_fn really hands a blocked SIGIO to the exec'd program."""
-    status = subprocess.run(["cat", "/proc/self/status"], preexec_fn=block_sigio, capture_output=True, text=True,
-                            timeout=STARTUP, check=True).stdout
+    """Confirm a SIGIO blocked around the spawn really reaches the exec'd program, and is restored after."""
+    with sigio_blocked():
+        status = subprocess.run(["cat", "/proc/self/status"], capture_output=True, text=True, timeout=STARTUP,
+                                check=True).stdout
     assert blocked_signals(status) & SIGIO_BIT, status
+    assert signal.SIGIO not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
 
 
 def read_first_line(proc, deadline):
@@ -72,19 +89,35 @@ def discard(pipe):
             pass
 
 
-def start(binary, sigio_blocked):
-    proc = subprocess.Popen([binary, "--port", "0", "--admin-token", "fixture-token", "--h3-max", str(BUDGET),
-                             "--stun-max", str(BUDGET), "--stun-port", "0"], stderr=subprocess.PIPE,
-                            preexec_fn=block_sigio if sigio_blocked else None)
+def join(thread, what):
+    thread.join(JOIN)
+    assert not thread.is_alive(), f"{what} thread still running {JOIN} s after the server exited"
+
+
+def finish(proc, reader):
+    """Kill the server if needed, then reap its stderr pipe and the thread reading it."""
+    stop(proc)
+    if reader is None:
+        proc.stderr.close()
+    else:
+        join(reader, "stderr reader")
+
+
+def start(binary, mask_sigio):
+    with sigio_blocked(mask_sigio):
+        proc = subprocess.Popen([binary, "--port", "0", "--admin-token", "fixture-token", "--h3-max", str(BUDGET),
+                                 "--stun-max", str(BUDGET), "--stun-port", "0"], stderr=subprocess.PIPE)
+    reader = None
     try:
         line = read_first_line(proc, time.monotonic() + STARTUP)
-        threading.Thread(target=discard, args=(proc.stderr,), daemon=True).start()
+        reader = threading.Thread(target=discard, args=(proc.stderr,), daemon=True)
+        reader.start()
         match = re.search(r"listening on https://127\.0\.0\.1:(\d+) .*h3_max=(\d+) stun_max=(\d+)@(\d+)", line)
         assert match, line
         assert match.group(2) == match.group(3) == str(BUDGET), line
-        return proc, int(match.group(1)), int(match.group(4))
+        return proc, reader, int(match.group(1)), int(match.group(4))
     except BaseException:
-        stop(proc)
+        finish(proc, reader)
         raise
 
 
@@ -117,7 +150,9 @@ def drain(port, deadline, outcome):
     try:
         conn.request("POST", "/admin/drain", headers={"Authorization": "Bearer fixture-token", "Connection": "close"})
         response = conn.getresponse()
-        outcome.append((response.status, response.read()))
+        body = response.read()
+        # The response only counts once its body has arrived, so record when that happened.
+        outcome.append((response.status, body, time.monotonic()))
     except BaseException as err:
         outcome.append(err)
     finally:
@@ -133,7 +168,10 @@ def await_exit(proc, started, deadline, request=None, outcome=None):
         request.join(max(deadline - time.monotonic(), 0))
         assert not request.is_alive(), f"drain request still open {elapsed * 1000:.0f} ms after shutdown began"
         assert outcome and not isinstance(outcome[0], BaseException), outcome
-        assert outcome[0][0] == 200, outcome
+        status, _, finished = outcome[0]
+        assert status == 200, outcome
+        assert finished <= deadline, \
+            f"drain response finished {(finished - started) * 1000:.0f} ms after shutdown began"
     assert exited, f"server still running {elapsed * 1000:.0f} ms after shutdown began"
     assert elapsed <= DRAIN_WINDOW + SLACK, f"server exited after {elapsed * 1000:.0f} ms"
     assert proc.returncode == 0, proc.returncode
@@ -148,8 +186,9 @@ def assert_released(port, stun_port):
             sock.bind(("127.0.0.1", bound))
 
 
-def run(binary, how, sigio_blocked):
-    proc, port, stun_port = start(binary, sigio_blocked)
+def run(binary, how, mask_sigio):
+    proc, reader, port, stun_port = start(binary, mask_sigio)
+    request = None
     try:
         exercise(binary, port, stun_port)
         assert_sigio_unblocked(proc)
@@ -165,10 +204,15 @@ def run(binary, how, sigio_blocked):
             proc.send_signal(signal.SIGTERM)
             elapsed = await_exit(proc, started, deadline)
         assert_released(port, stun_port)
-        mask = "SIGIO initially blocked" if sigio_blocked else "SIGIO unblocked"
+        mask = "SIGIO initially blocked" if mask_sigio else "SIGIO unblocked"
         print(f"{how} ({mask}): server exited {elapsed * 1000:.0f} ms after shutdown began")
     finally:
-        stop(proc)
+        try:
+            finish(proc, reader)
+        finally:
+            # A dead server closes the drain connection, so the request thread ends with it.
+            if request is not None:
+                join(request, "drain request")
 
 
 def main():
@@ -178,9 +222,9 @@ def main():
     args = parser.parse_args()
     check_inherited_mask()
     for _ in range(args.rounds):
-        for sigio_blocked in (False, True):
-            run(args.binary, "drain", sigio_blocked)
-            run(args.binary, "sigterm", sigio_blocked)
+        for mask_sigio in (False, True):
+            run(args.binary, "drain", mask_sigio)
+            run(args.binary, "sigterm", mask_sigio)
 
 
 if __name__ == "__main__":

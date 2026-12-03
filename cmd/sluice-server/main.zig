@@ -2304,8 +2304,12 @@ fn nextOperand(args: anytype) error{MissingOptionValue}!?[]const u8 {
 /// and each worker inherits the signal mask of the thread that spawned it.
 /// A SIGIO blocked by the parent process would leave an idle UDP receive
 /// uncancelable, so shutdown would wait for a datagram that may never come.
+/// Linux and macOS both cancel with SIGIO; other targets are left alone.
 fn unblockCancelationSignal() void {
-    if (builtin.os.tag != .linux) return;
+    switch (builtin.os.tag) {
+        .linux, .macos => {},
+        else => return,
+    }
     var set = std.posix.sigemptyset();
     std.posix.sigaddset(&set, .IO);
     std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &set, null);
