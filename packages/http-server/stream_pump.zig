@@ -992,6 +992,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         ev_count: u32 = 0,
         events_dropped: u64 = 0,
         body_stream_errors: u64 = 0,
+        accept_backoff_until_ns: i64 = 0,
+        last_accept_error: ?core_io.poller.AcceptError = null,
+        invalid_listener_fd: core_io.poller.SocketHandle = core_io.poller.invalid_socket,
+
+        pub const accept_resource_backoff_ns: i64 = 10 * std.time.ns_per_ms;
 
         pub fn initInPlace(self: *Self, io: std.Io, cfg: ByteFilter.Config) !void {
             assert(cfg.idle_timeout_ns > 0);
@@ -1074,6 +1079,23 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.ev_count = 0;
             self.events_dropped = 0;
             self.body_stream_errors = 0;
+            self.accept_backoff_until_ns = 0;
+            self.last_accept_error = null;
+            self.invalid_listener_fd = core_io.poller.invalid_socket;
+        }
+
+        pub fn lastAcceptError(self: *const Self) ?core_io.poller.AcceptError {
+            return self.last_accept_error;
+        }
+
+        pub fn isListenerInvalid(self: *const Self) bool {
+            return self.invalid_listener_fd != core_io.poller.invalid_socket or self.last_accept_error == .listener_invalid;
+        }
+
+        pub fn clearAcceptError(self: *Self) void {
+            self.accept_backoff_until_ns = 0;
+            self.last_accept_error = null;
+            self.invalid_listener_fd = core_io.poller.invalid_socket;
         }
 
         pub fn init(io: std.Io, cfg: ByteFilter.Config) !Self {
@@ -1433,6 +1455,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             if (core_io.poller.isValid(slot.fd)) {
                 core_io.poller.closeSocket(slot.fd);
                 slot.fd = core_io.poller.invalid_socket;
+                self.accept_backoff_until_ns = 0;
             }
             std.crypto.secureZero(u8, &slot.req_buf);
             std.crypto.secureZero(u8, &slot.proxy_v2_buf);
@@ -2953,12 +2976,28 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         ) void {
             self.flushPendingEvents();
 
+            const listen_fd = listener.handle();
+            if (self.invalid_listener_fd != core_io.poller.invalid_socket and listen_fd != self.invalid_listener_fd and core_io.poller.isValid(listen_fd)) {
+                self.clearAcceptError();
+            }
+            if (self.accept_enabled and !core_io.poller.isValid(listen_fd)) {
+                self.last_accept_error = .listener_invalid;
+                self.invalid_listener_fd = listen_fd;
+            }
+
             const listener_token = std.math.maxInt(usize);
             var p = core_io.poller.Poller(max_conns + 1){};
-            const can_accept = self.accept_enabled and self.active_conns < max_conns and self.ev_count < max_events and core_io.poller.isValid(listener.handle());
+            const in_backoff = now_ns < self.accept_backoff_until_ns;
+            const can_accept = self.accept_enabled and !self.isListenerInvalid() and !in_backoff and self.active_conns < max_conns and self.ev_count < max_events and core_io.poller.isValid(listen_fd);
             if (can_accept) {
-                _ = p.add(listener.handle(), listener_token, true, false);
+                _ = p.add(listen_fd, listener_token, true, false);
             }
+
+            const effective_timeout_ms: i32 = if (in_backoff and poll_timeout_ms > 0) blk: {
+                const rem_ns = self.accept_backoff_until_ns - now_ns;
+                const rem_ms = @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+                break :blk @intCast(@max(@as(i64, 1), @min(@as(i64, poll_timeout_ms), rem_ms)));
+            } else poll_timeout_ms;
 
             const start_cursor: usize = self.rr_cursor;
             const want_read_all = self.ev_count < max_events;
@@ -2987,22 +3026,35 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
 
             if (p.len > 0) {
-                const ready = p.wait(poll_timeout_ms);
+                const ready = p.wait(effective_timeout_ms);
                 if (ready > 0) {
                     var made_progress = false;
                     var rx_buf: [8192]u8 = undefined;
                     for (0..p.len) |fi| {
                         const ev = p.entry(fi);
                         if (ev.token == listener_token) {
-                            if (ev.readable and self.accept_enabled and self.active_conns < max_conns and self.ev_count < max_events) {
-                                switch (core_io.poller.acceptPeerNonBlocking(listener.handle())) {
+                            if ((ev.readable or ev.err) and self.accept_enabled and self.active_conns < max_conns and self.ev_count < max_events) {
+                                switch (core_io.poller.acceptPeerNonBlocking(listen_fd)) {
                                     .accepted => |peer| {
                                         made_progress = true;
+                                        self.clearAcceptError();
                                         _ = self.openConnWithFdAndPeer(peer.handle, .{ .ip_v4 = peer.ip_v4, .port = peer.port }, now_ns) catch {
                                             core_io.poller.closeSocket(peer.handle);
                                         };
                                     },
-                                    .would_block, .err => {},
+                                    .would_block => {},
+                                    .err => |kind| {
+                                        self.last_accept_error = kind;
+                                        switch (kind) {
+                                            .resource_exhausted => {
+                                                self.accept_backoff_until_ns = now_ns + accept_resource_backoff_ns;
+                                            },
+                                            .listener_invalid => {
+                                                made_progress = true;
+                                                self.invalid_listener_fd = listen_fd;
+                                            },
+                                        }
+                                    },
                                 }
                             }
                             continue;
@@ -3093,12 +3145,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         }
                     }
 
-                    if (!made_progress and poll_timeout_ms > 0) {
-                        io.sleep(std.Io.Duration.fromMilliseconds(@intCast(@min(poll_timeout_ms, 5))), .awake) catch {};
+                    if (!made_progress and effective_timeout_ms > 0) {
+                        io.sleep(std.Io.Duration.fromMilliseconds(@intCast(@min(effective_timeout_ms, 5))), .awake) catch {};
                     }
                 }
-            } else if (poll_timeout_ms > 0) {
-                io.sleep(std.Io.Duration.fromMilliseconds(@intCast(poll_timeout_ms)), .awake) catch {};
+            } else if (effective_timeout_ms > 0) {
+                io.sleep(std.Io.Duration.fromMilliseconds(@intCast(effective_timeout_ms)), .awake) catch {};
             }
 
             _ = self.tick(now_ns);

@@ -88,11 +88,11 @@ fn waitListenerReadable(listener: *const core_io.os_driver.TcpListener, poll_ms:
         }
     }
     var p = core_io.poller.Poller(1){};
-    if (!p.add(listener.handle(), 0, true, false)) return false;
+    if (!p.add(listener.handle(), 0, true, false)) return true;
     const ready = p.wait(poll_ms);
     if (ready <= 0) return false;
     const ev = p.entry(0);
-    return ev.readable and !ev.err;
+    return ev.readable or ev.err;
 }
 
 /// Parses an IPv4 dotted-quad (`"0.0.0.0"`, `"127.0.0.1"`, `"localhost"`, `"*"`, `"::"`)
@@ -1188,7 +1188,13 @@ pub fn serveHttp1Listener(
         if (app.draining.load(.acquire)) break;
 
         listener_mode_changed = true;
-        var stream = (try listener.acceptIfReady()) orelse continue;
+        var stream = (listener.acceptIfReady() catch |err| switch (err) {
+            error.SystemResources => {
+                io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+                continue;
+            },
+            error.AcceptFailed => return error.AcceptFailed,
+        }) orelse continue;
         defer stream.close(io);
         handled += 1;
         stream.setTimeouts(cfg.read_timeout_ms, cfg.write_timeout_ms);
@@ -1319,7 +1325,13 @@ pub fn serveTlsListener(
         if (app.draining.load(.acquire)) break;
 
         listener_mode_changed = true;
-        var stream = (try listener.acceptIfReady()) orelse continue;
+        var stream = (listener.acceptIfReady() catch |err| switch (err) {
+            error.SystemResources => {
+                io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+                continue;
+            },
+            error.AcceptFailed => return error.AcceptFailed,
+        }) orelse continue;
         defer stream.close(io);
         handled += 1;
         stream.setTimeouts(cfg.serve.read_timeout_ms, cfg.serve.write_timeout_ms);
@@ -1483,6 +1495,10 @@ pub fn serveHttpPumpListener(
                 else => {},
             }
         }
+        if (!is_draining and !hit_max and pump.isListenerInvalid()) {
+            if (pump.activeCount() == 0) return error.AcceptFailed;
+            pump.beginDrain();
+        }
     }
 }
 
@@ -1571,6 +1587,10 @@ pub fn serveTlsPumpListener(
                 },
                 else => {},
             }
+        }
+        if (!is_draining and !hit_max and pump.isListenerInvalid()) {
+            if (pump.activeCount() == 0) return error.AcceptFailed;
+            pump.beginDrain();
         }
     }
 }

@@ -1819,9 +1819,58 @@ fn stunWorkerMain(job: StunJob) void {
         unlockState();
         if (maybe_resp) |resp| {
             const dgram = core_io.Datagram{ .peer = pkt.peer, .data = resp };
-            _ = job.sock.sendBatch(job.io, &.{dgram}) catch continue;
+            _ = job.sock.sendBatch(job.io, &.{dgram}) catch |err| switch (err) {
+                // Cancelation is reported once; the next receive would block shutdown.
+                error.Canceled => break,
+                else => continue,
+            };
         }
     }
+}
+
+test "a STUN worker canceled while it answers a datagram exits instead of waiting for the next one" {
+    // Scripts one binding request, cancels the reply, and fails any further receive without blocking.
+    const Script = struct {
+        receives: usize = 0,
+        sends: usize = 0,
+
+        fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            switch (operation) {
+                .net_receive => |op| {
+                    self.receives += 1;
+                    // A worker that swallowed the cancelation would block here forever in production.
+                    if (self.receives > 1) return error.Canceled;
+                    var request: [20]u8 = @splat(0x5a);
+                    request[0..8].* = .{ 0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42 };
+                    @memcpy(op.data_buffer[0..request.len], &request);
+                    op.message_buffer[0].from = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 40000 } };
+                    op.message_buffer[0].data = op.data_buffer[0..request.len];
+                    return .{ .net_receive = .{ null, 1 } };
+                },
+                .net_send => {
+                    self.sends += 1;
+                    return error.Canceled;
+                },
+                else => unreachable,
+            }
+        }
+    };
+    const saved_session = global_webrtc_session;
+    defer global_webrtc_session = saved_session;
+    global_webrtc_session = webrtc.WebRtcSession.init(0);
+
+    var script: Script = .{};
+    var vtable = std.Io.failing.vtable.*;
+    vtable.operate = Script.operate;
+    const scripted_io: std.Io = .{ .userdata = &script, .vtable = &vtable };
+    const sock: core_io.os_driver.UdpSocket = .{
+        .socket = .{ .handle = undefined, .address = .{ .ip4 = .loopback(3478) } },
+        .bound_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 3478 },
+    };
+    stunWorkerMain(.{ .io = scripted_io, .sock = &sock, .stun_max = 4 });
+    try std.testing.expectEqual(@as(usize, 1), script.sends);
+    try std.testing.expectEqual(@as(usize, 1), script.receives);
 }
 
 fn openSecureKeyDir(io: std.Io, dir_path: []const u8) !std.Io.Dir {
@@ -2359,7 +2408,23 @@ fn nextOperand(args: anytype) error{MissingOptionValue}!?[]const u8 {
     return operand;
 }
 
+/// Threaded I/O interrupts a canceled worker's blocking syscall with SIGIO,
+/// and each worker inherits the signal mask of the thread that spawned it.
+/// A SIGIO blocked by the parent process would leave an idle UDP receive
+/// uncancelable, so shutdown would wait for a datagram that may never come.
+/// Linux and macOS both cancel with SIGIO; other targets are left alone.
+fn unblockCancelationSignal() void {
+    switch (builtin.os.tag) {
+        .linux, .macos => {},
+        else => return,
+    }
+    var set = std.posix.sigemptyset();
+    std.posix.sigaddset(&set, .IO);
+    std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &set, null);
+}
+
 pub fn main(init: std.process.Init) !void {
+    unblockCancelationSignal();
     const io = init.io;
     initGlobalDefaults();
 
