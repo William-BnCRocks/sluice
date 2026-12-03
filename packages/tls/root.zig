@@ -137,7 +137,11 @@ pub const RevocationList = struct {
         issuer_sha256: ?[32]u8,
         raw_serial: []const u8,
     ) error{ InvalidSerial, RevocationListFull }!void {
-        const norm = try normalizeSerialBytes(raw_serial);
+        // The caller may borrow a list entry that compaction or insertion overwrites.
+        const normalized = try normalizeSerialBytes(raw_serial);
+        var serial_copy: [serial_bytes_max]u8 = undefined;
+        const norm = serial_copy[0..normalized.len];
+        @memcpy(norm, normalized);
         if (self.hasExactEntry(norm, issuer_sha256)) return;
         if (issuer_sha256 == null) {
             const maybe_u64: ?u64 = if (norm.len <= 8) blk: {
@@ -506,6 +510,21 @@ test "RevocationList scopes revocations by issuer_sha256 across multi-CA trust s
     peer_b_9001.serial = 9001;
     peer_b_9001.serial_len = 0;
     try std.testing.expect(rev.isPeerRevoked(&peer_b_9001));
+}
+
+test "RevocationList preserves other entries when upgrading a borrowed serial" {
+    var rev = RevocationList{};
+    const ca_a: [32]u8 = @splat(1);
+    const ca_b: [32]u8 = @splat(2);
+    try rev.revokeForIssuer(ca_a, 42);
+    try rev.revokeForIssuer(ca_b, 42);
+    try rev.revokeForIssuer(ca_a, 99);
+
+    try rev.revokeBytes(rev.serial_bytes[1][0..rev.serial_lens[1]]);
+    try std.testing.expectEqual(2, rev.count);
+    try std.testing.expect(rev.isRevokedWildcard(42));
+    try std.testing.expect(rev.isRevokedForIssuer(ca_a, 99));
+    try std.testing.expect(!rev.isRevokedForIssuer(ca_b, 99));
 }
 
 test "RevocationList fails closed on null PeerCert issuer_sha256 and upgrades scoped entries to wildcard when full" {

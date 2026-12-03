@@ -159,6 +159,7 @@ const H2Connection = struct {
     const Pending = struct {
         stream_id: i32 = 0,
         status: u16 = 0,
+        end_stream: bool = false,
         closed: bool = false,
     };
 
@@ -172,6 +173,7 @@ const H2Connection = struct {
         // The session keeps its own copy of the callbacks.
         defer c.nghttp2_session_callbacks_del(callbacks);
         c.nghttp2_session_callbacks_set_on_header_callback(callbacks, onHeader);
+        c.nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, onFrameRecv);
         c.nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, onStreamClose);
         self.pending = .{};
         var session: ?*c.nghttp2_session = null;
@@ -215,6 +217,7 @@ const H2Connection = struct {
             if (got <= 0) return error.TlsReadFailed;
             if (c.nghttp2_session_mem_recv2(self.session, &rx, @intCast(got)) != got) return error.H2ReceiveFailed;
         }
+        if (!self.pending.end_stream) return error.IncompleteH2Response;
         return self.pending.status;
     }
 
@@ -242,6 +245,14 @@ const H2Connection = struct {
         if (frame.*.hd.stream_id != pending.stream_id) return 0;
         if (!std.mem.eql(u8, name[0..name_len], ":status")) return 0;
         pending.status = std.fmt.parseInt(u16, value[0..value_len], 10) catch return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+        return 0;
+    }
+
+    fn onFrameRecv(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_data: ?*anyopaque) callconv(.c) c_int {
+        const pending: *Pending = @ptrCast(@alignCast(user_data.?));
+        const hd = frame.*.hd;
+        if (hd.stream_id == pending.stream_id and (hd.type == c.NGHTTP2_HEADERS or hd.type == c.NGHTTP2_DATA) and
+            (hd.flags & c.NGHTTP2_FLAG_END_STREAM) != 0) pending.end_stream = true;
         return 0;
     }
 
