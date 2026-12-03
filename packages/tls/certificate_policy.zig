@@ -44,6 +44,14 @@ const invalid = error.TlsCertificateNotVerified;
 /// Certificates larger than this are refused before decoding.
 pub const max_certificate_len = 64 * 1024;
 
+/// The system root loader shared by the derived client and its callers; see
+/// `system_roots.zig`.
+pub const rescanSystemRoots = @import("system_roots.zig").rescanSystemRoots;
+
+test {
+    _ = @import("system_roots.zig");
+}
+
 const Element = struct {
     tag: u8,
     encoded: []const u8,

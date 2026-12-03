@@ -99,8 +99,8 @@ pub fn parseDialOverride(text: []const u8) error{InvalidDialAddress}!net.IpAddre
 }
 
 pub const Trust = union(enum) {
-    /// Operating-system trust store (`Bundle.rescan`; on Windows the OS may
-    /// supply a missing root, which must then pass the same anchor policy).
+    /// Operating-system trust store (`TlsClient.rescanSystemRoots`; on Windows
+    /// the OS may supply a missing root, which must then pass the same anchor policy).
     system,
     /// Only the PEM roots in this file (a private CA); the OS store is never consulted.
     ca_file: []const u8,
@@ -126,7 +126,7 @@ pub fn loadTrust(gpa: std.mem.Allocator, io: Io, trust: Trust) !Roots {
     errdefer bundle.deinit(gpa);
     const now = Io.Clock.real.now(io);
     switch (trust) {
-        .system => try bundle.rescan(gpa, io, now),
+        .system => try TlsClient.rescanSystemRoots(&bundle, gpa, io, now),
         .ca_file => |path| if (std.fs.path.isAbsolute(path))
             try bundle.addCertsFromFilePathAbsolute(gpa, io, now, path)
         else
