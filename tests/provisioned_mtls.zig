@@ -972,10 +972,21 @@ pub fn main(init: std.process.Init) !void {
     defer revoked_leaf.deinit();
     var synced_leaf = try pki.x509.issueLeaf(&inter, "synced-client", "URI:spiffe://operator/synced", .client_auth, 701, 3600);
     defer synced_leaf.deinit();
+    // The TLS chain verifies, but its URI SAN cannot fit the server's peer
+    // metadata buffer. It must be refused instead of treated as anonymous.
+    var oversized_san: [301]u8 = @splat('x');
+    const uri_prefix = "URI:spiffe://operator/";
+    @memcpy(oversized_san[0..uri_prefix.len], uri_prefix);
+    oversized_san[oversized_san.len - 1] = 0;
+    const oversized_san_z: [*:0]const u8 = @ptrCast(&oversized_san);
+    var oversized_leaf = try pki.x509.issueLeaf(&inter, "oversized-client", oversized_san_z, .client_auth, 702, 3600);
+    defer oversized_leaf.deinit();
     var revoked_paths: [3][512]u8 = undefined;
     const revoked_client = try writeClient(io, scratch, scratch_path, "revoked-client", &ca_pem, &revoked_leaf, &inter, &revoked_paths);
     var synced_paths: [3][512]u8 = undefined;
     const synced_client = try writeClient(io, scratch, scratch_path, "synced-client", &ca_pem, &synced_leaf, &inter, &synced_paths);
+    var oversized_paths: [3][512]u8 = undefined;
+    const oversized_client = try writeClient(io, scratch, scratch_path, "oversized-client", &ca_pem, &oversized_leaf, &inter, &oversized_paths);
 
     var revoking = try fx.start("revocation.log", &.{ "--port", "0", "--h3-max", "8", "--admin-token", rotation_token, "--mtls-provisioned-dir", "operator" });
     var revoking_running = true;
@@ -990,6 +1001,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(try held.get("/api/jobs/1"), 200, "held connection before revocation");
     try expectStatus((try revoked_client.getTcp(revoking_port, &response)).status, 200, "revoked client before revocation");
     try expectStatus((try synced_client.getTcp(revoking_port, &response)).status, 200, "synced client before revocation");
+    try expectStatus((try oversized_client.getTcp(revoking_port, &response)).status, 403, "oversized peer metadata refused");
 
     // Serial 700 with leading zero octets, which the server canonicalizes.
     const revoke = try trusted.operatorTcp(revoking_port, .POST, "/admin/revocations/add?serial=0x00000000000002BC", &response);

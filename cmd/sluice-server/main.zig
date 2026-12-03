@@ -1938,6 +1938,7 @@ fn dispatchPumpRequest(
     static_dir: ?[]const u8,
     cors_origin: ?[]const u8,
     admin_token: ?[]const u8,
+    require_client_cert: bool,
 ) void {
     const req_slice = pump.requestBytes(ev) orelse return;
     var observation = Observation.begin(io);
@@ -1951,6 +1952,13 @@ fn dispatchPumpRequest(
     var peer_san_buf: [256]u8 = undefined;
     const maybe_peer_cert = pump.extractPeerCert(ev.conn_id, &peer_cn_buf, &peer_san_buf);
     const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
+    // A verified mTLS peer whose metadata cannot be extracted (for example,
+    // an oversized CN or URI SAN) must not bypass revocation as anonymous.
+    if (require_client_cert and peer_cert_ptr == null) {
+        const resp = http_server.Response{ .status = 403, .body = .{ .slice = "client certificate unavailable" } };
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
     if (peer_cert_ptr) |peer| {
         if (isRevokedPeer(peer)) {
             const resp = http_server.Response{ .status = 403, .body = .{ .slice = "client certificate revoked" } };
@@ -2825,7 +2833,7 @@ pub fn main(init: std.process.Init) !void {
             switch (ev) {
                 .http_request => |req_ev| {
                     if (max_requests == 0 or global_requests_total.load(.acquire) < max_requests) {
-                        dispatchPumpRequest(io, pump, &app, req_ev, static_dir, cors_origin, admin_token);
+                        dispatchPumpRequest(io, pump, &app, req_ev, static_dir, cors_origin, admin_token, require_client_cert);
                     } else {
                         var observation = Observation.begin(io);
                         if (req_ev.stream_id > 0) {
