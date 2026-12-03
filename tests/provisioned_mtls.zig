@@ -1016,6 +1016,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus((try synced_client.getTcp(revoking_port, &response)).status, 200, "synced client before revocation");
     try expectStatus((try oversized_client.getTcp(revoking_port, &response)).status, 403, "oversized peer metadata refused");
     try expectStatus(try revoked_client.quicStatus(revoking_port, "/healthz", null), 200, "revoked client over QUIC before revocation");
+    try expectStatus(try revoked_client.quicStatus(revoking_port, "/admin/cluster/status", "Bearer " ++ rotation_token), 200, "revoked operator over QUIC before revocation");
     try expectStatus(try synced_client.quicStatus(revoking_port, "/healthz", null), 200, "synced client over QUIC before revocation");
     try expectStatus(try oversized_client.quicStatus(revoking_port, "/healthz", null), 403, "oversized peer metadata refused over QUIC");
     try expectServed(&trusted, revoking_port, &response);
@@ -1041,6 +1042,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus((try synced_client.getTcp(revoking_port, &response)).status, 403, "synced client after revocation sync");
     try expectStatus(try synced_client.quicStatus(revoking_port, "/healthz", null), 403, "synced client over QUIC after revocation sync");
     try expectStatus(try oversized_client.quicStatus(revoking_port, "/healthz", null), 403, "oversized peer metadata still refused over QUIC");
+    try expectStatus(try trusted.quicStatus(revoking_port, "/admin/cluster/status", "Bearer " ++ rotation_token), 200, "unrevoked operator over QUIC after revocation");
     const cluster = try trusted.operatorTcp(revoking_port, .GET, "/admin/cluster/status", &response);
     try expectStatus(cluster.status, 200, "cluster status");
     if (std.mem.indexOf(u8, cluster.body, "\"revocation_version\":1,\"revoked_count\":2,") == null) {
