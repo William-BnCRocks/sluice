@@ -273,7 +273,6 @@ pub fn main(init: std.process.Init) !void {
 
 fn resolveVerifyName(host: []const u8, sni: []const u8, sni_explicit: bool) []const u8 {
     if (sni_explicit) return sni;
-    if (std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "localhost")) return sni;
     return host;
 }
 
@@ -366,6 +365,11 @@ test "sluice-client verifies requested DNS and IP SAN identity and fails closed 
     defer tls.ctx.freeCtx(cli_ctx_raw);
     const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(cli_ctx_raw));
     try harness.configureClientSslCtx(cli_ctx, false);
+
+    // 0. Identity selection uses requested host unless --sni is explicitly supplied.
+    try std.testing.expectEqualStrings("127.0.0.1", resolveVerifyName("127.0.0.1", "localhost", false));
+    try std.testing.expectEqualStrings("localhost", resolveVerifyName("127.0.0.1", "localhost", true));
+    try std.testing.expectEqualStrings("api.example.test", resolveVerifyName("api.example.test", "localhost", false));
 
     // 1. Matching DNS SAN ("localhost") succeeds.
     try runBioPairHandshake(srv_ctx, cli_ctx, "localhost", true);

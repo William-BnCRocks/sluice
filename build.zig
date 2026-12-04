@@ -550,7 +550,9 @@ pub fn build(b: *std.Build) void {
     });
     const run_boundary_audit = b.addRunArtifact(boundary_audit_exe);
     run_boundary_audit.setCwd(b.path("."));
-    audit_step.dependOn(&run_boundary_audit.step);
+    const audit_boundaries_step = b.step("audit-boundaries", "Check TLS and socket boundary invariants across packages/ and cmd/");
+    audit_boundaries_step.dependOn(&run_boundary_audit.step);
+    audit_step.dependOn(audit_boundaries_step);
     audit_step.dependOn(test_step);
     const windows = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows });
     const win_options = b.addOptions();
