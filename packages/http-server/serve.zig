@@ -1292,10 +1292,9 @@ pub fn serveTlsListener(
         scratch_buf[0..@min(scratch_buf.len, cfg.serve.scratch_buf_bytes)];
     if (scratch_slice.len < 256) return error.InvalidConfig;
 
-    const ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
-    defer c.SSL_CTX_free(ssl_ctx);
-    _ = c.SSL_CTX_set_min_proto_version(ssl_ctx, c.TLS1_3_VERSION);
-    _ = c.SSL_CTX_set_options(ssl_ctx, c.SSL_OP_NO_COMPRESSION);
+    const ssl_ctx_raw = tls.ctx.createServerCtx(.{}) catch return error.SslCtxInitFailed;
+    defer tls.ctx.freeCtx(ssl_ctx_raw);
+    const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
 
     var ephemeral_leaf: ?pki.x509.KeyCertPair = null;
     defer if (ephemeral_leaf) |*leaf| leaf.deinit();
@@ -3015,5 +3014,79 @@ test "serveHttpPumpListener and serveTlsPumpListener bound drain past drain_grac
         const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start_ns, std.time.ns_per_ms);
         try std.testing.expectEqual(@as(?anyerror, error.AcceptFailed), serve_err);
         try std.testing.expect(elapsed_ms >= 40 and elapsed_ms < 2_000);
+    }
+}
+
+test "serveTlsListener prefers hybrid X25519MLKEM768 over classical-first client and rejects unpinned P-384" {
+    if (comptime !build_options.enable_tls or builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    const App = http_server.Server(.{
+        .routes = &.{
+            .{ .method = .GET, .path = "/pq", .handler = struct {
+                fn handle(_: *const http_server.RequestContext) http_server.Response {
+                    return .{ .status = 200, .body = .{ .slice = "pq-ok" } };
+                }
+            }.handle },
+        },
+    });
+    var app = App{};
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+
+    const srv = try std.Thread.spawn(.{}, struct {
+        fn run(l: *core_io.os_driver.TcpListener, a: *App, server_io: std.Io) void {
+            serveTlsListener(server_io, App, a, null, l, .{
+                .serve = .{
+                    .max_requests = 2,
+                    .handle_signals = false,
+                },
+            }) catch {};
+        }
+    }.run, .{ &listener, &app, io });
+    defer srv.join();
+
+    // 1. Unpinned P-384-only client is rejected by serveTlsListener.
+    {
+        const cli_raw = try tls.ctx.createClientCtx(.{
+            .groups = "P-384",
+            .verify_peer = false,
+            .insecure_skip_verify = true,
+        });
+        defer tls.ctx.freeCtx(cli_raw);
+        const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(cli_raw));
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli.close(io);
+        cli.setTimeouts(2_000, 2_000);
+        const ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(ssl);
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_set_fd(ssl, @intCast(cli.handle())));
+        try std.testing.expect(c.SSL_connect(ssl) != 1);
+    }
+
+    // 2. Classical-first client (X25519:X25519MLKEM768) negotiates hybrid X25519MLKEM768 (0x11EC) via server preference.
+    {
+        const cli_raw = try tls.ctx.createClientCtx(.{
+            .groups = "X25519:X25519MLKEM768",
+            .verify_peer = false,
+            .insecure_skip_verify = true,
+        });
+        defer tls.ctx.freeCtx(cli_raw);
+        const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(cli_raw));
+        var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+        defer cli.close(io);
+        cli.setTimeouts(2_000, 2_000);
+        const ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(ssl);
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_set_fd(ssl, @intCast(cli.handle())));
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_connect(ssl));
+        try std.testing.expectEqual(tls.ctx.hybrid_x25519_mlkem768_id, tls.ctx.negotiatedGroupId(ssl));
+        const req = "GET /pq HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        try std.testing.expect(c.SSL_write(ssl, req.ptr, @intCast(req.len)) > 0);
+        var buf: [256]u8 = undefined;
+        const n = c.SSL_read(ssl, &buf, @intCast(buf.len));
+        try std.testing.expect(n > 0);
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "pq-ok") != null);
+        _ = c.SSL_shutdown(ssl);
     }
 }
