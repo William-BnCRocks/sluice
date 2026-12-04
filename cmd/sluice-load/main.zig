@@ -7,6 +7,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const core_io = @import("core_io");
+const tls = @import("tls");
 const pki = @import("pki");
 const http_wire = @import("http_wire");
 const telemetry = @import("telemetry");
@@ -60,13 +61,6 @@ fn parseIpv4(raw: []const u8) ![4]u8 {
     }
     if (idx != 4) return error.InvalidIpv4;
     return out;
-}
-
-fn copyCstr(src: []const u8, dst: []u8) [*:0]const u8 {
-    const n = @min(src.len, dst.len - 1);
-    @memcpy(dst[0..n], src[0..n]);
-    dst[n] = 0;
-    return @ptrCast(dst.ptr);
 }
 
 fn parseH1Status(raw: []const u8) u16 {
@@ -200,11 +194,40 @@ fn runOneH2(ssl: *c.SSL, sni: []const u8, path: []const u8) u16 {
     return runOneH2OnSession(sess, ssl, &st, sni, path);
 }
 
+fn resolveVerifyName(host: []const u8, sni: []const u8, sni_explicit: bool) []const u8 {
+    if (sni_explicit) return sni;
+    return host;
+}
+
+fn buildLoadTlsCtx(
+    io: std.Io,
+    cacert: ?[]const u8,
+    cert: ?[]const u8,
+    key: ?[]const u8,
+    insecure: bool,
+    for_quic: bool,
+) !*anyopaque {
+    const verify_peer = (cacert != null or !insecure);
+    const ssl_ctx_raw = try tls.ctx.createClientCtx(.{
+        .verify_peer = verify_peer,
+        .use_default_verify_paths = verify_peer and cacert == null,
+        .insecure_skip_verify = !verify_peer,
+    });
+    errdefer tls.ctx.freeCtx(ssl_ctx_raw);
+    if (for_quic and comptime build_options.enable_c_cores) {
+        const ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
+        if (c.ngtcp2_crypto_boringssl_configure_client_context(ctx) != 0) return error.SslCtxInitFailed;
+    }
+    try pki.x509.loadPemFilesIntoSslCtx(io, ssl_ctx_raw, cacert, cert, key);
+    return ssl_ctx_raw;
+}
+
 const WorkerCtx = struct {
     io: std.Io,
     ip: [4]u8,
     port: u16,
-    sni: []const u8,
+    verify_name: []const u8,
+    verify_peer: bool,
     path: []const u8,
     proto: Proto,
     keep_alive: bool,
@@ -218,7 +241,13 @@ fn workerH3(ctx: WorkerCtx) void {
         if (idx >= ctx.total_requests) break;
 
         const t0 = std.Io.Clock.awake.now(ctx.io);
-        const res = http_wire.quic_h3.h3GetOverUdp(ctx.io, ctx.port, ctx.path) catch {
+        const res = http_wire.quic_h3.h3GetWithOptions(ctx.io, ctx.port, ctx.path, .{
+            .server_ip = ctx.ip,
+            .server_name = ctx.verify_name,
+            .verify_peer = ctx.verify_peer,
+            .insecure_skip_verify = !ctx.verify_peer,
+            .ssl_ctx = ctx.ssl_ctx,
+        }) catch {
             _ = g_errors.fetchAdd(1, .monotonic);
             continue;
         };
@@ -230,14 +259,11 @@ fn workerH3(ctx: WorkerCtx) void {
 }
 
 fn workerKeepAlive(ctx: WorkerCtx) void {
-    var sni_buf: [256]u8 = @splat(0);
-    const sni_c = copyCstr(ctx.sni, &sni_buf);
-
     var req_buf: [1024]u8 = undefined;
     const h1_req = std.fmt.bufPrint(
         &req_buf,
         "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: keep-alive\r\n\r\n",
-        .{ ctx.path, ctx.sni },
+        .{ ctx.path, ctx.verify_name },
     ) catch return;
 
     var resp_buf: [4096]u8 = undefined;
@@ -252,7 +278,12 @@ fn workerKeepAlive(ctx: WorkerCtx) void {
 
     const ssl = c.SSL_new(ctx.ssl_ctx) orelse return;
     defer c.SSL_free(ssl);
-    _ = c.SSL_set_tlsext_host_name(ssl, sni_c);
+    tls.ctx.bindPeerIdentity(ssl, ctx.verify_name, ctx.verify_peer) catch {
+        while (g_next_req.fetchAdd(1, .acq_rel) < ctx.total_requests) {
+            _ = g_errors.fetchAdd(1, .monotonic);
+        }
+        return;
+    };
     if (ctx.proto == .h2) {
         const alpn = "\x02h2";
         _ = c.SSL_set_alpn_protos(ssl, alpn.ptr, alpn.len);
@@ -287,7 +318,7 @@ fn workerKeepAlive(ctx: WorkerCtx) void {
             if (idx >= ctx.total_requests) break;
 
             const t0 = std.Io.Clock.awake.now(ctx.io);
-            const status = runOneH2OnSession(sess, ssl, &st, ctx.sni, ctx.path);
+            const status = runOneH2OnSession(sess, ssl, &st, ctx.verify_name, ctx.path);
             const t1 = std.Io.Clock.awake.now(ctx.io);
             const dur_ns: u64 = @intCast(@max(1, t0.durationTo(t1).nanoseconds));
             recordSample(status, dur_ns);
@@ -319,14 +350,11 @@ fn workerMain(ctx: WorkerCtx) void {
         return;
     }
 
-    var sni_buf: [256]u8 = @splat(0);
-    const sni_c = copyCstr(ctx.sni, &sni_buf);
-
     var req_buf: [1024]u8 = undefined;
     const h1_req = std.fmt.bufPrint(
         &req_buf,
         "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n",
-        .{ ctx.path, ctx.sni },
+        .{ ctx.path, ctx.verify_name },
     ) catch return;
 
     var resp_buf: [4096]u8 = undefined;
@@ -348,7 +376,10 @@ fn workerMain(ctx: WorkerCtx) void {
         };
         defer c.SSL_free(ssl);
 
-        _ = c.SSL_set_tlsext_host_name(ssl, sni_c);
+        tls.ctx.bindPeerIdentity(ssl, ctx.verify_name, ctx.verify_peer) catch {
+            _ = g_errors.fetchAdd(1, .monotonic);
+            continue;
+        };
         if (ctx.proto == .h2) {
             const alpn = "\x02h2";
             _ = c.SSL_set_alpn_protos(ssl, alpn.ptr, alpn.len);
@@ -364,7 +395,7 @@ fn workerMain(ctx: WorkerCtx) void {
 
         var status: u16 = 0;
         if (ctx.proto == .h2) {
-            status = runOneH2(ssl, ctx.sni, ctx.path);
+            status = runOneH2(ssl, ctx.verify_name, ctx.path);
         } else {
             if (c.SSL_write(ssl, h1_req.ptr, @intCast(h1_req.len)) > 0) {
                 const n = c.SSL_read(ssl, &resp_buf, resp_buf.len);
@@ -385,6 +416,7 @@ pub fn main(init: std.process.Init) !void {
     var port: u16 = 8443;
     var path: []const u8 = "/healthz";
     var sni: []const u8 = "localhost";
+    var sni_explicit = false;
     var proto: Proto = .h1;
     var keep_alive = false;
     var concurrency: u32 = 4;
@@ -409,7 +441,10 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--path")) {
             if (args.next()) |v| path = v;
         } else if (std.mem.eql(u8, arg, "--sni")) {
-            if (args.next()) |v| sni = v;
+            if (args.next()) |v| {
+                sni = v;
+                sni_explicit = true;
+            }
         } else if (std.mem.eql(u8, arg, "--proto")) {
             if (args.next()) |v| {
                 if (std.mem.eql(u8, v, "h2")) {
@@ -457,15 +492,11 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const ip = try parseIpv4(host);
-    const ssl_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
-    defer c.SSL_CTX_free(ssl_ctx);
-
-    if (cacert != null or !insecure) {
-        c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_PEER, null);
-    } else {
-        c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_NONE, null);
-    }
-    try pki.x509.loadPemFilesIntoSslCtx(io, @ptrCast(ssl_ctx), cacert, cert, key);
+    const verify_peer = (cacert != null or !insecure);
+    const verify_name = resolveVerifyName(host, sni, sni_explicit);
+    const ssl_ctx_raw = try buildLoadTlsCtx(io, cacert, cert, key, insecure, proto == .h3);
+    defer tls.ctx.freeCtx(ssl_ctx_raw);
+    const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
 
     const start_ts = std.Io.Clock.awake.now(io);
 
@@ -474,7 +505,8 @@ pub fn main(init: std.process.Init) !void {
         .io = io,
         .ip = ip,
         .port = port,
-        .sni = sni,
+        .verify_name = verify_name,
+        .verify_peer = verify_peer,
         .path = path,
         .proto = proto,
         .keep_alive = keep_alive,
@@ -524,4 +556,106 @@ pub fn main(init: std.process.Init) !void {
             p99_us,
         },
     );
+}
+
+test "sluice-load resolveVerifyName uses requested host unless --sni is explicitly supplied" {
+    try std.testing.expectEqualStrings("127.0.0.1", resolveVerifyName("127.0.0.1", "localhost", false));
+    try std.testing.expectEqualStrings("api.internal", resolveVerifyName("127.0.0.1", "api.internal", true));
+}
+
+test "sluice-load buildLoadTlsCtx enforces peer identity verification and pins hybrid PQ groups" {
+    if (comptime !build_options.enable_c_cores) return;
+    const io = std.testing.io;
+
+    var root_ca = try pki.x509.generateCa("Sluice Load Test Root", null, 1, 86400);
+    defer root_ca.deinit();
+    var dns_leaf = try pki.x509.issueLeaf(&root_ca, "api.sluice.test", "DNS:api.sluice.test", .server_auth, 10, 3600);
+    defer dns_leaf.deinit();
+    var ip_leaf = try pki.x509.issueLeaf(&root_ca, "127.0.0.1", "IP:127.0.0.1", .server_auth, 11, 3600);
+    defer ip_leaf.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pem_buf: [8192]u8 = undefined;
+    const root_pem = try pki.x509.exportCertPem(root_ca.cert, &pem_buf);
+    var ca_file = try tmp.dir.createFile(io, "root.pem", .{});
+    try ca_file.writeStreamingAll(io, root_pem);
+    ca_file.close(io);
+    const ca_path = try tmp.dir.realPathFileAlloc(io, "root.pem", std.testing.allocator);
+    defer std.testing.allocator.free(ca_path);
+
+    const cli_raw = try buildLoadTlsCtx(io, ca_path, null, null, false, false);
+    defer tls.ctx.freeCtx(cli_raw);
+    const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(cli_raw));
+
+    const runPair = struct {
+        fn check(srv_leaf: *pki.x509.KeyCertPair, client_ctx: *c.SSL_CTX, verify_name: []const u8) !void {
+            const srv_raw = try tls.ctx.createServerCtx(.{});
+            defer tls.ctx.freeCtx(srv_raw);
+            const srv_ctx: *c.SSL_CTX = @ptrCast(@alignCast(srv_raw));
+            try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(srv_ctx, @ptrCast(srv_leaf.cert)));
+            try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_PrivateKey(srv_ctx, @ptrCast(srv_leaf.pkey)));
+
+            const srv_ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
+            defer c.SSL_free(srv_ssl);
+            const cli_ssl = c.SSL_new(client_ctx) orelse return error.SslInitFailed;
+            defer c.SSL_free(cli_ssl);
+            try tls.ctx.bindPeerIdentity(cli_ssl, verify_name, true);
+
+            var srv_int: ?*c.BIO = null;
+            var srv_net: ?*c.BIO = null;
+            var cli_int: ?*c.BIO = null;
+            var cli_net: ?*c.BIO = null;
+            if (c.BIO_new_bio_pair(&srv_int, 16384, &srv_net, 16384) != 1) return error.BioPairFailed;
+            defer _ = c.BIO_free(srv_net);
+            if (c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384) != 1) return error.BioPairFailed;
+            defer _ = c.BIO_free(cli_net);
+            c.SSL_set_bio(srv_ssl, srv_int, srv_int);
+            c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+            c.SSL_set_accept_state(srv_ssl);
+            c.SSL_set_connect_state(cli_ssl);
+
+            var srv_done = false;
+            var cli_done = false;
+            var buf: [4096]u8 = undefined;
+            for (0..64) |_| {
+                if (!cli_done) {
+                    const rc = c.SSL_do_handshake(cli_ssl);
+                    if (rc == 1) {
+                        cli_done = true;
+                    } else {
+                        const err = c.SSL_get_error(cli_ssl, rc);
+                        if (err != c.SSL_ERROR_WANT_READ and err != c.SSL_ERROR_WANT_WRITE) return error.TlsHandshakeFailed;
+                    }
+                }
+                while (true) {
+                    const n = c.BIO_read(cli_net, &buf, buf.len);
+                    if (n <= 0) break;
+                    _ = c.BIO_write(srv_net, &buf, n);
+                }
+                if (!srv_done) {
+                    const rc = c.SSL_do_handshake(srv_ssl);
+                    if (rc == 1) {
+                        srv_done = true;
+                    } else {
+                        const err = c.SSL_get_error(srv_ssl, rc);
+                        if (err != c.SSL_ERROR_WANT_READ and err != c.SSL_ERROR_WANT_WRITE) return error.TlsHandshakeFailed;
+                    }
+                }
+                while (true) {
+                    const n = c.BIO_read(srv_net, &buf, buf.len);
+                    if (n <= 0) break;
+                    _ = c.BIO_write(cli_net, &buf, n);
+                }
+                if (srv_done and cli_done) break;
+            }
+            if (!srv_done or !cli_done) return error.TlsHandshakeFailed;
+            try std.testing.expectEqual(tls.ctx.hybrid_x25519_mlkem768_id, tls.ctx.negotiatedGroupId(cli_ssl));
+        }
+    }.check;
+
+    try runPair(&dns_leaf, cli_ctx, "api.sluice.test");
+    try std.testing.expectError(error.TlsHandshakeFailed, runPair(&dns_leaf, cli_ctx, "wrong.sluice.test"));
+    try runPair(&ip_leaf, cli_ctx, "127.0.0.1");
+    try std.testing.expectError(error.TlsHandshakeFailed, runPair(&ip_leaf, cli_ctx, "127.0.0.2"));
 }

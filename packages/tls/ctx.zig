@@ -93,29 +93,60 @@ fn trustStoreHasObjects(ctx: *c.SSL_CTX) bool {
     return c.sk_X509_OBJECT_num(objs) > 0;
 }
 
+fn loadWindowsSystemTrustStore(ctx: *c.SSL_CTX) !void {
+    if (comptime !build_options.enable_tls or builtin.os.tag != .windows) return error.TrustStoreLoadFailed;
+    const w = std.os.windows;
+    const crypt32 = w.crypt32;
+    const store = c.SSL_CTX_get_cert_store(ctx) orelse return error.TrustStoreLoadFailed;
+    const root_name = [4:0]u16{ 'R', 'O', 'O', 'T' };
+    const sys_store = crypt32.CertOpenSystemStoreW(.NULL, &root_name) orelse return error.TrustStoreLoadFailed;
+    defer std.debug.assert(crypt32.CertCloseStore(sys_store, .{ .CHECK = std.debug.runtime_safety }).toBool());
+
+    var next = crypt32.CertEnumCertificatesInStore(sys_store, null);
+    while (next) |cert_ctx| : (next = crypt32.CertEnumCertificatesInStore(sys_store, cert_ctx)) {
+        errdefer std.debug.assert(crypt32.CertFreeCertificateContext(cert_ctx).toBool());
+        if (cert_ctx.cbCertEncoded == 0 or cert_ctx.cbCertEncoded > std.math.maxInt(c_long)) continue;
+        var der_ptr: [*c]const u8 = cert_ctx.pbCertEncoded;
+        const x509 = c.d2i_X509(null, &der_ptr, @intCast(cert_ctx.cbCertEncoded)) orelse {
+            c.ERR_clear_error();
+            continue;
+        };
+        defer c.X509_free(x509);
+        _ = c.X509_STORE_add_cert(store, x509);
+        c.ERR_clear_error();
+    }
+    switch (w.GetLastError()) {
+        .CRYPT_E_NOT_FOUND, .NO_MORE_FILES => {},
+        else => return error.TrustStoreLoadFailed,
+    }
+    if (trustStoreHasObjects(ctx)) return;
+    return error.TrustStoreLoadFailed;
+}
+
 fn loadSystemTrustStore(ctx: *c.SSL_CTX) !void {
     if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
     if (c.SSL_CTX_set_default_verify_paths(ctx) != 1) {
         return error.TrustStoreLoadFailed;
     }
     if (trustStoreHasObjects(ctx)) return;
+    if (comptime builtin.os.tag == .windows) {
+        return loadWindowsSystemTrustStore(ctx);
+    }
     // AWS-LC's X509_STORE_set_default_paths ignores missing default CA files/dirs
     // and still returns 1. Probe standard OS root bundles on POSIX hosts and fail
     // closed with TrustStoreLoadFailed when no root objects were loaded.
-    if (comptime builtin.os.tag != .windows) {
-        const fallback_bundles = [_][:0]const u8{
-            "/etc/ssl/certs/ca-certificates.crt",
-            "/etc/pki/tls/certs/ca-bundle.crt",
-            "/etc/ssl/ca-bundle.pem",
-            "/etc/ssl/cert.pem",
-            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-        };
-        for (fallback_bundles) |bundle| {
-            if (c.SSL_CTX_load_verify_locations(ctx, bundle.ptr, null) == 1 and trustStoreHasObjects(ctx)) {
-                return;
-            }
-            c.ERR_clear_error();
+    const fallback_bundles = [_][:0]const u8{
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    };
+    for (fallback_bundles) |bundle| {
+        if (c.SSL_CTX_load_verify_locations(ctx, bundle.ptr, null) == 1 and trustStoreHasObjects(ctx)) {
+            return;
         }
+        c.ERR_clear_error();
     }
     return error.TrustStoreLoadFailed;
 }
@@ -269,6 +300,13 @@ test "tls.ctx createClientCtx validates all four verify_peer/insecure_skip_verif
     const secure_ctx: *c.SSL_CTX = @ptrCast(@alignCast(secure_raw));
     try std.testing.expectEqual(@as(c_int, c.SSL_VERIFY_PEER), c.SSL_CTX_get_verify_mode(secure_ctx));
     try std.testing.expect(!trustStoreHasObjects(secure_ctx));
+
+    // Default (true, false, use_default_verify_paths = true) loads OS trust store roots.
+    const default_raw = try createClientCtx(.{});
+    defer freeCtx(default_raw);
+    const default_ctx: *c.SSL_CTX = @ptrCast(@alignCast(default_raw));
+    try std.testing.expectEqual(@as(c_int, c.SSL_VERIFY_PEER), c.SSL_CTX_get_verify_mode(default_ctx));
+    try std.testing.expect(trustStoreHasObjects(default_ctx));
 }
 
 test "tls.ctx bindPeerIdentity rejects embedded NUL bytes for DNS and IP inputs" {

@@ -365,21 +365,23 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(client_exe);
 
-    // Runnable multi-threaded TLS 1.3 HTTP/1.1 & HTTP/2 load generator (Milestone 23).
+    // Runnable multi-threaded TLS 1.3 HTTP/1.1, HTTP/2 & HTTP/3 load generator (Milestone 23).
+    const load_cli_mod = b.createModule(.{
+        .root_source_file = b.path("cmd/sluice-load/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
+            .{ .name = "tls", .module = tls_mod },
+            .{ .name = "pki", .module = pki_mod },
+            .{ .name = "http_wire", .module = http_wire_mod },
+            .{ .name = "telemetry", .module = telemetry_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
     const load_exe = b.addExecutable(.{
         .name = "sluice-load",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("cmd/sluice-load/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "core_io", .module = core_io_mod },
-                .{ .name = "pki", .module = pki_mod },
-                .{ .name = "http_wire", .module = http_wire_mod },
-                .{ .name = "telemetry", .module = telemetry_mod },
-                .{ .name = "build_options", .module = build_options_mod },
-            },
-        }),
+        .root_module = load_cli_mod,
     });
     b.installArtifact(load_exe);
 
@@ -523,6 +525,7 @@ pub fn build(b: *std.Build) void {
         sluice_mod,
         server_test_mod,
         client_cli_mod,
+        load_cli_mod,
         ip_identity,
     };
     for (modules) |mod| {
@@ -540,6 +543,12 @@ pub fn build(b: *std.Build) void {
         .check = true,
     });
     audit_step.dependOn(&fmt_check.step);
+    const boundary_audit_mod = b.createModule(.{
+        .root_source_file = b.path("tools/audit_boundaries.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = boundary_audit_mod })).step);
     const boundary_audit_exe = b.addExecutable(.{
         .name = "audit-boundaries",
         .root_module = b.createModule(.{
