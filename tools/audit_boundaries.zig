@@ -12,6 +12,10 @@
 //! - raw OS socket references (`<os_ns>.socket` and `@field(<os_ns>, "socket")`
 //!   where `<os_ns>` is `posix`, `linux`, `system`, `ws2_32`, `c`, or an alias)
 //!   outside `packages/core-io/`.
+//! - per-file line-count caps (`default_max_lines = 650` for new files under
+//!   `packages/` and `cmd/`, with a burn-down ratchet table for legacy files
+//!   that can only shrink).
+//! Pass `--map` to print a live capability-to-file and fast-test-target map.
 
 const std = @import("std");
 
@@ -89,6 +93,92 @@ const rules = [_]Rule{
         },
     },
 };
+
+/// Default per-file line cap for new `.zig` files under `packages/` and `cmd/`.
+const default_max_lines: u32 = 650;
+
+/// Burn-down ratchet for existing files currently above `default_max_lines`.
+/// Caps may be lowered as monoliths are decomposed, never raised.
+const legacy_line_caps = [_]AllowEntry{
+    .{ .path = "packages/http-server/stream_pump.zig", .max_count = 3413 },
+    .{ .path = "packages/http-server/serve.zig", .max_count = 3278 },
+    .{ .path = "cmd/sluice-server/main.zig", .max_count = 3228 },
+    .{ .path = "packages/client/root.zig", .max_count = 3174 },
+    .{ .path = "packages/telemetry/otlp_export.zig", .max_count = 2146 },
+    .{ .path = "packages/http-server/tls_pump.zig", .max_count = 2098 },
+    .{ .path = "packages/http-wire/quic_h3.zig", .max_count = 1957 },
+    .{ .path = "packages/core-io/poller.zig", .max_count = 1808 },
+    .{ .path = "packages/http-server/stream_pump_test.zig", .max_count = 1765 },
+    .{ .path = "packages/pki/x509.zig", .max_count = 1653 },
+    .{ .path = "packages/acme/storage.zig", .max_count = 1360 },
+    .{ .path = "packages/acme/rfc8555.zig", .max_count = 1331 },
+    .{ .path = "packages/http-server/snapshot.zig", .max_count = 1300 },
+    .{ .path = "packages/core-io/tcp_pump.zig", .max_count = 1217 },
+    .{ .path = "packages/core-io/os_driver.zig", .max_count = 1184 },
+    .{ .path = "packages/http-server/tls_filter.zig", .max_count = 1124 },
+    .{ .path = "packages/telemetry/root.zig", .max_count = 1023 },
+    .{ .path = "packages/core-io/root.zig", .max_count = 959 },
+    .{ .path = "packages/tls/certificate_policy.zig", .max_count = 945 },
+    .{ .path = "packages/telemetry/otlp_resolve.zig", .max_count = 882 },
+    .{ .path = "packages/http-server/conn_pipeline.zig", .max_count = 858 },
+    .{ .path = "packages/http-wire/root.zig", .max_count = 850 },
+    .{ .path = "packages/http-wire/multipart.zig", .max_count = 769 },
+    .{ .path = "packages/http-middleware/root.zig", .max_count = 760 },
+    .{ .path = "cmd/sluice-load/main.zig", .max_count = 683 },
+};
+
+fn countLines(source: []const u8) u32 {
+    if (source.len == 0) return 0;
+    var lines: u32 = 0;
+    for (source) |ch| {
+        if (ch == '\n') lines += 1;
+    }
+    if (source[source.len - 1] != '\n') lines += 1;
+    return lines;
+}
+
+fn maxLinesForPath(rel_path: []const u8) u32 {
+    for (legacy_line_caps) |entry| {
+        if (std.mem.eql(u8, rel_path, entry.path)) return entry.max_count;
+    }
+    return default_max_lines;
+}
+
+fn checkLineCount(source: []const u8, rel_path: []const u8, violations: *u32, quiet: bool) void {
+    if (!std.mem.startsWith(u8, rel_path, "packages/") and !std.mem.startsWith(u8, rel_path, "cmd/")) return;
+    const lines = countLines(source);
+    const cap = maxLinesForPath(rel_path);
+    if (lines > cap) {
+        violations.* += 1;
+        if (!quiet) {
+            std.debug.print(
+                "audit_boundaries VIOLATION: {s}: {d} lines exceeds cap {d}; split into focused modules rather than growing monoliths\n",
+                .{ rel_path, lines, cap },
+            );
+        }
+    }
+}
+
+fn fastTestTargetFor(rel_path: []const u8) []const u8 {
+    if (std.mem.eql(u8, rel_path, "cmd/sluice-server/origin_queue.zig")) return "zig build test-origin-queue";
+    if (std.mem.startsWith(u8, rel_path, "cmd/sluice-server/")) return "zig build test-server";
+    if (std.mem.startsWith(u8, rel_path, "cmd/sluice-client/")) return "zig build test-client-cli";
+    if (std.mem.startsWith(u8, rel_path, "cmd/sluice-load/")) return "zig build test-load-cli";
+    if (std.mem.startsWith(u8, rel_path, "packages/core-io/")) return "zig build test-core-io";
+    if (std.mem.startsWith(u8, rel_path, "packages/tls/")) return "zig build test-tls";
+    if (std.mem.startsWith(u8, rel_path, "packages/pki/")) return "zig build test-pki";
+    if (std.mem.startsWith(u8, rel_path, "packages/http-wire/")) return "zig build test-http-wire";
+    if (std.mem.startsWith(u8, rel_path, "packages/http-middleware/")) return "zig build test-http-middleware";
+    if (std.mem.startsWith(u8, rel_path, "packages/http-server/")) return "zig build test-http-server";
+    if (std.mem.startsWith(u8, rel_path, "packages/acme/")) return "zig build test-acme";
+    if (std.mem.startsWith(u8, rel_path, "packages/client/")) return "zig build test-client";
+    if (std.mem.startsWith(u8, rel_path, "packages/telemetry/")) return "zig build test-telemetry";
+    if (std.mem.startsWith(u8, rel_path, "packages/realtime/")) return "zig build test-realtime";
+    if (std.mem.startsWith(u8, rel_path, "packages/webrtc/")) return "zig build test-webrtc";
+    if (std.mem.startsWith(u8, rel_path, "packages/cluster/")) return "zig build test-cluster";
+    if (std.mem.startsWith(u8, rel_path, "packages/sluice/")) return "zig build test-sluice";
+    return "zig build test";
+}
 
 fn maxAllowed(rel_path: []const u8, allowlist: []const AllowEntry) u32 {
     for (allowlist) |entry| {
@@ -589,6 +679,7 @@ fn scanSource(
             violations.* += (count - cap);
         }
     }
+    checkLineCount(source, rel_path, violations, quiet);
 }
 
 fn scanFile(io: std.Io, allocator: std.mem.Allocator, rel_path: []const u8, violations: *u32) !void {
@@ -621,9 +712,66 @@ fn scanDir(io: std.Io, allocator: std.mem.Allocator, root_rel: []const u8, viola
     }
 }
 
+fn printDirMap(io: std.Io, allocator: std.mem.Allocator, root_rel: []const u8) !void {
+    var dir = std.Io.Dir.cwd().openDir(io, root_rel, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(io);
+
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+
+    var paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (paths.items) |p| allocator.free(p);
+        paths.deinit(allocator);
+    }
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const full_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root_rel, entry.path });
+        for (full_rel) |*ch| {
+            if (ch.* == '\\') ch.* = '/';
+        }
+        try paths.append(allocator, full_rel);
+    }
+    std.mem.sort([]u8, paths.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+
+    for (paths.items) |rel| {
+        const source = try std.Io.Dir.cwd().readFileAlloc(io, rel, allocator, .limited(4 * 1024 * 1024));
+        defer allocator.free(source);
+        const lines = countLines(source);
+        const cap = maxLinesForPath(rel);
+        const target = fastTestTargetFor(rel);
+        std.debug.print("{s}\t{d}/{d}\t{s}\n", .{ rel, lines, cap, target });
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const allocator = init.gpa;
+
+    var print_map = false;
+    var arg_buf: [2048]u8 = undefined;
+    var arg_fba = std.heap.FixedBufferAllocator.init(&arg_buf);
+    var args = try init.minimal.args.iterateAllocator(arg_fba.allocator());
+    _ = args.next();
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--map")) print_map = true;
+    }
+
+    if (print_map) {
+        std.debug.print("path\tlines/cap\tfast_test\n", .{});
+        try printDirMap(io, allocator, "packages");
+        try printDirMap(io, allocator, "cmd");
+        return;
+    }
+
     var violations: u32 = 0;
 
     try scanDir(io, allocator, "packages", &violations);
@@ -732,4 +880,42 @@ test "audit_boundaries flags socket function aliases, @field bypasses, and cast-
         );
         try std.testing.expectEqual(@as(u32, 4), v);
     }
+}
+
+test "audit_boundaries enforces per-file line-count ratchet for new and legacy files" {
+    const gpa = std.testing.allocator;
+
+    // Build 650-line and 651-line sentinel-terminated synthetic files.
+    var exact_buf: std.ArrayList(u8) = .empty;
+    defer exact_buf.deinit(gpa);
+    for (0..default_max_lines) |_| {
+        try exact_buf.appendSlice(gpa, "// line\n");
+    }
+    const exact_src = try exact_buf.toOwnedSliceSentinel(gpa, 0);
+    defer gpa.free(exact_src);
+
+    var over_buf: std.ArrayList(u8) = .empty;
+    defer over_buf.deinit(gpa);
+    try over_buf.appendSlice(gpa, exact_src);
+    try over_buf.appendSlice(gpa, "// line\n");
+    const over_src = try over_buf.toOwnedSliceSentinel(gpa, 0);
+    defer gpa.free(over_src);
+
+    var v_exact: u32 = 0;
+    try scanSource(exact_src, "packages/core-io/new_capsule.zig", gpa, &v_exact, true);
+    try std.testing.expectEqual(@as(u32, 0), v_exact);
+
+    var v_over: u32 = 0;
+    try scanSource(over_src, "packages/core-io/new_capsule.zig", gpa, &v_over, true);
+    try std.testing.expectEqual(@as(u32, 1), v_over);
+
+    // Examples are exempt from the package/cmd line cap.
+    var v_example: u32 = 0;
+    try scanSource(over_src, "examples/demo.zig", gpa, &v_example, true);
+    try std.testing.expectEqual(@as(u32, 0), v_example);
+
+    // Legacy file at <= its burn-down cap passes.
+    var v_legacy: u32 = 0;
+    try scanSource(over_src, "cmd/sluice-server/main.zig", gpa, &v_legacy, true);
+    try std.testing.expectEqual(@as(u32, 0), v_legacy);
 }
