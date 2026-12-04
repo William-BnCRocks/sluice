@@ -247,7 +247,8 @@ fn parseAuthorityPort(port_str: []const u8) error{InvalidHost}!u16 {
 /// Validates an HTTP `Host` / `:authority` value per RFC 9110 §7.2 (no userinfo, no path/query,
 /// valid bracketed IPv6 or DNS/IPv4 host, optional non-zero `u16` port).
 pub fn parseAuthority(raw: []const u8) error{InvalidHost}!ParsedAuthority {
-    if (raw.len == 0 or raw.len > 255) return error.InvalidHost;
+    // Max DNS hostname (253) + optional trailing '.' (1) + ':' + 5-digit port (6) = 260 bytes.
+    if (raw.len == 0 or raw.len > 260) return error.InvalidHost;
     for (raw) |ch| {
         if (ch <= 0x20 or ch >= 0x7F) return error.InvalidHost;
         switch (ch) {
@@ -286,7 +287,7 @@ pub fn parseAuthority(raw: []const u8) error{InvalidHost}!ParsedAuthority {
         host_part[0 .. host_part.len - 1]
     else
         host_part;
-    if (canonical.len == 0 or canonical[0] == '.' or canonical[canonical.len - 1] == '.') {
+    if (canonical.len == 0 or canonical.len > 253 or canonical[0] == '.' or canonical[canonical.len - 1] == '.') {
         return error.InvalidHost;
     }
 
@@ -808,4 +809,22 @@ test "parseAuthority and parseHttp1Head validate canonical authority and reject 
         error.AmbiguousAuthority,
         parseHttp1Head("GET http://a.example.com:8080/v1 HTTP/1.1\r\nHost: a.example.com\r\n\r\n"),
     );
+
+    // A 253-byte hostname with optional trailing dot and :443 port (258 bytes total) must be accepted.
+    var max_host_buf: [253]u8 = undefined;
+    @memset(max_host_buf[0..63], 'a');
+    max_host_buf[63] = '.';
+    @memset(max_host_buf[64..127], 'b');
+    max_host_buf[127] = '.';
+    @memset(max_host_buf[128..191], 'c');
+    max_host_buf[191] = '.';
+    @memset(max_host_buf[192..253], 'd');
+    var max_auth_buf: [258]u8 = undefined;
+    const max_auth_raw = try std.fmt.bufPrint(&max_auth_buf, "{s}.:443", .{&max_host_buf});
+    const max_auth = try parseAuthority(max_auth_raw);
+    try std.testing.expectEqualStrings(&max_host_buf, max_auth.host);
+    try std.testing.expectEqual(@as(?u16, 443), max_auth.port);
+    var over_auth_buf: [258]u8 = undefined;
+    const over_auth_raw = try std.fmt.bufPrint(&over_auth_buf, "{s}e:443", .{&max_host_buf});
+    try std.testing.expectError(error.InvalidHost, parseAuthority(over_auth_raw));
 }

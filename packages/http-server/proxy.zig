@@ -275,27 +275,21 @@ pub fn formatUpstreamRequestWithPersistence(
     const method = rl_parts.next() orelse return error.InvalidRequest;
     _ = rl_parts.next() orelse return error.InvalidRequest;
 
-    var abs_target_buf: [1024]u8 = undefined;
     const origin_target = parsed_head.originPath();
-    const raw_target = if (origin_target.len > 0 and origin_target[0] == '?')
-        try std.fmt.bufPrint(&abs_target_buf, "/{s}", .{origin_target})
+    const clean_target = if (origin_target.len > 0 and origin_target[0] == '?')
+        "/"
+    else if (std.mem.indexOfScalar(u8, origin_target, '?')) |q|
+        origin_target[0..q]
     else
         origin_target;
 
-    const clean_target = if (std.mem.indexOfScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
-    var target_buf: [1024]u8 = undefined;
-    var target = raw_target;
+    var target = origin_target;
     const prefix = route.path_prefix.slice();
     if (route.strip_prefix and prefix.len > 1 and snapshot.matchesPathPrefix(clean_target, prefix)) {
-        const rest = raw_target[prefix.len..];
-        if (rest.len == 0) {
-            target = "/";
-        } else if (rest[0] == '?') {
-            target = try std.fmt.bufPrint(&target_buf, "/{s}", .{rest});
-        } else {
-            target = rest;
-        }
+        const rest = origin_target[prefix.len..];
+        target = if (rest.len == 0) "/" else rest;
     }
+    const target_leading_slash: []const u8 = if (target.len > 0 and target[0] == '?') "/" else "";
 
     // Use the single validated authority from parseHttp1Head so routing and forwarding never diverge.
     const orig_host = parsed_head.authority;
@@ -313,14 +307,16 @@ pub fn formatUpstreamRequestWithPersistence(
     const effective_orig_host = orig_host orelse route.upstream_host.slice();
     var pos: usize = 0;
     const line0 = if (route.preserve_host and orig_host != null)
-        try std.fmt.bufPrint(out[pos..], "{s} {s} HTTP/1.1\r\nHost: {s}\r\n", .{
+        try std.fmt.bufPrint(out[pos..], "{s} {s}{s} HTTP/1.1\r\nHost: {s}\r\n", .{
             method,
+            target_leading_slash,
             target,
             effective_orig_host,
         })
     else
-        try std.fmt.bufPrint(out[pos..], "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\n", .{
+        try std.fmt.bufPrint(out[pos..], "{s} {s}{s} HTTP/1.1\r\nHost: {s}:{d}\r\n", .{
             method,
+            target_leading_slash,
             target,
             route.upstream_host.slice(),
             route.upstream_port,
@@ -548,4 +544,17 @@ test "ProxyConfig and formatUpstreamRequest enforce one validated canonical auth
     const wire = try formatUpstreamRequest(matching_abs, route, "198.51.100.9", &out);
     try std.testing.expect(std.mem.startsWith(u8, wire, "GET /v1/items?k=1 HTTP/1.1\r\nHost: api.example.com:80\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, wire, "X-Forwarded-Host: api.example.com:80\r\n") != null);
+
+    // Query-only absolute-form target > 1024 bytes forwards with leading '/' directly into out without artificial 1024B cap.
+    var long_val: [1100]u8 = @splat('a');
+    var long_target_buf: [1200]u8 = undefined;
+    const long_target = try std.fmt.bufPrint(&long_target_buf, "http://admin.example.com?x={s}", .{&long_val});
+    var long_req_buf: [1400]u8 = undefined;
+    const long_abs = try std.fmt.bufPrint(&long_req_buf, "GET {s} HTTP/1.1\r\nHost: admin.example.com\r\n\r\n", .{long_target});
+    const admin_route = cfg.matchRoute("admin.example.com", long_target).?;
+    var big_out: [4096]u8 = undefined;
+    const long_wire = try formatUpstreamRequest(long_abs, admin_route, "198.51.100.9", &big_out);
+    var expected_prefix_buf: [1200]u8 = undefined;
+    const expected_prefix = try std.fmt.bufPrint(&expected_prefix_buf, "GET /?x={s} HTTP/1.1\r\nHost: admin.example.com\r\n", .{&long_val});
+    try std.testing.expect(std.mem.startsWith(u8, long_wire, expected_prefix));
 }
