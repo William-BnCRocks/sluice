@@ -131,11 +131,13 @@ pub const ServeConfig = struct {
     /// Per-write idle timeout in milliseconds (`0` disables the per-write timeout on
     /// `serveHttp1*` / `serveTls*`).
     write_timeout_ms: u32 = 15_000,
-    /// Overall wall-clock deadline in milliseconds for reading an entire HTTP/1.1
-    /// request head and body (including TLS handshake). On `serveHttp1*` / `serveTls*`,
-    /// `0` (default) disables the overall deadline and enforces only per-read `read_timeout_ms`.
+    /// Overall wall-clock deadline in milliseconds for reading a request head and body.
+    /// On single-connection listeners (`serveHttp1*` / `serveTls*`), `0` (default) disables
+    /// the overall deadline (enforcing only per-read `read_timeout_ms`), and a positive value
+    /// bounds the combined TLS handshake + HTTP/1.1 request read.
     /// On pump listeners (`serveHttpPump*` / `serveTlsPump*`), enforced as `request_timeout_ns`
-    /// with `0` defaulting to `30_000` ms.
+    /// (with `0` defaulting to `30_000` ms) applied as separate per-phase read budgets: one
+    /// budget for completing the TLS handshake and one budget for reading each request head/body.
     total_read_timeout_ms: u32 = 0,
     /// Optional overall socket-write deadline in milliseconds for writing an entire HTTP/1.1
     /// response (excluding `.stream` producer `nextFn` wait time). `0` (default) disables the
