@@ -101,6 +101,9 @@ pub const ParsedRequestSpans = struct {
                 return hdr.value.slice(raw);
             }
         }
+        if (std.ascii.eqlIgnoreCase(target_name, "host")) {
+            if (self.authority_span) |a| return a.slice(raw);
+        }
         return null;
     }
 
@@ -307,6 +310,24 @@ pub fn parseAuthority(raw: []const u8) error{InvalidHost}!ParsedAuthority {
     }
 
     return .{ .host = canonical, .port = port, .is_ipv6 = false };
+}
+
+/// Compares two bare hostnames or IP literals (IPv4, DNS, or bare IPv6 without brackets/ports).
+/// IPv6 literals are compared by parsed 16-byte address so equivalent spellings (`::1` and
+/// `0:0:0:0:0:0:0:1`) match identically.
+pub fn hostsMatch(a: []const u8, b: []const u8) bool {
+    const a_ipv6 = std.mem.indexOfScalar(u8, a, ':') != null;
+    const b_ipv6 = std.mem.indexOfScalar(u8, b, ':') != null;
+    if (a_ipv6 != b_ipv6) return false;
+    if (a_ipv6) {
+        if (std.mem.indexOfScalar(u8, a, '%') != null or std.mem.indexOfScalar(u8, b, '%') != null) {
+            return false;
+        }
+        const lip = std.Io.net.Ip6Address.parse(a, 0) catch return false;
+        const rip = std.Io.net.Ip6Address.parse(b, 0) catch return false;
+        return std.mem.eql(u8, &lip.bytes, &rip.bytes);
+    }
+    return std.ascii.eqlIgnoreCase(a, b);
 }
 
 /// Returns true when `a` and `b` are valid authorities denoting the same host and effective port.
@@ -569,7 +590,8 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
     const path = parts.next() orelse return error.InvalidRequestLine;
     const version = parts.next() orelse return error.InvalidRequestLine;
     if (parts.next() != null) return error.InvalidRequestLine;
-    if (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) {
+    const is_http11 = std.mem.eql(u8, version, "HTTP/1.1");
+    if (!is_http11 and !std.mem.eql(u8, version, "HTTP/1.0")) {
         return error.InvalidRequestLine;
     }
     if (path.len == 0) return error.InvalidRequestLine;
@@ -641,6 +663,8 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
         }
     } else if (host_value) |hv| {
         req.authority = hv;
+    } else if (is_http11) {
+        return error.InvalidHost;
     }
 
     return req;
@@ -827,4 +851,21 @@ test "parseAuthority and parseHttp1Head validate canonical authority and reject 
     var over_auth_buf: [258]u8 = undefined;
     const over_auth_raw = try std.fmt.bufPrint(&over_auth_buf, "{s}e:443", .{&max_host_buf});
     try std.testing.expectError(error.InvalidHost, parseAuthority(over_auth_raw));
+}
+
+test "parseHttp1Head rejects hostless HTTP/1.1 origin-form while allowing HTTP/1.0 and spans Host fallback" {
+    try std.testing.expectError(error.InvalidHost, parseHttp1Head("GET /private HTTP/1.1\r\n\r\n"));
+
+    const http10 = try parseHttp1Head("GET /legacy HTTP/1.0\r\n\r\n");
+    try std.testing.expectEqual(@as(?[]const u8, null), http10.authority);
+    try std.testing.expectEqualStrings("/legacy", http10.path);
+
+    const abs_raw = "GET http://api.example.com/private HTTP/1.1\r\n\r\n";
+    const spans = try parseHttp1HeadSpans(abs_raw);
+    try std.testing.expectEqualStrings("api.example.com", spans.getHeader(abs_raw, "Host").?);
+    try std.testing.expectEqualStrings("api.example.com", spans.materialize(abs_raw).getHeader("Host").?);
+
+    try std.testing.expect(hostsMatch("::1", "0:0:0:0:0:0:0:1"));
+    try std.testing.expect(hostsMatch("2001:DB8::1", "2001:0db8:0:0:0:0:0:1"));
+    try std.testing.expect(!hostsMatch("::1", "::2"));
 }

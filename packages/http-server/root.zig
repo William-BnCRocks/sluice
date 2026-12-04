@@ -459,11 +459,11 @@ test "comptime Server supports params, wildcards, mTLS, 0-RTT guard, shedding, a
         .not_after_epoch = 9999,
     };
 
-    const param_res = srv.dispatchRaw("GET /api/jobs/98765?verbose=1 HTTP/1.1\r\n\r\n", null, 100);
+    const param_res = srv.dispatchRaw("GET /api/jobs/98765?verbose=1 HTTP/1.1\r\nHost: localhost\r\n\r\n", null, 100);
     try std.testing.expectEqual(@as(u16, 200), param_res.status);
     try std.testing.expectEqualStrings("98765", param_res.body.slice);
 
-    const asset_res = srv.dispatchRaw("GET /assets/js/app.min.js HTTP/1.1\r\n\r\n", null, 100);
+    const asset_res = srv.dispatchRaw("GET /assets/js/app.min.js HTTP/1.1\r\nHost: localhost\r\n\r\n", null, 100);
     try std.testing.expectEqual(@as(u16, 200), asset_res.status);
     try std.testing.expectEqualStrings("js/app.min.js", asset_res.body.slice);
 
@@ -476,7 +476,7 @@ test "comptime Server supports params, wildcards, mTLS, 0-RTT guard, shedding, a
     try std.testing.expectEqual(@as(u16, 200), srv.dispatchRaw(req_raw, &valid_cert, 100).status);
     try std.testing.expectEqual(@as(u32, 1), srv.spans.len());
 
-    const early_raw = "POST /api/internal/jobs HTTP/1.1\r\nEarly-Data: 1\r\n\r\n";
+    const early_raw = "POST /api/internal/jobs HTTP/1.1\r\nHost: internal.local\r\nEarly-Data: 1\r\n\r\n";
     try std.testing.expectEqual(@as(u16, 425), srv.dispatchRaw(early_raw, &valid_cert, 100).status);
 
     srv.active_connections = 90;
@@ -484,8 +484,8 @@ test "comptime Server supports params, wildcards, mTLS, 0-RTT guard, shedding, a
     try std.testing.expectEqual(@as(u64, 1), srv.shed_count);
 
     srv.beginDrain();
-    try std.testing.expectEqual(@as(u16, 503), srv.dispatchRaw("GET /readyz HTTP/1.1\r\n\r\n", null, 100).status);
-    try std.testing.expectEqual(@as(u16, 200), srv.dispatchRaw("GET /healthz HTTP/1.1\r\n\r\n", null, 100).status);
+    try std.testing.expectEqual(@as(u16, 503), srv.dispatchRaw("GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n", null, 100).status);
+    try std.testing.expectEqual(@as(u16, 200), srv.dispatchRaw("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", null, 100).status);
 }
 
 test "Server supports custom /healthz & /readyz handlers, pre_route hook, and Response.withHeaders" {
