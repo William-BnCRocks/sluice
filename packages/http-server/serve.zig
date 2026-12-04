@@ -131,10 +131,11 @@ pub const ServeConfig = struct {
     /// Per-write idle timeout in milliseconds (`0` disables the per-write timeout on
     /// `serveHttp1*` / `serveTls*`).
     write_timeout_ms: u32 = 15_000,
-    /// Optional overall wall-clock deadline in milliseconds for reading an entire HTTP/1.1
-    /// request head and body (including TLS handshake on `serveTls*`). `0` (default) disables
-    /// the overall deadline and enforces only per-read `read_timeout_ms`. Applies to
-    /// `serveHttp1*` / `serveTls*`; ignored by pump listeners.
+    /// Overall wall-clock deadline in milliseconds for reading an entire HTTP/1.1
+    /// request head and body (including TLS handshake). On `serveHttp1*` / `serveTls*`,
+    /// `0` (default) disables the overall deadline and enforces only per-read `read_timeout_ms`.
+    /// On pump listeners (`serveHttpPump*` / `serveTlsPump*`), enforced as `request_timeout_ns`
+    /// with `0` defaulting to `30_000` ms.
     total_read_timeout_ms: u32 = 0,
     /// Optional overall socket-write deadline in milliseconds for writing an entire HTTP/1.1
     /// response (excluding `.stream` producer `nextFn` wait time). `0` (default) disables the
@@ -1558,6 +1559,7 @@ pub fn serveHttpPumpListener(
     defer std.heap.page_allocator.destroy(pump);
     try pump.initInPlace(io, .{
         .idle_timeout_ns = idle_ns,
+        .request_timeout_ns = if (cfg.total_read_timeout_ms > 0) @as(i64, cfg.total_read_timeout_ms) * 1_000_000 else 30_000_000_000,
         .max_body_bytes = max_body,
     });
     defer pump.deinit();
@@ -1662,6 +1664,7 @@ pub fn serveTlsPumpListener(
         .ephemeral_cn = cfg.ephemeral_cn,
         .ephemeral_san = cfg.ephemeral_san,
         .idle_timeout_ns = idle_ns,
+        .request_timeout_ns = if (cfg.serve.total_read_timeout_ms > 0) @as(i64, cfg.serve.total_read_timeout_ms) * 1_000_000 else 30_000_000_000,
         .max_body_bytes = max_body,
     });
     defer pump.deinit();
