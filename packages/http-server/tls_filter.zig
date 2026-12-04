@@ -39,6 +39,8 @@ pub const TlsPumpConfig = struct {
     ephemeral_cn: [:0]const u8 = "localhost",
     ephemeral_san: [:0]const u8 = "DNS:localhost,IP:127.0.0.1",
     idle_timeout_ns: i64 = 5_000_000_000,
+    /// Absolute deadline in nanoseconds for handshake or a single request lifetime (`0` disables).
+    request_timeout_ns: i64 = 30_000_000_000,
     max_body_bytes: u32 = 12 * 1024,
     enable_h2: bool = true,
     min_version: TlsMinVersion = .tls1_3,
