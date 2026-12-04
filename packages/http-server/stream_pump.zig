@@ -2619,8 +2619,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 }
                 return 0;
             }
-            const start_ns = slot.request_started_ns orelse cb_ctx.now_ns;
-            if (slot.getOrAllocH2Stream(frame.*.hd.stream_id, start_ns)) |_| {
+            if (slot.getOrAllocH2Stream(frame.*.hd.stream_id, cb_ctx.now_ns)) |_| {
                 slot.request_started_ns = null;
             } else {
                 if (cb_ctx.last_refused_stream_id != frame.*.hd.stream_id) {
@@ -2629,7 +2628,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
                     }
                 }
-                if (slot.request_started_ns == null) {
+                if (!slot.hasAnyActiveH2Stream() and slot.request_started_ns == null) {
                     slot.request_started_ns = cb_ctx.now_ns;
                 }
             }
