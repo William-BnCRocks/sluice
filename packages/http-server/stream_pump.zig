@@ -21,6 +21,8 @@ pub const ws_payload_bytes_max: u32 = 4096;
 /// Largest formatted SSE event, including its trailing blank line.
 pub const sse_event_bytes_max: usize = 4096;
 pub const h2_streams_max: u32 = 8;
+/// Per-connection-lifetime cap on timed-out or peer-reset incomplete HTTP/2 streams before evicting the slot.
+const h2_stream_timeouts_max: u8 = 2;
 const h2_method_bytes = 16;
 const h2_path_bytes = 256;
 // A full DNS hostname, optional trailing dot, colon and five-digit port.
@@ -68,6 +70,7 @@ pub const CloseReason = enum(u8) {
     app_closed = 6,
     ws_closed = 7,
     body_stream_error = 8,
+    request_timeout = 9,
 };
 
 pub const HttpRequestEvent = struct {
@@ -136,6 +139,8 @@ const BodyStreamState = union(enum) {
 pub const PassThroughFilter = struct {
     pub const Config = struct {
         idle_timeout_ns: i64 = 5_000_000_000,
+        /// Per-phase read deadline in nanoseconds (`0` disables): bounds the handshake phase and each request head/body read phase separately.
+        request_timeout_ns: i64 = 30_000_000_000,
         max_body_bytes: u32 = 12 * 1024,
         enable_h2: bool = false,
     };
@@ -468,8 +473,12 @@ fn sameAuthority(a: []const u8, b: []const u8, default_port: ?u16) bool {
 
 pub const H2StreamSlot = struct {
     active: bool = false,
+    headers_done: bool = false,
     request_ready: bool = false,
     request_dispatched: bool = false,
+    response_submitted: bool = false,
+    rst_submitted: bool = false,
+    started_ns: i64 = 0,
     ready_now_ns: i64 = 0,
     stream_id: i32 = 0,
     method: [h2_method_bytes]u8 = @splat(0),
@@ -502,8 +511,12 @@ pub const H2StreamSlot = struct {
         std.crypto.secureZero(u8, &self.body_buf);
         std.crypto.secureZero(u8, &self.raw_req_buf);
         self.active = false;
+        self.headers_done = false;
         self.request_ready = false;
         self.request_dispatched = false;
+        self.response_submitted = false;
+        self.rst_submitted = false;
+        self.started_ns = 0;
         self.ready_now_ns = 0;
         self.stream_id = 0;
         self.method_len = 0;
@@ -674,7 +687,7 @@ fn makeNv(name: []const u8, value: []const u8) c.nghttp2_nv {
 
 pub fn h2DataReadCb(
     _: ?*c.nghttp2_session,
-    _: i32,
+    stream_id: i32,
     buf: [*c]u8,
     length: usize,
     data_flags: [*c]u32,
@@ -686,6 +699,7 @@ pub fn h2DataReadCb(
         return 0;
     };
     const st: *H2StreamSlot = @ptrCast(@alignCast(ptr));
+    if (!st.active or st.stream_id != stream_id) return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     if (st.resp_off < st.resp_len) {
         const rem: usize = st.resp_len - st.resp_off;
         const n = @min(length, rem);
@@ -875,6 +889,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             peer_read_eof: bool = false,
             close_reason: CloseReason = .response_sent,
             last_activity_ns: i64 = 0,
+            request_started_ns: ?i64 = null,
             body_stream: BodyStreamState = .none,
             req_buf: [req_buf_bytes]u8 = @splat(0),
             req_len: u32 = 0,
@@ -889,6 +904,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             h2_sess: H2SessionPtr = if (use_h2) null else {},
             h2_cb_ctx: H2CbCtx = .{},
             h2_streams: H2StreamsArray = if (use_h2) @splat(.{}) else {},
+            h2_stream_timeouts: u8 = 0,
 
             fn applyProxyIdentity(self: *ConnSlot, command: core_io.proxy_v2.Command, endpoint: core_io.proxy_v2.Endpoint) void {
                 const client = proxyClientAddress(endpoint);
@@ -914,13 +930,14 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 return null;
             }
 
-            fn getOrAllocH2Stream(self: *ConnSlot, stream_id: i32) ?*H2StreamSlot {
+            fn getOrAllocH2Stream(self: *ConnSlot, stream_id: i32, now_ns: i64) ?*H2StreamSlot {
                 if (comptime !use_h2) return null;
                 if (self.findH2Stream(stream_id)) |st| return st;
                 for (&self.h2_streams) |*st| {
                     if (!st.active) {
                         st.reset();
                         st.active = true;
+                        st.started_ns = now_ns;
                         st.stream_id = stream_id;
                         return st;
                     }
@@ -936,6 +953,14 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (comptime !use_h2) return false;
                 for (&self.h2_streams) |*st| {
                     if (st.active and (st.request_ready or st.request_dispatched)) return true;
+                }
+                return false;
+            }
+
+            fn hasAnyActiveH2Stream(self: *const ConnSlot) bool {
+                if (comptime !use_h2) return false;
+                for (&self.h2_streams) |*st| {
+                    if (st.active and !st.rst_submitted) return true;
                 }
                 return false;
             }
@@ -1003,6 +1028,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         pub fn initInPlace(self: *Self, io: std.Io, cfg: ByteFilter.Config) !void {
             assert(cfg.idle_timeout_ns > 0);
+            assert(cfg.request_timeout_ns >= 0);
             assert(cfg.max_body_bytes <= req_buf_bytes);
 
             var filter_ctx = try ByteFilter.Context.init(io, cfg);
@@ -1019,6 +1045,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
                     if (c.nghttp2_session_callbacks_new(&h2_cbs) != 0) return error.H2InitFailed;
                     errdefer c.nghttp2_session_callbacks_del(h2_cbs);
+                    c.nghttp2_session_callbacks_set_on_begin_headers_callback(h2_cbs, h2OnBeginHeaders);
                     c.nghttp2_session_callbacks_set_on_header_callback(h2_cbs, h2OnHeader);
                     c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(h2_cbs, h2OnDataChunk);
                     c.nghttp2_session_callbacks_set_on_frame_recv_callback(h2_cbs, h2OnFrameRecv);
@@ -1066,10 +1093,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.close_after_flush = false;
                 slot.close_reason = .app_closed;
                 slot.last_activity_ns = 0;
+                slot.request_started_ns = null;
                 if (comptime use_h2) {
                     slot.h2_sess = null;
                     slot.h2_cb_ctx = .{};
                     for (&slot.h2_streams) |*st| st.active = false;
+                    slot.h2_stream_timeouts = 0;
                 }
             }
             self.next_conn_id = 1;
@@ -1105,6 +1134,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         pub fn init(io: std.Io, cfg: ByteFilter.Config) !Self {
             assert(cfg.idle_timeout_ns > 0);
+            assert(cfg.request_timeout_ns >= 0);
             assert(cfg.max_body_bytes <= req_buf_bytes);
 
             var filter_ctx = try ByteFilter.Context.init(io, cfg);
@@ -1121,6 +1151,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
                     if (c.nghttp2_session_callbacks_new(&h2_cbs) != 0) return error.H2InitFailed;
                     errdefer c.nghttp2_session_callbacks_del(h2_cbs);
+                    c.nghttp2_session_callbacks_set_on_begin_headers_callback(h2_cbs, h2OnBeginHeaders);
                     c.nghttp2_session_callbacks_set_on_header_callback(h2_cbs, h2OnHeader);
                     c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(h2_cbs, h2OnDataChunk);
                     c.nghttp2_session_callbacks_set_on_frame_recv_callback(h2_cbs, h2OnFrameRecv);
@@ -1466,6 +1497,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 for (&slot.h2_streams) |*st| {
                     if (st.active) st.reset();
                 }
+                slot.h2_stream_timeouts = 0;
             }
             slot.filter.deinit();
             if (core_io.poller.isValid(slot.fd)) {
@@ -1495,6 +1527,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.ready_raw_len = 0;
             slot.ready_now_ns = 0;
             slot.request_dispatched = false;
+            slot.request_started_ns = null;
             slot.backpressure_paused = false;
             slot.retained_for_drain = false;
             slot.close_after_flush = false;
@@ -1655,6 +1688,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 consumed_total += written;
                 if (written > 0) {
                     slot.last_activity_ns = now_ns;
+                    if (comptime use_h2) {
+                        if (slot.handshake_done and slot.mode == .http2 and !slot.hasAnyActiveH2Stream() and slot.request_started_ns == null) {
+                            slot.request_started_ns = now_ns;
+                        }
+                    }
                 }
             }
 
@@ -1797,6 +1835,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.request_ready = false;
                 slot.ready_raw_len = 0;
                 slot.request_dispatched = false;
+                slot.request_started_ns = null;
             }
             self.pumpBodyStream(slot);
             if (slot.active) {
@@ -1832,6 +1871,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.request_ready = false;
             slot.ready_raw_len = 0;
             slot.request_dispatched = false;
+            slot.request_started_ns = null;
             slot.retained_for_drain = false;
             slot.filter.writePlain(wire_bytes);
             slot.filter.shutdown();
@@ -1872,6 +1912,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.ws_tx_frag_open = false;
             slot.close_after_flush = false;
             slot.mode = .websocket;
+            slot.request_started_ns = null;
             self.drainFilterIntoTx(slot);
         }
 
@@ -1957,9 +1998,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.request_ready = false;
             slot.ready_raw_len = 0;
             slot.request_dispatched = false;
+            slot.request_started_ns = null;
             slot.retained_for_drain = false;
             slot.close_after_flush = false;
             slot.mode = .sse;
+            slot.request_started_ns = null;
             self.drainFilterIntoTx(slot);
         }
 
@@ -2133,6 +2176,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 st.body_stream.clear();
                 return error.H2SubmitFailed;
             }
+            st.response_submitted = true;
 
             if (flush_now) {
                 self.flushH2Tx(slot);
@@ -2190,6 +2234,78 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     self.releaseSlot(slot, true, .idle_timeout);
                     self.rr_cursor = @intCast((idx + 1) % max_conns);
                     evicted += 1;
+                    continue;
+                }
+                if (self.cfg.request_timeout_ns > 0) {
+                    if (!slot.handshake_done) {
+                        if ((now_ns -| slot.connected_now_ns) >= self.cfg.request_timeout_ns) {
+                            self.releaseSlot(slot, true, .request_timeout);
+                            self.rr_cursor = @intCast((idx + 1) % max_conns);
+                            evicted += 1;
+                            continue;
+                        }
+                    } else if (slot.mode == .http1) {
+                        if (slot.request_started_ns) |started_ns| {
+                            if ((now_ns -| started_ns) >= self.cfg.request_timeout_ns) {
+                                self.releaseSlot(slot, true, .request_timeout);
+                                self.rr_cursor = @intCast((idx + 1) % max_conns);
+                                evicted += 1;
+                                continue;
+                            }
+                        }
+                    } else if (comptime use_h2) {
+                        if (slot.mode == .http2) {
+                            if (slot.request_started_ns) |hdr_started_ns| {
+                                if ((now_ns -| hdr_started_ns) >= self.cfg.request_timeout_ns) {
+                                    self.releaseSlot(slot, true, .request_timeout);
+                                    self.rr_cursor = @intCast((idx + 1) % max_conns);
+                                    evicted += 1;
+                                    continue;
+                                }
+                            }
+                            var close_conn_for_incomplete_headers = false;
+                            var reset_any = false;
+                            if (slot.h2_stream_timeouts >= h2_stream_timeouts_max) {
+                                close_conn_for_incomplete_headers = true;
+                            } else for (&slot.h2_streams) |*st| {
+                                if (!st.active) continue;
+                                if (st.rst_submitted) {
+                                    if ((now_ns -| st.started_ns) >= self.cfg.request_timeout_ns) {
+                                        close_conn_for_incomplete_headers = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if (st.request_ready or st.request_dispatched) continue;
+                                if ((now_ns -| st.started_ns) >= self.cfg.request_timeout_ns) {
+                                    if (!st.headers_done) {
+                                        close_conn_for_incomplete_headers = true;
+                                        break;
+                                    }
+                                    slot.h2_stream_timeouts +|= 1;
+                                    if (slot.h2_stream_timeouts >= h2_stream_timeouts_max) {
+                                        close_conn_for_incomplete_headers = true;
+                                        break;
+                                    }
+                                    if (slot.h2_sess) |hs| {
+                                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, st.stream_id, c.NGHTTP2_CANCEL);
+                                    }
+                                    st.rst_submitted = true;
+                                    st.started_ns = now_ns;
+                                    reset_any = true;
+                                }
+                            }
+                            if (close_conn_for_incomplete_headers) {
+                                self.releaseSlot(slot, true, .request_timeout);
+                                self.rr_cursor = @intCast((idx + 1) % max_conns);
+                                evicted += 1;
+                                continue;
+                            }
+                            if (reset_any) {
+                                self.flushH2Tx(slot);
+                            }
+                        }
+                    }
                 }
             }
             return evicted;
@@ -2205,6 +2321,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.request_ready = false;
             slot.ready_raw_len = 0;
             slot.request_dispatched = false;
+            slot.request_started_ns = null;
             slot.retained_for_drain = false;
             slot.filter.shutdown();
             slot.close_after_flush = true;
@@ -2221,6 +2338,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.request_ready = false;
             slot.ready_raw_len = 0;
             slot.request_dispatched = false;
+            slot.request_started_ns = null;
             slot.retained_for_drain = false;
             self.body_stream_errors +|= 1;
             slot.close_reason = .body_stream_error;
@@ -2335,6 +2453,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.request_ready = false;
             slot.ready_raw_len = 0;
             slot.request_dispatched = false;
+            slot.request_started_ns = null;
             slot.retained_for_drain = false;
             slot.filter.writePlain(wire);
             slot.filter.shutdown();
@@ -2504,6 +2623,37 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
         }
 
+        fn h2OnBeginHeaders(
+            _: ?*c.nghttp2_session,
+            frame: [*c]const c.nghttp2_frame,
+            user_data: ?*anyopaque,
+        ) callconv(.c) c_int {
+            if (frame.*.hd.type != c.NGHTTP2_HEADERS or frame.*.headers.cat != c.NGHTTP2_HCAT_REQUEST) return 0;
+            const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
+            const self = cb_ctx.pump orelse return 0;
+            const slot = &self.slots[cb_ctx.slot_idx];
+            if (self.draining) {
+                if (slot.h2_sess) |hs| {
+                    _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
+                }
+                return 0;
+            }
+            if (slot.getOrAllocH2Stream(frame.*.hd.stream_id, cb_ctx.now_ns)) |_| {
+                slot.request_started_ns = null;
+            } else {
+                if (cb_ctx.last_refused_stream_id != frame.*.hd.stream_id) {
+                    cb_ctx.last_refused_stream_id = frame.*.hd.stream_id;
+                    if (slot.h2_sess) |hs| {
+                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
+                    }
+                }
+                if (!slot.hasAnyActiveH2Stream() and slot.request_started_ns == null) {
+                    slot.request_started_ns = cb_ctx.now_ns;
+                }
+            }
+            return 0;
+        }
+
         fn h2OnHeader(
             _: ?*c.nghttp2_session,
             frame: [*c]const c.nghttp2_frame,
@@ -2534,7 +2684,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     return 0;
                 }
             }
-            const st = slot.getOrAllocH2Stream(frame.*.hd.stream_id) orelse {
+            const st = slot.getOrAllocH2Stream(frame.*.hd.stream_id, cb_ctx.now_ns) orelse {
                 if (cb_ctx.last_refused_stream_id != frame.*.hd.stream_id) {
                     cb_ctx.last_refused_stream_id = frame.*.hd.stream_id;
                     if (slot.h2_sess) |hs| {
@@ -2642,6 +2792,18 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             user_data: ?*anyopaque,
         ) callconv(.c) c_int {
             const ftype = frame.*.hd.type;
+            if (user_data) |ud| {
+                const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(ud));
+                if (cb_ctx.pump) |self| {
+                    const slot = &self.slots[cb_ctx.slot_idx];
+                    if (ftype == c.NGHTTP2_HEADERS) {
+                        if (slot.findH2Stream(frame.*.hd.stream_id)) |st_hdr| {
+                            st_hdr.headers_done = true;
+                            slot.request_started_ns = null;
+                        }
+                    }
+                }
+            }
             if ((ftype == c.NGHTTP2_HEADERS or ftype == c.NGHTTP2_DATA) and (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) != 0) {
                 const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
                 const self = cb_ctx.pump orelse return 0;
@@ -2706,6 +2868,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
             if (slot.findH2Stream(stream_id)) |st| {
+                if (!self.draining and !st.request_ready and !st.request_dispatched and !st.rst_submitted and !st.response_submitted) {
+                    slot.h2_stream_timeouts +|= 1;
+                }
                 st.reset();
             }
             return 0;
@@ -2752,6 +2917,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             if (c.nghttp2_session_server_new2(&sess, cbs, &slot.h2_cb_ctx, opts) != 0) return false;
             slot.h2_sess = sess;
             slot.mode = .http2;
+            slot.request_started_ns = now_ns;
             const iv = [_]c.nghttp2_settings_entry{
                 .{ .settings_id = c.NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, .value = h2_streams_max },
             };
@@ -2778,9 +2944,16 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 switch (slot.filter.readPlain(&tmp)) {
                     .bytes => |n| {
                         slot.last_activity_ns = now_ns;
+                        if (n > 0 and !slot.hasAnyActiveH2Stream() and slot.request_started_ns == null) {
+                            slot.request_started_ns = now_ns;
+                        }
                         const consumed = c.nghttp2_session_mem_recv2(h2_sess, &tmp, n);
                         if (consumed < 0) {
                             self.releaseSlot(slot, true, .tls_error);
+                            return;
+                        }
+                        if (self.cfg.request_timeout_ns > 0 and slot.h2_stream_timeouts >= h2_stream_timeouts_max) {
+                            self.releaseSlot(slot, true, .request_timeout);
                             return;
                         }
                     },
@@ -2811,6 +2984,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                                 }
                             }
                         }
+                        if (slot.mode == .http1) {
+                            slot.request_started_ns = now_ns;
+                        }
                     },
                     .want_io => {},
                     .err => {
@@ -2835,6 +3011,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     while (reads < 16 and slot.req_len < slot.req_buf.len) : (reads += 1) {
                         switch (slot.filter.readPlain(slot.req_buf[slot.req_len..])) {
                             .bytes => |n| {
+                                if (slot.req_len == 0 and n > 0 and slot.request_started_ns == null) {
+                                    slot.request_started_ns = now_ns;
+                                }
                                 slot.req_len += @intCast(n);
                                 slot.last_activity_ns = now_ns;
                             },
@@ -2944,6 +3123,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                             slot.expected_req_len = final_len;
                             slot.req_chunked = false;
                             slot.retained_for_drain = false;
+                            slot.request_started_ns = null;
                             slot.ready_raw_len = final_len;
                             slot.ready_now_ns = now_ns;
                             if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
@@ -2969,6 +3149,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     } else if (slot.expected_req_len) |exp| {
                         if (slot.req_len >= exp) {
                             slot.retained_for_drain = false;
+                            slot.request_started_ns = null;
                             slot.ready_raw_len = exp;
                             slot.ready_now_ns = now_ns;
                             if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{

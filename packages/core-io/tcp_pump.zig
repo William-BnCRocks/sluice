@@ -19,6 +19,9 @@ pub const tx_buf_bytes: u32 = 16 * 1024;
 
 pub const TcpPumpConfig = struct {
     idle_timeout_ns: i64 = 5_000_000_000,
+    /// Absolute connection lifetime ceiling in nanoseconds (`0` disables, default).
+    /// When positive, evicts slow-drip peers even when bytes keep arriving within `idle_timeout_ns`.
+    max_conn_lifetime_ns: i64 = 0,
 };
 
 pub const CloseReason = enum(u8) {
@@ -26,6 +29,7 @@ pub const CloseReason = enum(u8) {
     idle_timeout = 1,
     app_closed = 2,
     tx_overflow = 3,
+    deadline_exceeded = 4,
 };
 
 pub const TcpDataEvent = struct {
@@ -63,6 +67,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             close_after_flush: bool = false,
             peer_read_eof: bool = false,
             close_reason: CloseReason = .app_closed,
+            opened_ns: i64 = 0,
             last_activity_ns: i64 = 0,
             tx_buf: [tx_buf_bytes]u8 = @splat(0),
             tx_off: u32 = 0,
@@ -92,6 +97,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
 
         pub fn init(cfg: TcpPumpConfig) Self {
             assert(cfg.idle_timeout_ns > 0);
+            assert(cfg.max_conn_lifetime_ns >= 0);
             return .{ .cfg = cfg };
         }
 
@@ -203,6 +209,7 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
                     .active = true,
                     .conn_id = cid,
                     .fd = fd,
+                    .opened_ns = now_ns,
                     .last_activity_ns = now_ns,
                 };
                 self.active_conns += 1;
@@ -331,7 +338,10 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
             }
         }
 
-        /// Evicts connections idle longer than `idle_timeout_ns` when event capacity is available.
+        /// Evicts connections idle longer than `idle_timeout_ns` or exceeding
+        /// `max_conn_lifetime_ns` when event capacity is available. When the event
+        /// ring is full, `stepPoll` suppresses socket reads on expired connections
+        /// so a readable peer cannot refill the ring before `tick` evicts it.
         pub fn tick(self: *Self, now_ns: i64) u32 {
             self.flushPendingCloses();
             var evicted: u32 = 0;
@@ -341,8 +351,13 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
                 const idx: usize = (start + offset) % max_conns;
                 const slot = &self.slots[idx];
                 if (!slot.active) continue;
-                if (now_ns - slot.last_activity_ns >= self.cfg.idle_timeout_ns) {
+                if ((now_ns -| slot.last_activity_ns) >= self.cfg.idle_timeout_ns) {
                     const reason = if (slot.close_after_flush) slot.close_reason else .idle_timeout;
+                    self.releaseSlot(slot, true, reason);
+                    self.rr_cursor = @intCast((idx + 1) % max_conns);
+                    evicted += 1;
+                } else if (self.cfg.max_conn_lifetime_ns > 0 and (now_ns -| slot.opened_ns) >= self.cfg.max_conn_lifetime_ns) {
+                    const reason = if (slot.close_after_flush) slot.close_reason else .deadline_exceeded;
                     self.releaseSlot(slot, true, reason);
                     self.rr_cursor = @intCast((idx + 1) % max_conns);
                     evicted += 1;
@@ -392,6 +407,8 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
                 const idx: usize = (start_cursor + offset) % max_conns;
                 const slot = &self.slots[idx];
                 if (!slot.active or !poller.isValid(slot.fd)) continue;
+                const lifetime_expired = self.cfg.max_conn_lifetime_ns > 0 and (now_ns -| slot.opened_ns) >= self.cfg.max_conn_lifetime_ns;
+                if (lifetime_expired) continue;
                 const want_write = slot.hasPendingTx();
                 const want_read = want_read_all and !slot.close_after_flush and !slot.peer_read_eof;
                 if (!want_read and !want_write) continue;
@@ -1097,4 +1114,104 @@ test "TcpPump stepPoll backs off on EMFILE resource_exhausted and exposes listen
     pump.stepPoll(io, &replacement, 0, retry_now + 3000);
     try std.testing.expect(!pump.isListenerInvalid());
     try std.testing.expectEqual(@as(?poller.AcceptError, null), pump.lastAcceptError());
+}
+
+test "TcpPump enforces absolute connection lifetime deadline against slow-drip peer with fake clock" {
+    var pump = TcpPump(2, 16).init(.{
+        .idle_timeout_ns = 100,
+        .max_conn_lifetime_ns = 250,
+    });
+    defer pump.deinit();
+
+    const slow_id = try pump.openConn(0);
+    _ = pump.pollEvent(); // .connected
+
+    // Drip 1 byte every 50ns (< idle_timeout_ns = 100) so idle timeout never fires.
+    for ([_]i64{ 50, 100, 150, 200 }) |t| {
+        _ = try pump.feedBytes(slow_id, "x", t);
+        while (pump.pollEvent()) |_| {}
+        try std.testing.expectEqual(@as(u32, 0), pump.tick(t));
+    }
+
+    // Open a healthy peer at t = 180 (filling the 2-slot pool; stays well within idle_timeout_ns at t = 250).
+    const ok_id = try pump.openConn(180);
+    _ = pump.pollEvent(); // .connected
+    try std.testing.expectEqual(@as(u32, 2), pump.activeCount());
+
+    // At t = 250, slow_id hits max_conn_lifetime_ns (250 - 0 >= 250) even though last activity was 50ns ago.
+    try std.testing.expectEqual(@as(u32, 1), pump.tick(250));
+    try std.testing.expectEqual(@as(u32, 1), pump.activeCount());
+
+    const ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ev == .closed);
+    try std.testing.expectEqual(slow_id, ev.closed.conn_id);
+    try std.testing.expectEqual(CloseReason.deadline_exceeded, ev.closed.reason);
+
+    // Released slot is immediately reusable and healthy peer continues serving.
+    const fresh_id = try pump.openConn(250);
+    _ = pump.pollEvent();
+    try std.testing.expectEqual(@as(u32, 2), pump.activeCount());
+
+    _ = try pump.feedBytes(ok_id, "ping", 260);
+    const data_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(data_ev == .data);
+    try std.testing.expectEqual(ok_id, data_ev.data.conn_id);
+    try std.testing.expectEqualStrings("ping", data_ev.data.slice());
+    pump.closeConn(fresh_id);
+    pump.closeConn(ok_id);
+}
+
+test "TcpPump stepPoll suppresses reads on expired peer so TcpPump(1, 1) evicts on tick" {
+    const io = std.testing.io;
+    var listener = try os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+
+    var pump = TcpPump(1, 1).init(.{
+        .idle_timeout_ns = 100,
+        .max_conn_lifetime_ns = 250,
+    });
+    defer pump.deinit();
+
+    var cli = try os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer cli.close(io);
+
+    // Accept connection at t = 0 and drain .connected so the 1-slot event ring has capacity.
+    pump.stepPoll(io, &listener, 10, 0);
+    const conn_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(conn_ev == .connected);
+    const cid = conn_ev.connected.conn_id;
+
+    // Peer sends readable data within idle_timeout_ns (t = 70), then stepPoll + tick run at t = 250
+    // (after intermediate activity at t = 160 keeps last_activity_ns within idle_timeout_ns = 100).
+    // At t = 250, lifetime is expired (250 - 0 >= 250), so stepPoll must NOT read from the socket
+    // and fill the 1-slot ring before tick evicts it with .deadline_exceeded.
+    pump.slots[0].last_activity_ns = 180;
+    try cli.writeAll(io, "hello");
+    pump.stepPoll(io, &listener, 0, 250);
+    try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
+
+    const close_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(close_ev == .closed);
+    try std.testing.expectEqual(cid, close_ev.closed.conn_id);
+    try std.testing.expectEqual(CloseReason.deadline_exceeded, close_ev.closed.reason);
+}
+
+test "TcpPumpConfig disables max_conn_lifetime_ns by default so active TCP streams are not dropped" {
+    var pump = TcpPump(2, 16).init(.{
+        .idle_timeout_ns = 10_000_000_000,
+    });
+    defer pump.deinit();
+
+    try std.testing.expectEqual(@as(i64, 0), pump.cfg.max_conn_lifetime_ns);
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent(); // .connected
+
+    // Keep sending bytes every 5s well past 60s (120s total): connection must remain open.
+    var t: i64 = 5_000_000_000;
+    while (t <= 120_000_000_000) : (t += 5_000_000_000) {
+        _ = try pump.feedBytes(cid, "ping", t);
+        _ = pump.pollEvent(); // .data
+        try std.testing.expectEqual(@as(u32, 0), pump.tick(t));
+    }
+    try std.testing.expectEqual(@as(u32, 1), pump.activeCount());
 }
