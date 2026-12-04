@@ -1642,3 +1642,72 @@ test "broadcastSse validates the event before looking for subscribers" {
     var out: [64]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), pump.drainRaw(conn, &out));
 }
+
+test "HttpPump enforces absolute request deadline against slow-drip client while healthy keep-alive peer continues" {
+    const io = std.testing.io;
+    var pump = try HttpPump(2, 16).init(io, .{
+        .idle_timeout_ns = 100,
+        .request_timeout_ns = 250,
+    });
+    defer pump.deinit();
+
+    // Open slow-drip connection at t = 0 and send first request bytes at t = 10.
+    const slow_id = try pump.openConn(0);
+    _ = pump.pollEvent(); // .connected
+    _ = try pump.feedRaw(slow_id, "GET /slow ", 10);
+
+    // Keep dripping bytes every 50ns (< idle_timeout_ns = 100) so idle timeout never triggers.
+    for ([_]struct { t: i64, chunk: []const u8 }{
+        .{ .t = 60, .chunk = "HTTP/1.1\r\n" },
+        .{ .t = 110, .chunk = "Host: slow.local\r\n" },
+        .{ .t = 160, .chunk = "X-Pad-1: a\r\n" },
+        .{ .t = 210, .chunk = "X-Pad-2: b\r\n" },
+    }) |step| {
+        _ = try pump.feedRaw(slow_id, step.chunk, step.t);
+        try std.testing.expectEqual(@as(u32, 0), pump.tick(step.t));
+    }
+
+    // Open a healthy keep-alive peer at t = 100 and complete Request 1 well within deadline.
+    const ok_id = try pump.openConn(100);
+    _ = pump.pollEvent(); // .connected
+    try std.testing.expectEqual(@as(u32, 2), pump.activeCount());
+
+    _ = try pump.feedRaw(ok_id, "GET /ok1 HTTP/1.1\r\nHost: ok.local\r\n\r\n", 120);
+    const req1 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(req1 == .http_request);
+    try std.testing.expectEqual(ok_id, req1.http_request.conn_id);
+    const r1 = http_server.Response{ .status = 200, .body = .{ .slice = "one" } };
+    try pump.respond(ok_id, &r1);
+    var out1: [512]u8 = undefined;
+    const n1 = pump.drainRaw(ok_id, &out1);
+    try std.testing.expect(std.mem.indexOf(u8, out1[0..n1], "one") != null);
+
+    // Drain ok_id's clean close after response_sent, then open a second healthy peer at t = 200.
+    while (pump.pollEvent()) |_| {}
+    const ok_id2 = try pump.openConn(200);
+    _ = pump.pollEvent(); // .connected
+    _ = try pump.feedRaw(ok_id2, "GET /ok2 HTTP/1.1\r\nHost: ok.local\r\n\r\n", 200);
+    const req2 = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(req2 == .http_request);
+    try std.testing.expectEqual(ok_id2, req2.http_request.conn_id);
+
+    // At t = 260 (260 - 10 = 250 >= request_timeout_ns), slow_id is evicted with .request_timeout.
+    try std.testing.expectEqual(@as(u32, 1), pump.tick(260));
+    try std.testing.expectEqual(@as(u32, 1), pump.activeCount());
+
+    const close_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(close_ev == .closed);
+    try std.testing.expectEqual(slow_id, close_ev.closed.conn_id);
+    try std.testing.expectEqual(stream_pump.CloseReason.request_timeout, close_ev.closed.reason);
+
+    // The freed slot can immediately accept a new connection while ok_id2 finishes Request 2.
+    const new_id = try pump.openConn(260);
+    try std.testing.expectEqual(@as(u32, 2), pump.activeCount());
+    const r2 = http_server.Response{ .status = 200, .body = .{ .slice = "two" } };
+    try pump.respond(ok_id2, &r2);
+    var out2: [512]u8 = undefined;
+    const n2 = pump.drainRaw(ok_id2, &out2);
+    try std.testing.expect(std.mem.indexOf(u8, out2[0..n2], "two") != null);
+
+    pump.closeConn(new_id);
+}
