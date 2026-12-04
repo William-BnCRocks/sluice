@@ -119,6 +119,9 @@ fn countCodeAndTestLines(source: [:0]const u8) LineBreakdown {
     var in_test_block = false;
     var test_brace_depth: u32 = 0;
     var test_start_line: usize = 0;
+    var last_test_end_line: usize = 0;
+    var cursor_idx: usize = 0;
+    var cursor_line: usize = 1;
     var test_lines: u32 = 0;
 
     while (true) {
@@ -131,9 +134,13 @@ fn countCodeAndTestLines(source: [:0]const u8) LineBreakdown {
             } else if (tok.tag == .r_brace) {
                 test_brace_depth -= 1;
                 if (test_brace_depth == 0) {
-                    const end_line = lineNumberAt(source, tok.loc.start);
-                    if (end_line >= test_start_line) {
-                        test_lines += @intCast(end_line - test_start_line + 1);
+                    const end_line = advanceLine(source, &cursor_idx, &cursor_line, tok.loc.start);
+                    const effective_start = @max(test_start_line, last_test_end_line + 1);
+                    if (end_line >= effective_start) {
+                        test_lines += @intCast(end_line - effective_start + 1);
+                    }
+                    if (end_line > last_test_end_line) {
+                        last_test_end_line = end_line;
                     }
                     in_test_block = false;
                 }
@@ -152,7 +159,7 @@ fn countCodeAndTestLines(source: [:0]const u8) LineBreakdown {
 
         if (tok.tag == .keyword_test and brace_depth == 0) {
             in_test_header = true;
-            test_start_line = lineNumberAt(source, tok.loc.start);
+            test_start_line = advanceLine(source, &cursor_idx, &cursor_line, tok.loc.start);
             continue;
         }
 
@@ -170,19 +177,39 @@ fn countCodeAndTestLines(source: [:0]const u8) LineBreakdown {
     };
 }
 
+fn advanceLine(source: []const u8, cursor_idx: *usize, cursor_line: *usize, target_offset: usize) usize {
+    const end = @min(target_offset, source.len);
+    while (cursor_idx.* < end) : (cursor_idx.* += 1) {
+        if (source[cursor_idx.*] == '\n') cursor_line.* += 1;
+    }
+    return cursor_line.*;
+}
+
 fn testTargetFor(rel_path: []const u8) []const u8 {
     if (std.mem.eql(u8, rel_path, "cmd/sluice-server/origin_queue.zig")) return "zig build test-origin-queue";
-    if (std.mem.startsWith(u8, rel_path, "cmd/sluice-server/")) return "zig build test-server";
-    if (std.mem.startsWith(u8, rel_path, "cmd/sluice-client/")) return "zig build test-client-cli";
-    if (std.mem.startsWith(u8, rel_path, "cmd/sluice-load/")) return "zig build test-load-cli";
+    if (std.mem.startsWith(u8, rel_path, "cmd/sluice-server/")) return "zig build test-server -Dprofile=full";
+    if (std.mem.startsWith(u8, rel_path, "cmd/sluice-client/")) return "zig build test-client-cli -Dprofile=tls";
+    if (std.mem.startsWith(u8, rel_path, "cmd/sluice-load/")) return "zig build test-load-cli -Dprofile=full";
+    if (std.mem.startsWith(u8, rel_path, "cmd/sluice-audit/")) return "zig build -Dprofile=full";
     if (std.mem.startsWith(u8, rel_path, "packages/core-io/")) return "zig build test-core-io";
-    if (std.mem.startsWith(u8, rel_path, "packages/tls/")) return "zig build test-tls";
-    if (std.mem.startsWith(u8, rel_path, "packages/pki/")) return "zig build test-pki";
+    if (std.mem.eql(u8, rel_path, "packages/tls/ip_identity.zig")) return "zig build test-ip-identity";
+    if (std.mem.eql(u8, rel_path, "packages/tls/certificate_policy.zig") or
+        std.mem.eql(u8, rel_path, "packages/tls/system_roots.zig")) return "zig build test-certificate-policy";
+    if (std.mem.eql(u8, rel_path, "packages/tls/derive_client.zig")) return "zig build test-derive-tls";
+    if (std.mem.startsWith(u8, rel_path, "packages/tls/")) return "zig build test-tls -Dprofile=tls";
+    if (std.mem.startsWith(u8, rel_path, "packages/pki/")) return "zig build test-pki -Dprofile=tls";
+    if (std.mem.eql(u8, rel_path, "packages/http-wire/h2_driver.zig")) return "zig build test-http-wire -Dprofile=h2";
+    if (std.mem.eql(u8, rel_path, "packages/http-wire/quic_h3.zig") or
+        std.mem.eql(u8, rel_path, "packages/http-wire/c_cores.zig")) return "zig build test-http-wire -Dprofile=full";
     if (std.mem.startsWith(u8, rel_path, "packages/http-wire/")) return "zig build test-http-wire";
     if (std.mem.startsWith(u8, rel_path, "packages/http-middleware/")) return "zig build test-http-middleware";
+    if (std.mem.eql(u8, rel_path, "packages/http-server/tls_filter.zig") or
+        std.mem.eql(u8, rel_path, "packages/http-server/tls_pump.zig") or
+        std.mem.eql(u8, rel_path, "packages/http-server/live_loopback.zig")) return "zig build test-http-server -Dprofile=h2";
     if (std.mem.startsWith(u8, rel_path, "packages/http-server/")) return "zig build test-http-server";
     if (std.mem.startsWith(u8, rel_path, "packages/acme/")) return "zig build test-acme";
-    if (std.mem.startsWith(u8, rel_path, "packages/client/")) return "zig build test-client";
+    if (std.mem.startsWith(u8, rel_path, "packages/client/")) return "zig build test-client -Dprofile=tls";
+    if (std.mem.eql(u8, rel_path, "packages/telemetry/otlp_tls_fixture.zig")) return "zig build otlp-tls-test";
     if (std.mem.startsWith(u8, rel_path, "packages/telemetry/")) return "zig build test-telemetry";
     if (std.mem.startsWith(u8, rel_path, "packages/realtime/")) return "zig build test-realtime";
     if (std.mem.startsWith(u8, rel_path, "packages/webrtc/")) return "zig build test-webrtc";
@@ -722,42 +749,52 @@ fn scanDir(io: std.Io, allocator: std.mem.Allocator, root_rel: []const u8, viola
     }
 }
 
-fn printDirMap(io: std.Io, allocator: std.mem.Allocator, root_rel: []const u8) !void {
-    var dir = std.Io.Dir.cwd().openDir(io, root_rel, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
+const MapEntry = struct {
+    raw_rel: []u8,
+    display_rel: []u8,
+};
+
+fn printDirMap(io: std.Io, allocator: std.mem.Allocator, root_rel: []const u8, out: *std.Io.Writer) !void {
+    var dir = try std.Io.Dir.cwd().openDir(io, root_rel, .{ .iterate = true });
     defer dir.close(io);
 
     var walker = try dir.walk(allocator);
     defer walker.deinit();
 
-    var paths: std.ArrayList([]u8) = .empty;
+    var entries: std.ArrayList(MapEntry) = .empty;
     defer {
-        for (paths.items) |p| allocator.free(p);
-        paths.deinit(allocator);
+        for (entries.items) |e| {
+            allocator.free(e.raw_rel);
+            allocator.free(e.display_rel);
+        }
+        entries.deinit(allocator);
     }
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
-        const full_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root_rel, entry.path });
-        for (full_rel) |*ch| {
+        const raw_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root_rel, entry.path });
+        errdefer allocator.free(raw_rel);
+        const display_rel = try allocator.dupe(u8, raw_rel);
+        errdefer allocator.free(display_rel);
+        for (display_rel) |*ch| {
             if (ch.* == '\\') ch.* = '/';
         }
-        try paths.append(allocator, full_rel);
+        try entries.append(allocator, .{ .raw_rel = raw_rel, .display_rel = display_rel });
     }
-    std.mem.sort([]u8, paths.items, {}, struct {
-        fn lessThan(_: void, a: []u8, b: []u8) bool {
-            return std.mem.lessThan(u8, a, b);
+    std.mem.sort(MapEntry, entries.items, {}, struct {
+        fn lessThan(_: void, a: MapEntry, b: MapEntry) bool {
+            const ord = std.mem.order(u8, a.display_rel, b.display_rel);
+            if (ord != .eq) return ord == .lt;
+            return std.mem.lessThan(u8, a.raw_rel, b.raw_rel);
         }
     }.lessThan);
 
-    for (paths.items) |rel| {
-        const source = try std.Io.Dir.cwd().readFileAllocOptions(io, rel, allocator, .limited(4 * 1024 * 1024), .of(u8), 0);
+    for (entries.items) |entry| {
+        const source = try std.Io.Dir.cwd().readFileAllocOptions(io, entry.raw_rel, allocator, .limited(4 * 1024 * 1024), .of(u8), 0);
         defer allocator.free(source);
         const stats = countCodeAndTestLines(source);
-        const target = testTargetFor(rel);
-        std.debug.print("{s}\t{d}\t{d}\t{s}\n", .{ rel, stats.code_lines, stats.test_lines, target });
+        const target = testTargetFor(entry.display_rel);
+        try out.print("{s}\t{d}\t{d}\t{s}\n", .{ entry.display_rel, stats.code_lines, stats.test_lines, target });
     }
 }
 
@@ -766,18 +803,21 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
     var print_map = false;
-    var arg_buf: [2048]u8 = undefined;
-    var arg_fba = std.heap.FixedBufferAllocator.init(&arg_buf);
-    var args = try init.minimal.args.iterateAllocator(arg_fba.allocator());
+    var args = try init.minimal.args.iterateAllocator(allocator);
+    defer args.deinit();
     _ = args.next();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--map")) print_map = true;
     }
 
     if (print_map) {
-        std.debug.print("path\tcode_lines\ttest_lines\ttest_target\n", .{});
-        try printDirMap(io, allocator, "packages");
-        try printDirMap(io, allocator, "cmd");
+        var out_buf: [4096]u8 = undefined;
+        var stdout_writer = std.Io.File.stdout().writer(io, &out_buf);
+        const out = &stdout_writer.interface;
+        try out.writeAll("path\tcode_lines\ttest_lines\ttest_target\n");
+        try printDirMap(io, allocator, "packages", out);
+        try printDirMap(io, allocator, "cmd", out);
+        try out.flush();
         return;
     }
 
@@ -918,4 +958,18 @@ test "audit_boundaries separates non-test code lines from test blocks without ha
     var v: u32 = 0;
     try scanSource(big_src, "packages/core-io/large_ok.zig", gpa, &v, true);
     try std.testing.expectEqual(@as(u32, 0), v);
+}
+
+test "countCodeAndTestLines unions same-line test blocks and testTargetFor routes TLS, telemetry, and HTTP wire files" {
+    const same_line = countCodeAndTestLines("test \"a\" {} test \"b\" {}\nconst x: u32 = 1;\n");
+    try std.testing.expectEqual(@as(u32, 1), same_line.code_lines);
+    try std.testing.expectEqual(@as(u32, 1), same_line.test_lines);
+
+    try std.testing.expectEqualStrings("zig build test-ip-identity", testTargetFor("packages/tls/ip_identity.zig"));
+    try std.testing.expectEqualStrings("zig build test-certificate-policy", testTargetFor("packages/tls/certificate_policy.zig"));
+    try std.testing.expectEqualStrings("zig build test-certificate-policy", testTargetFor("packages/tls/system_roots.zig"));
+    try std.testing.expectEqualStrings("zig build test-derive-tls", testTargetFor("packages/tls/derive_client.zig"));
+    try std.testing.expectEqualStrings("zig build otlp-tls-test", testTargetFor("packages/telemetry/otlp_tls_fixture.zig"));
+    try std.testing.expectEqualStrings("zig build test-http-wire -Dprofile=h2", testTargetFor("packages/http-wire/h2_driver.zig"));
+    try std.testing.expectEqualStrings("zig build test-http-wire -Dprofile=full", testTargetFor("packages/http-wire/quic_h3.zig"));
 }

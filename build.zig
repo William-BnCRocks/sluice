@@ -540,6 +540,8 @@ pub fn build(b: *std.Build) void {
         .{ .step_name = "test-client-cli", .desc = "Run sluice-client CLI unit tests", .mod = client_cli_mod },
         .{ .step_name = "test-load-cli", .desc = "Run sluice-load CLI unit tests", .mod = load_cli_mod },
         .{ .step_name = "test-ip-identity", .desc = "Run IP identity unit tests", .mod = ip_identity },
+        .{ .step_name = "test-certificate-policy", .desc = "Run certificate policy and system roots unit tests", .mod = certificate_policy },
+        .{ .step_name = "test-derive-tls", .desc = "Run build-time TLS client derivation unit tests", .mod = derive_module },
     };
     for (named_tests) |entry| {
         const unit_tests = b.addTest(.{ .root_module = entry.mod });
@@ -548,9 +550,6 @@ pub fn build(b: *std.Build) void {
         fast_step.dependOn(&run_tests.step);
         test_step.dependOn(&run_tests.step);
     }
-    // Certificate policy for the core HTTPS client and its build-time derive tool.
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = certificate_policy })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = derive_module })).step);
 
     const audit_step = b.step("audit", "Check formatting, boundary invariants, package tests, and cross-compile Windows core-io and client tests");
     const fmt_check = b.addFmt(.{
