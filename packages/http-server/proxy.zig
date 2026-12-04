@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const http_wire = @import("http_wire");
 const snapshot = @import("snapshot.zig");
 
 pub const routes_max: u32 = 32;
@@ -88,10 +89,14 @@ pub const ProxyConfig = struct {
     pub fn matchRoute(self: *const ProxyConfig, host: ?[]const u8, path: []const u8) ?*const ProxyRoute {
         assert(self.route_count <= routes_max);
         const clean_host = if (host) |h| blk: {
-            const trimmed = snapshot.stripTrailingDot(std.mem.trim(u8, h, " \t"));
-            break :blk if (snapshot.isValidBareIpv6(trimmed)) trimmed else snapshot.extractHostWithoutPort(h);
+            const parsed_auth = http_wire.parseAuthority(std.mem.trim(u8, h, " \t")) catch return null;
+            break :blk parsed_auth.host;
         } else "";
-        const clean_path = if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path;
+        const norm_path = if ((http_wire.parseAbsoluteRequestTarget(path) catch return null)) |abs|
+            (if (abs.origin_path.len == 0 or abs.origin_path[0] == '?') "/" else abs.origin_path)
+        else
+            path;
+        const clean_path = if (std.mem.indexOfScalar(u8, norm_path, '?')) |q| norm_path[0..q] else norm_path;
 
         var best: ?*const ProxyRoute = null;
         var best_score: usize = 0;
@@ -261,13 +266,21 @@ pub fn formatUpstreamRequestWithPersistence(
     const head_end = std.mem.indexOf(u8, raw_req, "\r\n\r\n") orelse return error.InvalidRequest;
     const head = raw_req[0..head_end];
     const body = raw_req[head_end + 4 ..];
+    const parsed_head = http_wire.parseHttp1Head(raw_req[0 .. head_end + 4]) catch return error.InvalidRequest;
 
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     const req_line = lines.next() orelse return error.InvalidRequest;
 
     var rl_parts = std.mem.splitScalar(u8, req_line, ' ');
     const method = rl_parts.next() orelse return error.InvalidRequest;
-    const raw_target = rl_parts.next() orelse return error.InvalidRequest;
+    _ = rl_parts.next() orelse return error.InvalidRequest;
+
+    var abs_target_buf: [1024]u8 = undefined;
+    const origin_target = parsed_head.originPath();
+    const raw_target = if (origin_target.len > 0 and origin_target[0] == '?')
+        try std.fmt.bufPrint(&abs_target_buf, "/{s}", .{origin_target})
+    else
+        origin_target;
 
     const clean_target = if (std.mem.indexOfScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
     var target_buf: [1024]u8 = undefined;
@@ -284,22 +297,15 @@ pub fn formatUpstreamRequestWithPersistence(
         }
     }
 
-    var orig_host: ?[]const u8 = null;
+    // Use the single validated authority from parseHttp1Head so routing and forwarding never diverge.
+    const orig_host = parsed_head.authority;
     var existing_xff: ?[]const u8 = null;
     var had_framing_header = false;
 
-    var scan_lines = std.mem.splitSequence(u8, head, "\r\n");
-    _ = scan_lines.next();
-    while (scan_lines.next()) |line| {
-        if (line.len == 0) continue;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "host")) {
-            orig_host = val;
-        } else if (std.ascii.eqlIgnoreCase(name, "x-forwarded-for")) {
-            existing_xff = val;
-        } else if (std.ascii.eqlIgnoreCase(name, "content-length") or std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+    for (parsed_head.headers[0..parsed_head.header_count]) |hdr| {
+        if (std.ascii.eqlIgnoreCase(hdr.name, "x-forwarded-for")) {
+            existing_xff = hdr.value;
+        } else if (std.ascii.eqlIgnoreCase(hdr.name, "content-length") or std.ascii.eqlIgnoreCase(hdr.name, "transfer-encoding")) {
             had_framing_header = true;
         }
     }
@@ -505,4 +511,41 @@ test "formatUpstreamRequest prevents Connection: Content-Length and de-chunked b
     try std.testing.expect(std.mem.indexOf(u8, wire2, "Transfer-Encoding") == null);
     try std.testing.expect(std.mem.indexOf(u8, wire2, "Content-Length: 9\r\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, wire2, "\r\n\r\nWikipedia"));
+}
+
+test "ProxyConfig and formatUpstreamRequest enforce one validated canonical authority" {
+    var cfg = ProxyConfig{};
+    try cfg.addRoute("api.example.com", "/v1", "127.0.0.1", 9001, false);
+    try cfg.addRoute("admin.example.com", "/", "127.0.0.1", 9002, false);
+
+    // Malformed authority values fail closed at route selection.
+    try std.testing.expect(cfg.matchRoute("user@api.example.com", "/v1/items") == null);
+    try std.testing.expect(cfg.matchRoute("api.example.com/evil", "/v1/items") == null);
+    try std.testing.expect(cfg.matchRoute("api.example.com:0", "/v1/items") == null);
+    try std.testing.expect(cfg.matchRoute("::1", "/v1/items") == null);
+
+    const route = cfg.matchRoute("API.EXAMPLE.COM.:443", "/v1/items") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 9001), route.upstream_port);
+
+    var out: [2048]u8 = undefined;
+    // Duplicate Host headers must be rejected rather than routing on the first and forwarding the last.
+    const dup_host =
+        "GET /v1/items HTTP/1.1\r\n" ++
+        "Host: api.example.com\r\n" ++
+        "Host: admin.example.com\r\n\r\n";
+    try std.testing.expectError(error.InvalidRequest, formatUpstreamRequest(dup_host, route, "198.51.100.9", &out));
+
+    // Conflicting absolute-form target authority vs Host header must be rejected.
+    const conflict_abs =
+        "GET http://admin.example.com/v1/items HTTP/1.1\r\n" ++
+        "Host: api.example.com\r\n\r\n";
+    try std.testing.expectError(error.InvalidRequest, formatUpstreamRequest(conflict_abs, route, "198.51.100.9", &out));
+
+    // Matching absolute-form target + Host normalizes to origin-form path and forwards the same canonical authority.
+    const matching_abs =
+        "GET http://api.example.com/v1/items?k=1 HTTP/1.1\r\n" ++
+        "Host: api.example.com:80\r\n\r\n";
+    const wire = try formatUpstreamRequest(matching_abs, route, "198.51.100.9", &out);
+    try std.testing.expect(std.mem.startsWith(u8, wire, "GET /v1/items?k=1 HTTP/1.1\r\nHost: api.example.com:80\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, wire, "X-Forwarded-Host: api.example.com:80\r\n") != null);
 }

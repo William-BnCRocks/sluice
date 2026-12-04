@@ -82,6 +82,7 @@ pub const HeaderSpan = struct {
 pub const ParsedRequestSpans = struct {
     method: Method,
     path_span: ByteSpan,
+    authority_span: ?ByteSpan = null,
     headers: [headers_max]HeaderSpan = undefined,
     header_count: u32 = 0,
     content_length: ?u64 = null,
@@ -109,6 +110,7 @@ pub const ParsedRequestSpans = struct {
         var out = ParsedRequest{
             .method = self.method,
             .path = self.path_span.slice(raw),
+            .authority = if (self.authority_span) |a| a.slice(raw) else null,
             .header_count = self.header_count,
             .content_length = self.content_length,
             .chunked = self.chunked,
@@ -129,9 +131,25 @@ pub const ParsedRequestSpans = struct {
 /// NOTE: `path` and `headers` borrow directly from the `raw` slice passed to
 /// `parseHttp1Head`. If your caller grows or reallocates the buffer while reading
 /// a large request body, use `parseHttp1HeadSpans` so slice pointers cannot dangle.
+pub const ParsedAuthority = struct {
+    /// Canonical host without brackets (for IPv6), port, or trailing FQDN dot.
+    host: []const u8,
+    port: ?u16 = null,
+    is_ipv6: bool = false,
+};
+
+pub const AbsoluteRequestTarget = struct {
+    authority: []const u8,
+    default_port: u16,
+    /// Origin-form path component (empty when the target omitted a path, or starting with '/' or '?').
+    origin_path: []const u8,
+};
+
 pub const ParsedRequest = struct {
     method: Method,
     path: []const u8,
+    /// Single validated HTTP authority from `Host` or an absolute-form request-target.
+    authority: ?[]const u8 = null,
     headers: [headers_max]Header = undefined,
     header_count: u32 = 0,
     content_length: ?u64 = null,
@@ -146,7 +164,18 @@ pub const ParsedRequest = struct {
                 return hdr.value;
             }
         }
+        if (std.ascii.eqlIgnoreCase(target_name, "host")) {
+            return self.authority;
+        }
         return null;
+    }
+
+    /// Returns the origin-form request path, stripping `http://authority` or `https://authority`
+    /// when the request-target used absolute-form.
+    pub fn originPath(self: *const ParsedRequest) []const u8 {
+        const abs = (parseAbsoluteRequestTarget(self.path) catch return self.path) orelse return self.path;
+        if (abs.origin_path.len == 0) return "/";
+        return abs.origin_path;
     }
 };
 
@@ -161,6 +190,9 @@ pub const ParseError = error{
     AmbiguousFraming,
     DuplicateContentLength,
     InvalidContentLength,
+    DuplicateHost,
+    InvalidHost,
+    AmbiguousAuthority,
 };
 
 pub const OutboundRequest = struct {
@@ -200,6 +232,120 @@ fn isCleanTargetOrHost(s: []const u8) bool {
         if (c <= 0x20 or c >= 0x7F) return false;
     }
     return true;
+}
+
+fn parseAuthorityPort(port_str: []const u8) error{InvalidHost}!u16 {
+    if (port_str.len == 0 or port_str.len > 5) return error.InvalidHost;
+    for (port_str) |ch| {
+        if (ch < '0' or ch > '9') return error.InvalidHost;
+    }
+    const port = std.fmt.parseInt(u16, port_str, 10) catch return error.InvalidHost;
+    if (port == 0) return error.InvalidHost;
+    return port;
+}
+
+/// Validates an HTTP `Host` / `:authority` value per RFC 9110 §7.2 (no userinfo, no path/query,
+/// valid bracketed IPv6 or DNS/IPv4 host, optional non-zero `u16` port).
+pub fn parseAuthority(raw: []const u8) error{InvalidHost}!ParsedAuthority {
+    if (raw.len == 0 or raw.len > 255) return error.InvalidHost;
+    for (raw) |ch| {
+        if (ch <= 0x20 or ch >= 0x7F) return error.InvalidHost;
+        switch (ch) {
+            '@', '/', '?', '#', '\\', ',' => return error.InvalidHost,
+            else => {},
+        }
+    }
+
+    if (raw[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, raw, ']') orelse return error.InvalidHost;
+        const addr = raw[1..close];
+        if (addr.len < 2 or std.mem.indexOfScalar(u8, addr, '%') != null) return error.InvalidHost;
+        _ = std.Io.net.Ip6Address.parse(addr, 0) catch return error.InvalidHost;
+        const rest = raw[close + 1 ..];
+        const port: ?u16 = if (rest.len == 0)
+            null
+        else if (rest[0] == ':')
+            try parseAuthorityPort(rest[1..])
+        else
+            return error.InvalidHost;
+        return .{ .host = addr, .port = port, .is_ipv6 = true };
+    }
+
+    if (std.mem.indexOfAny(u8, raw, "[]") != null) return error.InvalidHost;
+    var host_part = raw;
+    var port: ?u16 = null;
+    if (std.mem.indexOfScalar(u8, raw, ':')) |colon| {
+        if (std.mem.indexOfScalarPos(u8, raw, colon + 1, ':') != null) return error.InvalidHost;
+        host_part = raw[0..colon];
+        port = try parseAuthorityPort(raw[colon + 1 ..]);
+    }
+    if (host_part.len == 0) return error.InvalidHost;
+
+    // Strip at most one trailing FQDN dot; reject bare "." or empty labels ("..").
+    const canonical = if (host_part[host_part.len - 1] == '.')
+        host_part[0 .. host_part.len - 1]
+    else
+        host_part;
+    if (canonical.len == 0 or canonical[0] == '.' or canonical[canonical.len - 1] == '.') {
+        return error.InvalidHost;
+    }
+
+    var prev_dot = false;
+    for (canonical) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or
+            (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or
+            ch == '.' or ch == '-' or ch == '_';
+        if (!ok) return error.InvalidHost;
+        if (ch == '.') {
+            if (prev_dot) return error.InvalidHost;
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+    }
+
+    return .{ .host = canonical, .port = port, .is_ipv6 = false };
+}
+
+/// Returns true when `a` and `b` are valid authorities denoting the same host and effective port.
+pub fn authoritiesMatch(a: []const u8, b: []const u8, default_port: ?u16) bool {
+    const left = parseAuthority(a) catch return false;
+    const right = parseAuthority(b) catch return false;
+    if (left.is_ipv6 != right.is_ipv6) return false;
+    if ((left.port orelse default_port) != (right.port orelse default_port)) return false;
+    if (left.is_ipv6) {
+        const lip = std.Io.net.Ip6Address.parse(left.host, 0) catch return false;
+        const rip = std.Io.net.Ip6Address.parse(right.host, 0) catch return false;
+        return std.mem.eql(u8, &lip.bytes, &rip.bytes);
+    }
+    return std.ascii.eqlIgnoreCase(left.host, right.host);
+}
+
+/// Parses an absolute-form `http://` or `https://` request-target into its validated authority,
+/// default scheme port, and origin-form path component. Returns `null` for non-absolute targets.
+pub fn parseAbsoluteRequestTarget(target: []const u8) error{InvalidHost}!?AbsoluteRequestTarget {
+    var default_port: u16 = 0;
+    var rest: []const u8 = undefined;
+    if (target.len >= 7 and std.ascii.eqlIgnoreCase(target[0..7], "http://")) {
+        default_port = 80;
+        rest = target[7..];
+    } else if (target.len >= 8 and std.ascii.eqlIgnoreCase(target[0..8], "https://")) {
+        default_port = 443;
+        rest = target[8..];
+    } else {
+        return null;
+    }
+
+    const sep = std.mem.indexOfAny(u8, rest, "/?");
+    const authority = if (sep) |idx| rest[0..idx] else rest;
+    _ = try parseAuthority(authority);
+    const origin_path = if (sep) |idx| rest[idx..] else "";
+    return .{
+        .authority = authority,
+        .default_port = default_port,
+        .origin_path = origin_path,
+    };
 }
 
 /// Validates a `Transfer-Encoding` header value as an ordered comma-separated token list.
@@ -386,6 +532,7 @@ pub fn parseHttp1HeadSpans(raw: []const u8) ParseError!ParsedRequestSpans {
     var spans = ParsedRequestSpans{
         .method = parsed.method,
         .path_span = sliceToSpan(raw.ptr, parsed.path),
+        .authority_span = if (parsed.authority) |a| sliceToSpan(raw.ptr, a) else null,
         .header_count = parsed.header_count,
         .content_length = parsed.content_length,
         .chunked = parsed.chunked,
@@ -437,8 +584,11 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
         .body_offset = @intCast(head_end + 4),
     };
 
+    const abs_target = try parseAbsoluteRequestTarget(path);
+
     var has_content_length = false;
     var has_transfer_encoding = false;
+    var host_value: ?[]const u8 = null;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         if (line[0] == ' ' or line[0] == '\t') return error.ObsoleteLineFolding;
@@ -455,7 +605,11 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
         if (!isCleanValue(raw_val)) return error.InvalidHeader;
         const value = std.mem.trim(u8, raw_val, " \t");
 
-        if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
+        if (std.ascii.eqlIgnoreCase(name, "Host")) {
+            if (host_value != null) return error.DuplicateHost;
+            _ = try parseAuthority(value);
+            host_value = value;
+        } else if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
             if (has_content_length) return error.DuplicateContentLength;
             has_content_length = true;
             if (value.len == 0) return error.InvalidContentLength;
@@ -475,6 +629,18 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
     }
 
     if (has_content_length and has_transfer_encoding) return error.AmbiguousFraming;
+    if (abs_target) |abs| {
+        if (host_value) |hv| {
+            if (!authoritiesMatch(abs.authority, hv, abs.default_port)) {
+                return error.AmbiguousAuthority;
+            }
+            req.authority = hv;
+        } else {
+            req.authority = abs.authority;
+        }
+    } else if (host_value) |hv| {
+        req.authority = hv;
+    }
 
     return req;
 }
@@ -563,4 +729,83 @@ test {
     _ = streaming;
     _ = h2_driver;
     _ = quic_h3;
+}
+
+test "parseAuthority and parseHttp1Head validate canonical authority and reject ambiguous Host headers" {
+    const dns = try parseAuthority("API.Example.COM.:8443");
+    try std.testing.expectEqualStrings("API.Example.COM", dns.host);
+    try std.testing.expectEqual(@as(?u16, 8443), dns.port);
+    try std.testing.expect(!dns.is_ipv6);
+
+    const v6 = try parseAuthority("[::1]:8443");
+    try std.testing.expectEqualStrings("::1", v6.host);
+    try std.testing.expectEqual(@as(?u16, 8443), v6.port);
+    try std.testing.expect(v6.is_ipv6);
+
+    try std.testing.expect(authoritiesMatch("example.com", "EXAMPLE.COM.:80", 80));
+    try std.testing.expect(authoritiesMatch("[::1]:443", "[0:0:0:0:0:0:0:1]", 443));
+    try std.testing.expect(!authoritiesMatch("example.com:8080", "example.com", 80));
+    try std.testing.expect(!authoritiesMatch("a.example.com", "b.example.com", 80));
+
+    // Rejected authority syntax
+    const invalid_hosts = [_][]const u8{
+        "",
+        "user@example.com",
+        "example.com/path",
+        "example.com?q=1",
+        "example.com#frag",
+        "example.com:0",
+        "example.com:70000",
+        "example.com:abc",
+        "example.com:",
+        "a b.example.com",
+        "::1",
+        "[::1",
+        "[::1]:",
+        "[::1%25eth0]:443",
+        ".example.com",
+        "a..b.example.com",
+        "example.com..",
+    };
+    for (invalid_hosts) |bad| {
+        try std.testing.expectError(error.InvalidHost, parseAuthority(bad));
+    }
+
+    // Duplicate Host headers must be rejected at the HTTP/1.1 boundary.
+    try std.testing.expectError(
+        error.DuplicateHost,
+        parseHttp1Head("GET / HTTP/1.1\r\nHost: a.example.com\r\nHost: b.example.com\r\n\r\n"),
+    );
+    try std.testing.expectError(
+        error.DuplicateHost,
+        parseHttp1Head("GET / HTTP/1.1\r\nHost: a.example.com\r\nhost: a.example.com\r\n\r\n"),
+    );
+    try std.testing.expectError(
+        error.InvalidHost,
+        parseHttp1Head("GET / HTTP/1.1\r\nHost: \r\n\r\n"),
+    );
+    try std.testing.expectError(
+        error.InvalidHost,
+        parseHttp1Head("GET / HTTP/1.1\r\nHost: user@evil.example\r\n\r\n"),
+    );
+
+    // Absolute-form request-target must match Host (if present) and expose originPath().
+    const abs_ok = try parseHttp1Head(
+        "GET http://api.example.com/v1/items?k=1 HTTP/1.1\r\nHost: API.EXAMPLE.COM.:80\r\n\r\n",
+    );
+    try std.testing.expectEqualStrings("API.EXAMPLE.COM.:80", abs_ok.authority.?);
+    try std.testing.expectEqualStrings("/v1/items?k=1", abs_ok.originPath());
+
+    const abs_no_host = try parseHttp1Head("GET https://[::1]:8443 HTTP/1.1\r\n\r\n");
+    try std.testing.expectEqualStrings("[::1]:8443", abs_no_host.authority.?);
+    try std.testing.expectEqualStrings("/", abs_no_host.originPath());
+
+    try std.testing.expectError(
+        error.AmbiguousAuthority,
+        parseHttp1Head("GET http://a.example.com/v1 HTTP/1.1\r\nHost: b.example.com\r\n\r\n"),
+    );
+    try std.testing.expectError(
+        error.AmbiguousAuthority,
+        parseHttp1Head("GET http://a.example.com:8080/v1 HTTP/1.1\r\nHost: a.example.com\r\n\r\n"),
+    );
 }

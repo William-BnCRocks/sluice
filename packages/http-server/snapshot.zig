@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const http_wire = @import("http_wire");
 
 pub const exact_routes_max: u32 = 256;
 comptime {
@@ -402,9 +403,14 @@ pub const IngressSnapshot = struct {
     /// prefix wins), falling back to the single one-label wildcard route if present.
     pub fn matchHttp(self: *const IngressSnapshot, raw_host: []const u8, raw_path: []const u8) ?*const IngressRoute {
         assert(self.exact_count <= exact_routes_max);
-        const host = extractHostWithoutPort(raw_host);
+        const parsed_auth = http_wire.parseAuthority(std.mem.trim(u8, raw_host, " \t")) catch return null;
+        const host = parsed_auth.host;
         if (host.len == 0) return null;
-        const clean_path = if (std.mem.indexOfScalar(u8, raw_path, '?')) |q| raw_path[0..q] else raw_path;
+        const norm_path = if ((http_wire.parseAbsoluteRequestTarget(raw_path) catch return null)) |abs|
+            (if (abs.origin_path.len == 0 or abs.origin_path[0] == '?') "/" else abs.origin_path)
+        else
+            raw_path;
+        const clean_path = if (std.mem.indexOfScalar(u8, norm_path, '?')) |q| norm_path[0..q] else norm_path;
 
         var best: ?*const IngressRoute = null;
         var best_len: usize = 0;
@@ -1227,4 +1233,18 @@ test "SnapshotStore 100-seed deterministic mid-flight snapshot-swap, per-upstrea
         const l_drain = store.beginListenerDrain(now_ns, 1_000);
         try std.testing.expect(l_drain == .proved_zero);
     }
+}
+
+test "IngressSnapshot.matchHttp fails closed on malformed authority strings" {
+    var store = SnapshotStore{};
+    const routes = [_]RouteSpec{
+        .{ .host = "api.example.com", .path_prefix = "/", .upstream_host = "127.0.0.1", .upstream_port = 8080 },
+    };
+    try std.testing.expectEqual(ApplyResult{ .applied = 1 }, store.apply(&routes, .required, .overwrite_and_strip));
+    const snap = store.active();
+    try std.testing.expect(snap.matchHttp("api.example.com:443", "/ok") != null);
+    try std.testing.expect(snap.matchHttp("user@api.example.com", "/ok") == null);
+    try std.testing.expect(snap.matchHttp("api.example.com/evil", "/ok") == null);
+    try std.testing.expect(snap.matchHttp("api.example.com:99999", "/ok") == null);
+    try std.testing.expect(snap.matchHttp("[::1", "/ok") == null);
 }
