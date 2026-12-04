@@ -21,6 +21,7 @@ pub const ws_payload_bytes_max: u32 = 4096;
 /// Largest formatted SSE event, including its trailing blank line.
 pub const sse_event_bytes_max: usize = 4096;
 pub const h2_streams_max: u32 = 8;
+/// Per-connection-lifetime cap on timed-out or peer-reset incomplete HTTP/2 streams before evicting the slot.
 const h2_stream_timeouts_max: u8 = 2;
 const h2_method_bytes = 16;
 const h2_path_bytes = 256;
@@ -1687,6 +1688,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 consumed_total += written;
                 if (written > 0) {
                     slot.last_activity_ns = now_ns;
+                    if (comptime use_h2) {
+                        if (slot.handshake_done and slot.mode == .http2 and !slot.hasAnyActiveH2Stream() and slot.request_started_ns == null) {
+                            slot.request_started_ns = now_ns;
+                        }
+                    }
                 }
             }
 
