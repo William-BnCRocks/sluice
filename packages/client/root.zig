@@ -1618,6 +1618,109 @@ pub fn requestTls13(
     return response;
 }
 
+test "requestTls13 pins hybrid PQ groups and rejects P-384-only TLS 1.3 servers" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    var leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 3600);
+    defer leaf.deinit();
+
+    const Srv = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        leaf: *pki.x509.KeyCertPair,
+        groups: [:0]const u8,
+        out_group: *u16,
+
+        fn run(ctx: @This()) void {
+            const ssl_ctx_raw = tls.ctx.createServerCtx(.{ .groups = ctx.groups }) catch return;
+            defer tls.ctx.freeCtx(ssl_ctx_raw);
+            const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
+            // Clear server group preference so the server follows the client's group order,
+            // proving that requestTls13 offers X25519MLKEM768 ahead of classical X25519.
+            _ = c.SSL_CTX_clear_options(ssl_ctx, c.SSL_OP_CIPHER_SERVER_PREFERENCE);
+            if (c.SSL_CTX_use_certificate(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.cert))) != 1) return;
+            if (c.SSL_CTX_use_PrivateKey(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.pkey))) != 1) return;
+            var peer = ctx.listener.accept(ctx.io) catch return;
+            defer peer.close(ctx.io);
+            const ssl = c.SSL_new(ssl_ctx) orelse return;
+            defer c.SSL_free(ssl);
+            if (c.SSL_set_fd(ssl, @intCast(peer.handle())) != 1) return;
+            if (c.SSL_accept(ssl) != 1) return;
+            ctx.out_group.* = tls.ctx.negotiatedGroupId(ssl);
+            var req_buf: [512]u8 = undefined;
+            const n = c.SSL_read(ssl, &req_buf, req_buf.len);
+            if (n > 0) {
+                const resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                _ = c.SSL_write(ssl, resp.ptr, @intCast(resp.len));
+            }
+            _ = c.SSL_shutdown(ssl);
+        }
+    };
+
+    // 1. Server offering only P-384 is rejected by requestTls13.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener.close(io);
+        var neg_group: u16 = 0;
+        const th = try std.Thread.spawn(.{}, Srv.run, .{Srv{
+            .io = io,
+            .listener = &listener,
+            .leaf = &leaf,
+            .groups = "P-384",
+            .out_group = &neg_group,
+        }});
+        defer th.join();
+
+        var wire: [1024]u8 = undefined;
+        var rbuf: [1024]u8 = undefined;
+        try std.testing.expectError(
+            error.TlsHandshakeFailed,
+            requestTls13(
+                io,
+                listener.bound_addr,
+                .{
+                    .verify_peer = false,
+                    .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2000, .total_timeout_ms = 5000 },
+                },
+                &wire,
+                &rbuf,
+            ),
+        );
+        try std.testing.expectEqual(@as(u16, 0), neg_group);
+    }
+
+    // 2. Server offering X25519:X25519MLKEM768 negotiates hybrid X25519MLKEM768 (0x11EC) with requestTls13.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener.close(io);
+        var neg_group: u16 = 0;
+        const th = try std.Thread.spawn(.{}, Srv.run, .{Srv{
+            .io = io,
+            .listener = &listener,
+            .leaf = &leaf,
+            .groups = "X25519:X25519MLKEM768",
+            .out_group = &neg_group,
+        }});
+        defer th.join();
+
+        var wire: [1024]u8 = undefined;
+        var rbuf: [1024]u8 = undefined;
+        const res = try requestTls13(
+            io,
+            listener.bound_addr,
+            .{
+                .verify_peer = false,
+                .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2000, .total_timeout_ms = 5000 },
+            },
+            &wire,
+            &rbuf,
+        );
+        try std.testing.expectEqual(@as(u16, 200), res.status);
+        try std.testing.expectEqual(tls.ctx.hybrid_x25519_mlkem768_id, neg_group);
+    }
+}
+
 test "SSRF filter blocks private, metadata, IPv6 transition ranges, and fd00:ec2::254" {
     try std.testing.expect(isSsrfBlocked(.{ .v4 = .{ 127, 0, 0, 1 } }));
     try std.testing.expect(isSsrfBlocked(.{ .v4 = .{ 10, 0, 0, 5 } }));
@@ -2741,107 +2844,4 @@ test "requestTls13 enforces idle_timeout_ms and CancelToken during stalled TLS n
     }, &wire, &resp));
     const cancel_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - cancel_start, std.time.ns_per_ms);
     try std.testing.expect(cancel_ms < 1_000);
-}
-
-test "requestTls13 pins hybrid PQ groups and rejects P-384-only TLS 1.3 servers" {
-    if (!build_options.enable_tls or builtin.os.tag == .windows) return;
-    const io = std.testing.io;
-
-    var leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 3600);
-    defer leaf.deinit();
-
-    const Srv = struct {
-        io: std.Io,
-        listener: *core_io.os_driver.TcpListener,
-        leaf: *pki.x509.KeyCertPair,
-        groups: [:0]const u8,
-        out_group: *u16,
-
-        fn run(ctx: @This()) void {
-            const ssl_ctx_raw = tls.ctx.createServerCtx(.{ .groups = ctx.groups }) catch return;
-            defer tls.ctx.freeCtx(ssl_ctx_raw);
-            const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
-            // Clear server group preference so the server follows the client's group order,
-            // proving that requestTls13 offers X25519MLKEM768 ahead of classical X25519.
-            _ = c.SSL_CTX_clear_options(ssl_ctx, c.SSL_OP_CIPHER_SERVER_PREFERENCE);
-            if (c.SSL_CTX_use_certificate(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.cert))) != 1) return;
-            if (c.SSL_CTX_use_PrivateKey(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.pkey))) != 1) return;
-            var peer = ctx.listener.accept(ctx.io) catch return;
-            defer peer.close(ctx.io);
-            const ssl = c.SSL_new(ssl_ctx) orelse return;
-            defer c.SSL_free(ssl);
-            if (c.SSL_set_fd(ssl, @intCast(peer.handle())) != 1) return;
-            if (c.SSL_accept(ssl) != 1) return;
-            ctx.out_group.* = tls.ctx.negotiatedGroupId(ssl);
-            var req_buf: [512]u8 = undefined;
-            const n = c.SSL_read(ssl, &req_buf, req_buf.len);
-            if (n > 0) {
-                const resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-                _ = c.SSL_write(ssl, resp.ptr, @intCast(resp.len));
-            }
-            _ = c.SSL_shutdown(ssl);
-        }
-    };
-
-    // 1. Server offering only P-384 is rejected by requestTls13.
-    {
-        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
-        defer listener.close(io);
-        var neg_group: u16 = 0;
-        const th = try std.Thread.spawn(.{}, Srv.run, .{Srv{
-            .io = io,
-            .listener = &listener,
-            .leaf = &leaf,
-            .groups = "P-384",
-            .out_group = &neg_group,
-        }});
-        defer th.join();
-
-        var wire: [1024]u8 = undefined;
-        var rbuf: [1024]u8 = undefined;
-        try std.testing.expectError(
-            error.TlsHandshakeFailed,
-            requestTls13(
-                io,
-                listener.bound_addr,
-                .{
-                    .verify_peer = false,
-                    .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2000, .total_timeout_ms = 5000 },
-                },
-                &wire,
-                &rbuf,
-            ),
-        );
-        try std.testing.expectEqual(@as(u16, 0), neg_group);
-    }
-
-    // 2. Server offering X25519:X25519MLKEM768 negotiates hybrid X25519MLKEM768 (0x11EC) with requestTls13.
-    {
-        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
-        defer listener.close(io);
-        var neg_group: u16 = 0;
-        const th = try std.Thread.spawn(.{}, Srv.run, .{Srv{
-            .io = io,
-            .listener = &listener,
-            .leaf = &leaf,
-            .groups = "X25519:X25519MLKEM768",
-            .out_group = &neg_group,
-        }});
-        defer th.join();
-
-        var wire: [1024]u8 = undefined;
-        var rbuf: [1024]u8 = undefined;
-        const res = try requestTls13(
-            io,
-            listener.bound_addr,
-            .{
-                .verify_peer = false,
-                .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2000, .total_timeout_ms = 5000 },
-            },
-            &wire,
-            &rbuf,
-        );
-        try std.testing.expectEqual(@as(u16, 200), res.status);
-        try std.testing.expectEqual(tls.ctx.hybrid_x25519_mlkem768_id, neg_group);
-    }
 }
