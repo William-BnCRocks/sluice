@@ -220,7 +220,7 @@ pub fn main(init: std.process.Init) !void {
 
     const verify_peer = (cacert != null or !insecure);
     const verify_identity_name = resolveVerifyName(connected_host, sni, sni_explicit);
-    const ssl_ctx_raw = try buildClientTlsCtx(io, cacert, cert, key, insecure);
+    const ssl_ctx_raw = try buildClientTlsCtx(io, cacert, cert, key, verify_peer);
     defer tls.ctx.freeCtx(ssl_ctx_raw);
     const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
 
@@ -292,9 +292,8 @@ fn buildClientTlsCtx(
     cacert: ?[]const u8,
     cert: ?[]const u8,
     key: ?[]const u8,
-    insecure: bool,
+    verify_peer: bool,
 ) !*anyopaque {
-    const verify_peer = (cacert != null or !insecure);
     const ssl_ctx_raw = try tls.ctx.createClientCtx(.{
         .verify_peer = verify_peer,
         .use_default_verify_paths = verify_peer and cacert == null,

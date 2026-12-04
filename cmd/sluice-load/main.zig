@@ -204,10 +204,9 @@ fn buildLoadTlsCtx(
     cacert: ?[]const u8,
     cert: ?[]const u8,
     key: ?[]const u8,
-    insecure: bool,
+    verify_peer: bool,
     for_quic: bool,
 ) !*anyopaque {
-    const verify_peer = (cacert != null or !insecure);
     const ssl_ctx_raw = try tls.ctx.createClientCtx(.{
         .verify_peer = verify_peer,
         .use_default_verify_paths = verify_peer and cacert == null,
@@ -494,7 +493,7 @@ pub fn main(init: std.process.Init) !void {
     const ip = try parseIpv4(host);
     const verify_peer = (cacert != null or !insecure);
     const verify_name = resolveVerifyName(host, sni, sni_explicit);
-    const ssl_ctx_raw = try buildLoadTlsCtx(io, cacert, cert, key, insecure, proto == .h3);
+    const ssl_ctx_raw = try buildLoadTlsCtx(io, cacert, cert, key, verify_peer, proto == .h3);
     defer tls.ctx.freeCtx(ssl_ctx_raw);
     const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
 
@@ -584,7 +583,7 @@ test "sluice-load buildLoadTlsCtx enforces peer identity verification and pins h
     const ca_path = try tmp.dir.realPathFileAlloc(io, "root.pem", std.testing.allocator);
     defer std.testing.allocator.free(ca_path);
 
-    const cli_raw = try buildLoadTlsCtx(io, ca_path, null, null, false, false);
+    const cli_raw = try buildLoadTlsCtx(io, ca_path, null, null, true, false);
     defer tls.ctx.freeCtx(cli_raw);
     const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(cli_raw));
 

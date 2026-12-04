@@ -110,18 +110,104 @@ fn lineNumberAt(source: []const u8, byte_offset: usize) usize {
     return line;
 }
 
-/// Decodes a Zig identifier token lexeme, stripping `@"..."` quotes when present.
-fn decodeIdent(raw: []const u8) []const u8 {
+fn hexVal(ch: u8) ?u8 {
+    if (ch >= '0' and ch <= '9') return ch - '0';
+    if (ch >= 'a' and ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' and ch <= 'F') return ch - 'A' + 10;
+    return null;
+}
+
+fn unescapeZigBytes(inner: []const u8, buf: *[128]u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, inner, '\\') == null) return inner;
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < inner.len and out_len < buf.len) {
+        if (inner[i] != '\\' or i + 1 >= inner.len) {
+            buf[out_len] = inner[i];
+            out_len += 1;
+            i += 1;
+            continue;
+        }
+        const esc = inner[i + 1];
+        switch (esc) {
+            'n' => {
+                buf[out_len] = '\n';
+                out_len += 1;
+                i += 2;
+            },
+            'r' => {
+                buf[out_len] = '\r';
+                out_len += 1;
+                i += 2;
+            },
+            't' => {
+                buf[out_len] = '\t';
+                out_len += 1;
+                i += 2;
+            },
+            '\\', '"', '\'' => {
+                buf[out_len] = esc;
+                out_len += 1;
+                i += 2;
+            },
+            'x' => {
+                if (i + 3 < inner.len) {
+                    if (hexVal(inner[i + 2])) |hi| {
+                        if (hexVal(inner[i + 3])) |lo| {
+                            buf[out_len] = (hi << 4) | lo;
+                            out_len += 1;
+                            i += 4;
+                            continue;
+                        }
+                    }
+                }
+                buf[out_len] = inner[i];
+                out_len += 1;
+                i += 1;
+            },
+            'u' => {
+                if (i + 3 < inner.len and inner[i + 2] == '{') {
+                    if (std.mem.indexOfScalarPos(u8, inner, i + 3, '}')) |close_brace| {
+                        const hex_slice = inner[i + 3 .. close_brace];
+                        if (std.fmt.parseInt(u21, hex_slice, 16) catch null) |cp| {
+                            var utf8_tmp: [4]u8 = undefined;
+                            if (std.unicode.utf8Encode(cp, &utf8_tmp) catch null) |enc_len| {
+                                if (out_len + enc_len <= buf.len) {
+                                    @memcpy(buf[out_len .. out_len + enc_len], utf8_tmp[0..enc_len]);
+                                    out_len += enc_len;
+                                    i = close_brace + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                buf[out_len] = inner[i];
+                out_len += 1;
+                i += 1;
+            },
+            else => {
+                buf[out_len] = esc;
+                out_len += 1;
+                i += 2;
+            },
+        }
+    }
+    return buf[0..out_len];
+}
+
+/// Decodes a Zig identifier token lexeme, stripping `@"..."` quotes and unescaping when present.
+fn decodeIdent(raw: []const u8, buf: *[128]u8) []const u8 {
     if (raw.len >= 3 and raw[0] == '@' and raw[1] == '"' and raw[raw.len - 1] == '"') {
-        return raw[2 .. raw.len - 1];
+        return unescapeZigBytes(raw[2 .. raw.len - 1], buf);
     }
     return raw;
 }
 
-/// Unquotes a Zig string literal token `"..."`.
-fn decodeStringLiteral(raw: []const u8) ?[]const u8 {
+/// Unquotes and unescapes a Zig string literal token `"..."`.
+fn decodeStringLiteral(raw: []const u8, buf: *[128]u8) ?[]const u8 {
     if (raw.len >= 2 and raw[0] == '"' and raw[raw.len - 1] == '"') {
-        return raw[1 .. raw.len - 1];
+        return unescapeZigBytes(raw[1 .. raw.len - 1], buf);
     }
     return null;
 }
@@ -197,11 +283,12 @@ fn isValidVerifyPeerCall(source: []const u8, items: []const TokenSlice, callee_e
     if (start >= end) return false;
 
     var has_verify_peer = false;
+    var esc_buf: [128]u8 = undefined;
     for (items[start..end]) |tok| {
         switch (tok.tag) {
             .period, .pipe => {},
             .identifier => {
-                const id = decodeIdent(source[tok.loc.start..tok.loc.end]);
+                const id = decodeIdent(source[tok.loc.start..tok.loc.end], &esc_buf);
                 if (!isAllowedVerifyFlagIdent(id)) return false;
                 if (std.mem.eql(u8, id, "SSL_VERIFY_PEER")) has_verify_peer = true;
             },
@@ -219,7 +306,7 @@ const FieldBuiltinCall = struct {
 };
 
 /// Parses `@field(lhs_expr, "field_name")` starting at `builtin_idx`.
-fn parseFieldBuiltin(source: []const u8, items: []const TokenSlice, builtin_idx: usize) ?FieldBuiltinCall {
+fn parseFieldBuiltin(source: []const u8, items: []const TokenSlice, builtin_idx: usize, esc_buf: *[128]u8) ?FieldBuiltinCall {
     if (builtin_idx + 1 >= items.len or items[builtin_idx + 1].tag != .l_paren) return null;
     const lhs_start = builtin_idx + 2;
     var depth: u32 = 0;
@@ -249,7 +336,7 @@ fn parseFieldBuiltin(source: []const u8, items: []const TokenSlice, builtin_idx:
     if (c_idx + 1 >= r_idx) return null;
     const field_tok = items[c_idx + 1];
     if (field_tok.tag != .string_literal) return null;
-    const field_name = decodeStringLiteral(source[field_tok.loc.start..field_tok.loc.end]) orelse return null;
+    const field_name = decodeStringLiteral(source[field_tok.loc.start..field_tok.loc.end], esc_buf) orelse return null;
     return .{
         .lhs_start = lhs_start,
         .lhs_end = c_idx,
@@ -266,17 +353,55 @@ fn rangeHasSocketNamespace(
     aliases: []const []const u8,
 ) bool {
     if (start >= end or end > items.len) return false;
+    var esc_buf: [128]u8 = undefined;
     for (items[start..end]) |tok| {
         if (tok.tag == .identifier) {
-            const id = decodeIdent(source[tok.loc.start..tok.loc.end]);
+            const id = decodeIdent(source[tok.loc.start..tok.loc.end], &esc_buf);
             if (isSocketNamespace(id, aliases)) return true;
         } else if (tok.tag == .string_literal) {
-            if (decodeStringLiteral(source[tok.loc.start..tok.loc.end])) |s| {
+            if (decodeStringLiteral(source[tok.loc.start..tok.loc.end], &esc_buf)) |s| {
                 if (isSocketNamespace(s, aliases)) return true;
             }
         }
     }
     return false;
+}
+
+/// Unwraps grouped receiver expressions like `(std.posix).socket` or `((os)).socket`
+/// while excluding function-call receivers like `foo().socket`.
+fn unwrapReceiverIdentBeforePeriod(
+    source: []const u8,
+    items: []const TokenSlice,
+    period_idx: usize,
+    esc_buf: *[128]u8,
+) ?[]const u8 {
+    if (period_idx == 0) return null;
+    var cur: usize = period_idx - 1;
+    while (items[cur].tag == .r_paren) {
+        var depth: u32 = 1;
+        var k: usize = cur;
+        var matched_open: ?usize = null;
+        while (k > 0) {
+            k -= 1;
+            if (items[k].tag == .r_paren) {
+                depth += 1;
+            } else if (items[k].tag == .l_paren) {
+                depth -= 1;
+                if (depth == 0) {
+                    matched_open = k;
+                    break;
+                }
+            }
+        }
+        const open_idx = matched_open orelse return null;
+        if (open_idx + 1 >= cur) return null;
+        if (open_idx > 0 and (items[open_idx - 1].tag == .identifier or items[open_idx - 1].tag == .builtin)) {
+            return null;
+        }
+        cur -= 1;
+    }
+    if (items[cur].tag != .identifier) return null;
+    return decodeIdent(source[items[cur].loc.start..items[cur].loc.end], esc_buf);
 }
 
 fn scanSource(
@@ -296,42 +421,58 @@ fn scanSource(
         try tokens.append(allocator, .{ .tag = tok.tag, .loc = tok.loc });
     }
 
-    // Collect namespace aliases like `const os = std.posix;`, `const sys = std.posix.system;`, etc.
+    // Collect namespace aliases to a fixed point so declaration order does not matter.
     var socket_aliases: std.ArrayList([]const u8) = .empty;
-    defer socket_aliases.deinit(allocator);
+    var alias_buffers: std.ArrayList([]u8) = .empty;
+    defer {
+        for (alias_buffers.items) |b| allocator.free(b);
+        alias_buffers.deinit(allocator);
+        socket_aliases.deinit(allocator);
+    }
 
     const items = tokens.items;
-    for (items, 0..) |tok, i| {
-        if ((tok.tag == .keyword_const or tok.tag == .keyword_var) and i + 3 < items.len and
-            items[i + 1].tag == .identifier and
-            items[i + 2].tag == .equal)
-        {
-            const alias_name = decodeIdent(source[items[i + 1].loc.start..items[i + 1].loc.end]);
-            var j: usize = i + 3;
-            var rhs_has_std_or_alias = false;
-            var rhs_has_os_ns = false;
-            var rhs_calls_fn = false;
-            while (j < items.len and items[j].tag != .semicolon) : (j += 1) {
-                if (items[j].tag == .l_paren) {
-                    rhs_calls_fn = true;
-                } else if (items[j].tag == .identifier) {
-                    const id = decodeIdent(source[items[j].loc.start..items[j].loc.end]);
-                    if (std.mem.eql(u8, id, "std") or isSocketNamespace(id, socket_aliases.items)) {
-                        rhs_has_std_or_alias = true;
-                    }
-                    if (isSocketNamespace(id, socket_aliases.items)) {
-                        rhs_has_os_ns = true;
-                    }
-                } else if (items[j].tag == .string_literal) {
-                    if (decodeStringLiteral(source[items[j].loc.start..items[j].loc.end])) |s| {
-                        if (isSocketNamespace(s, socket_aliases.items)) {
+    var progress = true;
+    while (progress) {
+        progress = false;
+        for (items, 0..) |tok, i| {
+            if ((tok.tag == .keyword_const or tok.tag == .keyword_var) and i + 3 < items.len and
+                items[i + 1].tag == .identifier and
+                items[i + 2].tag == .equal)
+            {
+                var lhs_buf: [128]u8 = undefined;
+                const alias_name = decodeIdent(source[items[i + 1].loc.start..items[i + 1].loc.end], &lhs_buf);
+                if (isSocketNamespace(alias_name, socket_aliases.items)) continue;
+                var j: usize = i + 3;
+                var rhs_has_std_or_alias = false;
+                var rhs_has_os_ns = false;
+                var rhs_calls_fn = false;
+                while (j < items.len and items[j].tag != .semicolon) : (j += 1) {
+                    if (items[j].tag == .l_paren) {
+                        rhs_calls_fn = true;
+                    } else if (items[j].tag == .identifier) {
+                        var rhs_buf: [128]u8 = undefined;
+                        const id = decodeIdent(source[items[j].loc.start..items[j].loc.end], &rhs_buf);
+                        if (std.mem.eql(u8, id, "std") or isSocketNamespace(id, socket_aliases.items)) {
+                            rhs_has_std_or_alias = true;
+                        }
+                        if (isSocketNamespace(id, socket_aliases.items)) {
                             rhs_has_os_ns = true;
+                        }
+                    } else if (items[j].tag == .string_literal) {
+                        var str_buf: [128]u8 = undefined;
+                        if (decodeStringLiteral(source[items[j].loc.start..items[j].loc.end], &str_buf)) |s| {
+                            if (isSocketNamespace(s, socket_aliases.items)) {
+                                rhs_has_os_ns = true;
+                            }
                         }
                     }
                 }
-            }
-            if (!rhs_calls_fn and rhs_has_std_or_alias and rhs_has_os_ns) {
-                try socket_aliases.append(allocator, alias_name);
+                if (!rhs_calls_fn and rhs_has_std_or_alias and rhs_has_os_ns) {
+                    const duped = try allocator.dupe(u8, alias_name);
+                    try alias_buffers.append(allocator, duped);
+                    try socket_aliases.append(allocator, duped);
+                    progress = true;
+                }
             }
         }
     }
@@ -383,7 +524,8 @@ fn scanSource(
         if (tok.tag == .builtin) {
             const b_lex = source[tok.loc.start..tok.loc.end];
             if (std.mem.eql(u8, b_lex, "@field")) {
-                if (parseFieldBuiltin(source, items, i)) |fb| {
+                var fb_buf: [128]u8 = undefined;
+                if (parseFieldBuiltin(source, items, i, &fb_buf)) |fb| {
                     for (rules, 0..) |rule, r_idx| {
                         const matched = switch (rule.kind) {
                             .ident => std.mem.eql(u8, fb.field_name, rule.ident),
@@ -406,7 +548,8 @@ fn scanSource(
         }
 
         if (tok.tag != .identifier) continue;
-        const lexeme = decodeIdent(source[tok.loc.start..tok.loc.end]);
+        var lex_buf: [128]u8 = undefined;
+        const lexeme = decodeIdent(source[tok.loc.start..tok.loc.end], &lex_buf);
 
         for (rules, 0..) |rule, r_idx| {
             const matched = switch (rule.kind) {
@@ -418,8 +561,8 @@ fn scanSource(
                     if (!std.mem.eql(u8, lexeme, "socket")) break :blk false;
                     if (i < 2) break :blk false;
                     if (items[i - 1].tag != .period) break :blk false;
-                    if (items[i - 2].tag != .identifier) break :blk false;
-                    const prev_lex = decodeIdent(source[items[i - 2].loc.start..items[i - 2].loc.end]);
+                    var prev_buf: [128]u8 = undefined;
+                    const prev_lex = unwrapReceiverIdentBeforePeriod(source, items, i - 1, &prev_buf) orelse break :blk false;
                     break :blk isSocketNamespace(prev_lex, socket_aliases.items);
                 },
             };
@@ -568,5 +711,25 @@ test "audit_boundaries flags socket function aliases, @field bypasses, and cast-
             true,
         );
         try std.testing.expectEqual(@as(u32, 0), v);
+    }
+
+    // 6. Hex-escaped @field / @"...", out-of-order alias chain, and grouped (std.posix).socket receiver
+    {
+        var v: u32 = 0;
+        try scanSource(
+            "const api = backend;\n" ++
+                "const backend = std.posix;\n" ++
+                "pub fn f() void {\n" ++
+                "    _ = @field(c, \"\\x53SL_CTX_new\");\n" ++
+                "    _ = c.@\"\\x53SL_set_fd\";\n" ++
+                "    _ = (std.posix).socket;\n" ++
+                "    _ = api.socket;\n" ++
+                "}\n",
+            "packages/app/foo.zig",
+            gpa,
+            &v,
+            true,
+        );
+        try std.testing.expectEqual(@as(u32, 4), v);
     }
 }
