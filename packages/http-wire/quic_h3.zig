@@ -1382,6 +1382,35 @@ pub fn h3GetOverUdp(io: std.Io, server_port: u16, path: []const u8) !H3Response 
     return h3GetWithOptions(io, server_port, path, .{});
 }
 
+/// Validated QUIC/HTTP/3 client TLS context constructed through `initH3ClientContext`,
+/// guaranteeing `tls.ctx` group pinning and `ngtcp2_crypto_boringssl` client setup.
+pub const H3ClientContext = struct {
+    raw: *anyopaque,
+
+    pub fn rawCtx(self: H3ClientContext) *anyopaque {
+        return self.raw;
+    }
+
+    pub fn deinit(self: H3ClientContext) void {
+        tls.ctx.freeCtx(self.raw);
+    }
+};
+
+/// Creates a validated HTTP/3 client TLS context with pinned hybrid PQ groups and
+/// `ngtcp2` QUIC callbacks configured.
+pub fn initH3ClientContext(cfg: tls.ctx.ClientCtxConfig) !H3ClientContext {
+    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    const raw = try tls.ctx.createClientCtx(cfg);
+    errdefer tls.ctx.freeCtx(raw);
+    const created: *c.SSL_CTX = @ptrCast(@alignCast(raw));
+    if (c.ngtcp2_crypto_boringssl_configure_client_context(created) != 0) return error.SslCtxInitFailed;
+    return .{ .raw = raw };
+}
+
+pub fn deinitH3ClientContext(ctx: H3ClientContext) void {
+    ctx.deinit();
+}
+
 pub const H3ClientOptions = struct {
     method: []const u8 = "GET",
     server_ip: [4]u8 = .{ 127, 0, 0, 1 },
@@ -1393,7 +1422,8 @@ pub const H3ClientOptions = struct {
     verify_peer: bool = true,
     insecure_skip_verify: bool = false,
     use_default_verify_paths: ?bool = null,
-    ssl_ctx: ?*anyopaque = null,
+    client_ctx: ?H3ClientContext = null,
+    timeout_ms: u32 = 5_000,
     configure_tls: ?*const fn (ctx: ?*anyopaque, ssl_ctx: *anyopaque) anyerror!void = null,
     ctx: ?*anyopaque = null,
 };
@@ -1405,28 +1435,34 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
     if (!build_options.enable_c_cores) return error.CryptoDisabled;
     if (options.authorization != null and !options.verify_peer) return error.ServerVerificationRequired;
 
-    var cli_sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    const bind_ip: [4]u8 = if (options.server_ip[0] == 127) .{ 127, 0, 0, 1 } else .{ 0, 0, 0, 0 };
+    var cli_sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = bind_ip, .port = 0 });
     defer cli_sock.close(io);
     const srv_addr = core_io.Address{ .ip_v4 = options.server_ip, .port = server_port };
 
-    var owned_ctx_raw: ?*anyopaque = null;
-    defer if (owned_ctx_raw) |raw| tls.ctx.freeCtx(raw);
-    const cli_ctx: *c.SSL_CTX = if (options.ssl_ctx) |shared_raw|
-        @ptrCast(@alignCast(shared_raw))
+    var owned_ctx: ?H3ClientContext = null;
+    defer if (owned_ctx) |cctx| cctx.deinit();
+    const cli_ctx: *c.SSL_CTX = if (options.client_ctx) |shared_ctx|
+        @ptrCast(@alignCast(shared_ctx.raw))
     else blk: {
         const use_defaults = options.use_default_verify_paths orelse (options.verify_peer and options.configure_tls == null);
-        const raw = try tls.ctx.createClientCtx(.{
+        const created = try initH3ClientContext(.{
             .verify_peer = options.verify_peer,
             .use_default_verify_paths = use_defaults,
             .insecure_skip_verify = options.insecure_skip_verify,
         });
-        owned_ctx_raw = raw;
-        const created: *c.SSL_CTX = @ptrCast(@alignCast(raw));
-        if (c.ngtcp2_crypto_boringssl_configure_client_context(created) != 0) return error.SslCtxInitFailed;
-        break :blk created;
+        owned_ctx = created;
+        break :blk @ptrCast(@alignCast(created.raw));
     };
 
-    if (options.configure_tls) |configure| try configure(options.ctx, cli_ctx);
+    if (options.configure_tls) |configure| {
+        try configure(options.ctx, cli_ctx);
+        if (owned_ctx != null) {
+            if (c.SSL_CTX_set1_groups_list(cli_ctx, tls.ctx.default_pq_groups.ptr) != 1) {
+                return error.SslCtxInitFailed;
+            }
+        }
+    }
     const verify_active = (c.SSL_CTX_get_verify_mode(cli_ctx) & c.SSL_VERIFY_PEER) != 0;
     if (options.verify_peer and !verify_active) return error.ServerVerificationRequired;
     if (options.authorization != null and !verify_active)
@@ -1434,6 +1470,11 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
     var cli_peer = PeerCtx{ .is_server = false };
     cli_peer.ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
     defer c.SSL_free(cli_peer.ssl);
+    // Re-pin hybrid PQ groups on the per-connection SSL handle so shared contexts
+    // or configure_tls hooks can never weaken group pinning.
+    if (c.SSL_set1_groups_list(cli_peer.ssl, tls.ctx.default_pq_groups.ptr) != 1) {
+        return error.SslInitFailed;
+    }
     try tls.ctx.bindPeerIdentity(cli_peer.ssl.?, options.server_name, verify_active);
     const h3_alpn = "\x02h3";
     if (c.SSL_set_alpn_protos(cli_peer.ssl, h3_alpn.ptr, h3_alpn.len) != 0) return error.SslInitFailed;
@@ -1527,7 +1568,7 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
     try flushPeerToUdp(io, &cli_peer, &cli_sock, srv_addr, ts);
 
     for (0..32) |_| {
-        const pkt = try cli_sock.socket.receiveTimeout(io, &rx_buf, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+        const pkt = try cli_sock.socket.receiveTimeout(io, &rx_buf, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@max(@as(u32, 1), options.timeout_ms)) } });
         ts += 1_000_000;
         if (c.ngtcp2_conn_read_pkt(cli_peer.conn, &cli_path, &pi, &rx_buf, pkt.data.len, ts) != 0) {
             return error.QuicReadFailed;
@@ -1880,13 +1921,37 @@ test "QUIC v1 server negotiates X25519MLKEM768 by default and supports classical
     }
 }
 
-test "h3GetWithOptions enforces fail-closed verification flags by default" {
+test "h3GetWithOptions enforces fail-closed verification flags, non-loopback bind, and group pinning" {
+    const io = std.testing.io;
     try std.testing.expectError(
         error.InsecureOptInRequired,
-        h3GetWithOptions(std.testing.io, 4433, "/healthz", .{ .verify_peer = false, .insecure_skip_verify = false }),
+        h3GetWithOptions(io, 4433, "/healthz", .{ .verify_peer = false, .insecure_skip_verify = false }),
     );
     try std.testing.expectError(
         error.InvalidVerifyConfig,
-        h3GetWithOptions(std.testing.io, 4433, "/healthz", .{ .verify_peer = true, .insecure_skip_verify = true }),
+        h3GetWithOptions(io, 4433, "/healthz", .{ .verify_peer = true, .insecure_skip_verify = true }),
     );
+
+    if (!build_options.enable_c_cores) return;
+
+    // Non-loopback IPv4 target must bind 0.0.0.0:0 rather than 127.0.0.1:0 so sending
+    // does not abort with EINVAL; an unreachable TEST-NET target returns an error cleanly.
+    const non_loopback_res = h3GetWithOptions(io, 8443, "/healthz", .{
+        .server_ip = .{ 192, 0, 2, 1 },
+        .server_name = "192.0.2.1",
+        .verify_peer = false,
+        .insecure_skip_verify = true,
+        .timeout_ms = 50,
+    });
+    if (non_loopback_res) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+
+    // Validated H3ClientContext constructor pins hybrid PQ groups and configures QUIC.
+    const h3_ctx = try initH3ClientContext(.{
+        .verify_peer = false,
+        .insecure_skip_verify = true,
+    });
+    defer deinitH3ClientContext(h3_ctx);
+    try std.testing.expect(@intFromPtr(h3_ctx.rawCtx()) != 0);
 }

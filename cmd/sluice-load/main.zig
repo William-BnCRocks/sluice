@@ -205,7 +205,6 @@ fn buildLoadTlsCtx(
     cert: ?[]const u8,
     key: ?[]const u8,
     verify_peer: bool,
-    for_quic: bool,
 ) !*anyopaque {
     const ssl_ctx_raw = try tls.ctx.createClientCtx(.{
         .verify_peer = verify_peer,
@@ -213,12 +212,25 @@ fn buildLoadTlsCtx(
         .insecure_skip_verify = !verify_peer,
     });
     errdefer tls.ctx.freeCtx(ssl_ctx_raw);
-    if (for_quic and comptime build_options.enable_c_cores) {
-        const ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
-        if (c.ngtcp2_crypto_boringssl_configure_client_context(ctx) != 0) return error.SslCtxInitFailed;
-    }
     try pki.x509.loadPemFilesIntoSslCtx(io, ssl_ctx_raw, cacert, cert, key);
     return ssl_ctx_raw;
+}
+
+fn buildLoadH3Ctx(
+    io: std.Io,
+    cacert: ?[]const u8,
+    cert: ?[]const u8,
+    key: ?[]const u8,
+    verify_peer: bool,
+) !http_wire.quic_h3.H3ClientContext {
+    const h3_ctx = try http_wire.quic_h3.initH3ClientContext(.{
+        .verify_peer = verify_peer,
+        .use_default_verify_paths = verify_peer and cacert == null,
+        .insecure_skip_verify = !verify_peer,
+    });
+    errdefer http_wire.quic_h3.deinitH3ClientContext(h3_ctx);
+    try pki.x509.loadPemFilesIntoSslCtx(io, h3_ctx.rawCtx(), cacert, cert, key);
+    return h3_ctx;
 }
 
 const WorkerCtx = struct {
@@ -231,7 +243,8 @@ const WorkerCtx = struct {
     proto: Proto,
     keep_alive: bool,
     total_requests: u32,
-    ssl_ctx: *c.SSL_CTX,
+    ssl_ctx: ?*c.SSL_CTX = null,
+    h3_ctx: ?http_wire.quic_h3.H3ClientContext = null,
 };
 
 fn workerH3(ctx: WorkerCtx) void {
@@ -245,7 +258,7 @@ fn workerH3(ctx: WorkerCtx) void {
             .server_name = ctx.verify_name,
             .verify_peer = ctx.verify_peer,
             .insecure_skip_verify = !ctx.verify_peer,
-            .ssl_ctx = ctx.ssl_ctx,
+            .client_ctx = ctx.h3_ctx,
         }) catch {
             _ = g_errors.fetchAdd(1, .monotonic);
             continue;
@@ -275,7 +288,7 @@ fn workerKeepAlive(ctx: WorkerCtx) void {
     };
     defer stream.close(ctx.io);
 
-    const ssl = c.SSL_new(ctx.ssl_ctx) orelse return;
+    const ssl = c.SSL_new(ctx.ssl_ctx orelse return) orelse return;
     defer c.SSL_free(ssl);
     tls.ctx.bindPeerIdentity(ssl, ctx.verify_name, ctx.verify_peer) catch {
         while (g_next_req.fetchAdd(1, .acq_rel) < ctx.total_requests) {
@@ -369,7 +382,10 @@ fn workerMain(ctx: WorkerCtx) void {
         };
         defer stream.close(ctx.io);
 
-        const ssl = c.SSL_new(ctx.ssl_ctx) orelse {
+        const ssl = c.SSL_new(ctx.ssl_ctx orelse {
+            _ = g_errors.fetchAdd(1, .monotonic);
+            continue;
+        }) orelse {
             _ = g_errors.fetchAdd(1, .monotonic);
             continue;
         };
@@ -493,9 +509,15 @@ pub fn main(init: std.process.Init) !void {
     const ip = try parseIpv4(host);
     const verify_peer = (cacert != null or !insecure);
     const verify_name = resolveVerifyName(host, sni, sni_explicit);
-    const ssl_ctx_raw = try buildLoadTlsCtx(io, cacert, cert, key, verify_peer, proto == .h3);
-    defer tls.ctx.freeCtx(ssl_ctx_raw);
-    const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
+    var ssl_ctx_raw: ?*anyopaque = null;
+    defer if (ssl_ctx_raw) |raw| tls.ctx.freeCtx(raw);
+    var h3_ctx: ?http_wire.quic_h3.H3ClientContext = null;
+    defer if (h3_ctx) |cctx| http_wire.quic_h3.deinitH3ClientContext(cctx);
+    if (proto == .h3) {
+        h3_ctx = try buildLoadH3Ctx(io, cacert, cert, key, verify_peer);
+    } else {
+        ssl_ctx_raw = try buildLoadTlsCtx(io, cacert, cert, key, verify_peer);
+    }
 
     const start_ts = std.Io.Clock.awake.now(io);
 
@@ -510,7 +532,8 @@ pub fn main(init: std.process.Init) !void {
         .proto = proto,
         .keep_alive = keep_alive,
         .total_requests = total_requests,
-        .ssl_ctx = ssl_ctx,
+        .ssl_ctx = if (ssl_ctx_raw) |raw| @ptrCast(@alignCast(raw)) else null,
+        .h3_ctx = h3_ctx,
     };
 
     for (0..concurrency) |i| {
@@ -583,7 +606,7 @@ test "sluice-load buildLoadTlsCtx enforces peer identity verification and pins h
     const ca_path = try tmp.dir.realPathFileAlloc(io, "root.pem", std.testing.allocator);
     defer std.testing.allocator.free(ca_path);
 
-    const cli_raw = try buildLoadTlsCtx(io, ca_path, null, null, true, false);
+    const cli_raw = try buildLoadTlsCtx(io, ca_path, null, null, true);
     defer tls.ctx.freeCtx(cli_raw);
     const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(cli_raw));
 
