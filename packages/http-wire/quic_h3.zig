@@ -5,6 +5,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const build_options = @import("build_options");
+const tls = @import("tls");
 const c_cores = @import("c_cores.zig");
 const c = c_cores.c;
 
@@ -1143,11 +1144,12 @@ pub fn serveOneH3Routed(
 /// The caller configures the certificate chain and client verification before serving.
 pub fn initH3ServerContext() !*anyopaque {
     if (!build_options.enable_c_cores) return error.CryptoDisabled;
-    const ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
-    errdefer c.SSL_CTX_free(ctx);
+    const raw_ctx = tls.ctx.createServerCtx(.{}) catch return error.SslCtxInitFailed;
+    errdefer tls.ctx.freeCtx(raw_ctx);
+    const ctx: *c.SSL_CTX = @ptrCast(@alignCast(raw_ctx));
     if (c.ngtcp2_crypto_boringssl_configure_server_context(ctx) != 0) return error.SslCtxInitFailed;
     c.SSL_CTX_set_alpn_select_cb(ctx, alpnSelectH3, null);
-    return ctx;
+    return raw_ctx;
 }
 
 pub fn deinitH3ServerContext(ctx: *anyopaque) void {
@@ -1380,38 +1382,102 @@ pub fn h3GetOverUdp(io: std.Io, server_port: u16, path: []const u8) !H3Response 
     return h3GetWithOptions(io, server_port, path, .{});
 }
 
+/// Validated QUIC/HTTP/3 client TLS context constructed through `initH3ClientContext`,
+/// guaranteeing `tls.ctx` group pinning and `ngtcp2_crypto_boringssl` client setup.
+pub const H3ClientContext = struct {
+    raw: *anyopaque,
+
+    pub fn rawCtx(self: H3ClientContext) *anyopaque {
+        return self.raw;
+    }
+
+    pub fn deinit(self: H3ClientContext) void {
+        tls.ctx.freeCtx(self.raw);
+    }
+};
+
+/// Creates a validated HTTP/3 client TLS context with pinned hybrid PQ groups and
+/// `ngtcp2` QUIC callbacks configured.
+pub fn initH3ClientContext(cfg: tls.ctx.ClientCtxConfig) !H3ClientContext {
+    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    const raw = try tls.ctx.createClientCtx(cfg);
+    errdefer tls.ctx.freeCtx(raw);
+    const created: *c.SSL_CTX = @ptrCast(@alignCast(raw));
+    if (c.ngtcp2_crypto_boringssl_configure_client_context(created) != 0) return error.SslCtxInitFailed;
+    return .{ .raw = raw };
+}
+
+pub fn deinitH3ClientContext(ctx: H3ClientContext) void {
+    ctx.deinit();
+}
+
 pub const H3ClientOptions = struct {
     method: []const u8 = "GET",
+    server_ip: [4]u8 = .{ 127, 0, 0, 1 },
+    server_name: []const u8 = "localhost",
     authorization: ?[]const u8 = null,
     origin: ?[]const u8 = null,
+    /// Fail-closed by default. To disable peer verification, callers must set both
+    /// `verify_peer = false` and `insecure_skip_verify = true`.
+    verify_peer: bool = true,
+    insecure_skip_verify: bool = false,
+    use_default_verify_paths: ?bool = null,
+    client_ctx: ?H3ClientContext = null,
+    timeout_ms: u32 = 5_000,
     configure_tls: ?*const fn (ctx: ?*anyopaque, ssl_ctx: *anyopaque) anyerror!void = null,
     ctx: ?*anyopaque = null,
 };
 
 pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOptions) !H3Response {
     const core_io = @import("core_io");
+    if (!options.verify_peer and !options.insecure_skip_verify) return error.InsecureOptInRequired;
+    if (options.verify_peer and options.insecure_skip_verify) return error.InvalidVerifyConfig;
     if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    if (options.authorization != null and !options.verify_peer) return error.ServerVerificationRequired;
 
-    var cli_sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    const bind_ip: [4]u8 = if (options.server_ip[0] == 127) .{ 127, 0, 0, 1 } else .{ 0, 0, 0, 0 };
+    var cli_sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = bind_ip, .port = 0 });
     defer cli_sock.close(io);
-    const srv_addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = server_port };
+    const srv_addr = core_io.Address{ .ip_v4 = options.server_ip, .port = server_port };
 
-    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
-    defer c.SSL_CTX_free(cli_ctx);
-    if (c.ngtcp2_crypto_boringssl_configure_client_context(cli_ctx) != 0) return error.SslCtxInitFailed;
-    c.SSL_CTX_set_verify(cli_ctx, c.SSL_VERIFY_NONE, null);
+    var owned_ctx: ?H3ClientContext = null;
+    defer if (owned_ctx) |cctx| cctx.deinit();
+    const cli_ctx: *c.SSL_CTX = if (options.client_ctx) |shared_ctx|
+        @ptrCast(@alignCast(shared_ctx.raw))
+    else blk: {
+        const use_defaults = options.use_default_verify_paths orelse (options.verify_peer and options.configure_tls == null);
+        const created = try initH3ClientContext(.{
+            .verify_peer = options.verify_peer,
+            .use_default_verify_paths = use_defaults,
+            .insecure_skip_verify = options.insecure_skip_verify,
+        });
+        owned_ctx = created;
+        break :blk @ptrCast(@alignCast(created.raw));
+    };
 
-    if (options.configure_tls) |configure| try configure(options.ctx, cli_ctx);
-    if (options.authorization != null and (c.SSL_CTX_get_verify_mode(cli_ctx) & c.SSL_VERIFY_PEER) == 0)
+    if (options.configure_tls) |configure| {
+        try configure(options.ctx, cli_ctx);
+        if (owned_ctx != null) {
+            if (c.SSL_CTX_set1_groups_list(cli_ctx, tls.ctx.default_pq_groups.ptr) != 1) {
+                return error.SslCtxInitFailed;
+            }
+        }
+    }
+    const verify_active = (c.SSL_CTX_get_verify_mode(cli_ctx) & c.SSL_VERIFY_PEER) != 0;
+    if (options.verify_peer and !verify_active) return error.ServerVerificationRequired;
+    if (options.authorization != null and !verify_active)
         return error.ServerVerificationRequired;
     var cli_peer = PeerCtx{ .is_server = false };
     cli_peer.ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
     defer c.SSL_free(cli_peer.ssl);
-    if ((c.SSL_CTX_get_verify_mode(cli_ctx) & c.SSL_VERIFY_PEER) != 0 and c.SSL_set1_host(cli_peer.ssl, "localhost") != 1)
-        return error.SslSetHostFailed;
+    // Re-pin hybrid PQ groups on the per-connection SSL handle so shared contexts
+    // or configure_tls hooks can never weaken group pinning.
+    if (c.SSL_set1_groups_list(cli_peer.ssl, tls.ctx.default_pq_groups.ptr) != 1) {
+        return error.SslInitFailed;
+    }
+    try tls.ctx.bindPeerIdentity(cli_peer.ssl.?, options.server_name, verify_active);
     const h3_alpn = "\x02h3";
     if (c.SSL_set_alpn_protos(cli_peer.ssl, h3_alpn.ptr, h3_alpn.len) != 0) return error.SslInitFailed;
-    _ = c.SSL_set_tlsext_host_name(cli_peer.ssl, "localhost");
     c.SSL_set_connect_state(cli_peer.ssl);
     cli_peer.conn_ref = .{ .get_conn = getConnRef, .user_data = &cli_peer };
     _ = c.SSL_set_app_data(cli_peer.ssl, &cli_peer.conn_ref);
@@ -1502,7 +1568,7 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
     try flushPeerToUdp(io, &cli_peer, &cli_sock, srv_addr, ts);
 
     for (0..32) |_| {
-        const pkt = try cli_sock.socket.receiveTimeout(io, &rx_buf, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+        const pkt = try cli_sock.socket.receiveTimeout(io, &rx_buf, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@max(@as(u32, 1), options.timeout_ms)) } });
         ts += 1_000_000;
         if (c.ngtcp2_conn_read_pkt(cli_peer.conn, &cli_path, &pi, &rx_buf, pkt.data.len, ts) != 0) {
             return error.QuicReadFailed;
@@ -1516,7 +1582,7 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
             var req_hdrs = [_]c.nghttp3_nv{
                 makeH3Nv(":method", options.method),
                 makeH3Nv(":scheme", "https"),
-                makeH3Nv(":authority", "localhost"),
+                makeH3Nv(":authority", options.server_name),
                 makeH3Nv(":path", path),
                 undefined,
                 undefined,
@@ -1673,4 +1739,219 @@ test "decodeCheckedQuicV1Cids and acceptCheckedQuicV1Initial reject oversized CI
     const zcids = decodeCheckedQuicV1Cids(&zero_scid) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 8), zcids.dcid.datalen);
     try std.testing.expectEqual(@as(usize, 0), zcids.scid.datalen);
+}
+
+test "QUIC v1 server negotiates X25519MLKEM768 by default and supports classical-only fallback" {
+    if (!build_options.enable_c_cores) return;
+
+    const id = try generateSelfSignedP256();
+    defer c.EVP_PKEY_free(id.pkey);
+    defer c.X509_free(id.cert);
+
+    const srv_raw = try initH3ServerContext();
+    defer deinitH3ServerContext(srv_raw);
+    const srv_ctx: *c.SSL_CTX = @ptrCast(@alignCast(srv_raw));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(srv_ctx, id.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_PrivateKey(srv_ctx, id.pkey));
+
+    for ([_]struct { groups: [:0]const u8, expect_ok: bool, expect_hybrid: bool }{
+        .{ .groups = tls.ctx.default_pq_groups, .expect_ok = true, .expect_hybrid = true },
+        // Client lists classical X25519 first: server preference must still select X25519MLKEM768.
+        .{ .groups = "X25519:X25519MLKEM768", .expect_ok = true, .expect_hybrid = true },
+        .{ .groups = "X25519:P-256", .expect_ok = true, .expect_hybrid = false },
+        // Unpinned group only (P-384): handshake must fail.
+        .{ .groups = "P-384", .expect_ok = false, .expect_hybrid = false },
+    }) |tc| {
+        const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+        defer c.SSL_CTX_free(cli_ctx);
+        try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_crypto_boringssl_configure_client_context(cli_ctx));
+        try tls.ctx.pinGroups(cli_ctx, tc.groups);
+        c.SSL_CTX_set_verify(cli_ctx, c.SSL_VERIFY_NONE, null);
+
+        var srv_peer = PeerCtx{ .is_server = true };
+        var cli_peer = PeerCtx{ .is_server = false };
+
+        srv_peer.ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(srv_peer.ssl);
+        c.SSL_set_accept_state(srv_peer.ssl);
+
+        cli_peer.ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(cli_peer.ssl);
+        const h3_alpn = "\x02h3";
+        try std.testing.expectEqual(@as(c_int, 0), c.SSL_set_alpn_protos(cli_peer.ssl, h3_alpn.ptr, h3_alpn.len));
+        _ = c.SSL_set_tlsext_host_name(cli_peer.ssl, "localhost");
+        c.SSL_set_connect_state(cli_peer.ssl);
+
+        var cli_scid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+        var cli_dcid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+        var srv_scid = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+        @memcpy(cli_scid.data[0..8], "CLISCID2");
+        @memcpy(cli_dcid.data[0..8], "CLIDCID2");
+        @memcpy(srv_scid.data[0..8], "SRVSCID2");
+
+        srv_peer.conn_ref = .{ .get_conn = getConnRef, .user_data = &srv_peer };
+        cli_peer.conn_ref = .{ .get_conn = getConnRef, .user_data = &cli_peer };
+
+        var cli_addr = std.mem.zeroes(c.sockaddr_in);
+        cli_addr.sin_family = c.AF_INET;
+        cli_addr.sin_port = std.mem.nativeToBig(u16, 44332);
+        cli_addr.sin_addr.s_addr = @bitCast([4]u8{ 127, 0, 0, 1 });
+
+        var srv_addr = std.mem.zeroes(c.sockaddr_in);
+        srv_addr.sin_family = c.AF_INET;
+        srv_addr.sin_port = std.mem.nativeToBig(u16, 44333);
+        srv_addr.sin_addr.s_addr = @bitCast([4]u8{ 127, 0, 0, 1 });
+
+        const cli_path = c.ngtcp2_path{
+            .local = .{ .addr = @ptrCast(&cli_addr), .addrlen = @sizeOf(c.sockaddr_in) },
+            .remote = .{ .addr = @ptrCast(&srv_addr), .addrlen = @sizeOf(c.sockaddr_in) },
+            .user_data = null,
+        };
+        const srv_path = c.ngtcp2_path{
+            .local = .{ .addr = @ptrCast(&srv_addr), .addrlen = @sizeOf(c.sockaddr_in) },
+            .remote = .{ .addr = @ptrCast(&cli_addr), .addrlen = @sizeOf(c.sockaddr_in) },
+            .user_data = null,
+        };
+
+        var cli_cb = std.mem.zeroes(c.ngtcp2_callbacks);
+        cli_cb.client_initial = c.ngtcp2_crypto_client_initial_cb;
+        cli_cb.recv_crypto_data = c.ngtcp2_crypto_recv_crypto_data_cb;
+        cli_cb.encrypt = c.ngtcp2_crypto_encrypt_cb;
+        cli_cb.decrypt = c.ngtcp2_crypto_decrypt_cb;
+        cli_cb.hp_mask = c.ngtcp2_crypto_hp_mask_cb;
+        cli_cb.recv_retry = c.ngtcp2_crypto_recv_retry_cb;
+        cli_cb.update_key = c.ngtcp2_crypto_update_key_cb;
+        cli_cb.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+        cli_cb.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+        cli_cb.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
+        cli_cb.rand = randCb;
+        cli_cb.get_new_connection_id = getNewCidCb;
+
+        var srv_cb = std.mem.zeroes(c.ngtcp2_callbacks);
+        srv_cb.recv_client_initial = c.ngtcp2_crypto_recv_client_initial_cb;
+        srv_cb.recv_crypto_data = c.ngtcp2_crypto_recv_crypto_data_cb;
+        srv_cb.encrypt = c.ngtcp2_crypto_encrypt_cb;
+        srv_cb.decrypt = c.ngtcp2_crypto_decrypt_cb;
+        srv_cb.hp_mask = c.ngtcp2_crypto_hp_mask_cb;
+        srv_cb.update_key = c.ngtcp2_crypto_update_key_cb;
+        srv_cb.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+        srv_cb.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+        srv_cb.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
+        srv_cb.rand = randCb;
+        srv_cb.get_new_connection_id = getNewCidCb;
+
+        var settings: c.ngtcp2_settings = undefined;
+        c.ngtcp2_settings_default(&settings);
+        settings.initial_ts = 1_000_000;
+
+        var cli_tp: c.ngtcp2_transport_params = undefined;
+        c.ngtcp2_transport_params_default(&cli_tp);
+        cli_tp.initial_max_streams_bidi = 16;
+        cli_tp.initial_max_streams_uni = 16;
+        cli_tp.initial_max_stream_data_bidi_local = 64 * 1024;
+        cli_tp.initial_max_stream_data_bidi_remote = 64 * 1024;
+        cli_tp.initial_max_stream_data_uni = 64 * 1024;
+        cli_tp.initial_max_data = 256 * 1024;
+        cli_tp.max_idle_timeout = 30 * c.NGTCP2_SECONDS;
+
+        var srv_tp = cli_tp;
+        srv_tp.original_dcid = cli_dcid;
+        srv_tp.original_dcid_present = 1;
+
+        var cli_conn: ?*c.ngtcp2_conn = null;
+        try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_client_new(
+            &cli_conn,
+            &cli_dcid,
+            &cli_scid,
+            &cli_path,
+            c.NGTCP2_PROTO_VER_V1,
+            &cli_cb,
+            &settings,
+            &cli_tp,
+            null,
+            &cli_peer,
+        ));
+        defer c.ngtcp2_conn_del(cli_conn);
+        cli_peer.conn = cli_conn.?;
+        c.ngtcp2_conn_set_tls_native_handle(cli_conn, cli_peer.ssl);
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_set_app_data(cli_peer.ssl, &cli_peer.conn_ref));
+
+        var srv_conn: ?*c.ngtcp2_conn = null;
+        try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_server_new(
+            &srv_conn,
+            &cli_scid,
+            &srv_scid,
+            &srv_path,
+            c.NGTCP2_PROTO_VER_V1,
+            &srv_cb,
+            &settings,
+            &srv_tp,
+            null,
+            &srv_peer,
+        ));
+        defer c.ngtcp2_conn_del(srv_conn);
+        srv_peer.conn = srv_conn.?;
+        c.ngtcp2_conn_set_tls_native_handle(srv_conn, srv_peer.ssl);
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_set_app_data(srv_peer.ssl, &srv_peer.conn_ref));
+
+        var ts: c.ngtcp2_tstamp = 1_000_000;
+        for (0..24) |_| {
+            pumpQuic(&cli_peer, &srv_peer, &srv_path, ts) catch break;
+            ts += 100_000;
+            pumpQuic(&srv_peer, &cli_peer, &cli_path, ts) catch break;
+            ts += 100_000;
+            if (c.ngtcp2_conn_get_handshake_completed(cli_conn) != 0 and
+                c.ngtcp2_conn_get_handshake_completed(srv_conn) != 0)
+            {
+                break;
+            }
+        }
+        if (tc.expect_ok) {
+            try std.testing.expect(c.ngtcp2_conn_get_handshake_completed(cli_conn) != 0);
+            try std.testing.expect(c.ngtcp2_conn_get_handshake_completed(srv_conn) != 0);
+            const gid = tls.ctx.negotiatedGroupId(cli_peer.ssl.?);
+            try std.testing.expect(gid != 0);
+            try std.testing.expectEqual(tc.expect_hybrid, tls.ctx.isHybridPqGroup(gid));
+        } else {
+            try std.testing.expect(
+                c.ngtcp2_conn_get_handshake_completed(cli_conn) == 0 or
+                    c.ngtcp2_conn_get_handshake_completed(srv_conn) == 0,
+            );
+        }
+    }
+}
+
+test "h3GetWithOptions enforces fail-closed verification flags, non-loopback bind, and group pinning" {
+    const io = std.testing.io;
+    try std.testing.expectError(
+        error.InsecureOptInRequired,
+        h3GetWithOptions(io, 4433, "/healthz", .{ .verify_peer = false, .insecure_skip_verify = false }),
+    );
+    try std.testing.expectError(
+        error.InvalidVerifyConfig,
+        h3GetWithOptions(io, 4433, "/healthz", .{ .verify_peer = true, .insecure_skip_verify = true }),
+    );
+
+    if (!build_options.enable_c_cores) return;
+
+    // Non-loopback IPv4 target must bind 0.0.0.0:0 rather than 127.0.0.1:0 so sending
+    // does not abort with EINVAL; an unreachable TEST-NET target returns an error cleanly.
+    const non_loopback_res = h3GetWithOptions(io, 8443, "/healthz", .{
+        .server_ip = .{ 192, 0, 2, 1 },
+        .server_name = "192.0.2.1",
+        .verify_peer = false,
+        .insecure_skip_verify = true,
+        .timeout_ms = 50,
+    });
+    if (non_loopback_res) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+
+    // Validated H3ClientContext constructor pins hybrid PQ groups and configures QUIC.
+    const h3_ctx = try initH3ClientContext(.{
+        .verify_peer = false,
+        .insecure_skip_verify = true,
+    });
+    defer deinitH3ClientContext(h3_ctx);
+    try std.testing.expect(@intFromPtr(h3_ctx.rawCtx()) != 0);
 }

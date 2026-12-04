@@ -4,6 +4,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+pub const ctx = @import("ctx.zig");
+
 pub const revocations_max: u32 = 1024;
 pub const hosts_max: u32 = 64;
 pub const serial_bytes_max: usize = 20;
@@ -554,4 +556,8 @@ test "RevocationList fails closed on null PeerCert issuer_sha256 and upgrades sc
     try std.testing.expectEqual(revocations_max, rev.count);
     try std.testing.expect(rev.isRevokedForIssuer(ca_a, 42));
     try std.testing.expect(rev.isRevokedForIssuer(ca_b, 42));
+}
+
+test {
+    _ = ctx;
 }
