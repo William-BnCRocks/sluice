@@ -12,10 +12,9 @@
 //! - raw OS socket references (`<os_ns>.socket` and `@field(<os_ns>, "socket")`
 //!   where `<os_ns>` is `posix`, `linux`, `system`, `ws2_32`, `c`, or an alias)
 //!   outside `packages/core-io/`.
-//! - per-file line-count caps (`default_max_lines = 650` for new files under
-//!   `packages/` and `cmd/`, with a burn-down ratchet table for legacy files
-//!   that can only shrink).
-//! Pass `--map` to print a live capability-to-file and fast-test-target map.
+//! Pass `--map` to print a live capability-to-file map with non-test lines,
+//! test lines, an advisory `[LARGE]` flag (>600 non-test lines), and each
+//! file's fast `zig build test-*` target.
 
 const std = @import("std");
 
@@ -94,37 +93,14 @@ const rules = [_]Rule{
     },
 };
 
-/// Default per-file line cap for new `.zig` files under `packages/` and `cmd/`.
-const default_max_lines: u32 = 650;
+/// Advisory non-test line threshold flagged as `[LARGE]` in `--map` output.
+/// File size is intentionally advisory (never a hard CI failure, and `test` blocks
+/// are counted separately so regression tests are never penalized).
+const advisory_large_code_lines: u32 = 600;
 
-/// Burn-down ratchet for existing files currently above `default_max_lines`.
-/// Caps may be lowered as monoliths are decomposed, never raised.
-const legacy_line_caps = [_]AllowEntry{
-    .{ .path = "packages/http-server/stream_pump.zig", .max_count = 3413 },
-    .{ .path = "packages/http-server/serve.zig", .max_count = 3278 },
-    .{ .path = "cmd/sluice-server/main.zig", .max_count = 3228 },
-    .{ .path = "packages/client/root.zig", .max_count = 3174 },
-    .{ .path = "packages/telemetry/otlp_export.zig", .max_count = 2146 },
-    .{ .path = "packages/http-server/tls_pump.zig", .max_count = 2098 },
-    .{ .path = "packages/http-wire/quic_h3.zig", .max_count = 1957 },
-    .{ .path = "packages/core-io/poller.zig", .max_count = 1808 },
-    .{ .path = "packages/http-server/stream_pump_test.zig", .max_count = 1765 },
-    .{ .path = "packages/pki/x509.zig", .max_count = 1653 },
-    .{ .path = "packages/acme/storage.zig", .max_count = 1360 },
-    .{ .path = "packages/acme/rfc8555.zig", .max_count = 1331 },
-    .{ .path = "packages/http-server/snapshot.zig", .max_count = 1300 },
-    .{ .path = "packages/core-io/tcp_pump.zig", .max_count = 1217 },
-    .{ .path = "packages/core-io/os_driver.zig", .max_count = 1184 },
-    .{ .path = "packages/http-server/tls_filter.zig", .max_count = 1124 },
-    .{ .path = "packages/telemetry/root.zig", .max_count = 1023 },
-    .{ .path = "packages/core-io/root.zig", .max_count = 959 },
-    .{ .path = "packages/tls/certificate_policy.zig", .max_count = 945 },
-    .{ .path = "packages/telemetry/otlp_resolve.zig", .max_count = 882 },
-    .{ .path = "packages/http-server/conn_pipeline.zig", .max_count = 858 },
-    .{ .path = "packages/http-wire/root.zig", .max_count = 850 },
-    .{ .path = "packages/http-wire/multipart.zig", .max_count = 769 },
-    .{ .path = "packages/http-middleware/root.zig", .max_count = 760 },
-    .{ .path = "cmd/sluice-load/main.zig", .max_count = 683 },
+const LineBreakdown = struct {
+    code_lines: u32,
+    test_lines: u32,
 };
 
 fn countLines(source: []const u8) u32 {
@@ -137,26 +113,67 @@ fn countLines(source: []const u8) u32 {
     return lines;
 }
 
-fn maxLinesForPath(rel_path: []const u8) u32 {
-    for (legacy_line_caps) |entry| {
-        if (std.mem.eql(u8, rel_path, entry.path)) return entry.max_count;
-    }
-    return default_max_lines;
-}
+/// Splits a file's line count into non-test lines (`code_lines`) and top-level
+/// `test { ... }` block lines (`test_lines`) using `std.zig.Tokenizer`.
+fn countCodeAndTestLines(source: [:0]const u8) LineBreakdown {
+    const total = countLines(source);
+    if (total == 0) return .{ .code_lines = 0, .test_lines = 0 };
 
-fn checkLineCount(source: []const u8, rel_path: []const u8, violations: *u32, quiet: bool) void {
-    if (!std.mem.startsWith(u8, rel_path, "packages/") and !std.mem.startsWith(u8, rel_path, "cmd/")) return;
-    const lines = countLines(source);
-    const cap = maxLinesForPath(rel_path);
-    if (lines > cap) {
-        violations.* += 1;
-        if (!quiet) {
-            std.debug.print(
-                "audit_boundaries VIOLATION: {s}: {d} lines exceeds cap {d}; split into focused modules rather than growing monoliths\n",
-                .{ rel_path, lines, cap },
-            );
+    var tokenizer = std.zig.Tokenizer.init(source);
+    var brace_depth: u32 = 0;
+    var in_test_header = false;
+    var in_test_block = false;
+    var test_brace_depth: u32 = 0;
+    var test_start_line: usize = 0;
+    var test_lines: u32 = 0;
+
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) break;
+
+        if (in_test_block) {
+            if (tok.tag == .l_brace) {
+                test_brace_depth += 1;
+            } else if (tok.tag == .r_brace) {
+                test_brace_depth -= 1;
+                if (test_brace_depth == 0) {
+                    const end_line = lineNumberAt(source, tok.loc.start);
+                    if (end_line >= test_start_line) {
+                        test_lines += @intCast(end_line - test_start_line + 1);
+                    }
+                    in_test_block = false;
+                }
+            }
+            continue;
+        }
+
+        if (in_test_header) {
+            if (tok.tag == .l_brace) {
+                in_test_header = false;
+                in_test_block = true;
+                test_brace_depth = 1;
+            }
+            continue;
+        }
+
+        if (tok.tag == .keyword_test and brace_depth == 0) {
+            in_test_header = true;
+            test_start_line = lineNumberAt(source, tok.loc.start);
+            continue;
+        }
+
+        if (tok.tag == .l_brace) {
+            brace_depth += 1;
+        } else if (tok.tag == .r_brace and brace_depth > 0) {
+            brace_depth -= 1;
         }
     }
+
+    const clamped_test = @min(test_lines, total);
+    return .{
+        .code_lines = total - clamped_test,
+        .test_lines = clamped_test,
+    };
 }
 
 fn fastTestTargetFor(rel_path: []const u8) []const u8 {
@@ -679,7 +696,6 @@ fn scanSource(
             violations.* += (count - cap);
         }
     }
-    checkLineCount(source, rel_path, violations, quiet);
 }
 
 fn scanFile(io: std.Io, allocator: std.mem.Allocator, rel_path: []const u8, violations: *u32) !void {
@@ -743,12 +759,12 @@ fn printDirMap(io: std.Io, allocator: std.mem.Allocator, root_rel: []const u8) !
     }.lessThan);
 
     for (paths.items) |rel| {
-        const source = try std.Io.Dir.cwd().readFileAlloc(io, rel, allocator, .limited(4 * 1024 * 1024));
+        const source = try std.Io.Dir.cwd().readFileAllocOptions(io, rel, allocator, .limited(4 * 1024 * 1024), .of(u8), 0);
         defer allocator.free(source);
-        const lines = countLines(source);
-        const cap = maxLinesForPath(rel);
+        const stats = countCodeAndTestLines(source);
+        const flag: []const u8 = if (stats.code_lines > advisory_large_code_lines) "[LARGE]" else "-";
         const target = fastTestTargetFor(rel);
-        std.debug.print("{s}\t{d}/{d}\t{s}\n", .{ rel, lines, cap, target });
+        std.debug.print("{s}\t{d}\t{d}\t{s}\t{s}\n", .{ rel, stats.code_lines, stats.test_lines, flag, target });
     }
 }
 
@@ -766,7 +782,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (print_map) {
-        std.debug.print("path\tlines/cap\tfast_test\n", .{});
+        std.debug.print("path\tcode_lines\ttest_lines\tflag\tfast_test\n", .{});
         try printDirMap(io, allocator, "packages");
         try printDirMap(io, allocator, "cmd");
         return;
@@ -882,40 +898,31 @@ test "audit_boundaries flags socket function aliases, @field bypasses, and cast-
     }
 }
 
-test "audit_boundaries enforces per-file line-count ratchet for new and legacy files" {
+test "audit_boundaries separates non-test code lines from test blocks without hard-failing on size" {
     const gpa = std.testing.allocator;
+    const sample: [:0]const u8 =
+        "const std = @import(\"std\");\n" ++
+        "pub fn add(a: u32, b: u32) u32 {\n" ++
+        "    return a + b;\n" ++
+        "}\n" ++
+        "\n" ++
+        "test \"add works\" {\n" ++
+        "    try std.testing.expectEqual(@as(u32, 3), add(1, 2));\n" ++
+        "}\n";
 
-    // Build 650-line and 651-line sentinel-terminated synthetic files.
-    var exact_buf: std.ArrayList(u8) = .empty;
-    defer exact_buf.deinit(gpa);
-    for (0..default_max_lines) |_| {
-        try exact_buf.appendSlice(gpa, "// line\n");
+    const stats = countCodeAndTestLines(sample);
+    try std.testing.expectEqual(@as(u32, 5), stats.code_lines);
+    try std.testing.expectEqual(@as(u32, 3), stats.test_lines);
+
+    // Large file with no boundary violations passes audit_boundaries cleanly (size is advisory in --map).
+    var big_buf: std.ArrayList(u8) = .empty;
+    defer big_buf.deinit(gpa);
+    for (0..advisory_large_code_lines + 50) |_| {
+        try big_buf.appendSlice(gpa, "// line\n");
     }
-    const exact_src = try exact_buf.toOwnedSliceSentinel(gpa, 0);
-    defer gpa.free(exact_src);
-
-    var over_buf: std.ArrayList(u8) = .empty;
-    defer over_buf.deinit(gpa);
-    try over_buf.appendSlice(gpa, exact_src);
-    try over_buf.appendSlice(gpa, "// line\n");
-    const over_src = try over_buf.toOwnedSliceSentinel(gpa, 0);
-    defer gpa.free(over_src);
-
-    var v_exact: u32 = 0;
-    try scanSource(exact_src, "packages/core-io/new_capsule.zig", gpa, &v_exact, true);
-    try std.testing.expectEqual(@as(u32, 0), v_exact);
-
-    var v_over: u32 = 0;
-    try scanSource(over_src, "packages/core-io/new_capsule.zig", gpa, &v_over, true);
-    try std.testing.expectEqual(@as(u32, 1), v_over);
-
-    // Examples are exempt from the package/cmd line cap.
-    var v_example: u32 = 0;
-    try scanSource(over_src, "examples/demo.zig", gpa, &v_example, true);
-    try std.testing.expectEqual(@as(u32, 0), v_example);
-
-    // Legacy file at <= its burn-down cap passes.
-    var v_legacy: u32 = 0;
-    try scanSource(over_src, "cmd/sluice-server/main.zig", gpa, &v_legacy, true);
-    try std.testing.expectEqual(@as(u32, 0), v_legacy);
+    const big_src = try big_buf.toOwnedSliceSentinel(gpa, 0);
+    defer gpa.free(big_src);
+    var v: u32 = 0;
+    try scanSource(big_src, "packages/core-io/large_ok.zig", gpa, &v, true);
+    try std.testing.expectEqual(@as(u32, 0), v);
 }

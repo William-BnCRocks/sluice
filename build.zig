@@ -564,7 +564,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const run_boundary_audit_tests = b.addRunArtifact(b.addTest(.{ .root_module = boundary_audit_mod }));
-    const test_audit_boundaries_step = b.step("test-audit-boundaries", "Run boundary and line-count ratchet unit tests");
+    const test_audit_boundaries_step = b.step("test-audit-boundaries", "Run boundary audit and repo-map unit tests");
     test_audit_boundaries_step.dependOn(&run_boundary_audit_tests.step);
     test_step.dependOn(&run_boundary_audit_tests.step);
     const boundary_audit_exe = b.addExecutable(.{
@@ -577,12 +577,12 @@ pub fn build(b: *std.Build) void {
     });
     const run_boundary_audit = b.addRunArtifact(boundary_audit_exe);
     run_boundary_audit.setCwd(b.path("."));
-    const audit_boundaries_step = b.step("audit-boundaries", "Check TLS, socket, and line-count boundary invariants across packages/ and cmd/");
+    const audit_boundaries_step = b.step("audit-boundaries", "Check TLS and socket boundary invariants across packages/ and cmd/");
     audit_boundaries_step.dependOn(&run_boundary_audit.step);
     const run_audit_map = b.addRunArtifact(boundary_audit_exe);
     run_audit_map.addArg("--map");
     run_audit_map.setCwd(b.path("."));
-    const audit_map_step = b.step("audit-map", "Print live file line counts, ratchet caps, and fast test targets across packages/ and cmd/");
+    const audit_map_step = b.step("audit-map", "Print live non-test/test line counts, advisory [LARGE] flags, and fast test targets across packages/ and cmd/");
     audit_map_step.dependOn(&run_audit_map.step);
     audit_step.dependOn(audit_boundaries_step);
     audit_step.dependOn(test_step);
