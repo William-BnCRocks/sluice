@@ -1859,3 +1859,168 @@ test "TlsPump evicts HTTP/2 peer after repeated DATA-trickle stream timeouts" {
     try std.testing.expectEqual(cid, close_ev.closed.conn_id);
     try std.testing.expectEqual(stream_pump.CloseReason.request_timeout, close_ev.closed.reason);
 }
+
+test "TlsPump evicts HTTP/2 peer after repeated client RST_STREAM on incomplete requests" {
+    if (!build_options.enable_tls or !build_options.enable_h2) return;
+    const io = std.testing.io;
+
+    var pump = try TlsPump(2, 16).init(io, .{
+        .idle_timeout_ns = 100,
+        .request_timeout_ns = 250,
+        .enable_h2 = true,
+    });
+    defer pump.deinit();
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    const ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(ssl);
+    const h2_alpn = "\x02h2";
+    try std.testing.expectEqual(@as(c_int, 0), c.SSL_set_alpn_protos(ssl, h2_alpn.ptr, h2_alpn.len));
+
+    var int_bio: ?*c.BIO = null;
+    var net_bio: ?*c.BIO = null;
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&int_bio, 16384, &net_bio, 16384));
+    defer _ = c.BIO_free(net_bio);
+    c.SSL_set_bio(ssl, int_bio, int_bio);
+    c.SSL_set_connect_state(ssl);
+
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent(); // .connected
+
+    var wire: [16384]u8 = undefined;
+    var done = false;
+    for (0..32) |_| {
+        if (!done and c.SSL_do_handshake(ssl) == 1) done = true;
+        const cn = c.BIO_read(net_bio, &wire, wire.len);
+        if (cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(cn)], 10);
+        const sn = pump.drainRaw(cid, &wire);
+        if (sn > 0) _ = c.BIO_write(net_bio, &wire, @intCast(sn));
+        if (done and sn == 0) break;
+    }
+    try std.testing.expect(done);
+
+    // Stream 1: complete HEADERS without END_STREAM, trickle DATA, then client RST_STREAM(CANCEL) before timeout.
+    const h2_stream1 =
+        "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ++
+        "\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++ // SETTINGS
+        "\x00\x00\x0e\x01\x04\x00\x00\x00\x01\x83\x87\x84\x01\x09localhost";
+    _ = c.SSL_write(ssl, h2_stream1.ptr, @intCast(h2_stream1.len));
+    const init_cn = c.BIO_read(net_bio, &wire, wire.len);
+    if (init_cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(init_cn)], 20);
+    _ = pump.drainRaw(cid, &wire);
+
+    const data_s1 = "\x00\x00\x01\x00\x00\x00\x00\x00\x01a";
+    for ([_]i64{ 70, 120, 170, 220 }) |t| {
+        _ = c.SSL_write(ssl, data_s1.ptr, @intCast(data_s1.len));
+        const cn = c.BIO_read(net_bio, &wire, wire.len);
+        if (cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(cn)], t);
+        _ = pump.drainRaw(cid, &wire);
+        try std.testing.expectEqual(@as(u32, 0), pump.tick(t));
+    }
+    // Client sends RST_STREAM(CANCEL) on stream 1 at t=240 (before 20+250=270).
+    const rst_s1 = "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x08";
+    _ = c.SSL_write(ssl, rst_s1.ptr, @intCast(rst_s1.len));
+    const rst1_cn = c.BIO_read(net_bio, &wire, wire.len);
+    if (rst1_cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(rst1_cn)], 240);
+    _ = pump.drainRaw(cid, &wire);
+    try std.testing.expectEqual(@as(u32, 1), pump.activeCount());
+
+    // Stream 3: repeat incomplete HEADERS + client RST_STREAM(CANCEL) -> hits cap and evicts connection.
+    const h2_stream3 = "\x00\x00\x0e\x01\x04\x00\x00\x00\x03\x83\x87\x84\x01\x09localhost";
+    _ = c.SSL_write(ssl, h2_stream3.ptr, @intCast(h2_stream3.len));
+    const s3_cn = c.BIO_read(net_bio, &wire, wire.len);
+    if (s3_cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(s3_cn)], 260);
+    _ = pump.drainRaw(cid, &wire);
+
+    const rst_s3 = "\x00\x00\x04\x03\x00\x00\x00\x00\x03\x00\x00\x00\x08";
+    _ = c.SSL_write(ssl, rst_s3.ptr, @intCast(rst_s3.len));
+    const rst3_cn = c.BIO_read(net_bio, &wire, wire.len);
+    if (rst3_cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(rst3_cn)], 460);
+
+    try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
+    const close_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(close_ev == .closed);
+    try std.testing.expectEqual(cid, close_ev.closed.conn_id);
+    try std.testing.expectEqual(stream_pump.CloseReason.request_timeout, close_ev.closed.reason);
+}
+
+test "TlsPump evicts HTTP/2 peer when backed-up writes block RST_STREAM flush" {
+    if (!build_options.enable_tls or !build_options.enable_h2) return;
+    const io = std.testing.io;
+
+    var pump = try TlsPump(2, 16).init(io, .{
+        .idle_timeout_ns = 100,
+        .request_timeout_ns = 250,
+        .enable_h2 = true,
+    });
+    defer pump.deinit();
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    const ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(ssl);
+    const h2_alpn = "\x02h2";
+    try std.testing.expectEqual(@as(c_int, 0), c.SSL_set_alpn_protos(ssl, h2_alpn.ptr, h2_alpn.len));
+
+    var int_bio: ?*c.BIO = null;
+    var net_bio: ?*c.BIO = null;
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&int_bio, 16384, &net_bio, 16384));
+    defer _ = c.BIO_free(net_bio);
+    c.SSL_set_bio(ssl, int_bio, int_bio);
+    c.SSL_set_connect_state(ssl);
+
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent(); // .connected
+
+    var wire: [16384]u8 = undefined;
+    var done = false;
+    for (0..32) |_| {
+        if (!done and c.SSL_do_handshake(ssl) == 1) done = true;
+        const cn = c.BIO_read(net_bio, &wire, wire.len);
+        if (cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(cn)], 10);
+        const sn = pump.drainRaw(cid, &wire);
+        if (sn > 0) _ = c.BIO_write(net_bio, &wire, @intCast(sn));
+        if (done and sn == 0) break;
+    }
+    try std.testing.expect(done);
+
+    // Open stream 1 (HEADERS without END_STREAM) and stop draining server writes so tx_buf backs up.
+    const h2_stream1 =
+        "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ++
+        "\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++ // SETTINGS
+        "\x00\x00\x0e\x01\x04\x00\x00\x00\x01\x83\x87\x84\x01\x09localhost";
+    _ = c.SSL_write(ssl, h2_stream1.ptr, @intCast(h2_stream1.len));
+    const init_cn = c.BIO_read(net_bio, &wire, wire.len);
+    if (init_cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(init_cn)], 20);
+    _ = pump.drainRaw(cid, &wire);
+
+    // Simulate a peer that stops reading so server tx_buf stays above half capacity (blocking h2SendCb).
+    const ping_frame = "\x00\x00\x08\x06\x00\x00\x00\x00\x00PING1234";
+    for (0..500) |_| {
+        _ = c.SSL_write(ssl, ping_frame.ptr, @intCast(ping_frame.len));
+        const cn = c.BIO_read(net_bio, &wire, wire.len);
+        if (cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(cn)], 220);
+    }
+
+    // At t=270 (20 + 250), tick submits RST_STREAM(CANCEL), but backed-up tx_buf prevents flushing it.
+    try std.testing.expectEqual(@as(u32, 0), pump.tick(270));
+    try std.testing.expectEqual(@as(u32, 1), pump.activeCount());
+
+    // Peer keeps sending stream-0 WINDOW_UPDATE frames to refresh last_activity_ns without reading.
+    const wu_frame = "\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+    for ([_]i64{ 320, 370, 420, 470 }) |t| {
+        _ = c.SSL_write(ssl, wu_frame.ptr, @intCast(wu_frame.len));
+        const cn = c.BIO_read(net_bio, &wire, wire.len);
+        if (cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(cn)], t);
+        try std.testing.expectEqual(@as(u32, 0), pump.tick(t));
+    }
+
+    // Once the unsent RST_STREAM exceeds request_timeout_ns (270 + 250 = 520), connection is evicted.
+    try std.testing.expectEqual(@as(u32, 1), pump.tick(520));
+    try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
+    const close_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(close_ev == .closed);
+    try std.testing.expectEqual(cid, close_ev.closed.conn_id);
+    try std.testing.expectEqual(stream_pump.CloseReason.request_timeout, close_ev.closed.reason);
+}
