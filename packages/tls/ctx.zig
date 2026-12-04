@@ -1,10 +1,11 @@
 //! ctx: Single-door AWS-LC TLS context and peer-identity factory.
 //! Centralizes minimum TLS version, curated TLS 1.2 ECDHE AEAD ciphers,
 //! post-quantum hybrid key-exchange group pinning (`X25519MLKEM768:X25519:P-256`),
-//! fail-closed peer verification, and DNS/IP SAN identity binding across all
-//! Sluice TLS surfaces (HTTP/1.1, HTTP/2, QUIC/HTTP/3, and clients).
+//! server group preference, fail-closed peer verification, and DNS/IP SAN identity
+//! binding across all Sluice TLS surfaces (HTTP/1.1, HTTP/2, QUIC/HTTP/3, and clients).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const c = if (build_options.enable_tls) @import("tls_c") else struct {};
@@ -68,14 +69,59 @@ pub fn isIpLiteral(name: []const u8) bool {
     return count == 4;
 }
 
-/// Pins the TLS key-exchange group list on an existing `SSL_CTX` (e.g., QUIC contexts).
+/// Pins the TLS key-exchange group list on an existing `SSL_CTX` (e.g., QUIC client contexts).
 pub fn pinGroups(ctx_raw: *anyopaque, groups: [:0]const u8) !void {
     if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
     const ctx: *c.SSL_CTX = @ptrCast(@alignCast(ctx_raw));
     if (c.SSL_CTX_set1_groups_list(ctx, groups.ptr) != 1) return error.SslGroupsFailed;
 }
 
-/// Creates a hardened server `SSL_CTX` with pinned PQ hybrid groups and compression disabled.
+/// Pins the TLS key-exchange group list on an existing server `SSL_CTX` and enforces
+/// server group preference (`SSL_OP_CIPHER_SERVER_PREFERENCE`) so hybrid PQ groups
+/// are selected even when a client lists classical groups first.
+pub fn pinServerGroups(ctx_raw: *anyopaque, groups: [:0]const u8) !void {
+    if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
+    const ctx: *c.SSL_CTX = @ptrCast(@alignCast(ctx_raw));
+    _ = c.SSL_CTX_set_options(ctx, c.SSL_OP_CIPHER_SERVER_PREFERENCE);
+    if (c.SSL_CTX_set1_groups_list(ctx, groups.ptr) != 1) return error.SslGroupsFailed;
+}
+
+fn trustStoreHasObjects(ctx: *c.SSL_CTX) bool {
+    if (comptime !build_options.enable_tls) return false;
+    const store = c.SSL_CTX_get_cert_store(ctx) orelse return false;
+    const objs = c.X509_STORE_get0_objects(store) orelse return false;
+    return c.sk_X509_OBJECT_num(objs) > 0;
+}
+
+fn loadSystemTrustStore(ctx: *c.SSL_CTX) !void {
+    if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
+    if (c.SSL_CTX_set_default_verify_paths(ctx) != 1) {
+        return error.TrustStoreLoadFailed;
+    }
+    if (trustStoreHasObjects(ctx)) return;
+    // AWS-LC's X509_STORE_set_default_paths ignores missing default CA files/dirs
+    // and still returns 1. Probe standard OS root bundles on POSIX hosts and fail
+    // closed with TrustStoreLoadFailed when no root objects were loaded.
+    if (comptime builtin.os.tag != .windows) {
+        const fallback_bundles = [_][:0]const u8{
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        };
+        for (fallback_bundles) |bundle| {
+            if (c.SSL_CTX_load_verify_locations(ctx, bundle.ptr, null) == 1 and trustStoreHasObjects(ctx)) {
+                return;
+            }
+            c.ERR_clear_error();
+        }
+    }
+    return error.TrustStoreLoadFailed;
+}
+
+/// Creates a hardened server `SSL_CTX` with pinned PQ hybrid groups, server preference,
+/// and compression disabled.
 pub fn createServerCtx(cfg: ServerCtxConfig) !*anyopaque {
     if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
     const ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
@@ -89,7 +135,7 @@ pub fn createServerCtx(cfg: ServerCtxConfig) !*anyopaque {
     if (cfg.min_version == .tls1_2) {
         if (c.SSL_CTX_set_cipher_list(ctx, cfg.tls12_cipher_list.ptr) != 1) return error.SslCtxInitFailed;
     }
-    _ = c.SSL_CTX_set_options(ctx, c.SSL_OP_NO_COMPRESSION);
+    _ = c.SSL_CTX_set_options(ctx, c.SSL_OP_NO_COMPRESSION | c.SSL_OP_CIPHER_SERVER_PREFERENCE);
     if (c.SSL_CTX_set1_groups_list(ctx, cfg.groups.ptr) != 1) return error.SslGroupsFailed;
     return @ptrCast(ctx);
 }
@@ -97,6 +143,7 @@ pub fn createServerCtx(cfg: ServerCtxConfig) !*anyopaque {
 /// Creates a hardened client `SSL_CTX` with fail-closed peer verification and pinned PQ hybrid groups.
 pub fn createClientCtx(cfg: ClientCtxConfig) !*anyopaque {
     if (!cfg.verify_peer and !cfg.insecure_skip_verify) return error.InsecureOptInRequired;
+    if (cfg.verify_peer and cfg.insecure_skip_verify) return error.InvalidVerifyConfig;
     if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
 
     const ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
@@ -114,9 +161,9 @@ pub fn createClientCtx(cfg: ClientCtxConfig) !*anyopaque {
     _ = c.SSL_CTX_set_mode(ctx, c.SSL_MODE_ENABLE_PARTIAL_WRITE);
     if (c.SSL_CTX_set1_groups_list(ctx, cfg.groups.ptr) != 1) return error.SslGroupsFailed;
 
-    if (cfg.verify_peer and !cfg.insecure_skip_verify) {
-        if (cfg.use_default_verify_paths and c.SSL_CTX_set_default_verify_paths(ctx) != 1) {
-            return error.TrustStoreLoadFailed;
+    if (cfg.verify_peer) {
+        if (cfg.use_default_verify_paths) {
+            try loadSystemTrustStore(ctx);
         }
         c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
     } else {
@@ -132,12 +179,14 @@ pub fn freeCtx(ctx_raw: *anyopaque) void {
 }
 
 /// Binds the requested DNS hostname or IP literal to an `SSL` handle:
+/// - Rejects empty, overly long, or NUL-containing names fail-closed.
 /// - For DNS names: sets SNI and, when `verify_identity` is true, `SSL_set1_host`.
 /// - For IP literals: omits SNI (RFC 6066 §3) and, when `verify_identity` is true,
 ///   verifies the `iPAddress` SAN via `X509_VERIFY_PARAM_set1_ip_asc`.
 pub fn bindPeerIdentity(ssl_raw: *anyopaque, server_name: []const u8, verify_identity: bool) !void {
     if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
     if (server_name.len == 0 or server_name.len >= 256) return error.SslSetHostFailed;
+    if (std.mem.indexOfScalar(u8, server_name, 0) != null) return error.SslSetHostFailed;
     const ssl: *c.SSL = @ptrCast(@alignCast(ssl_raw));
 
     if (isIpLiteral(server_name)) {
@@ -191,17 +240,57 @@ test "tls.ctx isIpLiteral classifies IPv4, IPv6, and DNS hostnames" {
     try std.testing.expect(!isIpLiteral(""));
 }
 
-test "tls.ctx createClientCtx fails closed without explicit insecure opt-in" {
+test "tls.ctx createClientCtx validates all four verify_peer/insecure_skip_verify combinations" {
+    // (false, false) -> InsecureOptInRequired
     try std.testing.expectError(
         error.InsecureOptInRequired,
         createClientCtx(.{ .verify_peer = false, .insecure_skip_verify = false }),
     );
+    // (true, true) -> InvalidVerifyConfig (contradictory flags must fail closed)
+    try std.testing.expectError(
+        error.InvalidVerifyConfig,
+        createClientCtx(.{ .verify_peer = true, .insecure_skip_verify = true }),
+    );
+    if (comptime !build_options.enable_tls) return;
+
+    // (false, true) -> explicit insecure opt-in sets SSL_VERIFY_NONE
+    const insecure_raw = try createClientCtx(.{ .verify_peer = false, .insecure_skip_verify = true });
+    defer freeCtx(insecure_raw);
+    const insecure_ctx: *c.SSL_CTX = @ptrCast(@alignCast(insecure_raw));
+    try std.testing.expectEqual(@as(c_int, c.SSL_VERIFY_NONE), c.SSL_CTX_get_verify_mode(insecure_ctx));
+
+    // (true, false) -> fail-closed peer verification sets SSL_VERIFY_PEER
+    const secure_raw = try createClientCtx(.{
+        .verify_peer = true,
+        .insecure_skip_verify = false,
+        .use_default_verify_paths = false,
+    });
+    defer freeCtx(secure_raw);
+    const secure_ctx: *c.SSL_CTX = @ptrCast(@alignCast(secure_raw));
+    try std.testing.expectEqual(@as(c_int, c.SSL_VERIFY_PEER), c.SSL_CTX_get_verify_mode(secure_ctx));
+    try std.testing.expect(!trustStoreHasObjects(secure_ctx));
 }
 
-test "tls.ctx createServerCtx and createClientCtx pin PQ hybrid group list" {
+test "tls.ctx bindPeerIdentity rejects embedded NUL bytes for DNS and IP inputs" {
+    if (comptime !build_options.enable_tls) return;
+    const cli_raw = try createClientCtx(.{ .verify_peer = false, .insecure_skip_verify = true });
+    defer freeCtx(cli_raw);
+    const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(cli_raw));
+    const ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(ssl);
+
+    try std.testing.expectError(error.SslSetHostFailed, bindPeerIdentity(ssl, "localhost\x00evil.example", true));
+    try std.testing.expectError(error.SslSetHostFailed, bindPeerIdentity(ssl, "localhost\x00evil.example", false));
+    try std.testing.expectError(error.SslSetHostFailed, bindPeerIdentity(ssl, "127.0.0.1\x00:evil", true));
+    try std.testing.expectError(error.SslSetHostFailed, bindPeerIdentity(ssl, "[::1]\x00evil", true));
+}
+
+test "tls.ctx createServerCtx enables server preference and pins PQ hybrid group list" {
     if (comptime !build_options.enable_tls) return;
     const srv = try createServerCtx(.{});
     defer freeCtx(srv);
+    const srv_ctx: *c.SSL_CTX = @ptrCast(@alignCast(srv));
+    try std.testing.expect((c.SSL_CTX_get_options(srv_ctx) & c.SSL_OP_CIPHER_SERVER_PREFERENCE) != 0);
     const cli = try createClientCtx(.{ .verify_peer = false, .insecure_skip_verify = true });
     defer freeCtx(cli);
     try std.testing.expect(isHybridPqGroup(hybrid_x25519_mlkem768_id));

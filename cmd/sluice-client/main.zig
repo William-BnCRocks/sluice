@@ -175,6 +175,8 @@ pub fn main(init: std.process.Init) !void {
     };
 
     var connected_stream: ?core_io.os_driver.TcpStream = null;
+    var connected_ip: [4]u8 = ip1;
+    var connected_port: u16 = port;
     var attempt: u32 = 0;
     while (attempt < retries and connected_stream == null) : (attempt += 1) {
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
@@ -191,6 +193,8 @@ pub fn main(init: std.process.Init) !void {
             if (core_io.os_driver.TcpStream.connect(io, .{ .ip_v4 = v4, .port = ep.port })) |s| {
                 cb.recordSuccess();
                 connected_stream = s;
+                connected_ip = v4;
+                connected_port = ep.port;
                 break;
             } else |_| {}
         }
@@ -207,8 +211,15 @@ pub fn main(init: std.process.Init) !void {
     var stream = connected_stream orelse return error.ConnectFailed;
     defer stream.close(io);
 
+    var connected_host_buf: [16]u8 = undefined;
+    const connected_host = try std.fmt.bufPrint(
+        &connected_host_buf,
+        "{d}.{d}.{d}.{d}",
+        .{ connected_ip[0], connected_ip[1], connected_ip[2], connected_ip[3] },
+    );
+
     const verify_peer = (cacert != null or !insecure);
-    const verify_identity_name = resolveVerifyName(host, sni, sni_explicit);
+    const verify_identity_name = resolveVerifyName(connected_host, sni, sni_explicit);
     const ssl_ctx_raw = try buildClientTlsCtx(io, cacert, cert, key, insecure);
     defer tls.ctx.freeCtx(ssl_ctx_raw);
     const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
@@ -222,7 +233,7 @@ pub fn main(init: std.process.Init) !void {
     if (c.SSL_connect(ssl) != 1) return error.TlsHandshakeFailed;
 
     var pool = client.ConnectionPool(16).init(60_000_000_000);
-    const host_hash: u64 = (@as(u64, std.mem.readInt(u32, &ip1, .big)) << 16) | @as(u64, port);
+    const host_hash: u64 = (@as(u64, std.mem.readInt(u32, &connected_ip, .big)) << 16) | @as(u64, connected_port);
     var pool_hits: u32 = 0;
     var pool_misses: u32 = 0;
 
@@ -245,13 +256,13 @@ pub fn main(init: std.process.Init) !void {
             try std.fmt.bufPrint(
                 &req_buf,
                 "GET {s} HTTP/1.1\r\nHost: {s}\r\ntraceparent: {s}\r\nConnection: {s}\r\n\r\n",
-                .{ path, sni, tp, conn_hdr },
+                .{ path, verify_identity_name, tp, conn_hdr },
             )
         else
             try std.fmt.bufPrint(
                 &req_buf,
                 "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: {s}\r\n\r\n",
-                .{ path, sni, conn_hdr },
+                .{ path, verify_identity_name, conn_hdr },
             );
         if (c.SSL_write(ssl, req.ptr, @intCast(req.len)) <= 0) return error.TlsWriteFailed;
         last_len = readFramedHttp1Response(ssl, &resp_buf);
