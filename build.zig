@@ -582,7 +582,7 @@ pub fn build(b: *std.Build) void {
     const run_audit_map = b.addRunArtifact(boundary_audit_exe);
     run_audit_map.addArg("--map");
     run_audit_map.setCwd(b.path("."));
-    const audit_map_step = b.step("audit-map", "Print live non-test/test line counts, advisory [LARGE] flags, and fast test targets across packages/ and cmd/");
+    const audit_map_step = b.step("audit-map", "Print live non-test/test line counts and per-package test targets across packages/ and cmd/");
     audit_map_step.dependOn(&run_audit_map.step);
     audit_step.dependOn(audit_boundaries_step);
     audit_step.dependOn(test_step);

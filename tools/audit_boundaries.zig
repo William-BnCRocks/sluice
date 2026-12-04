@@ -12,9 +12,8 @@
 //! - raw OS socket references (`<os_ns>.socket` and `@field(<os_ns>, "socket")`
 //!   where `<os_ns>` is `posix`, `linux`, `system`, `ws2_32`, `c`, or an alias)
 //!   outside `packages/core-io/`.
-//! Pass `--map` to print a live capability-to-file map with non-test lines,
-//! test lines, an advisory `[LARGE]` flag (>600 non-test lines), and each
-//! file's fast `zig build test-*` target.
+//! Pass `--map` to print a live file-to-test-target map with non-test and
+//! test line counts (purely informational; never fails CI on file size).
 
 const std = @import("std");
 
@@ -92,11 +91,6 @@ const rules = [_]Rule{
         },
     },
 };
-
-/// Advisory non-test line threshold flagged as `[LARGE]` in `--map` output.
-/// File size is intentionally advisory (never a hard CI failure, and `test` blocks
-/// are counted separately so regression tests are never penalized).
-const advisory_large_code_lines: u32 = 600;
 
 const LineBreakdown = struct {
     code_lines: u32,
@@ -176,7 +170,7 @@ fn countCodeAndTestLines(source: [:0]const u8) LineBreakdown {
     };
 }
 
-fn fastTestTargetFor(rel_path: []const u8) []const u8 {
+fn testTargetFor(rel_path: []const u8) []const u8 {
     if (std.mem.eql(u8, rel_path, "cmd/sluice-server/origin_queue.zig")) return "zig build test-origin-queue";
     if (std.mem.startsWith(u8, rel_path, "cmd/sluice-server/")) return "zig build test-server";
     if (std.mem.startsWith(u8, rel_path, "cmd/sluice-client/")) return "zig build test-client-cli";
@@ -762,9 +756,8 @@ fn printDirMap(io: std.Io, allocator: std.mem.Allocator, root_rel: []const u8) !
         const source = try std.Io.Dir.cwd().readFileAllocOptions(io, rel, allocator, .limited(4 * 1024 * 1024), .of(u8), 0);
         defer allocator.free(source);
         const stats = countCodeAndTestLines(source);
-        const flag: []const u8 = if (stats.code_lines > advisory_large_code_lines) "[LARGE]" else "-";
-        const target = fastTestTargetFor(rel);
-        std.debug.print("{s}\t{d}\t{d}\t{s}\t{s}\n", .{ rel, stats.code_lines, stats.test_lines, flag, target });
+        const target = testTargetFor(rel);
+        std.debug.print("{s}\t{d}\t{d}\t{s}\n", .{ rel, stats.code_lines, stats.test_lines, target });
     }
 }
 
@@ -782,7 +775,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (print_map) {
-        std.debug.print("path\tcode_lines\ttest_lines\tflag\tfast_test\n", .{});
+        std.debug.print("path\tcode_lines\ttest_lines\ttest_target\n", .{});
         try printDirMap(io, allocator, "packages");
         try printDirMap(io, allocator, "cmd");
         return;
@@ -917,7 +910,7 @@ test "audit_boundaries separates non-test code lines from test blocks without ha
     // Large file with no boundary violations passes audit_boundaries cleanly (size is advisory in --map).
     var big_buf: std.ArrayList(u8) = .empty;
     defer big_buf.deinit(gpa);
-    for (0..advisory_large_code_lines + 50) |_| {
+    for (0..700) |_| {
         try big_buf.appendSlice(gpa, "// line\n");
     }
     const big_src = try big_buf.toOwnedSliceSentinel(gpa, 0);
