@@ -1517,6 +1517,10 @@ pub fn serveTlsListener(
     }
 }
 
+fn resolvePumpRequestTimeoutNs(total_read_timeout_ms: ?u32) i64 {
+    return if (total_read_timeout_ms) |ms| @as(i64, ms) * 1_000_000 else 30_000_000_000;
+}
+
 /// Runs a single-threaded, non-blocking, pure-Zig `HttpPump` (`StreamPump(PassThroughFilter)`)
 /// server with zero C dependencies over `sluice.Server(...)`.
 pub fn serveHttpPump(
@@ -1799,6 +1803,12 @@ test "parseBindAddress resolves 0.0.0.0, ::, localhost, and dotted-quad IPv4" {
     try std.testing.expectEqual([4]u8{ 10, 20, 30, 40 }, custom.ip_v4);
 
     try std.testing.expectError(error.InvalidBindHost, parseBindAddress("999.1.1.1", 80));
+}
+
+test "resolvePumpRequestTimeoutNs defaults null to 30s and preserves explicit 0 as disabled" {
+    try std.testing.expectEqual(@as(i64, 30_000_000_000), resolvePumpRequestTimeoutNs(null));
+    try std.testing.expectEqual(@as(i64, 0), resolvePumpRequestTimeoutNs(0));
+    try std.testing.expectEqual(@as(i64, 55_000_000), resolvePumpRequestTimeoutNs(55));
 }
 
 test "formatHttp1Response writes status, content-type, custom headers, and rejects CRLF content-type" {
@@ -3192,14 +3202,4 @@ test "serveHttpPumpListener and serveTlsPumpListener bound drain past drain_grac
         try std.testing.expectEqual(@as(?anyerror, error.AcceptFailed), serve_err);
         try std.testing.expect(elapsed_ms >= 40 and elapsed_ms < 2_000);
     }
-}
-
-fn resolvePumpRequestTimeoutNs(total_read_timeout_ms: ?u32) i64 {
-    return if (total_read_timeout_ms) |ms| @as(i64, ms) * 1_000_000 else 30_000_000_000;
-}
-
-test "resolvePumpRequestTimeoutNs defaults null to 30s and preserves explicit 0 as disabled" {
-    try std.testing.expectEqual(@as(i64, 30_000_000_000), resolvePumpRequestTimeoutNs(null));
-    try std.testing.expectEqual(@as(i64, 0), resolvePumpRequestTimeoutNs(0));
-    try std.testing.expectEqual(@as(i64, 55_000_000), resolvePumpRequestTimeoutNs(55));
 }
