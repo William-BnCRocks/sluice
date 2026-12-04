@@ -1144,12 +1144,12 @@ pub fn serveOneH3Routed(
 /// The caller configures the certificate chain and client verification before serving.
 pub fn initH3ServerContext() !*anyopaque {
     if (!build_options.enable_c_cores) return error.CryptoDisabled;
-    const ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
-    errdefer c.SSL_CTX_free(ctx);
+    const raw_ctx = tls.ctx.createServerCtx(.{}) catch return error.SslCtxInitFailed;
+    errdefer tls.ctx.freeCtx(raw_ctx);
+    const ctx: *c.SSL_CTX = @ptrCast(@alignCast(raw_ctx));
     if (c.ngtcp2_crypto_boringssl_configure_server_context(ctx) != 0) return error.SslCtxInitFailed;
-    tls.ctx.pinServerGroups(ctx, tls.ctx.default_pq_groups) catch return error.SslCtxInitFailed;
     c.SSL_CTX_set_alpn_select_cb(ctx, alpnSelectH3, null);
-    return ctx;
+    return raw_ctx;
 }
 
 pub fn deinitH3ServerContext(ctx: *anyopaque) void {
@@ -1384,37 +1384,59 @@ pub fn h3GetOverUdp(io: std.Io, server_port: u16, path: []const u8) !H3Response 
 
 pub const H3ClientOptions = struct {
     method: []const u8 = "GET",
+    server_ip: [4]u8 = .{ 127, 0, 0, 1 },
+    server_name: []const u8 = "localhost",
     authorization: ?[]const u8 = null,
     origin: ?[]const u8 = null,
+    /// Fail-closed by default. To disable peer verification, callers must set both
+    /// `verify_peer = false` and `insecure_skip_verify = true`.
+    verify_peer: bool = true,
+    insecure_skip_verify: bool = false,
+    use_default_verify_paths: ?bool = null,
+    ssl_ctx: ?*anyopaque = null,
     configure_tls: ?*const fn (ctx: ?*anyopaque, ssl_ctx: *anyopaque) anyerror!void = null,
     ctx: ?*anyopaque = null,
 };
 
 pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOptions) !H3Response {
     const core_io = @import("core_io");
+    if (!options.verify_peer and !options.insecure_skip_verify) return error.InsecureOptInRequired;
+    if (options.verify_peer and options.insecure_skip_verify) return error.InvalidVerifyConfig;
     if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    if (options.authorization != null and !options.verify_peer) return error.ServerVerificationRequired;
 
     var cli_sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
     defer cli_sock.close(io);
-    const srv_addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = server_port };
+    const srv_addr = core_io.Address{ .ip_v4 = options.server_ip, .port = server_port };
 
-    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
-    defer c.SSL_CTX_free(cli_ctx);
-    if (c.ngtcp2_crypto_boringssl_configure_client_context(cli_ctx) != 0) return error.SslCtxInitFailed;
-    tls.ctx.pinGroups(cli_ctx, tls.ctx.default_pq_groups) catch return error.SslCtxInitFailed;
-    c.SSL_CTX_set_verify(cli_ctx, c.SSL_VERIFY_NONE, null);
+    var owned_ctx_raw: ?*anyopaque = null;
+    defer if (owned_ctx_raw) |raw| tls.ctx.freeCtx(raw);
+    const cli_ctx: *c.SSL_CTX = if (options.ssl_ctx) |shared_raw|
+        @ptrCast(@alignCast(shared_raw))
+    else blk: {
+        const use_defaults = options.use_default_verify_paths orelse (options.verify_peer and options.configure_tls == null);
+        const raw = try tls.ctx.createClientCtx(.{
+            .verify_peer = options.verify_peer,
+            .use_default_verify_paths = use_defaults,
+            .insecure_skip_verify = options.insecure_skip_verify,
+        });
+        owned_ctx_raw = raw;
+        const created: *c.SSL_CTX = @ptrCast(@alignCast(raw));
+        if (c.ngtcp2_crypto_boringssl_configure_client_context(created) != 0) return error.SslCtxInitFailed;
+        break :blk created;
+    };
 
     if (options.configure_tls) |configure| try configure(options.ctx, cli_ctx);
-    if (options.authorization != null and (c.SSL_CTX_get_verify_mode(cli_ctx) & c.SSL_VERIFY_PEER) == 0)
+    const verify_active = (c.SSL_CTX_get_verify_mode(cli_ctx) & c.SSL_VERIFY_PEER) != 0;
+    if (options.verify_peer and !verify_active) return error.ServerVerificationRequired;
+    if (options.authorization != null and !verify_active)
         return error.ServerVerificationRequired;
     var cli_peer = PeerCtx{ .is_server = false };
     cli_peer.ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
     defer c.SSL_free(cli_peer.ssl);
-    if ((c.SSL_CTX_get_verify_mode(cli_ctx) & c.SSL_VERIFY_PEER) != 0 and c.SSL_set1_host(cli_peer.ssl, "localhost") != 1)
-        return error.SslSetHostFailed;
+    try tls.ctx.bindPeerIdentity(cli_peer.ssl.?, options.server_name, verify_active);
     const h3_alpn = "\x02h3";
     if (c.SSL_set_alpn_protos(cli_peer.ssl, h3_alpn.ptr, h3_alpn.len) != 0) return error.SslInitFailed;
-    _ = c.SSL_set_tlsext_host_name(cli_peer.ssl, "localhost");
     c.SSL_set_connect_state(cli_peer.ssl);
     cli_peer.conn_ref = .{ .get_conn = getConnRef, .user_data = &cli_peer };
     _ = c.SSL_set_app_data(cli_peer.ssl, &cli_peer.conn_ref);
@@ -1519,7 +1541,7 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
             var req_hdrs = [_]c.nghttp3_nv{
                 makeH3Nv(":method", options.method),
                 makeH3Nv(":scheme", "https"),
-                makeH3Nv(":authority", "localhost"),
+                makeH3Nv(":authority", options.server_name),
                 makeH3Nv(":path", path),
                 undefined,
                 undefined,
@@ -1856,4 +1878,15 @@ test "QUIC v1 server negotiates X25519MLKEM768 by default and supports classical
             );
         }
     }
+}
+
+test "h3GetWithOptions enforces fail-closed verification flags by default" {
+    try std.testing.expectError(
+        error.InsecureOptInRequired,
+        h3GetWithOptions(std.testing.io, 4433, "/healthz", .{ .verify_peer = false, .insecure_skip_verify = false }),
+    );
+    try std.testing.expectError(
+        error.InvalidVerifyConfig,
+        h3GetWithOptions(std.testing.io, 4433, "/healthz", .{ .verify_peer = true, .insecure_skip_verify = true }),
+    );
 }
