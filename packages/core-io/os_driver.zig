@@ -258,6 +258,16 @@ pub const TcpListener = struct {
         }
     }
 
+    /// Polls the listener up to `poll_ms` for a queued connection or error event.
+    pub fn waitReadable(self: *const TcpListener, poll_ms: i32) bool {
+        var p = core_io.poller.Poller(1){};
+        if (!p.add(self.handle(), 0, true, false)) return true;
+        const ready = p.wait(poll_ms);
+        if (ready <= 0) return false;
+        const ev = p.entry(0);
+        return ev.readable or ev.err;
+    }
+
     pub fn handle(self: *const TcpListener) net.Socket.Handle {
         return self.server.socket.handle;
     }
@@ -382,6 +392,69 @@ pub const TcpStream = struct {
                 .usec = @intCast((send_ms % 1000) * 1000),
             };
             std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, &std.mem.toBytes(tv)) catch {};
+        }
+    }
+
+    pub fn setNonBlocking(self: *const TcpStream) bool {
+        return core_io.poller.setNonBlocking(self.handle());
+    }
+
+    pub fn setBlocking(self: *const TcpStream) bool {
+        return core_io.poller.setBlocking(self.handle());
+    }
+
+    pub fn isNonBlockingPosix(self: *const TcpStream) ?bool {
+        if (comptime is_windows) return true;
+        const flags = std.posix.system.fcntl(self.handle(), std.posix.F.GETFL, @as(usize, 0));
+        if (std.posix.errno(flags) != .SUCCESS) return null;
+        const cur: usize = if (@typeInfo(@TypeOf(flags)).int.signedness == .signed)
+            @intCast(flags)
+        else
+            flags;
+        const OInt = @typeInfo(std.posix.O).@"struct".backing_integer.?;
+        const o_nonblock: usize = @intCast(@as(OInt, @bitCast(std.posix.O{ .NONBLOCK = true })));
+        return (cur & o_nonblock) != 0;
+    }
+
+    pub fn hasPendingInput(self: *const TcpStream) bool {
+        var poller = core_io.poller.Poller(1){};
+        if (!poller.add(self.handle(), 0, true, false)) return false;
+        return poller.wait(0) != 0;
+    }
+
+    pub fn recvNonBlocking(self: *const TcpStream, buf: []u8) core_io.poller.ReadOutcome {
+        return core_io.poller.recvNonBlocking(self.handle(), buf);
+    }
+
+    pub fn sendNonBlocking(self: *const TcpStream, data: []const u8) core_io.poller.WriteOutcome {
+        return core_io.poller.sendNonBlocking(self.handle(), data);
+    }
+
+    pub fn waitReady(
+        self: *const TcpStream,
+        io: Io,
+        want_read: bool,
+        want_write: bool,
+        step_deadline_ns: ?i96,
+        cancel: ?*const core_io.poller.CancelToken,
+    ) error{ Canceled, ReadTimeout, SocketPollFailed }!void {
+        var poller = core_io.poller.Poller(1){};
+        if (!poller.add(self.handle(), 0, want_read, want_write)) return error.SocketPollFailed;
+        while (true) {
+            try core_io.poller.checkCanceled(io, cancel);
+            const wait_ms: i32 = if (step_deadline_ns) |dl| blk: {
+                const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+                if (now_ns >= dl) return error.ReadTimeout;
+                const max_wait_ns: i96 = @as(i96, 25) * std.time.ns_per_ms;
+                const rem_ns = @min(dl - now_ns, max_wait_ns);
+                const rem_ms_i96 = @max(@as(i96, 1), @divTrunc(rem_ns + (std.time.ns_per_ms - 1), std.time.ns_per_ms));
+                break :blk @intCast(rem_ms_i96);
+            } else 25;
+            const ready = poller.wait(wait_ms);
+            if (ready > 0) return;
+            if (step_deadline_ns) |dl| {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.ReadTimeout;
+            }
         }
     }
 
