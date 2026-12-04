@@ -1711,3 +1711,55 @@ test "HttpPump enforces absolute request deadline against slow-drip client while
 
     pump.closeConn(new_id);
 }
+
+test "HttpPump clears request read deadline once complete request arrives so streaming response is not truncated" {
+    const io = std.testing.io;
+    var pump = try HttpPump(2, 16).init(io, .{
+        .idle_timeout_ns = 100,
+        .request_timeout_ns = 250,
+    });
+    defer pump.deinit();
+
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent(); // .connected
+
+    // Complete request arrives at t = 10 -> request_started_ns must be cleared once ready.
+    _ = try pump.feedRaw(cid, "GET /stream HTTP/1.1\r\nHost: ok.local\r\n\r\n", 10);
+    const req_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(req_ev == .http_request);
+
+    const StreamCtx = struct {
+        step: u32 = 0,
+        fn next(ctx_ptr: *anyopaque, buf: []u8) anyerror!?u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.step += 1;
+            if (self.step <= 2) {
+                const msg = "chunk";
+                @memcpy(buf[0..msg.len], msg);
+                return @intCast(msg.len);
+            }
+            return null;
+        }
+    };
+    var sctx = StreamCtx{};
+    const resp = http_server.Response{
+        .status = 200,
+        .body = .{ .stream = .{ .ctx = &sctx, .nextFn = StreamCtx.next } },
+    };
+    try pump.respond(cid, &resp);
+
+    // Advance past t = 260 (260 - 10 >= request_timeout_ns = 250) while refreshing activity via feedRaw
+    // or within idle_timeout_ns: tick must NOT evict the active streaming response with .request_timeout.
+    pump.slots[0].last_activity_ns = 220;
+    try std.testing.expectEqual(@as(u32, 0), pump.tick(270));
+    try std.testing.expectEqual(@as(u32, 1), pump.activeCount());
+
+    var out: [512]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = pump.drainRaw(cid, out[total..]);
+        if (n == 0) break;
+        total += n;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, out[0..total], "chunk") != null);
+}

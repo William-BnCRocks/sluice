@@ -1637,3 +1637,70 @@ test "TlsPump enforces absolute request deadline on slow-drip TLS handshake and 
     try std.testing.expectEqual(slow_peer.cid, slow_close.closed.conn_id);
     try std.testing.expectEqual(stream_pump.CloseReason.request_timeout, slow_close.closed.reason);
 }
+
+test "TlsPump evicts HTTP/2 connection dripping incomplete HEADERS frame past request_timeout_ns" {
+    if (!build_options.enable_tls or !build_options.enable_h2) return;
+    const io = std.testing.io;
+
+    var pump = try TlsPump(2, 16).init(io, .{
+        .idle_timeout_ns = 100,
+        .request_timeout_ns = 250,
+        .enable_h2 = true,
+    });
+    defer pump.deinit();
+
+    const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+    defer c.SSL_CTX_free(cli_ctx);
+    const ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(ssl);
+    const h2_alpn = "\x02h2";
+    try std.testing.expectEqual(@as(c_int, 0), c.SSL_set_alpn_protos(ssl, h2_alpn.ptr, h2_alpn.len));
+
+    var int_bio: ?*c.BIO = null;
+    var net_bio: ?*c.BIO = null;
+    try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&int_bio, 16384, &net_bio, 16384));
+    defer _ = c.BIO_free(net_bio);
+    c.SSL_set_bio(ssl, int_bio, int_bio);
+    c.SSL_set_connect_state(ssl);
+
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent(); // .connected
+
+    var wire: [16384]u8 = undefined;
+    var done = false;
+    for (0..32) |_| {
+        if (!done and c.SSL_do_handshake(ssl) == 1) done = true;
+        const cn = c.BIO_read(net_bio, &wire, wire.len);
+        if (cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(cn)], 10);
+        const sn = pump.drainRaw(cid, &wire);
+        if (sn > 0) _ = c.BIO_write(net_bio, &wire, @intCast(sn));
+        if (done and sn == 0) break;
+    }
+    try std.testing.expect(done);
+
+    // Send HTTP/2 client connection preface + empty SETTINGS frame + 9-byte HEADERS frame header
+    // declaring a 32-byte payload for stream 1, then drip 1 payload byte every 50ns without completing the first header.
+    const h2_preface_and_hdr =
+        "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ++
+        "\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++ // SETTINGS frame (len=0)
+        "\x00\x00\x20\x01\x04\x00\x00\x00\x01"; // HEADERS frame (len=32, END_HEADERS, stream=1)
+    _ = c.SSL_write(ssl, h2_preface_and_hdr.ptr, @intCast(h2_preface_and_hdr.len));
+    const init_cn = c.BIO_read(net_bio, &wire, wire.len);
+    if (init_cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(init_cn)], 20);
+
+    for ([_]i64{ 70, 120, 170, 220 }) |t| {
+        const one_byte = "\x40";
+        _ = c.SSL_write(ssl, one_byte.ptr, 1);
+        const cn = c.BIO_read(net_bio, &wire, wire.len);
+        if (cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(cn)], t);
+        try std.testing.expectEqual(@as(u32, 0), pump.tick(t));
+    }
+
+    // At t = 270 (270 - 20 = 250 >= request_timeout_ns), tick evicts the stalled H2 header block with .request_timeout.
+    try std.testing.expectEqual(@as(u32, 1), pump.tick(270));
+    try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
+    const close_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(close_ev == .closed);
+    try std.testing.expectEqual(cid, close_ev.closed.conn_id);
+    try std.testing.expectEqual(stream_pump.CloseReason.request_timeout, close_ev.closed.reason);
+}
