@@ -350,7 +350,7 @@ pub const IngressSnapshot = struct {
                 }
                 const clean_spec_host = stripTrailingDot(spec.host);
                 for (specs[0..i]) |prev| {
-                    if (std.ascii.eqlIgnoreCase(stripTrailingDot(prev.host), clean_spec_host)) {
+                    if (http_wire.hostsMatch(stripTrailingDot(prev.host), clean_spec_host)) {
                         if (prev.l4_passthrough != spec.l4_passthrough) {
                             return .{ .refused = .{ .route_index = @intCast(i), .reason = .conflicting_passthrough } };
                         }
@@ -403,10 +403,15 @@ pub const IngressSnapshot = struct {
     /// prefix wins), falling back to the single one-label wildcard route if present.
     pub fn matchHttp(self: *const IngressSnapshot, raw_host: []const u8, raw_path: []const u8) ?*const IngressRoute {
         assert(self.exact_count <= exact_routes_max);
-        const parsed_auth = http_wire.parseAuthority(std.mem.trim(u8, raw_host, " \t")) catch return null;
+        const trimmed_host = std.mem.trim(u8, raw_host, " \t");
+        const parsed_auth = http_wire.parseAuthority(trimmed_host) catch return null;
         const host = parsed_auth.host;
         if (host.len == 0) return null;
-        const norm_path = if ((http_wire.parseAbsoluteRequestTarget(raw_path) catch return null)) |abs|
+        const abs_target = http_wire.parseAbsoluteRequestTarget(raw_path) catch return null;
+        if (abs_target) |abs| {
+            if (!http_wire.authoritiesMatch(abs.authority, trimmed_host, abs.default_port)) return null;
+        }
+        const norm_path = if (abs_target) |abs|
             (if (abs.origin_path.len == 0 or abs.origin_path[0] == '?') "/" else abs.origin_path)
         else
             raw_path;
@@ -416,7 +421,7 @@ pub const IngressSnapshot = struct {
         var best_len: usize = 0;
         var host_matched_exact = false;
         for (self.exact_routes[0..self.exact_count]) |*r| {
-            if (!std.ascii.eqlIgnoreCase(r.host.slice(), host)) continue;
+            if (!http_wire.hostsMatch(r.host.slice(), host)) continue;
             host_matched_exact = true;
             const prefix = r.path_prefix.slice();
             if (!matchesPathPrefix(clean_path, prefix)) continue;
@@ -1247,4 +1252,20 @@ test "IngressSnapshot.matchHttp fails closed on malformed authority strings" {
     try std.testing.expect(snap.matchHttp("api.example.com/evil", "/ok") == null);
     try std.testing.expect(snap.matchHttp("api.example.com:99999", "/ok") == null);
     try std.testing.expect(snap.matchHttp("[::1", "/ok") == null);
+}
+
+test "IngressSnapshot.matchHttp matches equivalent IPv6 spellings and rejects conflicting absolute-form authorities" {
+    var snap = IngressSnapshot{};
+    const specs = [_]RouteSpec{
+        .{ .host = "::1", .path_prefix = "/private", .upstream_host = "127.0.0.1", .upstream_port = 9006 },
+        .{ .host = "a.example.com", .path_prefix = "/private", .upstream_host = "127.0.0.1", .upstream_port = 9007 },
+    };
+    try std.testing.expectEqual(ApplyResult{ .applied = 1 }, snap.buildFromSpecs(1, &specs, .off, .overwrite_and_strip));
+
+    const v6 = snap.matchHttp("[0:0:0:0:0:0:0:1]:443", "/private").?;
+    try std.testing.expectEqual(@as(u16, 9006), v6.upstream_port);
+
+    try std.testing.expectEqual(@as(?*const IngressRoute, null), snap.matchHttp("a.example.com", "http://b.example.com/private"));
+    const same_abs = snap.matchHttp("a.example.com", "http://a.example.com/private").?;
+    try std.testing.expectEqual(@as(u16, 9007), same_abs.upstream_port);
 }

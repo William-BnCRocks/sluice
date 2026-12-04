@@ -88,11 +88,23 @@ pub const ProxyConfig = struct {
     /// Selects the most specific matching route (exact host + longest segment-aware path_prefix) for `(host, path)`.
     pub fn matchRoute(self: *const ProxyConfig, host: ?[]const u8, path: []const u8) ?*const ProxyRoute {
         assert(self.route_count <= routes_max);
-        const clean_host = if (host) |h| blk: {
-            const parsed_auth = http_wire.parseAuthority(std.mem.trim(u8, h, " \t")) catch return null;
+        const abs_target = http_wire.parseAbsoluteRequestTarget(path) catch return null;
+        const effective_host: ?[]const u8 = if (abs_target) |abs| blk: {
+            if (host) |h| {
+                const trimmed = std.mem.trim(u8, h, " \t");
+                if (!http_wire.authoritiesMatch(abs.authority, trimmed, abs.default_port)) return null;
+                break :blk trimmed;
+            }
+            break :blk abs.authority;
+        } else if (host) |h|
+            std.mem.trim(u8, h, " \t")
+        else
+            null;
+        const clean_host = if (effective_host) |h| blk: {
+            const parsed_auth = http_wire.parseAuthority(h) catch return null;
             break :blk parsed_auth.host;
         } else "";
-        const norm_path = if ((http_wire.parseAbsoluteRequestTarget(path) catch return null)) |abs|
+        const norm_path = if (abs_target) |abs|
             (if (abs.origin_path.len == 0 or abs.origin_path[0] == '?') "/" else abs.origin_path)
         else
             path;
@@ -111,7 +123,7 @@ pub const ProxyConfig = struct {
             else if (is_wc_label)
                 snapshot.matchesOneLabelWildcard(rh, clean_host)
             else
-                std.ascii.eqlIgnoreCase(rh, clean_host);
+                http_wire.hostsMatch(rh, clean_host);
             if (!host_ok) continue;
 
             const rp = r.path_prefix.slice();
@@ -289,7 +301,7 @@ pub fn formatUpstreamRequestWithPersistence(
         const rest = origin_target[prefix.len..];
         target = if (rest.len == 0) "/" else rest;
     }
-    const target_leading_slash: []const u8 = if (target.len > 0 and target[0] == '?') "/" else "";
+    const target_leading_slash: []const u8 = if (target.len > 0 and target[0] != '/') "/" else "";
 
     // Use the single validated authority from parseHttp1Head so routing and forwarding never diverge.
     const orig_host = parsed_head.authority;
@@ -557,4 +569,35 @@ test "ProxyConfig and formatUpstreamRequest enforce one validated canonical auth
     var expected_prefix_buf: [1200]u8 = undefined;
     const expected_prefix = try std.fmt.bufPrint(&expected_prefix_buf, "GET /?x={s} HTTP/1.1\r\nHost: admin.example.com\r\n", .{&long_val});
     try std.testing.expect(std.mem.startsWith(u8, long_wire, expected_prefix));
+}
+
+test "ProxyConfig.matchRoute enforces IPv6 canonical matching, absolute-form authority consistency, and trailing-slash strip_prefix" {
+    var cfg = ProxyConfig{};
+    try cfg.addRoute("::1", "/private", "127.0.0.1", 9001, false);
+    try cfg.addRoute("a.example.com", "/private", "127.0.0.1", 9002, false);
+    try cfg.addRoute("*", "/", "127.0.0.1", 9099, false);
+
+    // Equivalent IPv6 spellings match exact ::1 route rather than falling through to *.
+    const v6_route = cfg.matchRoute("[0:0:0:0:0:0:0:1]:8443", "/private").?;
+    try std.testing.expectEqual(@as(u16, 9001), v6_route.upstream_port);
+
+    // Conflicting absolute-form authority is rejected.
+    try std.testing.expectEqual(@as(?*const ProxyRoute, null), cfg.matchRoute("a.example.com", "http://b.example.com/private"));
+
+    // Null host with absolute-form target routes by abs.authority instead of falling through to *.
+    const abs_only = cfg.matchRoute(null, "http://a.example.com/private").?;
+    try std.testing.expectEqual(@as(u16, 9002), abs_only.upstream_port);
+
+    // Trailing-slash path_prefix with strip_prefix keeps origin-form leading '/'.
+    var strip_cfg = ProxyConfig{};
+    try strip_cfg.addRoute("api.example.com", "/api/", "127.0.0.1", 9003, true);
+    const strip_route = strip_cfg.matchRoute("api.example.com", "/api/foo").?;
+    var out: [512]u8 = undefined;
+    const fwd = try formatUpstreamRequest(
+        "GET /api/foo HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+        strip_route,
+        "127.0.0.1",
+        &out,
+    );
+    try std.testing.expect(std.mem.startsWith(u8, fwd, "GET /foo HTTP/1.1\r\n"));
 }
