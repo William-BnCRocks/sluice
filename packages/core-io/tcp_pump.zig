@@ -19,9 +19,9 @@ pub const tx_buf_bytes: u32 = 16 * 1024;
 
 pub const TcpPumpConfig = struct {
     idle_timeout_ns: i64 = 5_000_000_000,
-    /// Absolute connection lifetime ceiling in nanoseconds (`0` disables).
-    /// Evicts slow-drip peers even when bytes keep arriving within `idle_timeout_ns`.
-    max_conn_lifetime_ns: i64 = 60_000_000_000,
+    /// Absolute connection lifetime ceiling in nanoseconds (`0` disables, default).
+    /// When positive, evicts slow-drip peers even when bytes keep arriving within `idle_timeout_ns`.
+    max_conn_lifetime_ns: i64 = 0,
 };
 
 pub const CloseReason = enum(u8) {
@@ -1194,4 +1194,24 @@ test "TcpPump stepPoll suppresses reads on expired peer so TcpPump(1, 1) evicts 
     try std.testing.expect(close_ev == .closed);
     try std.testing.expectEqual(cid, close_ev.closed.conn_id);
     try std.testing.expectEqual(CloseReason.deadline_exceeded, close_ev.closed.reason);
+}
+
+test "TcpPumpConfig disables max_conn_lifetime_ns by default so active TCP streams are not dropped" {
+    var pump = TcpPump(2, 16).init(.{
+        .idle_timeout_ns = 10_000_000_000,
+    });
+    defer pump.deinit();
+
+    try std.testing.expectEqual(@as(i64, 0), pump.cfg.max_conn_lifetime_ns);
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent(); // .connected
+
+    // Keep sending bytes every 5s well past 60s (120s total): connection must remain open.
+    var t: i64 = 5_000_000_000;
+    while (t <= 120_000_000_000) : (t += 5_000_000_000) {
+        _ = try pump.feedBytes(cid, "ping", t);
+        _ = pump.pollEvent(); // .data
+        try std.testing.expectEqual(@as(u32, 0), pump.tick(t));
+    }
+    try std.testing.expectEqual(@as(u32, 1), pump.activeCount());
 }
