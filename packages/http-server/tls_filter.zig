@@ -1061,16 +1061,20 @@ test "verified peer names: absent and empty names read as empty, unreadable name
     }
 }
 
-test "Tls13BioFilter negotiates X25519MLKEM768 by default and falls back for classical-only peers" {
+test "Tls13BioFilter enforces server PQ preference, classical fallback, and rejects unpinned groups" {
     if (comptime !build_options.enable_tls) return;
     const io = std.testing.io;
 
     var ctx = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = false });
     defer ctx.deinit();
 
-    for ([_]struct { groups: [:0]const u8, expect_hybrid: bool }{
-        .{ .groups = tls.ctx.default_pq_groups, .expect_hybrid = true },
-        .{ .groups = "X25519:P-256", .expect_hybrid = false },
+    for ([_]struct { groups: [:0]const u8, expect_ok: bool, expect_hybrid: bool }{
+        .{ .groups = tls.ctx.default_pq_groups, .expect_ok = true, .expect_hybrid = true },
+        // Client lists classical X25519 first: server preference must still select X25519MLKEM768.
+        .{ .groups = "X25519:X25519MLKEM768", .expect_ok = true, .expect_hybrid = true },
+        .{ .groups = "X25519:P-256", .expect_ok = true, .expect_hybrid = false },
+        // Client offers only an unpinned group (P-384): handshake must fail.
+        .{ .groups = "P-384", .expect_ok = false, .expect_hybrid = false },
     }) |tc| {
         var srv = try Tls13BioFilter.ConnState.init(&ctx);
         defer srv.deinit();
@@ -1106,9 +1110,13 @@ test "Tls13BioFilter negotiates X25519MLKEM768 by default and falls back for cla
             if (s2c > 0) _ = c.BIO_write(cli_net, &buf, @intCast(s2c));
             if (cli_done and srv_done) break;
         }
-        try std.testing.expect(cli_done and srv_done);
-        const gid = tls.ctx.negotiatedGroupId(cli_ssl);
-        try std.testing.expect(gid != 0);
-        try std.testing.expectEqual(tc.expect_hybrid, tls.ctx.isHybridPqGroup(gid));
+        if (tc.expect_ok) {
+            try std.testing.expect(cli_done and srv_done);
+            const gid = tls.ctx.negotiatedGroupId(cli_ssl);
+            try std.testing.expect(gid != 0);
+            try std.testing.expectEqual(tc.expect_hybrid, tls.ctx.isHybridPqGroup(gid));
+        } else {
+            try std.testing.expect(!(cli_done and srv_done));
+        }
     }
 }

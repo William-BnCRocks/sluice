@@ -1147,7 +1147,7 @@ pub fn initH3ServerContext() !*anyopaque {
     const ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
     errdefer c.SSL_CTX_free(ctx);
     if (c.ngtcp2_crypto_boringssl_configure_server_context(ctx) != 0) return error.SslCtxInitFailed;
-    tls.ctx.pinGroups(ctx, tls.ctx.default_pq_groups) catch return error.SslCtxInitFailed;
+    tls.ctx.pinServerGroups(ctx, tls.ctx.default_pq_groups) catch return error.SslCtxInitFailed;
     c.SSL_CTX_set_alpn_select_cb(ctx, alpnSelectH3, null);
     return ctx;
 }
@@ -1691,9 +1691,13 @@ test "QUIC v1 server negotiates X25519MLKEM768 by default and supports classical
     try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(srv_ctx, id.cert));
     try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_PrivateKey(srv_ctx, id.pkey));
 
-    for ([_]struct { groups: [:0]const u8, expect_hybrid: bool }{
-        .{ .groups = tls.ctx.default_pq_groups, .expect_hybrid = true },
-        .{ .groups = "X25519:P-256", .expect_hybrid = false },
+    for ([_]struct { groups: [:0]const u8, expect_ok: bool, expect_hybrid: bool }{
+        .{ .groups = tls.ctx.default_pq_groups, .expect_ok = true, .expect_hybrid = true },
+        // Client lists classical X25519 first: server preference must still select X25519MLKEM768.
+        .{ .groups = "X25519:X25519MLKEM768", .expect_ok = true, .expect_hybrid = true },
+        .{ .groups = "X25519:P-256", .expect_ok = true, .expect_hybrid = false },
+        // Unpinned group only (P-384): handshake must fail.
+        .{ .groups = "P-384", .expect_ok = false, .expect_hybrid = false },
     }) |tc| {
         const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
         defer c.SSL_CTX_free(cli_ctx);
@@ -1829,9 +1833,9 @@ test "QUIC v1 server negotiates X25519MLKEM768 by default and supports classical
 
         var ts: c.ngtcp2_tstamp = 1_000_000;
         for (0..24) |_| {
-            try pumpQuic(&cli_peer, &srv_peer, &srv_path, ts);
+            pumpQuic(&cli_peer, &srv_peer, &srv_path, ts) catch break;
             ts += 100_000;
-            try pumpQuic(&srv_peer, &cli_peer, &cli_path, ts);
+            pumpQuic(&srv_peer, &cli_peer, &cli_path, ts) catch break;
             ts += 100_000;
             if (c.ngtcp2_conn_get_handshake_completed(cli_conn) != 0 and
                 c.ngtcp2_conn_get_handshake_completed(srv_conn) != 0)
@@ -1839,10 +1843,17 @@ test "QUIC v1 server negotiates X25519MLKEM768 by default and supports classical
                 break;
             }
         }
-        try std.testing.expect(c.ngtcp2_conn_get_handshake_completed(cli_conn) != 0);
-        try std.testing.expect(c.ngtcp2_conn_get_handshake_completed(srv_conn) != 0);
-        const gid = tls.ctx.negotiatedGroupId(cli_peer.ssl.?);
-        try std.testing.expect(gid != 0);
-        try std.testing.expectEqual(tc.expect_hybrid, tls.ctx.isHybridPqGroup(gid));
+        if (tc.expect_ok) {
+            try std.testing.expect(c.ngtcp2_conn_get_handshake_completed(cli_conn) != 0);
+            try std.testing.expect(c.ngtcp2_conn_get_handshake_completed(srv_conn) != 0);
+            const gid = tls.ctx.negotiatedGroupId(cli_peer.ssl.?);
+            try std.testing.expect(gid != 0);
+            try std.testing.expectEqual(tc.expect_hybrid, tls.ctx.isHybridPqGroup(gid));
+        } else {
+            try std.testing.expect(
+                c.ngtcp2_conn_get_handshake_completed(cli_conn) == 0 or
+                    c.ngtcp2_conn_get_handshake_completed(srv_conn) == 0,
+            );
+        }
     }
 }
