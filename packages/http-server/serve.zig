@@ -132,13 +132,12 @@ pub const ServeConfig = struct {
     /// `serveHttp1*` / `serveTls*`).
     write_timeout_ms: u32 = 15_000,
     /// Overall wall-clock deadline in milliseconds for reading a request head and body.
-    /// On single-connection listeners (`serveHttp1*` / `serveTls*`), `0` (default) disables
-    /// the overall deadline (enforcing only per-read `read_timeout_ms`), and a positive value
-    /// bounds the combined TLS handshake + HTTP/1.1 request read.
-    /// On pump listeners (`serveHttpPump*` / `serveTlsPump*`), enforced as `request_timeout_ns`
-    /// (with `0` defaulting to `30_000` ms) applied as separate per-phase read budgets: one
-    /// budget for completing the TLS handshake and one budget for reading each request head/body.
-    total_read_timeout_ms: u32 = 0,
+    /// When `null` (default): disabled on single-connection listeners (`serveHttp1*` / `serveTls*`),
+    /// and defaults to `30_000` ms on pump listeners (`serveHttpPump*` / `serveTlsPump*`).
+    /// When `0`: explicitly disables the overall read/request deadline on all listeners.
+    /// When positive: bounds the TLS handshake + HTTP/1.1 read on single-connection listeners,
+    /// and sets `request_timeout_ns` (per-phase handshake and request read budgets) on pump listeners.
+    total_read_timeout_ms: ?u32 = null,
     /// Optional overall socket-write deadline in milliseconds for writing an entire HTTP/1.1
     /// response (excluding `.stream` producer `nextFn` wait time). `0` (default) disables the
     /// overall deadline and enforces only per-write `write_timeout_ms`. Applies to
@@ -1351,7 +1350,7 @@ pub fn serveHttp1Listener(
             std.crypto.secureZero(u8, read_slice);
         }
 
-        const outcome = readHttp1Request(io, &stream, read_slice, cfg.max_body_bytes, cfg.read_timeout_ms, cfg.total_read_timeout_ms);
+        const outcome = readHttp1Request(io, &stream, read_slice, cfg.max_body_bytes, cfg.read_timeout_ms, cfg.total_read_timeout_ms orelse 0);
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
 
         const is_head_req = switch (outcome) {
@@ -1491,7 +1490,7 @@ pub fn serveTlsListener(
         var tls_sess = TlsBioSession.init(&stream, ssl) orelse continue;
         defer tls_sess.deinit();
 
-        const total_read_deadline_ns = computeDeadlineFromTimeoutMs(io, cfg.serve.total_read_timeout_ms);
+        const total_read_deadline_ns = computeDeadlineFromTimeoutMs(io, cfg.serve.total_read_timeout_ms orelse 0);
         if (!tls_sess.acceptHandshake(io, cfg.serve.read_timeout_ms, cfg.serve.write_timeout_ms, total_read_deadline_ns)) continue;
         defer tls_sess.shutdownBestEffort();
 
@@ -1561,7 +1560,7 @@ pub fn serveHttpPumpListener(
     defer std.heap.page_allocator.destroy(pump);
     try pump.initInPlace(io, .{
         .idle_timeout_ns = idle_ns,
-        .request_timeout_ns = if (cfg.total_read_timeout_ms > 0) @as(i64, cfg.total_read_timeout_ms) * 1_000_000 else 30_000_000_000,
+        .request_timeout_ns = resolvePumpRequestTimeoutNs(cfg.total_read_timeout_ms),
         .max_body_bytes = max_body,
     });
     defer pump.deinit();
@@ -1666,7 +1665,7 @@ pub fn serveTlsPumpListener(
         .ephemeral_cn = cfg.ephemeral_cn,
         .ephemeral_san = cfg.ephemeral_san,
         .idle_timeout_ns = idle_ns,
-        .request_timeout_ns = if (cfg.serve.total_read_timeout_ms > 0) @as(i64, cfg.serve.total_read_timeout_ms) * 1_000_000 else 30_000_000_000,
+        .request_timeout_ns = resolvePumpRequestTimeoutNs(cfg.serve.total_read_timeout_ms),
         .max_body_bytes = max_body,
     });
     defer pump.deinit();
@@ -3193,4 +3192,14 @@ test "serveHttpPumpListener and serveTlsPumpListener bound drain past drain_grac
         try std.testing.expectEqual(@as(?anyerror, error.AcceptFailed), serve_err);
         try std.testing.expect(elapsed_ms >= 40 and elapsed_ms < 2_000);
     }
+}
+
+fn resolvePumpRequestTimeoutNs(total_read_timeout_ms: ?u32) i64 {
+    return if (total_read_timeout_ms) |ms| @as(i64, ms) * 1_000_000 else 30_000_000_000;
+}
+
+test "resolvePumpRequestTimeoutNs defaults null to 30s and preserves explicit 0 as disabled" {
+    try std.testing.expectEqual(@as(i64, 30_000_000_000), resolvePumpRequestTimeoutNs(null));
+    try std.testing.expectEqual(@as(i64, 0), resolvePumpRequestTimeoutNs(0));
+    try std.testing.expectEqual(@as(i64, 55_000_000), resolvePumpRequestTimeoutNs(55));
 }
