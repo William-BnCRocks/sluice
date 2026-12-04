@@ -475,6 +475,7 @@ pub const H2StreamSlot = struct {
     headers_done: bool = false,
     request_ready: bool = false,
     request_dispatched: bool = false,
+    response_submitted: bool = false,
     rst_submitted: bool = false,
     started_ns: i64 = 0,
     ready_now_ns: i64 = 0,
@@ -512,6 +513,7 @@ pub const H2StreamSlot = struct {
         self.headers_done = false;
         self.request_ready = false;
         self.request_dispatched = false;
+        self.response_submitted = false;
         self.rst_submitted = false;
         self.started_ns = 0;
         self.ready_now_ns = 0;
@@ -957,7 +959,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             fn hasAnyActiveH2Stream(self: *const ConnSlot) bool {
                 if (comptime !use_h2) return false;
                 for (&self.h2_streams) |*st| {
-                    if (st.active) return true;
+                    if (st.active and !st.rst_submitted) return true;
                 }
                 return false;
             }
@@ -2168,6 +2170,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 st.body_stream.clear();
                 return error.H2SubmitFailed;
             }
+            st.response_submitted = true;
 
             if (flush_now) {
                 self.flushH2Tx(slot);
@@ -2256,8 +2259,17 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                             }
                             var close_conn_for_incomplete_headers = false;
                             var reset_any = false;
-                            for (&slot.h2_streams) |*st| {
-                                if (!st.active or st.rst_submitted) continue;
+                            if (slot.h2_stream_timeouts >= h2_stream_timeouts_max) {
+                                close_conn_for_incomplete_headers = true;
+                            } else for (&slot.h2_streams) |*st| {
+                                if (!st.active) continue;
+                                if (st.rst_submitted) {
+                                    if ((now_ns -| st.started_ns) >= self.cfg.request_timeout_ns) {
+                                        close_conn_for_incomplete_headers = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if (st.request_ready or st.request_dispatched) continue;
                                 if ((now_ns -| st.started_ns) >= self.cfg.request_timeout_ns) {
                                     if (!st.headers_done) {
@@ -2273,6 +2285,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                                         _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, st.stream_id, c.NGHTTP2_CANCEL);
                                     }
                                     st.rst_submitted = true;
+                                    st.started_ns = now_ns;
                                     reset_any = true;
                                 }
                             }
@@ -2849,6 +2862,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
             if (slot.findH2Stream(stream_id)) |st| {
+                if (!self.draining and !st.request_ready and !st.request_dispatched and !st.rst_submitted and !st.response_submitted) {
+                    slot.h2_stream_timeouts +|= 1;
+                }
                 st.reset();
             }
             return 0;
@@ -2928,6 +2944,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         const consumed = c.nghttp2_session_mem_recv2(h2_sess, &tmp, n);
                         if (consumed < 0) {
                             self.releaseSlot(slot, true, .tls_error);
+                            return;
+                        }
+                        if (self.cfg.request_timeout_ns > 0 and slot.h2_stream_timeouts >= h2_stream_timeouts_max) {
+                            self.releaseSlot(slot, true, .request_timeout);
                             return;
                         }
                     },
