@@ -2834,7 +2834,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (h3_probe_port) |target_port| {
-        const res = try http_wire.quic_h3.h3GetOverUdp(io, target_port, h3_probe_path);
+        const res = try http_wire.quic_h3.h3GetWithOptions(io, target_port, h3_probe_path, .{
+            .verify_peer = false,
+            .insecure_skip_verify = true,
+        });
         std.debug.print("HTTP/3 {s} {s}\n", .{ res.status[0..res.status_len], res.body[0..res.body_len] });
         return;
     }
