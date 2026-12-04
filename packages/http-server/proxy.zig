@@ -301,7 +301,7 @@ pub fn formatUpstreamRequestWithPersistence(
         const rest = origin_target[prefix.len..];
         target = if (rest.len == 0) "/" else rest;
     }
-    const target_leading_slash: []const u8 = if (target.len > 0 and target[0] != '/') "/" else "";
+    const target_leading_slash: []const u8 = if (!std.mem.eql(u8, origin_target, "*") and target.len > 0 and target[0] != '/') "/" else "";
 
     // Use the single validated authority from parseHttp1Head so routing and forwarding never diverge.
     const orig_host = parsed_head.authority;
@@ -600,4 +600,14 @@ test "ProxyConfig.matchRoute enforces IPv6 canonical matching, absolute-form aut
         &out,
     );
     try std.testing.expect(std.mem.startsWith(u8, fwd, "GET /foo HTTP/1.1\r\n"));
+
+    // Asterisk-form OPTIONS * must stay "*" rather than becoming "/*".
+    const opt_route = cfg.matchRoute("a.example.com", "/").?;
+    const opt_fwd = try formatUpstreamRequest(
+        "OPTIONS * HTTP/1.1\r\nHost: a.example.com\r\n\r\n",
+        opt_route,
+        "127.0.0.1",
+        &out,
+    );
+    try std.testing.expect(std.mem.startsWith(u8, opt_fwd, "OPTIONS * HTTP/1.1\r\n"));
 }

@@ -185,6 +185,10 @@ fn isCleanDnsChars(s: []const u8) bool {
     return true;
 }
 
+fn hasEmptyDnsLabel(s: []const u8) bool {
+    return s.len == 0 or s[0] == '.' or s[s.len - 1] == '.' or std.mem.indexOf(u8, s, "..") != null;
+}
+
 fn isValidIpv4Tail(s: []const u8) bool {
     if (s.len < 7 or s.len > 15) return false;
     var it = std.mem.splitScalar(u8, s, '.');
@@ -281,9 +285,10 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
         const rest = clean_host[2..];
         if (rest.len < 3 or std.mem.indexOfScalar(u8, rest, '*') != null) return .invalid_wildcard;
         if (std.mem.indexOfScalar(u8, rest, '.') == null) return .invalid_wildcard;
-        if (!isCleanDnsChars(rest)) return .invalid_wildcard;
+        if (!isCleanDnsChars(rest) or hasEmptyDnsLabel(rest)) return .invalid_wildcard;
     } else {
         if (!isCleanHostOrBareIpv6(clean_host)) return .invalid_host;
+        if (std.mem.indexOfScalar(u8, clean_host, ':') == null and hasEmptyDnsLabel(clean_host)) return .invalid_host;
     }
 
     if (spec.path_prefix.len == 0 or spec.path_prefix[0] != '/') return .invalid_path_prefix;
@@ -1268,4 +1273,10 @@ test "IngressSnapshot.matchHttp matches equivalent IPv6 spellings and rejects co
     try std.testing.expectEqual(@as(?*const IngressRoute, null), snap.matchHttp("a.example.com", "http://b.example.com/private"));
     const same_abs = snap.matchHttp("a.example.com", "http://a.example.com/private").?;
     try std.testing.expectEqual(@as(u16, 9007), same_abs.upstream_port);
+
+    // Empty DNS labels in exact or wildcard route hosts are refused before activation.
+    const bad_exact = [_]RouteSpec{.{ .host = "a..b.example.com", .upstream_host = "127.0.0.1", .upstream_port = 9008 }};
+    try std.testing.expectEqual(RefuseReason.invalid_host, snap.buildFromSpecs(2, &bad_exact, .off, .overwrite_and_strip).refused.reason);
+    const bad_wc = [_]RouteSpec{.{ .host = "*.a..b.example.com", .upstream_host = "127.0.0.1", .upstream_port = 9008 }};
+    try std.testing.expectEqual(RefuseReason.invalid_wildcard, snap.buildFromSpecs(2, &bad_wc, .off, .overwrite_and_strip).refused.reason);
 }
