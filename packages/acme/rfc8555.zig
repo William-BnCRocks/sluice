@@ -9,6 +9,8 @@ const b64url = std.base64.url_safe_no_pad;
 pub const domain_bytes_max: usize = 253;
 pub const url_bytes_max: usize = 512;
 pub const authz_urls_max: usize = 8;
+/// One authorization per identifier (RFC 8555 §7.1.3), so both bounds move together.
+pub const identifiers_max: usize = authz_urls_max;
 pub const token_bytes_max: usize = 128;
 pub const key_auth_bytes_max: usize = token_bytes_max + 1 + 43;
 pub const nonce_bytes_max: usize = 128;
@@ -60,6 +62,8 @@ pub const FailureReason = enum(u8) {
     buffer_too_small = 9,
     signing_failed = 10,
     empty_certificate = 11,
+    /// An authorization or order does not cover exactly the requested identifiers.
+    identifier_mismatch = 12,
 };
 
 pub const HttpMethod = enum(u8) {
@@ -100,6 +104,13 @@ pub fn isValidHttpsUrl(u: []const u8) bool {
     if (u.len <= "https://".len or u.len > url_bytes_max) return false;
     if (!std.mem.startsWith(u8, u, "https://")) return false;
     for (u) |ch| {
+        if (ch <= 0x20 or ch >= 0x7F or ch == '"' or ch == '\\') return false;
+    }
+    return true;
+}
+
+fn isCleanIdentifier(s: []const u8) bool {
+    for (s) |ch| {
         if (ch <= 0x20 or ch >= 0x7F or ch == '"' or ch == '\\') return false;
     }
     return true;
@@ -229,6 +240,10 @@ pub const Rfc8555Session = struct {
 
     domain_buf: [domain_bytes_max]u8 = @splat(0),
     domain_len: u16 = 0,
+    identifier_bufs: [identifiers_max][domain_bytes_max]u8 = @splat(@splat(0)),
+    identifier_lens: [identifiers_max]u16 = @splat(0),
+    identifier_count: u8 = 0,
+    identifiers_authorized: std.bit_set.IntegerBitSet(identifiers_max) = .empty,
     authz_domain_buf: [domain_bytes_max]u8 = @splat(0),
     authz_domain_len: u16 = 0,
 
@@ -295,13 +310,30 @@ pub const Rfc8555Session = struct {
         csr_der: []const u8,
         challenge_type: ChallengeType,
     ) error{ InputTooLong, InvalidInput }!Rfc8555Session {
-        if (host_domain.len == 0 or directory_url.len == 0 or csr_der.len == 0) return error.InvalidInput;
-        if (host_domain.len > domain_bytes_max or directory_url.len > url_bytes_max or csr_der.len > csr_der_bytes_max) {
-            return error.InputTooLong;
-        }
+        return initMulti(&.{host_domain}, directory_url, account_key, csr_der, challenge_type);
+    }
+
+    /// Starts a session for one order covering every DNS identifier in `dns_identifiers`
+    /// (at most `identifiers_max`, no case-insensitive duplicates). The first identifier is
+    /// the primary `domain()`. `csr_der` must carry every identifier as a SAN.
+    pub fn initMulti(
+        dns_identifiers: []const []const u8,
+        directory_url: []const u8,
+        account_key: jws.AccountKey,
+        csr_der: []const u8,
+        challenge_type: ChallengeType,
+    ) error{ InputTooLong, InvalidInput }!Rfc8555Session {
+        if (dns_identifiers.len == 0 or directory_url.len == 0 or csr_der.len == 0) return error.InvalidInput;
+        if (dns_identifiers.len > identifiers_max) return error.InputTooLong;
+        if (directory_url.len > url_bytes_max or csr_der.len > csr_der_bytes_max) return error.InputTooLong;
         if (!isValidHttpsUrl(directory_url)) return error.InvalidInput;
-        for (host_domain) |ch| {
-            if (ch <= 0x20 or ch >= 0x7F or ch == '"' or ch == '\\') return error.InvalidInput;
+        for (dns_identifiers, 0..) |ident, idx| {
+            if (ident.len == 0) return error.InvalidInput;
+            if (ident.len > domain_bytes_max) return error.InputTooLong;
+            if (!isCleanIdentifier(ident)) return error.InvalidInput;
+            for (dns_identifiers[0..idx]) |prev| {
+                if (std.ascii.eqlIgnoreCase(prev, ident)) return error.InvalidInput;
+            }
         }
 
         var sess = Rfc8555Session{
@@ -310,8 +342,12 @@ pub const Rfc8555Session = struct {
             .account_key = account_key,
         };
         _ = account_key.jwkThumbprint(&sess.thumbprint_buf) catch return error.InvalidInput;
-        _ = BoundedStr.copy(&sess.domain_buf, &sess.domain_len, host_domain);
-        _ = BoundedStr.copy(&sess.authz_domain_buf, &sess.authz_domain_len, host_domain);
+        for (dns_identifiers, 0..) |ident, idx| {
+            _ = BoundedStr.copy(&sess.identifier_bufs[idx], &sess.identifier_lens[idx], ident);
+        }
+        sess.identifier_count = @intCast(dns_identifiers.len);
+        _ = BoundedStr.copy(&sess.domain_buf, &sess.domain_len, dns_identifiers[0]);
+        _ = BoundedStr.copy(&sess.authz_domain_buf, &sess.authz_domain_len, dns_identifiers[0]);
         _ = BoundedStr.copy(&sess.directory_url_buf, &sess.directory_url_len, directory_url);
         @memcpy(sess.csr_der_buf[0..csr_der.len], csr_der);
         sess.csr_der_len = @intCast(csr_der.len);
@@ -327,6 +363,20 @@ pub const Rfc8555Session = struct {
 
     pub fn domain(self: *const Rfc8555Session) []const u8 {
         return self.domain_buf[0..self.domain_len];
+    }
+
+    pub fn identifierCount(self: *const Rfc8555Session) u8 {
+        return self.identifier_count;
+    }
+
+    pub fn identifier(self: *const Rfc8555Session, idx: usize) []const u8 {
+        assert(idx < self.identifier_count);
+        return self.identifier_bufs[idx][0..self.identifier_lens[idx]];
+    }
+
+    /// Number of requested identifiers whose authorization has been seen `pending` or `valid`.
+    pub fn authorizedIdentifierCount(self: *const Rfc8555Session) usize {
+        return self.identifiers_authorized.count();
     }
 
     /// Returns the identifier domain of the active authorization (falling back to the order domain).
@@ -385,12 +435,8 @@ pub const Rfc8555Session = struct {
                 body_scratch,
             ),
             .create_order => {
-                var payload_buf: [domain_bytes_max + 96]u8 = undefined;
-                const payload = std.fmt.bufPrint(
-                    &payload_buf,
-                    "{{\"identifiers\":[{{\"type\":\"dns\",\"value\":\"{s}\"}}]}}",
-                    .{self.domain()},
-                ) catch {
+                var payload_buf: [new_order_payload_bytes_max]u8 = undefined;
+                const payload = self.formatNewOrderPayload(&payload_buf) catch {
                     self.fail(.buffer_too_small);
                     return null;
                 };
@@ -448,6 +494,33 @@ pub const Rfc8555Session = struct {
             ),
             .waiting_challenge_ready, .complete, .failed => return null,
         }
+    }
+
+    const new_order_identifier_bytes_max = "{\"type\":\"dns\",\"value\":\"\"},".len + domain_bytes_max;
+    const new_order_payload_bytes_max = "{\"identifiers\":[]}".len + identifiers_max * new_order_identifier_bytes_max;
+
+    fn formatNewOrderPayload(self: *const Rfc8555Session, out: []u8) error{WriteFailed}![]const u8 {
+        var w: std.Io.Writer = .fixed(out);
+        try w.writeAll("{\"identifiers\":[");
+        for (0..self.identifier_count) |idx| {
+            if (idx > 0) try w.writeByte(',');
+            try w.print("{{\"type\":\"dns\",\"value\":\"{s}\"}}", .{self.identifier(idx)});
+        }
+        try w.writeAll("]}");
+        return w.buffered();
+    }
+
+    /// Maps an authorization identifier back to its requested index. A wildcard request
+    /// `*.example.com` is authorized as `example.com` with `"wildcard":true` (RFC 8555 §7.1.4).
+    fn requestedIdentifierIndex(self: *const Rfc8555Session, value: []const u8, wildcard: bool) ?usize {
+        for (0..self.identifier_count) |idx| {
+            const want = self.identifier(idx);
+            const is_wild = std.mem.startsWith(u8, want, "*.");
+            if (is_wild != wildcard) continue;
+            const base = if (is_wild) want[2..] else want;
+            if (std.ascii.eqlIgnoreCase(base, value)) return idx;
+        }
+        return null;
     }
 
     fn signPost(
@@ -754,6 +827,11 @@ pub const Rfc8555Session = struct {
             self.fail(.buffer_too_small);
             return;
         }
+        if (parsed.value.authorizations.len != self.identifier_count) {
+            self.fail(.identifier_mismatch);
+            return;
+        }
+        self.identifiers_authorized = .empty;
         for (parsed.value.authorizations, 0..) |authz_u, idx| {
             if (!BoundedStr.copy(&self.pending_authz_urls_buf[idx], &self.pending_authz_urls_len[idx], authz_u)) {
                 self.fail(.buffer_too_small);
@@ -772,7 +850,7 @@ pub const Rfc8555Session = struct {
 
     fn handleAuthz(self: *Rfc8555Session, body: []const u8) void {
         const IdentifierDoc = struct {
-            type: []const u8 = "dns",
+            type: []const u8,
             value: []const u8,
         };
         const ChallengeEntry = struct {
@@ -783,7 +861,8 @@ pub const Rfc8555Session = struct {
         };
         const AuthzDoc = struct {
             status: []const u8,
-            identifier: ?IdentifierDoc = null,
+            identifier: IdentifierDoc,
+            wildcard: bool = false,
             challenges: []const ChallengeEntry = &.{},
         };
         var mem: [8192]u8 = undefined;
@@ -794,21 +873,23 @@ pub const Rfc8555Session = struct {
         };
         defer parsed.deinit();
 
-        if (parsed.value.identifier) |id_doc| {
-            if (id_doc.value.len == 0 or id_doc.value.len > domain_bytes_max) {
-                self.fail(.malformed_json);
-                return;
-            }
-            for (id_doc.value) |ch| {
-                if (ch <= 0x20 or ch >= 0x7F or ch == '"' or ch == '\\') {
-                    self.fail(.malformed_json);
-                    return;
-                }
-            }
-            _ = BoundedStr.copy(&self.authz_domain_buf, &self.authz_domain_len, id_doc.value);
-        } else {
-            _ = BoundedStr.copy(&self.authz_domain_buf, &self.authz_domain_len, self.domain());
+        const id_doc = parsed.value.identifier;
+        if (!std.mem.eql(u8, id_doc.type, "dns") or id_doc.value.len == 0 or
+            id_doc.value.len > domain_bytes_max or !isCleanIdentifier(id_doc.value))
+        {
+            self.fail(.malformed_json);
+            return;
         }
+        const requested_idx = self.requestedIdentifierIndex(id_doc.value, parsed.value.wildcard) orelse {
+            self.fail(.identifier_mismatch);
+            return;
+        };
+        if (self.identifiers_authorized.isSet(requested_idx)) {
+            self.fail(.identifier_mismatch);
+            return;
+        }
+        self.identifiers_authorized.set(requested_idx);
+        _ = BoundedStr.copy(&self.authz_domain_buf, &self.authz_domain_len, id_doc.value);
 
         if (std.mem.eql(u8, parsed.value.status, "valid")) {
             self.advanceNextAuthzOrPollOrder();
@@ -1101,8 +1182,8 @@ test "Rfc8555Session completes full RFC 8555 transcript with JWS verification, b
     const acct = try jws.AccountKey.fromSeed(seed);
     const fake_csr_der = "DER-CSR-BYTES-FOR-EXAMPLE-COM";
 
-    var sess = try Rfc8555Session.init(
-        "app.example.com",
+    var sess = try Rfc8555Session.initMulti(
+        &.{ "app.example.com", "example.com" },
         "https://ca.test/dir",
         acct,
         fake_csr_der,
