@@ -9,6 +9,8 @@ const b64url = std.base64.url_safe_no_pad;
 pub const domain_bytes_max: usize = 253;
 pub const url_bytes_max: usize = 512;
 pub const authz_urls_max: usize = 8;
+/// One authorization per identifier (RFC 8555 §7.1.3), so both bounds move together.
+pub const identifiers_max: usize = authz_urls_max;
 pub const token_bytes_max: usize = 128;
 pub const key_auth_bytes_max: usize = token_bytes_max + 1 + 43;
 pub const nonce_bytes_max: usize = 128;
@@ -60,6 +62,8 @@ pub const FailureReason = enum(u8) {
     buffer_too_small = 9,
     signing_failed = 10,
     empty_certificate = 11,
+    /// An authorization or order does not cover exactly the requested identifiers.
+    identifier_mismatch = 12,
 };
 
 pub const HttpMethod = enum(u8) {
@@ -100,6 +104,13 @@ pub fn isValidHttpsUrl(u: []const u8) bool {
     if (u.len <= "https://".len or u.len > url_bytes_max) return false;
     if (!std.mem.startsWith(u8, u, "https://")) return false;
     for (u) |ch| {
+        if (ch <= 0x20 or ch >= 0x7F or ch == '"' or ch == '\\') return false;
+    }
+    return true;
+}
+
+fn isCleanIdentifier(s: []const u8) bool {
+    for (s) |ch| {
         if (ch <= 0x20 or ch >= 0x7F or ch == '"' or ch == '\\') return false;
     }
     return true;
@@ -196,24 +207,89 @@ pub fn parseHttpDateEpoch(raw: []const u8) ?i64 {
     return civilToEpochSeconds(year, month, day, hour, min, sec);
 }
 
-/// Validates that `body` contains one or more `-----BEGIN CERTIFICATE-----` /
-/// `-----END CERTIFICATE-----` PEM blocks and zero non-certificate PEM blocks.
+const der_cert_bytes_max: usize = 16384;
+
+fn readDerTlv(bytes: []const u8, pos: *usize, expected_tag: u8) ?[]const u8 {
+    if (pos.* >= bytes.len or bytes[pos.*] != expected_tag) return null;
+    pos.* += 1;
+    if (pos.* >= bytes.len) return null;
+    const first = bytes[pos.*];
+    pos.* += 1;
+    var len: usize = 0;
+    if (first < 0x80) {
+        len = first;
+    } else {
+        const octets: usize = first & 0x7f;
+        if (octets == 0 or octets > 3 or pos.* + octets > bytes.len) return null;
+        if (bytes[pos.*] == 0) return null;
+        for (bytes[pos.* .. pos.* + octets]) |b| {
+            len = (len << 8) | b;
+        }
+        if (len < 0x80) return null;
+        pos.* += octets;
+    }
+    if (pos.* + len > bytes.len) return null;
+    const val = bytes[pos.* .. pos.* + len];
+    pos.* += len;
+    return val;
+}
+
+fn isValidDerCertificateEnvelope(der: []const u8) bool {
+    var outer_pos: usize = 0;
+    const cert_seq = readDerTlv(der, &outer_pos, 0x30) orelse return false;
+    if (outer_pos != der.len) return false;
+    var inner_pos: usize = 0;
+    _ = readDerTlv(cert_seq, &inner_pos, 0x30) orelse return false;
+    _ = readDerTlv(cert_seq, &inner_pos, 0x30) orelse return false;
+    const sig_bits = readDerTlv(cert_seq, &inner_pos, 0x03) orelse return false;
+    if (sig_bits.len < 1 or sig_bits[0] > 7) return false;
+    return inner_pos == cert_seq.len;
+}
+
+/// Validates that `body` contains only one or more `-----BEGIN CERTIFICATE-----` /
+/// `-----END CERTIFICATE-----` PEM blocks separated by whitespace, with valid standard
+/// Base64 payloads that decode to valid DER X.509 certificate envelopes.
 pub fn isValidPemCertificateChain(body: []const u8) bool {
-    const begin_prefix = "-----BEGIN ";
     const begin_cert = "-----BEGIN CERTIFICATE-----";
     const end_cert = "-----END CERTIFICATE-----";
 
-    var pos: usize = 0;
+    var rest = std.mem.trim(u8, body, " \t\r\n");
+    if (rest.len == 0) return false;
+
     var cert_blocks: usize = 0;
-    while (std.mem.indexOfPos(u8, body, pos, begin_prefix)) |b_idx| {
-        if (!std.mem.startsWith(u8, body[b_idx..], begin_cert)) return false;
-        const payload_start = b_idx + begin_cert.len;
-        const e_idx = std.mem.indexOfPos(u8, body, payload_start, end_cert) orelse return false;
-        const inner = std.mem.trim(u8, body[payload_start..e_idx], " \t\r\n");
-        if (inner.len == 0) return false;
-        if (std.mem.indexOf(u8, inner, begin_prefix) != null) return false;
+    var compact: [((der_cert_bytes_max + 2) / 3) * 4]u8 = undefined;
+    var der_buf: [der_cert_bytes_max]u8 = undefined;
+
+    while (rest.len > 0) {
+        if (!std.mem.startsWith(u8, rest, begin_cert)) return false;
+        const after_begin = begin_cert.len;
+        if (after_begin >= rest.len or (rest[after_begin] != '\n' and rest[after_begin] != '\r')) return false;
+        const e_idx = std.mem.indexOfPos(u8, rest, after_begin, end_cert) orelse return false;
+        const payload = rest[after_begin..e_idx];
+
+        var n: usize = 0;
+        for (payload) |ch| {
+            switch (ch) {
+                ' ', '\t', '\r', '\n' => continue,
+                else => {
+                    if (n >= compact.len) return false;
+                    compact[n] = ch;
+                    n += 1;
+                },
+            }
+        }
+        if (n == 0) return false;
+        const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(compact[0..n]) catch return false;
+        if (decoded_len == 0 or decoded_len > der_buf.len) return false;
+        std.base64.standard.Decoder.decode(der_buf[0..decoded_len], compact[0..n]) catch return false;
+        if (!isValidDerCertificateEnvelope(der_buf[0..decoded_len])) return false;
+
+        const after_end = e_idx + end_cert.len;
+        if (after_end < rest.len and rest[after_end] != '\n' and rest[after_end] != '\r' and rest[after_end] != ' ' and rest[after_end] != '\t') {
+            return false;
+        }
         cert_blocks += 1;
-        pos = e_idx + end_cert.len;
+        rest = std.mem.trimStart(u8, rest[after_end..], " \t\r\n");
     }
     return cert_blocks > 0;
 }
@@ -229,6 +305,10 @@ pub const Rfc8555Session = struct {
 
     domain_buf: [domain_bytes_max]u8 = @splat(0),
     domain_len: u16 = 0,
+    identifier_bufs: [identifiers_max][domain_bytes_max]u8 = @splat(@splat(0)),
+    identifier_lens: [identifiers_max]u16 = @splat(0),
+    identifier_count: u8 = 0,
+    identifiers_authorized: std.bit_set.IntegerBitSet(identifiers_max) = .empty,
     authz_domain_buf: [domain_bytes_max]u8 = @splat(0),
     authz_domain_len: u16 = 0,
 
@@ -285,6 +365,7 @@ pub const Rfc8555Session = struct {
     retry_after_http_date_epoch: ?i64 = null,
     poll_attempts: u16 = 0,
     poll_attempts_max: u16 = max_poll_attempts_default,
+    transient_retries: u16 = 0,
     bad_nonce_retries: u8 = 0,
     fetching_fresh_nonce: bool = false,
 
@@ -295,13 +376,30 @@ pub const Rfc8555Session = struct {
         csr_der: []const u8,
         challenge_type: ChallengeType,
     ) error{ InputTooLong, InvalidInput }!Rfc8555Session {
-        if (host_domain.len == 0 or directory_url.len == 0 or csr_der.len == 0) return error.InvalidInput;
-        if (host_domain.len > domain_bytes_max or directory_url.len > url_bytes_max or csr_der.len > csr_der_bytes_max) {
-            return error.InputTooLong;
-        }
+        return initMulti(&.{host_domain}, directory_url, account_key, csr_der, challenge_type);
+    }
+
+    /// Starts a session for one order covering every DNS identifier in `dns_identifiers`
+    /// (at most `identifiers_max`, no case-insensitive duplicates). The first identifier is
+    /// the primary `domain()`. `csr_der` must carry every identifier as a SAN.
+    pub fn initMulti(
+        dns_identifiers: []const []const u8,
+        directory_url: []const u8,
+        account_key: jws.AccountKey,
+        csr_der: []const u8,
+        challenge_type: ChallengeType,
+    ) error{ InputTooLong, InvalidInput }!Rfc8555Session {
+        if (dns_identifiers.len == 0 or directory_url.len == 0 or csr_der.len == 0) return error.InvalidInput;
+        if (dns_identifiers.len > identifiers_max) return error.InputTooLong;
+        if (directory_url.len > url_bytes_max or csr_der.len > csr_der_bytes_max) return error.InputTooLong;
         if (!isValidHttpsUrl(directory_url)) return error.InvalidInput;
-        for (host_domain) |ch| {
-            if (ch <= 0x20 or ch >= 0x7F or ch == '"' or ch == '\\') return error.InvalidInput;
+        for (dns_identifiers, 0..) |ident, idx| {
+            if (ident.len == 0) return error.InvalidInput;
+            if (ident.len > domain_bytes_max) return error.InputTooLong;
+            if (!isCleanIdentifier(ident)) return error.InvalidInput;
+            for (dns_identifiers[0..idx]) |prev| {
+                if (std.ascii.eqlIgnoreCase(prev, ident)) return error.InvalidInput;
+            }
         }
 
         var sess = Rfc8555Session{
@@ -310,8 +408,12 @@ pub const Rfc8555Session = struct {
             .account_key = account_key,
         };
         _ = account_key.jwkThumbprint(&sess.thumbprint_buf) catch return error.InvalidInput;
-        _ = BoundedStr.copy(&sess.domain_buf, &sess.domain_len, host_domain);
-        _ = BoundedStr.copy(&sess.authz_domain_buf, &sess.authz_domain_len, host_domain);
+        for (dns_identifiers, 0..) |ident, idx| {
+            _ = BoundedStr.copy(&sess.identifier_bufs[idx], &sess.identifier_lens[idx], ident);
+        }
+        sess.identifier_count = @intCast(dns_identifiers.len);
+        _ = BoundedStr.copy(&sess.domain_buf, &sess.domain_len, dns_identifiers[0]);
+        _ = BoundedStr.copy(&sess.authz_domain_buf, &sess.authz_domain_len, dns_identifiers[0]);
         _ = BoundedStr.copy(&sess.directory_url_buf, &sess.directory_url_len, directory_url);
         @memcpy(sess.csr_der_buf[0..csr_der.len], csr_der);
         sess.csr_der_len = @intCast(csr_der.len);
@@ -327,6 +429,20 @@ pub const Rfc8555Session = struct {
 
     pub fn domain(self: *const Rfc8555Session) []const u8 {
         return self.domain_buf[0..self.domain_len];
+    }
+
+    pub fn identifierCount(self: *const Rfc8555Session) u8 {
+        return self.identifier_count;
+    }
+
+    pub fn identifier(self: *const Rfc8555Session, idx: usize) []const u8 {
+        assert(idx < self.identifier_count);
+        return self.identifier_bufs[idx][0..self.identifier_lens[idx]];
+    }
+
+    /// Number of requested identifiers whose authorization has been seen `pending` or `valid`.
+    pub fn authorizedIdentifierCount(self: *const Rfc8555Session) usize {
+        return self.identifiers_authorized.count();
     }
 
     /// Returns the identifier domain of the active authorization (falling back to the order domain).
@@ -385,12 +501,8 @@ pub const Rfc8555Session = struct {
                 body_scratch,
             ),
             .create_order => {
-                var payload_buf: [domain_bytes_max + 96]u8 = undefined;
-                const payload = std.fmt.bufPrint(
-                    &payload_buf,
-                    "{{\"identifiers\":[{{\"type\":\"dns\",\"value\":\"{s}\"}}]}}",
-                    .{self.domain()},
-                ) catch {
+                var payload_buf: [new_order_payload_bytes_max]u8 = undefined;
+                const payload = self.formatNewOrderPayload(&payload_buf) catch {
                     self.fail(.buffer_too_small);
                     return null;
                 };
@@ -450,6 +562,33 @@ pub const Rfc8555Session = struct {
         }
     }
 
+    const new_order_identifier_bytes_max = "{\"type\":\"dns\",\"value\":\"\"},".len + domain_bytes_max;
+    const new_order_payload_bytes_max = "{\"identifiers\":[]}".len + identifiers_max * new_order_identifier_bytes_max;
+
+    fn formatNewOrderPayload(self: *const Rfc8555Session, out: []u8) error{WriteFailed}![]const u8 {
+        var w: std.Io.Writer = .fixed(out);
+        try w.writeAll("{\"identifiers\":[");
+        for (0..self.identifier_count) |idx| {
+            if (idx > 0) try w.writeByte(',');
+            try w.print("{{\"type\":\"dns\",\"value\":\"{s}\"}}", .{self.identifier(idx)});
+        }
+        try w.writeAll("]}");
+        return w.buffered();
+    }
+
+    /// Maps an authorization identifier back to its requested index. A wildcard request
+    /// `*.example.com` is authorized as `example.com` with `"wildcard":true` (RFC 8555 §7.1.4).
+    fn requestedIdentifierIndex(self: *const Rfc8555Session, value: []const u8, wildcard: bool) ?usize {
+        for (0..self.identifier_count) |idx| {
+            const want = self.identifier(idx);
+            const is_wild = std.mem.startsWith(u8, want, "*.");
+            if (is_wild != wildcard) continue;
+            const base = if (is_wild) want[2..] else want;
+            if (std.ascii.eqlIgnoreCase(base, value)) return idx;
+        }
+        return null;
+    }
+
     fn signPost(
         self: *Rfc8555Session,
         url: []const u8,
@@ -506,6 +645,10 @@ pub const Rfc8555Session = struct {
             _ = BoundedStr.copy(&self.authz_url_buf, &self.authz_url_len, next_url);
             self.state = .fetch_authz;
         } else {
+            if (self.authorizedIdentifierCount() != self.identifier_count) {
+                self.fail(.identifier_mismatch);
+                return;
+            }
             self.poll_attempts = 0;
             self.state = .poll_order;
         }
@@ -571,8 +714,8 @@ pub const Rfc8555Session = struct {
             parsed_retry_after and
             (!self.isPostState() or got_fresh_nonce or self.new_nonce_url_len > 0))
         {
-            self.poll_attempts += 1;
-            if (self.poll_attempts >= self.poll_attempts_max) {
+            self.transient_retries += 1;
+            if (self.transient_retries >= self.poll_attempts_max) {
                 self.fail(.poll_limit_exceeded);
             }
             return;
@@ -739,6 +882,7 @@ pub const Rfc8555Session = struct {
                 self.fail(.malformed_json);
                 return;
             }
+            self.poll_attempts = 0;
             self.state = .finalize_order;
             return;
         }
@@ -754,6 +898,7 @@ pub const Rfc8555Session = struct {
             self.fail(.buffer_too_small);
             return;
         }
+        self.identifiers_authorized = .empty;
         for (parsed.value.authorizations, 0..) |authz_u, idx| {
             if (!BoundedStr.copy(&self.pending_authz_urls_buf[idx], &self.pending_authz_urls_len[idx], authz_u)) {
                 self.fail(.buffer_too_small);
@@ -772,7 +917,7 @@ pub const Rfc8555Session = struct {
 
     fn handleAuthz(self: *Rfc8555Session, body: []const u8) void {
         const IdentifierDoc = struct {
-            type: []const u8 = "dns",
+            type: []const u8,
             value: []const u8,
         };
         const ChallengeEntry = struct {
@@ -783,7 +928,8 @@ pub const Rfc8555Session = struct {
         };
         const AuthzDoc = struct {
             status: []const u8,
-            identifier: ?IdentifierDoc = null,
+            identifier: IdentifierDoc,
+            wildcard: bool = false,
             challenges: []const ChallengeEntry = &.{},
         };
         var mem: [8192]u8 = undefined;
@@ -794,34 +940,33 @@ pub const Rfc8555Session = struct {
         };
         defer parsed.deinit();
 
-        if (parsed.value.identifier) |id_doc| {
-            if (id_doc.value.len == 0 or id_doc.value.len > domain_bytes_max) {
-                self.fail(.malformed_json);
-                return;
-            }
-            for (id_doc.value) |ch| {
-                if (ch <= 0x20 or ch >= 0x7F or ch == '"' or ch == '\\') {
-                    self.fail(.malformed_json);
-                    return;
-                }
-            }
-            _ = BoundedStr.copy(&self.authz_domain_buf, &self.authz_domain_len, id_doc.value);
-        } else {
-            _ = BoundedStr.copy(&self.authz_domain_buf, &self.authz_domain_len, self.domain());
+        const id_doc = parsed.value.identifier;
+        if (!std.mem.eql(u8, id_doc.type, "dns") or id_doc.value.len == 0 or
+            id_doc.value.len > domain_bytes_max or !isCleanIdentifier(id_doc.value))
+        {
+            self.fail(.malformed_json);
+            return;
         }
+        const requested_idx = self.requestedIdentifierIndex(id_doc.value, parsed.value.wildcard) orelse {
+            self.fail(.identifier_mismatch);
+            return;
+        };
+        _ = BoundedStr.copy(&self.authz_domain_buf, &self.authz_domain_len, id_doc.value);
 
         if (std.mem.eql(u8, parsed.value.status, "valid")) {
+            self.identifiers_authorized.set(requested_idx);
             self.advanceNextAuthzOrPollOrder();
             return;
         }
-        if (std.mem.eql(u8, parsed.value.status, "invalid")) {
+        if (!std.mem.eql(u8, parsed.value.status, "pending")) {
             self.fail(.order_invalid);
             return;
         }
+        self.identifiers_authorized.set(requested_idx);
 
         const want_type = self.challenge_type.rfcName();
         for (parsed.value.challenges) |ch| {
-            if (std.mem.eql(u8, ch.type, want_type)) {
+            if (std.mem.eql(u8, ch.type, want_type) and std.mem.eql(u8, ch.status, "pending")) {
                 const tok = ch.token orelse {
                     self.fail(.malformed_json);
                     return;
@@ -1055,6 +1200,16 @@ pub const Http01Responder = struct {
         return false;
     }
 
+    pub fn clearByTokenAndOrder(self: *Http01Responder, token: []const u8, order_id: u64) bool {
+        for (&self.entries) |*e| {
+            if (e.active and e.order_id == order_id and std.mem.eql(u8, e.token_buf[0..e.token_len], token)) {
+                e.active = false;
+                return true;
+            }
+        }
+        return false;
+    }
+
     pub fn serve(
         self: *const Http01Responder,
         method: HttpMethod,
@@ -1101,8 +1256,8 @@ test "Rfc8555Session completes full RFC 8555 transcript with JWS verification, b
     const acct = try jws.AccountKey.fromSeed(seed);
     const fake_csr_der = "DER-CSR-BYTES-FOR-EXAMPLE-COM";
 
-    var sess = try Rfc8555Session.init(
-        "app.example.com",
+    var sess = try Rfc8555Session.initMulti(
+        &.{ "app.example.com", "example.com" },
         "https://ca.test/dir",
         acct,
         fake_csr_der,
@@ -1251,7 +1406,7 @@ test "Rfc8555Session completes full RFC 8555 transcript with JWS verification, b
             sess.onResponse(.{
                 .status = 200,
                 .replay_nonce = "nonce-11",
-                .body = "-----BEGIN CERTIFICATE-----\nMIIB...LEAF\n-----END CERTIFICATE-----\n",
+                .body = "-----BEGIN CERTIFICATE-----\nMAwwAgUAMAIFAAMCAAE=\n-----END CERTIFICATE-----\n",
             });
         } else {
             return error.TestUnexpectedResult;
@@ -1328,4 +1483,67 @@ test "Rfc8555Session recovers missing Replay-Nonce via HEAD newNonce and handles
     });
     try std.testing.expectEqual(SessionState.create_order, sess.state);
     try std.testing.expectEqual(@as(u32, 1), sess.retry_after_sec);
+}
+
+test "isValidPemCertificateChain rejects non-base64, trailing junk, and non-DER payloads" {
+    const valid = "-----BEGIN CERTIFICATE-----\nMAwwAgUAMAIFAAMCAAE=\n-----END CERTIFICATE-----\n";
+    try std.testing.expect(isValidPemCertificateChain(valid));
+    try std.testing.expect(!isValidPemCertificateChain("-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n"));
+    try std.testing.expect(!isValidPemCertificateChain("garbage\n" ++ valid));
+    try std.testing.expect(!isValidPemCertificateChain(valid ++ "trailing-junk"));
+    try std.testing.expect(!isValidPemCertificateChain("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"));
+}
+
+test "handleAuthz rejects terminal authz states, skips invalid challenges, and allows multiple authzs per identifier" {
+    const key = try jws.AccountKey.fromSeed(@splat(0x44));
+    const expired_cases = [_][]const u8{ "invalid", "expired", "deactivated", "revoked" };
+    for (expired_cases) |st| {
+        var sess = try Rfc8555Session.init("app.example.com", "https://ca.test/dir", key, "csr", .http_01);
+        sess.state = .fetch_authz;
+        sess.authz_count = 1;
+        var body_buf: [256]u8 = undefined;
+        const body = try std.fmt.bufPrint(&body_buf, "{{\"status\":\"{s}\",\"identifier\":{{\"type\":\"dns\",\"value\":\"app.example.com\"}},\"challenges\":[]}}", .{st});
+        sess.onResponse(.{ .status = 200, .replay_nonce = "n-1", .body = body });
+        try std.testing.expectEqual(SessionState.failed, sess.state);
+        try std.testing.expectEqual(FailureReason.order_invalid, sess.failure);
+        try std.testing.expectEqual(@as(u8, 0), sess.authorizedIdentifierCount());
+    }
+
+    {
+        var sess = try Rfc8555Session.init("app.example.com", "https://ca.test/dir", key, "csr", .http_01);
+        sess.state = .fetch_authz;
+        sess.authz_count = 1;
+        sess.onResponse(.{
+            .status = 200,
+            .replay_nonce = "n-2",
+            .body = "{\"status\":\"pending\",\"identifier\":{\"type\":\"dns\",\"value\":\"app.example.com\"},\"challenges\":[{\"type\":\"http-01\",\"status\":\"invalid\",\"url\":\"https://ca.test/ch/bad\",\"token\":\"badtok12345\"},{\"type\":\"http-01\",\"status\":\"pending\",\"url\":\"https://ca.test/ch/good\",\"token\":\"goodtok12345\"}]}",
+        });
+        try std.testing.expectEqual(SessionState.waiting_challenge_ready, sess.state);
+        try std.testing.expectEqualStrings("goodtok12345", sess.challengeToken());
+    }
+
+    {
+        var sess = try Rfc8555Session.init("app.example.com", "https://ca.test/dir", key, "csr", .http_01);
+        sess.state = .create_order;
+        sess.onResponse(.{
+            .status = 201,
+            .replay_nonce = "n-3",
+            .location = "https://ca.test/order/9",
+            .body = "{\"status\":\"pending\",\"authorizations\":[\"https://ca.test/authz/9/0\",\"https://ca.test/authz/9/1\"],\"finalize\":\"https://ca.test/order/9/fin\"}",
+        });
+        try std.testing.expectEqual(SessionState.fetch_authz, sess.state);
+        sess.onResponse(.{
+            .status = 200,
+            .replay_nonce = "n-4",
+            .body = "{\"status\":\"valid\",\"identifier\":{\"type\":\"dns\",\"value\":\"app.example.com\"},\"challenges\":[]}",
+        });
+        try std.testing.expectEqual(SessionState.fetch_authz, sess.state);
+        sess.onResponse(.{
+            .status = 200,
+            .replay_nonce = "n-5",
+            .body = "{\"status\":\"valid\",\"identifier\":{\"type\":\"dns\",\"value\":\"app.example.com\"},\"challenges\":[]}",
+        });
+        try std.testing.expectEqual(SessionState.poll_order, sess.state);
+        try std.testing.expectEqual(@as(u8, 1), sess.authorizedIdentifierCount());
+    }
 }

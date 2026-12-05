@@ -1,6 +1,8 @@
 //! acme: Sans-IO ACME v2 (RFC 8555) state machine with HTTP-01 / TLS-ALPN-01 /
-//! DNS-01 challenge helpers, ARI/lifetime renewal scheduling, and deterministic
-//! SimNet + HostTlsPolicy atomic certificate rotation testing.
+//! DNS-01 challenge helpers, an I/O driver over an injectable HTTPS transport
+//! (including Sluice's TLS client), persistent account keys, multi-identifier
+//! orders, ARI/lifetime renewal scheduling, and deterministic SimNet +
+//! HostTlsPolicy atomic certificate rotation testing.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -332,8 +334,22 @@ test "AcmeClient completes full order lifecycle in SimNet and hot-swaps HostTlsP
 pub const storage = @import("storage.zig");
 pub const jws = @import("jws.zig");
 pub const rfc8555 = @import("rfc8555.zig");
+pub const account_key = @import("account_key.zig");
+pub const transport = @import("transport.zig");
+pub const tls_transport = @import("tls_transport.zig");
+pub const challenge = @import("challenge.zig");
+pub const pacer = @import("pacer.zig");
+pub const driver = @import("driver.zig");
+pub const Driver = driver.Driver;
 test {
     _ = storage;
     _ = jws;
     _ = rfc8555;
+    _ = account_key;
+    _ = transport;
+    _ = tls_transport;
+    _ = challenge;
+    _ = pacer;
+    _ = driver;
+    _ = @import("driver_test.zig");
 }
