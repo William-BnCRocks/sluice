@@ -127,10 +127,17 @@ jobs:
       - name: Live ReleaseFast 8-probe sluice-audit gate + SIGTERM drain
         run: |
           zig build -Doptimize=ReleaseFast
-          ./zig-out/bin/sluice-server --port 18444 --workers 4 --admin-token ci-audit-secret --max-body-bytes 1048576 &
+          AUDIT_CERT_DIR="$RUNNER_TEMP/audit-certs"
+          mkdir -p "$AUDIT_CERT_DIR"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+            -keyout "$AUDIT_CERT_DIR/key.pem" -out "$AUDIT_CERT_DIR/cert.pem" \
+            -days 1 -nodes -subj "/CN=localhost" \
+            -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
+          chmod 0600 "$AUDIT_CERT_DIR/key.pem"
+          ./zig-out/bin/sluice-server --port 18444 --workers 4 --admin-token ci-audit-secret --max-body-bytes 1048576 --cert-dir "$AUDIT_CERT_DIR" &
           SRV_PID=$!
           sleep 0.5
-          ./zig-out/bin/sluice-audit --port 18444 --admin-token ci-audit-secret
+          ./zig-out/bin/sluice-audit --port 18444 --admin-token ci-audit-secret --cacert "$AUDIT_CERT_DIR/cert.pem"
           kill -TERM $SRV_PID
           wait $SRV_PID
 
