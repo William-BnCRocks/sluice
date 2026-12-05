@@ -43,7 +43,11 @@ pub const ClientCtxConfig = struct {
     /// Fail-closed by default. To disable peer verification, callers must set both
     /// `verify_peer = false` and `insecure_skip_verify = true`.
     verify_peer: bool = true,
-    /// Load platform default trust anchors when `verify_peer` is true and no custom CA replaces them.
+    /// Load platform default trust anchors via `SSL_CTX_set_default_verify_paths`
+    /// when `verify_peer` is true and no custom CA replaces them. Set to `false`
+    /// whenever pinning an explicit CA bundle so default-path lookups are never reached.
+    /// With `-Daws-lc-no-getenv=true` (default on static musl release builds),
+    /// `SSL_CERT_FILE` and `SSL_CERT_DIR` are compiled out even when this is `true`.
     use_default_verify_paths: bool = true,
     /// Explicit opt-in required to construct a non-verifying client context.
     insecure_skip_verify: bool = false,
@@ -335,4 +339,15 @@ test "tls.ctx createServerCtx enables server preference and pins PQ hybrid group
     if (negotiatedGroupName(hybrid_x25519_mlkem768_id)) |name| {
         try std.testing.expect(std.mem.indexOf(u8, name, "MLKEM768") != null);
     }
+}
+
+test "createClientCtx with use_default_verify_paths=false starts with an empty trust store" {
+    if (comptime !build_options.enable_tls) return;
+    const ctx_raw = try createClientCtx(.{
+        .verify_peer = true,
+        .use_default_verify_paths = false,
+    });
+    defer freeCtx(ctx_raw);
+    const ctx: *c.SSL_CTX = @ptrCast(@alignCast(ctx_raw));
+    try std.testing.expect(!trustStoreHasObjects(ctx));
 }

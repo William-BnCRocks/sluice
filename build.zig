@@ -53,9 +53,15 @@ pub fn build(b: *std.Build) void {
     const enable_tls = b.option(bool, "tls", "Compile and link AWS-LC (ztls) for TLS 1.3, TlsPump, and wss://") orelse default_tls;
     const enable_h2 = b.option(bool, "h2", "Compile and link nghttp2 for HTTP/2 ALPN multiplexing") orelse default_h2;
     const enable_quic = b.option(bool, "quic", "Compile and link ngtcp2 + nghttp3 for QUIC / HTTP/3") orelse default_quic;
+    const default_aws_lc_no_getenv = (optimize != .debug) and target.result.abi.isMusl();
+    const aws_lc_no_getenv = b.option(
+        bool,
+        "aws-lc-no-getenv",
+        "Compile out getenv() reads in bundled AWS-LC (OPENSSL_ia32cap/armcap, SSL_CERT_FILE/DIR, console UI, crypto policy); defaults to true on static musl release builds",
+    ) orelse default_aws_lc_no_getenv;
 
     const build_options = b.addOptions();
-    addProtocolOptions(build_options, enable_c_cores, enable_tls, enable_h2, enable_quic);
+    addProtocolOptions(build_options, enable_c_cores, enable_tls, enable_h2, enable_quic, aws_lc_no_getenv);
     const build_options_mod = build_options.createModule();
 
     // Opt-in AWS-LC + nghttp2 + ngtcp2 + nghttp3 static libraries (lazy fetched only when enabled).
@@ -86,6 +92,10 @@ pub fn build(b: *std.Build) void {
             });
             libcrypto = aws_lc_dep.artifact("crypto");
             libssl = aws_lc_dep.artifact("ssl");
+            if (aws_lc_no_getenv) {
+                disableAwsLcGetenv(b, libcrypto.?);
+                disableAwsLcGetenv(b, libssl.?);
+            }
         }
     }
 
@@ -431,6 +441,38 @@ pub fn build(b: *std.Build) void {
         provisioned_mtls_step.dependOn(&b.addFail("The provisioned-mtls fixture requires a Linux target").step);
     }
 
+    // End-to-end check that `-Daws-lc-no-getenv=true` eliminates getenv ELF symbols
+    // and prevents SSL_CERT_FILE/SSL_CERT_DIR from widening TLS/mTLS trust.
+    const aws_lc_no_getenv_exe = b.addExecutable(.{
+        .name = "aws-lc-no-getenv-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/aws_lc_no_getenv.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core_io", .module = core_io_mod },
+                .{ .name = "pki", .module = pki_mod },
+                .{ .name = "client", .module = client_mod },
+                .{ .name = "http_server", .module = http_server_mod },
+                .{ .name = "build_options", .module = build_options_mod },
+            },
+        }),
+    });
+    const run_aws_lc_no_getenv = b.addRunArtifact(aws_lc_no_getenv_exe);
+    run_aws_lc_no_getenv.setCwd(b.path("."));
+    run_aws_lc_no_getenv.addArtifactArg(aws_lc_no_getenv_exe);
+    if (libcrypto) |lc| run_aws_lc_no_getenv.addArtifactArg(lc);
+    if (libssl) |ls| run_aws_lc_no_getenv.addArtifactArg(ls);
+    const aws_lc_no_getenv_step = b.step(
+        "aws-lc-no-getenv-test",
+        "Verify zero getenv symbols and SSL_CERT_FILE/SSL_CERT_DIR isolation under -Daws-lc-no-getenv=true",
+    );
+    if (target.result.os.tag == .linux and enable_tls and aws_lc_no_getenv) {
+        aws_lc_no_getenv_step.dependOn(&run_aws_lc_no_getenv.step);
+    } else {
+        aws_lc_no_getenv_step.dependOn(&b.addFail("aws-lc-no-getenv-test requires a Linux target with -Dprofile=tls|h2|full and -Daws-lc-no-getenv=true (default on musl release builds)").step);
+    }
+
     // Hot-path microbenchmark runner (Milestone 16).
     const bench_exe = b.addExecutable(.{
         .name = "sluice-bench",
@@ -587,7 +629,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(test_step);
     const windows = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows });
     const win_options = b.addOptions();
-    addProtocolOptions(win_options, false, false, false, false);
+    addProtocolOptions(win_options, false, false, false, false, false);
     const win = client_modules.forCoreTarget(b, windows, optimize, win_options.createModule());
     for ([_]*std.Build.Module{ win.core_io, win.client }) |mod| {
         const cross_tests = b.addTest(.{ .root_module = mod });
@@ -596,11 +638,37 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn addProtocolOptions(options: *std.Build.Step.Options, c_cores: bool, tls: bool, h2: bool, quic: bool) void {
+fn addProtocolOptions(options: *std.Build.Step.Options, c_cores: bool, tls: bool, h2: bool, quic: bool, aws_lc_no_getenv: bool) void {
     options.addOption(bool, "enable_c_cores", c_cores and tls and h2 and quic);
     options.addOption(bool, "enable_tls", tls);
     options.addOption(bool, "enable_h2", h2);
     options.addOption(bool, "enable_quic", quic);
+    options.addOption(bool, "aws_lc_no_getenv", aws_lc_no_getenv);
+}
+
+fn disableAwsLcGetenv(b: *std.Build, lib: *std.Build.Step.Compile) void {
+    const mod = lib.root_module;
+    mod.addIncludePath(b.path("packages/tls"));
+    for (mod.link_objects.items) |link_obj| {
+        switch (link_obj) {
+            .c_source_files => |csf| {
+                if (!hasCOrCppStandardFlag(csf.flags)) continue;
+                const flags = b.allocator.alloc([]const u8, csf.flags.len + 2) catch @panic("OOM");
+                @memcpy(flags[0..csf.flags.len], csf.flags);
+                flags[csf.flags.len] = "-include";
+                flags[csf.flags.len + 1] = b.root.joinString(b.allocator, "packages/tls/sluice_aws_lc_no_getenv.h") catch @panic("OOM");
+                csf.flags = flags;
+            },
+            else => {},
+        }
+    }
+}
+
+fn hasCOrCppStandardFlag(flags: []const []const u8) bool {
+    for (flags) |flag| {
+        if (std.mem.startsWith(u8, flag, "-std=")) return true;
+    }
+    return false;
 }
 
 const ClientModules = struct {
