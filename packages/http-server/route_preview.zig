@@ -133,10 +133,15 @@ pub fn diff(gpa: Allocator, old: *const Table, new: *const Table, out: *std.Io.W
             if (paths.contains(child[0 .. child.len - 1])) try add(&paths, alloc, child);
         }
         sortStrings(&paths);
+        var lookup_buf: [snap.host_bytes_max + 2]u8 = undefined;
+        const lookup_host = if (snap.isValidBareIpv6(host))
+            std.fmt.bufPrint(&lookup_buf, "[{s}]", .{host}) catch continue
+        else
+            host;
         for (paths.keys()) |path| {
             if (isBuiltinPath(path)) continue;
-            const before = destination(old.matchHttp(host, path));
-            const after = destination(new.matchHttp(host, path));
+            const before = destination(old.matchHttp(lookup_host, path));
+            const after = destination(new.matchHttp(lookup_host, path));
             if (same(before, after)) continue;
             try std.json.Stringify.value(.{ .host = host, .path = path, .before = before, .after = after }, .{}, out);
             try out.writeByte('\n');
@@ -175,4 +180,24 @@ test "exact prefix shadows the wildcard outside its own path and reordering chan
     out = std.Io.Writer.fixed(&buf);
     try diff(gpa, old, new, &out);
     try std.testing.expectEqualStrings("{\"scope\":\"http_proxy_upstream_selection\"}\n", out.buffered());
+}
+
+test "route_preview.diff reports IPv6 route upstream changes" {
+    const gpa = std.testing.allocator;
+    const old = try gpa.create(Table);
+    defer gpa.destroy(old);
+    const new = try gpa.create(Table);
+    defer gpa.destroy(new);
+    old.* = .{};
+    new.* = .{};
+    var why: ?Diagnostic = null;
+    try compile(gpa, "{\"routes\":[{\"host\":\"::1\",\"path_prefix\":\"/api\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":9006}]}", old, &why);
+    try compile(gpa, "{\"routes\":[{\"host\":\"::1\",\"path_prefix\":\"/api\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":9007}]}", new, &why);
+    var buf: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    try diff(gpa, old, new, &out);
+    const text = out.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"host\":\"::1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "9006") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "9007") != null);
 }
