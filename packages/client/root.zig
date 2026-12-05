@@ -66,6 +66,15 @@ pub const Upload = @import("upload.zig").Upload;
 pub const ResponseProbe = @import("upload.zig").ResponseProbe;
 pub const CancelToken = core_io.CancelToken;
 
+/// Reports whether an exchange failed or was canceled before or after the first
+/// request byte was handed to the transport.
+pub const AbortReach = enum(u8) {
+    /// No request bytes were written to the transport (safe to retry).
+    before_request_write,
+    /// At least one request byte was handed to the transport.
+    after_request_write,
+};
+
 pub const ResponseSink = struct {
     ctx: *anyopaque,
     /// Inspect final status and headers before selecting the destination.
@@ -99,6 +108,10 @@ pub const RequestOptions = struct {
     idle_timeout_ms: u32 = 0,
     /// Optional lock-free cooperative cancellation token checked alongside `std.Io.checkCancel()`.
     cancel_token: ?*const CancelToken = null,
+    /// Optional caller-owned slot initialized to `.before_request_write` on exchange
+    /// start and flipped to `.after_request_write` immediately before the first
+    /// request byte is written to the transport.
+    abort_reach: ?*AbortReach = null,
     /// Optional cap on the number of `transport.readFn` calls allowed across a single response head or body phase
     /// (`0` disables the call-count cap and relies on `max_body_bytes` plus time deadlines; set `> 0` to bound
     /// deterministic in-memory transports that have no wall-clock advancement).
@@ -346,6 +359,7 @@ pub fn readResponseHeadOnTransport(
     wire_scratch: []u8,
     head_buf: []u8,
 ) !ResponseHead {
+    if (opts.abort_reach) |reach| reach.* = .before_request_write;
     if (GuardedTransport.needsWrapping(transport, opts)) {
         var guarded = GuardedTransport.init(transport, opts);
         return readResponseHeadOnTransportInner(guarded.transport(), opts, wire_scratch, head_buf);
@@ -439,6 +453,8 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
     if (opts.upload) |upload| {
         if (opts.body.len != 0) return error.ConflictingRequestBody;
         const head = try http_wire.encodeHttp1RequestHead(req, upload.length, wire_scratch);
+        try transport.checkActive();
+        if (opts.abort_reach) |reach| reach.* = .after_request_write;
         try transport.writeAllFn(transport.ctx, head);
         std.crypto.secureZero(u8, wire_scratch[0..head.len]);
         var response: UploadResponse = .{ .receiver = receiver, .transport = transport, .opts = &opts };
@@ -468,6 +484,8 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
         }
     } else {
         const wire = try encodeHttp1Request(req, wire_scratch);
+        try transport.checkActive();
+        if (opts.abort_reach) |reach| reach.* = .after_request_write;
         try transport.writeAllFn(transport.ctx, wire);
     }
     return null;
@@ -482,6 +500,7 @@ pub fn executeOnTransport(
     wire_scratch: []u8,
     resp_buf: []u8,
 ) !ClientResponse {
+    if (opts.abort_reach) |reach| reach.* = .before_request_write;
     if (GuardedTransport.needsWrapping(transport, opts)) {
         var guarded = GuardedTransport.init(transport, opts);
         return executeOnTransportInner(guarded.transport(), opts, wire_scratch, resp_buf);
@@ -774,6 +793,7 @@ pub fn readResponseHead(
     wire_scratch: []u8,
     head_buf: []u8,
 ) !ResponseHead {
+    if (opts.abort_reach) |reach| reach.* = .before_request_write;
     const budget = TransferBudget.init(io, opts);
     try budget.checkActive();
     var tctx = TcpTransportCtx.fromBudget(stream, budget);
@@ -790,6 +810,7 @@ pub fn requestHttp1(
     wire_scratch: []u8,
     resp_buf: []u8,
 ) !ClientResponse {
+    if (opts.abort_reach) |reach| reach.* = .before_request_write;
     if (opts.enforce_ssrf and isSsrfBlockedWithPolicy(.{ .v4 = addr.ip_v4 }, opts.ssrf_policy)) {
         return error.SsrfBlocked;
     }
