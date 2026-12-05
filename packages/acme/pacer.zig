@@ -36,6 +36,7 @@ pub const IoPacer = struct {
     fn nowEpoch(ctx: *anyopaque) ?i64 {
         const self: *IoPacer = @ptrCast(@alignCast(ctx));
         const ns = std.Io.Clock.real.now(self.io).nanoseconds;
+        if (ns == 0) return null;
         return @intCast(@divFloor(ns, std.time.ns_per_s));
     }
 };

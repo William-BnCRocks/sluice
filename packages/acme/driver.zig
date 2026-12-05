@@ -104,6 +104,12 @@ pub const Driver = struct {
     ) Error!void {
         if (cfg.exchanges_max == 0 or cfg.exchanges_max > exchanges_max_limit) return error.InvalidConfig;
         if (cfg.poll_attempts_max == 0) return error.InvalidConfig;
+        var kid_copy_buf: [rfc8555.url_bytes_max]u8 = undefined;
+        const kid_copy: ?[]const u8 = if (cfg.account_kid) |kid| blk: {
+            if (kid.len > kid_copy_buf.len) return error.InvalidConfig;
+            @memcpy(kid_copy_buf[0..kid.len], kid);
+            break :blk kid_copy_buf[0..kid.len];
+        } else null;
         self.* = .{
             .session = Rfc8555Session.initMulti(
                 cfg.identifiers,
@@ -120,7 +126,7 @@ pub const Driver = struct {
             .wait_budget_sec = cfg.wait_budget_sec,
         };
         self.session.poll_attempts_max = cfg.poll_attempts_max;
-        if (cfg.account_kid) |kid| {
+        if (kid_copy) |kid| {
             self.session.setExistingAccountKid(kid) catch return error.InvalidConfig;
         }
     }
@@ -136,6 +142,7 @@ pub const Driver = struct {
         defer {
             self.finished = true;
             self.cleanupChallenges();
+            std.crypto.secureZero(u8, std.mem.asBytes(&self.session.account_key));
         }
         while (self.session.state != .complete) {
             try self.step();
@@ -174,7 +181,7 @@ pub const Driver = struct {
             .body = resp.body,
         });
         if (self.session.state == .failed) return error.AcmeFailed;
-        if (req.method == .HEAD) return;
+        if (req.method == .HEAD and resp.status >= 200 and resp.status < 300) return;
 
         try self.backOff(state_before, resp.status);
     }

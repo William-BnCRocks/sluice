@@ -35,7 +35,9 @@ pub fn ClientTlsTransport(comptime client: type) type {
         const Self = @This();
 
         pub const Options = struct {
-            /// Extra trust anchor bundle (for example a private CA); peer verification is never disabled.
+            /// Custom trust anchor PEM bundle (for example a private CA). When set, replaces
+            /// the system trust store so callers must supply a complete trust bundle; peer
+            /// verification is never disabled.
             cacert_pem_path: ?[]const u8 = null,
             ssrf_policy: SsrfPolicy = .{},
             read_timeout_ms: u32 = 10_000,

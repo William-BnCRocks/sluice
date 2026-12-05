@@ -38,7 +38,8 @@ pub const ChallengeInfo = struct {
 
 pub const ChallengeSink = struct {
     ctx: *anyopaque,
-    /// Makes the challenge answerable. An error aborts the order before the CA is told to validate.
+    /// Makes the challenge answerable. An error aborts the order before the CA is told to validate;
+    /// implementations returning an error must leave no published state behind for `info`.
     presentFn: *const fn (ctx: *anyopaque, info: ChallengeInfo) anyerror!void,
     /// Withdraws a challenge previously presented, once the order completes or fails.
     cleanupFn: *const fn (ctx: *anyopaque, info: ChallengeInfo) void,
@@ -70,7 +71,7 @@ pub const Http01ResponderSink = struct {
 
     fn cleanup(ctx: *anyopaque, info: ChallengeInfo) void {
         const self: *Http01ResponderSink = @ptrCast(@alignCast(ctx));
-        _ = self.responder.clearByToken(info.token);
+        _ = self.responder.clearByTokenAndOrder(info.token, self.order_id);
     }
 };
 

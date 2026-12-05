@@ -107,6 +107,7 @@ fn findSingleKeyBlock(pem: []const u8) ParseError!KeyBlock {
     if (!std.mem.startsWith(u8, trimmed, "-----BEGIN ")) return error.MalformedKey;
 
     var found: ?KeyBlock = null;
+    var other_blocks: usize = 0;
     var rest = trimmed;
     while (rest.len > 0) {
         if (!std.mem.startsWith(u8, rest, "-----BEGIN ")) return error.MalformedKey;
@@ -132,12 +133,16 @@ fn findSingleKeyBlock(pem: []const u8) ParseError!KeyBlock {
             .pkcs8
         else if (std.mem.endsWith(u8, label, "PRIVATE KEY"))
             return error.UnsupportedKeyType
-        else
+        else {
+            other_blocks += 1;
             continue;
+        };
         if (found != null) return error.MultiplePrivateKeys;
         found = .{ .kind = kind, .body = body };
     }
-    return found orelse error.MissingPrivateKey;
+    const block = found orelse return error.MissingPrivateKey;
+    if (other_blocks > 0) return error.MultiplePrivateKeys;
+    return block;
 }
 
 fn decodeBase64Body(body: []const u8, out: []u8) ![]u8 {
@@ -216,7 +221,8 @@ fn parseSec1(der: []const u8) ParseError!jws.AccountKey {
     if (!outer.done()) return error.MalformedKey;
     const version = try seq.expect(0x02);
     if (version.len != 1 or version[0] != 1) return error.MalformedKey;
-    const key = try keyFromScalar(try seq.expect(0x04));
+    var key = try keyFromScalar(try seq.expect(0x04));
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(&key));
 
     if (seq.peekTag() == 0xa0) {
         var params = Der{ .bytes = try seq.expect(0xa0) };
@@ -229,8 +235,10 @@ fn parseSec1(der: []const u8) ParseError!jws.AccountKey {
         const bits = try pub_wrap.expect(0x03);
         if (!pub_wrap.done()) return error.MalformedKey;
         if (bits.len < 1 or bits[0] != 0) return error.MalformedKey;
+        const embedded = std.crypto.sign.ecdsa.EcdsaP256Sha256.PublicKey.fromSec1(bits[1..]) catch return error.PublicKeyMismatch;
+        const embedded_uncompressed = embedded.toUncompressedSec1();
         const expected = key.kp.public_key.toUncompressedSec1();
-        if (!std.mem.eql(u8, bits[1..], &expected)) return error.PublicKeyMismatch;
+        if (!std.mem.eql(u8, &embedded_uncompressed, &expected)) return error.PublicKeyMismatch;
     }
     if (!seq.done()) return error.MalformedKey;
     return key;
@@ -307,6 +315,10 @@ test "parsePem fails closed on missing, duplicate, encrypted, foreign, tampered,
     const dup = try std.fmt.bufPrint(&dup_buf, "{s}{s}", .{ pem, pem });
     try std.testing.expectError(error.MultiplePrivateKeys, parsePem(dup));
 
+    var mixed_buf: [2 * sec1_pem_bytes_max]u8 = undefined;
+    const mixed = try std.fmt.bufPrint(&mixed_buf, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n{s}", .{pem});
+    try std.testing.expectError(error.MultiplePrivateKeys, parsePem(mixed));
+
     try std.testing.expectError(error.EncryptedPrivateKey, parsePem("-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n"));
     try std.testing.expectError(error.UnsupportedKeyType, parsePem("-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n"));
     try std.testing.expectError(error.MalformedKey, parsePem("-----BEGIN EC PRIVATE KEY-----\n!!!!\n-----END EC PRIVATE KEY-----\n"));
@@ -340,12 +352,19 @@ test "loadFile reloads a persisted owner-only account key and rejects world-read
     var pem_buf: [sec1_pem_bytes_max]u8 = undefined;
     const pem = try encodeSec1Pem(&key, &pem_buf);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "account.pem", .data = pem, .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "account.pem",
+        .data = pem,
+        .flags = .{ .permissions = if (comptime builtin.os.tag == .windows) .default_file else .fromMode(0o600) },
+    });
     const loaded = try loadFile(io, tmp.dir, "account.pem");
     try std.testing.expectEqualSlices(u8, &key.kp.secret_key.toBytes(), &loaded.kp.secret_key.toBytes());
 
     if (comptime builtin.os.tag != .windows) {
         try tmp.dir.writeFile(io, .{ .sub_path = "shared.pem", .data = pem, .flags = .{ .permissions = .fromMode(0o644) } });
+        var shared = try tmp.dir.openFile(io, "shared.pem", .{});
+        defer shared.close(io);
+        try shared.setPermissions(io, .fromMode(0o644));
         try std.testing.expectError(error.UnsafePrivateKeyPermissions, loadFile(io, tmp.dir, "shared.pem"));
     }
 }
