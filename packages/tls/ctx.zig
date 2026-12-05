@@ -51,6 +51,9 @@ pub const ClientCtxConfig = struct {
     use_default_verify_paths: bool = true,
     /// Explicit opt-in required to construct a non-verifying client context.
     insecure_skip_verify: bool = false,
+    /// Disables TLS session tickets, client session caching, and 0-RTT early data
+    /// so every connection performs a full handshake with fresh peer verification.
+    disable_session_resumption: bool = false,
 };
 
 /// Returns true when `name` is an IPv4 or IPv6 literal (optionally bracketed `[::1]`).
@@ -192,7 +195,17 @@ pub fn createClientCtx(cfg: ClientCtxConfig) !*anyopaque {
     if (cfg.min_version == .tls1_2) {
         if (c.SSL_CTX_set_cipher_list(ctx, cfg.tls12_cipher_list.ptr) != 1) return error.SslCtxInitFailed;
     }
-    _ = c.SSL_CTX_set_options(ctx, c.SSL_OP_NO_COMPRESSION);
+    var ssl_opts: u32 = c.SSL_OP_NO_COMPRESSION;
+    if (cfg.disable_session_resumption) {
+        ssl_opts |= c.SSL_OP_NO_TICKET;
+    }
+    _ = c.SSL_CTX_set_options(ctx, ssl_opts);
+    if (cfg.disable_session_resumption) {
+        _ = c.SSL_CTX_set_session_cache_mode(ctx, c.SSL_SESS_CACHE_OFF);
+        if (@hasDecl(c, "SSL_CTX_set_early_data_enabled")) {
+            c.SSL_CTX_set_early_data_enabled(ctx, 0);
+        }
+    }
     _ = c.SSL_CTX_set_mode(ctx, c.SSL_MODE_ENABLE_PARTIAL_WRITE);
     if (c.SSL_CTX_set1_groups_list(ctx, cfg.groups.ptr) != 1) return error.SslGroupsFailed;
 
@@ -350,4 +363,17 @@ test "createClientCtx with use_default_verify_paths=false starts with an empty t
     defer freeCtx(ctx_raw);
     const ctx: *c.SSL_CTX = @ptrCast(@alignCast(ctx_raw));
     try std.testing.expect(!trustStoreHasObjects(ctx));
+}
+
+test "createClientCtx with disable_session_resumption disables tickets and session cache" {
+    if (comptime !build_options.enable_tls) return;
+    const ctx_raw = try createClientCtx(.{
+        .verify_peer = true,
+        .use_default_verify_paths = false,
+        .disable_session_resumption = true,
+    });
+    defer freeCtx(ctx_raw);
+    const ctx: *c.SSL_CTX = @ptrCast(@alignCast(ctx_raw));
+    try std.testing.expect((c.SSL_CTX_get_options(ctx) & c.SSL_OP_NO_TICKET) != 0);
+    try std.testing.expectEqual(@as(c_long, c.SSL_SESS_CACHE_OFF), c.SSL_CTX_get_session_cache_mode(ctx));
 }
