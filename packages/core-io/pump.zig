@@ -221,21 +221,27 @@ pub fn SluicePump(comptime max_peers: u32, comptime max_events: u32) type {
             _ = try sock.sendBatch(io, &batch);
         }
 
-        /// Broadcasts a datagram to all active peers in one batched `sendMany` syscall (`sendmmsg` on Linux).
+        /// Broadcasts a datagram to all active peers in bounded `datagram_batch_max` batches.
         pub fn broadcastUdp(self: *const Self, io: std.Io, sock: *const os_driver.UdpSocket, except_peer: ?PeerId, data: []const u8) !u32 {
             var batch: [core_io.datagram_batch_max]core_io.Datagram = undefined;
             var count: usize = 0;
+            var total_sent: u32 = 0;
             for (self.peers) |slot| {
                 if (!slot.active) continue;
                 if (except_peer) |ex| {
                     if (slot.id == ex) continue;
                 }
-                if (count >= batch.len) break;
                 batch[count] = .{ .peer = slot.addr, .data = data };
                 count += 1;
+                if (count == batch.len) {
+                    total_sent += try sock.sendBatch(io, batch[0..count]);
+                    count = 0;
+                }
             }
-            if (count == 0) return 0;
-            return try sock.sendBatch(io, batch[0..count]);
+            if (count > 0) {
+                total_sent += try sock.sendBatch(io, batch[0..count]);
+            }
+            return total_sent;
         }
     };
 }
@@ -353,4 +359,36 @@ test "SluicePump live non-blocking OS UDP poll receives peers and broadcasts via
     const p2 = try c2.receiveOne(io, &rx2);
     try std.testing.expectEqualStrings("state-snap-1", rx1[0..p1.len]);
     try std.testing.expectEqualStrings("state-snap-1", rx2[0..p2.len]);
+}
+
+test "SluicePump broadcastUdp fans out across more than datagram_batch_max peers" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+    var srv = try os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer srv.close(io);
+
+    var sink_peer = try os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer sink_peer.close(io);
+
+    var tail_peer = try os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer tail_peer.close(io);
+
+    const peer_count = core_io.datagram_batch_max + 5;
+    var pump = SluicePump(peer_count, 8).init(srv.bound_addr, 50_000_000, 1_000_000_000);
+    for (0..peer_count) |i| {
+        const addr = if (i == peer_count - 1) tail_peer.bound_addr else sink_peer.bound_addr;
+        pump.peers[i] = .{
+            .id = @intCast(i + 1),
+            .addr = addr,
+            .last_seen_ns = 0,
+            .active = true,
+        };
+    }
+
+    const fanned = try pump.broadcastUdp(io, &srv, null, "wide-fanout");
+    try std.testing.expectEqual(@as(u32, peer_count), fanned);
+
+    var rx: [64]u8 = undefined;
+    const got = try tail_peer.receiveListener(io, &rx, .{ .duration = .{ .raw = .fromMilliseconds(1_000), .clock = .awake } });
+    try std.testing.expectEqualStrings("wide-fanout", rx[0..got.len]);
 }

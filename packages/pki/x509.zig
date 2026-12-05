@@ -415,9 +415,12 @@ pub fn exportCertPem(cert: *c.X509, out: []u8) ![]const u8 {
     const bio = c.BIO_new(c.BIO_s_mem()) orelse return error.BioInitFailed;
     defer _ = c.BIO_free(bio);
     if (c.PEM_write_bio_X509(bio, cert) != 1) return error.PemEncodeFailed;
-    const n = c.BIO_read(bio, out.ptr, @intCast(out.len));
-    if (n <= 0) return error.BufferTooSmall;
-    return out[0..@intCast(n)];
+    const pending = c.BIO_ctrl_pending(bio);
+    if (pending == 0) return error.PemEncodeFailed;
+    if (pending > out.len or pending > std.math.maxInt(c_int)) return error.BufferTooSmall;
+    const n = c.BIO_read(bio, out.ptr, @intCast(pending));
+    if (n <= 0 or @as(usize, @intCast(n)) != pending) return error.PemEncodeFailed;
+    return out[0..pending];
 }
 
 /// Serializes an EVP_PKEY private key to PKCS#8 PEM into a caller-owned buffer.
@@ -426,9 +429,13 @@ pub fn exportKeyPem(pkey: *c.EVP_PKEY, out: []u8) ![]const u8 {
     const bio = c.BIO_new(c.BIO_s_mem()) orelse return error.BioInitFailed;
     defer _ = c.BIO_free(bio);
     if (c.PEM_write_bio_PrivateKey(bio, pkey, null, null, 0, null, null) != 1) return error.PemEncodeFailed;
-    const n = c.BIO_read(bio, out.ptr, @intCast(out.len));
-    if (n <= 0) return error.BufferTooSmall;
-    return out[0..@intCast(n)];
+    const pending = c.BIO_ctrl_pending(bio);
+    if (pending == 0) return error.PemEncodeFailed;
+    if (pending > out.len or pending > std.math.maxInt(c_int)) return error.BufferTooSmall;
+    errdefer std.crypto.secureZero(u8, out[0..pending]);
+    const n = c.BIO_read(bio, out.ptr, @intCast(pending));
+    if (n <= 0 or @as(usize, @intCast(n)) != pending) return error.PemEncodeFailed;
+    return out[0..pending];
 }
 
 /// Password callback passed to every PEM read. It never prompts or reads a
@@ -1650,4 +1657,31 @@ test "computeSubjectSha256 on root and intermediate CAs matches computeIssuerSha
     try std.testing.expect(!std.mem.eql(u8, &root_subj, &inter_subj));
     // Intermediate CA's issuer is the root CA, NOT the intermediate itself.
     try std.testing.expectEqual(root_subj, try computeIssuerSha256(inter_ca.cert));
+}
+
+test "exportCertPem and exportKeyPem reject undersized buffers instead of truncating" {
+    if (!build_options.enable_tls) return;
+    var leaf = try issueLeaf(null, "pem-bounds", "DNS:pem-bounds.local", .server_auth, 1, 3600);
+    defer leaf.deinit();
+
+    var full_cert: [4096]u8 = undefined;
+    const cert_pem = try exportCertPem(leaf.cert, &full_cert);
+    try std.testing.expect(cert_pem.len > 64);
+
+    var full_key: [4096]u8 = undefined;
+    const key_pem = try exportKeyPem(leaf.pkey, &full_key);
+    defer std.crypto.secureZero(u8, &full_key);
+    try std.testing.expect(key_pem.len > 64);
+
+    var short_cert: [4096]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, exportCertPem(leaf.cert, short_cert[0 .. cert_pem.len - 1]));
+    var short_key: [4096]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, exportKeyPem(leaf.pkey, short_key[0 .. key_pem.len - 1]));
+
+    // Exact-size buffers must succeed without truncation.
+    const exact_cert = try exportCertPem(leaf.cert, short_cert[0..cert_pem.len]);
+    try std.testing.expectEqualStrings(cert_pem, exact_cert);
+    const exact_key = try exportKeyPem(leaf.pkey, short_key[0..key_pem.len]);
+    defer std.crypto.secureZero(u8, short_key[0..key_pem.len]);
+    try std.testing.expectEqualStrings(key_pem, exact_key);
 }
