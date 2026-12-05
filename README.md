@@ -38,6 +38,25 @@ ZIG_GLOBAL_CACHE_DIR=/opt/zig-cache zig build test -Dprofile=core --summary all
 ZIG_GLOBAL_CACHE_DIR=/opt/zig-cache zig build test -Dprofile=full --summary all
 ```
 
+### Static Release Builds & Zero-Environment AWS-LC (`-Daws-lc-no-getenv`)
+
+Static `musl` release builds (for example `-Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe -Dprofile=tls`) are the supported production form; native glibc builds link `libc` dynamically and are intended for local development.
+
+Passing `-Daws-lc-no-getenv=true` (enabled by default on static `musl` release builds, overridable on any target) compiles out every `getenv()` read inside the bundled AWS-LC `libcrypto` and `libssl` archives — including `OPENSSL_ia32cap` / `OPENSSL_armcap` / `OPENSSL_ppccap` CPU capability overrides, `SSL_CERT_FILE` / `SSL_CERT_DIR` default-location lookups, the `openssl_console_open` TTY-detection override, and `AWSLC_CRYPTO_POLICY_FILE` — while keeping the X.509 default-path functions callable without consulting the process environment. Verify both ELF symbol elimination and `SSL_CERT_FILE` / `SSL_CERT_DIR` isolation with:
+
+```bash
+zig build aws-lc-no-getenv-test -Dprofile=tls -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
+```
+
+Consumers that pin trust to an explicit CA bundle can avoid AWS-LC's default-path lookups (`SSL_CTX_set_default_verify_paths`) altogether by avoiding the following entry points (the only Sluice APIs that ever reach them):
+
+- `tls.ctx.createClientCtx` when `use_default_verify_paths = true` (pass `use_default_verify_paths = false` when loading an explicit CA bundle).
+- `client.requestTls13` / `client.requestTls13Streaming` when `verify_peer = true` and `cacert_pem_path == null` (pass an explicit `cacert_pem_path`).
+- `http_wire.quic_h3.h3GetOverUdpWithOptions` when `use_default_verify_paths` is `true` or `null` with `verify_peer = true` and `configure_tls == null`.
+- `cmd/sluice-client` and `cmd/sluice-load` when `--cacert` is omitted and `--insecure` is not set.
+
+`tls.ctx.createServerCtx`, `http_server.tls_filter`, `http_server.serve`, and `packages/pki` never call `SSL_CTX_set_default_verify_paths`.
+
 ## Packages (12 Composable Modules)
 
 | Package | Responsibility |
