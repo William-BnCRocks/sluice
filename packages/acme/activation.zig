@@ -149,7 +149,7 @@ fn leafHasExactDnsSan(leaf: Certificate.Parsed, expected_dns: []const u8) bool {
 }
 
 fn verifyIdentifierCoverage(leaf: Certificate.Parsed, id: []const u8) Error!void {
-    if (id.len == 0 or id.len >= 256) return error.IdentityMismatch;
+    if (id.len == 0 or id.len >= 256 or id[0] == '.' or id[id.len - 1] == '.') return error.IdentityMismatch;
     for (id) |ch| {
         if (ch == 0 or ch == '\r' or ch == '\n' or ch == ' ' or ch == '\t') return error.IdentityMismatch;
     }
@@ -241,6 +241,7 @@ pub fn validateCertPair(
     while (try iter.nextDer(&der_slots[1 - active_slot])) |issuer_der| {
         if (chain_count >= chain_certs_max) return error.TooManyCertificates;
         if (anchored) {
+            Path.validateTrailingCa(issuer_der) catch return error.InvalidCertificate;
             chain_count += 1;
             continue;
         }
@@ -523,6 +524,18 @@ test "publishValidatedCertPair verifies cert, key, SANs, chain, and anchor and p
         &.{"api.example.test"},
         now_valid,
         .{ .trust_anchors_pem = inter_pem },
+    );
+
+    // 1b2. Corrupt trailing certificate block after an already-matched anchor is rejected fail-closed.
+    var corrupt_trail_buf: [8192]u8 = undefined;
+    const corrupt_trail = try std.fmt.bufPrint(
+        &corrupt_trail_buf,
+        "{s}{s}\nAAAA\n{s}\n",
+        .{ leaf_v1_pem, pem_begin, pem_end },
+    );
+    try std.testing.expectError(
+        error.InvalidCertificate,
+        publishValidatedCertPair(io, tmp.dir, corrupt_trail, key_v1_pem, &.{"api.example.test"}, now_valid, .{ .trust_anchors_pem = inter_pem }),
     );
 
     // 1c. Larger trust anchor bundle (> 8 certs) finds matching anchor at entry 10.

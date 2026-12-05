@@ -555,6 +555,13 @@ pub const Path = struct {
 
     /// Call under the bundle's read lock. Apply issuer policy to the actual
     /// anchor found by name and verify the final link against that same key.
+    /// Strictly decodes and checks a trailing CA certificate in a chain that has
+    /// already been anchored (tolerates SHA-1 root signatures via `.anchor` use).
+    pub fn validateTrailingCa(encoded: []const u8) Error!void {
+        const cert = try check(encoded, .anchor);
+        try cert.require(true, 0);
+    }
+
     pub fn verifyAnchor(self: Path, anchor_der: []const u8, subject: Certificate.Parsed, now_sec: i64) (Certificate.Parsed.VerifyError || Error)!void {
         const anchor = try check(anchor_der, .anchor);
         try anchor.require(true, self.intermediates_below);
