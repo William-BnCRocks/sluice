@@ -340,6 +340,7 @@ pub const tls_transport = @import("tls_transport.zig");
 pub const challenge = @import("challenge.zig");
 pub const pacer = @import("pacer.zig");
 pub const driver = @import("driver.zig");
+pub const activation = @import("activation.zig");
 pub const Driver = driver.Driver;
 test {
     _ = storage;
@@ -351,5 +352,6 @@ test {
     _ = challenge;
     _ = pacer;
     _ = driver;
+    _ = activation;
     _ = @import("driver_test.zig");
 }

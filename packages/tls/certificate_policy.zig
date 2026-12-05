@@ -555,13 +555,24 @@ pub const Path = struct {
 
     /// Call under the bundle's read lock. Apply issuer policy to the actual
     /// anchor found by name and verify the final link against that same key.
-    pub fn verifyBundle(self: Path, bundle: Certificate.Bundle, subject: Certificate.Parsed, now_sec: i64) (Certificate.Bundle.VerifyError || Error)!void {
-        const index = bundle.find(subject.issuer()) orelse return error.CertificateIssuerNotFound;
-        var tail: []const u8 = bundle.bytes.items[index..];
-        const anchor = try check((try next(&tail)).encoded, .anchor);
+    /// Strictly decodes and checks a trailing CA certificate in a chain that has
+    /// already been anchored (tolerates SHA-1 root signatures via `.anchor` use).
+    pub fn validateTrailingCa(encoded: []const u8) Error!void {
+        const cert = try check(encoded, .anchor);
+        try cert.require(true, 0);
+    }
+
+    pub fn verifyAnchor(self: Path, anchor_der: []const u8, subject: Certificate.Parsed, now_sec: i64) (Certificate.Parsed.VerifyError || Error)!void {
+        const anchor = try check(anchor_der, .anchor);
         try anchor.require(true, self.intermediates_below);
         if (now_sec < anchor.parsed.validity.not_before or now_sec > anchor.parsed.validity.not_after) return invalid;
         try subject.verify(anchor.parsed, now_sec);
+    }
+
+    pub fn verifyBundle(self: Path, bundle: Certificate.Bundle, subject: Certificate.Parsed, now_sec: i64) (Certificate.Bundle.VerifyError || Error)!void {
+        const index = bundle.find(subject.issuer()) orelse return error.CertificateIssuerNotFound;
+        var tail: []const u8 = bundle.bytes.items[index..];
+        try self.verifyAnchor((try next(&tail)).encoded, subject, now_sec);
     }
 };
 
