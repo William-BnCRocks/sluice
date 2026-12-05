@@ -268,9 +268,9 @@ test "Driver paces rate limits, pending polls, and processing with Retry-After a
     try h.start(cfg);
 
     _ = try h.driver.run();
-    // 429 on newOrder, first poll after the challenge, two pending polls, then processing.
-    try std.testing.expectEqualSlices(u32, &.{ 7, 3, 4, 4, 4 }, h.pacer.recordedWaits());
-    try std.testing.expectEqual(@as(u32, 22), h.driver.waited_sec);
+    // 429 on newOrder, first poll after the challenge, two pending polls, finalize->processing, and one processing poll.
+    try std.testing.expectEqualSlices(u32, &.{ 7, 3, 4, 4, 4, 4 }, h.pacer.recordedWaits());
+    try std.testing.expectEqual(@as(u32, 26), h.driver.waited_sec);
     try std.testing.expectEqual(@as(u32, 2), h.ca.stats.new_order_calls);
 }
 
@@ -311,7 +311,7 @@ test "Driver fails closed on unrequested, mislabeled, rejected, erroring, and ma
     const key = try jws.AccountKey.fromSeed(seed_a);
     const names = [_][]const u8{ "example.com", "www.example.com" };
     const cases = [_]FaultCase{
-        .{ .name = "extra authorization", .faults = .{ .extra_unrequested_authz = true }, .reason = .identifier_mismatch, .challenge_acks = 0 },
+        .{ .name = "extra authorization", .faults = .{ .extra_unrequested_authz = true }, .reason = .identifier_mismatch, .challenge_acks = 2 },
         .{ .name = "wrong identifier", .faults = .{ .authz_identifier_override = "other.example.org" }, .reason = .identifier_mismatch, .challenge_acks = 0 },
         .{ .name = "rejected challenge", .faults = .{ .reject_challenges = true }, .reason = .order_invalid, .challenge_acks = 2 },
         .{ .name = "finalize 500", .faults = .{ .fail_path_prefix = "/order/0/finalize" }, .reason = .http_error, .challenge_acks = 2 },
@@ -417,4 +417,46 @@ test "Driver rejects invalid configurations before any exchange" {
         try std.testing.expectError(error.InvalidConfig, h.start(cfg));
     }
     try std.testing.expectEqual(@as(u32, 0), h.ca.stats.exchanges);
+}
+
+test "Driver paces rate-limited HEAD newNonce responses and enforces wait budget" {
+    const key = try jws.AccountKey.fromSeed(seed_a);
+    const names = [_][]const u8{"example.com"};
+
+    {
+        var h = Harness{};
+        h.setUp();
+        h.ca.faults.rate_limit_head_nonce = "5";
+        try h.start(baseConfig(&key, &names));
+        _ = try h.driver.run();
+        try std.testing.expectEqualSlices(u32, &.{ 5, 2 }, h.pacer.recordedWaits());
+        try std.testing.expectEqual(@as(u32, 2), h.ca.stats.heads);
+    }
+
+    {
+        var h = Harness{};
+        h.setUp();
+        h.ca.faults.rate_limit_head_nonce = "15";
+        var cfg = baseConfig(&key, &names);
+        cfg.wait_budget_sec = 10;
+        try h.start(cfg);
+        try std.testing.expectError(error.WaitBudgetExceeded, h.driver.run());
+        try std.testing.expectEqual(@as(u32, 1), h.ca.stats.heads);
+    }
+}
+
+test "Driver.init preserves Outcome.account_kid when reusing the same Driver instance" {
+    const key = try jws.AccountKey.fromSeed(seed_a);
+    const names = [_][]const u8{"example.com"};
+    var h = Harness{};
+    h.setUp();
+    try h.start(baseConfig(&key, &names));
+    const first = try h.driver.run();
+
+    var second_cfg = baseConfig(&key, &names);
+    second_cfg.account_kid = first.account_kid;
+    try h.start(second_cfg);
+    const second = try h.driver.run();
+    try std.testing.expectEqualStrings(second.account_kid, h.driver.session.accountKid());
+    try std.testing.expectEqual(@as(u32, 1), h.ca.stats.new_account_calls);
 }

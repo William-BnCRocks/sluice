@@ -21,8 +21,8 @@ pub const identifiers_max: usize = rfc8555.identifiers_max;
 pub const nonces_max: usize = 1024;
 pub const log_max: usize = 128;
 
-pub const leaf_pem = "-----BEGIN CERTIFICATE-----\nMIIBfakeLEAF\n-----END CERTIFICATE-----\n" ++
-    "-----BEGIN CERTIFICATE-----\nMIIBfakeISSUER\n-----END CERTIFICATE-----\n";
+pub const leaf_pem = "-----BEGIN CERTIFICATE-----\nMAwwAgUAMAIFAAMCAAE=\n-----END CERTIFICATE-----\n" ++
+    "-----BEGIN CERTIFICATE-----\nMAwwAgUAMAIFAAMCAAI=\n-----END CERTIFICATE-----\n";
 
 pub const Faults = struct {
     /// 1-based POST index answered with `badNonce` (nonce still consumed); 0 disables.
@@ -33,6 +33,8 @@ pub const Faults = struct {
     omit_nonce_on_post: u32 = 0,
     /// Answer the first `newOrder` with 429 and this `Retry-After`.
     rate_limit_new_order: ?[]const u8 = null,
+    /// Answer the first `HEAD /nonce` with 503 and this `Retry-After`.
+    rate_limit_head_nonce: ?[]const u8 = null,
     /// Order polls answered `pending` after every authorization is valid.
     pending_polls_before_ready: u32 = 0,
     /// Order polls answered `processing` after finalize.
@@ -121,6 +123,7 @@ pub const FakeCa = struct {
     nonce_used: std.bit_set.ArrayBitSet(usize, nonces_max) = .empty,
     bad_nonce_left: u32 = 0,
     rate_limited_once: bool = false,
+    head_nonce_rate_limited_once: bool = false,
 
     log: [log_max]LogEntry = @splat(.{}),
     log_count: usize = 0,
@@ -164,9 +167,11 @@ pub const FakeCa = struct {
         const path = req.url[base_url.len..];
         self.record(req.method, path);
 
-        if (self.faults.fail_path_prefix) |prefix| {
-            if (std.mem.startsWith(u8, path, prefix)) {
-                return self.problem(resp_buf, self.faults.fail_status, "serverInternal", true);
+        if (req.method != .POST) {
+            if (self.faults.fail_path_prefix) |prefix| {
+                if (std.mem.startsWith(u8, path, prefix)) {
+                    return self.problem(resp_buf, self.faults.fail_status, "serverInternal", false);
+                }
             }
         }
 
@@ -179,6 +184,14 @@ pub const FakeCa = struct {
             .HEAD => {
                 self.stats.heads += 1;
                 if (!std.mem.eql(u8, path, "/nonce")) return self.problem(resp_buf, 404, "malformed", false);
+                if (self.faults.rate_limit_head_nonce) |ra| {
+                    if (!self.head_nonce_rate_limited_once) {
+                        self.head_nonce_rate_limited_once = true;
+                        var p_resp = try self.problem(resp_buf, 503, "rateLimited", false);
+                        p_resp.retry_after = ra;
+                        return p_resp;
+                    }
+                }
                 return .{ .status = 200, .replay_nonce = self.issueNonce() };
             },
             .POST => return self.handlePost(req, path, resp_buf),
@@ -321,6 +334,12 @@ pub const FakeCa = struct {
             return self.problem(resp_buf, 400, "badNonce", true);
         }
 
+        if (self.faults.fail_path_prefix) |prefix| {
+            if (std.mem.startsWith(u8, path, prefix)) {
+                return self.problem(resp_buf, self.faults.fail_status, "serverInternal", true);
+            }
+        }
+
         var resp = try self.route(path, v, resp_buf, &fba);
         if (self.faults.omit_nonce_on_post == post_index) {
             resp.replay_nonce = null;
@@ -348,17 +367,17 @@ pub const FakeCa = struct {
         }
         if (std.mem.startsWith(u8, path, "/authz/")) {
             if (v.payload.len != 0) return self.problem(resp_buf, 400, "malformed", false);
-            const ids = parsePair(path["/authz/".len..]) orelse return self.problem(resp_buf, 404, "malformed", false);
+            const ids = parseExactPair(path["/authz/".len..]) orelse return self.problem(resp_buf, 404, "malformed", false);
             const order = self.ownedOrder(account, ids[0]) orelse return self.problem(resp_buf, 403, "unauthorized", false);
             if (ids[1] >= order.authz_count) return self.problem(resp_buf, 404, "malformed", false);
             return self.authz(order, ids[0], ids[1], resp_buf);
         }
         if (std.mem.startsWith(u8, path, "/chall/")) {
             if (!std.mem.eql(u8, v.payload, "{}")) return self.problem(resp_buf, 400, "malformed", false);
-            const ids = parsePair(path["/chall/".len..]) orelse return self.problem(resp_buf, 404, "malformed", false);
-            const order = self.ownedOrder(account, ids[0]) orelse return self.problem(resp_buf, 403, "unauthorized", false);
-            if (ids[1] >= order.authz_count) return self.problem(resp_buf, 404, "malformed", false);
-            return self.ackChallenge(account, order, ids[0], ids[1], std.mem.endsWith(u8, path, "/http"), resp_buf);
+            const ch_route = parseChallengeRoute(path["/chall/".len..]) orelse return self.problem(resp_buf, 404, "malformed", false);
+            const order = self.ownedOrder(account, ch_route.order_idx) orelse return self.problem(resp_buf, 403, "unauthorized", false);
+            if (ch_route.authz_idx >= order.authz_count) return self.problem(resp_buf, 404, "malformed", false);
+            return self.ackChallenge(account, order, ch_route.order_idx, ch_route.authz_idx, ch_route.is_http, resp_buf);
         }
         if (std.mem.startsWith(u8, path, "/cert/")) {
             const idx = parseIndexAfter(path, "/cert/") orelse return self.problem(resp_buf, 404, "malformed", false);
@@ -551,7 +570,6 @@ pub const FakeCa = struct {
         if (csr.len == 0) return self.problem(resp_buf, 400, "badCSR", false);
         order.csr_len = csr.len;
         order.status = if (order.processing_polls_left > 0) .processing else .valid;
-        if (order.status == .processing) order.processing_polls_left -= 1;
         const body = try self.orderBody(order, idx, resp_buf);
         return .{ .status = 200, .retry_after = self.faults.order_retry_after, .content_type = "application/json", .body = body };
     }
@@ -571,16 +589,21 @@ fn parseIndexAfter(s: []const u8, prefix: []const u8) ?usize {
     return std.fmt.parseInt(usize, digits, 10) catch null;
 }
 
-fn parsePair(s: []const u8) ?[2]usize {
+fn parseExactPair(s: []const u8) ?[2]usize {
     var it = std.mem.splitScalar(u8, s, '/');
-    const a = it.next() orelse return null;
-    const b = it.next() orelse return null;
-    if (it.next()) |kind| {
-        if (!std.mem.eql(u8, kind, "http") and !std.mem.eql(u8, kind, "dns")) return null;
-        if (it.next() != null) return null;
-    }
-    return .{
-        std.fmt.parseInt(usize, a, 10) catch return null,
-        std.fmt.parseInt(usize, b, 10) catch return null,
-    };
+    const a = std.fmt.parseInt(usize, it.next() orelse return null, 10) catch return null;
+    const b = std.fmt.parseInt(usize, it.next() orelse return null, 10) catch return null;
+    if (it.next() != null) return null;
+    return .{ a, b };
+}
+
+fn parseChallengeRoute(s: []const u8) ?struct { order_idx: usize, authz_idx: usize, is_http: bool } {
+    var it = std.mem.splitScalar(u8, s, '/');
+    const a = std.fmt.parseInt(usize, it.next() orelse return null, 10) catch return null;
+    const b = std.fmt.parseInt(usize, it.next() orelse return null, 10) catch return null;
+    const kind = it.next() orelse return null;
+    if (it.next() != null) return null;
+    if (std.mem.eql(u8, kind, "http")) return .{ .order_idx = a, .authz_idx = b, .is_http = true };
+    if (std.mem.eql(u8, kind, "dns")) return .{ .order_idx = a, .authz_idx = b, .is_http = false };
+    return null;
 }
