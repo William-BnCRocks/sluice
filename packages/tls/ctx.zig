@@ -215,7 +215,8 @@ pub fn freeCtx(ctx_raw: *anyopaque) void {
 
 /// Binds the requested DNS hostname or IP literal to an `SSL` handle:
 /// - Rejects empty, overly long, or NUL-containing names fail-closed.
-/// - For DNS names: sets SNI and, when `verify_identity` is true, `SSL_set1_host`.
+/// - For DNS names: sets SNI and, when `verify_identity` is true, `SSL_set1_host`
+///   with `X509_CHECK_FLAG_NEVER_CHECK_SUBJECT` (requiring a `dNSName` SAN, never Subject CN).
 /// - For IP literals: omits SNI (RFC 6066 §3) and, when `verify_identity` is true,
 ///   verifies the `iPAddress` SAN via `X509_VERIFY_PARAM_set1_ip_asc`.
 pub fn bindPeerIdentity(ssl_raw: *anyopaque, server_name: []const u8, verify_identity: bool) !void {
@@ -241,7 +242,11 @@ pub fn bindPeerIdentity(ssl_raw: *anyopaque, server_name: []const u8, verify_ide
         @memcpy(host_z[0..server_name.len], server_name);
         host_z[server_name.len] = 0;
         if (c.SSL_set_tlsext_host_name(ssl, &host_z) != 1) return error.SslSetHostFailed;
-        if (verify_identity and c.SSL_set1_host(ssl, &host_z) != 1) return error.SslSetHostFailed;
+        if (verify_identity) {
+            const param = c.SSL_get0_param(ssl) orelse return error.SslSetHostFailed;
+            c.X509_VERIFY_PARAM_set_hostflags(param, c.X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+            if (c.SSL_set1_host(ssl, &host_z) != 1) return error.SslSetHostFailed;
+        }
     }
 }
 
