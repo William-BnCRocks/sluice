@@ -1,0 +1,637 @@
+//! Live-loopback TLS 1.3 and mTLS tests for the outbound client.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
+const core_io = @import("core_io");
+const tls = @import("tls");
+const pki = @import("pki");
+const http_wire = @import("http_wire");
+const budget_mod = @import("budget.zig");
+const tls_transport = @import("tls_transport.zig");
+const root = @import("root.zig");
+
+const c = if (build_options.enable_tls) http_wire.c_cores.c else struct {};
+const CancelToken = root.CancelToken;
+const Upload = root.Upload;
+const ResponseSink = root.ResponseSink;
+const ResponseHead = root.ResponseHead;
+const RequestOptions = root.RequestOptions;
+const TlsRequestOptions = root.TlsRequestOptions;
+const requestTls13 = root.requestTls13;
+const TlsTransportCtx = tls_transport.TlsTransportCtx;
+const TransferBudget = budget_mod.TransferBudget;
+const computeDeadlineFromTimeoutMs = budget_mod.computeDeadlineFromTimeoutMs;
+
+test "requestTls13 pins hybrid PQ groups and rejects P-384-only TLS 1.3 servers" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    var leaf = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 3600);
+    defer leaf.deinit();
+
+    const Srv = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        leaf: *pki.x509.KeyCertPair,
+        groups: [:0]const u8,
+        out_group: *u16,
+
+        fn run(ctx: @This()) void {
+            const ssl_ctx_raw = tls.ctx.createServerCtx(.{ .groups = ctx.groups }) catch return;
+            defer tls.ctx.freeCtx(ssl_ctx_raw);
+            const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
+            // Clear server group preference so the server follows the client's group order,
+            // proving that requestTls13 offers X25519MLKEM768 ahead of classical X25519.
+            _ = c.SSL_CTX_clear_options(ssl_ctx, c.SSL_OP_CIPHER_SERVER_PREFERENCE);
+            if (c.SSL_CTX_use_certificate(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.cert))) != 1) return;
+            if (c.SSL_CTX_use_PrivateKey(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.pkey))) != 1) return;
+            var peer = ctx.listener.accept(ctx.io) catch return;
+            defer peer.close(ctx.io);
+            const ssl = c.SSL_new(ssl_ctx) orelse return;
+            defer c.SSL_free(ssl);
+            if (c.SSL_set_fd(ssl, @intCast(peer.handle())) != 1) return;
+            if (c.SSL_accept(ssl) != 1) return;
+            ctx.out_group.* = tls.ctx.negotiatedGroupId(ssl);
+            var req_buf: [512]u8 = undefined;
+            const n = c.SSL_read(ssl, &req_buf, req_buf.len);
+            if (n > 0) {
+                const resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                _ = c.SSL_write(ssl, resp.ptr, @intCast(resp.len));
+            }
+            _ = c.SSL_shutdown(ssl);
+        }
+    };
+
+    // 1. Server offering only P-384 is rejected by requestTls13.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener.close(io);
+        var neg_group: u16 = 0;
+        const th = try std.Thread.spawn(.{}, Srv.run, .{Srv{
+            .io = io,
+            .listener = &listener,
+            .leaf = &leaf,
+            .groups = "P-384",
+            .out_group = &neg_group,
+        }});
+        defer th.join();
+
+        var wire: [1024]u8 = undefined;
+        var rbuf: [1024]u8 = undefined;
+        try std.testing.expectError(
+            error.TlsHandshakeFailed,
+            requestTls13(
+                io,
+                listener.bound_addr,
+                .{
+                    .verify_peer = false,
+                    .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2000, .total_timeout_ms = 5000 },
+                },
+                &wire,
+                &rbuf,
+            ),
+        );
+        try std.testing.expectEqual(@as(u16, 0), neg_group);
+    }
+
+    // 2. Server offering X25519:X25519MLKEM768 negotiates hybrid X25519MLKEM768 (0x11EC) with requestTls13.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener.close(io);
+        var neg_group: u16 = 0;
+        const th = try std.Thread.spawn(.{}, Srv.run, .{Srv{
+            .io = io,
+            .listener = &listener,
+            .leaf = &leaf,
+            .groups = "X25519:X25519MLKEM768",
+            .out_group = &neg_group,
+        }});
+        defer th.join();
+
+        var wire: [1024]u8 = undefined;
+        var rbuf: [1024]u8 = undefined;
+        const res = try requestTls13(
+            io,
+            listener.bound_addr,
+            .{
+                .verify_peer = false,
+                .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2000, .total_timeout_ms = 5000 },
+            },
+            &wire,
+            &rbuf,
+        );
+        try std.testing.expectEqual(@as(u16, 200), res.status);
+        try std.testing.expectEqual(tls.ctx.hybrid_x25519_mlkem768_id, neg_group);
+    }
+}
+
+test "requestTls13 enforces issuer-scoped RevocationList across two CAs sharing a leaf serial" {
+    if (comptime builtin.os.tag == .windows or !build_options.enable_tls) return;
+    const io = std.testing.io;
+
+    var ca_a = try pki.x509.generateCa("client-rev-ca-a", null, 1, 3600);
+    defer ca_a.deinit();
+    var leaf_a = try pki.x509.issueLeaf(&ca_a, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 100, 3600);
+    defer leaf_a.deinit();
+
+    var ca_b = try pki.x509.generateCa("client-rev-ca-b", null, 1, 3600);
+    defer ca_b.deinit();
+    var leaf_b = try pki.x509.issueLeaf(&ca_b, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 100, 3600);
+    defer leaf_b.deinit();
+
+    var rev = tls.RevocationList{};
+    const ca_a_digest = try pki.x509.computeSubjectSha256(ca_a.cert);
+    try rev.revokeForIssuer(ca_a_digest, 100);
+
+    const SrvCtx = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        leaf: *pki.x509.KeyCertPair,
+
+        fn run(ctx: @This()) void {
+            const ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return;
+            defer c.SSL_CTX_free(ssl_ctx);
+            if (c.SSL_CTX_use_certificate(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.cert))) != 1) return;
+            if (c.SSL_CTX_use_PrivateKey(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.pkey))) != 1) return;
+            var peer = ctx.listener.accept(ctx.io) catch return;
+            defer peer.close(ctx.io);
+            const ssl = c.SSL_new(ssl_ctx) orelse return;
+            defer c.SSL_free(ssl);
+            var int_bio: ?*c.BIO = null;
+            var net_bio_opt: ?*c.BIO = null;
+            if (c.BIO_new_bio_pair(&int_bio, 32 * 1024, &net_bio_opt, 32 * 1024) != 1) return;
+            const net_bio = net_bio_opt orelse return;
+            defer _ = c.BIO_free(net_bio);
+            c.SSL_set_bio(ssl, int_bio, int_bio);
+            var tctx = TlsTransportCtx.fromBudget(&peer, ssl, net_bio, TransferBudget.init(ctx.io, .{ .read_timeout_ms = 3_000, .write_timeout_ms = 3_000 }));
+            if (!peer.setNonBlocking()) return;
+            while (true) {
+                const rc = c.SSL_accept(ssl);
+                tctx.flushNetBio(null, true, null) catch return;
+                if (rc == 1) break;
+                const ssl_err = c.SSL_get_error(ssl, rc);
+                if (ssl_err == c.SSL_ERROR_WANT_WRITE) continue;
+                if (ssl_err == c.SSL_ERROR_WANT_READ) {
+                    const pulled = tctx.pullAvailableCiphertext() catch return;
+                    if (pulled) continue;
+                    if (tctx.peer_eof or tctx.rx_err) return;
+                    peer.waitReady(ctx.io, true, false, tctx.budgetView().effectiveReadDeadline(), null) catch return;
+                    _ = tctx.pullAvailableCiphertext() catch return;
+                    continue;
+                }
+                return;
+            }
+            var req_buf: [512]u8 = undefined;
+            const n = TlsTransportCtx.read(&tctx, &req_buf) catch 0;
+            if (n > 0) {
+                const resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                TlsTransportCtx.writeAll(&tctx, resp) catch {};
+            }
+            tctx.shutdownBestEffort();
+        }
+    };
+
+    // Server A (CA A, serial 100) must be rejected as PeerCertificateRevoked.
+    {
+        var listener_a = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener_a.close(io);
+        const th_a = try std.Thread.spawn(.{}, SrvCtx.run, .{SrvCtx{ .io = io, .listener = &listener_a, .leaf = &leaf_a }});
+        defer th_a.join();
+
+        var wire: [1024]u8 = undefined;
+        var rbuf: [1024]u8 = undefined;
+        try std.testing.expectError(
+            error.PeerCertificateRevoked,
+            requestTls13(
+                io,
+                listener_a.bound_addr,
+                .{
+                    .verify_peer = false,
+                    .revocations = &rev,
+                    .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2000, .total_timeout_ms = 5000 },
+                },
+                &wire,
+                &rbuf,
+            ),
+        );
+    }
+
+    // Server B (CA B, same serial 100) must succeed because revocation is scoped to CA A.
+    for ([_]bool{ false, true }) |stream_response| {
+        var listener_b = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener_b.close(io);
+        const th_b = try std.Thread.spawn(.{}, SrvCtx.run, .{SrvCtx{ .io = io, .listener = &listener_b, .leaf = &leaf_b }});
+        defer th_b.join();
+
+        var wire: [1024]u8 = undefined;
+        var rbuf: [1024]u8 = undefined;
+        var body: [2]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&body);
+        const sink = ResponseSink{
+            .ctx = &writer,
+            .selectWriter = struct {
+                fn select(ctx: *anyopaque, head: *const ResponseHead) !*std.Io.Writer {
+                    if (head.status != 200 or head.parsed.content_length != 2) return error.UnexpectedResponse;
+                    return @ptrCast(@alignCast(ctx));
+                }
+            }.select,
+        };
+        const resp = try requestTls13(
+            io,
+            listener_b.bound_addr,
+            .{
+                .verify_peer = false,
+                .revocations = &rev,
+                .request = .{
+                    .enforce_ssrf = false,
+                    .read_timeout_ms = 2000,
+                    .total_timeout_ms = 5000,
+                    .response_sink = if (stream_response) sink else null,
+                },
+            },
+            &wire,
+            &rbuf,
+        );
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        if (stream_response) {
+            try std.testing.expectEqual(2, resp.streamed_bytes.?);
+            try std.testing.expectEqualStrings("ok", writer.buffered());
+        } else try std.testing.expectEqualStrings("ok", resp.body);
+    }
+}
+
+test "requestTls13 enforces idle_timeout_ms and CancelToken during stalled TLS negotiation" {
+    if (!build_options.enable_tls) return error.SkipZigTest;
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+    var listener_closed = false;
+    defer if (!listener_closed) listener.close(io);
+
+    var stop = std.atomic.Value(bool).init(false);
+    var accepted_count = std.atomic.Value(u32).init(0);
+    const SilentTlsPeer = struct {
+        fn run(
+            srv_io: std.Io,
+            l: *core_io.os_driver.TcpListener,
+            done: *std.atomic.Value(bool),
+            accepted: *std.atomic.Value(u32),
+        ) void {
+            _ = l.setListenerNonBlocking();
+            for (0..2) |_| {
+                var accepted_peer: ?core_io.os_driver.TcpStream = null;
+                while (!done.load(.acquire)) {
+                    accepted_peer = l.acceptIfReady() catch return;
+                    if (accepted_peer != null) break;
+                    srv_io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch return;
+                }
+                var peer = accepted_peer orelse return;
+                defer peer.close(srv_io);
+                _ = peer.setNonBlocking();
+                _ = accepted.fetchAdd(1, .acq_rel);
+                var buf: [512]u8 = undefined;
+                while (!done.load(.acquire)) {
+                    srv_io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+                    if (peer.recvNonBlocking(&buf) == .eof) break;
+                }
+            }
+        }
+    };
+    const thr = try std.Thread.spawn(.{}, SilentTlsPeer.run, .{ io, &listener, &stop, &accepted_count });
+    defer {
+        stop.store(true, .release);
+        thr.join();
+        if (!listener_closed) {
+            listener.close(io);
+            listener_closed = true;
+        }
+    }
+
+    var wire: [512]u8 = undefined;
+    var resp: [512]u8 = undefined;
+
+    // 1. Stalled TLS handshake hits IdleTimeout.
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.IdleTimeout, requestTls13(io, listener.bound_addr, .{
+        .server_name = "localhost",
+        .verify_peer = false,
+        .request = .{
+            .method = .GET,
+            .path = "/tls-idle",
+            .host = "localhost",
+            .enforce_ssrf = false,
+            .read_timeout_ms = 5_000,
+            .write_timeout_ms = 5_000,
+            .total_timeout_ms = 5_000,
+            .idle_timeout_ms = 100,
+        },
+    }, &wire, &resp));
+    const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start_ns, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 1_500);
+
+    // 2. Explicit CancelToken aborts stalled TLS handshake promptly.
+    var token = CancelToken{};
+    const Canceler = struct {
+        fn run(c_io: std.Io, tok: *CancelToken, accepted: *std.atomic.Value(u32), done: *std.atomic.Value(bool)) void {
+            while (accepted.load(.acquire) < 2 and !done.load(.acquire)) {
+                c_io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch return;
+            }
+            if (done.load(.acquire)) return;
+            c_io.sleep(std.Io.Duration.fromMilliseconds(25), .awake) catch {};
+            tok.cancel();
+        }
+    };
+    const cancel_thr = try std.Thread.spawn(.{}, Canceler.run, .{ io, &token, &accepted_count, &stop });
+    defer {
+        stop.store(true, .release);
+        cancel_thr.join();
+    }
+
+    const cancel_start = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.Canceled, requestTls13(io, listener.bound_addr, .{
+        .server_name = "localhost",
+        .verify_peer = false,
+        .request = .{
+            .method = .GET,
+            .path = "/tls-cancel",
+            .host = "localhost",
+            .enforce_ssrf = false,
+            .read_timeout_ms = 5_000,
+            .write_timeout_ms = 5_000,
+            .total_timeout_ms = 5_000,
+            .cancel_token = &token,
+        },
+    }, &wire, &resp));
+    const cancel_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - cancel_start, std.time.ns_per_ms);
+    try std.testing.expect(cancel_ms < 1_000);
+}
+
+test "requestTls13 requires TLS close_notify for close-delimited responses and rejects raw TCP EOF" {
+    if (!build_options.enable_tls) return error.SkipZigTest;
+    const io = std.testing.io;
+    var ca = try pki.x509.generateCa("client-eof-ca", null, 1, 3600);
+    defer ca.deinit();
+    var leaf = try pki.x509.issueLeaf(&ca, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 200, 3600);
+    defer leaf.deinit();
+
+    const CloseDelimitSrv = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        leaf: *pki.x509.KeyCertPair,
+        send_close_notify: bool,
+
+        fn run(ctx: @This()) void {
+            const ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return;
+            defer c.SSL_CTX_free(ssl_ctx);
+            if (c.SSL_CTX_use_certificate(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.cert))) != 1) return;
+            if (c.SSL_CTX_use_PrivateKey(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.pkey))) != 1) return;
+            var peer = ctx.listener.accept(ctx.io) catch return;
+            defer peer.close(ctx.io);
+            const ssl = c.SSL_new(ssl_ctx) orelse return;
+            defer c.SSL_free(ssl);
+            var int_bio: ?*c.BIO = null;
+            var net_bio_opt: ?*c.BIO = null;
+            if (c.BIO_new_bio_pair(&int_bio, 32 * 1024, &net_bio_opt, 32 * 1024) != 1) return;
+            const net_bio = net_bio_opt orelse return;
+            defer _ = c.BIO_free(net_bio);
+            c.SSL_set_bio(ssl, int_bio, int_bio);
+            var tctx = TlsTransportCtx.fromBudget(&peer, ssl, net_bio, TransferBudget.init(ctx.io, .{ .read_timeout_ms = 3_000, .write_timeout_ms = 3_000 }));
+            if (!peer.setNonBlocking()) return;
+            while (true) {
+                const rc = c.SSL_accept(ssl);
+                tctx.flushNetBio(null, true, null) catch return;
+                if (rc == 1) break;
+                const ssl_err = c.SSL_get_error(ssl, rc);
+                if (ssl_err == c.SSL_ERROR_WANT_WRITE) continue;
+                if (ssl_err == c.SSL_ERROR_WANT_READ) {
+                    const pulled = tctx.pullAvailableCiphertext() catch return;
+                    if (pulled) continue;
+                    if (tctx.peer_eof or tctx.rx_err) return;
+                    peer.waitReady(ctx.io, true, false, tctx.budgetView().effectiveReadDeadline(), null) catch return;
+                    _ = tctx.pullAvailableCiphertext() catch return;
+                    continue;
+                }
+                return;
+            }
+            var req_buf: [512]u8 = undefined;
+            const n = TlsTransportCtx.read(&tctx, &req_buf) catch 0;
+            if (n > 0) {
+                const resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nclose-delimited-ok";
+                TlsTransportCtx.writeAll(&tctx, resp) catch {};
+            }
+            if (ctx.send_close_notify) {
+                tctx.shutdownBestEffort();
+            }
+        }
+    };
+
+    var wire: [1024]u8 = undefined;
+    var rbuf: [1024]u8 = undefined;
+
+    // 1. Raw TCP FIN without TLS close_notify must fail with error.TlsReadFailed.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener.close(io);
+        const th = try std.Thread.spawn(.{}, CloseDelimitSrv.run, .{CloseDelimitSrv{
+            .io = io,
+            .listener = &listener,
+            .leaf = &leaf,
+            .send_close_notify = false,
+        }});
+        defer th.join();
+
+        try std.testing.expectError(error.TlsReadFailed, requestTls13(io, listener.bound_addr, .{
+            .verify_peer = false,
+            .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2_000, .total_timeout_ms = 5_000 },
+        }, &wire, &rbuf));
+    }
+
+    // 2. Clean TLS close_notify completes the close-delimited response with status 200.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener.close(io);
+        const th = try std.Thread.spawn(.{}, CloseDelimitSrv.run, .{CloseDelimitSrv{
+            .io = io,
+            .listener = &listener,
+            .leaf = &leaf,
+            .send_close_notify = true,
+        }});
+        defer th.join();
+
+        const resp = try requestTls13(io, listener.bound_addr, .{
+            .verify_peer = false,
+            .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2_000, .total_timeout_ms = 5_000 },
+        }, &wire, &rbuf);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("close-delimited-ok", resp.body);
+    }
+}
+
+test "requestTls13 reads multi-record early 413 response while upload socket is backpressured" {
+    if (builtin.os.tag == .windows or !build_options.enable_tls) return error.SkipZigTest;
+    const io = std.testing.io;
+
+    var ca = try pki.x509.generateCa("client-413-ca", null, 1, 3600);
+    defer ca.deinit();
+    var leaf = try pki.x509.issueLeaf(&ca, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 201, 3600);
+    defer leaf.deinit();
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+    defer listener.close(io);
+
+    const body_len: usize = 20 * 1024;
+    const ServerCtx = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        leaf: *pki.x509.KeyCertPair,
+
+        fn run(ctx: *@This()) void {
+            const ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return;
+            defer c.SSL_CTX_free(ssl_ctx);
+            _ = c.SSL_CTX_set_min_proto_version(ssl_ctx, c.TLS1_3_VERSION);
+            if (c.SSL_CTX_use_certificate(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.cert))) != 1) return;
+            if (c.SSL_CTX_use_PrivateKey(ssl_ctx, @ptrCast(@alignCast(ctx.leaf.pkey))) != 1) return;
+
+            var conn = ctx.listener.accept(ctx.io) catch return;
+            defer conn.close(ctx.io);
+
+            const ssl = c.SSL_new(ssl_ctx) orelse return;
+            defer c.SSL_free(ssl);
+            var int_bio: ?*c.BIO = null;
+            var net_bio_opt: ?*c.BIO = null;
+            if (c.BIO_new_bio_pair(&int_bio, 32 * 1024, &net_bio_opt, 32 * 1024) != 1) return;
+            const net_bio = net_bio_opt orelse return;
+            defer _ = c.BIO_free(net_bio);
+            c.SSL_set_bio(ssl, int_bio, int_bio);
+
+            _ = conn.setNonBlocking();
+            var raw_buf: [16 * 1024]u8 = undefined;
+            const dl = computeDeadlineFromTimeoutMs(ctx.io, 5_000);
+            while (true) {
+                const rc = c.SSL_accept(ssl);
+                while (c.BIO_ctrl_pending(net_bio) > 0) {
+                    const out_n = c.BIO_read(net_bio, &raw_buf, raw_buf.len);
+                    if (out_n <= 0) break;
+                    var off: usize = 0;
+                    const total: usize = @intCast(out_n);
+                    while (off < total) {
+                        switch (conn.sendNonBlocking(raw_buf[off..total])) {
+                            .bytes => |sent| off += sent,
+                            .would_block => conn.waitReady(ctx.io, false, true, dl, null) catch return,
+                            .err => return,
+                        }
+                    }
+                }
+                if (rc == 1) break;
+                const err = c.SSL_get_error(ssl, rc);
+                if (err == c.SSL_ERROR_WANT_WRITE) continue;
+                if (err == c.SSL_ERROR_WANT_READ) {
+                    const space = c.BIO_ctrl_get_write_guarantee(net_bio);
+                    if (space == 0) return;
+                    switch (conn.recvNonBlocking(raw_buf[0..@min(raw_buf.len, space)])) {
+                        .bytes => |n| {
+                            if (n > 0) _ = c.BIO_write(net_bio, &raw_buf, @intCast(n));
+                        },
+                        .would_block => conn.waitReady(ctx.io, true, false, dl, null) catch return,
+                        .eof, .err => return,
+                    }
+                    continue;
+                }
+                return;
+            }
+
+            // Do not drain the client's 4 MiB upload body; let the client's send buffer fill,
+            // then send a multi-record (>16 KiB) 413 response so follow-up reads must run while
+            // upload ciphertext remains queued on the client side.
+            ctx.io.sleep(std.Io.Duration.fromMilliseconds(80), .awake) catch {};
+
+            var resp_head: [128]u8 = undefined;
+            const head = std.fmt.bufPrint(
+                &resp_head,
+                "HTTP/1.1 413 Payload Too Large\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                .{body_len},
+            ) catch return;
+            var payload: [body_len]u8 = @splat('R');
+
+            const parts = [_][]const u8{ head, &payload };
+            for (parts) |part| {
+                var off: usize = 0;
+                while (off < part.len) {
+                    const wn = c.SSL_write(ssl, part.ptr + off, @intCast(@min(part.len - off, 8192)));
+                    while (c.BIO_ctrl_pending(net_bio) > 0) {
+                        const out_n = c.BIO_read(net_bio, &raw_buf, raw_buf.len);
+                        if (out_n <= 0) break;
+                        var boff: usize = 0;
+                        const total: usize = @intCast(out_n);
+                        while (boff < total) {
+                            switch (conn.sendNonBlocking(raw_buf[boff..total])) {
+                                .bytes => |sent| boff += sent,
+                                .would_block => conn.waitReady(ctx.io, false, true, dl, null) catch return,
+                                .err => return,
+                            }
+                        }
+                    }
+                    if (wn > 0) {
+                        off += @intCast(wn);
+                    } else {
+                        const err = c.SSL_get_error(ssl, wn);
+                        if (err == c.SSL_ERROR_WANT_WRITE) continue;
+                        return;
+                    }
+                }
+            }
+            _ = c.SSL_shutdown(ssl);
+            while (c.BIO_ctrl_pending(net_bio) > 0) {
+                const out_n = c.BIO_read(net_bio, &raw_buf, raw_buf.len);
+                if (out_n <= 0) break;
+                var boff: usize = 0;
+                const total: usize = @intCast(out_n);
+                while (boff < total) {
+                    switch (conn.sendNonBlocking(raw_buf[boff..total])) {
+                        .bytes => |sent| boff += sent,
+                        .would_block => break,
+                        .err => return,
+                    }
+                }
+            }
+        }
+    };
+
+    var sctx = ServerCtx{ .io = io, .listener = &listener, .leaf = &leaf };
+    var th = try std.Thread.spawn(.{}, ServerCtx.run, .{&sctx});
+    defer th.join();
+
+    const upload_buf = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer std.testing.allocator.free(upload_buf);
+    @memset(upload_buf, 'U');
+    var fixed_reader = std.Io.Reader.fixed(upload_buf);
+
+    var resp_buf: [body_len + 4096]u8 = undefined;
+    var wire_scratch: [4096]u8 = undefined;
+    const resp = try requestTls13(
+        io,
+        listener.bound_addr,
+        .{
+            .verify_peer = false,
+            .request = .{
+                .method = .POST,
+                .host = "localhost",
+                .path = "/upload",
+                .upload = .{
+                    .reader = &fixed_reader,
+                    .length = upload_buf.len,
+                },
+                .enforce_ssrf = false,
+                .read_timeout_ms = 2_000,
+                .write_timeout_ms = 2_000,
+                .total_timeout_ms = 5_000,
+                .max_body_bytes = body_len,
+            },
+        },
+        &wire_scratch,
+        &resp_buf,
+    );
+    try std.testing.expectEqual(@as(u16, 413), resp.status);
+    try std.testing.expectEqual(body_len, resp.body.len);
+    try std.testing.expect(std.mem.allEqual(u8, resp.body, 'R'));
+}

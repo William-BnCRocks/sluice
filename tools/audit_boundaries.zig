@@ -54,7 +54,6 @@ const rules = [_]Rule{
         .ident = "SSL_set_fd",
         .allowlist = &.{
             // Burn-down ratchet: per-file counts may shrink but never grow.
-            .{ .path = "packages/client/root.zig", .max_count = 1 },
             .{ .path = "packages/client/streaming_socket_test.zig", .max_count = 1 },
             .{ .path = "packages/http-server/serve.zig", .max_count = 1 },
             .{ .path = "cmd/sluice-audit/main.zig", .max_count = 3 },
