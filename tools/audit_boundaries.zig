@@ -55,7 +55,6 @@ const rules = [_]Rule{
         .allowlist = &.{
             // Burn-down ratchet: per-file counts may shrink but never grow.
             .{ .path = "packages/client/streaming_socket_test.zig", .max_count = 1 },
-            .{ .path = "packages/http-server/serve.zig", .max_count = 1 },
             .{ .path = "cmd/sluice-audit/main.zig", .max_count = 3 },
             .{ .path = "cmd/sluice-client/main.zig", .max_count = 1 },
             .{ .path = "cmd/sluice-load/main.zig", .max_count = 2 },
