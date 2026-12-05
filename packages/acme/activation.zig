@@ -1,0 +1,574 @@
+//! acme/activation: Fail-closed certificate, private key, chain, and SAN identity
+//! validation before atomic publication into `acme.storage`.
+//!
+//! If any check fails (malformed PEM/DER, expired/not-yet-valid, private key
+//! mismatch, missing requested dNSName SAN, CN-only certificate, CA-flagged leaf,
+//! broken chain signature, or untrusted issuer), publication is refused and the
+//! last known good active generation in `storage` stays untouched.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const certificate_policy = @import("certificate_policy");
+const account_key = @import("account_key.zig");
+const storage = @import("storage.zig");
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const b64std = std.base64.standard;
+const Path = certificate_policy.Path;
+const Certificate = std.crypto.Certificate;
+
+pub const chain_certs_max: usize = 8;
+pub const cert_der_bytes_max: usize = 8 * 1024;
+
+const pem_begin = "-----BEGIN CERTIFICATE-----";
+const pem_end = "-----END CERTIFICATE-----";
+
+pub const ValidateOptions = struct {
+    /// Optional PEM bundle of trusted CA certificates. When provided, the top of
+    /// the presented certificate chain must verify against one of these anchors
+    /// at `now_epoch`.
+    trust_anchors_pem: ?[]const u8 = null,
+};
+
+pub const ValidatedCert = struct {
+    not_before_epoch: i64,
+    not_after_epoch: i64,
+    chain_len: u8,
+    leaf_sha256: [32]u8,
+};
+
+pub const Error = error{
+    InvalidCertificate,
+    InvalidPrivateKey,
+    KeyMismatch,
+    IdentityMismatch,
+    CertificateExpired,
+    CertificateNotYetValid,
+    ChainVerificationFailed,
+    UntrustedIssuer,
+    MissingIdentifiers,
+    TooManyCertificates,
+    PayloadTooLarge,
+};
+
+const PemCertIterator = struct {
+    rest: []const u8,
+
+    fn nextDer(self: *PemCertIterator, dst: *[cert_der_bytes_max]u8) Error!?[]const u8 {
+        const trimmed = std.mem.trimStart(u8, self.rest, " \t\r\n");
+        if (trimmed.len == 0) {
+            self.rest = trimmed;
+            return null;
+        }
+        if (!std.mem.startsWith(u8, trimmed, pem_begin)) return error.InvalidCertificate;
+
+        const after_begin = trimmed[pem_begin.len..];
+        if (after_begin.len == 0 or (after_begin[0] != '\n' and after_begin[0] != '\r')) {
+            return error.InvalidCertificate;
+        }
+        const end_idx = std.mem.indexOf(u8, after_begin, pem_end) orelse return error.InvalidCertificate;
+        const body = after_begin[0..end_idx];
+        const after_end = after_begin[end_idx + pem_end.len ..];
+        if (after_end.len > 0 and after_end[0] != '\n' and after_end[0] != '\r' and after_end[0] != ' ' and after_end[0] != '\t') {
+            return error.InvalidCertificate;
+        }
+
+        const der_len = try decodeBase64Strict(body, dst);
+        if (der_len == 0) return error.InvalidCertificate;
+        self.rest = after_end;
+        return dst[0..der_len];
+    }
+};
+
+fn decodeBase64Strict(body: []const u8, dst: []u8) Error!usize {
+    var clean: [cert_der_bytes_max * 2]u8 = undefined;
+    var clean_len: usize = 0;
+    for (body) |ch| {
+        if (ch == '\r' or ch == '\n' or ch == ' ' or ch == '\t') continue;
+        if (clean_len >= clean.len) return error.PayloadTooLarge;
+        clean[clean_len] = ch;
+        clean_len += 1;
+    }
+    if (clean_len == 0 or (clean_len % 4) != 0) return error.InvalidCertificate;
+    const decoded_len = b64std.Decoder.calcSizeForSlice(clean[0..clean_len]) catch return error.InvalidCertificate;
+    if (decoded_len > dst.len) return error.PayloadTooLarge;
+    b64std.Decoder.decode(dst[0..decoded_len], clean[0..clean_len]) catch return error.InvalidCertificate;
+    return decoded_len;
+}
+
+fn verifyIdentifierCoverage(leaf: Certificate.Parsed, id: []const u8) Error!void {
+    if (id.len == 0 or id.len >= 256) return error.IdentityMismatch;
+    for (id) |ch| {
+        if (ch == 0 or ch == '\r' or ch == '\n' or ch == ' ' or ch == '\t') return error.IdentityMismatch;
+    }
+    if (std.mem.startsWith(u8, id, "*.")) {
+        const suffix = id[2..];
+        if (suffix.len == 0 or std.mem.indexOfScalar(u8, suffix, '*') != null) return error.IdentityMismatch;
+        var probe_a: [260]u8 = undefined;
+        var probe_b: [260]u8 = undefined;
+        const host_a = std.fmt.bufPrint(&probe_a, "a.{s}", .{suffix}) catch return error.IdentityMismatch;
+        const host_b = std.fmt.bufPrint(&probe_b, "b.{s}", .{suffix}) catch return error.IdentityMismatch;
+        leaf.verifyHostName(host_a) catch return error.IdentityMismatch;
+        leaf.verifyHostName(host_b) catch return error.IdentityMismatch;
+        return;
+    }
+    leaf.verifyHostName(id) catch return error.IdentityMismatch;
+}
+
+/// Validates a candidate certificate chain PEM, matching P-256 private key PEM,
+/// requested DNS identifiers, validity window at `now_epoch`, intermediate chain
+/// signatures, and optional trust anchor bundle before activation.
+pub fn validateCertPair(
+    cert_chain_pem: []const u8,
+    key_pem: []const u8,
+    expected_identifiers: []const []const u8,
+    now_epoch: i64,
+    opts: ValidateOptions,
+) Error!ValidatedCert {
+    if (expected_identifiers.len == 0) return error.MissingIdentifiers;
+    if (cert_chain_pem.len == 0) return error.InvalidCertificate;
+    if (cert_chain_pem.len > storage.pem_bytes_max) return error.PayloadTooLarge;
+    if (key_pem.len == 0 or key_pem.len > storage.pem_bytes_max) return error.InvalidPrivateKey;
+
+    var key = account_key.parsePem(key_pem) catch return error.InvalidPrivateKey;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+    const expected_pub = key.kp.public_key.toUncompressedSec1();
+
+    var der_slots: [2][cert_der_bytes_max]u8 = undefined;
+    var active_slot: usize = 0;
+
+    var iter = PemCertIterator{ .rest = cert_chain_pem };
+    const leaf_der = (try iter.nextDer(&der_slots[active_slot])) orelse return error.InvalidCertificate;
+
+    var path = Path.init(true, true);
+    const leaf = path.peer(leaf_der, 0) catch return error.InvalidCertificate;
+    if (now_epoch < 0 or @as(u64, @intCast(now_epoch)) < leaf.validity.not_before) return error.CertificateNotYetValid;
+    if (@as(u64, @intCast(now_epoch)) > leaf.validity.not_after) return error.CertificateExpired;
+    if (leaf.validity.not_before > std.math.maxInt(i64) or leaf.validity.not_after > std.math.maxInt(i64)) {
+        return error.InvalidCertificate;
+    }
+
+    const leaf_pub = leaf.pubKey();
+    if (leaf_pub.len != expected_pub.len or !std.crypto.timing_safe.eql([65]u8, leaf_pub[0..65].*, expected_pub)) {
+        return error.KeyMismatch;
+    }
+
+    for (expected_identifiers) |id| {
+        try verifyIdentifierCoverage(leaf, id);
+    }
+
+    var leaf_sha256: [32]u8 = undefined;
+    Sha256.hash(leaf_der, &leaf_sha256, .{});
+    const leaf_not_before: i64 = @intCast(leaf.validity.not_before);
+    const leaf_not_after: i64 = @intCast(leaf.validity.not_after);
+
+    var prev = leaf;
+    var chain_count: usize = 1;
+    while (try iter.nextDer(&der_slots[1 - active_slot])) |issuer_der| {
+        if (chain_count >= chain_certs_max) return error.TooManyCertificates;
+        const issuer = path.peer(issuer_der, chain_count) catch return error.InvalidCertificate;
+        if (@as(u64, @intCast(now_epoch)) < issuer.validity.not_before) return error.CertificateNotYetValid;
+        if (@as(u64, @intCast(now_epoch)) > issuer.validity.not_after) return error.CertificateExpired;
+        prev.verify(issuer, now_epoch) catch return error.ChainVerificationFailed;
+        prev = issuer;
+        active_slot = 1 - active_slot;
+        chain_count += 1;
+    }
+
+    if (opts.trust_anchors_pem) |anchors_pem| {
+        if (anchors_pem.len == 0) return error.InvalidCertificate;
+        if (anchors_pem.len > storage.pem_bytes_max) return error.PayloadTooLarge;
+        var anchor_iter = PemCertIterator{ .rest = anchors_pem };
+        var anchor_count: usize = 0;
+        var anchored = false;
+        while (try anchor_iter.nextDer(&der_slots[1 - active_slot])) |anchor_der| {
+            if (anchor_count >= chain_certs_max) return error.TooManyCertificates;
+            anchor_count += 1;
+            var anchor_path = path;
+            const anchor = anchor_path.peer(anchor_der, chain_count) catch continue;
+            if (@as(u64, @intCast(now_epoch)) < anchor.validity.not_before or @as(u64, @intCast(now_epoch)) > anchor.validity.not_after) continue;
+            if (prev.verify(anchor, now_epoch)) {
+                anchored = true;
+                break;
+            } else |_| {}
+        }
+        if (anchor_count == 0) return error.InvalidCertificate;
+        if (!anchored) return error.UntrustedIssuer;
+    }
+
+    return .{
+        .not_before_epoch = leaf_not_before,
+        .not_after_epoch = leaf_not_after,
+        .chain_len = @intCast(chain_count),
+        .leaf_sha256 = leaf_sha256,
+    };
+}
+
+/// Validates a candidate certificate chain and private key against `expected_identifiers`
+/// and `now_epoch`, then atomically publishes the pair to `dir` via `storage.saveCertPairAtomic`.
+/// If validation fails, `dir` is not modified and the last known good generation stays active.
+pub fn publishValidatedCertPair(
+    io: std.Io,
+    dir: std.Io.Dir,
+    cert_chain_pem: []const u8,
+    key_pem: []const u8,
+    expected_identifiers: []const []const u8,
+    now_epoch: i64,
+    opts: ValidateOptions,
+) !ValidatedCert {
+    const validated = try validateCertPair(cert_chain_pem, key_pem, expected_identifiers, now_epoch, opts);
+    try storage.saveCertPairAtomic(io, dir, cert_chain_pem, key_pem);
+    return validated;
+}
+
+// ---------------------------------------------------------------------------
+// Local pure-Zig X.509 v3 P-256 test fixtures & rollback verification tests.
+
+const TestEcdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+
+const DerBuf = struct {
+    buf: [4096]u8 = undefined,
+    len: usize = 0,
+
+    fn append(self: *DerBuf, bytes: []const u8) void {
+        assert(self.len + bytes.len <= self.buf.len);
+        @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+        self.len += bytes.len;
+    }
+
+    fn appendByte(self: *DerBuf, b: u8) void {
+        self.append(&.{b});
+    }
+
+    fn appendTlv(self: *DerBuf, tag: u8, value: []const u8) void {
+        self.appendByte(tag);
+        if (value.len < 0x80) {
+            self.appendByte(@intCast(value.len));
+        } else if (value.len <= 0xFF) {
+            self.append(&.{ 0x81, @intCast(value.len) });
+        } else {
+            self.append(&.{ 0x82, @intCast(value.len >> 8), @intCast(value.len & 0xFF) });
+        }
+        self.append(value);
+    }
+
+    fn slice(self: *const DerBuf) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+fn derNameCn(cn: []const u8, out: *DerBuf) void {
+    var oid_cn: DerBuf = .{};
+    oid_cn.appendTlv(0x06, &.{ 0x55, 0x04, 0x03 });
+    oid_cn.appendTlv(0x0C, cn);
+    var atv: DerBuf = .{};
+    atv.appendTlv(0x30, oid_cn.slice());
+    var rdn: DerBuf = .{};
+    rdn.appendTlv(0x31, atv.slice());
+    out.appendTlv(0x30, rdn.slice());
+}
+
+fn derSpkiP256(pub_sec1: [65]u8, out: *DerBuf) void {
+    var alg: DerBuf = .{};
+    alg.appendTlv(0x06, &.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 }); // id-ecPublicKey
+    alg.appendTlv(0x06, &.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 }); // prime256v1
+    var body: DerBuf = .{};
+    body.appendTlv(0x30, alg.slice());
+    var bits: [66]u8 = undefined;
+    bits[0] = 0x00;
+    @memcpy(bits[1..66], &pub_sec1);
+    body.appendTlv(0x03, &bits);
+    out.appendTlv(0x30, body.slice());
+}
+
+fn derSigAlgEcdsaSha256(out: *DerBuf) void {
+    var alg: DerBuf = .{};
+    alg.appendTlv(0x06, &.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 }); // ecdsa-with-SHA256
+    out.appendTlv(0x30, alg.slice());
+}
+
+fn derExt(oid_bytes: []const u8, critical: bool, value_der: []const u8, out: *DerBuf) void {
+    var body: DerBuf = .{};
+    body.appendTlv(0x06, oid_bytes);
+    if (critical) body.appendTlv(0x01, &.{0xFF});
+    body.appendTlv(0x04, value_der);
+    out.appendTlv(0x30, body.slice());
+}
+
+const TestCertSpec = struct {
+    serial: u8,
+    subject_cn: []const u8,
+    issuer_cn: []const u8,
+    not_before_utc: []const u8,
+    not_after_utc: []const u8,
+    is_ca: bool,
+    dns_sans: []const []const u8 = &.{},
+};
+
+fn buildSignedTestCertPem(
+    spec: TestCertSpec,
+    subject_kp: TestEcdsa.KeyPair,
+    issuer_kp: TestEcdsa.KeyPair,
+    out_pem: []u8,
+) ![]const u8 {
+    var tbs_body: DerBuf = .{};
+    var ver: DerBuf = .{};
+    ver.appendTlv(0x02, &.{0x02});
+    tbs_body.appendTlv(0xA0, ver.slice());
+    tbs_body.appendTlv(0x02, &.{spec.serial});
+    derSigAlgEcdsaSha256(&tbs_body);
+    derNameCn(spec.issuer_cn, &tbs_body);
+    var val: DerBuf = .{};
+    val.appendTlv(0x17, spec.not_before_utc);
+    val.appendTlv(0x17, spec.not_after_utc);
+    tbs_body.appendTlv(0x30, val.slice());
+    derNameCn(spec.subject_cn, &tbs_body);
+    derSpkiP256(subject_kp.public_key.toUncompressedSec1(), &tbs_body);
+
+    var exts_seq: DerBuf = .{};
+    var bc: DerBuf = .{};
+    if (spec.is_ca) {
+        var bc_inner: DerBuf = .{};
+        bc_inner.appendTlv(0x01, &.{0xFF});
+        bc.appendTlv(0x30, bc_inner.slice());
+    } else {
+        bc.appendTlv(0x30, &.{});
+    }
+    derExt(&.{ 0x55, 0x1D, 0x13 }, true, bc.slice(), &exts_seq);
+
+    var ku: DerBuf = .{};
+    if (spec.is_ca) {
+        ku.appendTlv(0x03, &.{ 0x01, 0x06 });
+    } else {
+        ku.appendTlv(0x03, &.{ 0x07, 0x80 });
+    }
+    derExt(&.{ 0x55, 0x1D, 0x0F }, true, ku.slice(), &exts_seq);
+
+    if (spec.dns_sans.len > 0) {
+        var san_entries: DerBuf = .{};
+        for (spec.dns_sans) |dns| {
+            san_entries.appendTlv(0x82, dns);
+        }
+        var san_seq: DerBuf = .{};
+        san_seq.appendTlv(0x30, san_entries.slice());
+        derExt(&.{ 0x55, 0x1D, 0x11 }, false, san_seq.slice(), &exts_seq);
+    }
+
+    var exts_wrap: DerBuf = .{};
+    exts_wrap.appendTlv(0x30, exts_seq.slice());
+    tbs_body.appendTlv(0xA3, exts_wrap.slice());
+
+    var tbs_der: DerBuf = .{};
+    tbs_der.appendTlv(0x30, tbs_body.slice());
+
+    const sig = try issuer_kp.sign(tbs_der.slice(), null);
+    var sig_der_buf: [TestEcdsa.Signature.der_encoded_length_max]u8 = undefined;
+    const sig_der = sig.toDer(&sig_der_buf);
+
+    var cert_body: DerBuf = .{};
+    cert_body.append(tbs_der.slice());
+    derSigAlgEcdsaSha256(&cert_body);
+    var sig_bits: [TestEcdsa.Signature.der_encoded_length_max + 1]u8 = undefined;
+    sig_bits[0] = 0x00;
+    @memcpy(sig_bits[1..][0..sig_der.len], sig_der);
+    cert_body.appendTlv(0x03, sig_bits[0 .. sig_der.len + 1]);
+
+    var cert_der: DerBuf = .{};
+    cert_der.appendTlv(0x30, cert_body.slice());
+
+    var b64_buf: [8192]u8 = undefined;
+    const b64 = b64std.Encoder.encode(&b64_buf, cert_der.slice());
+    return std.fmt.bufPrint(out_pem, "{s}\n{s}\n{s}\n", .{ pem_begin, b64, pem_end });
+}
+
+test "publishValidatedCertPair verifies cert, key, SANs, chain, and anchor and preserves last good generation on failure" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const jws = @import("jws.zig");
+    const ca_key = try jws.AccountKey.fromSeed(@splat(0x11));
+    const inter_key = try jws.AccountKey.fromSeed(@splat(0x15));
+    const other_ca_key = try jws.AccountKey.fromSeed(@splat(0x22));
+    const leaf_key_v1 = try jws.AccountKey.fromSeed(@splat(0x33));
+    const leaf_key_v2 = try jws.AccountKey.fromSeed(@splat(0x44));
+
+    const now_valid: i64 = 1_798_761_600; // 2027-01-01T00:00:00Z
+    const now_expired: i64 = 1_861_920_000; // 2029-01-01T00:00:00Z
+    const now_early: i64 = 1_735_689_600; // 2025-01-01T00:00:00Z
+
+    var ca_pem_buf: [4096]u8 = undefined;
+    const ca_pem = try buildSignedTestCertPem(.{
+        .serial = 1,
+        .subject_cn = "Test Root CA",
+        .issuer_cn = "Test Root CA",
+        .not_before_utc = "260101000000Z",
+        .not_after_utc = "280101000000Z",
+        .is_ca = true,
+    }, ca_key.kp, ca_key.kp, &ca_pem_buf);
+
+    var inter_pem_buf: [4096]u8 = undefined;
+    const inter_pem = try buildSignedTestCertPem(.{
+        .serial = 10,
+        .subject_cn = "Test Intermediate CA",
+        .issuer_cn = "Test Root CA",
+        .not_before_utc = "260101000000Z",
+        .not_after_utc = "280101000000Z",
+        .is_ca = true,
+    }, inter_key.kp, ca_key.kp, &inter_pem_buf);
+
+    var leaf_v1_pem_buf: [4096]u8 = undefined;
+    const leaf_v1_pem = try buildSignedTestCertPem(.{
+        .serial = 2,
+        .subject_cn = "api.example.test",
+        .issuer_cn = "Test Intermediate CA",
+        .not_before_utc = "260101000000Z",
+        .not_after_utc = "280101000000Z",
+        .is_ca = false,
+        .dns_sans = &.{ "api.example.test", "*.edge.example.test" },
+    }, leaf_key_v1.kp, inter_key.kp, &leaf_v1_pem_buf);
+
+    var fullchain_v1_buf: [8192]u8 = undefined;
+    const fullchain_v1 = try std.fmt.bufPrint(&fullchain_v1_buf, "{s}{s}", .{ leaf_v1_pem, inter_pem });
+
+    var key_v1_pem_buf: [512]u8 = undefined;
+    const key_v1_pem = try account_key.encodeSec1Pem(&leaf_key_v1, &key_v1_pem_buf);
+    var key_v2_pem_buf: [512]u8 = undefined;
+    const key_v2_pem = try account_key.encodeSec1Pem(&leaf_key_v2, &key_v2_pem_buf);
+
+    // 1. Publish generation 1 (valid 2-cert chain + matching key + matching SANs + trusted anchor).
+    const v1 = try publishValidatedCertPair(
+        io,
+        tmp.dir,
+        fullchain_v1,
+        key_v1_pem,
+        &.{ "api.example.test", "*.edge.example.test" },
+        now_valid,
+        .{ .trust_anchors_pem = ca_pem },
+    );
+    try std.testing.expectEqual(@as(u8, 2), v1.chain_len);
+
+    var loaded_cert: [storage.pem_bytes_max]u8 = undefined;
+    var loaded_key: [storage.pem_bytes_max]u8 = undefined;
+    const active_v1 = try storage.loadCertPair(io, tmp.dir, &loaded_cert, &loaded_key);
+    try std.testing.expectEqualStrings(fullchain_v1, loaded_cert[0..active_v1.cert_len]);
+    try std.testing.expectEqualStrings(key_v1_pem, loaded_key[0..active_v1.key_len]);
+
+    // 2. Mismatched private key fails closed.
+    try std.testing.expectError(
+        error.KeyMismatch,
+        publishValidatedCertPair(io, tmp.dir, fullchain_v1, key_v2_pem, &.{"api.example.test"}, now_valid, .{ .trust_anchors_pem = ca_pem }),
+    );
+
+    // 3. Missing requested SAN fails closed.
+    try std.testing.expectError(
+        error.IdentityMismatch,
+        publishValidatedCertPair(io, tmp.dir, fullchain_v1, key_v1_pem, &.{ "api.example.test", "other.example.test" }, now_valid, .{ .trust_anchors_pem = ca_pem }),
+    );
+
+    // 4. Expired and not-yet-valid checks fail closed.
+    try std.testing.expectError(
+        error.CertificateExpired,
+        publishValidatedCertPair(io, tmp.dir, fullchain_v1, key_v1_pem, &.{"api.example.test"}, now_expired, .{ .trust_anchors_pem = ca_pem }),
+    );
+    try std.testing.expectError(
+        error.CertificateNotYetValid,
+        publishValidatedCertPair(io, tmp.dir, fullchain_v1, key_v1_pem, &.{"api.example.test"}, now_early, .{ .trust_anchors_pem = ca_pem }),
+    );
+
+    // 5. CN-only cert (no SAN) and CA-flagged leaf are rejected fail-closed.
+    var cn_only_pem_buf: [4096]u8 = undefined;
+    const cn_only_pem = try buildSignedTestCertPem(.{
+        .serial = 3,
+        .subject_cn = "api.example.test",
+        .issuer_cn = "Test Root CA",
+        .not_before_utc = "260101000000Z",
+        .not_after_utc = "280101000000Z",
+        .is_ca = false,
+        .dns_sans = &.{},
+    }, leaf_key_v2.kp, ca_key.kp, &cn_only_pem_buf);
+    try std.testing.expectError(
+        error.InvalidCertificate,
+        publishValidatedCertPair(io, tmp.dir, cn_only_pem, key_v2_pem, &.{"api.example.test"}, now_valid, .{ .trust_anchors_pem = ca_pem }),
+    );
+
+    var ca_leaf_pem_buf: [4096]u8 = undefined;
+    const ca_leaf_pem = try buildSignedTestCertPem(.{
+        .serial = 6,
+        .subject_cn = "api.example.test",
+        .issuer_cn = "Test Root CA",
+        .not_before_utc = "260101000000Z",
+        .not_after_utc = "280101000000Z",
+        .is_ca = true,
+        .dns_sans = &.{"api.example.test"},
+    }, leaf_key_v2.kp, ca_key.kp, &ca_leaf_pem_buf);
+    try std.testing.expectError(
+        error.InvalidCertificate,
+        publishValidatedCertPair(io, tmp.dir, ca_leaf_pem, key_v2_pem, &.{"api.example.test"}, now_valid, .{ .trust_anchors_pem = ca_pem }),
+    );
+
+    // 6. Broken intermediate signature (leaf signed by other_ca, paired with valid intermediate).
+    var bad_link_leaf_buf: [4096]u8 = undefined;
+    const bad_link_leaf = try buildSignedTestCertPem(.{
+        .serial = 7,
+        .subject_cn = "api.example.test",
+        .issuer_cn = "Test Intermediate CA",
+        .not_before_utc = "260101000000Z",
+        .not_after_utc = "280101000000Z",
+        .is_ca = false,
+        .dns_sans = &.{"api.example.test"},
+    }, leaf_key_v2.kp, other_ca_key.kp, &bad_link_leaf_buf);
+    var broken_chain_buf: [8192]u8 = undefined;
+    const broken_chain = try std.fmt.bufPrint(&broken_chain_buf, "{s}{s}", .{ bad_link_leaf, inter_pem });
+    try std.testing.expectError(
+        error.ChainVerificationFailed,
+        publishValidatedCertPair(io, tmp.dir, broken_chain, key_v2_pem, &.{"api.example.test"}, now_valid, .{ .trust_anchors_pem = ca_pem }),
+    );
+
+    // 7. Untrusted issuer (signed by another CA) is rejected fail-closed.
+    var untrusted_pem_buf: [4096]u8 = undefined;
+    const untrusted_pem = try buildSignedTestCertPem(.{
+        .serial = 4,
+        .subject_cn = "api.example.test",
+        .issuer_cn = "Other CA",
+        .not_before_utc = "260101000000Z",
+        .not_after_utc = "280101000000Z",
+        .is_ca = false,
+        .dns_sans = &.{"api.example.test"},
+    }, leaf_key_v2.kp, other_ca_key.kp, &untrusted_pem_buf);
+    try std.testing.expectError(
+        error.UntrustedIssuer,
+        publishValidatedCertPair(io, tmp.dir, untrusted_pem, key_v2_pem, &.{"api.example.test"}, now_valid, .{ .trust_anchors_pem = ca_pem }),
+    );
+
+    // Verify last known good generation (v1) is STILL active and byte-identical after all failures.
+    const still_v1 = try storage.loadCertPair(io, tmp.dir, &loaded_cert, &loaded_key);
+    try std.testing.expectEqualStrings(fullchain_v1, loaded_cert[0..still_v1.cert_len]);
+    try std.testing.expectEqualStrings(key_v1_pem, loaded_key[0..still_v1.key_len]);
+
+    // 8. Valid renewal cert (v2) advances active generation cleanly.
+    var leaf_v2_pem_buf: [4096]u8 = undefined;
+    const leaf_v2_pem = try buildSignedTestCertPem(.{
+        .serial = 5,
+        .subject_cn = "api.example.test",
+        .issuer_cn = "Test Root CA",
+        .not_before_utc = "260101000000Z",
+        .not_after_utc = "280101000000Z",
+        .is_ca = false,
+        .dns_sans = &.{"api.example.test"},
+    }, leaf_key_v2.kp, ca_key.kp, &leaf_v2_pem_buf);
+    const v2 = try publishValidatedCertPair(
+        io,
+        tmp.dir,
+        leaf_v2_pem,
+        key_v2_pem,
+        &.{"api.example.test"},
+        now_valid,
+        .{ .trust_anchors_pem = ca_pem },
+    );
+    try std.testing.expect(!std.mem.eql(u8, &v1.leaf_sha256, &v2.leaf_sha256));
+
+    const active_v2 = try storage.loadCertPair(io, tmp.dir, &loaded_cert, &loaded_key);
+    try std.testing.expectEqualStrings(leaf_v2_pem, loaded_cert[0..active_v2.cert_len]);
+    try std.testing.expectEqualStrings(key_v2_pem, loaded_key[0..active_v2.key_len]);
+}

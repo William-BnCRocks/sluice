@@ -223,6 +223,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "core_io", .module = core_io_mod },
             .{ .name = "tls", .module = tls_mod },
+            .{ .name = "certificate_policy", .module = certificate_policy },
         },
     });
 
