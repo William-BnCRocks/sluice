@@ -15,10 +15,11 @@ pub const Versions = struct {
 };
 
 pub fn linkedVersions() Versions {
+    const quic_linked = build_options.enable_quic and build_options.enable_tls;
     return .{
-        .nghttp2 = if (build_options.enable_h2) std.mem.span(c.nghttp2_version(0).*.version_str) else "disabled",
-        .ngtcp2 = if (build_options.enable_quic) std.mem.span(c.ngtcp2_version(0).*.version_str) else "disabled",
-        .nghttp3 = if (build_options.enable_quic) std.mem.span(c.nghttp3_version(0).*.version_str) else "disabled",
+        .nghttp2 = if (build_options.enable_h2 and @hasDecl(c, "nghttp2_version")) std.mem.span(c.nghttp2_version(0).*.version_str) else "disabled",
+        .ngtcp2 = if (quic_linked and @hasDecl(c, "ngtcp2_version")) std.mem.span(c.ngtcp2_version(0).*.version_str) else "disabled",
+        .nghttp3 = if (quic_linked and @hasDecl(c, "nghttp3_version")) std.mem.span(c.nghttp3_version(0).*.version_str) else "disabled",
     };
 }
 
