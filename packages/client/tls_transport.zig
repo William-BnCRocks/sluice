@@ -38,12 +38,14 @@ pub const TlsRequestOptions = struct {
     present_harness_client_cert: bool = false,
     expected_spki_sha256: ?[32]u8 = null,
     /// Optional 1..N SHA-256 SPKI pin set for zero-downtime key rotation.
-    /// When non-empty (or combined with `expected_spki_sha256`), the peer's
-    /// SPKI SHA-256 must match at least one configured pin in constant time
-    /// before any request byte is written.
-    expected_spki_sha256_pins: []const [32]u8 = &.{},
-    /// Disables TLS session tickets, client session caching, and 0-RTT early data
-    /// so every exchange completes a full TLS 1.3 handshake with fresh peer verification.
+    /// When non-null, a non-empty slice requires the peer's SPKI SHA-256 to match
+    /// at least one configured pin (combined with `expected_spki_sha256` if set)
+    /// via branchless constant-time comparison before any request byte is written.
+    /// A non-null empty slice (`&.{}`) fails closed with `error.EmptySpkiPinSet`
+    /// before dialing.
+    expected_spki_sha256_pins: ?[]const [32]u8 = null,
+    /// Disables client session caching, session tickets, and 0-RTT early data on
+    /// the client `SSL_CTX`, and rejects resumed sessions via `SSL_session_reused`.
     disable_session_resumption: bool = false,
     revocations: ?*const tls.RevocationList = null,
 };
@@ -411,6 +413,9 @@ pub fn requestTls13(
     if (tls_opts.server_name.len == 0 or std.mem.indexOfScalar(u8, tls_opts.server_name, 0) != null) {
         return error.SslSetHostFailed;
     }
+    if (tls_opts.expected_spki_sha256_pins) |pins| {
+        if (pins.len == 0) return error.EmptySpkiPinSet;
+    }
     if (tls_opts.request.enforce_ssrf and
         isSsrfBlockedWithPolicy(.{ .v4 = addr.ip_v4 }, tls_opts.request.ssrf_policy))
     {
@@ -467,7 +472,11 @@ pub fn requestTls13(
     try tctx.connectHandshake();
     defer tctx.shutdownBestEffort();
 
-    const has_spki_pins = tls_opts.expected_spki_sha256 != null or tls_opts.expected_spki_sha256_pins.len > 0;
+    if (tls_opts.disable_session_resumption and c.SSL_session_reused(ssl) != 0) {
+        return error.SessionResumptionDisallowed;
+    }
+
+    const has_spki_pins = tls_opts.expected_spki_sha256 != null or tls_opts.expected_spki_sha256_pins != null;
     if (has_spki_pins or tls_opts.revocations != null) {
         const peer_cert = c.SSL_get_peer_certificate(ssl) orelse return error.MissingPeerCertificate;
         defer c.X509_free(peer_cert);
@@ -475,10 +484,12 @@ pub fn requestTls13(
             const actual_spki = try pki.x509.computeSpkiSha256(peer_cert);
             var matched: u8 = 0;
             if (tls_opts.expected_spki_sha256) |pin| {
-                if (std.crypto.timing_safe.eql([32]u8, actual_spki, pin)) matched |= 1;
+                matched |= @intFromBool(std.crypto.timing_safe.eql([32]u8, actual_spki, pin));
             }
-            for (tls_opts.expected_spki_sha256_pins) |pin| {
-                if (std.crypto.timing_safe.eql([32]u8, actual_spki, pin)) matched |= 1;
+            if (tls_opts.expected_spki_sha256_pins) |pins| {
+                for (pins) |pin| {
+                    matched |= @intFromBool(std.crypto.timing_safe.eql([32]u8, actual_spki, pin));
+                }
             }
             if (matched == 0) return error.SpkiPinMismatch;
         }

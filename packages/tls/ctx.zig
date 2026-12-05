@@ -51,8 +51,11 @@ pub const ClientCtxConfig = struct {
     use_default_verify_paths: bool = true,
     /// Explicit opt-in required to construct a non-verifying client context.
     insecure_skip_verify: bool = false,
-    /// Disables TLS session tickets, client session caching, and 0-RTT early data
-    /// so every connection performs a full handshake with fresh peer verification.
+    /// Sets `SSL_OP_NO_TICKET`, `SSL_SESS_CACHE_OFF`, and disables 0-RTT early data
+    /// on the client `SSL_CTX` so the context does not cache or reuse sessions
+    /// automatically. Callers requiring strict full handshakes should also check
+    /// `SSL_session_reused(ssl) == 0` after handshake (TLS 1.3 still offers a PSK
+    /// if a session is explicitly attached with `SSL_set_session`).
     disable_session_resumption: bool = false,
 };
 
