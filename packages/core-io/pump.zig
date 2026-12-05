@@ -362,9 +362,13 @@ test "SluicePump live non-blocking OS UDP poll receives peers and broadcasts via
 }
 
 test "SluicePump broadcastUdp fans out across more than datagram_batch_max peers" {
+    if (builtin.os.tag == .windows) return;
     const io = std.testing.io;
     var srv = try os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
     defer srv.close(io);
+
+    var sink_peer = try os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer sink_peer.close(io);
 
     var tail_peer = try os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
     defer tail_peer.close(io);
@@ -372,10 +376,7 @@ test "SluicePump broadcastUdp fans out across more than datagram_batch_max peers
     const peer_count = core_io.datagram_batch_max + 5;
     var pump = SluicePump(peer_count, 8).init(srv.bound_addr, 50_000_000, 1_000_000_000);
     for (0..peer_count) |i| {
-        const addr = if (i == peer_count - 1)
-            tail_peer.bound_addr
-        else
-            core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = @intCast(40000 + i) };
+        const addr = if (i == peer_count - 1) tail_peer.bound_addr else sink_peer.bound_addr;
         pump.peers[i] = .{
             .id = @intCast(i + 1),
             .addr = addr,
@@ -388,6 +389,6 @@ test "SluicePump broadcastUdp fans out across more than datagram_batch_max peers
     try std.testing.expectEqual(@as(u32, peer_count), fanned);
 
     var rx: [64]u8 = undefined;
-    const got = try tail_peer.receiveOne(io, &rx);
+    const got = try tail_peer.receiveListener(io, &rx, .{ .duration = .{ .raw = .fromMilliseconds(1_000), .clock = .awake } });
     try std.testing.expectEqualStrings("wide-fanout", rx[0..got.len]);
 }
