@@ -1240,12 +1240,24 @@ const H3PeerSlot = struct {
             return true;
         }
         if (self.peer.conn) |conn| {
-            var scids: [4]c.ngtcp2_cid = undefined;
-            const n = c.ngtcp2_conn_get_scid(conn, &scids);
-            const count = @min(n, scids.len);
-            for (scids[0..count]) |entry| {
-                if (dcid.len == entry.datalen and std.mem.eql(u8, dcid, entry.data[0..entry.datalen])) {
-                    return true;
+            const count = c.ngtcp2_conn_get_scid(conn, null);
+            if (count == 0) return false;
+            var stack_scids: [16]c.ngtcp2_cid = undefined;
+            if (count <= stack_scids.len) {
+                const written = c.ngtcp2_conn_get_scid(conn, &stack_scids);
+                for (stack_scids[0..@min(written, stack_scids.len)]) |entry| {
+                    if (dcid.len == entry.datalen and std.mem.eql(u8, dcid, entry.data[0..entry.datalen])) {
+                        return true;
+                    }
+                }
+            } else {
+                const heap_scids = std.heap.c_allocator.alloc(c.ngtcp2_cid, count) catch return false;
+                defer std.heap.c_allocator.free(heap_scids);
+                const written = c.ngtcp2_conn_get_scid(conn, heap_scids.ptr);
+                for (heap_scids[0..@min(written, heap_scids.len)]) |entry| {
+                    if (dcid.len == entry.datalen and std.mem.eql(u8, dcid, entry.data[0..entry.datalen])) {
+                        return true;
+                    }
                 }
             }
         }
@@ -1466,8 +1478,6 @@ pub fn serveH3WithSource(
     var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
 
     while (true) {
-        if (options.max_exchanges > 0 and served >= options.max_exchanges) return;
-
         var active_count: usize = 0;
         for (slots) |*slot| {
             if (slot.active) active_count += 1;
@@ -1485,10 +1495,7 @@ pub fn serveH3WithSource(
                 if (now_ns >= slot.deadline_ns) {
                     const submitted = slot.peer.response_submitted;
                     slot.deinit();
-                    if (submitted) {
-                        served += 1;
-                        if (options.max_exchanges > 0 and served >= options.max_exchanges) return;
-                    }
+                    if (submitted) served += 1;
                     continue;
                 }
 
@@ -1497,10 +1504,7 @@ pub fn serveH3WithSource(
                     if (c.ngtcp2_conn_handle_expiry(slot.peer.conn, now_ns) != 0) {
                         const submitted = slot.peer.response_submitted;
                         slot.deinit();
-                        if (submitted) {
-                            served += 1;
-                            if (options.max_exchanges > 0 and served >= options.max_exchanges) return;
-                        }
+                        if (submitted) served += 1;
                         continue;
                     }
                     if (!try flushSlotOrClose(io, slot, srv_sock, now_ns)) continue;
@@ -1514,6 +1518,11 @@ pub fn serveH3WithSource(
             scan_cursor = (scan_cursor + 1) % slots.len;
             active_count = remaining_active;
         }
+
+        // Stop admitting new peers once max_exchanges is reached, but keep draining
+        // already-active peer slots so concurrent healthy peers are not torn down.
+        const quota_reached = options.max_exchanges > 0 and served >= options.max_exchanges;
+        if (quota_reached and active_count == 0) return;
 
         const timeout: std.Io.Timeout = if (active_count == 0)
             .none
@@ -1570,7 +1579,9 @@ pub fn serveH3WithSource(
             continue;
         }
 
-        // Unmatched packet: admit only valid QUIC v1 Initials when a peer slot is free.
+        // Unmatched packet: admit only valid QUIC v1 Initials while accepting new peers
+        // and a peer slot is free.
+        if (quota_reached) continue;
         const decoded_cids = acceptCheckedQuicV1Initial(rx_buf[0..pkt.len]) orelse continue;
         const free_idx = findFreeSlot(slots, scan_cursor) orelse continue;
         const ts = quicTimestamp(io);
@@ -2401,5 +2412,191 @@ test "serveH3WithSource enforces bounded max_peers and recovers after stalled sl
     });
     try std.testing.expectEqualStrings("200", resp_c.status[0..resp_c.status_len]);
     try std.testing.expectEqualStrings("ok-h3", resp_c.body[0..resp_c.body_len]);
+    try server_task.await(io);
+}
+
+test "serveOneH3WithSource drains a concurrent healthy peer with 8 SCIDs after another exchange finishes" {
+    if (!build_options.enable_c_cores) return;
+    const core_io = @import("core_io");
+    const io = std.testing.io;
+
+    const srv_ctx = try initH3ServerContext();
+    defer deinitH3ServerContext(srv_ctx);
+    const self_signed = try generateSelfSignedP256();
+    defer c.X509_free(self_signed.cert);
+    defer c.EVP_PKEY_free(self_signed.pkey);
+    const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(srv_ctx));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(ssl_ctx, self_signed.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_PrivateKey(ssl_ctx, self_signed.pkey));
+
+    var srv_sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer srv_sock.close(io);
+    const port = srv_sock.bound_addr.port;
+
+    var server_task = try io.concurrent(serveOneH3WithSource, .{
+        io,
+        &srv_sock,
+        H3ContextSource{ .fixed = srv_ctx },
+        H3Handler.health,
+        @as(?*anyopaque, null),
+    });
+    defer server_task.cancel(io) catch {};
+
+    // Peer A starts a QUIC v1 handshake advertising active_connection_id_limit = 8
+    // so the server issues up to 8 SCIDs and exercises matchesDcid past the old 4-CID limit.
+    var cli_a = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer cli_a.close(io);
+    const h3_ctx = try initH3ClientContext(.{ .verify_peer = false, .insecure_skip_verify = true });
+    defer h3_ctx.deinit();
+
+    var peer_a = PeerCtx{ .io = io, .is_server = false };
+    peer_a.ssl = c.SSL_new(@ptrCast(@alignCast(h3_ctx.rawCtx()))) orelse return error.SslInitFailed;
+    defer c.SSL_free(peer_a.ssl);
+    const h3_alpn = "\x02h3";
+    if (c.SSL_set_alpn_protos(peer_a.ssl, h3_alpn.ptr, h3_alpn.len) != 0) return error.SslInitFailed;
+    c.SSL_set_connect_state(peer_a.ssl);
+    peer_a.conn_ref = .{ .get_conn = getConnRef, .user_data = &peer_a };
+    _ = c.SSL_set_app_data(peer_a.ssl, &peer_a.conn_ref);
+
+    var dcid_a = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+    var scid_a = c.ngtcp2_cid{ .datalen = 8, .data = @splat(0) };
+    io.random(dcid_a.data[0..8]);
+    io.random(scid_a.data[0..8]);
+
+    var cli_sa = std.mem.zeroes(c.sockaddr_in);
+    cli_sa.sin_family = c.AF_INET;
+    cli_sa.sin_port = std.mem.nativeToBig(u16, cli_a.bound_addr.port);
+    cli_sa.sin_addr.s_addr = @bitCast(cli_a.bound_addr.ip_v4);
+
+    var srv_sa = std.mem.zeroes(c.sockaddr_in);
+    srv_sa.sin_family = c.AF_INET;
+    srv_sa.sin_port = std.mem.nativeToBig(u16, port);
+    srv_sa.sin_addr.s_addr = @bitCast([4]u8{ 127, 0, 0, 1 });
+
+    var cli_path = c.ngtcp2_path{
+        .local = .{ .addr = @ptrCast(&cli_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .remote = .{ .addr = @ptrCast(&srv_sa), .addrlen = @sizeOf(c.sockaddr_in) },
+        .user_data = null,
+    };
+
+    var cli_cbs = std.mem.zeroes(c.ngtcp2_callbacks);
+    cli_cbs.client_initial = c.ngtcp2_crypto_client_initial_cb;
+    cli_cbs.recv_crypto_data = c.ngtcp2_crypto_recv_crypto_data_cb;
+    cli_cbs.recv_retry = c.ngtcp2_crypto_recv_retry_cb;
+    cli_cbs.encrypt = c.ngtcp2_crypto_encrypt_cb;
+    cli_cbs.decrypt = c.ngtcp2_crypto_decrypt_cb;
+    cli_cbs.hp_mask = c.ngtcp2_crypto_hp_mask_cb;
+    cli_cbs.rand = randCb;
+    cli_cbs.get_new_connection_id = getNewCidCb;
+    cli_cbs.update_key = c.ngtcp2_crypto_update_key_cb;
+    cli_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    cli_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    cli_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
+    cli_cbs.recv_stream_data = quicRecvStreamData;
+    cli_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+
+    var settings = std.mem.zeroes(c.ngtcp2_settings);
+    c.ngtcp2_settings_default(&settings);
+    const start_ts = quicTimestamp(io);
+    settings.initial_ts = start_ts;
+
+    var tparams = std.mem.zeroes(c.ngtcp2_transport_params);
+    c.ngtcp2_transport_params_default(&tparams);
+    tparams.initial_max_data = 1024 * 1024;
+    tparams.initial_max_stream_data_bidi_local = 256 * 1024;
+    tparams.initial_max_stream_data_bidi_remote = 256 * 1024;
+    tparams.initial_max_stream_data_uni = 64 * 1024;
+    tparams.initial_max_streams_bidi = 4;
+    tparams.initial_max_streams_uni = 10;
+    tparams.active_connection_id_limit = 8;
+    tparams.max_idle_timeout = 30 * c.NGTCP2_SECONDS;
+
+    if (c.ngtcp2_conn_client_new(
+        &peer_a.conn,
+        &dcid_a,
+        &scid_a,
+        &cli_path,
+        c.NGTCP2_PROTO_VER_V1,
+        &cli_cbs,
+        &settings,
+        &tparams,
+        null,
+        &peer_a,
+    ) != 0) return error.QuicClientInitFailed;
+    defer c.ngtcp2_conn_del(peer_a.conn);
+    c.ngtcp2_conn_set_tls_native_handle(peer_a.conn, peer_a.ssl);
+
+    var h3_cbs = std.mem.zeroes(c.nghttp3_callbacks);
+    h3_cbs.recv_header = h3CliRecvHeader;
+    h3_cbs.recv_data = h3CliRecvData;
+    h3_cbs.end_stream = h3CliEndStream;
+    var h3_settings = std.mem.zeroes(c.nghttp3_settings);
+    c.nghttp3_settings_default(&h3_settings);
+    if (c.nghttp3_conn_client_new(&peer_a.h3, &h3_cbs, &h3_settings, null, &peer_a) != 0) {
+        return error.H3ClientInitFailed;
+    }
+    defer c.nghttp3_conn_del(peer_a.h3);
+
+    var tx_buf: [1452]u8 = undefined;
+    var rx_buf: [2048]u8 = undefined;
+    var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
+    const srv_addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port };
+
+    // Send Peer A's Initial and wait for the server's first handshake datagram so Peer A is admitted.
+    const init_n = c.ngtcp2_conn_write_pkt(peer_a.conn, null, &pi, &tx_buf, tx_buf.len, start_ts);
+    try std.testing.expect(init_n >= quic_min_initial_datagram_bytes);
+    _ = try cli_a.sendBatch(io, &.{.{ .peer = srv_addr, .data = tx_buf[0..@intCast(init_n)] }});
+
+    const first_reply = try cli_a.receiveListener(io, &rx_buf, .{ .duration = .{ .raw = .fromMilliseconds(1000), .clock = .awake } });
+    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_read_pkt(peer_a.conn, &cli_path, &pi, &rx_buf, first_reply.len, quicTimestamp(io)));
+
+    // While Peer A is mid-handshake, Peer B completes a full HTTP/3 exchange (reaching max_exchanges = 1).
+    const resp_b = try h3GetWithOptions(io, port, "/healthz", .{
+        .verify_peer = false,
+        .insecure_skip_verify = true,
+        .timeout_ms = 2000,
+    });
+    try std.testing.expectEqualStrings("200", resp_b.status[0..resp_b.status_len]);
+    try std.testing.expectEqualStrings("ok-h3", resp_b.body[0..resp_b.body_len]);
+
+    // Peer A must still complete its handshake and HTTP/3 request on its existing slot.
+    var req_submitted = false;
+    const deadline_ns = quicTimestamp(io) + 2000 * std.time.ns_per_ms;
+    while (!peer_a.resp_done) {
+        const now_ns = quicTimestamp(io);
+        try std.testing.expect(now_ns < deadline_ns);
+
+        if (!peer_a.h3_bound and c.ngtcp2_conn_get_handshake_completed(peer_a.conn) != 0) {
+            try bindH3ControlStreams(&peer_a);
+        }
+        if (peer_a.h3_bound and !req_submitted) {
+            var sid: i64 = -1;
+            try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_bidi_stream(peer_a.conn, &sid, null));
+            const nvs = [_]c.nghttp3_nv{
+                makeH3Nv(":method", "GET"),
+                makeH3Nv(":scheme", "https"),
+                makeH3Nv(":authority", "localhost"),
+                makeH3Nv(":path", "/healthz"),
+            };
+            try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_submit_request(peer_a.h3, sid, &nvs, nvs.len, null, null));
+            req_submitted = true;
+        }
+        try flushPeerToUdp(io, &peer_a, &cli_a, srv_addr, now_ns);
+        if (peer_a.resp_done) break;
+
+        const pkt = cli_a.receiveListener(io, &rx_buf, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => continue,
+            else => return err,
+        };
+        const rrc = c.ngtcp2_conn_read_pkt(peer_a.conn, &cli_path, &pi, &rx_buf, pkt.len, quicTimestamp(io));
+        try std.testing.expectEqual(@as(c_int, 0), rrc);
+    }
+
+    try std.testing.expectEqualStrings("200", peer_a.resp_status[0..peer_a.resp_status_len]);
+    try std.testing.expectEqualStrings("ok-h3", peer_a.resp_body[0..peer_a.resp_body_len]);
+    var close_reason: c.ngtcp2_ccerr = undefined;
+    c.ngtcp2_ccerr_default(&close_reason);
+    const close_len = c.ngtcp2_conn_write_connection_close(peer_a.conn, null, null, &tx_buf, tx_buf.len, &close_reason, quicTimestamp(io));
+    if (close_len > 0) _ = cli_a.sendBatch(io, &.{.{ .peer = srv_addr, .data = tx_buf[0..@intCast(close_len)] }}) catch {};
     try server_task.await(io);
 }
