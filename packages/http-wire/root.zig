@@ -474,10 +474,9 @@ pub const ResponseParseError = error{
 
 /// Zero-allocation sans-IO HTTP/1.1 response head parser with smuggling defense.
 pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse {
-    if (raw.len > header_bytes_max) return error.HeadersTooLarge;
-
-    const head_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse {
-        if (raw.len == header_bytes_max) return error.HeadersTooLarge;
+    const search_slice = raw[0..@min(raw.len, header_bytes_max)];
+    const head_end = std.mem.indexOf(u8, search_slice, "\r\n\r\n") orelse {
+        if (raw.len >= header_bytes_max) return error.HeadersTooLarge;
         return error.Incomplete;
     };
 
@@ -573,10 +572,9 @@ pub fn parseHttp1HeadSpans(raw: []const u8) ParseError!ParsedRequestSpans {
 /// Strict HTTP/1.1 head parser: rejects CL+TE smuggling, duplicate CL, obs-fold, and oversized heads.
 /// Note: returned `path` and `headers` borrow from `raw`. Use `parseHttp1HeadSpans` if `raw` may reallocate.
 pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
-    if (raw.len > header_bytes_max) return error.HeadersTooLarge;
-
-    const head_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse {
-        if (raw.len == header_bytes_max) return error.HeadersTooLarge;
+    const search_slice = raw[0..@min(raw.len, header_bytes_max)];
+    const head_end = std.mem.indexOf(u8, search_slice, "\r\n\r\n") orelse {
+        if (raw.len >= header_bytes_max) return error.HeadersTooLarge;
         return error.Incomplete;
     };
 
@@ -868,4 +866,27 @@ test "parseHttp1Head rejects hostless HTTP/1.1 origin-form while allowing HTTP/1
     try std.testing.expect(hostsMatch("::1", "0:0:0:0:0:0:0:1"));
     try std.testing.expect(hostsMatch("2001:DB8::1", "2001:0db8:0:0:0:0:0:1"));
     try std.testing.expect(!hostsMatch("::1", "::2"));
+}
+
+test "parseHttp1Head and parseHttp1ResponseHead allow body bytes past header_bytes_max" {
+    var req_buf: [header_bytes_max + 256]u8 = undefined;
+    const req_head = "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 16600\r\n\r\n";
+    @memcpy(req_buf[0..req_head.len], req_head);
+    @memset(req_buf[req_head.len..], 'b');
+    const parsed_req = try parseHttp1Head(&req_buf);
+    try std.testing.expectEqual(Method.POST, parsed_req.method);
+    try std.testing.expectEqual(@as(usize, req_head.len), parsed_req.body_offset);
+
+    var resp_buf: [header_bytes_max + 256]u8 = undefined;
+    const resp_head = "HTTP/1.1 200 OK\r\nContent-Length: 16600\r\n\r\n";
+    @memcpy(resp_buf[0..resp_head.len], resp_head);
+    @memset(resp_buf[resp_head.len..], 'r');
+    const parsed_resp = try parseHttp1ResponseHead(&resp_buf);
+    try std.testing.expectEqual(@as(u16, 200), parsed_resp.status);
+    try std.testing.expectEqual(@as(usize, resp_head.len), parsed_resp.body_offset);
+
+    // Header block without terminator at or beyond header_bytes_max still fails with HeadersTooLarge.
+    var huge_head: [header_bytes_max + 16]u8 = @splat('X');
+    try std.testing.expectError(error.HeadersTooLarge, parseHttp1Head(&huge_head));
+    try std.testing.expectError(error.HeadersTooLarge, parseHttp1ResponseHead(&huge_head));
 }
