@@ -493,49 +493,63 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &(server_imports ++ .{otlp_test_import}),
     });
-    const modules = [_]*std.Build.Module{
-        b.createModule(.{
-            .root_source_file = b.path("cmd/sluice-server/origin_queue.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "core_io", .module = core_io_mod },
-                .{ .name = "http_wire", .module = http_wire_mod },
-                .{ .name = "http_server", .module = http_server_mod },
-                .{ .name = "telemetry", .module = telemetry_mod },
-            },
-        }),
-        core_io_mod,
-        tls_mod,
-        pki_mod,
-        http_wire_mod,
-        b.createModule(.{
-            .root_source_file = b.path("packages/telemetry/root.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{ otlp_test_import, telemetry_tls_import },
-        }),
-        http_middleware_mod,
-        acme_mod,
-        client_mod,
-        realtime_mod,
-        webrtc_mod,
-        cluster_mod,
-        http_server_mod,
-        sluice_mod,
-        server_test_mod,
-        client_cli_mod,
-        load_cli_mod,
-        ip_identity,
+    const NamedTest = struct {
+        step_name: []const u8,
+        desc: []const u8,
+        mod: *std.Build.Module,
     };
-    for (modules) |mod| {
-        const unit_tests = b.addTest(.{ .root_module = mod });
+    const named_tests = [_]NamedTest{
+        .{
+            .step_name = "test-origin-queue",
+            .desc = "Run reverse-proxy origin queue unit tests",
+            .mod = b.createModule(.{
+                .root_source_file = b.path("cmd/sluice-server/origin_queue.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "core_io", .module = core_io_mod },
+                    .{ .name = "http_wire", .module = http_wire_mod },
+                    .{ .name = "http_server", .module = http_server_mod },
+                    .{ .name = "telemetry", .module = telemetry_mod },
+                },
+            }),
+        },
+        .{ .step_name = "test-core-io", .desc = "Run core-io unit and simulation tests", .mod = core_io_mod },
+        .{ .step_name = "test-tls", .desc = "Run tls package unit tests", .mod = tls_mod },
+        .{ .step_name = "test-pki", .desc = "Run pki package unit tests", .mod = pki_mod },
+        .{ .step_name = "test-http-wire", .desc = "Run http-wire parser and framing tests", .mod = http_wire_mod },
+        .{
+            .step_name = "test-telemetry",
+            .desc = "Run telemetry and OTLP unit tests",
+            .mod = b.createModule(.{
+                .root_source_file = b.path("packages/telemetry/root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{ otlp_test_import, telemetry_tls_import },
+            }),
+        },
+        .{ .step_name = "test-http-middleware", .desc = "Run http-middleware unit tests", .mod = http_middleware_mod },
+        .{ .step_name = "test-acme", .desc = "Run acme package unit tests", .mod = acme_mod },
+        .{ .step_name = "test-client", .desc = "Run client package unit tests", .mod = client_mod },
+        .{ .step_name = "test-realtime", .desc = "Run realtime package unit tests", .mod = realtime_mod },
+        .{ .step_name = "test-webrtc", .desc = "Run webrtc package unit tests", .mod = webrtc_mod },
+        .{ .step_name = "test-cluster", .desc = "Run cluster package unit tests", .mod = cluster_mod },
+        .{ .step_name = "test-http-server", .desc = "Run http-server unit and pump tests", .mod = http_server_mod },
+        .{ .step_name = "test-sluice", .desc = "Run sluice umbrella package tests", .mod = sluice_mod },
+        .{ .step_name = "test-server", .desc = "Run sluice-server binary unit tests", .mod = server_test_mod },
+        .{ .step_name = "test-client-cli", .desc = "Run sluice-client CLI unit tests", .mod = client_cli_mod },
+        .{ .step_name = "test-load-cli", .desc = "Run sluice-load CLI unit tests", .mod = load_cli_mod },
+        .{ .step_name = "test-ip-identity", .desc = "Run IP identity unit tests", .mod = ip_identity },
+        .{ .step_name = "test-certificate-policy", .desc = "Run certificate policy and system roots unit tests", .mod = certificate_policy },
+        .{ .step_name = "test-derive-tls", .desc = "Run build-time TLS client derivation unit tests", .mod = derive_module },
+    };
+    for (named_tests) |entry| {
+        const unit_tests = b.addTest(.{ .root_module = entry.mod });
         const run_tests = b.addRunArtifact(unit_tests);
+        const fast_step = b.step(entry.step_name, entry.desc);
+        fast_step.dependOn(&run_tests.step);
         test_step.dependOn(&run_tests.step);
     }
-    // Certificate policy for the core HTTPS client and its build-time derive tool.
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = certificate_policy })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = derive_module })).step);
 
     const audit_step = b.step("audit", "Check formatting, boundary invariants, package tests, and cross-compile Windows core-io and client tests");
     const fmt_check = b.addFmt(.{
@@ -548,7 +562,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = boundary_audit_mod })).step);
+    const run_boundary_audit_tests = b.addRunArtifact(b.addTest(.{ .root_module = boundary_audit_mod }));
+    const test_audit_boundaries_step = b.step("test-audit-boundaries", "Run boundary audit and repo-map unit tests");
+    test_audit_boundaries_step.dependOn(&run_boundary_audit_tests.step);
+    test_step.dependOn(&run_boundary_audit_tests.step);
     const boundary_audit_exe = b.addExecutable(.{
         .name = "audit-boundaries",
         .root_module = b.createModule(.{
@@ -561,6 +578,11 @@ pub fn build(b: *std.Build) void {
     run_boundary_audit.setCwd(b.path("."));
     const audit_boundaries_step = b.step("audit-boundaries", "Check TLS and socket boundary invariants across packages/ and cmd/");
     audit_boundaries_step.dependOn(&run_boundary_audit.step);
+    const run_audit_map = b.addRunArtifact(boundary_audit_exe);
+    run_audit_map.addArg("--map");
+    run_audit_map.setCwd(b.path("."));
+    const audit_map_step = b.step("audit-map", "Print live non-test/test line counts and per-package test targets across packages/ and cmd/");
+    audit_map_step.dependOn(&run_audit_map.step);
     audit_step.dependOn(audit_boundaries_step);
     audit_step.dependOn(test_step);
     const windows = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows });
