@@ -1,15 +1,16 @@
 //! End-to-end verification for `-Daws-lc-no-getenv=true`:
-//! 1. Audits the compiled ELF64 binary's symbol tables (`.symtab` / `.dynsym`)
-//!    for zero `getenv` / `secure_getenv` references (and verifies static linking
-//!    when targeting musl).
-//! 2. Spawns a child process with `SSL_CERT_FILE` and `SSL_CERT_DIR` pointing at
-//!    an untrusted test CA (`ca_a`) and `OPENSSL_ia32cap=0`, proving:
+//! 1. Audits the compiled ELF64 binary and every ELF object member of the
+//!    bundled AWS-LC archives (`libcrypto.a`, `libssl.a`) for zero `getenv` /
+//!    `secure_getenv` references (and verifies static linking on musl).
+//! 2. Spawns independent child processes — one with `SSL_CERT_FILE` pointing at
+//!    an untrusted test CA (`ca_a`) and another with `SSL_CERT_DIR` containing
+//!    `<subject-hash>.0` for `ca_a` (both with `OPENSSL_ia32cap=0`) — proving:
 //!    - An explicit-bundle-only TLS client (`ca_b`) rejects a server signed by `ca_a`.
 //!    - A default-verify-paths TLS client rejects a server signed by `ca_a`.
 //!    - An explicit-bundle-only mTLS server (`ca_b`) rejects a client signed by `ca_a`.
 //!    - Positive controls with explicit `ca_a` succeed for both client and mTLS server.
 //!
-//! Usage: aws-lc-no-getenv-test <binary-path>
+//! Usage: aws-lc-no-getenv-test <binary-path> [<archive-path> ...]
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -39,6 +40,7 @@ const PemBuf = struct {
 
 const ServerThreadArgs = struct {
     io: std.Io,
+    app: *App,
     listener: *core_io.os_driver.TcpListener,
     cert_path: []const u8,
     key_path: []const u8,
@@ -47,12 +49,12 @@ const ServerThreadArgs = struct {
 };
 
 fn runTlsServerThread(args: ServerThreadArgs) void {
-    var app: App = .{};
-    _ = http_server.serve.serveTlsListener(args.io, App, &app, null, args.listener, .{
+    _ = http_server.serve.serveTlsListener(args.io, App, args.app, null, args.listener, .{
         .serve = .{
             .max_requests = args.max_requests,
             .read_timeout_ms = 2000,
             .write_timeout_ms = 2000,
+            .drain_grace_ms = 250,
         },
         .cacert_pem_path = args.client_ca_path,
         .cert_pem_path = args.cert_path,
@@ -78,25 +80,26 @@ fn exportKey(pkey: anytype) !PemBuf {
     return out;
 }
 
-fn auditElfNoGetenv(io: std.Io, gpa: std.mem.Allocator, bin_path: []const u8) !void {
-    const file = try std.Io.Dir.cwd().openFile(io, bin_path, .{});
+fn readWholeFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     const stat = try file.stat(io);
-    if (stat.size < @sizeOf(std.elf.Elf64_Ehdr) or stat.size > 128 * 1024 * 1024) {
-        return error.UnexpectedBinarySize;
-    }
+    if (stat.size == 0 or stat.size > 256 * 1024 * 1024) return error.UnexpectedBinarySize;
     const bytes = try gpa.alloc(u8, @intCast(stat.size));
-    defer gpa.free(bytes);
+    errdefer gpa.free(bytes);
     const n = try file.readPositionalAll(io, bytes, 0);
     if (n != bytes.len) return error.ShortRead;
+    return bytes;
+}
 
+fn auditElfBytesNoGetenv(bytes: []const u8, label: []const u8, check_static_musl: bool, require_symtab: bool) !void {
     if (bytes.len < @sizeOf(std.elf.Elf64_Ehdr) or !std.mem.eql(u8, bytes[0..4], "\x7fELF")) {
         return error.NotElfBinary;
     }
     const ehdr = std.mem.bytesToValue(std.elf.Elf64_Ehdr, bytes[0..@sizeOf(std.elf.Elf64_Ehdr)]);
 
-    // On musl static builds, verify there is no dynamic interpreter (PT_INTERP).
-    if (builtin.abi.isMusl()) {
+    // On musl static builds, verify executables have no dynamic interpreter (PT_INTERP).
+    if (check_static_musl and builtin.abi.isMusl()) {
         const ph_off: usize = @intCast(ehdr.e_phoff);
         const ph_ent: usize = @intCast(ehdr.e_phentsize);
         const ph_num: usize = @intCast(ehdr.e_phnum);
@@ -145,12 +148,50 @@ fn auditElfNoGetenv(io: std.Io, gpa: std.mem.Allocator, bin_path: []const u8) !v
                 std.mem.eql(u8, name, "secure_getenv") or
                 std.mem.eql(u8, name, "__secure_getenv"))
             {
-                std.debug.print("FORBIDDEN SYMBOL FOUND IN {s}: {s}\n", .{ bin_path, name });
+                std.debug.print("FORBIDDEN SYMBOL FOUND IN {s}: {s}\n", .{ label, name });
                 return error.ForbiddenGetenvSymbolFound;
             }
         }
     }
-    if (!saw_symtab) return error.NoSymbolTableFound;
+    if (require_symtab and !saw_symtab) return error.NoSymbolTableFound;
+}
+
+fn auditElfNoGetenv(io: std.Io, gpa: std.mem.Allocator, bin_path: []const u8) !void {
+    const bytes = try readWholeFile(io, gpa, bin_path);
+    defer gpa.free(bytes);
+    try auditElfBytesNoGetenv(bytes, bin_path, true, true);
+}
+
+fn auditArchiveNoGetenv(io: std.Io, gpa: std.mem.Allocator, archive_path: []const u8) !void {
+    const bytes = try readWholeFile(io, gpa, archive_path);
+    defer gpa.free(bytes);
+    const ar_magic = "!<arch>\n";
+    if (bytes.len < ar_magic.len or !std.mem.eql(u8, bytes[0..ar_magic.len], ar_magic)) {
+        return error.NotUnixArchive;
+    }
+
+    var pos: usize = ar_magic.len;
+    var elf_members: usize = 0;
+    while (pos + 60 <= bytes.len) {
+        const hdr = bytes[pos .. pos + 60];
+        if (hdr[58] != '`' or hdr[59] != '\n') return error.MalformedArchiveHeader;
+        const size_str = std.mem.trim(u8, hdr[48..58], " ");
+        const member_size = std.fmt.parseInt(usize, size_str, 10) catch return error.MalformedArchiveSize;
+        const data_start = pos + 60;
+        const data_end = data_start + member_size;
+        if (data_end > bytes.len) return error.TruncatedArchive;
+
+        const member = bytes[data_start..data_end];
+        if (member.len >= @sizeOf(std.elf.Elf64_Ehdr) and std.mem.eql(u8, member[0..4], "\x7fELF")) {
+            elf_members += 1;
+            const raw_name = std.mem.trimEnd(u8, hdr[0..16], " /");
+            var label_buf: [256]u8 = undefined;
+            const label = std.fmt.bufPrint(&label_buf, "{s}({s})", .{ archive_path, raw_name }) catch archive_path;
+            try auditElfBytesNoGetenv(member, label, false, false);
+        }
+        pos = data_end + (member_size & 1);
+    }
+    if (elf_members == 0) return error.EmptyArchive;
 }
 
 fn doClientGet(
@@ -179,6 +220,16 @@ fn doClientGet(
     return reply.status;
 }
 
+fn expectTlsRejection(result: anyerror!u16, on_success: anyerror, allow_post_handshake_close: bool) !void {
+    if (result) |_| {
+        return on_success;
+    } else |err| switch (err) {
+        error.TlsHandshakeFailed => {},
+        error.TlsReadFailed, error.TlsIoFailed, error.PeerClosed, error.ConnectionResetByPeer => if (!allow_post_handshake_close) return err,
+        else => return err,
+    }
+}
+
 fn runChildVerification(io: std.Io, scratch_path: []const u8) !void {
     var ca_a_buf: [512]u8 = undefined;
     var ca_b_buf: [512]u8 = undefined;
@@ -195,32 +246,32 @@ fn runChildVerification(io: std.Io, scratch_path: []const u8) !void {
     const cli_key_path = try std.fmt.bufPrint(&cli_key_buf, "{s}/client_a.key", .{scratch_path});
 
     // Phase 1: Server presenting server_a (signed by ca_a).
-    // Child environment has SSL_CERT_FILE=ca_a.pem and SSL_CERT_DIR=<dir containing ca_a>.
     {
         var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
         defer listener.close(io);
         const port = listener.boundIp().getPort();
 
+        var app: App = .{};
         const server_thread = try std.Thread.spawn(.{}, runTlsServerThread, .{ServerThreadArgs{
             .io = io,
+            .app = &app,
             .listener = &listener,
             .cert_path = srv_cert_path,
             .key_path = srv_key_path,
             .client_ca_path = null,
             .max_requests = 3,
         }});
-        defer server_thread.join();
+        defer {
+            app.beginDrain();
+            server_thread.join();
+        }
 
-        // 1a. Explicit-bundle-only client trusting ca_b MUST reject server_a.
-        if (doClientGet(io, port, ca_b_path, null, null)) |_| {
-            return error.ExplicitBundleClientTrustedEnvCa;
-        } else |_| {}
+        // 1a. Explicit-bundle-only client trusting ca_b MUST reject server_a with TLS handshake failure.
+        try expectTlsRejection(doClientGet(io, port, ca_b_path, null, null), error.ExplicitBundleClientTrustedEnvCa, false);
 
         // 1b. Default-verify-paths client (cacert=null) MUST also reject server_a
         // because SSL_CERT_FILE / SSL_CERT_DIR are compiled out.
-        if (doClientGet(io, port, null, null, null)) |_| {
-            return error.DefaultVerifyPathsClientTrustedEnvCa;
-        } else |_| {}
+        try expectTlsRejection(doClientGet(io, port, null, null, null), error.DefaultVerifyPathsClientTrustedEnvCa, false);
 
         // 1c. Positive control: explicit ca_a succeeds.
         const status = try doClientGet(io, port, ca_a_path, null, null);
@@ -228,25 +279,32 @@ fn runChildVerification(io: std.Io, scratch_path: []const u8) !void {
     }
 
     // Phase 2: Explicit-bundle-only mTLS server trusting ca_b for client certs.
-    // Must reject client_a (signed by ca_a) even though SSL_CERT_FILE/DIR point to ca_a.
+    // Must reject client_a (signed by ca_a) even though SSL_CERT_FILE or SSL_CERT_DIR points to ca_a.
     {
         var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
         defer listener.close(io);
         const port = listener.boundIp().getPort();
 
+        var app: App = .{};
         const server_thread = try std.Thread.spawn(.{}, runTlsServerThread, .{ServerThreadArgs{
             .io = io,
+            .app = &app,
             .listener = &listener,
             .cert_path = srv_cert_path,
             .key_path = srv_key_path,
             .client_ca_path = ca_b_path,
             .max_requests = 1,
         }});
-        defer server_thread.join();
+        defer {
+            app.beginDrain();
+            server_thread.join();
+        }
 
-        if (doClientGet(io, port, ca_a_path, cli_cert_path, cli_key_path)) |_| {
-            return error.ExplicitBundleMtlsServerTrustedEnvCa;
-        } else |_| {}
+        try expectTlsRejection(
+            doClientGet(io, port, ca_a_path, cli_cert_path, cli_key_path),
+            error.ExplicitBundleMtlsServerTrustedEnvCa,
+            true,
+        );
     }
 
     // Phase 3: Positive control mTLS server trusting ca_a accepts client_a.
@@ -255,18 +313,50 @@ fn runChildVerification(io: std.Io, scratch_path: []const u8) !void {
         defer listener.close(io);
         const port = listener.boundIp().getPort();
 
+        var app: App = .{};
         const server_thread = try std.Thread.spawn(.{}, runTlsServerThread, .{ServerThreadArgs{
             .io = io,
+            .app = &app,
             .listener = &listener,
             .cert_path = srv_cert_path,
             .key_path = srv_key_path,
             .client_ca_path = ca_a_path,
             .max_requests = 1,
         }});
-        defer server_thread.join();
+        defer {
+            app.beginDrain();
+            server_thread.join();
+        }
 
         const status = try doClientGet(io, port, ca_a_path, cli_cert_path, cli_key_path);
         if (status != 200) return error.PositiveControlMtlsServerFailed;
+    }
+}
+
+fn runChildWithEnv(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    self_exe: []const u8,
+    scratch_path: []const u8,
+    env_key: []const u8,
+    env_val: []const u8,
+) !void {
+    var env_map = std.process.Environ.Map.init(gpa);
+    defer env_map.deinit();
+    try env_map.put(env_key, env_val);
+    try env_map.put("OPENSSL_ia32cap", "0");
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ self_exe, "--child", scratch_path },
+        .environ_map = &env_map,
+        .stdin = .ignore,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| if (code != 0) return error.ChildVerificationFailed,
+        else => return error.ChildTerminatedAbnormally,
     }
 }
 
@@ -288,8 +378,11 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    // Step 1: Audit the ELF64 binary for zero getenv references.
+    // Step 1: Audit the linked ELF64 binary and every object member in passed AWS-LC archives.
     try auditElfNoGetenv(io, gpa, arg1);
+    while (args_it.next()) |archive_path| {
+        try auditArchiveNoGetenv(io, gpa, archive_path);
+    }
 
     // Step 2: Generate two independent CAs (ca_a and ca_b) and write PEM material.
     var ca_a = try pki.x509.generateCa("Sluice NoGetenv Test CA A", null, 1, 86400);
@@ -327,33 +420,21 @@ pub fn main(init: std.process.Init) !void {
     try writeFile(io, scratch_dir, "client_a.crt", cli_cert_pem.slice());
     try writeFile(io, scratch_dir, "client_a.key", cli_key_pem.slice());
 
+    // Write ca_a under its OpenSSL/AWS-LC `<subject-hash>.0` filename so SSL_CERT_DIR actually exercises directory lookup.
+    const subj_hash: u32 = @truncate(pki.x509.c.X509_subject_name_hash(ca_a.cert));
+    var hash_name_buf: [32]u8 = undefined;
+    const hash_name = try std.fmt.bufPrint(&hash_name_buf, "{x:0>8}.0", .{subj_hash});
     try scratch_dir.createDirPath(io, "cert_dir");
     var cert_dir = try scratch_dir.openDir(io, "cert_dir", .{});
     defer cert_dir.close(io);
-    try writeFile(io, cert_dir, "ca_a.pem", ca_a_pem.slice());
+    try writeFile(io, cert_dir, hash_name, ca_a_pem.slice());
 
-    // Step 3: Spawn child with SSL_CERT_FILE, SSL_CERT_DIR, and OPENSSL_ia32cap set.
+    // Step 3: Spawn two independent child processes so SSL_CERT_FILE and SSL_CERT_DIR are each verified in isolation.
     var ca_a_file_buf: [512]u8 = undefined;
     var ca_a_dir_buf: [512]u8 = undefined;
-    const ca_a_file_abs = try std.fmt.bufPrint(&ca_a_file_buf, "{s}/ca_a.pem", .{scratch_path});
-    const ca_a_dir_abs = try std.fmt.bufPrint(&ca_a_dir_buf, "{s}/cert_dir", .{scratch_path});
+    const ca_a_file_path = try std.fmt.bufPrint(&ca_a_file_buf, "{s}/ca_a.pem", .{scratch_path});
+    const ca_a_dir_path = try std.fmt.bufPrint(&ca_a_dir_buf, "{s}/cert_dir", .{scratch_path});
 
-    var env_map = std.process.Environ.Map.init(gpa);
-    defer env_map.deinit();
-    try env_map.put("SSL_CERT_FILE", ca_a_file_abs);
-    try env_map.put("SSL_CERT_DIR", ca_a_dir_abs);
-    try env_map.put("OPENSSL_ia32cap", "0");
-
-    var child = try std.process.spawn(io, .{
-        .argv = &.{ self_exe, "--child", scratch_path },
-        .environ_map = &env_map,
-        .stdin = .ignore,
-        .stdout = .inherit,
-        .stderr = .inherit,
-    });
-    const term = try child.wait(io);
-    switch (term) {
-        .exited => |code| if (code != 0) return error.ChildVerificationFailed,
-        else => return error.ChildTerminatedAbnormally,
-    }
+    try runChildWithEnv(io, gpa, self_exe, scratch_path, "SSL_CERT_FILE", ca_a_file_path);
+    try runChildWithEnv(io, gpa, self_exe, scratch_path, "SSL_CERT_DIR", ca_a_dir_path);
 }

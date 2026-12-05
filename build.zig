@@ -461,6 +461,8 @@ pub fn build(b: *std.Build) void {
     const run_aws_lc_no_getenv = b.addRunArtifact(aws_lc_no_getenv_exe);
     run_aws_lc_no_getenv.setCwd(b.path("."));
     run_aws_lc_no_getenv.addArtifactArg(aws_lc_no_getenv_exe);
+    if (libcrypto) |lc| run_aws_lc_no_getenv.addArtifactArg(lc);
+    if (libssl) |ls| run_aws_lc_no_getenv.addArtifactArg(ls);
     const aws_lc_no_getenv_step = b.step(
         "aws-lc-no-getenv-test",
         "Verify zero getenv symbols and SSL_CERT_FILE/SSL_CERT_DIR isolation under -Daws-lc-no-getenv=true",
