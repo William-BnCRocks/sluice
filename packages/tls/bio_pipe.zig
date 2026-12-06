@@ -92,8 +92,9 @@ pub const BioPipe = if (build_options.enable_tls) struct {
 
     /// Returns the raw `*SSL` handle for pre-handshake configuration (SNI, ALPN)
     /// or post-handshake inspection inside `verifyFn`.
-    pub fn sslPtr(self: *const BioPipe) *anyopaque {
-        return @ptrCast(self.ssl.?);
+    pub fn sslPtr(self: *const BioPipe) ?*anyopaque {
+        const ssl = self.ssl orelse return null;
+        return @ptrCast(ssl);
     }
 
     /// Advances the TLS handshake one step. When AWS-LC reports handshake
