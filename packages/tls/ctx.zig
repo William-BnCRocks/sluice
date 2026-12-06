@@ -300,6 +300,7 @@ pub fn createClientCtx(cfg: ClientCtxConfig) !*anyopaque {
     } else {
         if (!cfg.verify_peer and !cfg.insecure_skip_verify) return error.InsecureOptInRequired;
         if (cfg.verify_peer and cfg.insecure_skip_verify) return error.InvalidVerifyConfig;
+        if (cfg.spki_sha256_pins.len != 0) return error.InvalidVerifyConfig;
     }
     if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
 
@@ -591,6 +592,10 @@ test "tls.ctx createClientCtx validates all four verify_peer/insecure_skip_verif
     try std.testing.expectError(
         error.TooManySpkiPins,
         createClientCtx(.{ .trust_mode = .spki_pin_only, .spki_sha256_pins = &too_many_pins }),
+    );
+    try std.testing.expectError(
+        error.InvalidVerifyConfig,
+        createClientCtx(.{ .trust_mode = .ca_and_hostname, .spki_sha256_pins = &sample_pins }),
     );
     const pin_only_raw = try createClientCtx(.{ .trust_mode = .spki_pin_only, .spki_sha256_pins = &sample_pins });
     defer freeCtx(pin_only_raw);
