@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const core_io = @import("core_io");
+const tls = @import("tls");
 const http_wire = @import("http_wire");
 
 const windows_socket = @import("windows_socket.zig");
@@ -33,6 +34,7 @@ pub const CircuitState = policy.CircuitState;
 pub const CircuitBreaker = policy.CircuitBreaker;
 pub const ConnectionPool = policy.ConnectionPool;
 
+pub const TrustMode = tls.ctx.TrustMode;
 pub const TlsRequestOptions = tls_transport.TlsRequestOptions;
 pub const requestTls13 = tls_transport.requestTls13;
 

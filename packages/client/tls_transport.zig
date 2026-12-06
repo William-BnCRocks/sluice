@@ -30,6 +30,10 @@ const computeWaitBudgetMs = budget_mod.computeWaitBudgetMs;
 pub const TlsRequestOptions = struct {
     request: RequestOptions = .{},
     server_name: [:0]const u8 = "localhost",
+    /// Trust verification mode: `.ca_and_hostname` (default X.509 CA + SAN verification)
+    /// or `.spki_pin_only` (pin-as-trust-anchor: requires 1..N SPKI SHA-256 pins, keeps
+    /// TLS 1.3 CertificateVerify active, and skips CA/SAN/expiry checks).
+    trust_mode: tls.ctx.TrustMode = .ca_and_hostname,
     verify_peer: bool = true,
     cacert_pem_path: ?[]const u8 = null,
     cert_pem_path: ?[]const u8 = null,
@@ -418,6 +422,23 @@ pub fn requestTls13(
     if (tls_opts.expected_spki_sha256_pins) |pins| {
         if (pins.len == 0) return error.EmptySpkiPinSet;
     }
+    var ctx_pins_buf: [tls.ctx.max_spki_pins][32]u8 = undefined;
+    var ctx_pins_len: usize = 0;
+    if (tls_opts.trust_mode == .spki_pin_only) {
+        if (!tls_opts.verify_peer) return error.InvalidVerifyConfig;
+        if (tls_opts.expected_spki_sha256) |pin| {
+            ctx_pins_buf[ctx_pins_len] = pin;
+            ctx_pins_len += 1;
+        }
+        if (tls_opts.expected_spki_sha256_pins) |pins| {
+            if (ctx_pins_len + pins.len > tls.ctx.max_spki_pins) return error.TooManySpkiPins;
+            for (pins) |pin| {
+                ctx_pins_buf[ctx_pins_len] = pin;
+                ctx_pins_len += 1;
+            }
+        }
+        if (ctx_pins_len == 0) return error.EmptySpkiPinSet;
+    }
     if (tls_opts.alpn_protocol) |proto| {
         if (std.mem.eql(u8, proto, "h2")) return error.UnsupportedAlpnProtocol;
         _ = try tls.ctx.encodeAlpnProtocol(proto);
@@ -428,8 +449,10 @@ pub fn requestTls13(
         return error.SsrfBlocked;
     }
 
-    const use_default_paths = tls_opts.verify_peer and tls_opts.harness == null and tls_opts.cacert_pem_path == null;
+    const use_default_paths = tls_opts.trust_mode == .ca_and_hostname and tls_opts.verify_peer and tls_opts.harness == null and tls_opts.cacert_pem_path == null;
     const ssl_ctx_raw = try tls.ctx.createClientCtx(.{
+        .trust_mode = tls_opts.trust_mode,
+        .spki_sha256_pins = if (tls_opts.trust_mode == .spki_pin_only) ctx_pins_buf[0..ctx_pins_len] else &.{},
         .verify_peer = tls_opts.verify_peer,
         .use_default_verify_paths = use_default_paths,
         .insecure_skip_verify = !tls_opts.verify_peer,
@@ -472,13 +495,22 @@ pub fn requestTls13(
     defer _ = c.BIO_free(net_bio);
     c.SSL_set_bio(ssl, int_bio_opt, int_bio_opt);
 
-    try tls.ctx.bindPeerIdentity(ssl, tls_opts.server_name, tls_opts.verify_peer);
+    const verify_identity = tls_opts.verify_peer and tls_opts.trust_mode == .ca_and_hostname;
+    try tls.ctx.bindPeerIdentity(ssl, tls_opts.server_name, verify_identity);
     if (tls_opts.alpn_protocol) |proto| {
         try tls.ctx.setClientAlpn(ssl, proto);
     }
 
     var tctx = TlsTransportCtx.fromBudget(&stream, ssl, net_bio, budget);
-    try tctx.connectHandshake();
+    tctx.connectHandshake() catch |err| {
+        if (err == error.TlsHandshakeFailed and
+            tls_opts.trust_mode == .spki_pin_only and
+            c.SSL_get_verify_result(ssl) == c.X509_V_ERR_APPLICATION_VERIFICATION)
+        {
+            return error.SpkiPinMismatch;
+        }
+        return err;
+    };
     defer tctx.shutdownBestEffort();
 
     if (tls_opts.alpn_protocol) |proto| {
