@@ -924,3 +924,58 @@ test "executeOnTransport and readResponseHeadOnTransport enforce cancel_token an
         .idle_timeout_ms = 40,
     }, &wire, &resp));
 }
+
+test "AbortReach distinguishes pre-write cancellation from post-write cancellation" {
+    const DummyTransport = struct {
+        writes: usize = 0,
+        cancel_after_write: ?*CancelToken = null,
+
+        fn writeAll(ctx_raw: *anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+            self.writes += 1;
+            if (self.cancel_after_write) |tok| tok.cancel();
+        }
+
+        fn read(_: *anyopaque, _: []u8) anyerror!usize {
+            return 0;
+        }
+
+        fn transport(self: *@This()) Transport {
+            return .{ .ctx = self, .writeAllFn = writeAll, .readFn = read };
+        }
+    };
+
+    var wire: [256]u8 = undefined;
+    var resp: [256]u8 = undefined;
+
+    // 1. Pre-write cancellation keeps abort_reach at .before_request_write and writes zero bytes.
+    var pre_cancel = CancelToken{};
+    pre_cancel.cancel();
+    var reach1: root.AbortReach = .after_request_write;
+    var d1 = DummyTransport{};
+    try std.testing.expectError(error.Canceled, executeOnTransport(d1.transport(), .{
+        .method = .POST,
+        .path = "/submit",
+        .host = "example.com",
+        .body = "payload",
+        .cancel_token = &pre_cancel,
+        .abort_reach = &reach1,
+    }, &wire, &resp));
+    try std.testing.expectEqual(root.AbortReach.before_request_write, reach1);
+    try std.testing.expectEqual(@as(usize, 0), d1.writes);
+
+    // 2. Post-write cancellation flips abort_reach to .after_request_write.
+    var mid_cancel = CancelToken{};
+    var reach2: root.AbortReach = .before_request_write;
+    var d2 = DummyTransport{ .cancel_after_write = &mid_cancel };
+    try std.testing.expectError(error.Canceled, executeOnTransport(d2.transport(), .{
+        .method = .POST,
+        .path = "/submit",
+        .host = "example.com",
+        .body = "payload",
+        .cancel_token = &mid_cancel,
+        .abort_reach = &reach2,
+    }, &wire, &resp));
+    try std.testing.expectEqual(root.AbortReach.after_request_write, reach2);
+    try std.testing.expectEqual(@as(usize, 1), d2.writes);
+}

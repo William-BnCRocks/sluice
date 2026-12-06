@@ -635,3 +635,181 @@ test "requestTls13 reads multi-record early 413 response while upload socket is 
     try std.testing.expectEqual(body_len, resp.body.len);
     try std.testing.expect(std.mem.allEqual(u8, resp.body, 'R'));
 }
+
+test "requestTls13 enforces multi-pin SPKI rotation, no-resumption mTLS, and pre-write AbortReach" {
+    if (comptime builtin.os.tag == .windows or !build_options.enable_tls) return;
+    const io = std.testing.io;
+
+    var harness = try pki.x509.LoopbackMtlsHarness.init(
+        "localhost",
+        "DNS:localhost,IP:127.0.0.1",
+        "worker-1",
+        "URI:spiffe://sluice/worker-1",
+    );
+    defer harness.deinit();
+
+    const Srv = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        harness: *const pki.x509.LoopbackMtlsHarness,
+        accept_count: usize,
+        reused_sessions: *std.atomic.Value(u32),
+        stop: *std.atomic.Value(bool),
+
+        fn run(ctx: @This()) void {
+            const ssl_ctx_raw = tls.ctx.createServerCtx(.{}) catch return;
+            defer tls.ctx.freeCtx(ssl_ctx_raw);
+            const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
+            ctx.harness.configureServerSslCtx(ssl_ctx, true) catch return;
+            _ = ctx.listener.setListenerNonBlocking();
+
+            for (0..ctx.accept_count) |_| {
+                var accepted_peer: ?core_io.os_driver.TcpStream = null;
+                while (!ctx.stop.load(.acquire)) {
+                    accepted_peer = ctx.listener.acceptIfReady() catch return;
+                    if (accepted_peer != null) break;
+                    ctx.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch return;
+                }
+                var peer = accepted_peer orelse return;
+                defer peer.close(ctx.io);
+                peer.setTimeouts(2_000, 2_000);
+                const ssl = c.SSL_new(ssl_ctx) orelse return;
+                defer c.SSL_free(ssl);
+                if (c.SSL_set_fd(ssl, @intCast(peer.handle())) != 1) return;
+                if (c.SSL_accept(ssl) != 1) continue;
+                if (c.SSL_session_reused(ssl) != 0) {
+                    _ = ctx.reused_sessions.fetchAdd(1, .monotonic);
+                }
+                var req_buf: [512]u8 = undefined;
+                const n = c.SSL_read(ssl, &req_buf, req_buf.len);
+                if (n > 0) {
+                    const resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    _ = c.SSL_write(ssl, resp.ptr, @intCast(resp.len));
+                }
+                _ = c.SSL_shutdown(ssl);
+            }
+        }
+    };
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    var listener_closed = false;
+    defer if (!listener_closed) listener.close(io);
+
+    var reused_sessions = std.atomic.Value(u32).init(0);
+    var stop = std.atomic.Value(bool).init(false);
+    const th = try std.Thread.spawn(.{}, Srv.run, .{Srv{
+        .io = io,
+        .listener = &listener,
+        .harness = &harness,
+        .accept_count = 3,
+        .reused_sessions = &reused_sessions,
+        .stop = &stop,
+    }});
+    defer {
+        stop.store(true, .release);
+        th.join();
+        if (!listener_closed) {
+            listener.close(io);
+            listener_closed = true;
+        }
+    }
+
+    var wire: [1024]u8 = undefined;
+    var rbuf: [1024]u8 = undefined;
+
+    const wrong_pin_a: [32]u8 = @splat(0xAA);
+    const wrong_pin_b: [32]u8 = @splat(0xBB);
+
+    // 1. Multi-pin rotation set containing the active server SPKI succeeds with mTLS + no resumption.
+    var reach_ok: root.AbortReach = .before_request_write;
+    const rotation_pins = [_][32]u8{ wrong_pin_a, harness.server_spki_sha256 };
+    const res = try requestTls13(io, listener.bound_addr, .{
+        .server_name = "localhost",
+        .verify_peer = true,
+        .harness = &harness,
+        .present_harness_client_cert = true,
+        .expected_spki_sha256_pins = &rotation_pins,
+        .disable_session_resumption = true,
+        .request = .{
+            .enforce_ssrf = false,
+            .read_timeout_ms = 2_000,
+            .total_timeout_ms = 5_000,
+            .abort_reach = &reach_ok,
+        },
+    }, &wire, &rbuf);
+    try std.testing.expectEqual(@as(u16, 200), res.status);
+    try std.testing.expectEqualStrings("ok", res.body);
+    try std.testing.expectEqual(root.AbortReach.after_request_write, reach_ok);
+
+    // 2. Pin mismatch fails closed before any request byte is written.
+    var reach_pin: root.AbortReach = .after_request_write;
+    const bad_pins = [_][32]u8{ wrong_pin_a, wrong_pin_b };
+    try std.testing.expectError(error.SpkiPinMismatch, requestTls13(io, listener.bound_addr, .{
+        .server_name = "localhost",
+        .verify_peer = true,
+        .harness = &harness,
+        .present_harness_client_cert = true,
+        .expected_spki_sha256_pins = &bad_pins,
+        .disable_session_resumption = true,
+        .request = .{
+            .enforce_ssrf = false,
+            .read_timeout_ms = 2_000,
+            .total_timeout_ms = 5_000,
+            .abort_reach = &reach_pin,
+        },
+    }, &wire, &rbuf));
+    try std.testing.expectEqual(root.AbortReach.before_request_write, reach_pin);
+
+    // 3. Pre-canceled token aborts before dialing with abort_reach == .before_request_write.
+    var canceled = CancelToken{};
+    canceled.cancel();
+    var reach_cancel: root.AbortReach = .after_request_write;
+    try std.testing.expectError(error.Canceled, requestTls13(io, listener.bound_addr, .{
+        .server_name = "localhost",
+        .verify_peer = true,
+        .harness = &harness,
+        .present_harness_client_cert = true,
+        .expected_spki_sha256_pins = &rotation_pins,
+        .disable_session_resumption = true,
+        .request = .{
+            .enforce_ssrf = false,
+            .cancel_token = &canceled,
+            .abort_reach = &reach_cancel,
+        },
+    }, &wire, &rbuf));
+    try std.testing.expectEqual(root.AbortReach.before_request_write, reach_cancel);
+
+    // 4. Empty non-null rotation pin list fails closed before dialing.
+    var reach_empty: root.AbortReach = .after_request_write;
+    const empty_pins = [_][32]u8{};
+    try std.testing.expectError(error.EmptySpkiPinSet, requestTls13(io, listener.bound_addr, .{
+        .server_name = "localhost",
+        .verify_peer = true,
+        .harness = &harness,
+        .present_harness_client_cert = true,
+        .expected_spki_sha256_pins = &empty_pins,
+        .disable_session_resumption = true,
+        .request = .{
+            .enforce_ssrf = false,
+            .abort_reach = &reach_empty,
+        },
+    }, &wire, &rbuf));
+    try std.testing.expectEqual(root.AbortReach.before_request_write, reach_empty);
+
+    // 5. Second full mTLS handshake with disable_session_resumption = true completes with zero resumed sessions.
+    const res2 = try requestTls13(io, listener.bound_addr, .{
+        .server_name = "localhost",
+        .verify_peer = true,
+        .harness = &harness,
+        .present_harness_client_cert = true,
+        .expected_spki_sha256_pins = &rotation_pins,
+        .disable_session_resumption = true,
+        .request = .{
+            .enforce_ssrf = false,
+            .read_timeout_ms = 2_000,
+            .total_timeout_ms = 5_000,
+        },
+    }, &wire, &rbuf);
+    try std.testing.expectEqual(@as(u16, 200), res2.status);
+    try std.testing.expectEqual(@as(u32, 0), reused_sessions.load(.monotonic));
+}
