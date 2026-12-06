@@ -227,7 +227,7 @@ pub fn dispatchPumpRequest(
         return;
     }
 
-    // CSRF Sec-Fetch-Site guard on Sluice's own mutating endpoints (/admin/*, /whip, /upload, app state.routes).
+    // CSRF Sec-Fetch-Site guard on Sluice's own mutating endpoints (/admin/*, /whip, /upload, app routes).
     if (!http_middleware.checkCsrf(parsed_head.method, endpoints.findHeaderValue(req_slice, "Sec-Fetch-Site"))) {
         var resp = http_server.Response{ .status = 403, .body = .{ .slice = "csrf blocked" } };
         if (vary_static_origin) endpoints.addCorsResponseHeaders(&resp, allow_origin, true);
@@ -384,8 +384,3 @@ pub fn dispatchPumpRequest(
         }
     };
 }
-
-/// Options that select the served identity. A value-taking option never takes
-/// one of these as its value, so a missing value cannot drop the identity
-/// source the operator asked for.
-pub const identity_source_options = [_][]const u8{"--mtls-provisioned-dir"};
