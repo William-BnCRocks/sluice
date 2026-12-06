@@ -127,7 +127,7 @@ pub fn decodeChunkedBodyInPlace(raw: []u8) ![]u8 {
 /// Relay a framed HTTP/1 response without the generated response header limits.
 pub fn http1Response(raw: []u8, method: wire.Method, allow_origin: ?[]const u8, out: []u8) ![]const u8 {
     const head = try wire.parseHttp1ResponseHead(raw[0..@min(raw.len, wire.header_bytes_max)]);
-    const bodyless = method == .HEAD or head.status == 204 or head.status == 304;
+    const bodyless = method == .HEAD or head.status < 200 or head.status == 204 or head.status == 304;
     const payload = raw[head.body_offset..];
     const body = if (bodyless) "" else if (head.chunked) try decodeChunkedBodyInPlace(payload) else payload;
     const status_end = std.mem.indexOf(u8, raw, "\r\n") orelse return error.InvalidResponse;
@@ -142,7 +142,7 @@ pub fn http1Response(raw: []u8, method: wire.Method, allow_origin: ?[]const u8, 
     }
     if (!bodyless) {
         try w.print("Content-Length: {d}\r\n", .{body.len});
-    } else if (head.status != 204) {
+    } else if (head.status >= 200 and head.status != 204) {
         if (head.content_length) |len| try w.print("Content-Length: {d}\r\n", .{len});
     }
     if (!has_cors) {
@@ -567,4 +567,27 @@ test "incomplete fixed length and oversized declarations finish with a framing e
     try std.testing.expectError(error.InvalidResponse, trailing.complete("HTTP/1.1 204 No Content\r\n\r\nx", .GET, true));
     var oversized: Frame = .{};
     try std.testing.expectError(error.ResponseTooLarge, oversized.complete("HTTP/1.1 200 OK\r\nContent-Length: 32768\r\n\r\n", .GET, false));
+}
+
+test "http1Response strips hop-by-hop and multi-line Connection-nominated headers" {
+    const raw_lit =
+        "HTTP/1.1 200 OK\r\n" ++
+        "Connection: keep-alive, X-Hop-One\r\n" ++
+        "Connection: X-Hop-Two\r\n" ++
+        "Keep-Alive: timeout=5\r\n" ++
+        "X-Hop-One: secret-a\r\n" ++
+        "X-Hop-Two: secret-b\r\n" ++
+        "X-Public: visible\r\n" ++
+        "Content-Length: 4\r\n\r\n" ++
+        "body";
+    var raw_buf: [raw_lit.len]u8 = raw_lit.*;
+    var out: [512]u8 = undefined;
+    const rewritten = try http1Response(&raw_buf, .GET, "https://app.example", &out);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "Keep-Alive:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "X-Hop-One") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "X-Hop-Two") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "X-Public: visible\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "Access-Control-Allow-Origin: https://app.example\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "Content-Length: 4\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, rewritten, "Connection: close\r\n\r\nbody"));
 }

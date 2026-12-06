@@ -57,7 +57,7 @@ pub const ProxyConfig = struct {
         upstream_host: []const u8,
         upstream_port: u16,
         strip_prefix: bool,
-    ) error{ TooManyRoutes, InputTooLong }!void {
+    ) error{ TooManyRoutes, InputTooLong, InvalidUpstream }!void {
         return self.addRouteWithOpts(host, path_prefix, upstream_host, upstream_port, strip_prefix, true, true);
     }
 
@@ -70,8 +70,9 @@ pub const ProxyConfig = struct {
         strip_prefix: bool,
         preserve_host: bool,
         overwrite_forwarded: bool,
-    ) error{ TooManyRoutes, InputTooLong }!void {
+    ) error{ TooManyRoutes, InputTooLong, InvalidUpstream }!void {
         if (self.route_count >= routes_max) return error.TooManyRoutes;
+        if (upstream_port == 0 or parseIpv4OrLocalhost(upstream_host) == null) return error.InvalidUpstream;
         var r = ProxyRoute{
             .upstream_port = upstream_port,
             .strip_prefix = strip_prefix,
@@ -375,6 +376,15 @@ pub fn formatUpstreamRequestWithPersistence(
     return out[0..pos];
 }
 
+/// Parses a strict IPv4 literal or `"localhost"` into its 4-byte IPv4 address.
+/// Returns `null` for unparsable hosts, DNS names, or addresses with whitespace/ports
+/// so callers fail closed instead of silently falling back to loopback.
+pub fn parseIpv4OrLocalhost(host: []const u8) ?[4]u8 {
+    if (std.mem.eql(u8, host, "localhost")) return .{ 127, 0, 0, 1 };
+    const addr = std.Io.net.Ip4Address.parse(host, 0) catch return null;
+    return addr.bytes;
+}
+
 /// Parses a `host:port` specification into host slice and port integer.
 pub fn parseHostPort(spec: []const u8) !struct { host: []const u8, port: u16 } {
     const colon = std.mem.lastIndexOfScalar(u8, spec, ':') orelse return error.InvalidUpstream;
@@ -610,4 +620,29 @@ test "ProxyConfig.matchRoute enforces IPv6 canonical matching, absolute-form aut
         &out,
     );
     try std.testing.expect(std.mem.startsWith(u8, opt_fwd, "OPTIONS * HTTP/1.1\r\n"));
+}
+
+test "parseIpv4OrLocalhost and ProxyConfig reject unparsable or DNS upstreams fail-closed" {
+    try std.testing.expectEqual(@as(?[4]u8, .{ 127, 0, 0, 1 }), parseIpv4OrLocalhost("localhost"));
+    try std.testing.expectEqual(@as(?[4]u8, .{ 10, 0, 0, 5 }), parseIpv4OrLocalhost("10.0.0.5"));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4OrLocalhost(""));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4OrLocalhost("backend.internal"));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4OrLocalhost("127.0.0.256"));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4OrLocalhost("127.0.0.1:8080"));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4OrLocalhost(" 127.0.0.1"));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4OrLocalhost("::1"));
+
+    var cfg = ProxyConfig{};
+    try std.testing.expectError(error.InvalidUpstream, cfg.addRoute("api.example.com", "/", "backend.internal", 8080, false));
+    try std.testing.expectError(error.InvalidUpstream, cfg.addRoute("api.example.com", "/", "127.0.0.1", 0, false));
+    try std.testing.expectEqual(@as(u32, 0), cfg.route_count);
+
+    const bad_json =
+        \\{
+        \\  "routes": [
+        \\    { "host": "api.example.com", "path_prefix": "/", "upstream_host": "backend.internal", "upstream_port": 8080 }
+        \\  ]
+        \\}
+    ;
+    try std.testing.expectError(error.InvalidUpstream, ProxyConfig.parseJson(bad_json));
 }
