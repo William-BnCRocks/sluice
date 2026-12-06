@@ -422,11 +422,22 @@ pub fn requestTls13(
     if (tls_opts.expected_spki_sha256_pins) |pins| {
         if (pins.len == 0) return error.EmptySpkiPinSet;
     }
+    var ctx_pins_buf: [tls.ctx.max_spki_pins][32]u8 = undefined;
+    var ctx_pins_len: usize = 0;
     if (tls_opts.trust_mode == .spki_pin_only) {
         if (!tls_opts.verify_peer) return error.InvalidVerifyConfig;
-        const has_pin = tls_opts.expected_spki_sha256 != null or
-            (tls_opts.expected_spki_sha256_pins != null and tls_opts.expected_spki_sha256_pins.?.len > 0);
-        if (!has_pin) return error.EmptySpkiPinSet;
+        if (tls_opts.expected_spki_sha256) |pin| {
+            ctx_pins_buf[ctx_pins_len] = pin;
+            ctx_pins_len += 1;
+        }
+        if (tls_opts.expected_spki_sha256_pins) |pins| {
+            if (ctx_pins_len + pins.len > tls.ctx.max_spki_pins) return error.TooManySpkiPins;
+            for (pins) |pin| {
+                ctx_pins_buf[ctx_pins_len] = pin;
+                ctx_pins_len += 1;
+            }
+        }
+        if (ctx_pins_len == 0) return error.EmptySpkiPinSet;
     }
     if (tls_opts.alpn_protocol) |proto| {
         if (std.mem.eql(u8, proto, "h2")) return error.UnsupportedAlpnProtocol;
@@ -441,6 +452,7 @@ pub fn requestTls13(
     const use_default_paths = tls_opts.trust_mode == .ca_and_hostname and tls_opts.verify_peer and tls_opts.harness == null and tls_opts.cacert_pem_path == null;
     const ssl_ctx_raw = try tls.ctx.createClientCtx(.{
         .trust_mode = tls_opts.trust_mode,
+        .spki_sha256_pins = if (tls_opts.trust_mode == .spki_pin_only) ctx_pins_buf[0..ctx_pins_len] else &.{},
         .verify_peer = tls_opts.verify_peer,
         .use_default_verify_paths = use_default_paths,
         .insecure_skip_verify = !tls_opts.verify_peer,
@@ -490,7 +502,15 @@ pub fn requestTls13(
     }
 
     var tctx = TlsTransportCtx.fromBudget(&stream, ssl, net_bio, budget);
-    try tctx.connectHandshake();
+    tctx.connectHandshake() catch |err| {
+        if (err == error.TlsHandshakeFailed and
+            tls_opts.trust_mode == .spki_pin_only and
+            c.SSL_get_verify_result(ssl) == c.X509_V_ERR_APPLICATION_VERIFICATION)
+        {
+            return error.SpkiPinMismatch;
+        }
+        return err;
+    };
     defer tctx.shutdownBestEffort();
 
     if (tls_opts.alpn_protocol) |proto| {

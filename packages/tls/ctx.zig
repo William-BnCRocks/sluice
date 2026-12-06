@@ -33,12 +33,15 @@ pub const MinVersion = enum(u8) {
     tls1_3 = 1,
 };
 
+pub const max_spki_pins: usize = 16;
+
 pub const TrustMode = enum(u8) {
     /// Standard X.509 CA chain, validity period, and DNS/IP SAN verification.
     ca_and_hostname = 0,
     /// Pin-as-trust-anchor: skips CA chain, hostname/SAN, and certificate date checks,
-    /// while keeping TLS 1.3 CertificateVerify active and requiring the caller to verify
-    /// the peer leaf's SPKI SHA-256 against a non-empty pin set before writing app data.
+    /// enforces constant-time SPKI SHA-256 pin verification inside the TLS handshake
+    /// certificate callback (before client mTLS cert emission or any app data), and
+    /// keeps TLS 1.3 CertificateVerify proof-of-possession active.
     spki_pin_only = 1,
 };
 
@@ -54,6 +57,10 @@ pub const ClientCtxConfig = struct {
     groups: [:0]const u8 = default_pq_groups,
     /// Trust verification mode (`.ca_and_hostname` default vs. `.spki_pin_only`).
     trust_mode: TrustMode = .ca_and_hostname,
+    /// Non-empty set of accepted peer leaf SPKI SHA-256 digests (`1..max_spki_pins`).
+    /// Required when `trust_mode == .spki_pin_only`; copied into the `SSL_CTX` and
+    /// enforced inside the handshake verification callback before handshake completion.
+    spki_sha256_pins: []const [32]u8 = &.{},
     /// Fail-closed by default. To disable peer verification, callers must set both
     /// `verify_peer = false` and `insecure_skip_verify = true`.
     verify_peer: bool = true,
@@ -195,16 +202,101 @@ pub fn createServerCtx(cfg: ServerCtxConfig) !*anyopaque {
     return @ptrCast(ctx);
 }
 
-fn certVerifyAllowPinOnlyCb(store_ctx: ?*c.X509_STORE_CTX, _: ?*anyopaque) callconv(.c) c_int {
+const SpkiPinStore = struct {
+    count: u8,
+    pins: [max_spki_pins][32]u8,
+};
+
+var spki_pin_ex_index: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
+
+fn freeSpkiPinStoreCb(
+    _: ?*anyopaque,
+    ptr: ?*anyopaque,
+    _: ?*c.CRYPTO_EX_DATA,
+    _: c_int,
+    _: c_long,
+    _: ?*anyopaque,
+) callconv(.c) void {
+    if (comptime !build_options.enable_tls) return;
+    if (ptr) |p| {
+        const bytes: [*]u8 = @ptrCast(p);
+        std.crypto.secureZero(u8, bytes[0..@sizeOf(SpkiPinStore)]);
+        c.OPENSSL_free(p);
+    }
+}
+
+fn getSpkiPinExIndex() !c_int {
+    if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
+    while (true) {
+        const cur = spki_pin_ex_index.load(.acquire);
+        if (cur >= 0) return @intCast(cur);
+        if (cur == -1) {
+            if (spki_pin_ex_index.cmpxchgStrong(-1, -2, .acq_rel, .acquire) == null) {
+                const idx = c.SSL_CTX_get_ex_new_index(0, null, null, null, freeSpkiPinStoreCb);
+                if (idx < 0) {
+                    spki_pin_ex_index.store(-1, .release);
+                    return error.SslCtxInitFailed;
+                }
+                spki_pin_ex_index.store(@intCast(idx), .release);
+                return idx;
+            }
+        }
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn certVerifySpkiPinOnlyCb(store_ctx: ?*c.X509_STORE_CTX, arg: ?*anyopaque) callconv(.c) c_int {
     if (comptime !build_options.enable_tls) return 0;
     const sc = store_ctx orelse return 0;
-    return if (c.X509_STORE_CTX_get0_cert(sc) != null) 1 else 0;
+    const cert = c.X509_STORE_CTX_get0_cert(sc) orelse {
+        c.X509_STORE_CTX_set_error(sc, c.X509_V_ERR_APPLICATION_VERIFICATION);
+        return 0;
+    };
+    const pin_store: *const SpkiPinStore = @ptrCast(@alignCast(arg orelse {
+        c.X509_STORE_CTX_set_error(sc, c.X509_V_ERR_APPLICATION_VERIFICATION);
+        return 0;
+    }));
+    if (pin_store.count == 0 or pin_store.count > max_spki_pins) {
+        c.X509_STORE_CTX_set_error(sc, c.X509_V_ERR_APPLICATION_VERIFICATION);
+        return 0;
+    }
+    const pkey = c.X509_get_pubkey(cert) orelse {
+        c.X509_STORE_CTX_set_error(sc, c.X509_V_ERR_APPLICATION_VERIFICATION);
+        return 0;
+    };
+    defer c.EVP_PKEY_free(pkey);
+    var der_buf: [2048]u8 = undefined;
+    const len_i = c.i2d_PUBKEY(pkey, null);
+    if (len_i <= 0 or @as(usize, @intCast(len_i)) > der_buf.len) {
+        c.X509_STORE_CTX_set_error(sc, c.X509_V_ERR_APPLICATION_VERIFICATION);
+        return 0;
+    }
+    var ptr: [*c]u8 = &der_buf;
+    const written = c.i2d_PUBKEY(pkey, &ptr);
+    if (written != len_i) {
+        c.X509_STORE_CTX_set_error(sc, c.X509_V_ERR_APPLICATION_VERIFICATION);
+        return 0;
+    }
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(der_buf[0..@intCast(len_i)], &digest, .{});
+
+    var matched: u8 = 0;
+    for (pin_store.pins[0..pin_store.count]) |pin| {
+        matched |= @intFromBool(std.crypto.timing_safe.eql([32]u8, digest, pin));
+    }
+    if (matched == 0) {
+        c.X509_STORE_CTX_set_error(sc, c.X509_V_ERR_APPLICATION_VERIFICATION);
+        return 0;
+    }
+    return 1;
 }
 
 /// Creates a hardened client `SSL_CTX` with fail-closed peer verification and pinned PQ hybrid groups.
 pub fn createClientCtx(cfg: ClientCtxConfig) !*anyopaque {
     if (cfg.trust_mode == .spki_pin_only) {
         if (!cfg.verify_peer or cfg.insecure_skip_verify) return error.InvalidVerifyConfig;
+        if (cfg.spki_sha256_pins.len == 0) return error.EmptySpkiPinSet;
+        if (cfg.spki_sha256_pins.len > max_spki_pins) return error.TooManySpkiPins;
     } else {
         if (!cfg.verify_peer and !cfg.insecure_skip_verify) return error.InsecureOptInRequired;
         if (cfg.verify_peer and cfg.insecure_skip_verify) return error.InvalidVerifyConfig;
@@ -237,8 +329,19 @@ pub fn createClientCtx(cfg: ClientCtxConfig) !*anyopaque {
     if (c.SSL_CTX_set1_groups_list(ctx, cfg.groups.ptr) != 1) return error.SslGroupsFailed;
 
     if (cfg.trust_mode == .spki_pin_only) {
+        const ex_idx = try getSpkiPinExIndex();
+        const raw_store = c.OPENSSL_malloc(@sizeOf(SpkiPinStore)) orelse return error.OutOfMemory;
+        const store: *SpkiPinStore = @ptrCast(@alignCast(raw_store));
+        store.* = .{ .count = @intCast(cfg.spki_sha256_pins.len), .pins = @splat(@splat(0)) };
+        for (cfg.spki_sha256_pins, 0..) |pin, i| {
+            store.pins[i] = pin;
+        }
+        if (c.SSL_CTX_set_ex_data(ctx, ex_idx, raw_store) != 1) {
+            c.OPENSSL_free(raw_store);
+            return error.SslCtxInitFailed;
+        }
         c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
-        c.SSL_CTX_set_cert_verify_callback(ctx, certVerifyAllowPinOnlyCb, null);
+        c.SSL_CTX_set_cert_verify_callback(ctx, certVerifySpkiPinOnlyCb, raw_store);
     } else if (cfg.verify_peer) {
         if (cfg.use_default_verify_paths) {
             try loadSystemTrustStore(ctx);
@@ -471,15 +574,25 @@ test "tls.ctx createClientCtx validates all four verify_peer/insecure_skip_verif
         error.InvalidVerifyConfig,
         createClientCtx(.{ .trust_mode = .spki_pin_only, .verify_peer = false, .insecure_skip_verify = false }),
     );
+    const sample_pins = [_][32]u8{@splat(0x42)};
+    const too_many_pins: [max_spki_pins + 1][32]u8 = @splat(@splat(0x42));
     try std.testing.expectError(
         error.InvalidVerifyConfig,
-        createClientCtx(.{ .trust_mode = .spki_pin_only, .verify_peer = false, .insecure_skip_verify = true }),
+        createClientCtx(.{ .trust_mode = .spki_pin_only, .verify_peer = false, .insecure_skip_verify = true, .spki_sha256_pins = &sample_pins }),
     );
     try std.testing.expectError(
         error.InvalidVerifyConfig,
-        createClientCtx(.{ .trust_mode = .spki_pin_only, .verify_peer = true, .insecure_skip_verify = true }),
+        createClientCtx(.{ .trust_mode = .spki_pin_only, .verify_peer = true, .insecure_skip_verify = true, .spki_sha256_pins = &sample_pins }),
     );
-    const pin_only_raw = try createClientCtx(.{ .trust_mode = .spki_pin_only });
+    try std.testing.expectError(
+        error.EmptySpkiPinSet,
+        createClientCtx(.{ .trust_mode = .spki_pin_only }),
+    );
+    try std.testing.expectError(
+        error.TooManySpkiPins,
+        createClientCtx(.{ .trust_mode = .spki_pin_only, .spki_sha256_pins = &too_many_pins }),
+    );
+    const pin_only_raw = try createClientCtx(.{ .trust_mode = .spki_pin_only, .spki_sha256_pins = &sample_pins });
     defer freeCtx(pin_only_raw);
     const pin_only_ctx: *c.SSL_CTX = @ptrCast(@alignCast(pin_only_raw));
     try std.testing.expectEqual(@as(c_int, c.SSL_VERIFY_PEER), c.SSL_CTX_get_verify_mode(pin_only_ctx));
