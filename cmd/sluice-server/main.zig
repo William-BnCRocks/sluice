@@ -1621,11 +1621,16 @@ const H3Job = struct {
 };
 
 fn h3WorkerMain(job: H3Job) void {
+    if (job.h3_max == 0) return;
     var auth = job.auth;
-    var served: u32 = 0;
-    while (served < job.h3_max) : (served += 1) {
-        http_wire.quic_h3.serveOneH3WithSource(job.io, job.sock, .{ .reloadable = job.tls_slot }, .{ .request = h3AppDispatch }, &auth) catch break;
-    }
+    http_wire.quic_h3.serveH3WithSource(
+        job.io,
+        job.sock,
+        .{ .reloadable = job.tls_slot },
+        .{ .request = h3AppDispatch },
+        &auth,
+        .{ .max_exchanges = job.h3_max },
+    ) catch {};
 }
 
 test "admin replies retain their own formatted response until consumed" {
