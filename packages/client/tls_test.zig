@@ -1093,7 +1093,8 @@ test "requestTls13 spki_pin_only authenticates via pin set, ignores CA/SAN/expir
             .pkey = leaf_pkey,
             .saw_client_cert = &saw_client_cert,
         }});
-        defer th.join();
+        var joined = false;
+        defer if (!joined) th.join();
 
         var reach_mtls: root.AbortReach = .after_request_write;
         const wrong_pins = [_][32]u8{ other_pin_a, other_pin_b };
@@ -1105,6 +1106,8 @@ test "requestTls13 spki_pin_only authenticates via pin set, ignores CA/SAN/expir
             .expected_spki_sha256_pins = &wrong_pins,
             .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2_000, .total_timeout_ms = 5_000, .abort_reach = &reach_mtls },
         }, &wire, &rbuf));
+        th.join();
+        joined = true;
         try std.testing.expectEqual(root.AbortReach.before_request_write, reach_mtls);
         try std.testing.expect(!saw_client_cert.load(.acquire));
     }
