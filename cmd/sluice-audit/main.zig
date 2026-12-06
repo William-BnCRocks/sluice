@@ -107,37 +107,88 @@ pub fn formatHostHeader(cfg: AuditConfig, buf: []u8) ![]const u8 {
         try std.fmt.bufPrint(buf, "{s}:{d}", .{ raw, cfg.port });
 }
 
-/// Parses an IPv4/IPv6 literal or resolves a DNS hostname to a concrete dial target.
+pub const probe_req_buf_size: usize = 2048;
+pub const max_resolved_addrs: usize = 16;
+
+pub const ResolvedTargets = struct {
+    addrs: [max_resolved_addrs]std.Io.net.IpAddress = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const ResolvedTargets) []const std.Io.net.IpAddress {
+        return self.addrs[0..self.len];
+    }
+
+    pub fn append(self: *ResolvedTargets, addr: std.Io.net.IpAddress) void {
+        if (self.len < self.addrs.len) {
+            self.addrs[self.len] = addr;
+            self.len += 1;
+        }
+    }
+};
+
+pub fn formatAdminProbeRequest(host_hdr: []const u8, token: []const u8, buf: []u8) ![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "GET /admin/acme/status HTTP/1.1\r\nHost: {s}\r\nAuthorization: Bearer {s}\r\nConnection: close\r\n\r\n",
+        .{ host_hdr, token },
+    );
+}
+
+/// Parses an IPv4/IPv6 literal or resolves a DNS hostname to a bounded list of dial targets.
 /// Never falls back silently to loopback on unparseable or unresolvable inputs.
-pub fn resolveTargetIp(io: std.Io, host: []const u8, port: u16) !std.Io.net.IpAddress {
+pub fn resolveTargetIps(io: std.Io, host: []const u8, port: u16) !ResolvedTargets {
     if (host.len == 0 or host.len >= 256) return error.InvalidHost;
+    var targets = ResolvedTargets{};
     if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
-        return std.Io.net.IpAddress.parseIp6(host[1 .. host.len - 1], port) catch return error.InvalidHost;
+        const ip6 = std.Io.net.IpAddress.parseIp6(host[1 .. host.len - 1], port) catch return error.InvalidHost;
+        targets.append(ip6);
+        return targets;
     }
     if (std.Io.net.IpAddress.parse(host, port)) |ip| {
-        return ip;
+        targets.append(ip);
+        return targets;
     } else |_| {}
     if (std.mem.eql(u8, host, "localhost")) {
-        return .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
+        targets.append(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } });
+        targets.append(.{ .ip6 = .{ .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, .port = port } });
+        return targets;
     }
 
     const hostname = std.Io.net.HostName.init(host) catch return error.InvalidHost;
-    var results: [16]std.Io.net.HostName.LookupResult = undefined;
+    var results: [max_resolved_addrs]std.Io.net.HostName.LookupResult = undefined;
     var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&results);
     var future = io.async(std.Io.net.HostName.lookup, .{ hostname, io, &queue, .{ .port = port } });
     defer future.cancel(io) catch {};
 
-    var first_ip: ?std.Io.net.IpAddress = null;
     while (queue.getOne(io)) |result| switch (result) {
-        .address => |address| if (first_ip == null) {
-            first_ip = address;
-        },
+        .address => |address| targets.append(address),
         .canonical_name => {},
     } else |err| switch (err) {
         error.Canceled => |e| return e,
         error.Closed => try future.await(io),
     }
-    return first_ip orelse error.UnknownHostName;
+    if (targets.len == 0) return error.UnknownHostName;
+    return targets;
+}
+
+/// Parses an IPv4/IPv6 literal or resolves a DNS hostname to its first concrete dial target.
+/// Never falls back silently to loopback on unparseable or unresolvable inputs.
+pub fn resolveTargetIp(io: std.Io, host: []const u8, port: u16) !std.Io.net.IpAddress {
+    const targets = try resolveTargetIps(io, host, port);
+    return targets.addrs[0];
+}
+
+fn connectAny(io: std.Io, addrs: []const std.Io.net.IpAddress) !core_io.os_driver.TcpStream {
+    if (addrs.len == 0) return error.UnknownHostName;
+    var last_err: anyerror = error.UnknownHostName;
+    for (addrs) |addr| {
+        if (core_io.os_driver.TcpStream.connectIp(io, addr)) |stream| {
+            return stream;
+        } else |err| {
+            last_err = err;
+        }
+    }
+    return last_err;
 }
 
 fn createAuditClientCtx(io: std.Io, cfg: AuditConfig) !*anyopaque {
@@ -163,13 +214,13 @@ fn createAuditClientCtx(io: std.Io, cfg: AuditConfig) !*anyopaque {
     return ctx_raw;
 }
 
-fn tlsRawExchange(io: std.Io, addr: std.Io.net.IpAddress, cfg: AuditConfig, raw_req: []const u8, resp_buf: []u8) !u16 {
+fn tlsRawExchangeAddrs(io: std.Io, addrs: []const std.Io.net.IpAddress, cfg: AuditConfig, raw_req: []const u8, resp_buf: []u8) !u16 {
     if (comptime !build_options.enable_tls) return error.CryptoDisabled;
     const ctx_raw = try createAuditClientCtx(io, cfg);
     defer tls.ctx.freeCtx(ctx_raw);
     const ctx: *c.SSL_CTX = @ptrCast(@alignCast(ctx_raw));
 
-    var stream = try core_io.os_driver.TcpStream.connectIp(io, addr);
+    var stream = try connectAny(io, addrs);
     defer stream.close(io);
     stream.setTimeouts(3_000, 3_000);
 
@@ -187,20 +238,24 @@ fn tlsRawExchange(io: std.Io, addr: std.Io.net.IpAddress, cfg: AuditConfig, raw_
     return std.fmt.parseInt(u16, resp[9..12], 10) catch error.InvalidHttpResponse;
 }
 
-fn probeStatus(io: std.Io, addr: std.Io.net.IpAddress, cfg: AuditConfig, raw_req: []const u8, resp_buf: []u8) u16 {
-    return tlsRawExchange(io, addr, cfg, raw_req, resp_buf) catch |err| {
+fn tlsRawExchange(io: std.Io, addr: std.Io.net.IpAddress, cfg: AuditConfig, raw_req: []const u8, resp_buf: []u8) !u16 {
+    return tlsRawExchangeAddrs(io, &.{addr}, cfg, raw_req, resp_buf);
+}
+
+fn probeStatus(io: std.Io, addrs: []const std.Io.net.IpAddress, cfg: AuditConfig, raw_req: []const u8, resp_buf: []u8) u16 {
+    return tlsRawExchangeAddrs(io, addrs, cfg, raw_req, resp_buf) catch |err| {
         std.debug.print("  tls error: {s}\n", .{@errorName(err)});
         return 0;
     };
 }
 
-fn probeTls12Downgrade(io: std.Io, addr: std.Io.net.IpAddress) bool {
+fn probeTls12Downgrade(io: std.Io, addrs: []const std.Io.net.IpAddress) bool {
     if (comptime !build_options.enable_tls) return false;
     const ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return false;
     defer c.SSL_CTX_free(ctx);
     _ = c.SSL_CTX_set_max_proto_version(ctx, c.TLS1_2_VERSION);
 
-    var stream = core_io.os_driver.TcpStream.connectIp(io, addr) catch return false;
+    var stream = connectAny(io, addrs) catch return false;
     defer stream.close(io);
     stream.setTimeouts(2_000, 2_000);
 
@@ -233,49 +288,50 @@ pub fn main(init: std.process.Init) !void {
         return error.CryptoDisabled;
     }
 
-    const addr = try resolveTargetIp(io, cfg.host, cfg.port);
+    const targets = try resolveTargetIps(io, cfg.host, cfg.port);
+    const addrs = targets.slice();
     var host_hdr_buf: [280]u8 = undefined;
     const host_hdr = try formatHostHeader(cfg, &host_hdr_buf);
-    var req_buf: [1024]u8 = undefined;
+    var req_buf: [probe_req_buf_size]u8 = undefined;
     var resp_buf: [2048]u8 = undefined;
     var failures: u32 = 0;
 
     // 1. TLS 1.2 downgrade must be rejected
-    const p1 = probeTls12Downgrade(io, addr);
+    const p1 = probeTls12Downgrade(io, addrs);
     std.debug.print("[{s}] probe 1: TLS 1.2 downgrade rejected\n", .{if (p1) "PASS" else "FAIL"});
     if (!p1) failures += 1;
 
     // 2. HTTP/1.1 CL + TE smuggling must return 400
     const req2 = try std.fmt.bufPrint(&req_buf, "POST /healthz HTTP/1.1\r\nHost: {s}\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello", .{host_hdr});
-    const s2 = probeStatus(io, addr, cfg, req2, &resp_buf);
+    const s2 = probeStatus(io, addrs, cfg, req2, &resp_buf);
     const p2 = (s2 == 400);
     std.debug.print("[{s}] probe 2: CL+TE smuggling rejected (status={d})\n", .{ if (p2) "PASS" else "FAIL", s2 });
     if (!p2) failures += 1;
 
     // 3. Duplicate Content-Length must return 400
     const req3 = try std.fmt.bufPrint(&req_buf, "POST /healthz HTTP/1.1\r\nHost: {s}\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello", .{host_hdr});
-    const s3 = probeStatus(io, addr, cfg, req3, &resp_buf);
+    const s3 = probeStatus(io, addrs, cfg, req3, &resp_buf);
     const p3 = (s3 == 400);
     std.debug.print("[{s}] probe 3: duplicate Content-Length rejected (status={d})\n", .{ if (p3) "PASS" else "FAIL", s3 });
     if (!p3) failures += 1;
 
     // 4. Oversized body must return 413
     const req4 = try std.fmt.bufPrint(&req_buf, "POST /healthz HTTP/1.1\r\nHost: {s}\r\nContent-Length: 99999999\r\n\r\nhi", .{host_hdr});
-    const s4 = probeStatus(io, addr, cfg, req4, &resp_buf);
+    const s4 = probeStatus(io, addrs, cfg, req4, &resp_buf);
     const p4 = (s4 == 413);
     std.debug.print("[{s}] probe 4: oversized Content-Length -> 413 (status={d})\n", .{ if (p4) "PASS" else "FAIL", s4 });
     if (!p4) failures += 1;
 
     // 5. Path traversal must return 400 or 404
     const req5 = try std.fmt.bufPrint(&req_buf, "GET /static/../../etc/passwd HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{host_hdr});
-    const s5 = probeStatus(io, addr, cfg, req5, &resp_buf);
+    const s5 = probeStatus(io, addrs, cfg, req5, &resp_buf);
     const p5 = (s5 == 400 or s5 == 404);
     std.debug.print("[{s}] probe 5: path traversal blocked (status={d})\n", .{ if (p5) "PASS" else "FAIL", s5 });
     if (!p5) failures += 1;
 
     // 6. Cross-site CSRF on mutating POST must return 403
     const req6 = try std.fmt.bufPrint(&req_buf, "POST /upload HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 0\r\n\r\n", .{host_hdr});
-    const s6 = probeStatus(io, addr, cfg, req6, &resp_buf);
+    const s6 = probeStatus(io, addrs, cfg, req6, &resp_buf);
     const p6 = (s6 == 403);
     std.debug.print("[{s}] probe 6: cross-site POST CSRF blocked (status={d})\n", .{ if (p6) "PASS" else "FAIL", s6 });
     if (!p6) failures += 1;
@@ -283,13 +339,9 @@ pub fn main(init: std.process.Init) !void {
     // 7. Admin Bearer token gate (when --admin-token is provided; peer is verified before sending)
     if (cfg.admin_token) |tok| {
         const req7a = try std.fmt.bufPrint(&req_buf, "GET /admin/acme/status HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{host_hdr});
-        const s7a = probeStatus(io, addr, cfg, req7a, &resp_buf);
-        const req7b = try std.fmt.bufPrint(
-            &req_buf,
-            "GET /admin/acme/status HTTP/1.1\r\nHost: {s}\r\nAuthorization: Bearer {s}\r\nConnection: close\r\n\r\n",
-            .{ host_hdr, tok },
-        );
-        const s7b = probeStatus(io, addr, cfg, req7b, &resp_buf);
+        const s7a = probeStatus(io, addrs, cfg, req7a, &resp_buf);
+        const req7b = try formatAdminProbeRequest(host_hdr, tok, &req_buf);
+        const s7b = probeStatus(io, addrs, cfg, req7b, &resp_buf);
         const p7 = (s7a == 401 and s7b == 200);
         std.debug.print("[{s}] probe 7: admin auth gate (no_auth={d}, with_bearer={d})\n", .{ if (p7) "PASS" else "FAIL", s7a, s7b });
         if (!p7) failures += 1;
@@ -306,7 +358,7 @@ pub fn main(init: std.process.Init) !void {
         for (&slow_streams) |*maybe_st| if (maybe_st.*) |*st| st.close(io);
     }
     for (0..2) |i| {
-        if (core_io.os_driver.TcpStream.connectIp(io, addr)) |st| {
+        if (connectAny(io, addrs)) |st| {
             slow_streams[i] = st;
             if (c.SSL_new(slow_ctx)) |s| {
                 slow_ssls[i] = s;
@@ -319,7 +371,7 @@ pub fn main(init: std.process.Init) !void {
         } else |_| {}
     }
     const req8 = try std.fmt.bufPrint(&req_buf, "GET /healthz HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{host_hdr});
-    const s8 = probeStatus(io, addr, cfg, req8, &resp_buf);
+    const s8 = probeStatus(io, addrs, cfg, req8, &resp_buf);
     const p8 = (s8 == 200);
     std.debug.print("[{s}] probe 8: healthy /healthz served under slowloris peers (status={d})\n", .{ if (p8) "PASS" else "FAIL", s8 });
     if (!p8) failures += 1;
@@ -380,6 +432,51 @@ test "formatHostHeader and resolveTargetIp handle IPv4, IPv6, and reject invalid
     try std.testing.expectEqual(@as(u16, 8443), local.getPort());
     try std.testing.expectError(error.InvalidHost, resolveTargetIp(io, "[not-an-ip6]", 8443));
     try std.testing.expectError(error.InvalidHost, resolveTargetIp(io, "bad host name!", 8443));
+}
+
+test "formatAdminProbeRequest handles max server-name, port, and long admin-token within probe_req_buf_size" {
+    const long_name: [250]u8 = @splat('a');
+    const long_token: [1024]u8 = @splat('t');
+    const cfg = AuditConfig{
+        .host = "127.0.0.1",
+        .port = 18444,
+        .server_name = &long_name,
+        .admin_token = &long_token,
+    };
+    try cfg.validate();
+
+    var host_hdr_buf: [280]u8 = undefined;
+    const host_hdr = try formatHostHeader(cfg, &host_hdr_buf);
+    var req_buf: [probe_req_buf_size]u8 = undefined;
+    const req = try formatAdminProbeRequest(host_hdr, cfg.admin_token.?, &req_buf);
+    try std.testing.expect(req.len > 1024 and req.len <= probe_req_buf_size);
+    try std.testing.expect(std.mem.indexOf(u8, req, ":18444\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req, "Authorization: Bearer ") != null);
+}
+
+test "resolveTargetIps and connectAny fall back across multiple resolved addresses" {
+    const io = std.testing.io;
+    const local_targets = try resolveTargetIps(io, "localhost", 8443);
+    try std.testing.expectEqual(@as(usize, 2), local_targets.len);
+    try std.testing.expectEqual(@as(u16, 8443), local_targets.addrs[0].getPort());
+    try std.testing.expectEqual(@as(u16, 8443), local_targets.addrs[1].getPort());
+
+    if (comptime builtin.os.tag == .windows) return;
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+    defer listener.close(io);
+    const live_port = listener.bound_addr.port;
+
+    // First address is unreachable (closed/unlistening IPv6 loopback on live_port),
+    // second address is the listening IPv4 loopback socket.
+    const candidates = [_]std.Io.net.IpAddress{
+        .{ .ip6 = .{ .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, .port = live_port } },
+        .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = live_port } },
+    };
+    var stream = try connectAny(io, &candidates);
+    defer stream.close(io);
+    var accepted = try listener.accept(io);
+    accepted.close(io);
 }
 
 test "tlsRawExchange verifies peer certificate and SAN (rejecting CN-only) before transmitting credentials" {
