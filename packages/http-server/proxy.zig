@@ -85,6 +85,31 @@ pub const ProxyConfig = struct {
         self.route_count += 1;
     }
 
+    pub fn addValidatedRoute(
+        self: *ProxyConfig,
+        host: []const u8,
+        path_prefix: []const u8,
+        upstream_host: []const u8,
+        upstream_port: u16,
+        strip_prefix: bool,
+    ) error{ TooManyRoutes, InputTooLong, InvalidUpstream }!void {
+        return self.addValidatedRouteWithOpts(host, path_prefix, upstream_host, upstream_port, strip_prefix, true, true);
+    }
+
+    pub fn addValidatedRouteWithOpts(
+        self: *ProxyConfig,
+        host: []const u8,
+        path_prefix: []const u8,
+        upstream_host: []const u8,
+        upstream_port: u16,
+        strip_prefix: bool,
+        preserve_host: bool,
+        overwrite_forwarded: bool,
+    ) error{ TooManyRoutes, InputTooLong, InvalidUpstream }!void {
+        if (upstream_port == 0 or parseIpv4OrLocalhost(upstream_host) == null) return error.InvalidUpstream;
+        return self.addRouteWithOpts(host, path_prefix, upstream_host, upstream_port, strip_prefix, preserve_host, overwrite_forwarded);
+    }
+
     /// Selects the most specific matching route (exact host + longest segment-aware path_prefix) for `(host, path)`.
     pub fn matchRoute(self: *const ProxyConfig, host: ?[]const u8, path: []const u8) ?*const ProxyRoute {
         assert(self.route_count <= routes_max);
@@ -142,8 +167,8 @@ pub const ProxyConfig = struct {
     const JsonRoute = struct {
         host: []const u8 = "",
         path_prefix: []const u8 = "/",
-        upstream_host: []const u8 = "127.0.0.1",
-        upstream_port: u16 = 8080,
+        upstream_host: []const u8,
+        upstream_port: u16,
         strip_prefix: bool = false,
         preserve_host: bool = true,
         overwrite_forwarded: bool = true,
@@ -165,7 +190,7 @@ pub const ProxyConfig = struct {
         var stack_mem: [32768]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&stack_mem);
         const parsed = try std.json.parseFromSlice(JsonDoc, fba.allocator(), raw, .{
-            .ignore_unknown_fields = true,
+            .ignore_unknown_fields = false,
         });
         defer parsed.deinit();
 
@@ -181,7 +206,7 @@ pub const ProxyConfig = struct {
         if (doc.acme_directory_url) |v| try cfg.acme_directory_url.set(v);
 
         for (doc.routes) |r| {
-            try cfg.addRouteWithOpts(
+            try cfg.addValidatedRouteWithOpts(
                 r.host,
                 r.path_prefix,
                 r.upstream_host,
@@ -375,11 +400,20 @@ pub fn formatUpstreamRequestWithPersistence(
     return out[0..pos];
 }
 
-/// Parses a `host:port` specification into host slice and port integer.
+/// Parses a strict IPv4 literal or `"localhost"` into its 4-byte IPv4 address.
+/// Returns `null` for unparsable hosts, DNS names, or addresses with whitespace/ports
+/// so callers fail closed instead of silently falling back to loopback.
+pub fn parseIpv4OrLocalhost(host: []const u8) ?[4]u8 {
+    if (std.mem.eql(u8, host, "localhost")) return .{ 127, 0, 0, 1 };
+    const addr = std.Io.net.Ip4Address.parse(host, 0) catch return null;
+    return addr.bytes;
+}
+
+/// Parses and validates a `host:port` specification into an IPv4/`localhost` host slice and non-zero port.
 pub fn parseHostPort(spec: []const u8) !struct { host: []const u8, port: u16 } {
     const colon = std.mem.lastIndexOfScalar(u8, spec, ':') orelse return error.InvalidUpstream;
     const host = spec[0..colon];
-    if (host.len == 0) return error.InvalidUpstream;
+    if (host.len == 0 or parseIpv4OrLocalhost(host) == null) return error.InvalidUpstream;
     const port = try std.fmt.parseInt(u16, spec[colon + 1 ..], 10);
     if (port == 0) return error.InvalidUpstream;
     return .{ .host = host, .port = port };
@@ -490,7 +524,7 @@ test "formatUpstreamRequest prevents Connection: Content-Length and de-chunked b
     const json =
         \\{
         \\  "routes": [
-        \\    { "host": "api.example.com", "path_prefix": "/", "upstream": "127.0.0.1:8080" }
+        \\    { "host": "api.example.com", "path_prefix": "/", "upstream_host": "127.0.0.1", "upstream_port": 8080 }
         \\  ]
         \\}
     ;
@@ -610,4 +644,71 @@ test "ProxyConfig.matchRoute enforces IPv6 canonical matching, absolute-form aut
         &out,
     );
     try std.testing.expect(std.mem.startsWith(u8, opt_fwd, "OPTIONS * HTTP/1.1\r\n"));
+}
+
+test "parseIpv4OrLocalhost and ProxyConfig reject unparsable or DNS upstreams fail-closed" {
+    try std.testing.expectEqual(@as(?[4]u8, .{ 127, 0, 0, 1 }), parseIpv4OrLocalhost("localhost"));
+    try std.testing.expectEqual(@as(?[4]u8, .{ 10, 0, 0, 5 }), parseIpv4OrLocalhost("10.0.0.5"));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4OrLocalhost(""));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4OrLocalhost("backend.internal"));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4OrLocalhost("127.0.0.256"));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4OrLocalhost("127.0.0.1:8080"));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4OrLocalhost(" 127.0.0.1"));
+    try std.testing.expectEqual(@as(?[4]u8, null), parseIpv4OrLocalhost("::1"));
+
+    var cfg = ProxyConfig{};
+    try std.testing.expectError(error.InvalidUpstream, cfg.addValidatedRoute("api.example.com", "/", "backend.internal", 8080, false));
+    try std.testing.expectError(error.InvalidUpstream, cfg.addValidatedRoute("api.example.com", "/", "127.0.0.1", 0, false));
+    try std.testing.expectEqual(@as(u32, 0), cfg.route_count);
+
+    // Existing addRoute signature preserves its original error{ TooManyRoutes, InputTooLong } error set.
+    const LegacyCaller = struct {
+        fn call(c: *ProxyConfig) error{ TooManyRoutes, InputTooLong }!void {
+            try c.addRoute("api.example.com", "/", "127.0.0.1", 9001, false);
+        }
+    };
+    try LegacyCaller.call(&cfg);
+    try std.testing.expectEqual(@as(u32, 1), cfg.route_count);
+
+    const bad_json =
+        \\{
+        \\  "routes": [
+        \\    { "host": "api.example.com", "path_prefix": "/", "upstream_host": "backend.internal", "upstream_port": 8080 }
+        \\  ]
+        \\}
+    ;
+    try std.testing.expectError(error.InvalidUpstream, ProxyConfig.parseJson(bad_json));
+
+    // Misspelled or missing upstream keys in JSON must fail closed rather than silently defaulting to loopback.
+    const typo_json =
+        \\{
+        \\  "routes": [
+        \\    { "host": "api.example.com", "path_prefix": "/", "upsteam_host": "192.0.2.17", "upstream_port": 8080 }
+        \\  ]
+        \\}
+    ;
+    try std.testing.expectError(error.UnknownField, ProxyConfig.parseJson(typo_json));
+
+    const missing_upstream_json =
+        \\{
+        \\  "routes": [
+        \\    { "host": "api.example.com", "path_prefix": "/" }
+        \\  ]
+        \\}
+    ;
+    try std.testing.expectError(error.MissingField, ProxyConfig.parseJson(missing_upstream_json));
+
+    // CLI host:port specs (--upstream, --acme-server) must also reject non-IPv4/non-localhost hosts fail-closed.
+    const ok_ip = try parseHostPort("127.0.0.1:8080");
+    try std.testing.expectEqualStrings("127.0.0.1", ok_ip.host);
+    try std.testing.expectEqual(@as(u16, 8080), ok_ip.port);
+    const ok_local = try parseHostPort("localhost:443");
+    try std.testing.expectEqualStrings("localhost", ok_local.host);
+    try std.testing.expectEqual(@as(u16, 443), ok_local.port);
+    try std.testing.expectError(error.InvalidUpstream, parseHostPort("backend.internal:8080"));
+    try std.testing.expectError(error.InvalidUpstream, parseHostPort("acme.example.com:8443"));
+    try std.testing.expectError(error.InvalidUpstream, parseHostPort("127.0.0.256:8080"));
+    try std.testing.expectError(error.InvalidUpstream, parseHostPort("127.0.0.1:0"));
+    try std.testing.expectError(error.InvalidUpstream, parseHostPort(":8080"));
+    try std.testing.expectError(error.InvalidUpstream, parseHostPort("127.0.0.1"));
 }
