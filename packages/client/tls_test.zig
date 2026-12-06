@@ -813,3 +813,228 @@ test "requestTls13 enforces multi-pin SPKI rotation, no-resumption mTLS, and pre
     try std.testing.expectEqual(@as(u16, 200), res2.status);
     try std.testing.expectEqual(@as(u32, 0), reused_sessions.load(.monotonic));
 }
+
+var test_wrong_signing_key: if (build_options.enable_tls) ?*c.EVP_PKEY else void = if (build_options.enable_tls) null else {};
+
+fn wrongKeySignCb(
+    _: ?*c.SSL,
+    out: [*c]u8,
+    out_len: [*c]usize,
+    max_out: usize,
+    _: u16,
+    in: [*c]const u8,
+    in_len: usize,
+) callconv(.c) c.ssl_private_key_result_t {
+    if (comptime !build_options.enable_tls) return c.ssl_private_key_failure;
+    const pkey = test_wrong_signing_key orelse return c.ssl_private_key_failure;
+    const md_ctx = c.EVP_MD_CTX_new() orelse return c.ssl_private_key_failure;
+    defer c.EVP_MD_CTX_free(md_ctx);
+    if (c.EVP_DigestSignInit(md_ctx, null, c.EVP_sha256(), null, pkey) != 1) return c.ssl_private_key_failure;
+    var sig_len: usize = max_out;
+    if (c.EVP_DigestSign(md_ctx, out, &sig_len, in, in_len) != 1) return c.ssl_private_key_failure;
+    out_len.* = sig_len;
+    return c.ssl_private_key_success;
+}
+
+fn wrongKeyDecryptCb(
+    _: ?*c.SSL,
+    _: [*c]u8,
+    _: [*c]usize,
+    _: usize,
+    _: [*c]const u8,
+    _: usize,
+) callconv(.c) c.ssl_private_key_result_t {
+    return c.ssl_private_key_failure;
+}
+
+fn wrongKeyCompleteCb(
+    _: ?*c.SSL,
+    _: [*c]u8,
+    _: [*c]usize,
+    _: usize,
+) callconv(.c) c.ssl_private_key_result_t {
+    return c.ssl_private_key_failure;
+}
+
+test "requestTls13 spki_pin_only authenticates via pin set, ignores CA/SAN/expiry, and rejects mismatched private key" {
+    if (comptime !build_options.enable_tls or builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    // Issue a self-signed leaf with a mismatched SAN and an expired validity window.
+    var leaf = try pki.x509.issueLeaf(null, "wrong-host.invalid", "DNS:wrong-host.invalid", .server_auth, 701, 3600);
+    defer leaf.deinit();
+    const leaf_cert: *c.X509 = @ptrCast(leaf.cert);
+    const leaf_pkey: *c.EVP_PKEY = @ptrCast(leaf.pkey);
+    _ = c.X509_gmtime_adj(c.X509_getm_notBefore(leaf_cert), -7200);
+    _ = c.X509_gmtime_adj(c.X509_getm_notAfter(leaf_cert), -3600);
+    try std.testing.expect(c.X509_sign(leaf_cert, leaf_pkey, c.EVP_sha256()) > 0);
+    const leaf_pin = try pki.x509.computeSpkiSha256(leaf_cert);
+
+    // Second independent keypair used to forge CertificateVerify with a mismatched private key.
+    var wrong_leaf = try pki.x509.issueLeaf(null, "wrong-key.invalid", "DNS:wrong-key.invalid", .server_auth, 702, 3600);
+    defer wrong_leaf.deinit();
+
+    const PinSrv = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        cert: *c.X509,
+        pkey: ?*c.EVP_PKEY,
+        use_wrong_key_method: bool,
+        accept_count: u32,
+        stop: *std.atomic.Value(bool),
+
+        fn run(s: @This()) void {
+            const srv_ctx_raw = tls.ctx.createServerCtx(.{}) catch return;
+            defer tls.ctx.freeCtx(srv_ctx_raw);
+            const srv_ctx: *c.SSL_CTX = @ptrCast(@alignCast(srv_ctx_raw));
+            if (c.SSL_CTX_use_certificate(srv_ctx, s.cert) != 1) return;
+            const wrong_method = c.SSL_PRIVATE_KEY_METHOD{
+                .sign = wrongKeySignCb,
+                .decrypt = wrongKeyDecryptCb,
+                .complete = wrongKeyCompleteCb,
+            };
+            if (s.use_wrong_key_method) {
+                c.SSL_CTX_set_private_key_method(srv_ctx, &wrong_method);
+            } else {
+                const pk = s.pkey orelse return;
+                if (c.SSL_CTX_use_PrivateKey(srv_ctx, pk) != 1) return;
+            }
+
+            var handled: u32 = 0;
+            while (handled < s.accept_count and !s.stop.load(.acquire)) {
+                if (!s.listener.waitReadable(50)) continue;
+                var stream = s.listener.accept(s.io) catch return;
+                defer stream.close(s.io);
+                handled += 1;
+                stream.setTimeouts(2_000, 2_000);
+                const ssl = c.SSL_new(srv_ctx) orelse continue;
+                defer c.SSL_free(ssl);
+                if (c.SSL_set_fd(ssl, stream.handle()) != 1) continue;
+                if (c.SSL_accept(ssl) != 1) continue;
+                var rbuf: [1024]u8 = undefined;
+                const n = c.SSL_read(ssl, &rbuf, rbuf.len);
+                if (n > 0) {
+                    const resp = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\npin-ok";
+                    _ = c.SSL_write(ssl, resp.ptr, @intCast(resp.len));
+                }
+                _ = c.SSL_shutdown(ssl);
+            }
+        }
+    };
+
+    var wire: [1024]u8 = undefined;
+    var rbuf: [1024]u8 = undefined;
+    const other_pin_a: [32]u8 = @splat(0x11);
+    const other_pin_b: [32]u8 = @splat(0x22);
+
+    // 1. Fail-closed config checks before dialing.
+    const dummy_addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 1 };
+    const empty_pins = [_][32]u8{};
+    var reach_cfg: root.AbortReach = .after_request_write;
+    try std.testing.expectError(error.EmptySpkiPinSet, requestTls13(io, dummy_addr, .{
+        .server_name = "localhost",
+        .trust_mode = .spki_pin_only,
+        .request = .{ .enforce_ssrf = false, .abort_reach = &reach_cfg },
+    }, &wire, &rbuf));
+    try std.testing.expectEqual(root.AbortReach.before_request_write, reach_cfg);
+
+    try std.testing.expectError(error.EmptySpkiPinSet, requestTls13(io, dummy_addr, .{
+        .server_name = "localhost",
+        .trust_mode = .spki_pin_only,
+        .expected_spki_sha256_pins = &empty_pins,
+        .request = .{ .enforce_ssrf = false },
+    }, &wire, &rbuf));
+
+    try std.testing.expectError(error.InvalidVerifyConfig, requestTls13(io, dummy_addr, .{
+        .server_name = "localhost",
+        .trust_mode = .spki_pin_only,
+        .verify_peer = false,
+        .expected_spki_sha256 = leaf_pin,
+        .request = .{ .enforce_ssrf = false },
+    }, &wire, &rbuf));
+
+    // 2. Live loopback server with expired, untrusted, mismatched-SAN leaf.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+        var stop = std.atomic.Value(bool).init(false);
+        const th = try std.Thread.spawn(.{}, PinSrv.run, .{PinSrv{
+            .io = io,
+            .listener = &listener,
+            .cert = leaf_cert,
+            .pkey = leaf_pkey,
+            .use_wrong_key_method = false,
+            .accept_count = 3,
+            .stop = &stop,
+        }});
+        defer {
+            stop.store(true, .release);
+            th.join();
+        }
+
+        // Primary pin matches: succeeds despite untrusted CA, wrong SAN, and expired cert.
+        const primary_pins = [_][32]u8{ leaf_pin, other_pin_a };
+        const res1 = try requestTls13(io, listener.bound_addr, .{
+            .server_name = "localhost",
+            .trust_mode = .spki_pin_only,
+            .expected_spki_sha256_pins = &primary_pins,
+            .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2_000, .total_timeout_ms = 5_000 },
+        }, &wire, &rbuf);
+        try std.testing.expectEqual(@as(u16, 200), res1.status);
+        try std.testing.expectEqualStrings("pin-ok", res1.body);
+
+        // Rotated secondary pin matches: succeeds.
+        const rotated_pins = [_][32]u8{ other_pin_a, leaf_pin };
+        const res2 = try requestTls13(io, listener.bound_addr, .{
+            .server_name = "localhost",
+            .trust_mode = .spki_pin_only,
+            .expected_spki_sha256_pins = &rotated_pins,
+            .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2_000, .total_timeout_ms = 5_000 },
+        }, &wire, &rbuf);
+        try std.testing.expectEqual(@as(u16, 200), res2.status);
+        try std.testing.expectEqualStrings("pin-ok", res2.body);
+
+        // Wrong pin fails closed with SpkiPinMismatch before writing request bytes.
+        var reach_bad: root.AbortReach = .after_request_write;
+        const bad_pins = [_][32]u8{ other_pin_a, other_pin_b };
+        try std.testing.expectError(error.SpkiPinMismatch, requestTls13(io, listener.bound_addr, .{
+            .server_name = "localhost",
+            .trust_mode = .spki_pin_only,
+            .expected_spki_sha256_pins = &bad_pins,
+            .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2_000, .total_timeout_ms = 5_000, .abort_reach = &reach_bad },
+        }, &wire, &rbuf));
+        try std.testing.expectEqual(root.AbortReach.before_request_write, reach_bad);
+    }
+
+    // 3. Server presenting the pinned leaf cert but signing TLS 1.3 CertificateVerify with a mismatched private key fails handshake.
+    {
+        test_wrong_signing_key = @ptrCast(wrong_leaf.pkey);
+        defer test_wrong_signing_key = null;
+
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+        var stop = std.atomic.Value(bool).init(false);
+        const th = try std.Thread.spawn(.{}, PinSrv.run, .{PinSrv{
+            .io = io,
+            .listener = &listener,
+            .cert = leaf_cert,
+            .pkey = null,
+            .use_wrong_key_method = true,
+            .accept_count = 1,
+            .stop = &stop,
+        }});
+        defer {
+            stop.store(true, .release);
+            th.join();
+        }
+
+        var reach_key: root.AbortReach = .after_request_write;
+        try std.testing.expectError(error.TlsHandshakeFailed, requestTls13(io, listener.bound_addr, .{
+            .server_name = "localhost",
+            .trust_mode = .spki_pin_only,
+            .expected_spki_sha256 = leaf_pin,
+            .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2_000, .total_timeout_ms = 5_000, .abort_reach = &reach_key },
+        }, &wire, &rbuf));
+        try std.testing.expectEqual(root.AbortReach.before_request_write, reach_key);
+    }
+}
