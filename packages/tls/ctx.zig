@@ -295,12 +295,17 @@ pub const AlpnWire = struct {
     buf: [alpn_protocol_bytes_max + 1]u8 = @splat(0),
     len: u16 = 0,
 
+    pub fn isValid(self: *const AlpnWire) bool {
+        return self.len >= 2 and self.len <= self.buf.len and self.buf[0] == self.len - 1;
+    }
+
     pub fn wireBytes(self: *const AlpnWire) []const u8 {
+        if (!self.isValid()) return "";
         return self.buf[0..self.len];
     }
 
     pub fn protocol(self: *const AlpnWire) []const u8 {
-        if (self.len <= 1) return "";
+        if (!self.isValid()) return "";
         return self.buf[1..self.len];
     }
 };
@@ -324,7 +329,7 @@ fn alpnSelectExactCb(
 ) callconv(.c) c_int {
     if (comptime !build_options.enable_tls) return c.SSL_TLSEXT_ERR_ALERT_FATAL;
     const wire: *const AlpnWire = @ptrCast(@alignCast(arg orelse return c.SSL_TLSEXT_ERR_ALERT_FATAL));
-    if (wire.len <= 1) return c.SSL_TLSEXT_ERR_ALERT_FATAL;
+    if (!wire.isValid()) return c.SSL_TLSEXT_ERR_ALERT_FATAL;
     const rc = c.SSL_select_next_proto(
         @ptrCast(out),
         outlen,
@@ -337,13 +342,36 @@ fn alpnSelectExactCb(
     return c.SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
-/// Configures a server `SSL_CTX` to select only `wire.protocol()` via ALPN and fail closed
-/// with a fatal `no_application_protocol` alert on mismatch. Callers must keep `wire` at a
-/// stable address for the lifetime of `ctx_raw`, and must also verify `selectedAlpn(ssl)`
-/// after handshake completion to reject clients that omit the ALPN extension.
+fn clientHelloRequireAlpnCb(
+    ssl: ?*c.SSL,
+    al: ?*c_int,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    if (comptime !build_options.enable_tls) {
+        if (al) |a| a.* = c.SSL_AD_NO_APPLICATION_PROTOCOL;
+        return c.SSL_CLIENT_HELLO_ERROR;
+    }
+    const s = ssl orelse {
+        if (al) |a| a.* = c.SSL_AD_NO_APPLICATION_PROTOCOL;
+        return c.SSL_CLIENT_HELLO_ERROR;
+    };
+    var ext_ptr: [*c]const u8 = null;
+    var ext_len: usize = 0;
+    if (c.SSL_client_hello_get0_ext(s, c.TLSEXT_TYPE_application_layer_protocol_negotiation, &ext_ptr, &ext_len) != 1 or ext_len == 0) {
+        if (al) |a| a.* = c.SSL_AD_NO_APPLICATION_PROTOCOL;
+        return c.SSL_CLIENT_HELLO_ERROR;
+    }
+    return c.SSL_CLIENT_HELLO_SUCCESS;
+}
+
+/// Configures a server `SSL_CTX` to require the ALPN extension in ClientHello, select only
+/// `wire.protocol()`, and fail closed with a fatal `no_application_protocol` alert on omission
+/// or mismatch. Callers must keep `wire` at a stable address for the lifetime of `ctx_raw`, and
+/// should also verify `selectedAlpn(ssl)` after handshake completion as defense-in-depth.
 pub fn setServerAlpnExact(ctx_raw: *anyopaque, wire: *const AlpnWire) void {
     if (comptime !build_options.enable_tls) return;
     const ctx: *c.SSL_CTX = @ptrCast(@alignCast(ctx_raw));
+    c.SSL_CTX_set_client_hello_cb(ctx, clientHelloRequireAlpnCb, null);
     c.SSL_CTX_set_alpn_select_cb(ctx, alpnSelectExactCb, @ptrCast(@constCast(wire)));
 }
 
@@ -482,4 +510,40 @@ test "tls.ctx encodeAlpnProtocol validates length bounds and wire format" {
     try std.testing.expectEqual(@as(u16, 256), w_max.len);
     try std.testing.expectEqual(@as(u8, 255), w_max.buf[0]);
     try std.testing.expectEqualStrings(&max_ok, w_max.protocol());
+
+    // Malformed / directly constructed AlpnWire instances fail closed.
+    const empty_wire = AlpnWire{};
+    try std.testing.expect(!empty_wire.isValid());
+    try std.testing.expectEqualStrings("", empty_wire.wireBytes());
+    try std.testing.expectEqualStrings("", empty_wire.protocol());
+
+    const short_wire = AlpnWire{ .len = 1 };
+    try std.testing.expect(!short_wire.isValid());
+    try std.testing.expectEqualStrings("", short_wire.wireBytes());
+    try std.testing.expectEqualStrings("", short_wire.protocol());
+
+    const overlong_wire = AlpnWire{ .len = 300 };
+    try std.testing.expect(!overlong_wire.isValid());
+    try std.testing.expectEqualStrings("", overlong_wire.wireBytes());
+    try std.testing.expectEqualStrings("", overlong_wire.protocol());
+
+    var multi_wire = AlpnWire{ .len = 12 };
+    @memcpy(multi_wire.buf[0..12], "\x02h2\x08http/1.1");
+    try std.testing.expect(!multi_wire.isValid());
+    try std.testing.expectEqualStrings("", multi_wire.wireBytes());
+    try std.testing.expectEqualStrings("", multi_wire.protocol());
+
+    if (comptime build_options.enable_tls) {
+        var out_ptr: [*c]const u8 = null;
+        var out_len: u8 = 0;
+        const client_offer = "\x02h2\x08http/1.1";
+        try std.testing.expectEqual(
+            @as(c_int, c.SSL_TLSEXT_ERR_ALERT_FATAL),
+            alpnSelectExactCb(null, &out_ptr, &out_len, client_offer.ptr, client_offer.len, @ptrCast(@constCast(&overlong_wire))),
+        );
+        try std.testing.expectEqual(
+            @as(c_int, c.SSL_TLSEXT_ERR_ALERT_FATAL),
+            alpnSelectExactCb(null, &out_ptr, &out_len, client_offer.ptr, client_offer.len, @ptrCast(@constCast(&multi_wire))),
+        );
+    }
 }

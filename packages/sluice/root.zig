@@ -231,8 +231,8 @@ test "requestTls13 and TlsPump enforce custom ALPN fail-closed on match, mismatc
             .alpn_protocol = "other/1",
         }, &wire_scratch, &resp_buf));
 
-        // Client omitting ALPN fails closed against server requiring "proto/2".
-        const no_alpn_res = client.requestTls13(io, addr, .{
+        // Client omitting ALPN fails closed during ClientHello with a fatal alert.
+        try std.testing.expectError(error.TlsHandshakeFailed, client.requestTls13(io, addr, .{
             .request = .{
                 .method = .GET,
                 .path = "/alpn",
@@ -244,8 +244,7 @@ test "requestTls13 and TlsPump enforce custom ALPN fail-closed on match, mismatc
             },
             .server_name = "localhost",
             .verify_peer = false,
-        }, &wire_scratch, &resp_buf);
-        try std.testing.expect(std.meta.isError(no_alpn_res));
+        }, &wire_scratch, &resp_buf));
     }
 
     // 2. Client requiring custom ALPN "proto/2" against a default server (no "proto/2") fails with AlpnMismatch.
@@ -292,5 +291,30 @@ test "requestTls13 and TlsPump enforce custom ALPN fail-closed on match, mismatc
             .verify_peer = false,
             .alpn_protocol = "proto/2",
         }, &wire_scratch, &resp_buf));
+    }
+
+    // 3. HTTP/1.1-only endpoints reject "h2" custom ALPN before dialing or accepting.
+    {
+        var wire_scratch: [1024]u8 = undefined;
+        var resp_buf: [1024]u8 = undefined;
+        const addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 1 };
+        try std.testing.expectError(error.UnsupportedAlpnProtocol, client.requestTls13(io, addr, .{
+            .request = .{
+                .method = .GET,
+                .path = "/alpn",
+                .host = "localhost",
+                .ssrf_policy = .{ .allow_loopback = true },
+            },
+            .server_name = "localhost",
+            .verify_peer = false,
+            .alpn_protocol = "h2",
+        }, &wire_scratch, &resp_buf));
+
+        var app = App{};
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener.close(io);
+        try std.testing.expectError(error.UnsupportedAlpnProtocol, http_server.serve.serveTlsListener(io, App, &app, null, &listener, .{
+            .alpn_protocol = "h2",
+        }));
     }
 }

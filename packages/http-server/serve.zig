@@ -374,10 +374,10 @@ pub fn serveTlsListener(
         scratch_buf[0..@min(scratch_buf.len, cfg.serve.scratch_buf_bytes)];
     if (scratch_slice.len < 256) return error.InvalidConfig;
 
-    const custom_alpn: ?tls.ctx.AlpnWire = if (cfg.alpn_protocol) |proto|
-        try tls.ctx.encodeAlpnProtocol(proto)
-    else
-        null;
+    const custom_alpn: ?tls.ctx.AlpnWire = if (cfg.alpn_protocol) |proto| blk: {
+        if (std.mem.eql(u8, proto, "h2")) return error.UnsupportedAlpnProtocol;
+        break :blk try tls.ctx.encodeAlpnProtocol(proto);
+    } else null;
 
     const ssl_ctx_raw = tls.ctx.createServerCtx(.{}) catch return error.SslCtxInitFailed;
     defer tls.ctx.freeCtx(ssl_ctx_raw);

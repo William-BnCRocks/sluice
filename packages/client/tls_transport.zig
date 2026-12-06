@@ -419,6 +419,7 @@ pub fn requestTls13(
         if (pins.len == 0) return error.EmptySpkiPinSet;
     }
     if (tls_opts.alpn_protocol) |proto| {
+        if (std.mem.eql(u8, proto, "h2")) return error.UnsupportedAlpnProtocol;
         _ = try tls.ctx.encodeAlpnProtocol(proto);
     }
     if (tls_opts.request.enforce_ssrf and
