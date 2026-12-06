@@ -409,11 +409,11 @@ pub fn parseIpv4OrLocalhost(host: []const u8) ?[4]u8 {
     return addr.bytes;
 }
 
-/// Parses a `host:port` specification into host slice and port integer.
+/// Parses and validates a `host:port` specification into an IPv4/`localhost` host slice and non-zero port.
 pub fn parseHostPort(spec: []const u8) !struct { host: []const u8, port: u16 } {
     const colon = std.mem.lastIndexOfScalar(u8, spec, ':') orelse return error.InvalidUpstream;
     const host = spec[0..colon];
-    if (host.len == 0) return error.InvalidUpstream;
+    if (host.len == 0 or parseIpv4OrLocalhost(host) == null) return error.InvalidUpstream;
     const port = try std.fmt.parseInt(u16, spec[colon + 1 ..], 10);
     if (port == 0) return error.InvalidUpstream;
     return .{ .host = host, .port = port };
@@ -697,4 +697,18 @@ test "parseIpv4OrLocalhost and ProxyConfig reject unparsable or DNS upstreams fa
         \\}
     ;
     try std.testing.expectError(error.MissingField, ProxyConfig.parseJson(missing_upstream_json));
+
+    // CLI host:port specs (--upstream, --acme-server) must also reject non-IPv4/non-localhost hosts fail-closed.
+    const ok_ip = try parseHostPort("127.0.0.1:8080");
+    try std.testing.expectEqualStrings("127.0.0.1", ok_ip.host);
+    try std.testing.expectEqual(@as(u16, 8080), ok_ip.port);
+    const ok_local = try parseHostPort("localhost:443");
+    try std.testing.expectEqualStrings("localhost", ok_local.host);
+    try std.testing.expectEqual(@as(u16, 443), ok_local.port);
+    try std.testing.expectError(error.InvalidUpstream, parseHostPort("backend.internal:8080"));
+    try std.testing.expectError(error.InvalidUpstream, parseHostPort("acme.example.com:8443"));
+    try std.testing.expectError(error.InvalidUpstream, parseHostPort("127.0.0.256:8080"));
+    try std.testing.expectError(error.InvalidUpstream, parseHostPort("127.0.0.1:0"));
+    try std.testing.expectError(error.InvalidUpstream, parseHostPort(":8080"));
+    try std.testing.expectError(error.InvalidUpstream, parseHostPort("127.0.0.1"));
 }
