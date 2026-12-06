@@ -25,7 +25,32 @@ const ServerBehavior = enum {
     close_header_on_first,
     clean_eof_after_first,
     stall_on_second,
+    http10_default_close,
+    http10_explicit_keep_alive,
+    early_413_upload_reject,
 };
+
+fn waitFlagBounded(io: std.Io, flag: *const std.atomic.Value(bool), max_ms: u32) !void {
+    const step_ms: u32 = 5;
+    var waited: u32 = 0;
+    while (!flag.load(.acquire)) : (waited += step_ms) {
+        if (waited >= max_ms) return error.TestTimeout;
+        io.sleep(.fromMilliseconds(step_ms), .awake) catch {};
+    }
+}
+
+fn acceptBounded(
+    listener: *core_io.os_driver.TcpListener,
+    stop_flag: *const std.atomic.Value(bool),
+) ?core_io.os_driver.TcpStream {
+    _ = listener.setListenerNonBlocking();
+    while (!stop_flag.load(.acquire)) {
+        if (!listener.waitReadable(50)) continue;
+        const maybe_peer = listener.acceptIfReady() catch return null;
+        if (maybe_peer) |peer| return peer;
+    }
+    return null;
+}
 
 fn runLoopbackTlsServer(
     io: std.Io,
@@ -36,10 +61,11 @@ fn runLoopbackTlsServer(
     accept_count: *std.atomic.Value(u32),
     request_count: *std.atomic.Value(u32),
     stop_flag: *std.atomic.Value(bool),
+    ready_flag: ?*std.atomic.Value(bool),
 ) void {
     var accepted: u32 = 0;
-    while (accepted < max_conns) : (accepted += 1) {
-        var peer = listener.accept(io) catch return;
+    while (accepted < max_conns and !stop_flag.load(.acquire)) : (accepted += 1) {
+        var peer = acceptBounded(listener, stop_flag) orelse return;
         defer peer.close(io);
         _ = accept_count.fetchAdd(1, .release);
         peer.setTimeouts(3_000, 3_000);
@@ -61,7 +87,7 @@ fn runLoopbackTlsServer(
 
         // Server-side TLS 1.3 accept loop over memory BIO pair.
         var hs_ok = false;
-        while (true) {
+        while (!stop_flag.load(.acquire)) {
             const rc = c.SSL_accept(ssl);
             tctx.flushNetBio(null, true, null) catch break;
             if (rc == 1) {
@@ -74,8 +100,8 @@ fn runLoopbackTlsServer(
                 const pulled = tctx.pullAvailableCiphertext() catch break;
                 if (pulled) continue;
                 if (tctx.peer_eof or tctx.rx_err) break;
-                const dl = budget_mod.computeDeadlineFromTimeoutMs(io, 3_000);
-                peer.waitReady(io, true, false, dl, null) catch break;
+                const dl = budget_mod.computeDeadlineFromTimeoutMs(io, 100);
+                peer.waitReady(io, true, false, dl, null) catch continue;
                 _ = tctx.pullAvailableCiphertext() catch break;
                 continue;
             }
@@ -106,9 +132,8 @@ fn runLoopbackTlsServer(
                 .unsolicited_plaintext_after_first => {
                     const resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
                     TlsTransportCtx.writeAll(&tctx, resp) catch break;
-                    // Push unsolicited application plaintext on the idle keep-alive channel.
                     TlsTransportCtx.writeAll(&tctx, "UNSOLICITED-FRAME\r\n") catch break;
-                    // Wait briefly until client disconnects.
+                    if (ready_flag) |rf| rf.store(true, .release);
                     var wait_buf: [16]u8 = undefined;
                     _ = TlsTransportCtx.read(&tctx, &wait_buf) catch {};
                     break;
@@ -124,6 +149,7 @@ fn runLoopbackTlsServer(
                     const resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
                     TlsTransportCtx.writeAll(&tctx, resp) catch break;
                     tctx.shutdownBestEffort();
+                    if (ready_flag) |rf| rf.store(true, .release);
                     break;
                 },
                 .stall_on_second => {
@@ -131,7 +157,6 @@ fn runLoopbackTlsServer(
                         const resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nfirst";
                         TlsTransportCtx.writeAll(&tctx, resp) catch break;
                     } else {
-                        // Stall until test signals stop so client's per-exchange read timeout fires.
                         var waited: u32 = 0;
                         while (!stop_flag.load(.acquire) and waited < 50) : (waited += 1) {
                             io.sleep(.fromMilliseconds(20), .awake) catch break;
@@ -139,8 +164,52 @@ fn runLoopbackTlsServer(
                         break;
                     }
                 },
+                .http10_default_close => {
+                    const resp = "HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\nv1.0";
+                    TlsTransportCtx.writeAll(&tctx, resp) catch break;
+                    var wait_buf: [16]u8 = undefined;
+                    _ = TlsTransportCtx.read(&tctx, &wait_buf) catch {};
+                    break;
+                },
+                .http10_explicit_keep_alive => {
+                    const resp = "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 4\r\n\r\nv1.0";
+                    TlsTransportCtx.writeAll(&tctx, resp) catch break;
+                },
+                .early_413_upload_reject => {
+                    // Reject immediately upon receiving request headers before upload body finishes.
+                    const resp = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+                    TlsTransportCtx.writeAll(&tctx, resp) catch break;
+                    var wait_buf: [16]u8 = undefined;
+                    _ = TlsTransportCtx.read(&tctx, &wait_buf) catch {};
+                    break;
+                },
             }
         }
+    }
+}
+
+test "TlsClientConnection TLS-disabled stub methods compile cleanly" {
+    if (comptime build_options.enable_tls) return;
+    const io = std.testing.io;
+    var ctx = TlsClientContext{};
+    const addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 443 };
+    try std.testing.expectError(error.TlsCoresDisabled, TlsClientConnection.connect(io, &ctx, addr, .{}));
+    var budget = TransferBudget.init(io, .{});
+    try std.testing.expectError(error.TlsCoresDisabled, TlsClientConnection.connectWithBudget(io, &ctx, addr, .{}, &budget));
+    var conn: TlsClientConnection = .{};
+    defer conn.deinit();
+    try std.testing.expect(conn.isExpired());
+    try std.testing.expect(!conn.isReusable());
+    try std.testing.expectError(error.TlsCoresDisabled, conn.assertIdleClean());
+    var scratch: [64]u8 = undefined;
+    var resp_buf: [64]u8 = undefined;
+    switch (conn.exchange(.{}, &scratch, &resp_buf)) {
+        .retryable_before_write => |err| try std.testing.expectEqual(error.TlsCoresDisabled, err),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (conn.exchangeWithBudget(.{}, budget, &scratch, &resp_buf)) {
+        .retryable_before_write => |err| try std.testing.expectEqual(error.TlsCoresDisabled, err),
+        else => return error.TestUnexpectedResult,
     }
 }
 
@@ -174,7 +243,7 @@ test "TlsClientContext and TlsClientConnection reuse one TLS 1.3 connection acro
     };
     const srv_thread = try std.Thread.spawn(.{}, struct {
         fn run(a: SrvArgs) void {
-            runLoopbackTlsServer(a.io, a.listener, a.srv_ctx, .keep_alive_echo, 2, a.accept_count, a.request_count, a.stop_flag);
+            runLoopbackTlsServer(a.io, a.listener, a.srv_ctx, .keep_alive_echo, 2, a.accept_count, a.request_count, a.stop_flag, null);
         }
     }.run, .{SrvArgs{
         .io = io,
@@ -272,7 +341,7 @@ test "TlsClientContext and TlsClientConnection reuse one TLS 1.3 connection acro
     }
 }
 
-test "TlsClientConnection rejects unsolicited plaintext, peer close, Connection: close, and max-age expiry before writing" {
+test "TlsClientConnection rejects unsolicited plaintext, peer close, Connection: close, HTTP/1.0 default-close, early upload reject, and max-age expiry" {
     if (comptime builtin.os.tag == .windows or !build_options.enable_tls) return;
 
     const io = std.testing.io;
@@ -300,12 +369,13 @@ test "TlsClientConnection rejects unsolicited plaintext, peer close, Connection:
         var ac = std.atomic.Value(u32).init(0);
         var rc = std.atomic.Value(u32).init(0);
         var stop = std.atomic.Value(bool).init(false);
+        var ready = std.atomic.Value(bool).init(false);
 
         const t = try std.Thread.spawn(.{}, struct {
-            fn run(i: std.Io, l: *core_io.os_driver.TcpListener, sc: *c.SSL_CTX, a: *std.atomic.Value(u32), r: *std.atomic.Value(u32), s: *std.atomic.Value(bool)) void {
-                runLoopbackTlsServer(i, l, sc, .unsolicited_plaintext_after_first, 1, a, r, s);
+            fn run(i: std.Io, l: *core_io.os_driver.TcpListener, sc: *c.SSL_CTX, a: *std.atomic.Value(u32), r: *std.atomic.Value(u32), s: *std.atomic.Value(bool), rf: *std.atomic.Value(bool)) void {
+                runLoopbackTlsServer(i, l, sc, .unsolicited_plaintext_after_first, 1, a, r, s, rf);
             }
-        }.run, .{ io, &listener, srv_ctx, &ac, &rc, &stop });
+        }.run, .{ io, &listener, srv_ctx, &ac, &rc, &stop, &ready });
         defer {
             stop.store(true, .release);
             t.join();
@@ -322,8 +392,10 @@ test "TlsClientConnection rejects unsolicited plaintext, peer close, Connection:
             else => return error.TestUnexpectedResult,
         }
 
-        // Wait briefly so the server's unsolicited TLS record arrives in the socket receive buffer.
-        io.sleep(.fromMilliseconds(40), .awake) catch {};
+        try waitFlagBounded(io, &ready, 2_000);
+        // Ensure loopback kernel socket has delivered the unsolicited record to our receive buffer.
+        const dl = budget_mod.computeDeadlineFromTimeoutMs(io, 1_000);
+        _ = conn.stream.waitReady(io, true, false, dl, null) catch {};
 
         var reach: root.AbortReach = .after_request_write;
         switch (conn.exchange(.{ .enforce_ssrf = false, .keep_alive = true, .abort_reach = &reach }, &scratch, &resp_buf)) {
@@ -344,7 +416,7 @@ test "TlsClientConnection rejects unsolicited plaintext, peer close, Connection:
 
         const t = try std.Thread.spawn(.{}, struct {
             fn run(i: std.Io, l: *core_io.os_driver.TcpListener, sc: *c.SSL_CTX, a: *std.atomic.Value(u32), r: *std.atomic.Value(u32), s: *std.atomic.Value(bool)) void {
-                runLoopbackTlsServer(i, l, sc, .close_header_on_first, 1, a, r, s);
+                runLoopbackTlsServer(i, l, sc, .close_header_on_first, 1, a, r, s, null);
             }
         }.run, .{ io, &listener, srv_ctx, &ac, &rc, &stop });
         defer {
@@ -376,12 +448,13 @@ test "TlsClientConnection rejects unsolicited plaintext, peer close, Connection:
         var ac = std.atomic.Value(u32).init(0);
         var rc = std.atomic.Value(u32).init(0);
         var stop = std.atomic.Value(bool).init(false);
+        var ready = std.atomic.Value(bool).init(false);
 
         const t = try std.Thread.spawn(.{}, struct {
-            fn run(i: std.Io, l: *core_io.os_driver.TcpListener, sc: *c.SSL_CTX, a: *std.atomic.Value(u32), r: *std.atomic.Value(u32), s: *std.atomic.Value(bool)) void {
-                runLoopbackTlsServer(i, l, sc, .clean_eof_after_first, 1, a, r, s);
+            fn run(i: std.Io, l: *core_io.os_driver.TcpListener, sc: *c.SSL_CTX, a: *std.atomic.Value(u32), r: *std.atomic.Value(u32), s: *std.atomic.Value(bool), rf: *std.atomic.Value(bool)) void {
+                runLoopbackTlsServer(i, l, sc, .clean_eof_after_first, 1, a, r, s, rf);
             }
-        }.run, .{ io, &listener, srv_ctx, &ac, &rc, &stop });
+        }.run, .{ io, &listener, srv_ctx, &ac, &rc, &stop, &ready });
         defer {
             stop.store(true, .release);
             t.join();
@@ -398,7 +471,9 @@ test "TlsClientConnection rejects unsolicited plaintext, peer close, Connection:
             else => return error.TestUnexpectedResult,
         }
 
-        io.sleep(.fromMilliseconds(40), .awake) catch {};
+        try waitFlagBounded(io, &ready, 2_000);
+        const dl = budget_mod.computeDeadlineFromTimeoutMs(io, 1_000);
+        _ = conn.stream.waitReady(io, true, false, dl, null) catch {};
 
         switch (conn.exchange(.{ .enforce_ssrf = false, .keep_alive = true }, &scratch, &resp_buf)) {
             .retryable_before_write => |err| try std.testing.expectEqual(error.PeerClosed, err),
@@ -407,7 +482,7 @@ test "TlsClientConnection rejects unsolicited plaintext, peer close, Connection:
         try std.testing.expect(!conn.isReusable());
     }
 
-    // 4. Connection max-age expiry fails closed before writing.
+    // 4. HTTP/1.0 response without `Connection: keep-alive` defaults to close (poisoned).
     {
         var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
         defer listener.close(io);
@@ -417,7 +492,117 @@ test "TlsClientConnection rejects unsolicited plaintext, peer close, Connection:
 
         const t = try std.Thread.spawn(.{}, struct {
             fn run(i: std.Io, l: *core_io.os_driver.TcpListener, sc: *c.SSL_CTX, a: *std.atomic.Value(u32), r: *std.atomic.Value(u32), s: *std.atomic.Value(bool)) void {
-                runLoopbackTlsServer(i, l, sc, .keep_alive_echo, 1, a, r, s);
+                runLoopbackTlsServer(i, l, sc, .http10_default_close, 1, a, r, s, null);
+            }
+        }.run, .{ io, &listener, srv_ctx, &ac, &rc, &stop });
+        defer {
+            stop.store(true, .release);
+            t.join();
+        }
+
+        var conn = try TlsClientConnection.connect(io, &tls_ctx, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port }, .{
+            .server_name = "localhost",
+            .enforce_ssrf = false,
+        });
+        defer conn.deinit();
+
+        switch (conn.exchange(.{ .enforce_ssrf = false, .keep_alive = true }, &scratch, &resp_buf)) {
+            .ok => |resp| {
+                try std.testing.expectEqual(@as(u8, 0), resp.parsed.http_minor);
+                try std.testing.expectEqualStrings("v1.0", resp.body);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expect(!conn.isReusable());
+    }
+
+    // 5. HTTP/1.0 response WITH `Connection: keep-alive` remains reusable.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
+        defer listener.close(io);
+        var ac = std.atomic.Value(u32).init(0);
+        var rc = std.atomic.Value(u32).init(0);
+        var stop = std.atomic.Value(bool).init(false);
+
+        const t = try std.Thread.spawn(.{}, struct {
+            fn run(i: std.Io, l: *core_io.os_driver.TcpListener, sc: *c.SSL_CTX, a: *std.atomic.Value(u32), r: *std.atomic.Value(u32), s: *std.atomic.Value(bool)) void {
+                runLoopbackTlsServer(i, l, sc, .http10_explicit_keep_alive, 1, a, r, s, null);
+            }
+        }.run, .{ io, &listener, srv_ctx, &ac, &rc, &stop });
+        defer {
+            stop.store(true, .release);
+            t.join();
+        }
+
+        var conn = try TlsClientConnection.connect(io, &tls_ctx, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port }, .{
+            .server_name = "localhost",
+            .enforce_ssrf = false,
+        });
+        defer conn.deinit();
+
+        switch (conn.exchange(.{ .enforce_ssrf = false, .keep_alive = true }, &scratch, &resp_buf)) {
+            .ok => |resp| try std.testing.expectEqualStrings("v1.0", resp.body),
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expect(conn.isReusable());
+    }
+
+    // 6. Early 413 rejection during streaming upload returns 413 but keeps connection poisoned.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
+        defer listener.close(io);
+        var ac = std.atomic.Value(u32).init(0);
+        var rc = std.atomic.Value(u32).init(0);
+        var stop = std.atomic.Value(bool).init(false);
+
+        const t = try std.Thread.spawn(.{}, struct {
+            fn run(i: std.Io, l: *core_io.os_driver.TcpListener, sc: *c.SSL_CTX, a: *std.atomic.Value(u32), r: *std.atomic.Value(u32), s: *std.atomic.Value(bool)) void {
+                runLoopbackTlsServer(i, l, sc, .early_413_upload_reject, 1, a, r, s, null);
+            }
+        }.run, .{ io, &listener, srv_ctx, &ac, &rc, &stop });
+        defer {
+            stop.store(true, .release);
+            t.join();
+        }
+
+        var conn = try TlsClientConnection.connect(io, &tls_ctx, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port }, .{
+            .server_name = "localhost",
+            .enforce_ssrf = false,
+        });
+        defer conn.deinit();
+
+        // Feed a large streaming upload so the server's immediate 413 arrives before upload completes.
+        var big_payload: [256 * 1024]u8 = @splat('A');
+        var fixed_reader: std.Io.Reader = .fixed(&big_payload);
+        var small_scratch: [512]u8 = undefined;
+        switch (conn.exchange(.{
+            .method = .POST,
+            .path = "/upload",
+            .host = "localhost",
+            .enforce_ssrf = false,
+            .keep_alive = true,
+            .upload = .{ .reader = &fixed_reader, .length = big_payload.len },
+        }, &small_scratch, &resp_buf)) {
+            .ok => |resp| {
+                try std.testing.expectEqual(@as(u16, 413), resp.status);
+                try std.testing.expect(resp.early_upload_response);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expect(!conn.isReusable());
+    }
+
+    // 7. Connection max-age expiry fails closed before writing.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
+        defer listener.close(io);
+        var ac = std.atomic.Value(u32).init(0);
+        var rc = std.atomic.Value(u32).init(0);
+        var stop = std.atomic.Value(bool).init(false);
+
+        const t = try std.Thread.spawn(.{}, struct {
+            fn run(i: std.Io, l: *core_io.os_driver.TcpListener, sc: *c.SSL_CTX, a: *std.atomic.Value(u32), r: *std.atomic.Value(u32), s: *std.atomic.Value(bool)) void {
+                runLoopbackTlsServer(i, l, sc, .keep_alive_echo, 1, a, r, s, null);
             }
         }.run, .{ io, &listener, srv_ctx, &ac, &rc, &stop });
         defer {
@@ -470,7 +655,7 @@ test "TlsClientConnection enforces pre-write CancelToken and per-exchange read t
 
     const t = try std.Thread.spawn(.{}, struct {
         fn run(i: std.Io, l: *core_io.os_driver.TcpListener, sc: *c.SSL_CTX, a: *std.atomic.Value(u32), r: *std.atomic.Value(u32), s: *std.atomic.Value(bool)) void {
-            runLoopbackTlsServer(i, l, sc, .stall_on_second, 1, a, r, s);
+            runLoopbackTlsServer(i, l, sc, .stall_on_second, 1, a, r, s, null);
         }
     }.run, .{ io, &listener, srv_ctx, &ac, &rc, &stop });
     defer {

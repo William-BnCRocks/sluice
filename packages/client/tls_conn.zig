@@ -63,6 +63,8 @@ pub const TlsClientContext = struct {
     revocations: ?*const tls.RevocationList = null,
     spki_pins: [tls.ctx.max_spki_pins][32]u8 = undefined,
     spki_pin_count: usize = 0,
+    /// Optional borrowed overflow pin slice used only in `.ca_and_hostname` mode when > `max_spki_pins` are supplied.
+    extra_spki_pins: []const [32]u8 = &.{},
     alpn_buf: [255]u8 = undefined,
     alpn_len: u8 = 0,
 
@@ -85,10 +87,14 @@ pub const TlsClientContext = struct {
             self.spki_pin_count += 1;
         }
         if (cfg.expected_spki_sha256_pins) |pins| {
-            if (self.spki_pin_count + pins.len > tls.ctx.max_spki_pins) return error.TooManySpkiPins;
-            for (pins) |pin| {
-                self.spki_pins[self.spki_pin_count] = pin;
-                self.spki_pin_count += 1;
+            if (self.spki_pin_count + pins.len > tls.ctx.max_spki_pins) {
+                if (cfg.trust_mode == .spki_pin_only) return error.TooManySpkiPins;
+                self.extra_spki_pins = pins;
+            } else {
+                for (pins) |pin| {
+                    self.spki_pins[self.spki_pin_count] = pin;
+                    self.spki_pin_count += 1;
+                }
             }
         }
 
@@ -140,6 +146,7 @@ pub const TlsClientContext = struct {
     pub fn deinit(self: *TlsClientContext) void {
         std.crypto.secureZero(u8, std.mem.asBytes(&self.spki_pins));
         self.spki_pin_count = 0;
+        self.extra_spki_pins = &.{};
         if (self.ssl_ctx) |raw| {
             tls.ctx.freeCtx(raw);
             self.ssl_ctx = null;
@@ -249,10 +256,11 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
             var pipe = try BioPipe.init(.client, ssl_ctx_raw);
             errdefer pipe.deinit();
 
+            const ssl_raw = pipe.sslPtr() orelse return error.SslInitFailed;
             const verify_identity = ctx.verify_peer and ctx.trust_mode == .ca_and_hostname;
-            try tls.ctx.bindPeerIdentity(pipe.sslPtr(), opts.server_name, verify_identity);
+            try tls.ctx.bindPeerIdentity(ssl_raw, opts.server_name, verify_identity);
             if (ctx.alpnProtocol()) |proto| {
-                try tls.ctx.setClientAlpn(pipe.sslPtr(), proto);
+                try tls.ctx.setClientAlpn(ssl_raw, proto);
             }
 
             break :blk TlsClientConnection{
@@ -422,17 +430,19 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
             .readAvailableFn = ExchangeDriver.readAvailable,
             .checkActiveFn = ExchangeDriver.checkActive,
         }, local_opts, wire_scratch, resp_buf) catch |err| {
-            if (req_opts.abort_reach) |reach| reach.* = local_reach;
-            return switch (local_reach) {
+            const actual_reach: AbortReach = if (driver.wrote_any_byte) .after_request_write else .before_request_write;
+            if (req_opts.abort_reach) |reach| reach.* = actual_reach;
+            return switch (actual_reach) {
                 .before_request_write => .{ .retryable_before_write = err },
                 .after_request_write => .{ .failed_after_write = err },
             };
         };
 
-        if (req_opts.abort_reach) |reach| reach.* = local_reach;
+        const actual_reach: AbortReach = if (driver.wrote_any_byte) .after_request_write else .before_request_write;
+        if (req_opts.abort_reach) |reach| reach.* = actual_reach;
 
         driver.budget.checkActive() catch |err| {
-            return switch (local_reach) {
+            return switch (actual_reach) {
                 .before_request_write => .{ .retryable_before_write = err },
                 .after_request_write => .{ .failed_after_write = err },
             };
@@ -466,14 +476,18 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
         }
 
         const pins = ctx.spkiPins();
-        if (pins.len > 0 or ctx.revocations != null) {
+        const has_pins = pins.len > 0 or ctx.extra_spki_pins.len > 0;
+        if (has_pins or ctx.revocations != null) {
             const peer_cert = c.SSL_get_peer_certificate(ssl) orelse return error.MissingPeerCertificate;
             defer c.X509_free(peer_cert);
 
-            if (pins.len > 0) {
+            if (has_pins) {
                 const actual_spki = try pki.x509.computeSpkiSha256(peer_cert);
                 var matched: u8 = 0;
                 for (pins) |pin| {
+                    matched |= @intFromBool(std.crypto.timing_safe.eql([32]u8, actual_spki, pin));
+                }
+                for (ctx.extra_spki_pins) |pin| {
                     matched |= @intFromBool(std.crypto.timing_safe.eql([32]u8, actual_spki, pin));
                 }
                 if (matched == 0) return error.SpkiPinMismatch;
@@ -626,6 +640,7 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
     const ExchangeDriver = struct {
         conn: *TlsClientConnection,
         budget: TransferBudget,
+        wrote_any_byte: bool = false,
 
         fn checkActive(ctx_raw: *anyopaque) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx_raw));
@@ -663,6 +678,7 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
 
                     switch (res) {
                         .wrote => |n| {
+                            if (n > 0) self.wrote_any_byte = true;
                             written += n;
                             self.budget.noteProgress();
                             break;
@@ -778,6 +794,16 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
         return error.TlsCoresDisabled;
     }
 
+    pub fn connectWithBudget(
+        _: std.Io,
+        _: *const TlsClientContext,
+        _: core_io.Address,
+        _: TlsConnectOptions,
+        _: *TransferBudget,
+    ) error{TlsCoresDisabled}!TlsClientConnection {
+        return error.TlsCoresDisabled;
+    }
+
     pub fn deinit(_: *TlsClientConnection) void {}
     pub fn isExpired(_: *const TlsClientConnection) bool {
         return true;
@@ -785,10 +811,25 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
     pub fn isReusable(_: *const TlsClientConnection) bool {
         return false;
     }
+
+    pub fn assertIdleClean(_: *TlsClientConnection) error{TlsCoresDisabled}!void {
+        return error.TlsCoresDisabled;
+    }
+
+    pub fn exchange(_: *TlsClientConnection, req_opts: RequestOptions, _: []u8, _: []u8) ExchangeOutcome {
+        if (req_opts.abort_reach) |reach| reach.* = .before_request_write;
+        return .{ .retryable_before_write = error.TlsCoresDisabled };
+    }
+
+    pub fn exchangeWithBudget(_: *TlsClientConnection, req_opts: RequestOptions, _: TransferBudget, _: []u8, _: []u8) ExchangeOutcome {
+        if (req_opts.abort_reach) |reach| reach.* = .before_request_write;
+        return .{ .retryable_before_write = error.TlsCoresDisabled };
+    }
 };
 
 fn responseAllowsKeepAlive(req_opts: RequestOptions, response: ClientResponse) bool {
     if (!req_opts.keep_alive) return false;
+    if (response.early_upload_response) return false;
     if (response.status == 101) return false;
 
     const bodyless = req_opts.method == .HEAD or
@@ -800,13 +841,16 @@ fn responseAllowsKeepAlive(req_opts: RequestOptions, response: ClientResponse) b
         response.parsed.chunked;
     if (!explicitly_framed) return false;
 
+    var has_keep_alive = false;
     for (response.parsed.headers[0..response.parsed.header_count]) |hdr| {
         if (!std.ascii.eqlIgnoreCase(hdr.name, "connection")) continue;
         var it = std.mem.splitScalar(u8, hdr.value, ',');
         while (it.next()) |part| {
             const tok = std.mem.trim(u8, part, " \t");
             if (std.ascii.eqlIgnoreCase(tok, "close")) return false;
+            if (std.ascii.eqlIgnoreCase(tok, "keep-alive")) has_keep_alive = true;
         }
     }
+    if (response.parsed.http_minor == 0 and !has_keep_alive) return false;
     return true;
 }
