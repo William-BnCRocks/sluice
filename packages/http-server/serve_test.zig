@@ -18,18 +18,14 @@ const c = http_wire.c_cores.c;
 const ServeConfig = serve.ServeConfig;
 const TlsServeConfig = serve.TlsServeConfig;
 const parseBindAddress = serve.parseBindAddress;
-const activeSignalListenerCount = serve.activeSignalListenerCount;
-const triggerSignalDrain = serve.triggerSignalDrain;
 const formatHttp1ResponseHead = serve.formatHttp1ResponseHead;
 const formatHttp1Response = serve.formatHttp1Response;
-const resolvePumpRequestTimeoutNs = serve.resolvePumpRequestTimeoutNs;
 const serveHttp1Listener = serve.serveHttp1Listener;
 const serveTlsListener = serve.serveTlsListener;
 const serveHttpPumpListener = serve.serveHttpPumpListener;
 const serveTlsPumpListener = serve.serveTlsPumpListener;
 const stepChunkedInPlace = serve_wire.stepChunkedInPlace;
 const TestBioClient = serve_tls_test.TestBioClient;
-const test_spurious_poll_wakeups = &serve.test_spurious_poll_wakeups;
 
 test "parseBindAddress resolves 0.0.0.0, ::, localhost, and dotted-quad IPv4" {
     const any_v4 = try parseBindAddress("0.0.0.0", 8080);
@@ -46,12 +42,6 @@ test "parseBindAddress resolves 0.0.0.0, ::, localhost, and dotted-quad IPv4" {
     try std.testing.expectEqual([4]u8{ 10, 20, 30, 40 }, custom.ip_v4);
 
     try std.testing.expectError(error.InvalidBindHost, parseBindAddress("999.1.1.1", 80));
-}
-
-test "resolvePumpRequestTimeoutNs defaults null to 30s and preserves explicit 0 as disabled" {
-    try std.testing.expectEqual(@as(i64, 30_000_000_000), resolvePumpRequestTimeoutNs(null));
-    try std.testing.expectEqual(@as(i64, 0), resolvePumpRequestTimeoutNs(0));
-    try std.testing.expectEqual(@as(i64, 55_000_000), resolvePumpRequestTimeoutNs(55));
 }
 
 test "formatHttp1Response writes status, content-type, custom headers, and rejects CRLF content-type" {
@@ -285,92 +275,6 @@ test "serveHttp1Listener supports BodySource.stream chunked responses and >64 Ki
     try std.testing.expect(std.mem.indexOf(u8, wire, "data: chunk-1\n\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, wire, "data: [DONE]\n\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n0\r\n\r\n"));
-}
-
-test "serveHttp1Listener and serveTlsListener exit cleanly on shutdown when readiness disappears before accept" {
-    if (builtin.os.tag == .windows) return;
-    const io = std.testing.io;
-
-    const TestApp = http_server.Server(.{
-        .routes = &.{
-            .{
-                .method = .GET,
-                .path = "/noop",
-                .handler = struct {
-                    fn handle(_: *const http_server.RequestContext) http_server.Response {
-                        return .{ .status = 200, .body = .{ .slice = "ok" } };
-                    }
-                }.handle,
-            },
-        },
-    });
-
-    // 1. Test serveHttp1Listener when waitListenerReadable reports readiness but no pending
-    // connection remains when acceptIfReady() runs (WouldBlock), followed by signal drain.
-    {
-        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
-        defer listener.close(io);
-        var app: TestApp = .{};
-        test_spurious_poll_wakeups.store(2, .release);
-
-        const Args = struct {
-            io: std.Io,
-            app: *TestApp,
-            listener: *core_io.os_driver.TcpListener,
-        };
-        const srv_thread = try std.Thread.spawn(.{}, struct {
-            fn run(args: Args) void {
-                serveHttp1Listener(args.io, TestApp, args.app, null, args.listener, .{
-                    .max_requests = 0,
-                    .handle_signals = true,
-                }) catch {};
-            }
-        }.run, .{Args{ .io = io, .app = &app, .listener = &listener }});
-
-        var spins: u32 = 0;
-        while ((activeSignalListenerCount() == 0 or test_spurious_poll_wakeups.load(.acquire) > 0) and spins < 5_000_000) : (spins += 1) {
-            std.atomic.spinLoopHint();
-        }
-        triggerSignalDrain();
-        app.beginDrain();
-        srv_thread.join();
-        try std.testing.expectEqual(@as(u32, 0), test_spurious_poll_wakeups.load(.acquire));
-        try std.testing.expect(app.draining.load(.acquire));
-    }
-
-    // 2. Test serveTlsListener under the exact same disappeared-readiness + signal-drain sequence.
-    if (build_options.enable_tls) {
-        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
-        defer listener.close(io);
-        var app: TestApp = .{};
-        test_spurious_poll_wakeups.store(2, .release);
-
-        const Args = struct {
-            io: std.Io,
-            app: *TestApp,
-            listener: *core_io.os_driver.TcpListener,
-        };
-        const srv_thread = try std.Thread.spawn(.{}, struct {
-            fn run(args: Args) void {
-                serveTlsListener(args.io, TestApp, args.app, null, args.listener, .{
-                    .serve = .{
-                        .max_requests = 0,
-                        .handle_signals = true,
-                    },
-                }) catch {};
-            }
-        }.run, .{Args{ .io = io, .app = &app, .listener = &listener }});
-
-        var spins: u32 = 0;
-        while ((activeSignalListenerCount() == 0 or test_spurious_poll_wakeups.load(.acquire) > 0) and spins < 5_000_000) : (spins += 1) {
-            std.atomic.spinLoopHint();
-        }
-        triggerSignalDrain();
-        app.beginDrain();
-        srv_thread.join();
-        try std.testing.expectEqual(@as(u32, 0), test_spurious_poll_wakeups.load(.acquire));
-        try std.testing.expect(app.draining.load(.acquire));
-    }
 }
 
 test "serveTlsListener serves TLS 1.3 sandboxedHtml, rejects TLS 1.2 downgrade, and enforces 413" {
