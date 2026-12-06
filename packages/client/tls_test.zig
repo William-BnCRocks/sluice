@@ -654,16 +654,25 @@ test "requestTls13 enforces multi-pin SPKI rotation, no-resumption mTLS, and pre
         harness: *const pki.x509.LoopbackMtlsHarness,
         accept_count: usize,
         reused_sessions: *std.atomic.Value(u32),
+        stop: *std.atomic.Value(bool),
 
         fn run(ctx: @This()) void {
             const ssl_ctx_raw = tls.ctx.createServerCtx(.{}) catch return;
             defer tls.ctx.freeCtx(ssl_ctx_raw);
             const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
             ctx.harness.configureServerSslCtx(ssl_ctx, true) catch return;
+            _ = ctx.listener.setListenerNonBlocking();
 
             for (0..ctx.accept_count) |_| {
-                var peer = ctx.listener.accept(ctx.io) catch return;
+                var accepted_peer: ?core_io.os_driver.TcpStream = null;
+                while (!ctx.stop.load(.acquire)) {
+                    accepted_peer = ctx.listener.acceptIfReady() catch return;
+                    if (accepted_peer != null) break;
+                    ctx.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch return;
+                }
+                var peer = accepted_peer orelse return;
                 defer peer.close(ctx.io);
+                peer.setTimeouts(2_000, 2_000);
                 const ssl = c.SSL_new(ssl_ctx) orelse return;
                 defer c.SSL_free(ssl);
                 if (c.SSL_set_fd(ssl, @intCast(peer.handle())) != 1) return;
@@ -687,19 +696,22 @@ test "requestTls13 enforces multi-pin SPKI rotation, no-resumption mTLS, and pre
     defer if (!listener_closed) listener.close(io);
 
     var reused_sessions = std.atomic.Value(u32).init(0);
+    var stop = std.atomic.Value(bool).init(false);
     const th = try std.Thread.spawn(.{}, Srv.run, .{Srv{
         .io = io,
         .listener = &listener,
         .harness = &harness,
         .accept_count = 3,
         .reused_sessions = &reused_sessions,
+        .stop = &stop,
     }});
     defer {
+        stop.store(true, .release);
+        th.join();
         if (!listener_closed) {
             listener.close(io);
             listener_closed = true;
         }
-        th.join();
     }
 
     var wire: [1024]u8 = undefined;
