@@ -76,6 +76,7 @@ pub const Transport = client.Transport;
 pub const Upload = client.Upload;
 pub const ResponseSink = client.ResponseSink;
 pub const RequestOptions = client.RequestOptions;
+pub const TrustMode = client.TrustMode;
 pub const TlsRequestOptions = client.TlsRequestOptions;
 pub const ClientResponse = client.ClientResponse;
 pub const ResponseHead = client.ResponseHead;

@@ -33,6 +33,15 @@ pub const MinVersion = enum(u8) {
     tls1_3 = 1,
 };
 
+pub const TrustMode = enum(u8) {
+    /// Standard X.509 CA chain, validity period, and DNS/IP SAN verification.
+    ca_and_hostname = 0,
+    /// Pin-as-trust-anchor: skips CA chain, hostname/SAN, and certificate date checks,
+    /// while keeping TLS 1.3 CertificateVerify active and requiring the caller to verify
+    /// the peer leaf's SPKI SHA-256 against a non-empty pin set before writing app data.
+    spki_pin_only = 1,
+};
+
 pub const ServerCtxConfig = struct {
     min_version: MinVersion = .tls1_3,
     tls12_cipher_list: [:0]const u8 = default_tls12_cipher_list,
@@ -43,6 +52,8 @@ pub const ClientCtxConfig = struct {
     min_version: MinVersion = .tls1_3,
     tls12_cipher_list: [:0]const u8 = default_tls12_cipher_list,
     groups: [:0]const u8 = default_pq_groups,
+    /// Trust verification mode (`.ca_and_hostname` default vs. `.spki_pin_only`).
+    trust_mode: TrustMode = .ca_and_hostname,
     /// Fail-closed by default. To disable peer verification, callers must set both
     /// `verify_peer = false` and `insecure_skip_verify = true`.
     verify_peer: bool = true,
@@ -184,10 +195,20 @@ pub fn createServerCtx(cfg: ServerCtxConfig) !*anyopaque {
     return @ptrCast(ctx);
 }
 
+fn certVerifyAllowPinOnlyCb(store_ctx: ?*c.X509_STORE_CTX, _: ?*anyopaque) callconv(.c) c_int {
+    if (comptime !build_options.enable_tls) return 0;
+    const sc = store_ctx orelse return 0;
+    return if (c.X509_STORE_CTX_get0_cert(sc) != null) 1 else 0;
+}
+
 /// Creates a hardened client `SSL_CTX` with fail-closed peer verification and pinned PQ hybrid groups.
 pub fn createClientCtx(cfg: ClientCtxConfig) !*anyopaque {
-    if (!cfg.verify_peer and !cfg.insecure_skip_verify) return error.InsecureOptInRequired;
-    if (cfg.verify_peer and cfg.insecure_skip_verify) return error.InvalidVerifyConfig;
+    if (cfg.trust_mode == .spki_pin_only) {
+        if (!cfg.verify_peer or cfg.insecure_skip_verify) return error.InvalidVerifyConfig;
+    } else {
+        if (!cfg.verify_peer and !cfg.insecure_skip_verify) return error.InsecureOptInRequired;
+        if (cfg.verify_peer and cfg.insecure_skip_verify) return error.InvalidVerifyConfig;
+    }
     if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
 
     const ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
@@ -215,7 +236,10 @@ pub fn createClientCtx(cfg: ClientCtxConfig) !*anyopaque {
     _ = c.SSL_CTX_set_mode(ctx, c.SSL_MODE_ENABLE_PARTIAL_WRITE);
     if (c.SSL_CTX_set1_groups_list(ctx, cfg.groups.ptr) != 1) return error.SslGroupsFailed;
 
-    if (cfg.verify_peer) {
+    if (cfg.trust_mode == .spki_pin_only) {
+        c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
+        c.SSL_CTX_set_cert_verify_callback(ctx, certVerifyAllowPinOnlyCb, null);
+    } else if (cfg.verify_peer) {
         if (cfg.use_default_verify_paths) {
             try loadSystemTrustStore(ctx);
         }
@@ -441,6 +465,25 @@ test "tls.ctx createClientCtx validates all four verify_peer/insecure_skip_verif
     const default_ctx: *c.SSL_CTX = @ptrCast(@alignCast(default_raw));
     try std.testing.expectEqual(@as(c_int, c.SSL_VERIFY_PEER), c.SSL_CTX_get_verify_mode(default_ctx));
     try std.testing.expect(trustStoreHasObjects(default_ctx));
+
+    // spki_pin_only rejects verify_peer=false or insecure_skip_verify=true, and sets SSL_VERIFY_PEER without OS roots.
+    try std.testing.expectError(
+        error.InvalidVerifyConfig,
+        createClientCtx(.{ .trust_mode = .spki_pin_only, .verify_peer = false, .insecure_skip_verify = false }),
+    );
+    try std.testing.expectError(
+        error.InvalidVerifyConfig,
+        createClientCtx(.{ .trust_mode = .spki_pin_only, .verify_peer = false, .insecure_skip_verify = true }),
+    );
+    try std.testing.expectError(
+        error.InvalidVerifyConfig,
+        createClientCtx(.{ .trust_mode = .spki_pin_only, .verify_peer = true, .insecure_skip_verify = true }),
+    );
+    const pin_only_raw = try createClientCtx(.{ .trust_mode = .spki_pin_only });
+    defer freeCtx(pin_only_raw);
+    const pin_only_ctx: *c.SSL_CTX = @ptrCast(@alignCast(pin_only_raw));
+    try std.testing.expectEqual(@as(c_int, c.SSL_VERIFY_PEER), c.SSL_CTX_get_verify_mode(pin_only_ctx));
+    try std.testing.expect(!trustStoreHasObjects(pin_only_ctx));
 }
 
 test "tls.ctx bindPeerIdentity rejects embedded NUL bytes for DNS and IP inputs" {
