@@ -63,8 +63,6 @@ pub const TlsClientContext = struct {
     revocations: ?*const tls.RevocationList = null,
     spki_pins: [tls.ctx.max_spki_pins][32]u8 = undefined,
     spki_pin_count: usize = 0,
-    /// Optional borrowed overflow pin slice used only in `.ca_and_hostname` mode when > `max_spki_pins` are supplied.
-    extra_spki_pins: []const [32]u8 = &.{},
     alpn_buf: [255]u8 = undefined,
     alpn_len: u8 = 0,
 
@@ -88,13 +86,11 @@ pub const TlsClientContext = struct {
         }
         if (cfg.expected_spki_sha256_pins) |pins| {
             if (self.spki_pin_count + pins.len > tls.ctx.max_spki_pins) {
-                if (cfg.trust_mode == .spki_pin_only) return error.TooManySpkiPins;
-                self.extra_spki_pins = pins;
-            } else {
-                for (pins) |pin| {
-                    self.spki_pins[self.spki_pin_count] = pin;
-                    self.spki_pin_count += 1;
-                }
+                return error.TooManySpkiPins;
+            }
+            for (pins) |pin| {
+                self.spki_pins[self.spki_pin_count] = pin;
+                self.spki_pin_count += 1;
             }
         }
 
@@ -146,7 +142,6 @@ pub const TlsClientContext = struct {
     pub fn deinit(self: *TlsClientContext) void {
         std.crypto.secureZero(u8, std.mem.asBytes(&self.spki_pins));
         self.spki_pin_count = 0;
-        self.extra_spki_pins = &.{};
         if (self.ssl_ctx) |raw| {
             tls.ctx.freeCtx(raw);
             self.ssl_ctx = null;
@@ -306,6 +301,16 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
             self.tx_stash_off == self.tx_stash_len and
             self.pipe.pendingCiphertext() == 0 and
             !self.isExpired();
+    }
+
+    /// Computes the SHA-256 SPKI digest of the established peer's leaf certificate.
+    pub fn peerSpkiSha256(self: *const TlsClientConnection) ![32]u8 {
+        if (self.closed or self.pipe.state != .established) return error.ConnectionNotReusable;
+        const ssl_raw = self.pipe.sslPtr() orelse return error.MissingPeerCertificate;
+        const ssl: *c.SSL = @ptrCast(@alignCast(ssl_raw));
+        const peer_cert = c.SSL_get_peer_certificate(ssl) orelse return error.MissingPeerCertificate;
+        defer c.X509_free(peer_cert);
+        return pki.x509.computeSpkiSha256(peer_cert);
     }
 
     /// Verifies that an idle keep-alive connection is open, unpoisoned, unexpired,
@@ -476,18 +481,14 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
         }
 
         const pins = ctx.spkiPins();
-        const has_pins = pins.len > 0 or ctx.extra_spki_pins.len > 0;
-        if (has_pins or ctx.revocations != null) {
+        if (pins.len > 0 or ctx.revocations != null) {
             const peer_cert = c.SSL_get_peer_certificate(ssl) orelse return error.MissingPeerCertificate;
             defer c.X509_free(peer_cert);
 
-            if (has_pins) {
+            if (pins.len > 0) {
                 const actual_spki = try pki.x509.computeSpkiSha256(peer_cert);
                 var matched: u8 = 0;
                 for (pins) |pin| {
-                    matched |= @intFromBool(std.crypto.timing_safe.eql([32]u8, actual_spki, pin));
-                }
-                for (ctx.extra_spki_pins) |pin| {
                     matched |= @intFromBool(std.crypto.timing_safe.eql([32]u8, actual_spki, pin));
                 }
                 if (matched == 0) return error.SpkiPinMismatch;
@@ -671,6 +672,12 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
                     checkDeadline(conn.io, step_dl) catch |err| return self.budget.classifyTimeoutError(true, err);
 
                     const res = conn.pipe.writePlain(data[written .. written + rem]);
+                    switch (res) {
+                        .wrote => |n| {
+                            if (n > 0) self.wrote_any_byte = true;
+                        },
+                        else => {},
+                    }
                     conn.flushOutbound(&self.budget, fixed_write_dl, true, probe) catch |err| switch (err) {
                         error.TlsIoFailed => return error.TlsWriteFailed,
                         else => |e| return e,
@@ -678,7 +685,6 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
 
                     switch (res) {
                         .wrote => |n| {
-                            if (n > 0) self.wrote_any_byte = true;
                             written += n;
                             self.budget.noteProgress();
                             break;
@@ -810,6 +816,10 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
     }
     pub fn isReusable(_: *const TlsClientConnection) bool {
         return false;
+    }
+
+    pub fn peerSpkiSha256(_: *const TlsClientConnection) error{TlsCoresDisabled}![32]u8 {
+        return error.TlsCoresDisabled;
     }
 
     pub fn assertIdleClean(_: *TlsClientConnection) error{TlsCoresDisabled}!void {

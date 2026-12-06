@@ -426,6 +426,16 @@ pub fn requestTls13(
         return error.SsrfBlocked;
     }
 
+    if (tls_opts.expected_spki_sha256_pins) |pins| {
+        if (pins.len == 0) return error.EmptySpkiPinSet;
+    }
+    const total_pins = @as(usize, @intFromBool(tls_opts.expected_spki_sha256 != null)) +
+        if (tls_opts.expected_spki_sha256_pins) |pins| pins.len else 0;
+    // In `.ca_and_hostname` mode, one-shot callers may supply > `max_spki_pins`
+    // rotation pins; keep `TlsClientContext` strictly value-owning and verify overflow
+    // sets right after handshake before any request bytes are written.
+    const verify_overflow_pins_here = tls_opts.trust_mode == .ca_and_hostname and total_pins > tls.ctx.max_spki_pins;
+
     var tls_ctx = try tls_conn.TlsClientContext.init(io, .{
         .trust_mode = tls_opts.trust_mode,
         .verify_peer = tls_opts.verify_peer,
@@ -434,8 +444,8 @@ pub fn requestTls13(
         .key_pem_path = tls_opts.key_pem_path,
         .harness = tls_opts.harness,
         .present_harness_client_cert = tls_opts.present_harness_client_cert,
-        .expected_spki_sha256 = tls_opts.expected_spki_sha256,
-        .expected_spki_sha256_pins = tls_opts.expected_spki_sha256_pins,
+        .expected_spki_sha256 = if (verify_overflow_pins_here) null else tls_opts.expected_spki_sha256,
+        .expected_spki_sha256_pins = if (verify_overflow_pins_here) null else tls_opts.expected_spki_sha256_pins,
         .disable_session_resumption = tls_opts.disable_session_resumption,
         .revocations = tls_opts.revocations,
         .alpn_protocol = tls_opts.alpn_protocol,
@@ -456,6 +466,20 @@ pub fn requestTls13(
         .cancel_token = tls_opts.request.cancel_token,
     }, &budget);
     defer conn.deinit();
+
+    if (verify_overflow_pins_here) {
+        const actual_spki = try conn.peerSpkiSha256();
+        var matched: u8 = 0;
+        if (tls_opts.expected_spki_sha256) |pin| {
+            matched |= @intFromBool(std.crypto.timing_safe.eql([32]u8, actual_spki, pin));
+        }
+        if (tls_opts.expected_spki_sha256_pins) |pins| {
+            for (pins) |pin| {
+                matched |= @intFromBool(std.crypto.timing_safe.eql([32]u8, actual_spki, pin));
+            }
+        }
+        if (matched == 0) return error.SpkiPinMismatch;
+    }
 
     return switch (conn.exchangeWithBudget(tls_opts.request, budget, wire_scratch, resp_buf)) {
         .ok => |resp| resp,

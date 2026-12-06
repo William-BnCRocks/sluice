@@ -179,6 +179,7 @@ fn runLoopbackTlsServer(
                     // Reject immediately upon receiving request headers before upload body finishes.
                     const resp = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
                     TlsTransportCtx.writeAll(&tctx, resp) catch break;
+                    if (ready_flag) |rf| rf.store(true, .release);
                     var wait_buf: [16]u8 = undefined;
                     _ = TlsTransportCtx.read(&tctx, &wait_buf) catch {};
                     break;
@@ -554,12 +555,13 @@ test "TlsClientConnection rejects unsolicited plaintext, peer close, Connection:
         var ac = std.atomic.Value(u32).init(0);
         var rc = std.atomic.Value(u32).init(0);
         var stop = std.atomic.Value(bool).init(false);
+        var srv_wrote_413 = std.atomic.Value(bool).init(false);
 
         const t = try std.Thread.spawn(.{}, struct {
-            fn run(i: std.Io, l: *core_io.os_driver.TcpListener, sc: *c.SSL_CTX, a: *std.atomic.Value(u32), r: *std.atomic.Value(u32), s: *std.atomic.Value(bool)) void {
-                runLoopbackTlsServer(i, l, sc, .early_413_upload_reject, 1, a, r, s, null);
+            fn run(i: std.Io, l: *core_io.os_driver.TcpListener, sc: *c.SSL_CTX, a: *std.atomic.Value(u32), r: *std.atomic.Value(u32), s: *std.atomic.Value(bool), rf: *std.atomic.Value(bool)) void {
+                runLoopbackTlsServer(i, l, sc, .early_413_upload_reject, 1, a, r, s, rf);
             }
-        }.run, .{ io, &listener, srv_ctx, &ac, &rc, &stop });
+        }.run, .{ io, &listener, srv_ctx, &ac, &rc, &stop, &srv_wrote_413 });
         defer {
             stop.store(true, .release);
             t.join();
@@ -571,9 +573,37 @@ test "TlsClientConnection rejects unsolicited plaintext, peer close, Connection:
         });
         defer conn.deinit();
 
-        // Feed a large streaming upload so the server's immediate 413 arrives before upload completes.
-        var big_payload: [256 * 1024]u8 = @splat('A');
-        var fixed_reader: std.Io.Reader = .fixed(&big_payload);
+        // Synchronize the first upload block with the server's 413 write so the upload loop
+        // deterministically observes the early response before the second block is read.
+        const SyncUpload = struct {
+            io: std.Io,
+            ready: *const std.atomic.Value(bool),
+            waited: bool = false,
+            remaining: usize,
+            reader: std.Io.Reader,
+
+            fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+                const self: *@This() = @fieldParentPtr("reader", r);
+                if (!self.waited) {
+                    self.waited = true;
+                    waitFlagBounded(self.io, self.ready, 2000) catch {};
+                }
+                if (self.remaining == 0) return error.EndOfStream;
+                const chunk_len = @min(self.remaining, limit.toInt() orelse self.remaining);
+                var buf: [512]u8 = @splat('A');
+                const n = @min(chunk_len, buf.len);
+                try w.writeAll(buf[0..n]);
+                self.remaining -= n;
+                return n;
+            }
+        };
+        const upload_total: usize = 4096;
+        var sync_upload = SyncUpload{
+            .io = io,
+            .ready = &srv_wrote_413,
+            .remaining = upload_total,
+            .reader = .{ .vtable = &.{ .stream = SyncUpload.stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+        };
         var small_scratch: [512]u8 = undefined;
         switch (conn.exchange(.{
             .method = .POST,
@@ -581,7 +611,7 @@ test "TlsClientConnection rejects unsolicited plaintext, peer close, Connection:
             .host = "localhost",
             .enforce_ssrf = false,
             .keep_alive = true,
-            .upload = .{ .reader = &fixed_reader, .length = big_payload.len },
+            .upload = .{ .reader = &sync_upload.reader, .length = upload_total },
         }, &small_scratch, &resp_buf)) {
             .ok => |resp| {
                 try std.testing.expectEqual(@as(u16, 413), resp.status);
