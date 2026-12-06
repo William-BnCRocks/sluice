@@ -150,3 +150,147 @@ test "Move 3 scope gate enforces transport-only umbrella exports and serve entry
     }
     try std.testing.expect(serve_entrypoints <= 8);
 }
+
+test "requestTls13 and TlsPump enforce custom ALPN fail-closed on match, mismatch, and omission" {
+    if (!tls.ctx.tls_enabled or @import("builtin").os.tag == .windows) return;
+    const io = std.testing.io;
+
+    const App = http_server.Server(.{
+        .routes = &.{
+            .{ .method = .GET, .path = "/alpn", .handler = struct {
+                fn handle(_: *const http_server.RequestContext) http_server.Response {
+                    return .{ .status = 200, .body = .{ .slice = "alpn-ok" } };
+                }
+            }.handle },
+        },
+    });
+
+    // 1. Server requiring custom ALPN "proto/2" via serveTlsPumpListener.
+    {
+        var app = App{};
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
+        defer listener.close(io);
+        const port = listener.bound_addr.port;
+
+        const ServerJob = struct {
+            io: std.Io,
+            app: *App,
+            listener: *core_io.os_driver.TcpListener,
+            fn run(job: @This()) void {
+                http_server.serve.serveTlsPumpListener(job.io, App, job.app, null, job.listener, .{
+                    .serve = .{
+                        .max_requests = 0,
+                        .read_timeout_ms = 2000,
+                        .drain_grace_ms = 500,
+                    },
+                    .alpn_protocol = "proto/2",
+                }) catch {};
+            }
+        };
+        const srv_thread = try std.Thread.spawn(.{}, ServerJob.run, .{ServerJob{ .io = io, .app = &app, .listener = &listener }});
+        defer {
+            app.beginDrain();
+            srv_thread.join();
+        }
+
+        var wire_scratch: [4096]u8 = undefined;
+        var resp_buf: [4096]u8 = undefined;
+        const addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port };
+
+        // Matching ALPN succeeds.
+        const ok_resp = try client.requestTls13(io, addr, .{
+            .request = .{
+                .method = .GET,
+                .path = "/alpn",
+                .host = "localhost",
+                .ssrf_policy = .{ .allow_loopback = true },
+                .read_timeout_ms = 2000,
+                .write_timeout_ms = 2000,
+                .total_timeout_ms = 3000,
+            },
+            .server_name = "localhost",
+            .verify_peer = false,
+            .alpn_protocol = "proto/2",
+        }, &wire_scratch, &resp_buf);
+        try std.testing.expectEqual(@as(u16, 200), ok_resp.status);
+        try std.testing.expectEqualStrings("alpn-ok", ok_resp.body);
+
+        // Mismatched ALPN fails closed at the TLS handshake.
+        try std.testing.expectError(error.TlsHandshakeFailed, client.requestTls13(io, addr, .{
+            .request = .{
+                .method = .GET,
+                .path = "/alpn",
+                .host = "localhost",
+                .ssrf_policy = .{ .allow_loopback = true },
+                .read_timeout_ms = 2000,
+                .write_timeout_ms = 2000,
+                .total_timeout_ms = 3000,
+            },
+            .server_name = "localhost",
+            .verify_peer = false,
+            .alpn_protocol = "other/1",
+        }, &wire_scratch, &resp_buf));
+
+        // Client omitting ALPN fails closed against server requiring "proto/2".
+        const no_alpn_res = client.requestTls13(io, addr, .{
+            .request = .{
+                .method = .GET,
+                .path = "/alpn",
+                .host = "localhost",
+                .ssrf_policy = .{ .allow_loopback = true },
+                .read_timeout_ms = 2000,
+                .write_timeout_ms = 2000,
+                .total_timeout_ms = 3000,
+            },
+            .server_name = "localhost",
+            .verify_peer = false,
+        }, &wire_scratch, &resp_buf);
+        try std.testing.expect(std.meta.isError(no_alpn_res));
+    }
+
+    // 2. Client requiring custom ALPN "proto/2" against a default server (no "proto/2") fails with AlpnMismatch.
+    {
+        var app = App{};
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
+        defer listener.close(io);
+        const port = listener.bound_addr.port;
+
+        const ServerJob = struct {
+            io: std.Io,
+            app: *App,
+            listener: *core_io.os_driver.TcpListener,
+            fn run(job: @This()) void {
+                http_server.serve.serveTlsListener(job.io, App, job.app, null, job.listener, .{
+                    .serve = .{
+                        .max_requests = 0,
+                        .read_timeout_ms = 2000,
+                    },
+                }) catch {};
+            }
+        };
+        const srv_thread = try std.Thread.spawn(.{}, ServerJob.run, .{ServerJob{ .io = io, .app = &app, .listener = &listener }});
+        defer {
+            app.beginDrain();
+            srv_thread.join();
+        }
+
+        var wire_scratch: [4096]u8 = undefined;
+        var resp_buf: [4096]u8 = undefined;
+        const addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port };
+
+        try std.testing.expectError(error.AlpnMismatch, client.requestTls13(io, addr, .{
+            .request = .{
+                .method = .GET,
+                .path = "/alpn",
+                .host = "localhost",
+                .ssrf_policy = .{ .allow_loopback = true },
+                .read_timeout_ms = 2000,
+                .write_timeout_ms = 2000,
+                .total_timeout_ms = 3000,
+            },
+            .server_name = "localhost",
+            .verify_peer = false,
+            .alpn_protocol = "proto/2",
+        }, &wire_scratch, &resp_buf));
+    }
+}

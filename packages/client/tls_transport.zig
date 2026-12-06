@@ -48,6 +48,8 @@ pub const TlsRequestOptions = struct {
     /// the client `SSL_CTX`, and rejects resumed sessions via `SSL_session_reused`.
     disable_session_resumption: bool = false,
     revocations: ?*const tls.RevocationList = null,
+    /// Optional single custom ALPN protocol offered by the client and verified fail-closed after handshake.
+    alpn_protocol: ?[]const u8 = null,
 };
 
 pub const TlsTransportCtx = if (build_options.enable_tls) struct {
@@ -416,6 +418,9 @@ pub fn requestTls13(
     if (tls_opts.expected_spki_sha256_pins) |pins| {
         if (pins.len == 0) return error.EmptySpkiPinSet;
     }
+    if (tls_opts.alpn_protocol) |proto| {
+        _ = try tls.ctx.encodeAlpnProtocol(proto);
+    }
     if (tls_opts.request.enforce_ssrf and
         isSsrfBlockedWithPolicy(.{ .v4 = addr.ip_v4 }, tls_opts.request.ssrf_policy))
     {
@@ -467,10 +472,17 @@ pub fn requestTls13(
     c.SSL_set_bio(ssl, int_bio_opt, int_bio_opt);
 
     try tls.ctx.bindPeerIdentity(ssl, tls_opts.server_name, tls_opts.verify_peer);
+    if (tls_opts.alpn_protocol) |proto| {
+        try tls.ctx.setClientAlpn(ssl, proto);
+    }
 
     var tctx = TlsTransportCtx.fromBudget(&stream, ssl, net_bio, budget);
     try tctx.connectHandshake();
     defer tctx.shutdownBestEffort();
+
+    if (tls_opts.alpn_protocol) |proto| {
+        if (!std.mem.eql(u8, tls.ctx.selectedAlpn(ssl), proto)) return error.AlpnMismatch;
+    }
 
     if (tls_opts.disable_session_resumption and c.SSL_session_reused(ssl) != 0) {
         return error.SessionResumptionDisallowed;
