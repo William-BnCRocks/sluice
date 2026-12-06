@@ -1683,6 +1683,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 }
             }
 
+            if (slot.close_after_flush and !slot.handshake_done) return consumed_total;
+
             if (payload.len > 0) {
                 const written = slot.filter.feedRaw(payload);
                 consumed_total += written;
@@ -2972,6 +2974,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             if (!slot.active or !slot.proxy_v2_done) return;
 
             if (!slot.handshake_done) {
+                if (slot.close_after_flush) {
+                    self.drainFilterIntoTx(slot);
+                    return;
+                }
                 switch (slot.filter.stepHandshake()) {
                     .ready => {
                         slot.handshake_done = true;
@@ -2991,7 +2997,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     .want_io => {},
                     .err => {
                         self.drainFilterIntoTx(slot);
-                        self.releaseSlot(slot, true, .tls_error);
+                        if (slot.hasPendingTx()) {
+                            slot.close_reason = .tls_error;
+                            slot.close_after_flush = true;
+                        } else {
+                            self.releaseSlot(slot, true, .tls_error);
+                        }
                         return;
                     },
                 }

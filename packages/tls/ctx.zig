@@ -10,6 +10,9 @@ const build_options = @import("build_options");
 
 const c = if (build_options.enable_tls) @import("tls_c") else struct {};
 
+/// Compile-time flag indicating whether the AWS-LC TLS backend is enabled.
+pub const tls_enabled: bool = build_options.enable_tls;
+
 /// IANA TLS NamedGroup ID for hybrid X25519MLKEM768 (`0x11EC`).
 pub const hybrid_x25519_mlkem768_id: u16 = 0x11EC;
 
@@ -285,6 +288,112 @@ pub fn isHybridPqGroup(group_id: u16) bool {
     return group_id == hybrid_x25519_mlkem768_id;
 }
 
+pub const alpn_protocol_bytes_max: usize = 255;
+
+/// Wire-encoded single ALPN protocol (`[len][protocol_bytes]`, RFC 7301 §3.1).
+pub const AlpnWire = struct {
+    buf: [alpn_protocol_bytes_max + 1]u8 = @splat(0),
+    len: u16 = 0,
+
+    pub fn isValid(self: *const AlpnWire) bool {
+        return self.len >= 2 and self.len <= self.buf.len and self.buf[0] == self.len - 1;
+    }
+
+    pub fn wireBytes(self: *const AlpnWire) []const u8 {
+        if (!self.isValid()) return "";
+        return self.buf[0..self.len];
+    }
+
+    pub fn protocol(self: *const AlpnWire) []const u8 {
+        if (!self.isValid()) return "";
+        return self.buf[1..self.len];
+    }
+};
+
+/// Validates and wire-encodes a single non-empty ALPN protocol identifier (`1..255` bytes).
+pub fn encodeAlpnProtocol(proto: []const u8) error{InvalidAlpnProtocol}!AlpnWire {
+    if (proto.len == 0 or proto.len > alpn_protocol_bytes_max) return error.InvalidAlpnProtocol;
+    var wire = AlpnWire{ .len = @intCast(proto.len + 1) };
+    wire.buf[0] = @intCast(proto.len);
+    @memcpy(wire.buf[1 .. 1 + proto.len], proto);
+    return wire;
+}
+
+fn alpnSelectExactCb(
+    _: ?*c.SSL,
+    out: [*c][*c]const u8,
+    outlen: [*c]u8,
+    in: [*c]const u8,
+    inlen: c_uint,
+    arg: ?*anyopaque,
+) callconv(.c) c_int {
+    if (comptime !build_options.enable_tls) return c.SSL_TLSEXT_ERR_ALERT_FATAL;
+    const wire: *const AlpnWire = @ptrCast(@alignCast(arg orelse return c.SSL_TLSEXT_ERR_ALERT_FATAL));
+    if (!wire.isValid()) return c.SSL_TLSEXT_ERR_ALERT_FATAL;
+    const rc = c.SSL_select_next_proto(
+        @ptrCast(out),
+        outlen,
+        &wire.buf,
+        wire.len,
+        in,
+        inlen,
+    );
+    if (rc == c.OPENSSL_NPN_NEGOTIATED) return c.SSL_TLSEXT_ERR_OK;
+    return c.SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+fn clientHelloRequireAlpnCb(
+    ssl: ?*c.SSL,
+    al: ?*c_int,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    if (comptime !build_options.enable_tls) {
+        if (al) |a| a.* = c.SSL_AD_NO_APPLICATION_PROTOCOL;
+        return c.SSL_CLIENT_HELLO_ERROR;
+    }
+    const s = ssl orelse {
+        if (al) |a| a.* = c.SSL_AD_NO_APPLICATION_PROTOCOL;
+        return c.SSL_CLIENT_HELLO_ERROR;
+    };
+    var ext_ptr: [*c]const u8 = null;
+    var ext_len: usize = 0;
+    if (c.SSL_client_hello_get0_ext(s, c.TLSEXT_TYPE_application_layer_protocol_negotiation, &ext_ptr, &ext_len) != 1 or ext_len == 0) {
+        if (al) |a| a.* = c.SSL_AD_NO_APPLICATION_PROTOCOL;
+        return c.SSL_CLIENT_HELLO_ERROR;
+    }
+    return c.SSL_CLIENT_HELLO_SUCCESS;
+}
+
+/// Configures a server `SSL_CTX` to require the ALPN extension in ClientHello, select only
+/// `wire.protocol()`, and fail closed with a fatal `no_application_protocol` alert on omission
+/// or mismatch. Callers must keep `wire` at a stable address for the lifetime of `ctx_raw`, and
+/// should also verify `selectedAlpn(ssl)` after handshake completion as defense-in-depth.
+pub fn setServerAlpnExact(ctx_raw: *anyopaque, wire: *const AlpnWire) void {
+    if (comptime !build_options.enable_tls) return;
+    const ctx: *c.SSL_CTX = @ptrCast(@alignCast(ctx_raw));
+    c.SSL_CTX_set_client_hello_cb(ctx, clientHelloRequireAlpnCb, null);
+    c.SSL_CTX_set_alpn_select_cb(ctx, alpnSelectExactCb, @ptrCast(@constCast(wire)));
+}
+
+/// Configures a client `SSL` handle to offer a single exact ALPN protocol.
+pub fn setClientAlpn(ssl_raw: *anyopaque, proto: []const u8) !void {
+    const wire = try encodeAlpnProtocol(proto);
+    if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
+    const ssl: *c.SSL = @ptrCast(@alignCast(ssl_raw));
+    if (c.SSL_set_alpn_protos(ssl, &wire.buf, wire.len) != 0) return error.SslAlpnFailed;
+}
+
+/// Returns the negotiated ALPN protocol on `ssl_raw`, or an empty slice if none was negotiated.
+pub fn selectedAlpn(ssl_raw: *const anyopaque) []const u8 {
+    if (comptime !build_options.enable_tls) return "";
+    const ssl: *const c.SSL = @ptrCast(@alignCast(ssl_raw));
+    var proto_ptr: [*c]const u8 = null;
+    var proto_len: c_uint = 0;
+    c.SSL_get0_alpn_selected(ssl, &proto_ptr, &proto_len);
+    if (proto_len == 0 or proto_ptr == null) return "";
+    return proto_ptr[0..proto_len];
+}
+
 test "tls.ctx isIpLiteral classifies IPv4, IPv6, and DNS hostnames" {
     try std.testing.expect(isIpLiteral("127.0.0.1"));
     try std.testing.expect(isIpLiteral("192.168.1.10"));
@@ -384,4 +493,57 @@ test "createClientCtx with disable_session_resumption disables tickets and sessi
     const ctx: *c.SSL_CTX = @ptrCast(@alignCast(ctx_raw));
     try std.testing.expect((c.SSL_CTX_get_options(ctx) & c.SSL_OP_NO_TICKET) != 0);
     try std.testing.expectEqual(@as(c_long, c.SSL_SESS_CACHE_OFF), c.SSL_CTX_get_session_cache_mode(ctx));
+}
+
+test "tls.ctx encodeAlpnProtocol validates length bounds and wire format" {
+    try std.testing.expectError(error.InvalidAlpnProtocol, encodeAlpnProtocol(""));
+    const too_long: [256]u8 = @splat('a');
+    try std.testing.expectError(error.InvalidAlpnProtocol, encodeAlpnProtocol(&too_long));
+
+    const w = try encodeAlpnProtocol("proto/2");
+    try std.testing.expectEqual(@as(u16, 8), w.len);
+    try std.testing.expectEqualStrings("\x07proto/2", w.wireBytes());
+    try std.testing.expectEqualStrings("proto/2", w.protocol());
+
+    const max_ok: [255]u8 = @splat('b');
+    const w_max = try encodeAlpnProtocol(&max_ok);
+    try std.testing.expectEqual(@as(u16, 256), w_max.len);
+    try std.testing.expectEqual(@as(u8, 255), w_max.buf[0]);
+    try std.testing.expectEqualStrings(&max_ok, w_max.protocol());
+
+    // Malformed / directly constructed AlpnWire instances fail closed.
+    const empty_wire = AlpnWire{};
+    try std.testing.expect(!empty_wire.isValid());
+    try std.testing.expectEqualStrings("", empty_wire.wireBytes());
+    try std.testing.expectEqualStrings("", empty_wire.protocol());
+
+    const short_wire = AlpnWire{ .len = 1 };
+    try std.testing.expect(!short_wire.isValid());
+    try std.testing.expectEqualStrings("", short_wire.wireBytes());
+    try std.testing.expectEqualStrings("", short_wire.protocol());
+
+    const overlong_wire = AlpnWire{ .len = 300 };
+    try std.testing.expect(!overlong_wire.isValid());
+    try std.testing.expectEqualStrings("", overlong_wire.wireBytes());
+    try std.testing.expectEqualStrings("", overlong_wire.protocol());
+
+    var multi_wire = AlpnWire{ .len = 12 };
+    @memcpy(multi_wire.buf[0..12], "\x02h2\x08http/1.1");
+    try std.testing.expect(!multi_wire.isValid());
+    try std.testing.expectEqualStrings("", multi_wire.wireBytes());
+    try std.testing.expectEqualStrings("", multi_wire.protocol());
+
+    if (comptime build_options.enable_tls) {
+        var out_ptr: [*c]const u8 = null;
+        var out_len: u8 = 0;
+        const client_offer = "\x02h2\x08http/1.1";
+        try std.testing.expectEqual(
+            @as(c_int, c.SSL_TLSEXT_ERR_ALERT_FATAL),
+            alpnSelectExactCb(null, &out_ptr, &out_len, client_offer.ptr, client_offer.len, @ptrCast(@constCast(&overlong_wire))),
+        );
+        try std.testing.expectEqual(
+            @as(c_int, c.SSL_TLSEXT_ERR_ALERT_FATAL),
+            alpnSelectExactCb(null, &out_ptr, &out_len, client_offer.ptr, client_offer.len, @ptrCast(@constCast(&multi_wire))),
+        );
+    }
 }
