@@ -320,10 +320,12 @@ pub const Tls13BioFilter = struct {
 
         pub fn init(io: std.Io, cfg: Config) !Context {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
-            const custom_alpn: ?tls.ctx.AlpnWire = if (cfg.alpn_protocol) |proto|
-                try tls.ctx.encodeAlpnProtocol(proto)
-            else
-                null;
+            const custom_alpn: ?tls.ctx.AlpnWire = if (cfg.alpn_protocol) |proto| blk: {
+                if (std.mem.eql(u8, proto, "h2") and !(build_options.enable_h2 and cfg.enable_h2)) {
+                    return error.UnsupportedAlpnProtocol;
+                }
+                break :blk try tls.ctx.encodeAlpnProtocol(proto);
+            } else null;
             const ssl_ctx = try buildBaseSslCtx(cfg.enable_h2, custom_alpn != null, cfg.min_version, cfg.tls12_cipher_list);
             errdefer c.SSL_CTX_free(ssl_ctx);
 
@@ -463,6 +465,9 @@ pub const Tls13BioFilter = struct {
             slot.host_len = @intCast(clean_host.len);
             computeSessionIdCtx(clean_host, self.cert_generation, &slot.sid_ctx);
             _ = c.SSL_CTX_set_session_id_context(new_ctx, &slot.sid_ctx, slot.sid_ctx.len);
+            if (self.custom_alpn) |*alpn| {
+                tls.ctx.setServerAlpnExact(new_ctx, alpn);
+            }
             slot.ssl_ctx = new_ctx;
             slot.ephemeral_leaf = new_leaf;
             slot.occupied = true;
@@ -520,6 +525,9 @@ pub const Tls13BioFilter = struct {
             var default_sid: [32]u8 = undefined;
             computeSessionIdCtx("__default__", self.cert_generation, &default_sid);
             _ = c.SSL_CTX_set_session_id_context(new_ctx, &default_sid, default_sid.len);
+            if (self.custom_alpn) |*alpn| {
+                tls.ctx.setServerAlpnExact(new_ctx, alpn);
+            }
             self.ssl_ctx = new_ctx;
             return self.cert_generation;
         }
@@ -541,6 +549,9 @@ pub const Tls13BioFilter = struct {
             var default_sid: [32]u8 = undefined;
             computeSessionIdCtx("__default__", self.cert_generation, &default_sid);
             _ = c.SSL_CTX_set_session_id_context(new_ctx, &default_sid, default_sid.len);
+            if (self.custom_alpn) |*alpn| {
+                tls.ctx.setServerAlpnExact(new_ctx, alpn);
+            }
             self.ssl_ctx = new_ctx;
             self.ephemeral_leaf = new_leaf;
             return self.cert_generation;
@@ -1146,6 +1157,91 @@ test "Tls13BioFilter enforces server PQ preference, classical fallback, and reje
             try std.testing.expectEqual(tc.expect_hybrid, tls.ctx.isHybridPqGroup(gid));
         } else {
             try std.testing.expect(!(cli_done and srv_done));
+        }
+    }
+}
+
+test "Tls13BioFilter validates h2 custom ALPN against enable_h2 and enforces ALPN on runtime SNI contexts" {
+    if (comptime !build_options.enable_tls) return;
+    const io = std.testing.io;
+
+    // HTTP/1.1-only filter must reject "h2" custom ALPN.
+    try std.testing.expectError(
+        error.UnsupportedAlpnProtocol,
+        Tls13BioFilter.Context.init(io, .{ .enable_h2 = false, .alpn_protocol = "h2" }),
+    );
+
+    if (comptime build_options.enable_h2) {
+        var h2_ctx = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = true, .alpn_protocol = "h2" });
+        defer h2_ctx.deinit();
+    } else {
+        try std.testing.expectError(
+            error.UnsupportedAlpnProtocol,
+            Tls13BioFilter.Context.init(io, .{ .enable_h2 = true, .alpn_protocol = "h2" }),
+        );
+    }
+
+    // Bind default context first, then add an SNI host at runtime; exact custom ALPN must still apply.
+    var ctx = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = false, .alpn_protocol = "proto/2" });
+    defer ctx.deinit();
+    ctx.bindSniCallback();
+    _ = try ctx.setSniEphemeralLeaf("sni.example.test", "sni.example.test", "DNS:sni.example.test", 42);
+
+    for ([_]struct { alpn: ?[]const u8, expect_ok: bool }{
+        .{ .alpn = "proto/2", .expect_ok = true },
+        .{ .alpn = "other/1", .expect_ok = false },
+        .{ .alpn = null, .expect_ok = false },
+    }) |tc| {
+        var srv = try Tls13BioFilter.ConnState.init(&ctx);
+        defer srv.deinit();
+
+        const cli_ctx_raw = try tls.ctx.createClientCtx(.{ .verify_peer = false, .insecure_skip_verify = true });
+        defer tls.ctx.freeCtx(cli_ctx_raw);
+        const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(cli_ctx_raw));
+        const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(cli_ssl);
+
+        try tls.ctx.bindPeerIdentity(cli_ssl, "sni.example.test", false);
+        if (tc.alpn) |proto| try tls.ctx.setClientAlpn(cli_ssl, proto);
+
+        var cli_int: ?*c.BIO = null;
+        var cli_net: ?*c.BIO = null;
+        try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384));
+        defer _ = c.BIO_free(cli_net);
+        c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+        c.SSL_set_connect_state(cli_ssl);
+
+        var buf: [16384]u8 = undefined;
+        var cli_done = false;
+        var srv_done = false;
+        var srv_err = false;
+        var alert_bytes: usize = 0;
+        for (0..64) |_| {
+            if (!cli_done) {
+                if (c.SSL_do_handshake(cli_ssl) == 1) cli_done = true;
+            }
+            const c2s = c.BIO_read(cli_net, &buf, buf.len);
+            if (c2s > 0) _ = srv.feedRaw(buf[0..@intCast(c2s)]);
+            if (!srv_done and !srv_err) {
+                switch (srv.stepHandshake()) {
+                    .ready => srv_done = true,
+                    .want_io => {},
+                    .err => srv_err = true,
+                }
+            }
+            const s2c = srv.drainRaw(&buf);
+            if (s2c > 0) {
+                if (srv_err) alert_bytes += s2c;
+                _ = c.BIO_write(cli_net, &buf, @intCast(s2c));
+            }
+            if ((cli_done and srv_done) or (srv_err and s2c == 0)) break;
+        }
+        if (tc.expect_ok) {
+            try std.testing.expect(cli_done and srv_done and !srv_err);
+            try std.testing.expectEqualStrings("proto/2", srv.selectedAlpn());
+        } else {
+            try std.testing.expect(srv_err and !srv_done and !cli_done);
+            try std.testing.expect(alert_bytes > 0);
         }
     }
 }
