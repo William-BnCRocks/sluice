@@ -1037,4 +1037,75 @@ test "requestTls13 spki_pin_only authenticates via pin set, ignores CA/SAN/expir
         }, &wire, &rbuf));
         try std.testing.expectEqual(root.AbortReach.before_request_write, reach_key);
     }
+
+    // 4. Unpinned attacker server requesting a client certificate (mTLS) never receives the client's certificate.
+    {
+        var harness = try pki.x509.LoopbackMtlsHarness.init(
+            "localhost",
+            "DNS:localhost,IP:127.0.0.1",
+            "worker-pin-test",
+            "URI:spiffe://sluice/worker-pin-test",
+        );
+        defer harness.deinit();
+
+        const AttackerSrv = struct {
+            io: std.Io,
+            listener: *core_io.os_driver.TcpListener,
+            cert: *c.X509,
+            pkey: *c.EVP_PKEY,
+            saw_client_cert: *std.atomic.Value(bool),
+
+            fn run(s: @This()) void {
+                const srv_ctx_raw = tls.ctx.createServerCtx(.{}) catch return;
+                defer tls.ctx.freeCtx(srv_ctx_raw);
+                const srv_ctx: *c.SSL_CTX = @ptrCast(@alignCast(srv_ctx_raw));
+                if (c.SSL_CTX_use_certificate(srv_ctx, s.cert) != 1) return;
+                if (c.SSL_CTX_use_PrivateKey(srv_ctx, s.pkey) != 1) return;
+                // Request a client certificate (accepting any cert if sent) to detect credential leakage.
+                const acceptAnyClient = struct {
+                    fn cb(_: c_int, _: ?*c.X509_STORE_CTX) callconv(.c) c_int {
+                        return 1;
+                    }
+                }.cb;
+                c.SSL_CTX_set_verify(srv_ctx, c.SSL_VERIFY_PEER, acceptAnyClient);
+
+                var stream = s.listener.accept(s.io) catch return;
+                defer stream.close(s.io);
+                stream.setTimeouts(2_000, 2_000);
+                const ssl = c.SSL_new(srv_ctx) orelse return;
+                defer c.SSL_free(ssl);
+                if (c.SSL_set_fd(ssl, stream.handle()) != 1) return;
+                _ = c.SSL_accept(ssl);
+                if (c.SSL_get_peer_certificate(ssl)) |peer_cert| {
+                    c.X509_free(peer_cert);
+                    s.saw_client_cert.store(true, .release);
+                }
+            }
+        };
+
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+        defer listener.close(io);
+        var saw_client_cert = std.atomic.Value(bool).init(false);
+        const th = try std.Thread.spawn(.{}, AttackerSrv.run, .{AttackerSrv{
+            .io = io,
+            .listener = &listener,
+            .cert = leaf_cert,
+            .pkey = leaf_pkey,
+            .saw_client_cert = &saw_client_cert,
+        }});
+        defer th.join();
+
+        var reach_mtls: root.AbortReach = .after_request_write;
+        const wrong_pins = [_][32]u8{ other_pin_a, other_pin_b };
+        try std.testing.expectError(error.SpkiPinMismatch, requestTls13(io, listener.bound_addr, .{
+            .server_name = "localhost",
+            .trust_mode = .spki_pin_only,
+            .harness = &harness,
+            .present_harness_client_cert = true,
+            .expected_spki_sha256_pins = &wrong_pins,
+            .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2_000, .total_timeout_ms = 5_000, .abort_reach = &reach_mtls },
+        }, &wire, &rbuf));
+        try std.testing.expectEqual(root.AbortReach.before_request_write, reach_mtls);
+        try std.testing.expect(!saw_client_cert.load(.acquire));
+    }
 }
