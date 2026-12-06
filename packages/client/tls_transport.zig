@@ -12,6 +12,7 @@ const windows_socket = @import("windows_socket.zig");
 const policy = @import("policy.zig");
 const budget_mod = @import("budget.zig");
 const root = @import("root.zig");
+const tls_conn = @import("tls_conn.zig");
 
 const c = if (build_options.enable_tls) http_wire.c_cores.c else struct {};
 const CancelToken = core_io.CancelToken;
@@ -419,140 +420,70 @@ pub fn requestTls13(
     if (tls_opts.server_name.len == 0 or std.mem.indexOfScalar(u8, tls_opts.server_name, 0) != null) {
         return error.SslSetHostFailed;
     }
-    if (tls_opts.expected_spki_sha256_pins) |pins| {
-        if (pins.len == 0) return error.EmptySpkiPinSet;
-    }
-    var ctx_pins_buf: [tls.ctx.max_spki_pins][32]u8 = undefined;
-    var ctx_pins_len: usize = 0;
-    if (tls_opts.trust_mode == .spki_pin_only) {
-        if (!tls_opts.verify_peer) return error.InvalidVerifyConfig;
-        if (tls_opts.expected_spki_sha256) |pin| {
-            ctx_pins_buf[ctx_pins_len] = pin;
-            ctx_pins_len += 1;
-        }
-        if (tls_opts.expected_spki_sha256_pins) |pins| {
-            if (ctx_pins_len + pins.len > tls.ctx.max_spki_pins) return error.TooManySpkiPins;
-            for (pins) |pin| {
-                ctx_pins_buf[ctx_pins_len] = pin;
-                ctx_pins_len += 1;
-            }
-        }
-        if (ctx_pins_len == 0) return error.EmptySpkiPinSet;
-    }
-    if (tls_opts.alpn_protocol) |proto| {
-        if (std.mem.eql(u8, proto, "h2")) return error.UnsupportedAlpnProtocol;
-        _ = try tls.ctx.encodeAlpnProtocol(proto);
-    }
     if (tls_opts.request.enforce_ssrf and
         isSsrfBlockedWithPolicy(.{ .v4 = addr.ip_v4 }, tls_opts.request.ssrf_policy))
     {
         return error.SsrfBlocked;
     }
 
-    const use_default_paths = tls_opts.trust_mode == .ca_and_hostname and tls_opts.verify_peer and tls_opts.harness == null and tls_opts.cacert_pem_path == null;
-    const ssl_ctx_raw = try tls.ctx.createClientCtx(.{
-        .trust_mode = tls_opts.trust_mode,
-        .spki_sha256_pins = if (tls_opts.trust_mode == .spki_pin_only) ctx_pins_buf[0..ctx_pins_len] else &.{},
-        .verify_peer = tls_opts.verify_peer,
-        .use_default_verify_paths = use_default_paths,
-        .insecure_skip_verify = !tls_opts.verify_peer,
-        .disable_session_resumption = tls_opts.disable_session_resumption,
-    });
-    defer tls.ctx.freeCtx(ssl_ctx_raw);
-    const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
-
-    if (tls_opts.harness) |h| {
-        try h.configureClientSslCtx(ssl_ctx, tls_opts.present_harness_client_cert);
-    } else if (tls_opts.cacert_pem_path != null or tls_opts.cert_pem_path != null or tls_opts.key_pem_path != null) {
-        try pki.x509.loadPemFilesIntoSslCtx(
-            io,
-            ssl_ctx,
-            tls_opts.cacert_pem_path,
-            tls_opts.cert_pem_path,
-            tls_opts.key_pem_path,
-        );
+    if (tls_opts.expected_spki_sha256_pins) |pins| {
+        if (pins.len == 0) return error.EmptySpkiPinSet;
     }
+    const total_pins = @as(usize, @intFromBool(tls_opts.expected_spki_sha256 != null)) +
+        if (tls_opts.expected_spki_sha256_pins) |pins| pins.len else 0;
+    // In `.ca_and_hostname` mode, one-shot callers may supply > `max_spki_pins`
+    // rotation pins; keep `TlsClientContext` strictly value-owning and verify overflow
+    // sets right after handshake before any request bytes are written.
+    const verify_overflow_pins_here = tls_opts.trust_mode == .ca_and_hostname and total_pins > tls.ctx.max_spki_pins;
+
+    var tls_ctx = try tls_conn.TlsClientContext.init(io, .{
+        .trust_mode = tls_opts.trust_mode,
+        .verify_peer = tls_opts.verify_peer,
+        .cacert_pem_path = tls_opts.cacert_pem_path,
+        .cert_pem_path = tls_opts.cert_pem_path,
+        .key_pem_path = tls_opts.key_pem_path,
+        .harness = tls_opts.harness,
+        .present_harness_client_cert = tls_opts.present_harness_client_cert,
+        .expected_spki_sha256 = if (verify_overflow_pins_here) null else tls_opts.expected_spki_sha256,
+        .expected_spki_sha256_pins = if (verify_overflow_pins_here) null else tls_opts.expected_spki_sha256_pins,
+        .disable_session_resumption = tls_opts.disable_session_resumption,
+        .revocations = tls_opts.revocations,
+        .alpn_protocol = tls_opts.alpn_protocol,
+    });
+    defer tls_ctx.deinit();
 
     var budget = TransferBudget.init(io, tls_opts.request);
     try budget.checkActive();
 
-    var stream = core_io.os_driver.TcpStream.connectBounded(io, addr, budget.combinedBaseDeadline(), budget.cancel) catch |err| {
-        return budget.classifyConnectError(err);
-    };
-    defer stream.close(io);
-    budget.noteProgress();
-    stream.setTimeouts(tls_opts.request.read_timeout_ms, tls_opts.request.write_timeout_ms);
+    var conn = try tls_conn.TlsClientConnection.connectWithBudget(io, &tls_ctx, addr, .{
+        .server_name = tls_opts.server_name,
+        .ssrf_policy = tls_opts.request.ssrf_policy,
+        .enforce_ssrf = tls_opts.request.enforce_ssrf,
+        .read_timeout_ms = tls_opts.request.read_timeout_ms,
+        .write_timeout_ms = tls_opts.request.write_timeout_ms,
+        .total_timeout_ms = tls_opts.request.total_timeout_ms,
+        .idle_timeout_ms = tls_opts.request.idle_timeout_ms,
+        .cancel_token = tls_opts.request.cancel_token,
+    }, &budget);
+    defer conn.deinit();
 
-    const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
-    defer c.SSL_free(ssl);
-
-    var int_bio_opt: ?*c.BIO = null;
-    var net_bio_opt: ?*c.BIO = null;
-    if (c.BIO_new_bio_pair(&int_bio_opt, TlsTransportCtx.bio_buf_bytes, &net_bio_opt, TlsTransportCtx.bio_buf_bytes) != 1) {
-        return error.BioPairFailed;
-    }
-    const net_bio = net_bio_opt orelse return error.BioPairFailed;
-    defer _ = c.BIO_free(net_bio);
-    c.SSL_set_bio(ssl, int_bio_opt, int_bio_opt);
-
-    const verify_identity = tls_opts.verify_peer and tls_opts.trust_mode == .ca_and_hostname;
-    try tls.ctx.bindPeerIdentity(ssl, tls_opts.server_name, verify_identity);
-    if (tls_opts.alpn_protocol) |proto| {
-        try tls.ctx.setClientAlpn(ssl, proto);
-    }
-
-    var tctx = TlsTransportCtx.fromBudget(&stream, ssl, net_bio, budget);
-    tctx.connectHandshake() catch |err| {
-        if (err == error.TlsHandshakeFailed and
-            tls_opts.trust_mode == .spki_pin_only and
-            c.SSL_get_verify_result(ssl) == c.X509_V_ERR_APPLICATION_VERIFICATION)
-        {
-            return error.SpkiPinMismatch;
+    if (verify_overflow_pins_here) {
+        const actual_spki = try conn.peerSpkiSha256();
+        var matched: u8 = 0;
+        if (tls_opts.expected_spki_sha256) |pin| {
+            matched |= @intFromBool(std.crypto.timing_safe.eql([32]u8, actual_spki, pin));
         }
-        return err;
-    };
-    defer tctx.shutdownBestEffort();
-
-    if (tls_opts.alpn_protocol) |proto| {
-        if (!std.mem.eql(u8, tls.ctx.selectedAlpn(ssl), proto)) return error.AlpnMismatch;
-    }
-
-    if (tls_opts.disable_session_resumption and c.SSL_session_reused(ssl) != 0) {
-        return error.SessionResumptionDisallowed;
-    }
-
-    const has_spki_pins = tls_opts.expected_spki_sha256 != null or tls_opts.expected_spki_sha256_pins != null;
-    if (has_spki_pins or tls_opts.revocations != null) {
-        const peer_cert = c.SSL_get_peer_certificate(ssl) orelse return error.MissingPeerCertificate;
-        defer c.X509_free(peer_cert);
-        if (has_spki_pins) {
-            const actual_spki = try pki.x509.computeSpkiSha256(peer_cert);
-            var matched: u8 = 0;
-            if (tls_opts.expected_spki_sha256) |pin| {
+        if (tls_opts.expected_spki_sha256_pins) |pins| {
+            for (pins) |pin| {
                 matched |= @intFromBool(std.crypto.timing_safe.eql([32]u8, actual_spki, pin));
             }
-            if (tls_opts.expected_spki_sha256_pins) |pins| {
-                for (pins) |pin| {
-                    matched |= @intFromBool(std.crypto.timing_safe.eql([32]u8, actual_spki, pin));
-                }
-            }
-            if (matched == 0) return error.SpkiPinMismatch;
         }
-        if (tls_opts.revocations) |rev| {
-            const raw_serial = try pki.x509.extractCertSerialBytes(peer_cert);
-            const issuer_sha256 = try pki.x509.computeIssuerSha256(peer_cert);
-            if (rev.isRevokedBytesForIssuer(issuer_sha256, raw_serial.slice())) return error.PeerCertificateRevoked;
-        }
+        if (matched == 0) return error.SpkiPinMismatch;
     }
 
-    const response = try executeOnTransport(.{
-        .ctx = &tctx,
-        .writeAllFn = TlsTransportCtx.writeAll,
-        .writeUploadFn = TlsTransportCtx.writeUpload,
-        .readFn = TlsTransportCtx.read,
-        .readAvailableFn = TlsTransportCtx.readAvailable,
-        .checkActiveFn = TlsTransportCtx.checkActive,
-    }, tls_opts.request, wire_scratch, resp_buf);
-    try tctx.budgetView().checkActive();
-    return response;
+    return switch (conn.exchangeWithBudget(tls_opts.request, budget, wire_scratch, resp_buf)) {
+        .ok => |resp| resp,
+        .retryable_before_write => |err| err,
+        .failed_after_write => |err| err,
+    };
 }
