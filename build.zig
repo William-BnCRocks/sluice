@@ -397,18 +397,21 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(load_exe);
 
     // Adversarial self-attack security verifier (Milestone 47).
+    const audit_cli_mod = b.createModule(.{
+        .root_source_file = b.path("cmd/sluice-audit/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
+            .{ .name = "tls", .module = tls_mod },
+            .{ .name = "pki", .module = pki_mod },
+            .{ .name = "http_wire", .module = http_wire_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
     const audit_exe = b.addExecutable(.{
         .name = "sluice-audit",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("cmd/sluice-audit/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "core_io", .module = core_io_mod },
-                .{ .name = "http_wire", .module = http_wire_mod },
-                .{ .name = "build_options", .module = build_options_mod },
-            },
-        }),
+        .root_module = audit_cli_mod,
     });
     b.installArtifact(audit_exe);
     const run_audit = b.addRunArtifact(audit_exe);
@@ -582,6 +585,7 @@ pub fn build(b: *std.Build) void {
         .{ .step_name = "test-server", .desc = "Run sluice-server binary unit tests", .mod = server_test_mod },
         .{ .step_name = "test-client-cli", .desc = "Run sluice-client CLI unit tests", .mod = client_cli_mod },
         .{ .step_name = "test-load-cli", .desc = "Run sluice-load CLI unit tests", .mod = load_cli_mod },
+        .{ .step_name = "test-audit-cli", .desc = "Run sluice-audit CLI unit tests", .mod = audit_cli_mod },
         .{ .step_name = "test-ip-identity", .desc = "Run IP identity unit tests", .mod = ip_identity },
         .{ .step_name = "test-certificate-policy", .desc = "Run certificate policy and system roots unit tests", .mod = certificate_policy },
         .{ .step_name = "test-derive-tls", .desc = "Run build-time TLS client derivation unit tests", .mod = derive_module },
