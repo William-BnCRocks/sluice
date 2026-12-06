@@ -206,7 +206,10 @@ fn testTargetFor(rel_path: []const u8) []const u8 {
         std.mem.eql(u8, rel_path, "packages/http-server/tls_pump.zig") or
         std.mem.eql(u8, rel_path, "packages/http-server/stream_pump.zig") or
         std.mem.eql(u8, rel_path, "packages/http-server/stream_pump_test.zig")) return "zig build test-http-server -Dprofile=h2";
-    if (std.mem.eql(u8, rel_path, "packages/http-server/serve.zig")) return "zig build test-http-server -Dprofile=tls";
+    if (std.mem.eql(u8, rel_path, "packages/http-server/serve.zig") or
+        std.mem.eql(u8, rel_path, "packages/http-server/serve_tls.zig") or
+        std.mem.eql(u8, rel_path, "packages/http-server/serve_tls_test.zig") or
+        std.mem.eql(u8, rel_path, "packages/http-server/serve_test.zig")) return "zig build test-http-server -Dprofile=tls";
     if (std.mem.startsWith(u8, rel_path, "packages/http-server/")) return "zig build test-http-server";
     if (std.mem.startsWith(u8, rel_path, "packages/acme/")) return "zig build test-acme";
     if (std.mem.startsWith(u8, rel_path, "packages/client/")) return "zig build test-client -Dprofile=tls";
@@ -977,4 +980,7 @@ test "countCodeAndTestLines unions same-line test blocks and testTargetFor route
     try std.testing.expectEqualStrings("zig build test-http-server -Dprofile=h2", testTargetFor("packages/http-server/stream_pump.zig"));
     try std.testing.expectEqualStrings("zig build test-http-server -Dprofile=h2", testTargetFor("packages/http-server/stream_pump_test.zig"));
     try std.testing.expectEqualStrings("zig build test-http-server -Dprofile=tls", testTargetFor("packages/http-server/serve.zig"));
+    try std.testing.expectEqualStrings("zig build test-http-server -Dprofile=tls", testTargetFor("packages/http-server/serve_tls.zig"));
+    try std.testing.expectEqualStrings("zig build test-http-server -Dprofile=tls", testTargetFor("packages/http-server/serve_tls_test.zig"));
+    try std.testing.expectEqualStrings("zig build test-http-server -Dprofile=tls", testTargetFor("packages/http-server/serve_test.zig"));
 }

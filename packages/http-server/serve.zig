@@ -17,7 +17,7 @@ var global_signal_reg_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0
 var global_signal_active_listeners: u32 = 0;
 var global_prev_sigterm: if (builtin.os.tag == .windows) void else std.posix.Sigaction = undefined;
 var global_prev_sigint: if (builtin.os.tag == .windows) void else std.posix.Sigaction = undefined;
-pub var test_spurious_poll_wakeups: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+var test_spurious_poll_wakeups: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
 fn lockSignalReg() void {
     while (global_signal_reg_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
@@ -452,7 +452,7 @@ pub fn serveTlsListener(
     }
 }
 
-pub fn resolvePumpRequestTimeoutNs(total_read_timeout_ms: ?u32) i64 {
+fn resolvePumpRequestTimeoutNs(total_read_timeout_ms: ?u32) i64 {
     return if (total_read_timeout_ms) |ms| @as(i64, ms) * 1_000_000 else 30_000_000_000;
 }
 
@@ -661,4 +661,96 @@ test {
     _ = serve_tls;
     _ = @import("serve_test.zig");
     _ = @import("serve_tls_test.zig");
+}
+
+test "resolvePumpRequestTimeoutNs defaults null to 30s and preserves explicit 0 as disabled" {
+    try std.testing.expectEqual(@as(i64, 30_000_000_000), resolvePumpRequestTimeoutNs(null));
+    try std.testing.expectEqual(@as(i64, 0), resolvePumpRequestTimeoutNs(0));
+    try std.testing.expectEqual(@as(i64, 55_000_000), resolvePumpRequestTimeoutNs(55));
+}
+
+test "serveHttp1Listener and serveTlsListener exit cleanly on shutdown when readiness disappears before accept" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    const TestApp = http_server.Server(.{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .path = "/noop",
+                .handler = struct {
+                    fn handle(_: *const http_server.RequestContext) http_server.Response {
+                        return .{ .status = 200, .body = .{ .slice = "ok" } };
+                    }
+                }.handle,
+            },
+        },
+    });
+
+    // 1. Test serveHttp1Listener when waitListenerReadable reports readiness but no pending
+    // connection remains when acceptIfReady() runs (WouldBlock), followed by signal drain.
+    {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+        var app: TestApp = .{};
+        test_spurious_poll_wakeups.store(2, .release);
+
+        const Args = struct {
+            io: std.Io,
+            app: *TestApp,
+            listener: *core_io.os_driver.TcpListener,
+        };
+        const srv_thread = try std.Thread.spawn(.{}, struct {
+            fn run(args: Args) void {
+                serveHttp1Listener(args.io, TestApp, args.app, null, args.listener, .{
+                    .max_requests = 0,
+                    .handle_signals = true,
+                }) catch {};
+            }
+        }.run, .{Args{ .io = io, .app = &app, .listener = &listener }});
+
+        var spins: u32 = 0;
+        while ((activeSignalListenerCount() == 0 or test_spurious_poll_wakeups.load(.acquire) > 0) and spins < 5_000_000) : (spins += 1) {
+            std.atomic.spinLoopHint();
+        }
+        triggerSignalDrain();
+        app.beginDrain();
+        srv_thread.join();
+        try std.testing.expectEqual(@as(u32, 0), test_spurious_poll_wakeups.load(.acquire));
+        try std.testing.expect(app.draining.load(.acquire));
+    }
+
+    // 2. Test serveTlsListener under the exact same disappeared-readiness + signal-drain sequence.
+    if (build_options.enable_tls) {
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+        var app: TestApp = .{};
+        test_spurious_poll_wakeups.store(2, .release);
+
+        const Args = struct {
+            io: std.Io,
+            app: *TestApp,
+            listener: *core_io.os_driver.TcpListener,
+        };
+        const srv_thread = try std.Thread.spawn(.{}, struct {
+            fn run(args: Args) void {
+                serveTlsListener(args.io, TestApp, args.app, null, args.listener, .{
+                    .serve = .{
+                        .max_requests = 0,
+                        .handle_signals = true,
+                    },
+                }) catch {};
+            }
+        }.run, .{Args{ .io = io, .app = &app, .listener = &listener }});
+
+        var spins: u32 = 0;
+        while ((activeSignalListenerCount() == 0 or test_spurious_poll_wakeups.load(.acquire) > 0) and spins < 5_000_000) : (spins += 1) {
+            std.atomic.spinLoopHint();
+        }
+        triggerSignalDrain();
+        app.beginDrain();
+        srv_thread.join();
+        try std.testing.expectEqual(@as(u32, 0), test_spurious_poll_wakeups.load(.acquire));
+        try std.testing.expect(app.draining.load(.acquire));
+    }
 }
