@@ -4,13 +4,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const core_io = @import("core_io");
-const tls = @import("tls");
 const http_wire = @import("http_wire");
 
 const windows_socket = @import("windows_socket.zig");
 const policy = @import("policy.zig");
 const budget_mod = @import("budget.zig");
 const tls_transport = @import("tls_transport.zig");
+const tls_conn = @import("tls_conn.zig");
 
 pub const ChunkedDecoder = http_wire.ChunkedDecoder;
 pub const SseDecoder = http_wire.SseDecoder;
@@ -34,9 +34,13 @@ pub const CircuitState = policy.CircuitState;
 pub const CircuitBreaker = policy.CircuitBreaker;
 pub const ConnectionPool = policy.ConnectionPool;
 
-pub const TrustMode = tls.ctx.TrustMode;
 pub const TlsRequestOptions = tls_transport.TlsRequestOptions;
 pub const requestTls13 = tls_transport.requestTls13;
+pub const TlsClientContextConfig = tls_conn.TlsClientContextConfig;
+pub const TlsClientContext = tls_conn.TlsClientContext;
+pub const TlsConnectOptions = tls_conn.TlsConnectOptions;
+pub const ExchangeOutcome = tls_conn.ExchangeOutcome;
+pub const TlsClientConnection = tls_conn.TlsClientConnection;
 
 const TransferBudget = budget_mod.TransferBudget;
 const computeDeadlineFromTimeoutMs = budget_mod.computeDeadlineFromTimeoutMs;
@@ -838,6 +842,8 @@ test {
     _ = policy;
     _ = budget_mod;
     _ = tls_transport;
+    _ = tls_conn;
+    _ = @import("tls_conn_test.zig");
     _ = @import("http_test.zig");
     _ = @import("tls_test.zig");
     _ = @import("streaming_test.zig");
