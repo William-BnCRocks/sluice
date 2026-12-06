@@ -11,6 +11,7 @@ const windows_socket = @import("windows_socket.zig");
 const policy = @import("policy.zig");
 const budget_mod = @import("budget.zig");
 const tls_transport = @import("tls_transport.zig");
+const tls_conn = @import("tls_conn.zig");
 
 pub const ChunkedDecoder = http_wire.ChunkedDecoder;
 pub const SseDecoder = http_wire.SseDecoder;
@@ -37,6 +38,11 @@ pub const ConnectionPool = policy.ConnectionPool;
 pub const TrustMode = tls.ctx.TrustMode;
 pub const TlsRequestOptions = tls_transport.TlsRequestOptions;
 pub const requestTls13 = tls_transport.requestTls13;
+pub const TlsClientContextConfig = tls_conn.TlsClientContextConfig;
+pub const TlsClientContext = tls_conn.TlsClientContext;
+pub const TlsConnectOptions = tls_conn.TlsConnectOptions;
+pub const ExchangeOutcome = tls_conn.ExchangeOutcome;
+pub const TlsClientConnection = tls_conn.TlsClientConnection;
 
 const TransferBudget = budget_mod.TransferBudget;
 const computeDeadlineFromTimeoutMs = budget_mod.computeDeadlineFromTimeoutMs;
@@ -128,6 +134,8 @@ pub const ClientResponse = struct {
     body: []const u8,
     /// Present when a response_sink received the body. In that case body is empty.
     streamed_bytes: ?u64 = null,
+    /// True when a streaming upload received an early final response before sending its full body.
+    early_upload_response: bool = false,
 
     pub fn getHeader(self: *const ClientResponse, name: []const u8) ?[]const u8 {
         return self.parsed.getHeader(name);
@@ -141,6 +149,7 @@ pub const ResponseHead = struct {
     method: http_wire.Method = .GET,
     max_read_calls: u32 = 0,
     body_started: bool = false,
+    early_upload_response: bool = false,
 
     pub fn getHeader(self: *const ResponseHead, name: []const u8) ?[]const u8 {
         return self.parsed.getHeader(name);
@@ -465,7 +474,11 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
         var remaining = upload.length;
         while (remaining != 0) {
             try transport.checkActive();
-            if (try response.readAvailable()) |early| return early;
+            if (try response.readAvailable()) |early| {
+                var early_resp = early;
+                early_resp.early_upload_response = true;
+                return early_resp;
+            }
             const n: usize = @intCast(@min(remaining, wire_scratch.len));
             const block = wire_scratch[0..n];
             try upload.reader.readSliceAll(block);
@@ -474,12 +487,20 @@ fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, r
             else
                 transport.writeAllFn(transport.ctx, block);
             sent catch |write_err| {
-                if (response.early) |early| return early;
+                if (response.early) |early| {
+                    var early_resp = early;
+                    early_resp.early_upload_response = true;
+                    return early_resp;
+                }
                 if (write_err == error.Canceled or write_err == error.IncompleteUpload) return write_err;
                 if (response.readAvailable() catch |read_err| {
                     if (read_err == error.Canceled) return read_err;
                     return write_err;
-                }) |early| return early;
+                }) |early| {
+                    var early_resp = early;
+                    early_resp.early_upload_response = true;
+                    return early_resp;
+                }
                 return write_err;
             };
             remaining -= n;
@@ -522,19 +543,19 @@ fn executeOnTransportInner(
         const writer = try sink.selectWriter(sink.ctx, &head);
         defer std.crypto.secureZero(u8, wire_scratch);
         const count = try head.writeBodyTo(transport, writer, wire_scratch, opts.max_body_bytes);
-        return .{ .status = head.status, .parsed = head.parsed, .body = "", .streamed_bytes = count };
+        return .{ .status = head.status, .parsed = head.parsed, .body = "", .streamed_bytes = count, .early_upload_response = head.early_upload_response };
     }
     const body_offset: usize = head.parsed.body_offset;
     var total = body_offset + head.initial_body.len;
     if (head.isBodyless()) {
-        return .{ .status = head.status, .parsed = head.parsed, .body = resp_buf[body_offset..body_offset] };
+        return .{ .status = head.status, .parsed = head.parsed, .body = resp_buf[body_offset..body_offset], .early_upload_response = head.early_upload_response };
     }
     if (head.parsed.chunked) {
         const body_buf = resp_buf[body_offset..];
         var writer: std.Io.Writer = .fixed(body_buf);
         var scratch: [2 * 4096]u8 = undefined;
         _ = try head.writeBodyTo(transport, &writer, &scratch, @min(body_buf.len, opts.max_body_bytes));
-        return .{ .status = head.status, .parsed = head.parsed, .body = writer.buffered() };
+        return .{ .status = head.status, .parsed = head.parsed, .body = writer.buffered(), .early_upload_response = head.early_upload_response };
     }
 
     if (head.parsed.content_length) |cl| {
@@ -554,6 +575,7 @@ fn executeOnTransportInner(
             .status = head.status,
             .parsed = head.parsed,
             .body = resp_buf[body_offset..target_total],
+            .early_upload_response = head.early_upload_response,
         };
     }
 
@@ -579,6 +601,7 @@ fn executeOnTransportInner(
         .status = head.status,
         .parsed = head.parsed,
         .body = resp_buf[body_offset..total],
+        .early_upload_response = head.early_upload_response,
     };
 }
 
@@ -838,6 +861,8 @@ test {
     _ = policy;
     _ = budget_mod;
     _ = tls_transport;
+    _ = tls_conn;
+    _ = @import("tls_conn_test.zig");
     _ = @import("http_test.zig");
     _ = @import("tls_test.zig");
     _ = @import("streaming_test.zig");

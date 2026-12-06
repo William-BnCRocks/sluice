@@ -442,6 +442,7 @@ pub fn encodeHttp1RequestHead(req: OutboundRequest, content_length: ?u64, out: [
 
 pub const ParsedResponse = struct {
     status: u16,
+    http_minor: u8 = 1,
     headers: [headers_max]Header = undefined,
     header_count: u32 = 0,
     content_length: ?u64 = null,
@@ -485,7 +486,8 @@ pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse
     const status_line = lines.next() orelse return error.InvalidStatusLine;
     if (!isCleanValue(status_line)) return error.InvalidStatusLine;
 
-    if (!std.mem.startsWith(u8, status_line, "HTTP/1.1 ") and !std.mem.startsWith(u8, status_line, "HTTP/1.0 ")) {
+    const is_http10 = std.mem.startsWith(u8, status_line, "HTTP/1.0 ");
+    if (!std.mem.startsWith(u8, status_line, "HTTP/1.1 ") and !is_http10) {
         return error.InvalidStatusLine;
     }
     const after_ver = status_line[9..];
@@ -497,6 +499,7 @@ pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse
 
     var resp = ParsedResponse{
         .status = status_code,
+        .http_minor = if (is_http10) 0 else 1,
         .body_offset = @intCast(head_end + 4),
     };
 
