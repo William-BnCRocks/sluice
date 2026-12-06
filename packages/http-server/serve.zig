@@ -166,6 +166,8 @@ pub const TlsServeConfig = struct {
     key_pem_path: ?[]const u8 = null,
     ephemeral_cn: [:0]const u8 = "localhost",
     ephemeral_san: [:0]const u8 = "DNS:localhost,IP:127.0.0.1",
+    /// Optional single custom ALPN protocol enforced fail-closed during the TLS handshake.
+    alpn_protocol: ?[]const u8 = null,
 };
 
 const serve_wire = @import("serve_wire.zig");
@@ -372,9 +374,17 @@ pub fn serveTlsListener(
         scratch_buf[0..@min(scratch_buf.len, cfg.serve.scratch_buf_bytes)];
     if (scratch_slice.len < 256) return error.InvalidConfig;
 
+    const custom_alpn: ?tls.ctx.AlpnWire = if (cfg.alpn_protocol) |proto|
+        try tls.ctx.encodeAlpnProtocol(proto)
+    else
+        null;
+
     const ssl_ctx_raw = tls.ctx.createServerCtx(.{}) catch return error.SslCtxInitFailed;
     defer tls.ctx.freeCtx(ssl_ctx_raw);
     const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
+    if (custom_alpn) |*alpn| {
+        tls.ctx.setServerAlpnExact(ssl_ctx, alpn);
+    }
 
     var ephemeral_leaf: ?pki.x509.KeyCertPair = null;
     defer if (ephemeral_leaf) |*leaf| leaf.deinit();
@@ -428,6 +438,9 @@ pub fn serveTlsListener(
         const total_read_deadline_ns = computeDeadlineFromTimeoutMs(io, cfg.serve.total_read_timeout_ms orelse 0);
         if (!tls_sess.acceptHandshake(io, cfg.serve.read_timeout_ms, cfg.serve.write_timeout_ms, total_read_deadline_ns)) continue;
         defer tls_sess.shutdownBestEffort();
+        if (custom_alpn) |*alpn| {
+            if (!std.mem.eql(u8, tls.ctx.selectedAlpn(ssl), alpn.protocol())) continue;
+        }
 
         var peer_cn_buf: [128]u8 = undefined;
         var peer_san_buf: [256]u8 = undefined;
@@ -603,6 +616,7 @@ pub fn serveTlsPumpListener(
         .key_pem_path = cfg.key_pem_path,
         .ephemeral_cn = cfg.ephemeral_cn,
         .ephemeral_san = cfg.ephemeral_san,
+        .alpn_protocol = cfg.alpn_protocol,
         .idle_timeout_ns = idle_ns,
         .request_timeout_ns = resolvePumpRequestTimeoutNs(cfg.serve.total_read_timeout_ms),
         .max_body_bytes = max_body,
