@@ -14,7 +14,7 @@ const stream_pump = @import("stream_pump.zig");
 
 const c = if (build_options.enable_tls) http_wire.c_cores.c else struct {};
 
-pub const bio_buf_bytes: usize = 32 * 1024;
+pub const bio_buf_bytes: usize = tls.bio_pipe.bio_buf_bytes;
 pub const sni_hosts_max: usize = 64;
 pub const sni_name_bytes_max: usize = 253;
 
@@ -559,75 +559,49 @@ pub const Tls13BioFilter = struct {
     };
 
     pub const ConnState = struct {
-        ssl: if (build_options.enable_tls) ?*c.SSL else void = if (build_options.enable_tls) null else {},
-        net_bio: if (build_options.enable_tls) ?*c.BIO else void = if (build_options.enable_tls) null else {},
+        pipe: tls.bio_pipe.BioPipe = .{ .role = .server, .state = .failed },
         required_alpn: ?*const tls.ctx.AlpnWire = null,
+
+        fn verifyServerAlpn(required_alpn: ?*const tls.ctx.AlpnWire, ssl_raw: *anyopaque) !void {
+            const alpn = required_alpn orelse return;
+            if (!std.mem.eql(u8, tls.ctx.selectedAlpn(ssl_raw), alpn.protocol())) {
+                return error.AlpnMismatch;
+            }
+        }
 
         pub fn init(ctx: *Context) !ConnState {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
             ctx.bindSniCallback();
             const ssl_ctx = ctx.ssl_ctx orelse return error.SslCtxNotInitialized;
-            const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
-            errdefer c.SSL_free(ssl);
-
-            var int_bio: ?*c.BIO = null;
-            var net_bio: ?*c.BIO = null;
-            if (c.BIO_new_bio_pair(&int_bio, bio_buf_bytes, &net_bio, bio_buf_bytes) != 1) {
-                return error.BioPairFailed;
-            }
-            errdefer _ = c.BIO_free(net_bio);
-
-            c.SSL_set_bio(ssl, int_bio, int_bio);
-            c.SSL_set_accept_state(ssl);
+            const pipe = try tls.bio_pipe.BioPipe.init(.server, @ptrCast(ssl_ctx));
             return .{
-                .ssl = ssl,
-                .net_bio = net_bio,
+                .pipe = pipe,
                 .required_alpn = if (ctx.custom_alpn) |*alpn| alpn else null,
             };
         }
 
         pub fn deinit(self: *ConnState) void {
-            if (comptime !build_options.enable_tls) return;
-            if (self.ssl) |s| {
-                c.SSL_free(s);
-                self.ssl = null;
-            }
-            if (self.net_bio) |nb| {
-                _ = c.BIO_free(nb);
-                self.net_bio = null;
-            }
+            self.pipe.deinit();
         }
 
         pub fn feedRaw(self: *ConnState, raw: []const u8) usize {
             if (comptime !build_options.enable_tls) return 0;
-            const nb = self.net_bio orelse return 0;
-            const written = c.BIO_write(nb, raw.ptr, @intCast(raw.len));
-            return if (written > 0) @intCast(written) else 0;
+            return self.pipe.feedCiphertext(raw) catch 0;
         }
 
         pub fn stepHandshake(self: *ConnState) stream_pump.HandshakeResult {
             if (comptime !build_options.enable_tls) return .err;
-            const ssl = self.ssl orelse return .err;
-            const rc = c.SSL_do_handshake(ssl);
-            if (rc == 1) {
-                if (self.required_alpn) |alpn| {
-                    if (!std.mem.eql(u8, self.selectedAlpn(), alpn.protocol())) return .err;
-                }
-                return .ready;
-            }
-            const err = c.SSL_get_error(ssl, rc);
-            if (err == c.SSL_ERROR_WANT_READ or err == c.SSL_ERROR_WANT_WRITE) return .want_io;
-            return .err;
+            const step = self.pipe.stepHandshake(self.required_alpn, verifyServerAlpn) catch return .err;
+            return switch (step) {
+                .established => .ready,
+                .want_read, .want_write => .want_io,
+            };
         }
 
         pub fn selectedAlpn(self: *const ConnState) []const u8 {
             if (comptime !build_options.enable_tls) return "";
-            const ssl = self.ssl orelse return "";
-            var proto_ptr: [*c]const u8 = null;
-            var proto_len: c_uint = 0;
-            c.SSL_get0_alpn_selected(ssl, &proto_ptr, &proto_len);
-            if (proto_len == 0 or proto_ptr == null) return "";
-            return proto_ptr[0..proto_len];
+            const ssl_raw = self.pipe.sslPtr() orelse return "";
+            return tls.ctx.selectedAlpn(ssl_raw);
         }
 
         /// Extracts verified mTLS client certificate identity (`PeerCert`) into caller-owned
@@ -635,7 +609,8 @@ pub const Tls13BioFilter = struct {
         /// verified peer certificate was presented or if CN/SAN exceeds the caller's buffers.
         pub fn extractPeerCert(self: *const ConnState, cn_buf: []u8, san_buf: []u8) ?tls.PeerCert {
             if (comptime !build_options.enable_tls) return null;
-            const ssl = self.ssl orelse return null;
+            const ssl_raw = self.pipe.sslPtr() orelse return null;
+            const ssl: *c.SSL = @ptrCast(@alignCast(ssl_raw));
             return extractPeerCertFromSsl(ssl, cn_buf, san_buf);
         }
 
@@ -643,65 +618,63 @@ pub const Tls13BioFilter = struct {
         /// handshake; see `extractVerifiedPeerFromSsl`.
         pub fn extractVerifiedPeer(self: *const ConnState, cn_buf: []u8, san_buf: []u8) ?VerifiedPeer {
             if (comptime !build_options.enable_tls) return null;
-            const ssl = self.ssl orelse return null;
+            const ssl_raw = self.pipe.sslPtr() orelse return null;
+            const ssl: *c.SSL = @ptrCast(@alignCast(ssl_raw));
             return extractVerifiedPeerFromSsl(ssl, cn_buf, san_buf);
         }
 
         pub fn readPlain(self: *ConnState, out: []u8) stream_pump.ReadResult {
             if (comptime !build_options.enable_tls) return .err;
-            const ssl = self.ssl orelse return .err;
-            const n = c.SSL_read(ssl, out.ptr, @intCast(out.len));
-            if (n > 0) return .{ .bytes = @intCast(n) };
-            const err = c.SSL_get_error(ssl, n);
-            if (err == c.SSL_ERROR_WANT_READ or err == c.SSL_ERROR_WANT_WRITE) return .want_io;
-            return .eof;
+            if (self.pipe.sslPtr() == null) return .err;
+            return switch (self.pipe.readPlain(out)) {
+                .bytes => |n| .{ .bytes = n },
+                .want_read, .want_write => .want_io,
+                .eof, .failed => .eof,
+            };
         }
 
         pub fn writePlain(self: *ConnState, plain: []const u8) void {
             if (comptime !build_options.enable_tls) return;
-            const ssl = self.ssl orelse return;
             var off: usize = 0;
             var iters: u32 = 0;
             while (off < plain.len and iters < 64) : (iters += 1) {
-                const n = c.SSL_write(ssl, plain.ptr + off, @intCast(plain.len - off));
-                if (n <= 0) break;
-                off += @intCast(n);
+                switch (self.pipe.writePlain(plain[off..])) {
+                    .wrote => |n| {
+                        if (n == 0) break;
+                        off += n;
+                    },
+                    .want_read, .want_write, .failed => break,
+                }
             }
         }
 
         pub fn writePlainPartial(self: *ConnState, plain: []const u8) error{TlsWriteFailed}!usize {
             if (comptime !build_options.enable_tls) return 0;
             if (plain.len == 0) return 0;
-            const ssl = self.ssl orelse return error.TlsWriteFailed;
-            const nb = self.net_bio orelse return error.TlsWriteFailed;
-            const pending = c.BIO_ctrl_pending(nb);
+            if (self.pipe.sslPtr() == null) return error.TlsWriteFailed;
+            const pending = self.pipe.pendingCiphertext();
             const max_chunk = @min(plain.len, 4096);
             if (pending + max_chunk + 256 > bio_buf_bytes) return 0;
-            const n = c.SSL_write(ssl, plain.ptr, @intCast(max_chunk));
-            if (n > 0) return @intCast(n);
-            const err = c.SSL_get_error(ssl, n);
-            if (err == c.SSL_ERROR_WANT_READ or err == c.SSL_ERROR_WANT_WRITE) return 0;
-            return error.TlsWriteFailed;
+            return switch (self.pipe.writePlain(plain[0..max_chunk])) {
+                .wrote => |n| n,
+                .want_read, .want_write => 0,
+                .failed => error.TlsWriteFailed,
+            };
         }
 
         pub fn shutdown(self: *ConnState) void {
             if (comptime !build_options.enable_tls) return;
-            if (self.ssl) |ssl| {
-                _ = c.SSL_shutdown(ssl);
-            }
+            self.pipe.shutdownBestEffort();
         }
 
         pub fn drainRaw(self: *ConnState, out: []u8) usize {
             if (comptime !build_options.enable_tls) return 0;
-            const nb = self.net_bio orelse return 0;
-            const n = c.BIO_read(nb, out.ptr, @intCast(out.len));
-            return if (n > 0) @intCast(n) else 0;
+            return self.pipe.drainCiphertext(out);
         }
 
         pub fn pendingRawBytes(self: *const ConnState) usize {
             if (comptime !build_options.enable_tls) return 0;
-            const nb = self.net_bio orelse return 0;
-            return c.BIO_ctrl_pending(nb);
+            return self.pipe.pendingCiphertext();
         }
     };
 };

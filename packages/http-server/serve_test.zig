@@ -340,9 +340,7 @@ test "serveTlsListener serves TLS 1.3 sandboxedHtml, rejects TLS 1.2 downgrade, 
         defer c.SSL_CTX_free(ctx);
         var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
         defer cli.close(io);
-        const ssl = c.SSL_new(ctx) orelse return error.SslInitFailed;
-        defer c.SSL_free(ssl);
-        var bio_cli = try TestBioClient.init(io, &cli, ssl);
+        var bio_cli = try TestBioClient.init(io, &cli, ctx);
         defer bio_cli.deinit();
         try std.testing.expect(bio_cli.connect());
         const req = "GET /page HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -363,9 +361,7 @@ test "serveTlsListener serves TLS 1.3 sandboxedHtml, rejects TLS 1.2 downgrade, 
         _ = c.SSL_CTX_set_max_proto_version(ctx, c.TLS1_2_VERSION);
         var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
         defer cli.close(io);
-        const ssl = c.SSL_new(ctx) orelse return error.SslInitFailed;
-        defer c.SSL_free(ssl);
-        var bio_cli = try TestBioClient.init(io, &cli, ssl);
+        var bio_cli = try TestBioClient.init(io, &cli, ctx);
         defer bio_cli.deinit();
         try std.testing.expect(!bio_cli.connect());
     }
@@ -376,9 +372,7 @@ test "serveTlsListener serves TLS 1.3 sandboxedHtml, rejects TLS 1.2 downgrade, 
         defer c.SSL_CTX_free(ctx);
         var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
         defer cli.close(io);
-        const ssl = c.SSL_new(ctx) orelse return error.SslInitFailed;
-        defer c.SSL_free(ssl);
-        var bio_cli = try TestBioClient.init(io, &cli, ssl);
+        var bio_cli = try TestBioClient.init(io, &cli, ctx);
         defer bio_cli.deinit();
         try std.testing.expect(bio_cli.connect());
         const req = "POST /page HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999\r\n\r\nhi";
@@ -438,9 +432,7 @@ test "serveTlsPumpListener serves concurrent TLS 1.3 requests without blocking o
     var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
     defer cli.close(io);
     cli.setTimeouts(3_000, 3_000);
-    const ssl = c.SSL_new(ctx) orelse return error.SslInitFailed;
-    defer c.SSL_free(ssl);
-    var bio_cli = try TestBioClient.init(io, &cli, ssl);
+    var bio_cli = try TestBioClient.init(io, &cli, ctx);
     defer bio_cli.deinit();
     try std.testing.expect(bio_cli.connect());
     const req = "GET /pump HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -574,9 +566,7 @@ test "serveTlsListener decodes split-read Transfer-Encoding: chunked request bod
     var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
     defer cli.close(io);
     cli.setTimeouts(3_000, 3_000);
-    const ssl = c.SSL_new(ctx) orelse return error.SslInitFailed;
-    defer c.SSL_free(ssl);
-    var bio_cli = try TestBioClient.init(io, &cli, ssl);
+    var bio_cli = try TestBioClient.init(io, &cli, ctx);
     defer bio_cli.deinit();
     try std.testing.expect(bio_cli.connect());
 
@@ -751,9 +741,7 @@ test "serveHttp1Listener and serveTlsListener treat read_timeout_ms=0 as disable
             var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
             defer cli.close(io);
             cli.setTimeouts(3_000, 3_000);
-            const ssl = c.SSL_new(ctx) orelse return error.SslInitFailed;
-            defer c.SSL_free(ssl);
-            var bio_cli = try TestBioClient.init(io, &cli, ssl);
+            var bio_cli = try TestBioClient.init(io, &cli, ctx);
             defer bio_cli.deinit();
             try std.testing.expect(bio_cli.connect());
 
@@ -774,9 +762,7 @@ test "serveHttp1Listener and serveTlsListener treat read_timeout_ms=0 as disable
             var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
             defer cli.close(io);
             cli.setTimeouts(3_000, 3_000);
-            const ssl = c.SSL_new(ctx) orelse return error.SslInitFailed;
-            defer c.SSL_free(ssl);
-            var bio_cli = try TestBioClient.init(io, &cli, ssl);
+            var bio_cli = try TestBioClient.init(io, &cli, ctx);
             defer bio_cli.deinit();
             try std.testing.expect(bio_cli.connect());
 
@@ -798,9 +784,7 @@ test "serveHttp1Listener and serveTlsListener treat read_timeout_ms=0 as disable
             var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
             defer cli.close(io);
             cli.setTimeouts(3_000, 3_000);
-            const ssl = c.SSL_new(ctx) orelse return error.SslInitFailed;
-            defer c.SSL_free(ssl);
-            var bio_cli = try TestBioClient.init(io, &cli, ssl);
+            var bio_cli = try TestBioClient.init(io, &cli, ctx);
             defer bio_cli.deinit();
             try std.testing.expect(bio_cli.connect());
 

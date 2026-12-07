@@ -430,20 +430,17 @@ pub fn serveTlsListener(
             std.crypto.secureZero(u8, read_slice);
         }
 
-        const ssl = c.SSL_new(ssl_ctx) orelse continue;
-        defer c.SSL_free(ssl);
-        var tls_sess = TlsBioSession.init(&stream, ssl) orelse continue;
+        var tls_sess = TlsBioSession.init(&stream, .server, @ptrCast(ssl_ctx)) orelse continue;
         defer tls_sess.deinit();
 
         const total_read_deadline_ns = computeDeadlineFromTimeoutMs(io, cfg.serve.total_read_timeout_ms orelse 0);
-        if (!tls_sess.acceptHandshake(io, cfg.serve.read_timeout_ms, cfg.serve.write_timeout_ms, total_read_deadline_ns)) continue;
+        const required_alpn: ?*const tls.ctx.AlpnWire = if (custom_alpn) |*alpn| alpn else null;
+        if (!tls_sess.acceptHandshake(io, cfg.serve.read_timeout_ms, cfg.serve.write_timeout_ms, total_read_deadline_ns, required_alpn)) continue;
         defer tls_sess.shutdownBestEffort();
-        if (custom_alpn) |*alpn| {
-            if (!std.mem.eql(u8, tls.ctx.selectedAlpn(ssl), alpn.protocol())) continue;
-        }
 
         var peer_cn_buf: [128]u8 = undefined;
         var peer_san_buf: [256]u8 = undefined;
+        const ssl: *c.SSL = @ptrCast(@alignCast(tls_sess.sslPtr() orelse continue));
         const maybe_peer_cert = http_server.tls_filter.extractPeerCertFromSsl(ssl, &peer_cn_buf, &peer_san_buf);
         const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer_cert) |*pc| pc else null;
 

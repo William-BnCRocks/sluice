@@ -32,10 +32,10 @@ pub const TestBioClient = if (build_options.enable_tls) struct {
     io: std.Io,
     sess: TlsBioSession,
 
-    pub fn init(io: std.Io, stream: *const core_io.os_driver.TcpStream, ssl: *c.SSL) !@This() {
+    pub fn init(io: std.Io, stream: *const core_io.os_driver.TcpStream, ssl_ctx: *c.SSL_CTX) !@This() {
         return .{
             .io = io,
-            .sess = TlsBioSession.init(stream, ssl) orelse return error.BioPairFailed,
+            .sess = TlsBioSession.init(stream, .client, @ptrCast(ssl_ctx)) orelse return error.BioPairFailed,
         };
     }
 
@@ -44,24 +44,8 @@ pub const TestBioClient = if (build_options.enable_tls) struct {
     }
 
     pub fn connect(self: *@This()) bool {
-        if (!self.sess.stream.setNonBlocking()) return false;
         const dl = computeDeadlineFromTimeoutMs(self.io, 3_000);
-        while (true) {
-            const rc = c.SSL_connect(self.sess.ssl);
-            if (!self.sess.flushNetBio(self.io, 3_000, dl)) return false;
-            if (rc == 1) return true;
-            const ssl_err = c.SSL_get_error(self.sess.ssl, rc);
-            if (ssl_err == c.SSL_ERROR_WANT_WRITE) continue;
-            if (ssl_err == c.SSL_ERROR_WANT_READ) {
-                const pulled = self.sess.pullAvailableCiphertext() orelse return false;
-                if (pulled) continue;
-                if (self.sess.peer_eof or self.sess.rx_err) return false;
-                if (!waitStreamReady(self.io, self.sess.stream, true, false, dl)) return false;
-                _ = self.sess.pullAvailableCiphertext() orelse return false;
-                continue;
-            }
-            return false;
-        }
+        return self.sess.connectHandshake(self.io, 3_000, 3_000, dl);
     }
 
     pub fn write(self: *@This(), data: []const u8) bool {
@@ -73,24 +57,24 @@ pub const TestBioClient = if (build_options.enable_tls) struct {
         const dl = computeDeadlineFromTimeoutMs(self.io, 3_000);
         while (true) {
             _ = self.sess.pullAvailableCiphertext() orelse return -1;
-            const n = c.SSL_read(self.sess.ssl, buf.ptr, @intCast(buf.len));
-            if (n > 0) return n;
-            const ssl_err = c.SSL_get_error(self.sess.ssl, n);
-            if (ssl_err == c.SSL_ERROR_ZERO_RETURN) return 0;
-            if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
-                if (!self.sess.flushNetBio(self.io, 3_000, dl)) return -1;
-                continue;
+            switch (self.sess.pipe.readPlain(buf)) {
+                .bytes => |n| return @intCast(n),
+                .eof => return 0,
+                .want_write => {
+                    if (!self.sess.flushNetBio(self.io, 3_000, dl)) return -1;
+                    continue;
+                },
+                .want_read => {
+                    const pulled = self.sess.pullAvailableCiphertext() orelse return -1;
+                    if (pulled) continue;
+                    if (self.sess.peer_eof) return 0;
+                    if (self.sess.rx_err) return -1;
+                    if (!waitStreamReady(self.io, self.sess.stream, true, false, dl)) return -1;
+                    _ = self.sess.pullAvailableCiphertext() orelse return -1;
+                    continue;
+                },
+                .failed => return -1,
             }
-            if (ssl_err == c.SSL_ERROR_WANT_READ) {
-                const pulled = self.sess.pullAvailableCiphertext() orelse return -1;
-                if (pulled) continue;
-                if (self.sess.peer_eof) return 0;
-                if (self.sess.rx_err) return -1;
-                if (!waitStreamReady(self.io, self.sess.stream, true, false, dl)) return -1;
-                _ = self.sess.pullAvailableCiphertext() orelse return -1;
-                continue;
-            }
-            return -1;
         }
     }
 } else struct {};
@@ -444,9 +428,7 @@ test "serveHttp1Listener and serveTlsListener stream 160 KiB slice responses lar
         _ = c.SSL_CTX_set_min_proto_version(ctx, c.TLS1_3_VERSION);
         c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
 
-        const ssl = c.SSL_new(ctx) orelse return error.TlsInitFailed;
-        defer c.SSL_free(ssl);
-        var bio_cli = try TestBioClient.init(io, &cli, ssl);
+        var bio_cli = try TestBioClient.init(io, &cli, ctx);
         defer bio_cli.deinit();
         try std.testing.expect(bio_cli.connect());
 
@@ -597,9 +579,7 @@ test "serveHttpPumpListener and serveTlsPumpListener bound drain past drain_grac
         defer c.SSL_CTX_free(ctx);
         _ = c.SSL_CTX_set_min_proto_version(ctx, c.TLS1_3_VERSION);
         c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
-        const ssl = c.SSL_new(ctx) orelse return error.TlsInitFailed;
-        defer c.SSL_free(ssl);
-        var bio_cli = try TestBioClient.init(io, &cli, ssl);
+        var bio_cli = try TestBioClient.init(io, &cli, ctx);
         defer bio_cli.deinit();
         try std.testing.expect(bio_cli.connect());
         const partial = "GET /ping HTTP/1.1\r\nHost: local";
@@ -690,4 +670,65 @@ test "serveTlsListener prefers hybrid X25519MLKEM768 over classical-first client
         try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "pq-ok") != null);
         _ = c.SSL_shutdown(ssl);
     }
+}
+
+test "serveTlsListener returns 400 Bad Request when peer sends incomplete request and half-closes TCP without close_notify" {
+    if (comptime !build_options.enable_tls or builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    const App = http_server.Server(.{
+        .routes = &.{
+            .{ .method = .POST, .path = "/halfclose", .handler = struct {
+                fn handle(_: *const http_server.RequestContext) http_server.Response {
+                    return .{ .status = 200, .body = .{ .slice = "ok" } };
+                }
+            }.handle },
+        },
+    });
+    var app = App{};
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+
+    const srv = try std.Thread.spawn(.{}, struct {
+        fn run(l: *core_io.os_driver.TcpListener, a: *App, server_io: std.Io) void {
+            serveTlsListener(server_io, App, a, null, l, .{
+                .serve = .{
+                    .max_requests = 1,
+                    .handle_signals = false,
+                    .read_timeout_ms = 2_000,
+                    .write_timeout_ms = 2_000,
+                },
+            }) catch {};
+        }
+    }.run, .{ &listener, &app, io });
+    defer srv.join();
+
+    var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer cli.close(io);
+    cli.setTimeouts(3_000, 3_000);
+
+    const method = c.TLS_client_method() orelse return error.TlsInitFailed;
+    const ctx = c.SSL_CTX_new(method) orelse return error.TlsInitFailed;
+    defer c.SSL_CTX_free(ctx);
+    _ = c.SSL_CTX_set_min_proto_version(ctx, c.TLS1_3_VERSION);
+    c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
+
+    var bio_cli = try TestBioClient.init(io, &cli, ctx);
+    defer bio_cli.deinit();
+    try std.testing.expect(bio_cli.connect());
+
+    // Send an incomplete HTTP/1.1 request and half-close the TCP write side without TLS close_notify.
+    const partial = "POST /halfclose HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32\r\n\r\nabc";
+    try std.testing.expect(bio_cli.write(partial));
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.shutdown(cli.handle(), std.posix.SHUT.WR)));
+
+    var rx: [512]u8 = undefined;
+    var total: usize = 0;
+    while (total < rx.len) {
+        const n = bio_cli.read(rx[total..]);
+        if (n <= 0) break;
+        total += @intCast(n);
+    }
+    const resp = rx[0..total];
+    try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 Bad Request\r\n"));
 }

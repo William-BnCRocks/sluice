@@ -50,6 +50,8 @@ pub const ReadResult = union(enum) {
 pub const BioPipe = if (build_options.enable_tls) struct {
     role: Role,
     state: State = .handshaking,
+    read_failed: bool = false,
+    write_failed: bool = false,
     ssl: ?*c.SSL = null,
     net_bio: ?*c.BIO = null,
 
@@ -88,6 +90,8 @@ pub const BioPipe = if (build_options.enable_tls) struct {
             self.ssl = null;
         }
         self.state = .failed;
+        self.read_failed = true;
+        self.write_failed = true;
     }
 
     /// Returns the raw `*SSL` handle for pre-handshake configuration (SNI, ALPN)
@@ -132,9 +136,9 @@ pub const BioPipe = if (build_options.enable_tls) struct {
     }
 
     /// Writes plaintext into the established TLS session. Fails closed unless
-    /// `self.state == .established`.
+    /// `self.state == .established` and the write direction has not failed.
     pub fn writePlain(self: *BioPipe, data: []const u8) WriteResult {
-        if (self.state != .established or self.ssl == null) return .failed;
+        if (self.state != .established or self.write_failed or self.ssl == null) return .failed;
         if (data.len == 0) return .{ .wrote = 0 };
         const ssl = self.ssl.?;
         const to_write: c_int = @intCast(@min(data.len, std.math.maxInt(c_int)));
@@ -143,14 +147,16 @@ pub const BioPipe = if (build_options.enable_tls) struct {
         const ssl_err = c.SSL_get_error(ssl, n);
         if (ssl_err == c.SSL_ERROR_WANT_WRITE) return .want_write;
         if (ssl_err == c.SSL_ERROR_WANT_READ) return .want_read;
-        self.state = .failed;
+        self.write_failed = true;
         return .failed;
     }
 
     /// Reads decrypted plaintext from the established TLS session. Fails closed
-    /// unless `self.state == .established`.
+    /// unless `self.state == .established` and the read direction has not failed.
+    /// Post-handshake read failures (e.g. peer TCP half-close without `close_notify`)
+    /// latch `read_failed` without blocking outbound error responses on `writePlain`.
     pub fn readPlain(self: *BioPipe, out: []u8) ReadResult {
-        if (self.state != .established or self.ssl == null) return .failed;
+        if (self.state != .established or self.read_failed or self.ssl == null) return .failed;
         if (out.len == 0) return .{ .bytes = 0 };
         const ssl = self.ssl.?;
         const cap: c_int = @intCast(@min(out.len, std.math.maxInt(c_int)));
@@ -160,7 +166,7 @@ pub const BioPipe = if (build_options.enable_tls) struct {
         if (ssl_err == c.SSL_ERROR_ZERO_RETURN) return .eof;
         if (ssl_err == c.SSL_ERROR_WANT_READ) return .want_read;
         if (ssl_err == c.SSL_ERROR_WANT_WRITE) return .want_write;
-        self.state = .failed;
+        self.read_failed = true;
         return .failed;
     }
 
