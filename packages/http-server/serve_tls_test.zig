@@ -671,3 +671,64 @@ test "serveTlsListener prefers hybrid X25519MLKEM768 over classical-first client
         _ = c.SSL_shutdown(ssl);
     }
 }
+
+test "serveTlsListener returns 400 Bad Request when peer sends incomplete request and half-closes TCP without close_notify" {
+    if (comptime !build_options.enable_tls or builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    const App = http_server.Server(.{
+        .routes = &.{
+            .{ .method = .POST, .path = "/halfclose", .handler = struct {
+                fn handle(_: *const http_server.RequestContext) http_server.Response {
+                    return .{ .status = 200, .body = .{ .slice = "ok" } };
+                }
+            }.handle },
+        },
+    });
+    var app = App{};
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+
+    const srv = try std.Thread.spawn(.{}, struct {
+        fn run(l: *core_io.os_driver.TcpListener, a: *App, server_io: std.Io) void {
+            serveTlsListener(server_io, App, a, null, l, .{
+                .serve = .{
+                    .max_requests = 1,
+                    .handle_signals = false,
+                    .read_timeout_ms = 2_000,
+                    .write_timeout_ms = 2_000,
+                },
+            }) catch {};
+        }
+    }.run, .{ &listener, &app, io });
+    defer srv.join();
+
+    var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer cli.close(io);
+    cli.setTimeouts(3_000, 3_000);
+
+    const method = c.TLS_client_method() orelse return error.TlsInitFailed;
+    const ctx = c.SSL_CTX_new(method) orelse return error.TlsInitFailed;
+    defer c.SSL_CTX_free(ctx);
+    _ = c.SSL_CTX_set_min_proto_version(ctx, c.TLS1_3_VERSION);
+    c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
+
+    var bio_cli = try TestBioClient.init(io, &cli, ctx);
+    defer bio_cli.deinit();
+    try std.testing.expect(bio_cli.connect());
+
+    // Send an incomplete HTTP/1.1 request and half-close the TCP write side without TLS close_notify.
+    const partial = "POST /halfclose HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32\r\n\r\nabc";
+    try std.testing.expect(bio_cli.write(partial));
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.shutdown(cli.handle(), std.posix.SHUT.WR)));
+
+    var rx: [512]u8 = undefined;
+    var total: usize = 0;
+    while (total < rx.len) {
+        const n = bio_cli.read(rx[total..]);
+        if (n <= 0) break;
+        total += @intCast(n);
+    }
+    const resp = rx[0..total];
+    try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 Bad Request\r\n"));
+}
