@@ -209,8 +209,7 @@ fn testTargetFor(rel_path: []const u8) []const u8 {
     if (std.mem.eql(u8, rel_path, "packages/http-server/live_loopback.zig")) return "zig build test-http-server -Dprofile=full";
     if (std.mem.eql(u8, rel_path, "packages/http-server/tls_filter.zig") or
         std.mem.eql(u8, rel_path, "packages/http-server/tls_pump.zig") or
-        std.mem.eql(u8, rel_path, "packages/http-server/stream_pump.zig") or
-        std.mem.eql(u8, rel_path, "packages/http-server/stream_pump_test.zig")) return "zig build test-http-server -Dprofile=h2";
+        std.mem.startsWith(u8, rel_path, "packages/http-server/stream_pump")) return "zig build test-http-server -Dprofile=h2";
     if (std.mem.eql(u8, rel_path, "packages/http-server/serve.zig") or
         std.mem.eql(u8, rel_path, "packages/http-server/serve_tls.zig") or
         std.mem.eql(u8, rel_path, "packages/http-server/serve_tls_test.zig") or
