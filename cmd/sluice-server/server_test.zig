@@ -679,7 +679,7 @@ test "dispatch /admin/sni live push, SNI selection, unknown-SNI rejection, and d
     var resp_buf: [4096]u8 = undefined;
     const allow_local = client.SsrfPolicy{ .allow_loopback = true };
 
-    // 1. Unknown SNI before push is rejected with a fatal TLS alert.
+    // 1. Unknown SNI before push is rejected with a fatal TLS alert (verify_peer=false ensures server-side rejection).
     try t.expectError(error.TlsHandshakeFailed, client.requestTls13(io, addr, .{
         .request = .{
             .host = "tenant.test",
@@ -688,8 +688,7 @@ test "dispatch /admin/sni live push, SNI selection, unknown-SNI rejection, and d
             .read_timeout_ms = 2_000,
         },
         .server_name = "tenant.test",
-        .cacert_pem_path = ca_path,
-        .verify_peer = true,
+        .verify_peer = false,
     }, &wire_scratch, &resp_buf));
 
     // 2. Unauthenticated PUT /admin/sni/tenant.test is challenged (401).
@@ -743,7 +742,7 @@ test "dispatch /admin/sni live push, SNI selection, unknown-SNI rejection, and d
     try t.expectEqual(@as(u16, 200), ok_res.status);
     try t.expectEqualStrings("ok", ok_res.body);
 
-    // 5. Uninstalled SNI other.test is still rejected.
+    // 5. Uninstalled SNI other.test is still rejected with a fatal TLS alert.
     try t.expectError(error.TlsHandshakeFailed, client.requestTls13(io, addr, .{
         .request = .{
             .host = "other.test",
@@ -752,8 +751,7 @@ test "dispatch /admin/sni live push, SNI selection, unknown-SNI rejection, and d
             .read_timeout_ms = 2_000,
         },
         .server_name = "other.test",
-        .cacert_pem_path = ca_path,
-        .verify_peer = true,
+        .verify_peer = false,
     }, &wire_scratch, &resp_buf));
 
     // 6. Authenticated DELETE /admin/sni/tenant.test removes it and restores rejection.
@@ -780,7 +778,16 @@ test "dispatch /admin/sni live push, SNI selection, unknown-SNI rejection, and d
             .read_timeout_ms = 2_000,
         },
         .server_name = "tenant.test",
-        .cacert_pem_path = ca_path,
-        .verify_peer = true,
+        .verify_peer = false,
     }, &wire_scratch, &resp_buf));
+}
+
+test "validateUnknownSniStartup rejects unbootstrappable reject mode and H3 policy mismatch" {
+    const t = std.testing;
+    try state.sni.validateUnknownSniStartup(.default_certificate, 0);
+    try state.sni.validateUnknownSniStartup(.default_certificate, 8);
+    try state.sni.validateUnknownSniStartup(.reject_uncovered, 0);
+    try t.expectError(error.UnsupportedUnknownSniBootstrap, state.sni.validateUnknownSniStartup(.reject, 0));
+    try t.expectError(error.UnsupportedUnknownSniBootstrap, state.sni.validateUnknownSniStartup(.reject, 8));
+    try t.expectError(error.UnsupportedH3UnknownSniPolicy, state.sni.validateUnknownSniStartup(.reject_uncovered, 8));
 }

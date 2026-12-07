@@ -12,7 +12,6 @@ const UnknownSniPolicy = tls_filter.UnknownSniPolicy;
 pub const reply_bytes_max: usize = 512;
 const pem_chain_bytes_max: usize = 16 * 1024;
 const pem_key_bytes_max: usize = 8 * 1024;
-const json_scratch_bytes_max: usize = 24 * 1024;
 
 pub const Reply = struct {
     status: u16,
@@ -30,6 +29,17 @@ pub fn parseUnknownSniPolicy(value: []const u8) error{InvalidUnknownSniPolicy}!U
     if (std.mem.eql(u8, value, "reject-uncovered")) return .reject_uncovered;
     if (std.mem.eql(u8, value, "reject")) return .reject;
     return error.InvalidUnknownSniPolicy;
+}
+
+pub fn validateUnknownSniStartup(
+    unknown_sni: tls_filter.UnknownSniPolicy,
+    h3_max: u32,
+) error{ UnsupportedUnknownSniBootstrap, UnsupportedH3UnknownSniPolicy }!void {
+    // The SNI table starts empty on CLI startup; `.reject` would block the default
+    // localhost identity before `/admin/sni` can install the first certificate.
+    if (unknown_sni == .reject) return error.UnsupportedUnknownSniBootstrap;
+    // HTTP/3 uses a separate TLS context without the TCP SNI table/callback.
+    if (h3_max > 0 and unknown_sni != .default_certificate) return error.UnsupportedH3UnknownSniPolicy;
 }
 
 pub fn formatUnknownSniPolicy(policy: UnknownSniPolicy) []const u8 {
@@ -118,31 +128,156 @@ pub fn splitPemBundle(raw: []const u8, chain_out: []u8, key_out: []u8) !PemParts
     return .{ .chain = chain_out[0..chain_len], .key = key_out[0..key_len] };
 }
 
-fn parseJsonBundle(raw: []const u8, chain_out: []u8, key_out: []u8) !PemParts {
-    const JsonPayload = struct {
-        cert_pem: []const u8,
-        key_pem: []const u8,
-    };
-    var scratch: [json_scratch_bytes_max]u8 = undefined;
-    defer std.crypto.secureZero(u8, &scratch);
-    var fba = std.heap.FixedBufferAllocator.init(&scratch);
-    const parsed = std.json.parseFromSlice(JsonPayload, fba.allocator(), raw, .{
-        .ignore_unknown_fields = false,
-        .allocate = .alloc_always,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.PayloadTooLarge,
-        else => return error.InvalidJson,
-    };
-    defer parsed.deinit();
+fn skipJsonSpace(raw: []const u8, pos: *usize) void {
+    while (pos.* < raw.len and isAsciiSpace(raw[pos.*])) : (pos.* += 1) {}
+}
 
-    const cert_pem = parsed.value.cert_pem;
-    const key_pem = parsed.value.key_pem;
-    if (cert_pem.len == 0) return error.MissingCertificate;
-    if (key_pem.len == 0) return error.MissingPrivateKey;
-    if (cert_pem.len > chain_out.len or key_pem.len > key_out.len) return error.PayloadTooLarge;
-    @memcpy(chain_out[0..cert_pem.len], cert_pem);
-    @memcpy(key_out[0..key_pem.len], key_pem);
-    return .{ .chain = chain_out[0..cert_pem.len], .key = key_out[0..key_pem.len] };
+fn parseHexDigit(b: u8) ?u16 {
+    return switch (b) {
+        '0'...'9' => b - '0',
+        'a'...'f' => b - 'a' + 10,
+        'A'...'F' => b - 'A' + 10,
+        else => null,
+    };
+}
+
+fn parseJsonUnicodeEscape(raw: []const u8, pos: *usize) !u21 {
+    if (pos.* + 4 > raw.len) return error.InvalidJson;
+    var val: u16 = 0;
+    for (0..4) |_| {
+        const d = parseHexDigit(raw[pos.*]) orelse return error.InvalidJson;
+        val = (val << 4) | d;
+        pos.* += 1;
+    }
+    // Reject lone or surrogate code points; PEM is ASCII.
+    if (val >= 0xD800 and val <= 0xDFFF) return error.InvalidJson;
+    return @intCast(val);
+}
+
+fn decodeJsonStringInto(raw: []const u8, pos: *usize, out: []u8) !usize {
+    if (pos.* >= raw.len or raw[pos.*] != '"') return error.InvalidJson;
+    pos.* += 1;
+    var out_len: usize = 0;
+    while (pos.* < raw.len) {
+        const b = raw[pos.*];
+        pos.* += 1;
+        if (b == '"') return out_len;
+        if (b < 0x20) return error.InvalidJson;
+        if (b != '\\') {
+            if (out_len >= out.len) return error.PayloadTooLarge;
+            out[out_len] = b;
+            out_len += 1;
+            continue;
+        }
+        if (pos.* >= raw.len) return error.InvalidJson;
+        const esc = raw[pos.*];
+        pos.* += 1;
+        switch (esc) {
+            '"', '\\', '/' => {
+                if (out_len >= out.len) return error.PayloadTooLarge;
+                out[out_len] = esc;
+                out_len += 1;
+            },
+            'b' => {
+                if (out_len >= out.len) return error.PayloadTooLarge;
+                out[out_len] = 0x08;
+                out_len += 1;
+            },
+            'f' => {
+                if (out_len >= out.len) return error.PayloadTooLarge;
+                out[out_len] = 0x0C;
+                out_len += 1;
+            },
+            'n' => {
+                if (out_len >= out.len) return error.PayloadTooLarge;
+                out[out_len] = '\n';
+                out_len += 1;
+            },
+            'r' => {
+                if (out_len >= out.len) return error.PayloadTooLarge;
+                out[out_len] = '\r';
+                out_len += 1;
+            },
+            't' => {
+                if (out_len >= out.len) return error.PayloadTooLarge;
+                out[out_len] = '\t';
+                out_len += 1;
+            },
+            'u' => {
+                const cp = try parseJsonUnicodeEscape(raw, pos);
+                var utf8_buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(cp, &utf8_buf) catch return error.InvalidJson;
+                if (out_len + n > out.len) return error.PayloadTooLarge;
+                @memcpy(out[out_len .. out_len + n], utf8_buf[0..n]);
+                out_len += n;
+            },
+            else => return error.InvalidJson,
+        }
+    }
+    return error.InvalidJson;
+}
+
+/// Zero-heap streaming JSON object decoder for `{"cert_pem":"...","key_pem":"..."}`.
+/// Decodes escapes directly into `chain_out` and `key_out` so line-broken PEM payloads
+/// up to the full cert/key bounds never exhaust an intermediate scratch arena.
+fn parseJsonBundle(raw: []const u8, chain_out: []u8, key_out: []u8) !PemParts {
+    var pos: usize = 0;
+    skipJsonSpace(raw, &pos);
+    if (pos >= raw.len or raw[pos] != '{') return error.InvalidJson;
+    pos += 1;
+
+    var saw_cert = false;
+    var saw_key = false;
+    var chain_len: usize = 0;
+    var key_len: usize = 0;
+    var field_buf: [32]u8 = undefined;
+
+    skipJsonSpace(raw, &pos);
+    if (pos < raw.len and raw[pos] == '}') return error.MissingCertificate;
+
+    while (true) {
+        skipJsonSpace(raw, &pos);
+        const field_len = decodeJsonStringInto(raw, &pos, &field_buf) catch |err| switch (err) {
+            error.PayloadTooLarge => return error.InvalidJson,
+            else => return err,
+        };
+        const field = field_buf[0..field_len];
+
+        skipJsonSpace(raw, &pos);
+        if (pos >= raw.len or raw[pos] != ':') return error.InvalidJson;
+        pos += 1;
+        skipJsonSpace(raw, &pos);
+
+        if (std.mem.eql(u8, field, "cert_pem")) {
+            if (saw_cert) return error.InvalidJson;
+            chain_len = try decodeJsonStringInto(raw, &pos, chain_out);
+            saw_cert = true;
+        } else if (std.mem.eql(u8, field, "key_pem")) {
+            if (saw_key) return error.InvalidJson;
+            key_len = try decodeJsonStringInto(raw, &pos, key_out);
+            saw_key = true;
+        } else {
+            return error.InvalidJson;
+        }
+
+        skipJsonSpace(raw, &pos);
+        if (pos >= raw.len) return error.InvalidJson;
+        if (raw[pos] == ',') {
+            pos += 1;
+            continue;
+        }
+        if (raw[pos] == '}') {
+            pos += 1;
+            break;
+        }
+        return error.InvalidJson;
+    }
+
+    skipJsonSpace(raw, &pos);
+    if (pos != raw.len) return error.InvalidJson;
+    if (!saw_cert or chain_len == 0) return error.MissingCertificate;
+    if (!saw_key or key_len == 0) return error.MissingPrivateKey;
+    return .{ .chain = chain_out[0..chain_len], .key = key_out[0..key_len] };
 }
 
 fn isJsonContentType(content_type: ?[]const u8) bool {
@@ -394,4 +529,45 @@ test "sni_control handle supports GET, PUT (raw PEM and JSON), replace, wildcard
     const bad_method = handle(io, &ctx, .POST, "/admin/sni", null, "", &scratch);
     try t.expectEqual(@as(u16, 405), bad_method.status);
     try t.expectEqualStrings("GET", bad_method.allow.?);
+}
+
+test "parseJsonBundle decodes large line-broken PEM payloads directly into output buffers" {
+    var json_buf: [12 * 1024]u8 = undefined;
+    var pos: usize = 0;
+    const prefix = "{\"cert_pem\":\"-----BEGIN CERTIFICATE-----\\n";
+    @memcpy(json_buf[pos .. pos + prefix.len], prefix);
+    pos += prefix.len;
+    // 70 lines * 64 chars + \n = ~4.6 KiB raw cert_pem with many \n escapes.
+    const line = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB\\n";
+    for (0..70) |_| {
+        @memcpy(json_buf[pos .. pos + line.len], line);
+        pos += line.len;
+    }
+    const mid = "-----END CERTIFICATE-----\\n\",\"key_pem\":\"-----BEGIN PRIVATE KEY-----\\n";
+    @memcpy(json_buf[pos .. pos + mid.len], mid);
+    pos += mid.len;
+    for (0..6) |_| {
+        @memcpy(json_buf[pos .. pos + line.len], line);
+        pos += line.len;
+    }
+    const suffix = "-----END PRIVATE KEY-----\\n\"}";
+    @memcpy(json_buf[pos .. pos + suffix.len], suffix);
+    pos += suffix.len;
+
+    var chain_buf: [pem_chain_bytes_max]u8 = undefined;
+    var key_buf: [pem_key_bytes_max]u8 = undefined;
+    const parts = try parseJsonBundle(json_buf[0..pos], &chain_buf, &key_buf);
+    try std.testing.expect(parts.chain.len > 4_000);
+    try std.testing.expect(parts.key.len > 350);
+    try std.testing.expect(std.mem.startsWith(u8, parts.chain, "-----BEGIN CERTIFICATE-----\n"));
+    try std.testing.expect(std.mem.endsWith(u8, parts.key, "-----END PRIVATE KEY-----\n"));
+
+    // Unknown fields, duplicate keys, and trailing garbage fail closed.
+    try std.testing.expectError(error.InvalidJson, parseJsonBundle("{\"cert_pem\":\"a\",\"key_pem\":\"b\",\"extra\":\"c\"}", &chain_buf, &key_buf));
+    try std.testing.expectError(error.InvalidJson, parseJsonBundle("{\"cert_pem\":\"a\",\"cert_pem\":\"b\",\"key_pem\":\"c\"}", &chain_buf, &key_buf));
+    try std.testing.expectError(error.InvalidJson, parseJsonBundle("{\"cert_pem\":\"a\",\"key_pem\":\"b\"} trailing", &chain_buf, &key_buf));
+
+    // Decoded payload exceeding output capacity still returns PayloadTooLarge.
+    var tiny: [16]u8 = undefined;
+    try std.testing.expectError(error.PayloadTooLarge, parseJsonBundle(json_buf[0..pos], &tiny, &key_buf));
 }

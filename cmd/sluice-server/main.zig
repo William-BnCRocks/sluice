@@ -242,6 +242,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (cors_origin) |origin| try endpoints.checkConfiguredCorsOrigin(origin);
+    try state.sni.validateUnknownSniStartup(unknown_sni, h3_max);
     if (show_help) {
         std.debug.print(
             "sluice-server — TlsPump-powered single-binary direct-TLS 1.3 (TCP h2+h1+ws+sse, UDP h3+stun, ACME hot-swap, mTLS, Proxy, Static, Admin) server\n" ++
@@ -254,7 +255,8 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
                 "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n" ++
                 "                     [--otlp-endpoint http[s]://<host>[:port][/path]] [--otlp-timeout-ms <n>]\n" ++
-                "                     [--unknown-sni <default|reject-uncovered|reject>]\n" ++
+                "                     [--unknown-sni <default|reject-uncovered>]\n" ++
+                "  --unknown-sni      TCP TLS unknown-SNI policy (cannot combine non-default with --h3-max > 0)\n" ++
                 "  --cors-origin      one exact origin or *, printable ASCII without spaces, at most {d} bytes\n" ++
                 "  --mtls-dir              generate a loopback test CA, server identity and client identity into <dir>\n" ++
                 "  --mtls-provisioned-dir  read ca.pem (client CA), server.crt (leaf and issuers) and server.key from <dir>;\n" ++
