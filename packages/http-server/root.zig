@@ -209,27 +209,6 @@ pub const RouteDef = struct {
     }
 };
 
-fn allowHeaderForPath(comptime routes: []const RouteDef, comptime target_path: []const u8) []const u8 {
-    comptime {
-        var out: []const u8 = "";
-        for (routes, 0..) |r, idx| {
-            if (!std.mem.eql(u8, r.path, target_path)) continue;
-            const tok = r.effectiveMethodToken();
-            var dup = false;
-            for (routes[0..idx]) |prev| {
-                if (std.mem.eql(u8, prev.path, target_path) and std.mem.eql(u8, prev.effectiveMethodToken(), tok)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup) continue;
-            if (out.len > 0) out = out ++ ", ";
-            out = out ++ tok;
-        }
-        return out;
-    }
-}
-
 pub const ServerConfig = struct {
     limits: core_io.Limits = .{},
     allow_zero_rtt_mutations: bool = false,
@@ -240,7 +219,7 @@ pub const ServerConfig = struct {
 
 fn hasExactRoute(comptime routes: []const RouteDef, comptime method: http_wire.Method, comptime target_path: []const u8) bool {
     for (routes) |r| {
-        if (r.method == method and std.mem.eql(u8, r.path, target_path)) return true;
+        if (std.mem.eql(u8, r.effectiveMethodToken(), method.asText()) and std.mem.eql(u8, r.path, target_path)) return true;
     }
     return false;
 }
@@ -309,6 +288,7 @@ pub fn Server(comptime config: ServerConfig) type {
         active_connections: u32 = 0,
         shed_count: u64 = 0,
         spans: telemetry.SpanRing(256) = .{},
+        allow_buf: [256]u8 = undefined,
 
         pub fn beginDrain(self: *Self) void {
             self.draining.store(true, .release);
@@ -410,7 +390,10 @@ pub fn Server(comptime config: ServerConfig) type {
                 }
             }
 
-            var matched_allow: ?[]const u8 = null;
+            var matched_path = false;
+            var allow_pos: usize = 0;
+            var seen_allow: [32][]const u8 = undefined;
+            var seen_allow_count: usize = 0;
             inline for (config.routes) |route| {
                 if (matchRoute(
                     route.path,
@@ -446,18 +429,37 @@ pub fn Server(comptime config: ServerConfig) type {
                         }
                         return res;
                     }
-                    if (matched_allow == null) {
-                        matched_allow = comptime allowHeaderForPath(config.routes, route.path);
+                    matched_path = true;
+                    const tok = comptime route.effectiveMethodToken();
+                    var dup = false;
+                    for (seen_allow[0..seen_allow_count]) |prev| {
+                        if (std.mem.eql(u8, prev, tok)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup and seen_allow_count < seen_allow.len) {
+                        const sep: []const u8 = if (allow_pos > 0) ", " else "";
+                        if (allow_pos + sep.len + tok.len <= self.allow_buf.len) {
+                            @memcpy(self.allow_buf[allow_pos..][0..sep.len], sep);
+                            allow_pos += sep.len;
+                            @memcpy(self.allow_buf[allow_pos..][0..tok.len], tok);
+                            allow_pos += tok.len;
+                            seen_allow[seen_allow_count] = tok;
+                            seen_allow_count += 1;
+                        }
                     }
                 }
             }
 
-            if (matched_allow) |allow_val| {
+            if (matched_path) {
                 var resp = Response{
                     .status = 405,
                     .body = .{ .slice = "method not allowed" },
                 };
-                _ = resp.addHeader("Allow", allow_val);
+                if (allow_pos > 0) {
+                    _ = resp.addHeader("Allow", self.allow_buf[0..allow_pos]);
+                }
                 return resp;
             }
 
@@ -692,4 +694,33 @@ test "comptime Server dispatches extension methods (LOCK/UNLOCK) and returns 405
     // Unknown path still returns 404.
     const missing_res = srv.dispatchRaw("LOCK /v1/missing HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 103);
     try std.testing.expectEqual(@as(u16, 404), missing_res.status);
+}
+
+test "Server unions Allow across overlapping patterns and respects method_token on health probes" {
+    const OverlapServer = Server(.{
+        .routes = &.{
+            .{ .method = .GET, .path = "/api/*", .handler = okHandler },
+            .{ .method = .POST, .path = "/api/users", .handler = okHandler },
+            .{ .method = .GET, .method_token = "LOCK", .path = "/healthz", .handler = stateMethodEchoHandler },
+        },
+    });
+    var srv: OverlapServer = .{};
+
+    const res = srv.dispatchRaw("DELETE /api/users HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 100);
+    try std.testing.expectEqual(@as(u16, 405), res.status);
+    var allow_found: ?[]const u8 = null;
+    for (res.headerSlice()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "Allow")) allow_found = h.value;
+    }
+    try std.testing.expectEqualStrings("GET, POST", allow_found.?);
+
+    // A LOCK /healthz route must not suppress the built-in GET /healthz probe.
+    const hz = srv.dispatchRaw("GET /healthz HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 101);
+    try std.testing.expectEqual(@as(u16, 200), hz.status);
+    try std.testing.expectEqualStrings("ok", hz.body.slice);
+
+    // Format 405 over HTTP/1 wire and verify exact status reason.
+    var wire_buf: [512]u8 = undefined;
+    const wire = try formatHttp1Response(&res, &wire_buf);
+    try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 405 Method Not Allowed\r\n"));
 }

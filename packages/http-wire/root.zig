@@ -233,6 +233,8 @@ pub const ParseError = error{
 
 pub const OutboundRequest = struct {
     method: Method = .GET,
+    /// Optional explicit wire method token (required when `method == .OTHER`).
+    method_token: ?[]const u8 = null,
     path: []const u8 = "/",
     host: []const u8,
     headers: []const Header = &.{},
@@ -242,6 +244,7 @@ pub const OutboundRequest = struct {
 
 pub const EncodeError = error{
     BufferTooSmall,
+    InvalidMethod,
     InvalidRequestTarget,
     InvalidHost,
     InvalidHeader,
@@ -441,12 +444,20 @@ pub fn encodeHttp1RequestHead(req: OutboundRequest, content_length: ?u64, out: [
     }
     if (!isCleanTargetOrHost(req.host)) return error.InvalidHost;
 
+    const method_text = if (req.method_token) |tok| blk: {
+        if (!isValidMethodToken(tok)) return error.InvalidMethod;
+        break :blk tok;
+    } else blk: {
+        if (req.method == .OTHER) return error.InvalidMethod;
+        break :blk req.method.asText();
+    };
+
     var pos: usize = 0;
     const conn_val = if (req.keep_alive) "keep-alive" else "close";
     const head = std.fmt.bufPrint(
         out[pos..],
         "{s} {s} HTTP/1.1\r\nHost: {s}\r\nConnection: {s}\r\n",
-        .{ req.method.asText(), req.path, req.host, conn_val },
+        .{ method_text, req.path, req.host, conn_val },
     ) catch return error.BufferTooSmall;
     pos += head.len;
 
@@ -951,4 +962,28 @@ test "parseHttp1Head accepts RFC 9110 extension method tokens and rejects invali
     try std.testing.expectError(error.InvalidRequestLine, parseHttp1Head("BAD/METHOD / HTTP/1.1\r\nHost: x\r\n\r\n"));
     try std.testing.expectError(error.InvalidRequestLine, parseHttp1Head("BAD:METHOD / HTTP/1.1\r\nHost: x\r\n\r\n"));
     try std.testing.expectError(error.InvalidRequestLine, parseHttp1Head(" / HTTP/1.1\r\nHost: x\r\n\r\n"));
+}
+
+test "encodeHttp1Request validates Method.OTHER and explicit extension method_token" {
+    var req_buf: [256]u8 = undefined;
+    try std.testing.expectError(error.InvalidMethod, encodeHttp1Request(.{
+        .method = .OTHER,
+        .path = "/v1/state",
+        .host = "example.com",
+    }, &req_buf));
+    try std.testing.expectError(error.InvalidMethod, encodeHttp1Request(.{
+        .method = .OTHER,
+        .method_token = "BAD/TOK",
+        .path = "/v1/state",
+        .host = "example.com",
+    }, &req_buf));
+    const encoded = try encodeHttp1Request(.{
+        .method = .OTHER,
+        .method_token = "LOCK",
+        .path = "/v1/state",
+        .host = "example.com",
+    }, &req_buf);
+    const parsed = try parseHttp1Head(encoded);
+    try std.testing.expectEqual(Method.OTHER, parsed.method);
+    try std.testing.expectEqualStrings("LOCK", parsed.methodToken());
 }
