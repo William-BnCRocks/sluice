@@ -15,8 +15,26 @@ const stream_pump = @import("stream_pump.zig");
 const c = if (build_options.enable_tls) http_wire.c_cores.c else struct {};
 
 pub const bio_buf_bytes: usize = tls.bio_pipe.bio_buf_bytes;
-pub const sni_hosts_max: usize = 64;
+/// Per-name certificate slots held inline in `Tls13BioFilter.Context`.
+pub const sni_hosts_max: usize = 512;
 pub const sni_name_bytes_max: usize = 253;
+pub const sni_label_bytes_max: usize = 63;
+
+comptime {
+    std.debug.assert(sni_hosts_max >= 257);
+    std.debug.assert(sni_name_bytes_max <= std.math.maxInt(u16));
+}
+
+/// What a handshake gets when its SNI selects no per-name entry.
+pub const UnknownSniPolicy = enum {
+    /// Serve the default certificate.
+    default_certificate,
+    /// Serve the default certificate only to a handshake without SNI or one
+    /// whose name the default certificate covers; reject any other name.
+    reject_uncovered,
+    /// Reject every handshake without SNI or with a name no entry selects.
+    reject,
+};
 
 pub const TlsMinVersion = tls.ctx.MinVersion;
 
@@ -39,8 +57,8 @@ pub const TlsPumpConfig = struct {
     alpn_protocol: ?[]const u8 = null,
     min_version: TlsMinVersion = .tls1_3,
     tls12_cipher_list: [:0]const u8 = default_tls12_cipher_list,
-    /// When true, handshakes with an unknown or missing SNI are rejected with a fatal alert.
-    reject_unknown_sni: bool = false,
+    /// Applies when SNI selects no per-name entry; a rejected handshake ends with a fatal alert.
+    unknown_sni: UnknownSniPolicy = .default_certificate,
 };
 
 /// A verified client certificate whose identity was read in full.
@@ -209,6 +227,24 @@ fn stripTrailingDot(s: []const u8) []const u8 {
     return s;
 }
 
+/// Returns `hostname` without one trailing dot when it is a DNS name of
+/// letter, digit and hyphen labels, optionally led by a single `*` label.
+pub fn validateSniHost(hostname: []const u8) error{InvalidHost}![]const u8 {
+    const host = stripTrailingDot(hostname);
+    if (host.len == 0 or host.len > sni_name_bytes_max) return error.InvalidHost;
+    const names = if (std.mem.startsWith(u8, host, "*.")) host[2..] else host;
+    if (names.len == 0) return error.InvalidHost;
+    var labels = std.mem.splitScalar(u8, names, '.');
+    while (labels.next()) |label| {
+        if (label.len == 0 or label.len > sni_label_bytes_max) return error.InvalidHost;
+        if (label[0] == '-' or label[label.len - 1] == '-') return error.InvalidHost;
+        for (label) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and ch != '-') return error.InvalidHost;
+        }
+    }
+    return host;
+}
+
 fn computeSessionIdCtx(hostname: []const u8, generation: u64, out: *[32]u8) void {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(hostname);
@@ -267,7 +303,7 @@ fn sniSelectCallback(ssl: ?*c.SSL, _: [*c]c_int, arg: ?*anyopaque) callconv(.c) 
 
     const name_c = c.SSL_get_servername(s, c.TLSEXT_NAMETYPE_host_name);
     if (name_c == null) {
-        return if (ctx.reject_unknown_sni) c.SSL_TLSEXT_ERR_ALERT_FATAL else c.SSL_TLSEXT_ERR_NOACK;
+        return if (ctx.unknown_sni == .reject) c.SSL_TLSEXT_ERR_ALERT_FATAL else c.SSL_TLSEXT_ERR_NOACK;
     }
     const sni_name = stripTrailingDot(std.mem.span(name_c));
     // Pass 1: exact hostname match.
@@ -287,7 +323,18 @@ fn sniSelectCallback(ssl: ?*c.SSL, _: [*c]c_int, arg: ?*anyopaque) callconv(.c) 
             return applySelectedSniEntry(s, entry);
         }
     }
-    return if (ctx.reject_unknown_sni) c.SSL_TLSEXT_ERR_ALERT_FATAL else c.SSL_TLSEXT_ERR_NOACK;
+    return switch (ctx.unknown_sni) {
+        .default_certificate => c.SSL_TLSEXT_ERR_NOACK,
+        .reject => c.SSL_TLSEXT_ERR_ALERT_FATAL,
+        .reject_uncovered => if (defaultCovers(s, sni_name)) c.SSL_TLSEXT_ERR_NOACK else c.SSL_TLSEXT_ERR_ALERT_FATAL,
+    };
+}
+
+fn defaultCovers(s: *c.SSL, sni_name: []const u8) bool {
+    const attached_ctx = c.SSL_get_SSL_CTX(s) orelse return false;
+    const host = validateSniHost(sni_name) catch return false;
+    if (std.mem.startsWith(u8, host, "*.")) return false;
+    return pki.x509.serverIdentityCoversHost(attached_ctx, host) catch false;
 }
 
 pub const Tls13BioFilter = struct {
@@ -302,7 +349,7 @@ pub const Tls13BioFilter = struct {
         custom_alpn: ?tls.ctx.AlpnWire = null,
         min_version: TlsMinVersion = .tls1_3,
         tls12_cipher_list: [:0]const u8 = default_tls12_cipher_list,
-        reject_unknown_sni: bool = false,
+        unknown_sni: UnknownSniPolicy = .default_certificate,
         sni_entries: [sni_hosts_max]SniEntry = @splat(.{}),
 
         fn buildBaseSslCtx(enable_h2: bool, has_custom_alpn: bool, min_version: TlsMinVersion, tls12_ciphers: [:0]const u8) !*c.SSL_CTX {
@@ -355,7 +402,7 @@ pub const Tls13BioFilter = struct {
                 .custom_alpn = custom_alpn,
                 .min_version = cfg.min_version,
                 .tls12_cipher_list = cfg.tls12_cipher_list,
-                .reject_unknown_sni = cfg.reject_unknown_sni,
+                .unknown_sni = cfg.unknown_sni,
             };
         }
 
@@ -401,8 +448,7 @@ pub const Tls13BioFilter = struct {
             key_pem_path: []const u8,
         ) !u64 {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
-            const clean_host = stripTrailingDot(hostname);
-            if (clean_host.len == 0 or clean_host.len > sni_name_bytes_max) return error.InvalidHost;
+            const clean_host = try validateSniHost(hostname);
 
             const new_ctx = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
             errdefer c.SSL_CTX_free(new_ctx);
@@ -414,6 +460,49 @@ pub const Tls13BioFilter = struct {
             return self.installSniSlot(clean_host, new_ctx, null);
         }
 
+        /// Registers or replaces a per-hostname SNI certificate from in-memory PEM:
+        /// a server leaf followed by any issuers, and its unencrypted private key.
+        /// The leaf must be current, chain to each issuer given, match the key and
+        /// cover `hostname`. On any error the table and generation are unchanged.
+        pub fn setSniPem(
+            self: *Context,
+            hostname: []const u8,
+            chain_pem: []const u8,
+            key_pem: []const u8,
+            now_epoch: i64,
+        ) !u64 {
+            if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
+            const clean_host = try validateSniHost(hostname);
+            var identity = try pki.x509.initServerIdentity(chain_pem, key_pem, now_epoch);
+            defer identity.deinit();
+            if (!try pki.x509.serverIdentityCoversHost(identity.ctx, clean_host)) return error.CertHostMismatch;
+            if (self.findSniEntry(clean_host) == null and self.sniHostCount() == sni_hosts_max) return error.SniTableFull;
+
+            const new_ctx = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
+            errdefer c.SSL_CTX_free(new_ctx);
+            try pki.x509.copyServerCredentials(identity.ctx, new_ctx);
+            return self.installSniSlot(clean_host, new_ctx, null);
+        }
+
+        /// True when `hostname` has its own entry; wildcard entries are matched by their literal name.
+        pub fn hasSniHost(self: *const Context, hostname: []const u8) bool {
+            const clean_host = validateSniHost(hostname) catch return false;
+            return self.findSniEntry(clean_host) != null;
+        }
+
+        pub fn sniHostCount(self: *const Context) usize {
+            var count: usize = 0;
+            for (&self.sni_entries) |*entry| count += @intFromBool(entry.occupied);
+            return count;
+        }
+
+        fn findSniEntry(self: *const Context, clean_host: []const u8) ?*const SniEntry {
+            for (&self.sni_entries) |*entry| {
+                if (entry.occupied and std.ascii.eqlIgnoreCase(entry.hostSlice(), clean_host)) return entry;
+            }
+            return null;
+        }
+
         /// Registers or replaces a per-hostname SNI certificate using an in-memory ephemeral leaf.
         pub fn setSniEphemeralLeaf(
             self: *Context,
@@ -423,8 +512,7 @@ pub const Tls13BioFilter = struct {
             serial: c_long,
         ) !u64 {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
-            const clean_host = stripTrailingDot(hostname);
-            if (clean_host.len == 0 or clean_host.len > sni_name_bytes_max) return error.InvalidHost;
+            const clean_host = try validateSniHost(hostname);
 
             const new_ctx = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
             errdefer c.SSL_CTX_free(new_ctx);
@@ -477,7 +565,7 @@ pub const Tls13BioFilter = struct {
         /// Removes a per-hostname SNI entry.
         pub fn removeSniHost(self: *Context, hostname: []const u8) bool {
             if (comptime !build_options.enable_tls) return false;
-            const clean_host = stripTrailingDot(hostname);
+            const clean_host = validateSniHost(hostname) catch return false;
             for (&self.sni_entries) |*entry| {
                 if (entry.occupied and std.ascii.eqlIgnoreCase(entry.hostSlice(), clean_host)) {
                     entry.deinit();
@@ -717,7 +805,7 @@ test "Tls13BioFilter selects per-name SNI cert, propagates per-SNI mTLS verify m
 
     var ctx = try Tls13BioFilter.Context.init(io, .{
         .min_version = .tls1_2,
-        .reject_unknown_sni = true,
+        .unknown_sni = .reject,
         .enable_h2 = false,
     });
     defer ctx.deinit();
@@ -1217,4 +1305,187 @@ test "Tls13BioFilter validates h2 custom ALPN against enable_h2 and enforces ALP
             try std.testing.expect(alert_bytes > 0);
         }
     }
+}
+
+/// Completes a client handshake naming `sni` and returns the served leaf's
+/// serial, or null when the server refused the handshake.
+fn handshakeServedSerial(ctx: *Tls13BioFilter.Context, sni: ?[:0]const u8) !?u64 {
+    var srv = try Tls13BioFilter.ConnState.init(ctx);
+    defer srv.deinit();
+    const cli_ctx_raw = try tls.ctx.createClientCtx(.{ .verify_peer = false, .insecure_skip_verify = true });
+    defer tls.ctx.freeCtx(cli_ctx_raw);
+    const cli_ssl = c.SSL_new(@ptrCast(@alignCast(cli_ctx_raw))) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_ssl);
+    if (sni) |name| _ = c.SSL_set_tlsext_host_name(cli_ssl, name.ptr);
+    var cli_int: ?*c.BIO = null;
+    var cli_net: ?*c.BIO = null;
+    if (c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384) != 1) return error.BioInitFailed;
+    defer _ = c.BIO_free(cli_net);
+    c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+    c.SSL_set_connect_state(cli_ssl);
+    if (!runMemoryBioHandshake(&srv, cli_ssl, cli_net.?)) return null;
+    const peer = c.SSL_get_peer_certificate(cli_ssl) orelse return error.MissingPeerCert;
+    defer c.X509_free(peer);
+    return try pki.x509.extractCertSerial(peer);
+}
+
+const PemFixture = if (build_options.enable_tls) struct {
+    cert_buf: [4096]u8 = undefined,
+    key_buf: [4096]u8 = undefined,
+    cert: []const u8 = "",
+    key: []const u8 = "",
+
+    fn issue(self: *@This(), cn: [*:0]const u8, san: [*:0]const u8, serial: c_long) !void {
+        var leaf = try pki.x509.issueLeaf(null, cn, san, .server_auth, serial, 3600);
+        defer leaf.deinit();
+        self.cert = try pki.x509.exportCertPem(leaf.cert, &self.cert_buf);
+        self.key = try pki.x509.exportKeyPem(leaf.pkey, &self.key_buf);
+    }
+
+    fn wipe(self: *@This()) void {
+        std.crypto.secureZero(u8, &self.key_buf);
+    }
+} else struct {};
+
+test "validateSniHost accepts DNS names and one leading wildcard label only" {
+    for ([_][]const u8{ "a", "example.com", "Example.COM.", "*.example.com", "x-1.y2.z", "*.a" }) |good| {
+        _ = try validateSniHost(good);
+    }
+    try std.testing.expectEqualStrings("example.com", try validateSniHost("example.com."));
+    const label_max: [sni_label_bytes_max]u8 = @splat('a');
+    _ = try validateSniHost(&label_max);
+    var name_max: [sni_name_bytes_max]u8 = @splat('a');
+    for (1..4) |i| name_max[i * 64 - 1] = '.';
+    _ = try validateSniHost(&name_max);
+    const label_over: [sni_label_bytes_max + 1]u8 = @splat('a');
+    const name_over: [sni_name_bytes_max + 1]u8 = @splat('a');
+    for ([_][]const u8{ "", ".", "*", "*.", "a..b", ".a", "a.*.b", "*a.b", "**.b", "-a.b", "a-.b", "a_b", "a b", "a/b", "a%2Eb", "a\x00b", &label_over, &name_over }) |bad| {
+        try std.testing.expectError(error.InvalidHost, validateSniHost(bad));
+    }
+}
+
+test "setSniPem adds, replaces and removes per-name certificates and leaves state unchanged on invalid input" {
+    if (comptime !build_options.enable_tls) return;
+    const io = std.testing.io;
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    var ctx = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = false, .unknown_sni = .reject_uncovered });
+    defer ctx.deinit();
+
+    var first: PemFixture = .{};
+    defer first.wipe();
+    try first.issue("one.test", "DNS:one.test", 301);
+    var second: PemFixture = .{};
+    defer second.wipe();
+    try second.issue("one.test", "DNS:one.test", 302);
+    var wild: PemFixture = .{};
+    defer wild.wipe();
+    try wild.issue("wild.test", "DNS:*.wild.test", 303);
+    var other: PemFixture = .{};
+    defer other.wipe();
+    try other.issue("other.test", "DNS:other.test", 304);
+
+    // The ephemeral default certificate covers localhost only.
+    try std.testing.expectEqual(@as(?u64, 1), try handshakeServedSerial(&ctx, null));
+    try std.testing.expectEqual(@as(?u64, 1), try handshakeServedSerial(&ctx, "localhost"));
+    try std.testing.expectEqual(@as(?u64, null), try handshakeServedSerial(&ctx, "one.test"));
+
+    const added = try ctx.setSniPem("one.test", first.cert, first.key, now);
+    try std.testing.expect(ctx.hasSniHost("ONE.test."));
+    try std.testing.expectEqual(@as(?u64, 301), try handshakeServedSerial(&ctx, "one.test"));
+    _ = try ctx.setSniPem("*.wild.test", wild.cert, wild.key, now);
+    try std.testing.expectEqual(@as(?u64, 303), try handshakeServedSerial(&ctx, "app.wild.test"));
+    try std.testing.expectEqual(@as(?u64, null), try handshakeServedSerial(&ctx, "wild.test"));
+    try std.testing.expectEqual(@as(usize, 2), ctx.sniHostCount());
+
+    // Every rejected input keeps the table, generation and served certificate.
+    var bundle_buf: [8192]u8 = undefined;
+    const truncated = first.cert[0 .. first.cert.len / 2];
+    const failures = [_]struct { host: []const u8, chain: []const u8, key: []const u8, err: anyerror }{
+        .{ .host = "one.test", .chain = "", .key = second.key, .err = error.CertLoadFailed },
+        .{ .host = "one.test", .chain = truncated, .key = second.key, .err = error.CertLoadFailed },
+        .{ .host = "one.test", .chain = second.key, .key = second.key, .err = error.CertLoadFailed },
+        .{ .host = "one.test", .chain = second.cert, .key = "", .err = error.KeyLoadFailed },
+        .{ .host = "one.test", .chain = second.cert, .key = second.cert, .err = error.KeyLoadFailed },
+        .{ .host = "one.test", .chain = second.cert, .key = try std.fmt.bufPrint(&bundle_buf, "{s}{s}", .{ second.key, second.key }), .err = error.KeyLoadFailed },
+        .{ .host = "one.test", .chain = second.cert, .key = first.key, .err = error.KeyCertMismatch },
+        .{ .host = "one.test", .chain = other.cert, .key = other.key, .err = error.CertHostMismatch },
+        .{ .host = "*.one.test", .chain = second.cert, .key = second.key, .err = error.CertHostMismatch },
+        .{ .host = "one_test", .chain = second.cert, .key = second.key, .err = error.InvalidHost },
+    };
+    for (failures) |f| {
+        try std.testing.expectError(f.err, ctx.setSniPem(f.host, f.chain, f.key, now));
+        try std.testing.expectEqual(added + 1, ctx.cert_generation);
+        try std.testing.expectEqual(@as(usize, 2), ctx.sniHostCount());
+    }
+    try std.testing.expectError(error.CertNotCurrentlyValid, ctx.setSniPem("one.test", second.cert, second.key, now + 7200));
+    try std.testing.expectEqual(@as(?u64, 301), try handshakeServedSerial(&ctx, "one.test"));
+
+    const replaced = try ctx.setSniPem("One.Test", second.cert, second.key, now);
+    try std.testing.expect(replaced > added);
+    try std.testing.expectEqual(@as(usize, 2), ctx.sniHostCount());
+    try std.testing.expectEqual(@as(?u64, 302), try handshakeServedSerial(&ctx, "one.test"));
+
+    try std.testing.expect(ctx.removeSniHost("one.test."));
+    try std.testing.expect(!ctx.removeSniHost("one.test"));
+    try std.testing.expect(!ctx.removeSniHost("not a host"));
+    try std.testing.expect(!ctx.hasSniHost("one.test"));
+    try std.testing.expectEqual(@as(?u64, null), try handshakeServedSerial(&ctx, "one.test"));
+    try std.testing.expectEqual(@as(?u64, 303), try handshakeServedSerial(&ctx, "app.wild.test"));
+}
+
+test "unknown SNI policy decides between the default certificate and a fatal alert" {
+    if (comptime !build_options.enable_tls) return;
+    const io = std.testing.io;
+    const cases = [_]struct { policy: UnknownSniPolicy, none: ?u64, covered: ?u64, unknown: ?u64 }{
+        .{ .policy = .default_certificate, .none = 1, .covered = 1, .unknown = 1 },
+        .{ .policy = .reject_uncovered, .none = 1, .covered = 1, .unknown = null },
+        .{ .policy = .reject, .none = null, .covered = null, .unknown = null },
+    };
+    for (cases) |case| {
+        var ctx = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = false, .unknown_sni = case.policy });
+        defer ctx.deinit();
+        _ = try ctx.setSniEphemeralLeaf("known.test", "known.test", "DNS:known.test", 77);
+        try std.testing.expectEqual(@as(?u64, 77), try handshakeServedSerial(&ctx, "known.test"));
+        try std.testing.expectEqual(case.none, try handshakeServedSerial(&ctx, null));
+        try std.testing.expectEqual(case.covered, try handshakeServedSerial(&ctx, "localhost"));
+        try std.testing.expectEqual(case.unknown, try handshakeServedSerial(&ctx, "unknown.test"));
+    }
+}
+
+test "the SNI table holds sni_hosts_max names, selects the last one, and refuses one more without change" {
+    if (comptime !build_options.enable_tls) return;
+    const io = std.testing.io;
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    var ctx = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = false, .unknown_sni = .reject });
+    defer ctx.deinit();
+
+    var name_buf: [32]u8 = undefined;
+    for (0..sni_hosts_max - 1) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "h{d}.fill.test", .{i});
+        const empty_ctx = try Tls13BioFilter.Context.buildBaseSslCtx(false, false, .tls1_3, default_tls12_cipher_list);
+        _ = try ctx.installSniSlot(name, empty_ctx, null);
+    }
+    var last: PemFixture = .{};
+    defer last.wipe();
+    try last.issue("last.test", "DNS:last.test", 512);
+    _ = try ctx.setSniPem("last.test", last.cert, last.key, now);
+    try std.testing.expectEqual(sni_hosts_max, ctx.sniHostCount());
+    try std.testing.expect(ctx.hasSniHost("h256.fill.test"));
+    try std.testing.expectEqual(@as(?u64, 512), try handshakeServedSerial(&ctx, "last.test"));
+
+    var extra: PemFixture = .{};
+    defer extra.wipe();
+    try extra.issue("extra.test", "DNS:extra.test", 513);
+    const generation = ctx.cert_generation;
+    try std.testing.expectError(error.SniTableFull, ctx.setSniPem("extra.test", extra.cert, extra.key, now));
+    try std.testing.expectError(error.SniTableFull, ctx.setSniEphemeralLeaf("extra.test", "extra.test", "DNS:extra.test", 514));
+    try std.testing.expectEqual(generation, ctx.cert_generation);
+    try std.testing.expect(!ctx.hasSniHost("extra.test"));
+    try std.testing.expectEqual(@as(?u64, null), try handshakeServedSerial(&ctx, "extra.test"));
+
+    // A full table still replaces an existing name, and a removal frees a slot.
+    _ = try ctx.setSniPem("last.test", last.cert, last.key, now);
+    try std.testing.expect(ctx.removeSniHost("h0.fill.test"));
+    _ = try ctx.setSniPem("extra.test", extra.cert, extra.key, now);
+    try std.testing.expectEqual(@as(?u64, 513), try handshakeServedSerial(&ctx, "extra.test"));
 }
