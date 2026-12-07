@@ -57,6 +57,8 @@ pub const TlsPumpConfig = struct {
     alpn_protocol: ?[]const u8 = null,
     min_version: TlsMinVersion = .tls1_3,
     tls12_cipher_list: [:0]const u8 = default_tls12_cipher_list,
+    /// Legacy boolean alias for `.unknown_sni = .reject` (honored when `unknown_sni` is `.default_certificate`).
+    reject_unknown_sni: bool = false,
     /// Applies when SNI selects no per-name entry; a rejected handshake ends with a fatal alert.
     unknown_sni: UnknownSniPolicy = .default_certificate,
 };
@@ -305,7 +307,8 @@ fn sniSelectCallback(ssl: ?*c.SSL, _: [*c]c_int, arg: ?*anyopaque) callconv(.c) 
     if (name_c == null) {
         return if (ctx.unknown_sni == .reject) c.SSL_TLSEXT_ERR_ALERT_FATAL else c.SSL_TLSEXT_ERR_NOACK;
     }
-    const sni_name = stripTrailingDot(std.mem.span(name_c));
+    const sni_name = validateSniHost(std.mem.span(name_c)) catch return c.SSL_TLSEXT_ERR_ALERT_FATAL;
+    if (std.mem.startsWith(u8, sni_name, "*.")) return c.SSL_TLSEXT_ERR_ALERT_FATAL;
     // Pass 1: exact hostname match.
     for (&ctx.sni_entries) |*entry| {
         if (!entry.occupied) continue;
@@ -402,7 +405,7 @@ pub const Tls13BioFilter = struct {
                 .custom_alpn = custom_alpn,
                 .min_version = cfg.min_version,
                 .tls12_cipher_list = cfg.tls12_cipher_list,
-                .unknown_sni = cfg.unknown_sni,
+                .unknown_sni = if (cfg.unknown_sni == .default_certificate and cfg.reject_unknown_sni) .reject else cfg.unknown_sni,
             };
         }
 
@@ -481,6 +484,18 @@ pub const Tls13BioFilter = struct {
             const new_ctx = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
             errdefer c.SSL_CTX_free(new_ctx);
             try pki.x509.copyServerCredentials(identity.ctx, new_ctx);
+            // Preserve client-certificate authentication from an existing per-host slot or the default context.
+            var inherited = false;
+            if (self.findSniEntry(clean_host)) |entry| {
+                if (entry.ssl_ctx) |existing_ctx| {
+                    inherited = try pki.x509.inheritClientAuth(existing_ctx, new_ctx);
+                }
+            }
+            if (!inherited) {
+                if (self.ssl_ctx) |default_ctx| {
+                    _ = try pki.x509.inheritClientAuth(default_ctx, new_ctx);
+                }
+            }
             return self.installSniSlot(clean_host, new_ctx, null);
         }
 
@@ -1488,4 +1503,94 @@ test "the SNI table holds sni_hosts_max names, selects the last one, and refuses
     try std.testing.expect(ctx.removeSniHost("h0.fill.test"));
     _ = try ctx.setSniPem("extra.test", extra.cert, extra.key, now);
     try std.testing.expectEqual(@as(?u64, 513), try handshakeServedSerial(&ctx, "extra.test"));
+}
+
+test "setSniPem preserves mTLS verification and sniSelectCallback rejects malformed wildcard SNI" {
+    if (comptime !build_options.enable_tls) return;
+    const io = std.testing.io;
+    const now = std.Io.Clock.real.now(io).toSeconds();
+
+    // 1. Legacy reject_unknown_sni = true maps to .reject, and malformed SNI names are rejected even when *.wild.test exists.
+    {
+        var ctx = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = false, .reject_unknown_sni = true });
+        defer ctx.deinit();
+        var wild: PemFixture = .{};
+        defer wild.wipe();
+        try wild.issue("wild.test", "DNS:*.wild.test", 601);
+        _ = try ctx.setSniPem("*.wild.test", wild.cert, wild.key, now);
+        try std.testing.expectEqual(@as(?u64, 601), try handshakeServedSerial(&ctx, "ok.wild.test"));
+        try std.testing.expectEqual(@as(?u64, null), try handshakeServedSerial(&ctx, "*.wild.test"));
+        try std.testing.expectEqual(@as(?u64, null), try handshakeServedSerial(&ctx, "_.wild.test"));
+        try std.testing.expectEqual(@as(?u64, null), try handshakeServedSerial(&ctx, "-bad.wild.test"));
+        try std.testing.expectEqual(@as(?u64, null), try handshakeServedSerial(&ctx, "localhost"));
+    }
+
+    // 2. Installing a per-host certificate with setSniPem on an mTLS server preserves client-cert verification.
+    {
+        var harness = try pki.x509.LoopbackMtlsHarness.init(
+            "localhost",
+            "DNS:localhost",
+            "sni-mtls-client",
+            "URI:spiffe://cluster.local/sni-mtls-client",
+        );
+        defer harness.deinit();
+        var ctx = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = false, .unknown_sni = .reject_uncovered });
+        defer ctx.deinit();
+        try harness.configureServerSslCtx(ctx.ssl_ctx.?, true);
+
+        var host_leaf = try pki.x509.issueLeaf(&harness.inter_ca, "tenant.test", "DNS:tenant.test", .server_auth, 602, 3600);
+        defer host_leaf.deinit();
+        var cert_buf: [4096]u8 = undefined;
+        var inter_buf: [4096]u8 = undefined;
+        var chain_buf: [8192]u8 = undefined;
+        var key_buf: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key_buf);
+        const chain_pem = try std.fmt.bufPrint(&chain_buf, "{s}{s}", .{
+            try pki.x509.exportCertPem(host_leaf.cert, &cert_buf),
+            try pki.x509.exportCertPem(harness.inter_ca.cert, &inter_buf),
+        });
+        const key_pem = try pki.x509.exportKeyPem(host_leaf.pkey, &key_buf);
+        _ = try ctx.setSniPem("tenant.test", chain_pem, key_pem, now);
+
+        // Client without a client certificate must be rejected.
+        {
+            var srv = try Tls13BioFilter.ConnState.init(&ctx);
+            defer srv.deinit();
+            const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+            defer c.SSL_CTX_free(cli_ctx);
+            try harness.configureClientSslCtx(cli_ctx, false);
+            const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+            defer c.SSL_free(cli_ssl);
+            _ = c.SSL_set_tlsext_host_name(cli_ssl, "tenant.test");
+            var cli_int: ?*c.BIO = null;
+            var cli_net: ?*c.BIO = null;
+            try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384));
+            defer _ = c.BIO_free(cli_net);
+            c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+            c.SSL_set_connect_state(cli_ssl);
+            try std.testing.expect(!runMemoryBioHandshake(&srv, cli_ssl, cli_net.?));
+        }
+
+        // Client with a valid client certificate succeeds and receives serial 602.
+        {
+            var srv = try Tls13BioFilter.ConnState.init(&ctx);
+            defer srv.deinit();
+            const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+            defer c.SSL_CTX_free(cli_ctx);
+            try harness.configureClientSslCtx(cli_ctx, true);
+            const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+            defer c.SSL_free(cli_ssl);
+            _ = c.SSL_set_tlsext_host_name(cli_ssl, "tenant.test");
+            var cli_int: ?*c.BIO = null;
+            var cli_net: ?*c.BIO = null;
+            try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384));
+            defer _ = c.BIO_free(cli_net);
+            c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+            c.SSL_set_connect_state(cli_ssl);
+            try std.testing.expect(runMemoryBioHandshake(&srv, cli_ssl, cli_net.?));
+            const peer = c.SSL_get_peer_certificate(cli_ssl) orelse return error.MissingPeerCert;
+            defer c.X509_free(peer);
+            try std.testing.expectEqual(@as(u64, 602), try pki.x509.extractCertSerial(peer));
+        }
+    }
 }
