@@ -1082,3 +1082,44 @@ test "PROXY client address projection distinguishes loopback, mapped, remote and
     try std.testing.expect(!slot.client_is_loopback);
     try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, slot.peer_addr.ip_v4);
 }
+
+test "StreamPump supports more than 256 concurrent connections up to 1024" {
+    comptime {
+        _ = HttpPump(1024, 2048);
+        _ = core_io.poller.Poller(1025);
+    }
+
+    const Pump300 = HttpPump(300, 600);
+    const alloc = std.testing.allocator;
+    const pump = try alloc.create(Pump300);
+    defer alloc.destroy(pump);
+
+    try pump.initInPlace(std.testing.io, .{
+        .idle_timeout_ns = 5 * std.time.ns_per_s,
+        .max_body_bytes = 4096,
+    });
+    defer pump.deinit();
+
+    var last_cid: ConnId = 0;
+    for (0..300) |i| {
+        last_cid = try pump.openConn(@intCast(1000 + i));
+    }
+    try std.testing.expectEqual(@as(u32, 300), pump.activeCount());
+
+    // Drain connected events so the event ring has capacity for the 300th slot's HTTP request.
+    while (pump.pollEvent() != null) {}
+
+    const req = "GET /cap-check HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const fed = try pump.feedRaw(last_cid, req, 2000);
+    try std.testing.expectEqual(req.len, fed);
+
+    const ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    switch (ev) {
+        .http_request => |hr| {
+            try std.testing.expectEqual(last_cid, hr.conn_id);
+            const raw = pump.requestBytes(hr) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(req, raw);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}

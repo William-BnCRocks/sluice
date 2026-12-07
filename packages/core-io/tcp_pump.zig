@@ -12,8 +12,8 @@ const os_driver = @import("os_driver.zig");
 const poller = @import("poller.zig");
 
 pub const ConnId = u32;
-pub const conns_max_cap: u32 = 256;
-pub const events_max_cap: u32 = 512;
+pub const conns_max_cap: u32 = 1024;
+pub const events_max_cap: u32 = 2048;
 pub const tcp_chunk_bytes_max: u32 = 4096;
 pub const tx_buf_bytes: u32 = 16 * 1024;
 
@@ -94,6 +94,34 @@ pub fn TcpPump(comptime max_conns: u32, comptime max_events: u32) type {
         invalid_listener_generation: u64 = 0,
 
         pub const accept_resource_backoff_ns: i64 = 10 * std.time.ns_per_ms;
+
+        pub fn initInPlace(self: *Self, cfg: TcpPumpConfig) void {
+            assert(cfg.idle_timeout_ns > 0);
+            assert(cfg.max_conn_lifetime_ns >= 0);
+            self.cfg = cfg;
+            for (&self.slots) |*slot| {
+                slot.active = false;
+                slot.conn_id = 0;
+                slot.fd = poller.invalid_socket;
+                slot.close_after_flush = false;
+                slot.peer_read_eof = false;
+                slot.close_reason = .app_closed;
+                slot.opened_ns = 0;
+                slot.last_activity_ns = 0;
+                slot.tx_off = 0;
+                slot.tx_len = 0;
+            }
+            self.active_conns = 0;
+            self.next_conn_id = 1;
+            self.rr_cursor = 0;
+            self.ev_head = 0;
+            self.ev_count = 0;
+            self.events_dropped = 0;
+            self.accept_backoff_until_ns = 0;
+            self.last_accept_error = null;
+            self.invalid_listener_fd = poller.invalid_socket;
+            self.invalid_listener_generation = 0;
+        }
 
         pub fn init(cfg: TcpPumpConfig) Self {
             assert(cfg.idle_timeout_ns > 0);
@@ -1214,4 +1242,47 @@ test "TcpPumpConfig disables max_conn_lifetime_ns by default so active TCP strea
         try std.testing.expectEqual(@as(u32, 0), pump.tick(t));
     }
     try std.testing.expectEqual(@as(u32, 1), pump.activeCount());
+}
+
+test "TcpPump.initInPlace initializes 1024-connection pump on a normal thread stack without overflow" {
+    const Pump1024 = TcpPump(1024, 2048);
+    const Worker = struct {
+        fn run() !void {
+            const alloc = std.testing.allocator;
+            const pump = try alloc.create(Pump1024);
+            defer alloc.destroy(pump);
+
+            pump.initInPlace(.{ .idle_timeout_ns = 5 * std.time.ns_per_s });
+            defer pump.deinit();
+
+            var last_cid: ConnId = 0;
+            for (0..300) |i| {
+                last_cid = try pump.openConn(@intCast(1000 + i));
+            }
+            try std.testing.expectEqual(@as(u32, 300), pump.activeCount());
+
+            while (pump.pollEvent() != null) {}
+
+            const accepted = try pump.feedBytes(last_cid, "cap-1024-ok", 2000);
+            try std.testing.expectEqual(@as(usize, "cap-1024-ok".len), accepted);
+            const ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+            switch (ev) {
+                .data => |d| {
+                    try std.testing.expectEqual(last_cid, d.conn_id);
+                    try std.testing.expectEqualStrings("cap-1024-ok", d.slice());
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    };
+    var worker_err: ?anyerror = null;
+    const t = try std.Thread.spawn(.{}, struct {
+        fn entry(err_out: *?anyerror) void {
+            Worker.run() catch |e| {
+                err_out.* = e;
+            };
+        }
+    }.entry, .{&worker_err});
+    t.join();
+    if (worker_err) |e| return e;
 }
