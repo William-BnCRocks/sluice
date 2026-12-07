@@ -530,17 +530,58 @@ test "the cancelation signal mask is unblocked for workers and restored as inher
 
 test "proxy_relay.handleReverseProxy fails closed on unparsable upstream host without dialing loopback" {
     const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+    defer listener.close(io);
+
     var route = http_server.proxy.ProxyRoute{};
     try route.host.set("app.example.com");
     try route.path_prefix.set("/");
     try route.upstream_host.set("unparsable.example.invalid");
-    route.upstream_port = 1;
+    route.upstream_port = listener.bound_addr.port;
 
     var out: [4096]u8 = undefined;
     const req = "GET /hello HTTP/1.1\r\nHost: app.example.com\r\n\r\n";
     const res = proxy_relay.handleReverseProxy(io, &route, req, .GET, .{ 127, 0, 0, 1 }, &out);
     try std.testing.expect(!res.valid_upstream);
     try std.testing.expectEqual(@as(u16, 502), res.status);
+    // Confirm zero loopback connection attempts reached the listener.
+    try std.testing.expect((try listener.acceptIfReady()) == null);
+
+    // Positive control: a valid loopback upstream connects and reaches the same listener.
+    try route.upstream_host.set("127.0.0.1");
+    var client_conn = try core_io.os_driver.TcpStream.connect(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port });
+    defer client_conn.close(io);
+    var accepted = (try listener.acceptIfReady()).?;
+    defer accepted.close(io);
+}
+
+test "proxy_relay.handleReverseProxyWithTimeouts returns 504 on expired connect deadline and stalled upstream" {
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+    defer listener.close(io);
+
+    var route = http_server.proxy.ProxyRoute{};
+    try route.host.set("app.example.com");
+    try route.path_prefix.set("/");
+    try route.upstream_host.set("127.0.0.1");
+    route.upstream_port = listener.bound_addr.port;
+
+    var out: [4096]u8 = undefined;
+    const req = "GET /slow HTTP/1.1\r\nHost: app.example.com\r\n\r\n";
+
+    // Connect deadline of 0 ms expires immediately -> 504 Gateway Timeout.
+    const expired_connect = proxy_relay.handleReverseProxyWithTimeouts(io, &route, req, .GET, .{ 127, 0, 0, 1 }, &out, 0, 500);
+    try std.testing.expect(!expired_connect.valid_upstream);
+    try std.testing.expectEqual(@as(u16, 504), expired_connect.status);
+
+    // Accepted connection that never replies hits the bounded I/O deadline -> 504 Gateway Timeout.
+    const stalled = proxy_relay.handleReverseProxyWithTimeouts(io, &route, req, .GET, .{ 127, 0, 0, 1 }, &out, 1_000, 100);
+    try std.testing.expect(!stalled.valid_upstream);
+    try std.testing.expectEqual(@as(u16, 504), stalled.status);
+    if (try listener.acceptIfReady()) |accepted_conn| {
+        var c = accepted_conn;
+        c.close(io);
+    }
 }
 
 test "acme_tls.acmeHttpExchange rejects unparsable ACME host fail-closed" {

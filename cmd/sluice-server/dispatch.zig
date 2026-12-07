@@ -21,6 +21,7 @@ pub fn dispatchPumpRequest(
     cors_origin: ?[]const u8,
     admin_token: ?[]const u8,
     require_client_cert: bool,
+    io_timeout_ms: u32,
 ) void {
     const req_slice = pump.requestBytes(ev) orelse return;
     var observation = state.Observation.begin(io);
@@ -192,13 +193,14 @@ pub fn dispatchPumpRequest(
             state.unlockState();
         } else observation.admission.route = .{ .local = .unmatched };
         if (selected) |*proxy_route| {
+            const vary_proxy_origin = cors_origin != null;
             if (state.queued_origins) |scheduler| {
                 if (state.global_draining.load(.acquire)) {
                     proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
                     return;
                 }
                 // A successful CORS match is either the configured origin or the configured wildcard.
-                scheduler.submit(proxy_route, state.managed_routes.?.tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null, observation.admission) catch |err| {
+                scheduler.submit(proxy_route, state.managed_routes.?.tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null, vary_proxy_origin, observation.admission) catch |err| {
                     const status: u16 = if (err == error.QueueFull) 503 else 400;
                     proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, status, if (status == 503) "origin queue full" else "invalid proxy request");
                     return;
@@ -211,15 +213,18 @@ pub fn dispatchPumpRequest(
                 observation.respond(pump, ev, &busy) catch {};
                 return;
             };
-            const res = proxy_relay.handleReverseProxy(
+            var up_wire_buf: [32768]u8 = undefined;
+            const res = proxy_relay.handleReverseProxyWithTimeouts(
                 io,
                 proxy_route,
                 req_slice,
                 parsed_head.method,
                 ev.peer_addr.ip_v4,
-                slot.data[0..32768],
+                &up_wire_buf,
+                proxy_relay.default_connect_timeout_ms,
+                io_timeout_ms,
             );
-            proxy_relay.relayProxyResult(&observation, pump, ev, parsed_head.method, slot, res, allow_origin);
+            proxy_relay.relayProxyResult(&observation, pump, ev, parsed_head.method, slot, &up_wire_buf, res, allow_origin, vary_proxy_origin);
             return;
         }
         const nf = http_server.Response{ .status = 404, .body = .{ .slice = "no proxy route" } };

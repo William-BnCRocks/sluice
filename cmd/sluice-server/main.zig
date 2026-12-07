@@ -55,7 +55,7 @@ fn detectInheritedListenFd() ?i32 {
 
 /// Returns the value for the option just read, or null when the arguments end.
 /// Values are otherwise returned as given, including ones that begin with '-';
-/// an identity-source option in that position is refused, not consumed.
+/// an identity-source option in that position is refused with error.MissingOptionValue instead of being accepted as an operand.
 pub fn nextOperand(args: anytype) error{MissingOptionValue}!?[]const u8 {
     const operand = args.next() orelse return null;
     for (state.identity_source_options) |source| {
@@ -633,7 +633,7 @@ pub fn main(init: std.process.Init) !void {
             switch (ev) {
                 .http_request => |req_ev| {
                     if (max_requests == 0 or state.global_requests_total.load(.acquire) < max_requests) {
-                        dispatch.dispatchPumpRequest(io, pump, &app, req_ev, static_dir, cors_origin, admin_token, require_client_cert);
+                        dispatch.dispatchPumpRequest(io, pump, &app, req_ev, static_dir, cors_origin, admin_token, require_client_cert, io_timeout_ms);
                     } else {
                         var observation = state.Observation.begin(io);
                         if (req_ev.stream_id > 0) {
