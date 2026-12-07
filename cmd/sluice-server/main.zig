@@ -118,13 +118,13 @@ pub fn main(init: std.process.Init) !void {
     var static_dir: ?[]const u8 = null;
     var cors_origin: ?[]const u8 = null;
     var origin_queue_prototype = false;
+    var disable_origin_queue = false;
     var routes_path: ?[]const u8 = null;
     var config_path: ?[]const u8 = null;
     var cli_upstream: ?[]const u8 = null;
     var acme_server: ?[]const u8 = null;
     var acme_domain: []const u8 = "localhost";
     var io_timeout_ms: u32 = 5_000;
-    var io_timeout_explicit = false;
     var max_body_bytes: u32 = 12_288;
     var admin_token: ?[]const u8 = null;
     var admin_token_path: ?[]const u8 = null;
@@ -200,6 +200,8 @@ pub fn main(init: std.process.Init) !void {
             mtls_provisioned_dir = dir_arg;
         } else if (std.mem.eql(u8, arg, "--origin-queue-prototype")) {
             origin_queue_prototype = true;
+        } else if (std.mem.eql(u8, arg, "--disable-origin-queue")) {
+            disable_origin_queue = true;
         } else if (std.mem.eql(u8, arg, "--routes-file")) {
             routes_path = try nextOperand(&args) orelse return error.MissingRouteTable;
         } else if (std.mem.eql(u8, arg, "--config")) {
@@ -215,7 +217,6 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--io-timeout-ms")) {
             if (try nextOperand(&args)) |t_str| {
                 io_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch 5_000;
-                io_timeout_explicit = true;
             }
         } else if (std.mem.eql(u8, arg, "--max-body-bytes")) {
             if (try nextOperand(&args)) |b_str| max_body_bytes = std.fmt.parseInt(u32, b_str, 10) catch 12_288;
@@ -358,13 +359,12 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const handoff = proxy_relay.QueuedProxyHandoff{ .io = io, .pump = &state.global_pump };
-    if (origin_queue_prototype or state.managed_routes != null or state.global_proxy_config.route_count > 0) {
+    const effective_io_timeout_ms: u32 = if (io_timeout_ms > 0) io_timeout_ms else proxy_relay.default_io_timeout_ms;
+    if (!disable_origin_queue and (origin_queue_prototype or state.managed_routes != null or state.global_proxy_config.route_count > 0)) {
         const scheduler = try init.gpa.create(state.origin_queue.Scheduler);
         scheduler.* = .{
-            .timeout_ns = if (io_timeout_explicit and io_timeout_ms > 0)
-                @as(i64, io_timeout_ms) * std.time.ns_per_ms
-            else
-                state.origin_queue.request_timeout_ns,
+            .timeout_ns = @as(i64, effective_io_timeout_ms) * std.time.ns_per_ms,
+            .connect_timeout_ns = @as(i64, @min(effective_io_timeout_ms, proxy_relay.default_connect_timeout_ms)) * std.time.ns_per_ms,
         };
         state.queued_origins = scheduler;
     }

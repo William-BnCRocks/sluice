@@ -382,16 +382,24 @@ pub const QueuedProxyHandoff = struct {
     pump: *state.ServerPump,
 
     pub fn live(self: QueuedProxyHandoff, ev: http_server.stream_pump.HttpRequestEvent) bool {
-        return self.pump.requestBytes(ev) != null;
+        if (self.pump.requestBytes(ev) == null) return false;
+        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
+        self.pump.touchConn(ev.conn_id, now_ns);
+        return true;
     }
 
     pub fn complete(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, result: state.origin_queue.Result) void {
         var observation: state.Observation = .{ .admission = job.admission, .method = job.method };
         defer observation.finish(self.io);
+        const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
         switch (result) {
             .canceled => {},
-            .failed => |status| proxyFailure(&observation, self.pump, job.ev, job.method, status, if (status == 504) "gateway timeout" else "bad gateway"),
+            .failed => |status| {
+                self.pump.touchConn(job.ev.conn_id, touch_ns);
+                proxyFailure(&observation, self.pump, job.ev, job.method, status, if (status == 504) "gateway timeout" else "bad gateway");
+            },
             .response => |response| {
+                self.pump.touchConn(job.ev.conn_id, touch_ns);
                 const slot = state.acquireStaticBufSlot() orelse {
                     proxyFailure(&observation, self.pump, job.ev, job.method, 503, "proxy buffers busy");
                     return;
