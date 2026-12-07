@@ -7,7 +7,8 @@
 //!   - `SSL_CTX_new` (use `tls.ctx.createServerCtx` / `createClientCtx`)
 //!   - `SSL_set_fd` (route TLS over memory BIO pairs)
 //!   - `SSL_VERIFY_NONE` (use `tls.ctx.ClientCtxConfig.insecure_skip_verify`)
-//!   - `SSL_CTX_set_verify` / `SSL_set_verify`
+//!   - `SSL_CTX_set_verify` / `SSL_set_verify` calls whose 2nd argument does not
+//!     explicitly pass `SSL_VERIFY_PEER`
 //!   - direct `<os_ns>.socket` (`posix`, `linux`, `system`, `ws2_32`, `windows`, `c`)
 //!     outside `packages/core-io/`
 //! - `--map`: prints a live file-to-test-target map with non-test (`code_lines`) and
@@ -23,6 +24,7 @@ const std = @import("std");
 
 const MatchKind = enum {
     ident,
+    verify_mode_missing_peer,
     os_socket,
 };
 
@@ -72,23 +74,13 @@ const rules = [_]Rule{
         },
     },
     .{
-        .name = "raw SSL_CTX_set_verify",
-        .kind = .ident,
+        .name = "SSL_CTX_set_verify / SSL_set_verify without explicit SSL_VERIFY_PEER mode",
+        .kind = .verify_mode_missing_peer,
         .ident = "SSL_CTX_set_verify",
         .allowlist = &.{
-            .{ .path = "packages/tls/ctx.zig", .max_count = 3 },
-            .{ .path = "packages/pki/x509.zig", .max_count = 4 },
-            .{ .path = "packages/http-server/tls_filter.zig", .max_count = 3 },
-            .{ .path = "packages/http-server/serve.zig", .max_count = 1 },
-            .{ .path = "cmd/sluice-server/acme_tls.zig", .max_count = 1 },
-        },
-    },
-    .{
-        .name = "raw SSL_set_verify",
-        .kind = .ident,
-        .ident = "SSL_set_verify",
-        .allowlist = &.{
+            .{ .path = "packages/tls/ctx.zig", .max_count = 1 },
             .{ .path = "packages/http-server/tls_filter.zig", .max_count = 1 },
+            .{ .path = "packages/pki/x509.zig", .max_count = 1 },
         },
     },
     .{
@@ -263,6 +255,58 @@ fn isOsSocketNamespace(name: []const u8) bool {
     return false;
 }
 
+fn isAllowedVerifyFlagIdent(name: []const u8) bool {
+    return std.mem.eql(u8, name, "c") or
+        std.mem.eql(u8, name, "SSL_VERIFY_PEER") or
+        std.mem.eql(u8, name, "SSL_VERIFY_FAIL_IF_NO_PEER_CERT") or
+        std.mem.eql(u8, name, "SSL_VERIFY_CLIENT_ONCE");
+}
+
+/// Peeks forward from a `SSL_CTX_set_verify` / `SSL_set_verify` identifier with a
+/// value-copied tokenizer and returns true only when immediately followed by `(ctx, mode, cb)`
+/// whose 2nd argument explicitly includes `SSL_VERIFY_PEER` using only safe flag tokens.
+fn isValidVerifyPeerCall(source: []const u8, after_callee: std.zig.Tokenizer) bool {
+    var peek = after_callee;
+    if (peek.next().tag != .l_paren) return false;
+    var depth: u32 = 0;
+    var arg_idx: u32 = 0;
+    var arg1_has_tokens = false;
+    var has_verify_peer = false;
+
+    while (true) {
+        const tok = peek.next();
+        if (tok.tag == .eof) return false;
+        if (tok.tag == .l_paren or tok.tag == .l_bracket or tok.tag == .l_brace) {
+            if (arg_idx == 1) return false;
+            depth += 1;
+            continue;
+        }
+        if (tok.tag == .r_paren or tok.tag == .r_bracket or tok.tag == .r_brace) {
+            if (depth == 0) break;
+            depth -= 1;
+            continue;
+        }
+        if (depth == 0 and tok.tag == .comma) {
+            arg_idx += 1;
+            if (arg_idx >= 2) break;
+            continue;
+        }
+        if (arg_idx == 1) {
+            arg1_has_tokens = true;
+            switch (tok.tag) {
+                .period, .pipe => {},
+                .identifier => {
+                    const id = source[tok.loc.start..tok.loc.end];
+                    if (!isAllowedVerifyFlagIdent(id)) return false;
+                    if (std.mem.eql(u8, id, "SSL_VERIFY_PEER")) has_verify_peer = true;
+                },
+                else => return false,
+            }
+        }
+    }
+    return arg1_has_tokens and has_verify_peer;
+}
+
 fn scanSource(
     source: [:0]const u8,
     rel_path: []const u8,
@@ -325,6 +369,9 @@ fn scanSource(
             for (rules, 0..) |rule, r_idx| {
                 const matched = switch (rule.kind) {
                     .ident => std.mem.eql(u8, lexeme, rule.ident),
+                    .verify_mode_missing_peer => (std.mem.eql(u8, lexeme, "SSL_CTX_set_verify") or
+                        std.mem.eql(u8, lexeme, "SSL_set_verify")) and
+                        !isValidVerifyPeerCall(source, tokenizer),
                     .os_socket => std.mem.eql(u8, lexeme, "socket") and
                         prev1_tag == .period and
                         prev2_tag == .identifier and
@@ -476,7 +523,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("audit_boundaries PASSED: 0 boundary violations\n", .{});
 }
 
-test "audit_boundaries ratchets raw TLS and OS socket tokens outside test blocks" {
+test "audit_boundaries ratchets raw TLS, non-peer verify modes, and OS socket tokens outside test blocks" {
     {
         var v: u32 = 0;
         scanSource(
@@ -484,8 +531,8 @@ test "audit_boundaries ratchets raw TLS and OS socket tokens outside test blocks
                 "    _ = c.SSL_CTX_new;\n" ++
                 "    _ = c.SSL_set_fd;\n" ++
                 "    _ = c.SSL_VERIFY_NONE;\n" ++
-                "    _ = c.SSL_CTX_set_verify;\n" ++
-                "    _ = c.SSL_set_verify;\n" ++
+                "    c.SSL_CTX_set_verify(ctx, 0, null);\n" ++
+                "    c.SSL_set_verify(ssl, mode_var, null);\n" ++
                 "    _ = std.posix.socket;\n" ++
                 "}\n",
             "packages/app/foo.zig",
@@ -495,12 +542,13 @@ test "audit_boundaries ratchets raw TLS and OS socket tokens outside test blocks
         try std.testing.expectEqual(@as(u32, 6), v);
     }
 
-    // Comments, strings, top-level test blocks, and unrelated `.socket` fields do not trigger.
+    // Explicit SSL_VERIFY_PEER calls, comments, strings, top-level test blocks, and unrelated `.socket` fields pass.
     {
         var v: u32 = 0;
         scanSource(
             "// SSL_CTX_new std.posix.socket\n" ++
                 "pub fn f(s: anytype) void {\n" ++
+                "    c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);\n" ++
                 "    _ = \"SSL_VERIFY_NONE\";\n" ++
                 "    _ = s.socket.handle;\n" ++
                 "}\n" ++
