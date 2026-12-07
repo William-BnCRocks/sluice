@@ -805,6 +805,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return error.ConnectionPoolFull;
         }
 
+        /// Refreshes a connection's idle activity timestamp (e.g., when queuing an async proxy response).
+        pub fn touchConn(self: *Self, conn_id: ConnId, now_ns: i64) void {
+            const idx = self.findSlotIndex(conn_id) orelse return;
+            const slot = &self.slots[idx];
+            if (now_ns > slot.last_activity_ns) slot.last_activity_ns = now_ns;
+        }
+
         pub fn closeConn(self: *Self, conn_id: ConnId) void {
             const idx = self.findSlotIndex(conn_id) orelse return;
             self.releaseSlot(&self.slots[idx], true, .app_closed);

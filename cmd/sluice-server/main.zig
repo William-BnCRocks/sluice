@@ -118,6 +118,7 @@ pub fn main(init: std.process.Init) !void {
     var static_dir: ?[]const u8 = null;
     var cors_origin: ?[]const u8 = null;
     var origin_queue_prototype = false;
+    var disable_origin_queue = false;
     var routes_path: ?[]const u8 = null;
     var config_path: ?[]const u8 = null;
     var cli_upstream: ?[]const u8 = null;
@@ -199,6 +200,8 @@ pub fn main(init: std.process.Init) !void {
             mtls_provisioned_dir = dir_arg;
         } else if (std.mem.eql(u8, arg, "--origin-queue-prototype")) {
             origin_queue_prototype = true;
+        } else if (std.mem.eql(u8, arg, "--disable-origin-queue")) {
+            disable_origin_queue = true;
         } else if (std.mem.eql(u8, arg, "--routes-file")) {
             routes_path = try nextOperand(&args) orelse return error.MissingRouteTable;
         } else if (std.mem.eql(u8, arg, "--config")) {
@@ -212,7 +215,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--acme-domain")) {
             if (try nextOperand(&args)) |d| acme_domain = d;
         } else if (std.mem.eql(u8, arg, "--io-timeout-ms")) {
-            if (try nextOperand(&args)) |t_str| io_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch 5_000;
+            if (try nextOperand(&args)) |t_str| {
+                io_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch 5_000;
+            }
         } else if (std.mem.eql(u8, arg, "--max-body-bytes")) {
             if (try nextOperand(&args)) |b_str| max_body_bytes = std.fmt.parseInt(u32, b_str, 10) catch 12_288;
         } else if (std.mem.eql(u8, arg, "--admin-token-file")) {
@@ -354,11 +359,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const handoff = proxy_relay.QueuedProxyHandoff{ .io = io, .pump = &state.global_pump };
-    if (origin_queue_prototype) {
-        if (builtin.os.tag != .linux) return error.OriginQueuePrototypeRequiresLinux;
-        if (state.managed_routes == null) return error.OriginQueuePrototypeRequiresManagedRoutes;
+    const effective_io_timeout_ms: u32 = if (io_timeout_ms > 0) io_timeout_ms else proxy_relay.default_io_timeout_ms;
+    if (!disable_origin_queue and (origin_queue_prototype or state.managed_routes != null or state.global_proxy_config.route_count > 0)) {
         const scheduler = try init.gpa.create(state.origin_queue.Scheduler);
-        scheduler.* = .{};
+        scheduler.* = .{
+            .timeout_ns = @as(i64, effective_io_timeout_ms) * std.time.ns_per_ms,
+            .connect_timeout_ns = @as(i64, @min(effective_io_timeout_ms, proxy_relay.default_connect_timeout_ms)) * std.time.ns_per_ms,
+        };
         state.queued_origins = scheduler;
     }
     defer if (state.queued_origins) |scheduler| {
@@ -652,7 +659,10 @@ pub fn main(init: std.process.Init) !void {
                 else => {},
             }
         }
-        if (state.queued_origins) |scheduler| scheduler.tick(@intCast(std.Io.Clock.awake.now(io).nanoseconds), state.managed_routes.?.tag, handoff);
+        if (state.queued_origins) |scheduler| {
+            const gen_tag: [34]u8 = if (state.managed_routes) |*ctrl| ctrl.tag else @splat(0);
+            scheduler.tick(@intCast(std.Io.Clock.awake.now(io).nanoseconds), gen_tag, handoff);
+        }
         _ = pump.tick(now_ns);
         const now_draining = state.global_draining.load(.acquire);
         const now_hit_max = (max_requests > 0 and state.global_requests_total.load(.acquire) >= max_requests);

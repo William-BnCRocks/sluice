@@ -89,8 +89,6 @@ const rules = [_]Rule{
         .ident = "socket",
         .allowlist = &.{
             .{ .path = "packages/core-io/", .max_count = std.math.maxInt(u32) },
-            // Burn-down ratchet: existing Linux socket helper in origin_queue.zig.
-            .{ .path = "cmd/sluice-server/origin_queue.zig", .max_count = 1 },
         },
     },
 };

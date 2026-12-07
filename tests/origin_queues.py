@@ -166,8 +166,10 @@ def run(binary, baseline, rounds, http2):
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
         args = [binary, "--port", str(port), "--routes-file", str(table), "--admin-token", "fixture",
-                "--cors-origin", "https://app.example"]
-        if not baseline:
+                "--cors-origin", "https://app.example", "--io-timeout-ms", "1500"]
+        if baseline:
+            args.append("--disable-origin-queue")
+        else:
             args.append("--origin-queue-prototype")
         server = subprocess.Popen(args, stderr=subprocess.PIPE)
 
