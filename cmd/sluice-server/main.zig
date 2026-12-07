@@ -124,6 +124,7 @@ pub fn main(init: std.process.Init) !void {
     var acme_server: ?[]const u8 = null;
     var acme_domain: []const u8 = "localhost";
     var io_timeout_ms: u32 = 5_000;
+    var io_timeout_explicit = false;
     var max_body_bytes: u32 = 12_288;
     var admin_token: ?[]const u8 = null;
     var admin_token_path: ?[]const u8 = null;
@@ -212,7 +213,10 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--acme-domain")) {
             if (try nextOperand(&args)) |d| acme_domain = d;
         } else if (std.mem.eql(u8, arg, "--io-timeout-ms")) {
-            if (try nextOperand(&args)) |t_str| io_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch 5_000;
+            if (try nextOperand(&args)) |t_str| {
+                io_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch 5_000;
+                io_timeout_explicit = true;
+            }
         } else if (std.mem.eql(u8, arg, "--max-body-bytes")) {
             if (try nextOperand(&args)) |b_str| max_body_bytes = std.fmt.parseInt(u32, b_str, 10) catch 12_288;
         } else if (std.mem.eql(u8, arg, "--admin-token-file")) {
@@ -354,11 +358,14 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const handoff = proxy_relay.QueuedProxyHandoff{ .io = io, .pump = &state.global_pump };
-    if (origin_queue_prototype) {
-        if (builtin.os.tag != .linux) return error.OriginQueuePrototypeRequiresLinux;
-        if (state.managed_routes == null) return error.OriginQueuePrototypeRequiresManagedRoutes;
+    if (origin_queue_prototype or state.managed_routes != null or state.global_proxy_config.route_count > 0) {
         const scheduler = try init.gpa.create(state.origin_queue.Scheduler);
-        scheduler.* = .{};
+        scheduler.* = .{
+            .timeout_ns = if (io_timeout_explicit and io_timeout_ms > 0)
+                @as(i64, io_timeout_ms) * std.time.ns_per_ms
+            else
+                state.origin_queue.request_timeout_ns,
+        };
         state.queued_origins = scheduler;
     }
     defer if (state.queued_origins) |scheduler| {
@@ -652,7 +659,10 @@ pub fn main(init: std.process.Init) !void {
                 else => {},
             }
         }
-        if (state.queued_origins) |scheduler| scheduler.tick(@intCast(std.Io.Clock.awake.now(io).nanoseconds), state.managed_routes.?.tag, handoff);
+        if (state.queued_origins) |scheduler| {
+            const gen_tag: [34]u8 = if (state.managed_routes) |*ctrl| ctrl.tag else @splat(0);
+            scheduler.tick(@intCast(std.Io.Clock.awake.now(io).nanoseconds), gen_tag, handoff);
+        }
         _ = pump.tick(now_ns);
         const now_draining = state.global_draining.load(.acquire);
         const now_hit_max = (max_requests > 0 and state.global_requests_total.load(.acquire) >= max_requests);

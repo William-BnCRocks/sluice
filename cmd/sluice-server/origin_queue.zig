@@ -1,14 +1,15 @@
-//! Opt-in, two-origin Linux experiment. The frontend owns admission and completion.
+//! Cross-platform non-blocking origin scheduler with isolated per-origin lanes,
+//! bounded connect/overall deadlines, and HTTP/1.1 upstream keep-alive reuse.
 const std = @import("std");
-const builtin = @import("builtin");
-const linux = std.os.linux;
+const core_io = @import("core_io");
 const http = @import("http_server");
 const wire = @import("http_wire");
 const Admission = @import("request_metrics.zig").Admission;
 
-pub const request_timeout_ns = 1500 * std.time.ns_per_ms;
-const connect_timeout_ns = 500 * std.time.ns_per_ms;
-const idle_timeout_ns = 5 * std.time.ns_per_s;
+pub const request_timeout_ns: i64 = 1500 * std.time.ns_per_ms;
+pub const connect_timeout_ns: i64 = 500 * std.time.ns_per_ms;
+const idle_timeout_ns: i64 = 5 * std.time.ns_per_s;
+pub const lanes_max: usize = 8;
 const queue_depth = 4;
 const Event = http.stream_pump.HttpRequestEvent;
 const Endpoint = std.Io.net.Ip4Address;
@@ -177,7 +178,7 @@ const Lane = struct {
     assigned: bool = false,
     endpoint: Endpoint = undefined,
     generation: [34]u8 = undefined,
-    fd: ?i32 = null,
+    fd: ?core_io.poller.SocketHandle = null,
     phase: enum { connecting, writing, reading } = .connecting,
     phase_since: i64 = 0,
     last_use: i64 = 0,
@@ -195,15 +196,8 @@ const Lane = struct {
     }
 
     fn close(self: *Lane) void {
-        if (comptime builtin.os.tag == .linux) {
-            if (self.fd) |fd| _ = linux.close(fd);
-        }
+        if (self.fd) |sock| core_io.nb_connect.closeNonBlockingSocket(sock);
         self.fd = null;
-    }
-
-    fn readable(fd: i32, interest: i16) !bool {
-        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = interest, .revents = 0 }};
-        return try std.posix.poll(&fds, 0) != 0;
     }
 
     fn start(self: *Lane, index: usize, now: i64) !void {
@@ -213,40 +207,42 @@ const Lane = struct {
         self.frame = .{};
         self.phase_since = now;
         // An idle socket with pending bytes or EOF is never lent to a request.
-        if (self.fd) |fd| if (try readable(fd, std.posix.POLL.IN)) self.close();
+        if (self.fd) |sock| if (core_io.nb_connect.isSocketReadableOrClosed(sock)) self.close();
         self.reused = self.fd != null;
         if (self.reused) {
             self.phase = .writing;
             return;
         }
-        const sock = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
-        if (linux.errno(sock) != .SUCCESS) return error.OpenFailed;
-        self.fd = @intCast(sock);
-        const address: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, self.endpoint.port), .addr = @bitCast(self.endpoint.bytes) };
-        switch (linux.errno(linux.connect(self.fd.?, &address, @sizeOf(linux.sockaddr.in)))) {
-            .SUCCESS => self.phase = .writing,
-            .INPROGRESS, .INTR => self.phase = .connecting,
-            else => return error.ConnectFailed,
+        const ip = std.Io.net.IpAddress{ .ip4 = self.endpoint };
+        switch (core_io.nb_connect.startConnectNonBlocking(ip)) {
+            .connected => |sock| {
+                self.fd = sock;
+                self.phase = .writing;
+            },
+            .in_progress => |sock| {
+                self.fd = sock;
+                self.phase = .connecting;
+            },
+            .err => return error.ConnectFailed,
         }
     }
 
     fn advance(self: *Lane, job: *const Job, now: i64) !bool {
-        const fd = self.fd.?;
+        const sock = self.fd.?;
         if (self.phase == .connecting) {
             if (now - self.phase_since >= connect_timeout_ns) return error.Deadline;
-            if (!try readable(fd, std.posix.POLL.OUT)) return false;
-            var value: c_int = 0;
-            var len: linux.socklen_t = @sizeOf(c_int);
-            if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&value), &len)) != .SUCCESS or value != 0) return error.ConnectFailed;
-            self.phase = .writing;
+            switch (core_io.nb_connect.pollConnectNonBlocking(sock)) {
+                .connected => self.phase = .writing,
+                .in_progress => return false,
+                .err => return error.ConnectFailed,
+            }
         }
         if (self.phase == .writing) {
             const remaining = job.forwarded[self.written..job.forwarded_len];
-            const sent = linux.sendto(fd, remaining.ptr, remaining.len, linux.MSG.NOSIGNAL, null, 0);
-            switch (linux.errno(sent)) {
-                .SUCCESS => self.written += sent,
-                .AGAIN, .INTR => return false,
-                else => return error.WriteFailed,
+            switch (core_io.poller.sendNonBlocking(sock, remaining)) {
+                .bytes => |n| self.written += n,
+                .would_block => return false,
+                .err => return error.WriteFailed,
             }
             if (self.written != job.forwarded_len) return false;
             self.phase = .reading;
@@ -254,12 +250,12 @@ const Lane = struct {
         const dst = self.response[self.received..];
         var extra: [1]u8 = undefined;
         const target = if (dst.len == 0) extra[0..] else dst;
-        const n = linux.read(fd, target.ptr, target.len);
-        switch (linux.errno(n)) {
-            .SUCCESS => {},
-            .AGAIN, .INTR => return false,
-            else => return error.ReadFailed,
-        }
+        const n: usize = switch (core_io.poller.recvNonBlocking(sock, target)) {
+            .bytes => |got| got,
+            .eof => 0,
+            .would_block => return false,
+            .err => return error.ReadFailed,
+        };
         if (n > dst.len) return error.ResponseTooLarge;
         if (n == 0 and self.received == 0) return error.UpstreamClosed;
         self.received += n;
@@ -304,8 +300,9 @@ fn staleConnection(err: anyerror) bool {
 }
 
 pub const Scheduler = struct {
-    lanes: [2]Lane = .{ .{}, .{} },
+    lanes: [lanes_max]Lane = @splat(.{}),
     sequence: u64 = 0,
+    timeout_ns: i64 = request_timeout_ns,
 
     pub fn deinit(self: *Scheduler, handoff: anytype) void {
         for (&self.lanes) |*lane| {
@@ -335,7 +332,7 @@ pub const Scheduler = struct {
     pub fn submit(self: *Scheduler, route: *const http.proxy.ProxyRoute, generation: [34]u8, ev: Event, method: wire.Method, raw: []const u8, allow_origin: ?[]const u8, vary_origin: bool, admission: Admission) !void {
         if (raw.len > 20480) return error.RequestTooLarge;
         const host = route.upstream_host.slice();
-        const endpoint = try Endpoint.parse(if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host, route.upstream_port);
+        const endpoint = Endpoint.parse(if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host, route.upstream_port) catch return error.InvalidUpstream;
         var idle: ?*Lane = null;
         const lane = for (&self.lanes) |*l| {
             if (l.assigned and l.endpoint.port == endpoint.port and
@@ -365,7 +362,7 @@ pub const Scheduler = struct {
             const head = try wire.parseHttp1Head(raw[0..@min(raw.len, wire.header_bytes_max)]);
             job.retry_safe = (method == .GET or method == .HEAD) and
                 !head.chunked and (head.content_length orelse 0) == 0 and head.body_offset == raw.len;
-            job.deadline = ev.now_ns + request_timeout_ns;
+            job.deadline = ev.now_ns + self.timeout_ns;
             self.sequence += 1;
             job.sequence = self.sequence;
             var ip: [16]u8 = undefined;
@@ -387,7 +384,7 @@ pub const Scheduler = struct {
     }
 
     pub fn tick(self: *Scheduler, now: i64, generation: [34]u8, handoff: anytype) void {
-        if (comptime builtin.os.tag == .linux) self.tickWith(now, generation, SocketDriver{}, handoff);
+        self.tickWith(now, generation, SocketDriver{}, handoff);
     }
 
     fn tickWith(self: *Scheduler, now: i64, generation: [34]u8, driver: anytype, handoff: anytype) void {
@@ -624,4 +621,140 @@ test "http1Response strips hop-by-hop and multi-line Connection-nominated header
     var head_buf: [head_lit.len]u8 = head_lit.*;
     const head_out = try http1Response(&head_buf, .HEAD, null, false, &out);
     try std.testing.expect(std.mem.indexOf(u8, head_out, "Content-Length:") == null);
+}
+
+test "Scheduler isolates hung upstream (504) from fast upstream (200) and reuses keep-alive socket over live loopback" {
+    const io = std.testing.io;
+    var hung_listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer hung_listener.close(io);
+    var fast_listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer fast_listener.close(io);
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var fast_accepts = std.atomic.Value(u32).init(0);
+    const FastArgs = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        stop: *std.atomic.Value(bool),
+        accepts: *std.atomic.Value(u32),
+    };
+    const fast_thread = try std.Thread.spawn(.{}, struct {
+        fn run(args: FastArgs) void {
+            var srv = args.listener.accept(args.io) catch return;
+            defer srv.close(args.io);
+            _ = args.accepts.fetchAdd(1, .acq_rel);
+            srv.setTimeouts(2_000, 2_000);
+            var buf: [2048]u8 = undefined;
+            var served: u32 = 0;
+            while (!args.stop.load(.acquire) and served < 2) {
+                const n = srv.read(args.io, &buf) catch break;
+                if (n == 0) break;
+                srv.writeAll(args.io, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfast") catch break;
+                served += 1;
+            }
+        }
+    }.run, .{FastArgs{ .io = io, .listener = &fast_listener, .stop = &stop_flag, .accepts = &fast_accepts }});
+    defer {
+        stop_flag.store(true, .release);
+        fast_thread.join();
+    }
+
+    const Handoff = struct {
+        status: [4]u16 = @splat(0),
+        done: [4]bool = @splat(false),
+        fn live(_: *@This(), _: Event) bool {
+            return true;
+        }
+        fn complete(self: *@This(), job: *const Job, result: Result) void {
+            const id = job.ev.conn_id;
+            self.status[id] = switch (result) {
+                .canceled => 499,
+                .failed => |st| st,
+                .response => |resp| resp.status,
+            };
+            self.done[id] = true;
+        }
+    };
+
+    const sched = try std.testing.allocator.create(Scheduler);
+    defer std.testing.allocator.destroy(sched);
+    sched.* = .{ .timeout_ns = 120 * std.time.ns_per_ms };
+    var handoff: Handoff = .{};
+    defer sched.deinit(&handoff);
+
+    var hung_route = http.proxy.ProxyRoute{ .upstream_port = hung_listener.bound_addr.port };
+    try hung_route.upstream_host.set("127.0.0.1");
+    try hung_route.path_prefix.set("/hung");
+
+    var fast_route = http.proxy.ProxyRoute{ .upstream_port = fast_listener.bound_addr.port };
+    try fast_route.upstream_host.set("127.0.0.1");
+    try fast_route.path_prefix.set("/fast");
+
+    const gen: [34]u8 = @splat(0);
+    const adm: Admission = .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 };
+    const start_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+
+    const hung_req = "GET /hung HTTP/1.1\r\nHost: test\r\n\r\n";
+    const fast_req = "GET /fast HTTP/1.1\r\nHost: test\r\n\r\n";
+
+    // Submit hung request first, then fast request.
+    try sched.submit(&hung_route, gen, .{ .conn_id = 1, .slot_idx = 0, .raw_len = hung_req.len, .now_ns = start_ns }, .GET, hung_req, null, false, adm);
+    try sched.submit(&fast_route, gen, .{ .conn_id = 2, .slot_idx = 1, .raw_len = fast_req.len, .now_ns = start_ns }, .GET, fast_req, null, false, adm);
+
+    // Accept the hung connection on the server side without writing any response.
+    var hung_accepted: ?core_io.os_driver.TcpStream = null;
+    defer if (hung_accepted) |*s| s.close(io);
+
+    // Tick until fast request #1 finishes (must finish while hung request is still pending).
+    for (0..200) |_| {
+        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+        sched.tick(now_ns, gen, &handoff);
+        if (hung_accepted == null) {
+            if (hung_listener.acceptIfReady() catch null) |s| hung_accepted = s;
+        }
+        if (handoff.done[2]) break;
+        io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(handoff.done[2]);
+    try std.testing.expectEqual(@as(u16, 200), handoff.status[2]);
+    try std.testing.expect(!handoff.done[1]);
+
+    // Submit a second fast request and verify it reuses the pooled keep-alive socket (accepts == 1).
+    const now2: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+    try sched.submit(&fast_route, gen, .{ .conn_id = 3, .slot_idx = 2, .raw_len = fast_req.len, .now_ns = now2 }, .GET, fast_req, null, false, adm);
+    for (0..200) |_| {
+        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+        sched.tick(now_ns, gen, &handoff);
+        if (handoff.done[3]) break;
+        io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(handoff.done[3]);
+    try std.testing.expectEqual(@as(u16, 200), handoff.status[3]);
+    try std.testing.expectEqual(@as(u32, 1), fast_accepts.load(.acquire));
+
+    // Wait for hung request to expire at its bounded deadline -> 504 + clean release.
+    for (0..200) |_| {
+        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+        sched.tick(now_ns, gen, &handoff);
+        if (handoff.done[1]) break;
+        io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(handoff.done[1]);
+    try std.testing.expectEqual(@as(u16, 504), handoff.status[1]);
+    try std.testing.expect(!sched.busy());
+}
+
+test "Scheduler rejects unparsable upstream host with InvalidUpstream" {
+    const sched = try std.testing.allocator.create(Scheduler);
+    defer std.testing.allocator.destroy(sched);
+    sched.* = .{};
+    var bad_route = http.proxy.ProxyRoute{ .upstream_port = 8080 };
+    try bad_route.upstream_host.set("not-an-ip.invalid");
+    const gen: [34]u8 = @splat(0);
+    const adm: Admission = .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 };
+    const raw = "GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+    try std.testing.expectError(
+        error.InvalidUpstream,
+        sched.submit(&bad_route, gen, .{ .conn_id = 1, .slot_idx = 0, .raw_len = raw.len, .now_ns = 0 }, .GET, raw, null, false, adm),
+    );
 }
