@@ -14,6 +14,23 @@ const assert = std.debug.assert;
 
 pub const headers_max: u32 = 64;
 pub const header_bytes_max: u32 = 16 * 1024;
+pub const method_token_bytes_max: usize = 64;
+
+/// Validates an RFC 9110 Section 5.6.2 HTTP token (`tchar+`) for method names.
+pub fn isValidMethodToken(raw: []const u8) bool {
+    if (raw.len == 0 or raw.len > method_token_bytes_max) return false;
+    for (raw) |c| {
+        const is_tchar = (c >= 'A' and c <= 'Z') or
+            (c >= 'a' and c <= 'z') or
+            (c >= '0' and c <= '9') or
+            switch (c) {
+                '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+                else => false,
+            };
+        if (!is_tchar) return false;
+    }
+    return true;
+}
 
 pub const Method = enum(u8) {
     GET,
@@ -23,11 +40,12 @@ pub const Method = enum(u8) {
     DELETE,
     OPTIONS,
     PATCH,
+    OTHER,
 
     pub fn isIdempotent(self: Method) bool {
         return switch (self) {
             .GET, .HEAD, .OPTIONS => true,
-            .POST, .PUT, .DELETE, .PATCH => false,
+            .POST, .PUT, .DELETE, .PATCH, .OTHER => false,
         };
     }
 
@@ -40,6 +58,7 @@ pub const Method = enum(u8) {
             .DELETE => "DELETE",
             .OPTIONS => "OPTIONS",
             .PATCH => "PATCH",
+            .OTHER => "OTHER",
         };
     }
 
@@ -81,6 +100,7 @@ pub const HeaderSpan = struct {
 /// even if the caller subsequently grows or reallocates the underlying request buffer.
 pub const ParsedRequestSpans = struct {
     method: Method,
+    method_span: ByteSpan = .{ .off = 0, .len = 0 },
     path_span: ByteSpan,
     authority_span: ?ByteSpan = null,
     headers: [headers_max]HeaderSpan = undefined,
@@ -89,6 +109,11 @@ pub const ParsedRequestSpans = struct {
     chunked: bool = false,
     early_data: bool = false,
     body_offset: u32 = 0,
+
+    pub fn methodToken(self: *const ParsedRequestSpans, raw: []const u8) []const u8 {
+        if (self.method_span.len > 0) return self.method_span.slice(raw);
+        return self.method.asText();
+    }
 
     pub fn path(self: *const ParsedRequestSpans, raw: []const u8) []const u8 {
         return self.path_span.slice(raw);
@@ -112,6 +137,7 @@ pub const ParsedRequestSpans = struct {
         assert(self.header_count <= headers_max);
         var out = ParsedRequest{
             .method = self.method,
+            .method_token = if (self.method_span.len > 0) self.method_span.slice(raw) else self.method.asText(),
             .path = self.path_span.slice(raw),
             .authority = if (self.authority_span) |a| a.slice(raw) else null,
             .header_count = self.header_count,
@@ -150,6 +176,7 @@ pub const AbsoluteRequestTarget = struct {
 
 pub const ParsedRequest = struct {
     method: Method,
+    method_token: []const u8 = "",
     path: []const u8,
     /// Single validated HTTP authority from `Host` or an absolute-form request-target.
     authority: ?[]const u8 = null,
@@ -159,6 +186,11 @@ pub const ParsedRequest = struct {
     chunked: bool = false,
     early_data: bool = false,
     body_offset: u32 = 0,
+
+    /// Returns the exact wire method token (for both standard and extension methods).
+    pub fn methodToken(self: *const ParsedRequest) []const u8 {
+        return if (self.method_token.len > 0) self.method_token else self.method.asText();
+    }
 
     pub fn getHeader(self: *const ParsedRequest, target_name: []const u8) ?[]const u8 {
         assert(self.header_count <= headers_max);
@@ -486,20 +518,22 @@ pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse
     const status_line = lines.next() orelse return error.InvalidStatusLine;
     if (!isCleanValue(status_line)) return error.InvalidStatusLine;
 
-    const is_http10 = std.mem.startsWith(u8, status_line, "HTTP/1.0 ");
-    if (!std.mem.startsWith(u8, status_line, "HTTP/1.1 ") and !is_http10) {
+    var parts = std.mem.splitScalar(u8, status_line, ' ');
+    const version = parts.next() orelse return error.InvalidStatusLine;
+    const status_str = parts.next() orelse return error.InvalidStatusLine;
+    if (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) {
         return error.InvalidStatusLine;
     }
-    const after_ver = status_line[9..];
-    if (after_ver.len < 3) return error.InvalidStatusLine;
-    const status_str = after_ver[0..3];
-    if (after_ver.len > 3 and after_ver[3] != ' ') return error.InvalidStatusLine;
-    const status_code = std.fmt.parseInt(u16, status_str, 10) catch return error.InvalidStatusCode;
-    if (status_code < 100 or status_code > 599) return error.InvalidStatusCode;
+    if (status_str.len != 3) return error.InvalidStatusCode;
+    for (status_str) |ch| {
+        if (ch < '0' or ch > '9') return error.InvalidStatusCode;
+    }
+    const status = std.fmt.parseInt(u16, status_str, 10) catch return error.InvalidStatusCode;
+    if (status < 100 or status > 599) return error.InvalidStatusCode;
 
     var resp = ParsedResponse{
-        .status = status_code,
-        .http_minor = if (is_http10) 0 else 1,
+        .status = status,
+        .http_minor = if (version[7] == '0') 0 else 1,
         .body_offset = @intCast(head_end + 4),
     };
 
@@ -555,6 +589,7 @@ pub fn parseHttp1HeadSpans(raw: []const u8) ParseError!ParsedRequestSpans {
     const parsed = try parseHttp1Head(raw);
     var spans = ParsedRequestSpans{
         .method = parsed.method,
+        .method_span = sliceToSpan(raw.ptr, parsed.method_token),
         .path_span = sliceToSpan(raw.ptr, parsed.path),
         .authority_span = if (parsed.authority) |a| sliceToSpan(raw.ptr, a) else null,
         .header_count = parsed.header_count,
@@ -600,10 +635,12 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
         if (pc <= 0x20 or pc >= 0x7F) return error.InvalidRequestLine;
     }
 
-    const method = Method.parse(method_str) orelse return error.UnsupportedMethod;
+    if (!isValidMethodToken(method_str)) return error.InvalidRequestLine;
+    const method = Method.parse(method_str) orelse .OTHER;
 
     var req = ParsedRequest{
         .method = method,
+        .method_token = method_str,
         .path = path,
         .body_offset = @intCast(head_end + 4),
     };
@@ -892,4 +929,27 @@ test "parseHttp1Head and parseHttp1ResponseHead allow body bytes past header_byt
     var huge_head: [header_bytes_max + 16]u8 = @splat('X');
     try std.testing.expectError(error.HeadersTooLarge, parseHttp1Head(&huge_head));
     try std.testing.expectError(error.HeadersTooLarge, parseHttp1ResponseHead(&huge_head));
+}
+
+test "parseHttp1Head accepts RFC 9110 extension method tokens and rejects invalid tokens" {
+    const lock_req = "LOCK /v1/state/app HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    const parsed = try parseHttp1Head(lock_req);
+    try std.testing.expectEqual(Method.OTHER, parsed.method);
+    try std.testing.expectEqualStrings("LOCK", parsed.methodToken());
+    try std.testing.expect(!parsed.method.isIdempotent());
+
+    const spans = try parseHttp1HeadSpans(lock_req);
+    try std.testing.expectEqual(Method.OTHER, spans.method);
+    try std.testing.expectEqualStrings("LOCK", spans.methodToken(lock_req));
+    const mat = spans.materialize(lock_req);
+    try std.testing.expectEqualStrings("LOCK", mat.methodToken());
+
+    const unlock_req = "UNLOCK /v1/state/app HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    const parsed_unlock = try parseHttp1Head(unlock_req);
+    try std.testing.expectEqual(Method.OTHER, parsed_unlock.method);
+    try std.testing.expectEqualStrings("UNLOCK", parsed_unlock.methodToken());
+
+    try std.testing.expectError(error.InvalidRequestLine, parseHttp1Head("BAD/METHOD / HTTP/1.1\r\nHost: x\r\n\r\n"));
+    try std.testing.expectError(error.InvalidRequestLine, parseHttp1Head("BAD:METHOD / HTTP/1.1\r\nHost: x\r\n\r\n"));
+    try std.testing.expectError(error.InvalidRequestLine, parseHttp1Head(" / HTTP/1.1\r\nHost: x\r\n\r\n"));
 }

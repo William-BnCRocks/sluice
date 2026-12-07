@@ -197,10 +197,38 @@ pub const PreRouteFn = *const fn (ctx: *const RequestContext) ?Response;
 
 pub const RouteDef = struct {
     method: http_wire.Method,
+    /// Optional exact wire method token (e.g. `"LOCK"`, `"UNLOCK"`). When set,
+    /// routing matches `ctx.parsed.methodToken()` against this token.
+    method_token: ?[]const u8 = null,
     path: []const u8,
     handler: HandlerFn,
     require_client_cert_prefix: ?[]const u8 = null,
+
+    pub fn effectiveMethodToken(comptime self: RouteDef) []const u8 {
+        return self.method_token orelse self.method.asText();
+    }
 };
+
+fn allowHeaderForPath(comptime routes: []const RouteDef, comptime target_path: []const u8) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        for (routes, 0..) |r, idx| {
+            if (!std.mem.eql(u8, r.path, target_path)) continue;
+            const tok = r.effectiveMethodToken();
+            var dup = false;
+            for (routes[0..idx]) |prev| {
+                if (std.mem.eql(u8, prev.path, target_path) and std.mem.eql(u8, prev.effectiveMethodToken(), tok)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (out.len > 0) out = out ++ ", ";
+            out = out ++ tok;
+        }
+        return out;
+    }
+}
 
 pub const ServerConfig = struct {
     limits: core_io.Limits = .{},
@@ -265,6 +293,11 @@ pub fn Server(comptime config: ServerConfig) type {
     comptime {
         config.limits.validate();
         assert(config.routes.len > 0);
+        for (config.routes) |r| {
+            if (r.method_token) |tok| {
+                assert(http_wire.isValidMethodToken(tok));
+            }
+        }
     }
 
     return struct {
@@ -377,35 +410,55 @@ pub fn Server(comptime config: ServerConfig) type {
                 }
             }
 
+            var matched_allow: ?[]const u8 = null;
             inline for (config.routes) |route| {
-                if (parsed.method == route.method and matchRoute(
+                if (matchRoute(
                     route.path,
                     parsed.path,
                     &ctx.params,
                     &ctx.param_count,
                     &ctx.wildcard_rest,
                 )) {
-                    if (route.require_client_cert_prefix) |prefix| {
-                        const cert = peer_cert orelse {
-                            return .{ .status = 401, .body = .{ .slice = "client cert required" } };
-                        };
-                        if (!std.mem.startsWith(u8, cert.san_uri, prefix)) {
-                            return .{ .status = 403, .body = .{ .slice = "forbidden identity" } };
-                        }
-                    }
+                    const method_matches = if (route.method_token) |tok|
+                        std.mem.eql(u8, parsed.methodToken(), tok)
+                    else
+                        parsed.method == route.method;
 
-                    const res = route.handler(&ctx);
-                    if (trace) |t| {
-                        _ = self.spans.push(.{
-                            .trace_id = t.trace_id,
-                            .span_id = t.span_id,
-                            .start_ns = now_ns,
-                            .duration_ns = 0,
-                            .status_code = res.status,
-                        });
+                    if (method_matches) {
+                        if (route.require_client_cert_prefix) |prefix| {
+                            const cert = peer_cert orelse {
+                                return .{ .status = 401, .body = .{ .slice = "client cert required" } };
+                            };
+                            if (!std.mem.startsWith(u8, cert.san_uri, prefix)) {
+                                return .{ .status = 403, .body = .{ .slice = "forbidden identity" } };
+                            }
+                        }
+
+                        const res = route.handler(&ctx);
+                        if (trace) |t| {
+                            _ = self.spans.push(.{
+                                .trace_id = t.trace_id,
+                                .span_id = t.span_id,
+                                .start_ns = now_ns,
+                                .duration_ns = 0,
+                                .status_code = res.status,
+                            });
+                        }
+                        return res;
                     }
-                    return res;
+                    if (matched_allow == null) {
+                        matched_allow = comptime allowHeaderForPath(config.routes, route.path);
+                    }
                 }
+            }
+
+            if (matched_allow) |allow_val| {
+                var resp = Response{
+                    .status = 405,
+                    .body = .{ .slice = "method not allowed" },
+                };
+                _ = resp.addHeader("Allow", allow_val);
+                return resp;
             }
 
             return .{ .status = 404, .body = .{ .slice = "not found" } };
@@ -600,4 +653,43 @@ test {
     _ = route_preview;
     _ = conn_pipeline;
     _ = tls_filter;
+}
+
+fn stateMethodEchoHandler(ctx: *const RequestContext) Response {
+    return .{ .status = 200, .body = .{ .slice = ctx.parsed.methodToken() } };
+}
+
+test "comptime Server dispatches extension methods (LOCK/UNLOCK) and returns 405 with Allow" {
+    const ExtServer = Server(.{
+        .routes = &.{
+            .{ .method = .GET, .path = "/v1/apps", .handler = okHandler },
+            .{ .method = .POST, .path = "/v1/apps", .handler = okHandler },
+            .{ .method = .GET, .path = "/v1/state/:id", .handler = stateMethodEchoHandler },
+            .{ .method = .OTHER, .method_token = "LOCK", .path = "/v1/state/:id", .handler = stateMethodEchoHandler },
+            .{ .method = .OTHER, .method_token = "UNLOCK", .path = "/v1/state/:id", .handler = stateMethodEchoHandler },
+        },
+    });
+    var srv: ExtServer = .{};
+
+    // Extension methods reach registered handlers with exact wire token.
+    const lock_res = srv.dispatchRaw("LOCK /v1/state/prod HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 100);
+    try std.testing.expectEqual(@as(u16, 200), lock_res.status);
+    try std.testing.expectEqualStrings("LOCK", lock_res.body.slice);
+
+    const unlock_res = srv.dispatchRaw("UNLOCK /v1/state/prod HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 101);
+    try std.testing.expectEqual(@as(u16, 200), unlock_res.status);
+    try std.testing.expectEqualStrings("UNLOCK", unlock_res.body.slice);
+
+    // Extension method against a route that only allows GET/POST returns 405 with Allow.
+    const disallowed_res = srv.dispatchRaw("LOCK /v1/apps HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 102);
+    try std.testing.expectEqual(@as(u16, 405), disallowed_res.status);
+    var allow_found: ?[]const u8 = null;
+    for (disallowed_res.headerSlice()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "Allow")) allow_found = h.value;
+    }
+    try std.testing.expectEqualStrings("GET, POST", allow_found.?);
+
+    // Unknown path still returns 404.
+    const missing_res = srv.dispatchRaw("LOCK /v1/missing HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 103);
+    try std.testing.expectEqual(@as(u16, 404), missing_res.status);
 }
