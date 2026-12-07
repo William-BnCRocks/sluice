@@ -7,9 +7,34 @@ const http_server = @import("http_server");
 const state = @import("server_state.zig");
 const endpoints = @import("endpoints.zig");
 
+pub const default_connect_timeout_ms: u32 = 1_000;
+pub const default_io_timeout_ms: u32 = 5_000;
+
 pub const ProxyResult = struct { wire: []const u8, status: u16, valid_upstream: bool };
 
-pub fn relayProxyResult(observation: *state.Observation, pump: *state.ServerPump, ev: http_server.stream_pump.HttpRequestEvent, method: http_wire.Method, slot: *state.StaticBufSlot, res: ProxyResult, allow_origin: ?[]const u8) void {
+fn badGateway(message: []const u8) ProxyResult {
+    return .{ .wire = message, .status = 502, .valid_upstream = false };
+}
+
+fn gatewayTimeout() ProxyResult {
+    return .{
+        .wire = "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 15\r\nConnection: close\r\n\r\ngateway timeout",
+        .status = 504,
+        .valid_upstream = false,
+    };
+}
+
+pub fn relayProxyResult(
+    observation: *state.Observation,
+    pump: *state.ServerPump,
+    ev: http_server.stream_pump.HttpRequestEvent,
+    method: http_wire.Method,
+    slot: *state.StaticBufSlot,
+    raw_buf: []u8,
+    res: ProxyResult,
+    allow_origin: ?[]const u8,
+    vary_origin: bool,
+) void {
     if (!res.valid_upstream) {
         state.StaticBufSlot.releaseFn(slot);
         if (ev.stream_id > 0) {
@@ -22,6 +47,17 @@ pub fn relayProxyResult(observation: *state.Observation, pump: *state.ServerPump
         }
         return;
     }
+
+    const wire_ptr = @intFromPtr(res.wire.ptr);
+    const buf_base = @intFromPtr(raw_buf.ptr);
+    const wire_in_buf = (wire_ptr >= buf_base and wire_ptr < buf_base + raw_buf.len);
+    const wire_off: usize = if (wire_in_buf) (wire_ptr - buf_base) else 0;
+    if (!wire_in_buf or wire_off + res.wire.len > raw_buf.len) {
+        state.StaticBufSlot.releaseFn(slot);
+        proxyFailure(observation, pump, ev, method, 502, "bad upstream response framing");
+        return;
+    }
+
     if (ev.stream_id > 0) {
         const sep = std.mem.indexOf(u8, res.wire, "\r\n\r\n") orelse {
             state.StaticBufSlot.releaseFn(slot);
@@ -31,11 +67,7 @@ pub fn relayProxyResult(observation: *state.Observation, pump: *state.ServerPump
         const up_head = res.wire[0..sep];
         const body_start: usize = sep + 4;
         const raw_body_len: usize = res.wire.len - body_start;
-        const wire_ptr = @intFromPtr(res.wire.ptr);
-        const slot_base = @intFromPtr(&slot.data[0]);
-        const wire_in_slot = (wire_ptr >= slot_base and wire_ptr < slot_base + slot.data.len);
-        const wire_slot_off: usize = if (wire_in_slot) (wire_ptr - slot_base) else 0;
-        const slot_body_start: usize = wire_slot_off + body_start;
+        const buf_body_start: usize = wire_off + body_start;
 
         var resp = http_server.Response{
             .status = res.status,
@@ -44,6 +76,8 @@ pub fn relayProxyResult(observation: *state.Observation, pump: *state.ServerPump
 
         var is_chunked = false;
         var bad_framing = false;
+        var has_acao = false;
+        var has_vary_origin = false;
 
         const first_crlf_opt = std.mem.indexOf(u8, up_head, "\r\n");
         const hdr_section = if (first_crlf_opt) |idx| up_head[idx + 2 ..] else "";
@@ -67,6 +101,11 @@ pub fn relayProxyResult(observation: *state.Observation, pump: *state.ServerPump
                     bad_framing = true;
                     break;
                 }
+                if (std.ascii.eqlIgnoreCase(hname, "Access-Control-Allow-Origin")) {
+                    has_acao = true;
+                } else if (std.ascii.eqlIgnoreCase(hname, "Vary") and state.origin_queue.varyIncludesOriginOrStar(hval)) {
+                    has_vary_origin = true;
+                }
             }
         }
 
@@ -75,8 +114,8 @@ pub fn relayProxyResult(observation: *state.Observation, pump: *state.ServerPump
         if (is_bodyless) {
             decoded_slice = "";
         } else if (!bad_framing and is_chunked) {
-            if (wire_in_slot and raw_body_len > 0 and slot_body_start + raw_body_len <= slot.data.len) {
-                decoded_slice = state.origin_queue.decodeChunkedBodyInPlace(slot.data[slot_body_start .. slot_body_start + raw_body_len]) catch blk: {
+            if (raw_body_len > 0 and buf_body_start + raw_body_len <= raw_buf.len) {
+                decoded_slice = state.origin_queue.decodeChunkedBodyInPlace(raw_buf[buf_body_start .. buf_body_start + raw_body_len]) catch blk: {
                     bad_framing = true;
                     break :blk "";
                 };
@@ -92,14 +131,23 @@ pub fn relayProxyResult(observation: *state.Observation, pump: *state.ServerPump
         }
         resp.body = .{ .slice = decoded_slice };
         if (allow_origin) |ao| {
-            if (endpoints.findHeaderValue(up_head, "Access-Control-Allow-Origin") == null) {
+            if (!has_acao) {
                 _ = resp.addHeader("Access-Control-Allow-Origin", ao);
             }
         }
+        if (vary_origin and !has_vary_origin) {
+            _ = resp.addHeader("Vary", "Origin");
+        }
 
         const h2_inline_limit: usize = http_server.stream_pump.h2_resp_buf_bytes;
-        if (wire_in_slot and decoded_slice.len > h2_inline_limit) {
-            slot.start = slot_body_start;
+        if (decoded_slice.len > h2_inline_limit) {
+            if (decoded_slice.len > slot.data.len) {
+                state.StaticBufSlot.releaseFn(slot);
+                proxyFailure(observation, pump, ev, method, 502, "upstream response too large");
+                return;
+            }
+            @memcpy(slot.data[0..decoded_slice.len], decoded_slice);
+            slot.start = 0;
             slot.len = decoded_slice.len;
             slot.off = 0;
             resp.body = .{ .stream = .{
@@ -115,30 +163,14 @@ pub fn relayProxyResult(observation: *state.Observation, pump: *state.ServerPump
             state.StaticBufSlot.releaseFn(slot);
         }
     } else {
-        const wire_ptr = @intFromPtr(res.wire.ptr);
-        const slot_base = @intFromPtr(&slot.data[0]);
-        const wire_in_slot = (wire_ptr >= slot_base and wire_ptr < slot_base + slot.data.len);
-        const wire_slot_off: usize = if (wire_in_slot) (wire_ptr - slot_base) else 0;
-        if (!wire_in_slot or wire_slot_off + res.wire.len > slot.data.len) {
+        const raw_mut = raw_buf[wire_off .. wire_off + res.wire.len];
+        const downstream = state.origin_queue.http1Response(raw_mut, method, allow_origin, vary_origin, &slot.data) catch {
             state.StaticBufSlot.releaseFn(slot);
             proxyFailure(observation, pump, ev, method, 502, "bad upstream response framing");
             return;
-        }
-        const out_slot = state.acquireStaticBufSlot() orelse {
-            state.StaticBufSlot.releaseFn(slot);
-            proxyFailure(observation, pump, ev, method, 503, "proxy buffers busy");
-            return;
         };
-        const raw_mut = slot.data[wire_slot_off .. wire_slot_off + res.wire.len];
-        const downstream = state.origin_queue.http1Response(raw_mut, method, allow_origin, &out_slot.data) catch {
+        pump.respondRawOwned(ev.conn_id, downstream, slot, state.StaticBufSlot.releaseFn) catch {
             state.StaticBufSlot.releaseFn(slot);
-            state.StaticBufSlot.releaseFn(out_slot);
-            proxyFailure(observation, pump, ev, method, 502, "bad upstream response framing");
-            return;
-        };
-        state.StaticBufSlot.releaseFn(slot);
-        pump.respondRawOwned(ev.conn_id, downstream, out_slot, state.StaticBufSlot.releaseFn) catch {
-            state.StaticBufSlot.releaseFn(out_slot);
             return;
         };
         observation.status = res.status;
@@ -152,6 +184,28 @@ pub fn handleReverseProxy(
     req_method: http_wire.Method,
     client_ip_v4: [4]u8,
     raw_out: []u8,
+) ProxyResult {
+    return handleReverseProxyWithTimeouts(
+        io,
+        route,
+        req_slice,
+        req_method,
+        client_ip_v4,
+        raw_out,
+        default_connect_timeout_ms,
+        default_io_timeout_ms,
+    );
+}
+
+pub fn handleReverseProxyWithTimeouts(
+    io: std.Io,
+    route: *const http_server.proxy.ProxyRoute,
+    req_slice: []const u8,
+    req_method: http_wire.Method,
+    client_ip_v4: [4]u8,
+    raw_out: []u8,
+    connect_timeout_ms: u32,
+    io_timeout_ms: u32,
 ) ProxyResult {
     var client_ip_buf: [24]u8 = undefined;
     const client_ip_str = std.fmt.bufPrint(
@@ -170,31 +224,22 @@ pub fn handleReverseProxy(
     };
 
     const up_ip = http_server.proxy.parseIpv4OrLocalhost(route.upstream_host.slice()) orelse {
-        return .{
-            .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway",
-            .status = 502,
-            .valid_upstream = false,
-        };
+        return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway");
     };
-    const connect_deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + @as(i96, 1_000) * @as(i96, std.time.ns_per_ms);
+    const connect_deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + @as(i96, connect_timeout_ms) * @as(i96, std.time.ns_per_ms);
     var up_stream = core_io.os_driver.TcpStream.connectBounded(io, .{
         .ip_v4 = up_ip,
         .port = route.upstream_port,
     }, connect_deadline_ns, null) catch |err| {
-        if (err == error.ReadTimeout or err == error.ConnectTimeout) {
-            return .{
-                .wire = "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 15\r\nConnection: close\r\n\r\ngateway timeout",
-                .status = 504,
-                .valid_upstream = false,
-            };
+        if (err == error.ConnectionTimedOut or err == error.Timeout or err == error.ReadTimeout) {
+            return gatewayTimeout();
         }
-        return .{
-            .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway",
-            .status = 502,
-            .valid_upstream = false,
-        };
+        return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway");
     };
     defer up_stream.close(io);
+    if (!up_stream.setNonBlocking()) {
+        return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway");
+    }
 
     const host_hash = std.hash.Wyhash.hash(0, route.upstream_host.slice()) ^ @as(u64, route.upstream_port);
     const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
@@ -207,37 +252,56 @@ pub fn handleReverseProxy(
         state.unlockState();
     }
 
-    up_stream.writeAll(io, wire) catch {
-        return .{
-            .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway",
-            .status = 502,
-            .valid_upstream = false,
-        };
-    };
+    const effective_io_ms: u32 = if (io_timeout_ms == 0) default_io_timeout_ms else io_timeout_ms;
+    const total_deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + @as(i96, effective_io_ms) * @as(i96, std.time.ns_per_ms);
+
+    var sent: usize = 0;
+    while (sent < wire.len) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= total_deadline_ns) return gatewayTimeout();
+        switch (up_stream.sendNonBlocking(wire[sent..])) {
+            .bytes => |n| sent += n,
+            .would_block => up_stream.waitReady(io, false, true, total_deadline_ns, null) catch |err| {
+                if (err == error.ReadTimeout) return gatewayTimeout();
+                return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway");
+            },
+            .err => return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway"),
+        }
+    }
 
     var total: usize = 0;
     while (total < raw_out.len) {
-        const n = up_stream.read(io, raw_out[total..]) catch break;
-        if (n == 0) break;
-        total += n;
+        if (std.Io.Clock.awake.now(io).nanoseconds >= total_deadline_ns) return gatewayTimeout();
+        switch (up_stream.recvNonBlocking(raw_out[total..])) {
+            .bytes => |n| total += n,
+            .eof => break,
+            .would_block => up_stream.waitReady(io, true, false, total_deadline_ns, null) catch |err| {
+                if (err == error.ReadTimeout) return gatewayTimeout();
+                return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway");
+            },
+            .err => return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway"),
+        }
     }
     if (total == raw_out.len) {
         var extra: [1]u8 = undefined;
-        const more = up_stream.read(io, &extra) catch 0;
-        if (more > 0) {
-            return .{
-                .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 27\r\nConnection: close\r\n\r\nupstream response too large",
-                .status = 502,
-                .valid_upstream = false,
-            };
+        while (true) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= total_deadline_ns) return gatewayTimeout();
+            switch (up_stream.recvNonBlocking(&extra)) {
+                .bytes => |more| {
+                    if (more > 0) {
+                        return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 27\r\nConnection: close\r\n\r\nupstream response too large");
+                    }
+                },
+                .eof => break,
+                .would_block => up_stream.waitReady(io, true, false, total_deadline_ns, null) catch |err| {
+                    if (err == error.ReadTimeout) return gatewayTimeout();
+                    return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway");
+                },
+                .err => return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway"),
+            }
         }
     }
     if (total == 0) {
-        return .{
-            .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway",
-            .status = 502,
-            .valid_upstream = false,
-        };
+        return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway");
     }
 
     // Validate HTTP/1.1 response framing from upstream before relaying (no smuggling in either direction),
@@ -247,29 +311,17 @@ pub fn handleReverseProxy(
     var interim_seen: u32 = 0;
     while (true) {
         if (resp_start >= total) {
-            return .{
-                .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
-                .status = 502,
-                .valid_upstream = false,
-            };
+            return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
         }
         const rem_len = total - resp_start;
         const head_check = raw_out[resp_start .. resp_start + @min(rem_len, http_wire.header_bytes_max)];
         parsed_resp = http_wire.parseHttp1ResponseHead(head_check) catch {
-            return .{
-                .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
-                .status = 502,
-                .valid_upstream = false,
-            };
+            return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
         };
         if (parsed_resp.status >= 100 and parsed_resp.status < 200 and parsed_resp.status != 101) {
             interim_seen += 1;
             if (interim_seen > 8) {
-                return .{
-                    .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
-                    .status = 502,
-                    .valid_upstream = false,
-                };
+                return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
             }
             resp_start += parsed_resp.body_offset;
             continue;
@@ -281,11 +333,7 @@ pub fn handleReverseProxy(
     const is_bodyless = (req_method == .HEAD or (parsed_resp.status >= 100 and parsed_resp.status < 200) or parsed_resp.status == 204 or parsed_resp.status == 304);
     if (is_bodyless) {
         if (raw_body_len != 0) {
-            return .{
-                .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
-                .status = 502,
-                .valid_upstream = false,
-            };
+            return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
         }
     } else if (parsed_resp.chunked) {
         var dec = http_wire.ChunkedDecoder{};
@@ -294,42 +342,22 @@ pub fn handleReverseProxy(
         const enc = raw_out[body_start..total];
         while (!dec.isDone()) {
             if (rpos >= enc.len) {
-                return .{
-                    .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
-                    .status = 502,
-                    .valid_upstream = false,
-                };
+                return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
             }
             const step = dec.feed(enc[rpos..], &tmp) catch {
-                return .{
-                    .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
-                    .status = 502,
-                    .valid_upstream = false,
-                };
+                return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
             };
             if (step.consumed == 0 and step.written == 0 and !dec.isDone()) {
-                return .{
-                    .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
-                    .status = 502,
-                    .valid_upstream = false,
-                };
+                return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
             }
             rpos += step.consumed;
         }
         if (rpos != enc.len) {
-            return .{
-                .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
-                .status = 502,
-                .valid_upstream = false,
-            };
+            return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
         }
     } else if (parsed_resp.content_length) |cl| {
         if (raw_body_len != @as(usize, @intCast(cl))) {
-            return .{
-                .wire = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing",
-                .status = 502,
-                .valid_upstream = false,
-            };
+            return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
         }
     }
 
@@ -369,7 +397,7 @@ pub const QueuedProxyHandoff = struct {
                     return;
                 };
                 if (job.ev.stream_id == 0) {
-                    const downstream = state.origin_queue.http1Response(response.bytes, job.method, job.allow_origin, &slot.data) catch {
+                    const downstream = state.origin_queue.http1Response(response.bytes, job.method, job.allow_origin, job.vary_origin, &slot.data) catch {
                         state.StaticBufSlot.releaseFn(slot);
                         proxyFailure(&observation, self.pump, job.ev, job.method, 502, "invalid upstream response");
                         return;
@@ -380,8 +408,7 @@ pub const QueuedProxyHandoff = struct {
                     };
                     observation.status = response.status;
                 } else {
-                    @memcpy(slot.data[0..response.bytes.len], response.bytes);
-                    relayProxyResult(&observation, self.pump, job.ev, job.method, slot, .{ .wire = slot.data[0..response.bytes.len], .status = response.status, .valid_upstream = true }, job.allow_origin);
+                    relayProxyResult(&observation, self.pump, job.ev, job.method, slot, response.bytes, .{ .wire = response.bytes, .status = response.status, .valid_upstream = true }, job.allow_origin, job.vary_origin);
                 }
                 _ = state.global_proxy_forwarded.fetchAdd(1, .monotonic);
             },

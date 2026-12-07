@@ -26,11 +26,13 @@ pub fn acmeHttpExchange(
     out_buf: []u8,
 ) !struct { status: u16, head: []const u8, body: []const u8 } {
     const acme_ip = http_server.proxy.parseIpv4OrLocalhost(host) orelse return error.InvalidAcmeHost;
-    var stream = try core_io.os_driver.TcpStream.connect(io, .{
+    const connect_deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + @as(i96, 1_000) * @as(i96, std.time.ns_per_ms);
+    var stream = try core_io.os_driver.TcpStream.connectBounded(io, .{
         .ip_v4 = acme_ip,
         .port = port,
-    });
+    }, connect_deadline_ns, null);
     defer stream.close(io);
+    if (!stream.setNonBlocking()) return error.AcmeIoFailed;
 
     var req_buf: [16384]u8 = undefined;
     const req = if (body.len > 0)
@@ -45,13 +47,30 @@ pub fn acmeHttpExchange(
             "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
             .{ method, path, host, port },
         );
-    try stream.writeAll(io, req);
+    const io_deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + @as(i96, 5_000) * @as(i96, std.time.ns_per_ms);
+    var sent: usize = 0;
+    while (sent < req.len) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= io_deadline_ns) return error.AcmeTimeout;
+        switch (stream.sendNonBlocking(req[sent..])) {
+            .bytes => |n| sent += n,
+            .would_block => stream.waitReady(io, false, true, io_deadline_ns, null) catch |err| {
+                return if (err == error.ReadTimeout) error.AcmeTimeout else error.AcmeIoFailed;
+            },
+            .err => return error.AcmeIoFailed,
+        }
+    }
 
     var total: usize = 0;
     while (total < out_buf.len) {
-        const n = stream.read(io, out_buf[total..]) catch break;
-        if (n == 0) break;
-        total += n;
+        if (std.Io.Clock.awake.now(io).nanoseconds >= io_deadline_ns) return error.AcmeTimeout;
+        switch (stream.recvNonBlocking(out_buf[total..])) {
+            .bytes => |n| total += n,
+            .eof => break,
+            .would_block => stream.waitReady(io, true, false, io_deadline_ns, null) catch |err| {
+                return if (err == error.ReadTimeout) error.AcmeTimeout else error.AcmeIoFailed;
+            },
+            .err => return error.AcmeIoFailed,
+        }
     }
     if (total < 12) return error.InvalidAcmeResponse;
     const status = std.fmt.parseInt(u16, out_buf[9..12], 10) catch return error.InvalidAcmeResponse;
