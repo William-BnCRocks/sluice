@@ -785,6 +785,7 @@ const probe_host_bytes_max = 255;
 
 fn checkHost(leaf: *c.X509, host: []const u8) error{InvalidHost}!bool {
     if (host.len == 0 or host.len > probe_host_bytes_max) return error.InvalidHost;
+    if (host[0] == '.' or host[host.len - 1] == '.' or std.mem.indexOfScalar(u8, host, 0) != null) return error.InvalidHost;
     defer c.ERR_clear_error();
     // A literal address is compared with IP address names only; the check
     // returns -2 for text that is not an address.
@@ -998,6 +999,31 @@ pub fn copyServerCredentials(from: *anyopaque, to: *anyopaque) !void {
     if (c.SSL_CTX_use_PrivateKey(target, key) != 1) return error.KeyLoadFailed;
     c.SSL_CTX_set1_cert_store(target, trust);
     c.SSL_CTX_set_verify(target, c.SSL_CTX_get_verify_mode(source), c.SSL_CTX_get_verify_callback(source));
+}
+
+/// Copies the client-certificate verification mode, callback, and trust store from `from`
+/// to `to` when `from` requires peer verification. Returns true when client auth was copied.
+pub fn inheritClientAuth(from: *anyopaque, to: *anyopaque) !bool {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const source: *c.SSL_CTX = @ptrCast(@alignCast(from));
+    const target: *c.SSL_CTX = @ptrCast(@alignCast(to));
+    const mode = c.SSL_CTX_get_verify_mode(source);
+    if ((mode & c.SSL_VERIFY_PEER) == 0) return false;
+    const trust = c.SSL_CTX_get_cert_store(source) orelse return error.StoreInitFailed;
+    c.SSL_CTX_set1_cert_store(target, trust);
+    const cb = c.SSL_CTX_get_verify_callback(source);
+    const fail_no_cert = (mode & c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT) != 0;
+    const client_once = (mode & c.SSL_VERIFY_CLIENT_ONCE) != 0;
+    if (fail_no_cert and client_once) {
+        c.SSL_CTX_set_verify(target, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT | c.SSL_VERIFY_CLIENT_ONCE, cb);
+    } else if (fail_no_cert) {
+        c.SSL_CTX_set_verify(target, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, cb);
+    } else if (client_once) {
+        c.SSL_CTX_set_verify(target, c.SSL_VERIFY_PEER | c.SSL_VERIFY_CLIENT_ONCE, cb);
+    } else {
+        c.SSL_CTX_set_verify(target, c.SSL_VERIFY_PEER, cb);
+    }
+    return true;
 }
 
 fn pumpBio(src_net: *c.BIO, dst_net: *c.BIO) void {
@@ -1244,6 +1270,9 @@ test "initServerIdentity loads a chain and key without client authentication and
     try std.testing.expect(try serverIdentityCoversHost(ip_identity.ctx, "127.0.0.1"));
     try std.testing.expect(try serverIdentityCoversHost(ip_identity.ctx, "localhost"));
     try std.testing.expect(!try serverIdentityCoversHost(ip_identity.ctx, "127.0.0.2"));
+    try std.testing.expectError(error.InvalidHost, serverIdentityCoversHost(ip_identity.ctx, "127.0.0.1\x00evil.test"));
+    try std.testing.expectError(error.InvalidHost, serverIdentityCoversHost(identity.ctx, ".site.example"));
+    try std.testing.expectError(error.InvalidHost, serverIdentityCoversHost(identity.ctx, "site.example."));
 
     var wildcard_buf: [4096]u8 = undefined;
     var wildcard_key_buf: [4096]u8 = undefined;
@@ -1915,23 +1944,25 @@ test "initServerIdentity rejects issuer name constraints violations and unhandle
     const now = std.Io.Clock.real.now(std.testing.io).toSeconds();
 
     // Constrained CA permitting only .allowed.test
-    const ca_pkey = try generateEcP256Key();
-    errdefer c.EVP_PKEY_free(ca_pkey);
-    const ca_cert = c.X509_new() orelse return error.CertInitFailed;
-    errdefer c.X509_free(ca_cert);
-    _ = c.X509_set_version(ca_cert, 2);
-    _ = c.ASN1_INTEGER_set(c.X509_get_serialNumber(ca_cert), 710);
-    _ = c.X509_gmtime_adj(c.X509_getm_notBefore(ca_cert), -300);
-    _ = c.X509_gmtime_adj(c.X509_getm_notAfter(ca_cert), 3600);
-    _ = c.X509_set_pubkey(ca_cert, ca_pkey);
-    const ca_name = c.X509_get_subject_name(ca_cert);
-    _ = c.X509_NAME_add_entry_by_txt(ca_name, "CN", c.MBSTRING_ASC, "Constrained CA", -1, -1, 0);
-    _ = c.X509_set_issuer_name(ca_cert, ca_name);
-    try addExt(ca_cert, ca_cert, c.NID_basic_constraints, "critical,CA:TRUE");
-    try addExt(ca_cert, ca_cert, c.NID_key_usage, "critical,keyCertSign,cRLSign");
-    try addExt(ca_cert, ca_cert, c.NID_name_constraints, "critical,permitted;DNS:.allowed.test");
-    if (c.X509_sign(ca_cert, ca_pkey, c.EVP_sha256()) == 0) return error.SignFailed;
-    var constrained_ca: KeyCertPair = .{ .cert = ca_cert, .pkey = ca_pkey };
+    var constrained_ca: KeyCertPair = blk: {
+        const ca_pkey = try generateEcP256Key();
+        errdefer c.EVP_PKEY_free(ca_pkey);
+        const ca_cert = c.X509_new() orelse return error.CertInitFailed;
+        errdefer c.X509_free(ca_cert);
+        _ = c.X509_set_version(ca_cert, 2);
+        _ = c.ASN1_INTEGER_set(c.X509_get_serialNumber(ca_cert), 710);
+        _ = c.X509_gmtime_adj(c.X509_getm_notBefore(ca_cert), -300);
+        _ = c.X509_gmtime_adj(c.X509_getm_notAfter(ca_cert), 3600);
+        _ = c.X509_set_pubkey(ca_cert, ca_pkey);
+        const ca_name = c.X509_get_subject_name(ca_cert);
+        _ = c.X509_NAME_add_entry_by_txt(ca_name, "CN", c.MBSTRING_ASC, "Constrained CA", -1, -1, 0);
+        _ = c.X509_set_issuer_name(ca_cert, ca_name);
+        try addExt(ca_cert, ca_cert, c.NID_basic_constraints, "critical,CA:TRUE");
+        try addExt(ca_cert, ca_cert, c.NID_key_usage, "critical,keyCertSign,cRLSign");
+        try addExt(ca_cert, ca_cert, c.NID_name_constraints, "critical,permitted;DNS:.allowed.test");
+        if (c.X509_sign(ca_cert, ca_pkey, c.EVP_sha256()) == 0) return error.SignFailed;
+        break :blk .{ .cert = ca_cert, .pkey = ca_pkey };
+    };
     defer constrained_ca.deinit();
 
     var denied = try issueLeaf(&constrained_ca, "denied.test", "DNS:denied.test", .server_auth, 711, 3600);
