@@ -641,6 +641,117 @@ pub fn build(b: *std.Build) void {
         _ = cross_tests.getEmittedBin();
         audit_step.dependOn(&cross_tests.step);
     }
+
+    const enable_sinebar = b.option(
+        bool,
+        "enable-sinebar",
+        "Enable lazy test-only Sinebar verification matrix (zig build audit-sinebar)",
+    ) orelse false;
+    const AuditProfileOpt = enum { smoke, deep };
+    const audit_profile_opt = b.option(
+        AuditProfileOpt,
+        "audit-profile",
+        "Time budget profile for audit-sinebar (smoke or deep)",
+    ) orelse .smoke;
+
+    const audit_sinebar_step = b.step(
+        "audit-sinebar",
+        "Run lazy Sinebar BFS/VirtualClock and OOM verification matrix across Debug, ReleaseSafe, and ReleaseFast",
+    );
+    if (!enable_sinebar) {
+        audit_sinebar_step.dependOn(&b.addFail("audit-sinebar: pass -Denable-sinebar=true to fetch and run the lazy Sinebar verification matrix").step);
+    } else if (b.lazyImport(@This(), "sinebar")) |sinebar_build| {
+        if (b.lazyDependency("sinebar", .{})) |sinebar_dep| {
+            const sinebar_mod = sinebar_dep.module("sinebar");
+            sinebar_build.addAuditMatrix(b, audit_sinebar_step, .{
+                .name = "sluice-sinebar-audit",
+                .root_source_file = b.path("tools/sinebar_audit.zig"),
+                .target = target,
+                .modes = &.{ .debug, .safe, .fast },
+                .profile = switch (audit_profile_opt) {
+                    .smoke => .smoke,
+                    .deep => .deep,
+                },
+                .imports = &.{
+                    .{ .name = "sinebar", .module = sinebar_mod },
+                },
+                .make_imports = makeSinebarAuditImports,
+                .configure_module = configureSinebarAuditModule,
+            });
+        }
+    }
+}
+
+fn makeSinebarAuditImports(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) []const std.Build.Module.Import {
+    const core_opts = b.addOptions();
+    addProtocolOptions(core_opts, false, false, false, false, false);
+    const core_opts_mod = core_opts.createModule();
+
+    const core_io = b.createModule(.{
+        .root_source_file = b.path("packages/core-io/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const tls = b.createModule(.{
+        .root_source_file = b.path("packages/tls/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core_io", .module = core_io },
+            .{ .name = "build_options", .module = core_opts_mod },
+        },
+    });
+    const http_wire = b.createModule(.{
+        .root_source_file = b.path("packages/http-wire/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core_io", .module = core_io },
+            .{ .name = "tls", .module = tls },
+            .{ .name = "build_options", .module = core_opts_mod },
+        },
+    });
+    const cluster = b.createModule(.{
+        .root_source_file = b.path("packages/cluster/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "tls", .module = tls },
+        },
+    });
+    const derive_client = b.createModule(.{
+        .root_source_file = b.path("packages/tls/derive_client.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const route_preview = b.createModule(.{
+        .root_source_file = b.path("packages/http-server/route_preview.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "http_wire", .module = http_wire },
+        },
+    });
+
+    const imports = b.allocator.alloc(std.Build.Module.Import, 3) catch @panic("OOM");
+    imports[0] = .{ .name = "cluster", .module = cluster };
+    imports[1] = .{ .name = "derive_client", .module = derive_client };
+    imports[2] = .{ .name = "route_preview", .module = route_preview };
+    return imports;
+}
+
+fn configureSinebarAuditModule(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    _: std.Build.ResolvedTarget,
+    _: std.builtin.OptimizeMode,
+) void {
+    const std_tls_client = std.Build.LazyPath.zig_lib.path(b, "std/crypto/tls/Client.zig");
+    mod.addAnonymousImport("std_tls_client", .{ .root_source_file = std_tls_client });
 }
 
 fn addProtocolOptions(options: *std.Build.Step.Options, c_cores: bool, tls: bool, h2: bool, quic: bool, aws_lc_no_getenv: bool) void {
