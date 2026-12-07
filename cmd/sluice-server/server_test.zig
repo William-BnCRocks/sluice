@@ -15,6 +15,8 @@ const telemetry = @import("telemetry");
 
 const state = @import("server_state.zig");
 const admin_handlers = @import("admin_handlers.zig");
+const client = @import("client");
+const dispatch = @import("dispatch.zig");
 const endpoints = @import("endpoints.zig");
 const proxy_relay = @import("proxy_relay.zig");
 const acme_tls = @import("acme_tls.zig");
@@ -480,6 +482,7 @@ test {
     _ = state.meters;
     _ = state.admin_policy;
     _ = state.routes;
+    _ = state.sni;
 }
 
 test "a STUN worker canceled while it answers a datagram exits instead of waiting for the next one" {
@@ -591,4 +594,193 @@ test "acme_tls.acmeHttpExchange rejects unparsable ACME host fail-closed" {
         error.InvalidAcmeHost,
         acme_tls.acmeHttpExchange(io, "not-an-ip.example.invalid", 14000, "GET", "/directory", "", &out),
     );
+}
+
+test "dispatch /admin/sni live push, SNI selection, unknown-SNI rejection, and delete over loopback TLS" {
+    if (!build_options.enable_tls) return;
+    const t = std.testing;
+    const io = t.io;
+
+    const pump = try t.allocator.create(state.ServerPump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(io, .{
+        .idle_timeout_ns = 3_000_000_000,
+        .max_body_bytes = 12 * 1024,
+        .enable_h2 = false,
+        .unknown_sni = .reject_uncovered,
+    });
+    defer pump.deinit();
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
+    defer listener.close(io);
+    const addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port };
+
+    var done = std.atomic.Value(bool).init(false);
+    const LoopCtx = struct {
+        io: std.Io,
+        pump: *state.ServerPump,
+        listener: *core_io.os_driver.TcpListener,
+        done: *std.atomic.Value(bool),
+
+        fn run(ctx: @This()) void {
+            var app: admin_handlers.AppServer = .{};
+            while (!ctx.done.load(.acquire)) {
+                const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(ctx.io).nanoseconds));
+                ctx.pump.stepPoll(ctx.io, ctx.listener, 5, now_ns);
+                while (ctx.pump.pollEvent()) |ev| {
+                    switch (ev) {
+                        .http_request => |req_ev| {
+                            dispatch.dispatchPumpRequest(ctx.io, ctx.pump, &app, req_ev, null, null, "sni-secret", false, 2_000);
+                        },
+                        else => {},
+                    }
+                }
+                _ = ctx.pump.tick(now_ns);
+            }
+        }
+    };
+
+    const server_thread = try std.Thread.spawn(.{}, LoopCtx.run, .{LoopCtx{
+        .io = io,
+        .pump = pump,
+        .listener = &listener,
+        .done = &done,
+    }});
+    defer {
+        done.store(true, .release);
+        server_thread.join();
+    }
+
+    var ca = try pki.x509.generateCa("Live SNI Test CA", null, 1, 86400);
+    defer ca.deinit();
+    var leaf = try pki.x509.issueLeaf(&ca, "tenant.test", "DNS:tenant.test", .server_auth, 101, 3600);
+    defer leaf.deinit();
+
+    var ca_buf: [4096]u8 = undefined;
+    var cert_buf: [4096]u8 = undefined;
+    var key_buf: [4096]u8 = undefined;
+    var bundle_buf: [8192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key_buf);
+    defer std.crypto.secureZero(u8, &bundle_buf);
+
+    const ca_pem = try pki.x509.exportCertPem(ca.cert, &ca_buf);
+    const cert_pem = try pki.x509.exportCertPem(leaf.cert, &cert_buf);
+    const key_pem = try pki.x509.exportKeyPem(leaf.pkey, &key_buf);
+    const bundle = try std.fmt.bufPrint(&bundle_buf, "{s}{s}", .{ cert_pem, key_pem });
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ca.pem", .data = ca_pem });
+    var ca_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ca_path_len = try tmp.dir.realPathFile(io, "ca.pem", &ca_path_buf);
+    const ca_path = ca_path_buf[0..ca_path_len];
+
+    var wire_scratch: [16384]u8 = undefined;
+    var resp_buf: [4096]u8 = undefined;
+    const allow_local = client.SsrfPolicy{ .allow_loopback = true };
+
+    // 1. Unknown SNI before push is rejected with a fatal TLS alert.
+    try t.expectError(error.TlsHandshakeFailed, client.requestTls13(io, addr, .{
+        .request = .{
+            .host = "tenant.test",
+            .path = "/healthz",
+            .ssrf_policy = allow_local,
+            .read_timeout_ms = 2_000,
+        },
+        .server_name = "tenant.test",
+        .cacert_pem_path = ca_path,
+        .verify_peer = true,
+    }, &wire_scratch, &resp_buf));
+
+    // 2. Unauthenticated PUT /admin/sni/tenant.test is challenged (401).
+    const unauth = try client.requestTls13(io, addr, .{
+        .request = .{
+            .method = .PUT,
+            .host = "localhost",
+            .path = "/admin/sni/tenant.test",
+            .body = bundle,
+            .ssrf_policy = allow_local,
+            .read_timeout_ms = 2_000,
+        },
+        .server_name = "localhost",
+        .verify_peer = false,
+    }, &wire_scratch, &resp_buf);
+    try t.expectEqual(@as(u16, 401), unauth.status);
+
+    // 3. Authenticated PUT /admin/sni/tenant.test installs the per-name certificate.
+    const auth_hdrs = [_]http_wire.Header{
+        .{ .name = "Authorization", .value = "Bearer sni-secret" },
+        .{ .name = "Content-Type", .value = "application/x-pem-file" },
+    };
+    const put_res = try client.requestTls13(io, addr, .{
+        .request = .{
+            .method = .PUT,
+            .host = "localhost",
+            .path = "/admin/sni/tenant.test",
+            .headers = &auth_hdrs,
+            .body = bundle,
+            .ssrf_policy = allow_local,
+            .read_timeout_ms = 2_000,
+        },
+        .server_name = "localhost",
+        .verify_peer = false,
+    }, &wire_scratch, &resp_buf);
+    try t.expectEqual(@as(u16, 200), put_res.status);
+    try t.expect(std.mem.indexOf(u8, put_res.body, "\"count\":1") != null);
+
+    // 4. Verified TLS 1.3 handshake with SNI tenant.test succeeds and serves /healthz.
+    const ok_res = try client.requestTls13(io, addr, .{
+        .request = .{
+            .host = "tenant.test",
+            .path = "/healthz",
+            .ssrf_policy = allow_local,
+            .read_timeout_ms = 2_000,
+        },
+        .server_name = "tenant.test",
+        .cacert_pem_path = ca_path,
+        .verify_peer = true,
+    }, &wire_scratch, &resp_buf);
+    try t.expectEqual(@as(u16, 200), ok_res.status);
+    try t.expectEqualStrings("ok", ok_res.body);
+
+    // 5. Uninstalled SNI other.test is still rejected.
+    try t.expectError(error.TlsHandshakeFailed, client.requestTls13(io, addr, .{
+        .request = .{
+            .host = "other.test",
+            .path = "/healthz",
+            .ssrf_policy = allow_local,
+            .read_timeout_ms = 2_000,
+        },
+        .server_name = "other.test",
+        .cacert_pem_path = ca_path,
+        .verify_peer = true,
+    }, &wire_scratch, &resp_buf));
+
+    // 6. Authenticated DELETE /admin/sni/tenant.test removes it and restores rejection.
+    const del_res = try client.requestTls13(io, addr, .{
+        .request = .{
+            .method = .DELETE,
+            .host = "localhost",
+            .path = "/admin/sni/tenant.test",
+            .headers = &auth_hdrs,
+            .ssrf_policy = allow_local,
+            .read_timeout_ms = 2_000,
+        },
+        .server_name = "localhost",
+        .verify_peer = false,
+    }, &wire_scratch, &resp_buf);
+    try t.expectEqual(@as(u16, 200), del_res.status);
+    try t.expect(std.mem.indexOf(u8, del_res.body, "\"count\":0") != null);
+
+    try t.expectError(error.TlsHandshakeFailed, client.requestTls13(io, addr, .{
+        .request = .{
+            .host = "tenant.test",
+            .path = "/healthz",
+            .ssrf_policy = allow_local,
+            .read_timeout_ms = 2_000,
+        },
+        .server_name = "tenant.test",
+        .cacert_pem_path = ca_path,
+        .verify_peer = true,
+    }, &wire_scratch, &resp_buf));
 }
