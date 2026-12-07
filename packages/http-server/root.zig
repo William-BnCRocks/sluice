@@ -224,6 +224,31 @@ fn hasExactRoute(comptime routes: []const RouteDef, comptime method: http_wire.M
     return false;
 }
 
+fn maxAllowBufBytes(comptime routes: []const RouteDef, comptime intercept_probes: bool) usize {
+    comptime {
+        var total: usize = if (intercept_probes) "GET".len else 0;
+        var count: usize = if (intercept_probes) 1 else 0;
+        for (routes, 0..) |r, idx| {
+            const tok = r.effectiveMethodToken();
+            var dup = intercept_probes and std.mem.eql(u8, tok, "GET");
+            if (!dup) {
+                for (routes[0..idx]) |prev| {
+                    if (std.mem.eql(u8, prev.effectiveMethodToken(), tok)) {
+                        dup = true;
+                        break;
+                    }
+                }
+            }
+            if (!dup) {
+                if (count > 0) total += 2;
+                total += tok.len;
+                count += 1;
+            }
+        }
+        return @max(total, 1);
+    }
+}
+
 /// Matches a route pattern supporting exact segments, `:param` captures, and trailing `/*` wildcard.
 fn matchRoute(
     pattern: []const u8,
@@ -288,7 +313,7 @@ pub fn Server(comptime config: ServerConfig) type {
         active_connections: u32 = 0,
         shed_count: u64 = 0,
         spans: telemetry.SpanRing(256) = .{},
-        allow_buf: [256]u8 = undefined,
+        allow_buf: [maxAllowBufBytes(config.routes, config.intercept_probes)]u8 = undefined,
 
         pub fn beginDrain(self: *Self) void {
             self.draining.store(true, .release);
@@ -392,8 +417,18 @@ pub fn Server(comptime config: ServerConfig) type {
 
             var matched_path = false;
             var allow_pos: usize = 0;
-            var seen_allow: [32][]const u8 = undefined;
+            var seen_allow: [config.routes.len + 1][]const u8 = undefined;
             var seen_allow_count: usize = 0;
+            const probe_serves_get = config.intercept_probes and
+                ((!custom_healthz and std.mem.eql(u8, clean_path, "/healthz")) or
+                    (!custom_readyz and std.mem.eql(u8, clean_path, "/readyz")));
+            if (probe_serves_get) {
+                matched_path = true;
+                @memcpy(self.allow_buf[0..3], "GET");
+                allow_pos = 3;
+                seen_allow[0] = "GET";
+                seen_allow_count = 1;
+            }
             inline for (config.routes) |route| {
                 if (matchRoute(
                     route.path,
@@ -438,16 +473,14 @@ pub fn Server(comptime config: ServerConfig) type {
                             break;
                         }
                     }
-                    if (!dup and seen_allow_count < seen_allow.len) {
+                    if (!dup) {
                         const sep: []const u8 = if (allow_pos > 0) ", " else "";
-                        if (allow_pos + sep.len + tok.len <= self.allow_buf.len) {
-                            @memcpy(self.allow_buf[allow_pos..][0..sep.len], sep);
-                            allow_pos += sep.len;
-                            @memcpy(self.allow_buf[allow_pos..][0..tok.len], tok);
-                            allow_pos += tok.len;
-                            seen_allow[seen_allow_count] = tok;
-                            seen_allow_count += 1;
-                        }
+                        @memcpy(self.allow_buf[allow_pos..][0..sep.len], sep);
+                        allow_pos += sep.len;
+                        @memcpy(self.allow_buf[allow_pos..][0..tok.len], tok);
+                        allow_pos += tok.len;
+                        seen_allow[seen_allow_count] = tok;
+                        seen_allow_count += 1;
                     }
                 }
             }
@@ -714,13 +747,44 @@ test "Server unions Allow across overlapping patterns and respects method_token 
     }
     try std.testing.expectEqualStrings("GET, POST", allow_found.?);
 
-    // A LOCK /healthz route must not suppress the built-in GET /healthz probe.
+    // A LOCK /healthz route must not suppress the built-in GET /healthz probe,
+    // and DELETE /healthz includes both the built-in GET probe and LOCK in Allow.
     const hz = srv.dispatchRaw("GET /healthz HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 101);
     try std.testing.expectEqual(@as(u16, 200), hz.status);
     try std.testing.expectEqualStrings("ok", hz.body.slice);
+
+    const hz_del = srv.dispatchRaw("DELETE /healthz HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 102);
+    try std.testing.expectEqual(@as(u16, 405), hz_del.status);
+    var hz_allow: ?[]const u8 = null;
+    for (hz_del.headerSlice()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "Allow")) hz_allow = h.value;
+    }
+    try std.testing.expectEqualStrings("GET, LOCK", hz_allow.?);
 
     // Format 405 over HTTP/1 wire and verify exact status reason.
     var wire_buf: [512]u8 = undefined;
     const wire = try formatHttp1Response(&res, &wire_buf);
     try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    // Four distinct 64-byte extension tokens on the same path must never truncate Allow.
+    const t1 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const t2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const t3 = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    const t4 = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+    const LongAllowServer = Server(.{
+        .routes = &.{
+            .{ .method = .OTHER, .method_token = t1, .path = "/long", .handler = okHandler },
+            .{ .method = .OTHER, .method_token = t2, .path = "/long", .handler = okHandler },
+            .{ .method = .OTHER, .method_token = t3, .path = "/long", .handler = okHandler },
+            .{ .method = .OTHER, .method_token = t4, .path = "/long", .handler = okHandler },
+        },
+    });
+    var long_srv: LongAllowServer = .{};
+    const long_res = long_srv.dispatchRaw("GET /long HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 103);
+    try std.testing.expectEqual(@as(u16, 405), long_res.status);
+    var long_allow: ?[]const u8 = null;
+    for (long_res.headerSlice()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "Allow")) long_allow = h.value;
+    }
+    try std.testing.expectEqualStrings(t1 ++ ", " ++ t2 ++ ", " ++ t3 ++ ", " ++ t4, long_allow.?);
 }
