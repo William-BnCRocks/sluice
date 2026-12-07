@@ -14,6 +14,7 @@ const assert = std.debug.assert;
 
 pub const headers_max: u32 = 64;
 pub const header_bytes_max: u32 = 16 * 1024;
+
 pub const method_token_bytes_max: usize = 64;
 
 /// Validates an RFC 9110 Section 5.6.2 HTTP token (`tchar+`) for method names.
@@ -518,22 +519,20 @@ pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse
     const status_line = lines.next() orelse return error.InvalidStatusLine;
     if (!isCleanValue(status_line)) return error.InvalidStatusLine;
 
-    var parts = std.mem.splitScalar(u8, status_line, ' ');
-    const version = parts.next() orelse return error.InvalidStatusLine;
-    const status_str = parts.next() orelse return error.InvalidStatusLine;
-    if (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) {
+    const is_http10 = std.mem.startsWith(u8, status_line, "HTTP/1.0 ");
+    if (!std.mem.startsWith(u8, status_line, "HTTP/1.1 ") and !is_http10) {
         return error.InvalidStatusLine;
     }
-    if (status_str.len != 3) return error.InvalidStatusCode;
-    for (status_str) |ch| {
-        if (ch < '0' or ch > '9') return error.InvalidStatusCode;
-    }
-    const status = std.fmt.parseInt(u16, status_str, 10) catch return error.InvalidStatusCode;
-    if (status < 100 or status > 599) return error.InvalidStatusCode;
+    const after_ver = status_line[9..];
+    if (after_ver.len < 3) return error.InvalidStatusLine;
+    const status_str = after_ver[0..3];
+    if (after_ver.len > 3 and after_ver[3] != ' ') return error.InvalidStatusLine;
+    const status_code = std.fmt.parseInt(u16, status_str, 10) catch return error.InvalidStatusCode;
+    if (status_code < 100 or status_code > 599) return error.InvalidStatusCode;
 
     var resp = ParsedResponse{
-        .status = status,
-        .http_minor = if (version[7] == '0') 0 else 1,
+        .status = status_code,
+        .http_minor = if (is_http10) 0 else 1,
         .body_offset = @intCast(head_end + 4),
     };
 
