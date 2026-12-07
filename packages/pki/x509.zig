@@ -589,50 +589,95 @@ pub const MtlsServerIdentity = struct {
 /// Release the result with `MtlsServerIdentity.deinit`. The PEM bytes are not
 /// retained.
 pub fn initMtlsServerIdentity(ca_pem: []const u8, chain_pem: []const u8, key_pem: []const u8, now_epoch: i64) !MtlsServerIdentity {
+    const prepared = try prepareServerIdentity(ca_pem, chain_pem, key_pem, now_epoch);
+    return .{ .ctx = prepared.ctx, .leaf_sha256 = prepared.leaf_sha256, .client_ca_sha256 = prepared.client_ca_sha256 };
+}
+
+/// A server identity prepared by `initServerIdentity`, owned by the caller.
+pub const ServerIdentity = struct {
+    /// Holds the leaf, issuers and key. Install it with `copyServerCredentials`.
+    ctx: *anyopaque,
+    /// SHA-256 of the DER leaf certificate.
+    leaf_sha256: [32]u8,
+
+    pub fn deinit(self: *ServerIdentity) void {
+        deinitServerIdentity(self.ctx);
+        self.* = undefined;
+    }
+};
+
+/// Prepares a server identity without client authentication from a server
+/// leaf followed by any issuers and the leaf's private key, under the same
+/// strict PEM, validity, purpose and chain rules as `initMtlsServerIdentity`.
+/// The resulting context requests no client certificate. The PEM bytes are not
+/// retained.
+pub fn initServerIdentity(chain_pem: []const u8, key_pem: []const u8, now_epoch: i64) !ServerIdentity {
+    const prepared = try prepareServerIdentity(null, chain_pem, key_pem, now_epoch);
+    return .{ .ctx = prepared.ctx, .leaf_sha256 = prepared.leaf_sha256 };
+}
+
+const PreparedIdentity = struct {
+    ctx: *anyopaque,
+    leaf_sha256: [32]u8,
+    client_ca_sha256: [32]u8,
+};
+
+fn prepareServerIdentity(ca_pem: ?[]const u8, chain_pem: []const u8, key_pem: []const u8, now_epoch: i64) !PreparedIdentity {
     if (!build_options.enable_tls) return error.CryptoDisabled;
     const pem_max = std.math.maxInt(c_int);
-    if (ca_pem.len > pem_max or chain_pem.len > pem_max or key_pem.len > pem_max) return error.PemTooLarge;
+    if ((if (ca_pem) |pem| pem.len else 0) > pem_max or chain_pem.len > pem_max or key_pem.len > pem_max) return error.PemTooLarge;
     c.ERR_clear_error();
     defer c.ERR_clear_error();
     const ctx = c.SSL_CTX_new(c.TLS_method()) orelse return error.SslCtxInitFailed;
     errdefer c.SSL_CTX_free(ctx);
 
-    const store = c.SSL_CTX_get_cert_store(ctx) orelse return error.StoreInitFailed;
-    var anchors: PemCertificates = .{ .blocks = .{ .rest = ca_pem } };
-    var anchor_count: usize = 0;
     var anchors_sha256 = std.crypto.hash.sha2.Sha256.init(.{});
-    while (try anchors.next(if (anchor_count == 0) error.CaLoadFailed else error.CaBundleMalformed)) |anchor| : (anchor_count += 1) {
-        defer c.X509_free(anchor);
-        if (!isValidAt(anchor, now_epoch)) return error.CaNotCurrentlyValid;
-        if (!isCertificateAuthority(anchor)) return error.CaNotCertificateAuthority;
-        try hashCertDer(&anchors_sha256, anchor);
-        if (c.X509_STORE_add_cert(store, anchor) != 1) return error.CaLoadFailed;
+    if (ca_pem) |anchor_pem| {
+        const store = c.SSL_CTX_get_cert_store(ctx) orelse return error.StoreInitFailed;
+        var anchors: PemCertificates = .{ .blocks = .{ .rest = anchor_pem } };
+        var anchor_count: usize = 0;
+        while (try anchors.next(if (anchor_count == 0) error.CaLoadFailed else error.CaBundleMalformed)) |anchor| : (anchor_count += 1) {
+            defer c.X509_free(anchor);
+            if (!isValidAt(anchor, now_epoch)) return error.CaNotCurrentlyValid;
+            if (!isCertificateAuthority(anchor)) return error.CaNotCertificateAuthority;
+            try hashCertDer(&anchors_sha256, anchor);
+            if (c.X509_STORE_add_cert(store, anchor) != 1) return error.CaLoadFailed;
+        }
+        if (anchor_count == 0) return error.CaLoadFailed;
+        // Listener contexts share this store, so TCP and QUIC both verify clients
+        // against the configured anchors themselves, not only self-signed roots.
+        if (c.X509_STORE_set_flags(store, c.X509_V_FLAG_PARTIAL_CHAIN) != 1) return error.StoreInitFailed;
     }
-    if (anchor_count == 0) return error.CaLoadFailed;
-    // Listener contexts share this store, so TCP and QUIC both verify clients
-    // against the configured anchors themselves, not only self-signed roots.
-    if (c.X509_STORE_set_flags(store, c.X509_V_FLAG_PARTIAL_CHAIN) != 1) return error.StoreInitFailed;
 
     var chain: PemCertificates = .{ .blocks = .{ .rest = chain_pem } };
     const leaf = (try chain.next(error.CertLoadFailed)) orelse return error.CertLoadFailed;
     defer c.X509_free(leaf);
     if (!isValidAt(leaf, now_epoch)) return error.CertNotCurrentlyValid;
+    if (c.X509_get_extension_flags(leaf) & c.EXFLAG_CRITICAL != 0) return error.CertCriticalExtension;
     if (c.X509_get_extension_flags(leaf) & c.EXFLAG_INVALID != 0 or
         c.X509_check_purpose(leaf, c.X509_PURPOSE_SSL_SERVER, 0) != 1) return error.CertServerPurpose;
     if (c.SSL_CTX_use_certificate(ctx, leaf) != 1) return error.CertLoadFailed;
     // The context may re-encode and release the issuers it is given, so this
-    // keeps its own reference to the last one to check the next against.
+    // keeps its own reference to the last one to check the next against, and
+    // collects all intermediates for full AWS-LC path verification (name
+    // constraints and unhandled critical extensions).
     var subject = leaf;
     var intermediates_below: usize = 0;
     var held_issuer: ?*c.X509 = null;
     defer if (held_issuer) |cert| c.X509_free(cert);
+    const untrusted = c.sk_X509_new_null() orelse return error.StoreInitFailed;
+    defer c.sk_X509_pop_free(untrusted, c.X509_free);
     while (try chain.next(error.CertChainMalformed)) |issuer| {
         defer {
-            if (held_issuer) |cert| c.X509_free(cert);
+            if (held_issuer) |prev| {
+                // Move previous issuer into untrusted intermediates; transfer its ref.
+                if (c.sk_X509_push(untrusted, prev) == 0) c.X509_free(prev);
+            }
             held_issuer = issuer;
             subject = issuer;
         }
         if (!isValidAt(issuer, now_epoch)) return error.CertNotCurrentlyValid;
+        if (c.X509_get_extension_flags(issuer) & c.EXFLAG_CRITICAL != 0) return error.CertCriticalExtension;
         if (!isCertificateAuthority(issuer)) return error.CertChainIssuerNotCa;
         if (!issued(issuer, subject)) return error.CertChainBroken;
         if (c.X509_check_purpose(issuer, c.X509_PURPOSE_SSL_SERVER, 1) != 1) return error.CertServerPurpose;
@@ -646,12 +691,15 @@ pub fn initMtlsServerIdentity(ca_pem: []const u8, chain_pem: []const u8, key_pem
             return error.CertLoadFailed;
         }
     }
+    if (held_issuer) |terminus| {
+        try verifyChainAgainstAnchor(leaf, untrusted, terminus, now_epoch);
+    }
 
     const pkey = try decodePrivateKey(key_pem);
     defer c.EVP_PKEY_free(pkey);
     if (c.X509_check_private_key(leaf, pkey) != 1) return error.KeyCertMismatch;
     if (c.SSL_CTX_use_PrivateKey(ctx, pkey) != 1) return error.KeyLoadFailed;
-    c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
+    if (ca_pem != null) c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
     return .{
         .ctx = ctx,
         .leaf_sha256 = try computeCertSha256(leaf),
@@ -672,6 +720,82 @@ pub fn serverIdentityLeafSha256(identity: *anyopaque) ![32]u8 {
     if (!build_options.enable_tls) return error.CryptoDisabled;
     const leaf = c.SSL_CTX_get0_certificate(@ptrCast(@alignCast(identity))) orelse return error.CertLoadFailed;
     return computeCertSha256(leaf);
+}
+
+/// True when the leaf in an identity context from `initServerIdentity` or
+/// `initMtlsServerIdentity` is valid for `host`. A one-label wildcard host
+/// such as `*.example.com` is covered only by a certificate name that matches
+/// every label in that position, never by one exact name below it. An IPv4
+/// or IPv6 literal is covered only by a matching IP address name.
+pub fn serverIdentityCoversHost(identity: *anyopaque, host: []const u8) error{ CryptoDisabled, CertLoadFailed, InvalidHost }!bool {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    const leaf = c.SSL_CTX_get0_certificate(@ptrCast(@alignCast(identity))) orelse return error.CertLoadFailed;
+    if (!std.mem.startsWith(u8, host, "*.")) return checkHost(leaf, host);
+    if (!hasMatchingWildcardDnsSan(leaf, host)) return false;
+    var probe_buf: [probe_host_bytes_max]u8 = undefined;
+    const probe = std.fmt.bufPrint(&probe_buf, "a{s}", .{host[1..]}) catch return error.InvalidHost;
+    return checkHost(leaf, probe);
+}
+
+fn hasMatchingWildcardDnsSan(leaf: *c.X509, wildcard_host: []const u8) bool {
+    const raw = c.X509_get_ext_d2i(leaf, c.NID_subject_alt_name, null, null) orelse return false;
+    const sans: *c.GENERAL_NAMES = @ptrCast(@alignCast(raw));
+    defer c.GENERAL_NAMES_free(sans);
+    const count = c.sk_GENERAL_NAME_num(sans);
+    for (0..count) |i| {
+        const gen = c.sk_GENERAL_NAME_value(sans, i) orelse continue;
+        if (gen.*.type != c.GEN_DNS) continue;
+        const ia5 = gen.*.d.dNSName orelse continue;
+        const len_c = c.ASN1_STRING_length(ia5);
+        if (len_c <= 0) continue;
+        const data_ptr = c.ASN1_STRING_get0_data(ia5) orelse continue;
+        const dns_name = data_ptr[0..@intCast(len_c)];
+        if (std.mem.indexOfScalar(u8, dns_name, 0) != null) continue;
+        const trimmed = if (dns_name.len > 0 and dns_name[dns_name.len - 1] == '.') dns_name[0 .. dns_name.len - 1] else dns_name;
+        if (std.ascii.eqlIgnoreCase(trimmed, wildcard_host)) return true;
+    }
+    return false;
+}
+
+fn verifyChainAgainstAnchor(
+    leaf: *c.X509,
+    untrusted: *c.stack_st_X509,
+    anchor: *c.X509,
+    now_epoch: i64,
+) error{ StoreInitFailed, CertCriticalExtension, CertNameConstraint, CertChainBroken }!void {
+    const store = c.X509_STORE_new() orelse return error.StoreInitFailed;
+    defer c.X509_STORE_free(store);
+    if (c.X509_STORE_add_cert(store, anchor) != 1) return error.StoreInitFailed;
+    if (c.X509_STORE_set_flags(store, c.X509_V_FLAG_PARTIAL_CHAIN) != 1) return error.StoreInitFailed;
+    const store_ctx = c.X509_STORE_CTX_new() orelse return error.StoreInitFailed;
+    defer c.X509_STORE_CTX_free(store_ctx);
+    if (c.X509_STORE_CTX_init(store_ctx, store, leaf, untrusted) != 1) return error.StoreInitFailed;
+    c.X509_STORE_CTX_set_time_posix(store_ctx, 0, now_epoch);
+    if (c.X509_STORE_CTX_set_purpose(store_ctx, c.X509_PURPOSE_SSL_SERVER) != 1) return error.StoreInitFailed;
+    if (c.X509_verify_cert(store_ctx) != 1) {
+        return switch (c.X509_STORE_CTX_get_error(store_ctx)) {
+            c.X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION => error.CertCriticalExtension,
+            c.X509_V_ERR_PERMITTED_VIOLATION, c.X509_V_ERR_EXCLUDED_VIOLATION => error.CertNameConstraint,
+            else => error.CertChainBroken,
+        };
+    }
+}
+
+const probe_host_bytes_max = 255;
+
+fn checkHost(leaf: *c.X509, host: []const u8) error{InvalidHost}!bool {
+    if (host.len == 0 or host.len > probe_host_bytes_max) return error.InvalidHost;
+    defer c.ERR_clear_error();
+    // A literal address is compared with IP address names only; the check
+    // returns -2 for text that is not an address.
+    var text: [probe_host_bytes_max + 1]u8 = undefined;
+    @memcpy(text[0..host.len], host);
+    text[host.len] = 0;
+    const ip_rc = c.X509_check_ip_asc(leaf, &text, 0);
+    if (ip_rc != -2) return ip_rc == 1;
+    const rc = c.X509_check_host(leaf, host.ptr, host.len, c.X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, null);
+    if (rc < 0) return error.InvalidHost;
+    return rc == 1;
 }
 
 /// True when `now_epoch` lies within the certificate's notBefore..notAfter.
@@ -1075,6 +1199,76 @@ test "initMtlsServerIdentity installs a CA, server chain and matching key and re
     try std.testing.expectError(error.CertChainMalformed, initMtlsServerIdentity(ca, truncated_chain, key, now));
     try std.testing.expectError(error.KeyLoadFailed, initMtlsServerIdentity(ca, chain, chain, now));
     try std.testing.expectError(error.KeyCertMismatch, initMtlsServerIdentity(ca, chain, client_key, now));
+    try std.testing.expectEqual(@as(u32, 0), c.ERR_peek_error());
+}
+
+test "initServerIdentity loads a chain and key without client authentication and checks host coverage" {
+    if (!build_options.enable_tls) return;
+    var harness = try LoopbackMtlsHarness.init("site.example", "DNS:site.example", "client", "URI:spiffe://sluice/client");
+    defer harness.deinit();
+    var wildcard = try issueLeaf(null, "wild.example", "DNS:*.wild.example", .server_auth, 9, 3600);
+    defer wildcard.deinit();
+    var pair = try issueLeaf(null, "a.pair.example", "DNS:a.pair.example", .server_auth, 10, 3600);
+    defer pair.deinit();
+
+    var leaf_buf: [4096]u8 = undefined;
+    var issuer_buf: [4096]u8 = undefined;
+    var chain_buf: [8192]u8 = undefined;
+    var key_buf: [4096]u8 = undefined;
+    var other_key_buf: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key_buf);
+    defer std.crypto.secureZero(u8, &other_key_buf);
+    const leaf = try exportCertPem(harness.server_leaf.cert, &leaf_buf);
+    const issuer = try exportCertPem(harness.inter_ca.cert, &issuer_buf);
+    const chain = try std.fmt.bufPrint(&chain_buf, "{s}{s}", .{ leaf, issuer });
+    const key = try exportKeyPem(harness.server_leaf.pkey, &key_buf);
+    const client_key = try exportKeyPem(harness.client_leaf.pkey, &other_key_buf);
+    const now = std.Io.Clock.real.now(std.testing.io).toSeconds();
+
+    var identity = try initServerIdentity(chain, key, now);
+    defer identity.deinit();
+    try std.testing.expectEqual(try computeCertSha256(harness.server_leaf.cert), identity.leaf_sha256);
+    try std.testing.expectEqual(@as(c_int, 0), c.SSL_CTX_get_verify_mode(@ptrCast(@alignCast(identity.ctx))));
+    try std.testing.expect(try serverIdentityCoversHost(identity.ctx, "site.example"));
+    try std.testing.expect(try serverIdentityCoversHost(identity.ctx, "SITE.example"));
+    try std.testing.expect(!try serverIdentityCoversHost(identity.ctx, "other.example"));
+    try std.testing.expect(!try serverIdentityCoversHost(identity.ctx, "*.example"));
+    try std.testing.expect(!try serverIdentityCoversHost(identity.ctx, "127.0.0.1"));
+    var ip_leaf = try issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 11, 3600);
+    defer ip_leaf.deinit();
+    var ip_buf: [4096]u8 = undefined;
+    var ip_key_buf: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &ip_key_buf);
+    var ip_identity = try initServerIdentity(try exportCertPem(ip_leaf.cert, &ip_buf), try exportKeyPem(ip_leaf.pkey, &ip_key_buf), now);
+    defer ip_identity.deinit();
+    try std.testing.expect(try serverIdentityCoversHost(ip_identity.ctx, "127.0.0.1"));
+    try std.testing.expect(try serverIdentityCoversHost(ip_identity.ctx, "localhost"));
+    try std.testing.expect(!try serverIdentityCoversHost(ip_identity.ctx, "127.0.0.2"));
+
+    var wildcard_buf: [4096]u8 = undefined;
+    var wildcard_key_buf: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &wildcard_key_buf);
+    var wild = try initServerIdentity(try exportCertPem(wildcard.cert, &wildcard_buf), try exportKeyPem(wildcard.pkey, &wildcard_key_buf), now);
+    defer wild.deinit();
+    try std.testing.expect(try serverIdentityCoversHost(wild.ctx, "*.wild.example"));
+    try std.testing.expect(try serverIdentityCoversHost(wild.ctx, "app.wild.example"));
+    try std.testing.expect(!try serverIdentityCoversHost(wild.ctx, "wild.example"));
+    try std.testing.expect(!try serverIdentityCoversHost(wild.ctx, "*.example"));
+
+    var pair_buf: [4096]u8 = undefined;
+    var pair_key_buf: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &pair_key_buf);
+    var exact = try initServerIdentity(try exportCertPem(pair.cert, &pair_buf), try exportKeyPem(pair.pkey, &pair_key_buf), now);
+    defer exact.deinit();
+    try std.testing.expect(try serverIdentityCoversHost(exact.ctx, "a.pair.example"));
+    try std.testing.expect(!try serverIdentityCoversHost(exact.ctx, "*.pair.example"));
+
+    try std.testing.expectError(error.CertLoadFailed, initServerIdentity("", key, now));
+    try std.testing.expectError(error.CertLoadFailed, initServerIdentity(key, key, now));
+    try std.testing.expectError(error.KeyLoadFailed, initServerIdentity(chain, "", now));
+    try std.testing.expectError(error.KeyLoadFailed, initServerIdentity(chain, chain, now));
+    try std.testing.expectError(error.KeyCertMismatch, initServerIdentity(chain, client_key, now));
+    try std.testing.expectError(error.CertNotCurrentlyValid, initServerIdentity(chain, key, now + 2 * 86400));
     try std.testing.expectEqual(@as(u32, 0), c.ERR_peek_error());
 }
 
@@ -1684,4 +1878,103 @@ test "exportCertPem and exportKeyPem reject undersized buffers instead of trunca
     const exact_key = try exportKeyPem(leaf.pkey, short_key[0..key_pem.len]);
     defer std.crypto.secureZero(u8, short_key[0..key_pem.len]);
     try std.testing.expectEqualStrings(key_pem, exact_key);
+}
+
+test "serverIdentityCoversHost rejects multiple exact SANs for a wildcard hostname" {
+    if (!build_options.enable_tls) return;
+    const now = std.Io.Clock.real.now(std.testing.io).toSeconds();
+    var two_exact = try issueLeaf(null, "a.wild.test", "DNS:a.wild.test,DNS:b.wild.test", .server_auth, 701, 3600);
+    defer two_exact.deinit();
+    var cert_buf: [4096]u8 = undefined;
+    var key_buf: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key_buf);
+    var id = try initServerIdentity(
+        try exportCertPem(two_exact.cert, &cert_buf),
+        try exportKeyPem(two_exact.pkey, &key_buf),
+        now,
+    );
+    defer id.deinit();
+    try std.testing.expect(try serverIdentityCoversHost(id.ctx, "a.wild.test"));
+    try std.testing.expect(try serverIdentityCoversHost(id.ctx, "b.wild.test"));
+    try std.testing.expect(!try serverIdentityCoversHost(id.ctx, "*.wild.test"));
+
+    var real_wild = try issueLeaf(null, "*.wild.test", "DNS:*.wild.test", .server_auth, 702, 3600);
+    defer real_wild.deinit();
+    var wild_id = try initServerIdentity(
+        try exportCertPem(real_wild.cert, &cert_buf),
+        try exportKeyPem(real_wild.pkey, &key_buf),
+        now,
+    );
+    defer wild_id.deinit();
+    try std.testing.expect(try serverIdentityCoversHost(wild_id.ctx, "*.wild.test"));
+    try std.testing.expect(!try serverIdentityCoversHost(wild_id.ctx, "*.other.test"));
+}
+
+test "initServerIdentity rejects issuer name constraints violations and unhandled critical extensions" {
+    if (!build_options.enable_tls) return;
+    const now = std.Io.Clock.real.now(std.testing.io).toSeconds();
+
+    // Constrained CA permitting only .allowed.test
+    const ca_pkey = try generateEcP256Key();
+    errdefer c.EVP_PKEY_free(ca_pkey);
+    const ca_cert = c.X509_new() orelse return error.CertInitFailed;
+    errdefer c.X509_free(ca_cert);
+    _ = c.X509_set_version(ca_cert, 2);
+    _ = c.ASN1_INTEGER_set(c.X509_get_serialNumber(ca_cert), 710);
+    _ = c.X509_gmtime_adj(c.X509_getm_notBefore(ca_cert), -300);
+    _ = c.X509_gmtime_adj(c.X509_getm_notAfter(ca_cert), 3600);
+    _ = c.X509_set_pubkey(ca_cert, ca_pkey);
+    const ca_name = c.X509_get_subject_name(ca_cert);
+    _ = c.X509_NAME_add_entry_by_txt(ca_name, "CN", c.MBSTRING_ASC, "Constrained CA", -1, -1, 0);
+    _ = c.X509_set_issuer_name(ca_cert, ca_name);
+    try addExt(ca_cert, ca_cert, c.NID_basic_constraints, "critical,CA:TRUE");
+    try addExt(ca_cert, ca_cert, c.NID_key_usage, "critical,keyCertSign,cRLSign");
+    try addExt(ca_cert, ca_cert, c.NID_name_constraints, "critical,permitted;DNS:.allowed.test");
+    if (c.X509_sign(ca_cert, ca_pkey, c.EVP_sha256()) == 0) return error.SignFailed;
+    var constrained_ca: KeyCertPair = .{ .cert = ca_cert, .pkey = ca_pkey };
+    defer constrained_ca.deinit();
+
+    var denied = try issueLeaf(&constrained_ca, "denied.test", "DNS:denied.test", .server_auth, 711, 3600);
+    defer denied.deinit();
+    var allowed = try issueLeaf(&constrained_ca, "ok.allowed.test", "DNS:ok.allowed.test", .server_auth, 712, 3600);
+    defer allowed.deinit();
+
+    var pem_a: [4096]u8 = undefined;
+    var pem_b: [4096]u8 = undefined;
+    var chain_buf: [8192]u8 = undefined;
+    var key_buf: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key_buf);
+
+    const ca_pem = try exportCertPem(constrained_ca.cert, &pem_b);
+    const denied_chain = try std.fmt.bufPrint(&chain_buf, "{s}{s}", .{ try exportCertPem(denied.cert, &pem_a), ca_pem });
+    try std.testing.expectError(error.CertNameConstraint, initServerIdentity(denied_chain, try exportKeyPem(denied.pkey, &key_buf), now));
+
+    const allowed_chain = try std.fmt.bufPrint(&chain_buf, "{s}{s}", .{ try exportCertPem(allowed.cert, &pem_a), ca_pem });
+    var ok_id = try initServerIdentity(allowed_chain, try exportKeyPem(allowed.pkey, &key_buf), now);
+    ok_id.deinit();
+
+    // Standalone leaf with an unknown critical extension
+    const crit_pkey = try generateEcP256Key();
+    defer c.EVP_PKEY_free(crit_pkey);
+    const crit_cert = c.X509_new() orelse return error.CertInitFailed;
+    defer c.X509_free(crit_cert);
+    _ = c.X509_set_version(crit_cert, 2);
+    _ = c.ASN1_INTEGER_set(c.X509_get_serialNumber(crit_cert), 713);
+    _ = c.X509_gmtime_adj(c.X509_getm_notBefore(crit_cert), -300);
+    _ = c.X509_gmtime_adj(c.X509_getm_notAfter(crit_cert), 3600);
+    _ = c.X509_set_pubkey(crit_cert, crit_pkey);
+    const crit_name = c.X509_get_subject_name(crit_cert);
+    _ = c.X509_NAME_add_entry_by_txt(crit_name, "CN", c.MBSTRING_ASC, "crit.test", -1, -1, 0);
+    _ = c.X509_set_issuer_name(crit_cert, crit_name);
+    try addExt(crit_cert, crit_cert, c.NID_basic_constraints, "critical,CA:FALSE");
+    try addExt(crit_cert, crit_cert, c.NID_subject_alt_name, "DNS:crit.test");
+    const ext = c.X509V3_EXT_nconf(null, null, "1.2.3.4.5.6.7", "critical,DER:0500") orelse return error.CertInitFailed;
+    defer c.X509_EXTENSION_free(ext);
+    if (c.X509_add_ext(crit_cert, ext, -1) != 1) return error.CertInitFailed;
+    if (c.X509_sign(crit_cert, crit_pkey, c.EVP_sha256()) == 0) return error.SignFailed;
+
+    try std.testing.expectError(
+        error.CertCriticalExtension,
+        initServerIdentity(try exportCertPem(crit_cert, &pem_a), try exportKeyPem(crit_pkey, &key_buf), now),
+    );
 }
