@@ -54,6 +54,7 @@ const AcmeLeaseModel = struct {
         slots: [2]LeaseSlotSummary = @splat(.{}),
         last_acquired: bool = false,
         last_released: bool = false,
+        unexpected_error: bool = false,
     };
 
     pub fn init() State {
@@ -132,22 +133,34 @@ const AcmeLeaseModel = struct {
 
         switch (action) {
             .acquire_r1_n1 => {
-                state.last_acquired = coord.tryAcquire(1, 1, state.mono_sec, ttl_sec) catch return false;
+                state.last_acquired = coord.tryAcquire(1, 1, state.mono_sec, ttl_sec) catch {
+                    state.unexpected_error = true;
+                    return true;
+                };
                 fromCoordinator(&coord, state);
                 return true;
             },
             .acquire_r1_n2 => {
-                state.last_acquired = coord.tryAcquire(1, 2, state.mono_sec, ttl_sec) catch return false;
+                state.last_acquired = coord.tryAcquire(1, 2, state.mono_sec, ttl_sec) catch {
+                    state.unexpected_error = true;
+                    return true;
+                };
                 fromCoordinator(&coord, state);
                 return true;
             },
             .acquire_r2_n1 => {
-                state.last_acquired = coord.tryAcquire(2, 1, state.mono_sec, ttl_sec) catch return false;
+                state.last_acquired = coord.tryAcquire(2, 1, state.mono_sec, ttl_sec) catch {
+                    state.unexpected_error = true;
+                    return true;
+                };
                 fromCoordinator(&coord, state);
                 return true;
             },
             .acquire_r2_n2 => {
-                state.last_acquired = coord.tryAcquire(2, 2, state.mono_sec, ttl_sec) catch return false;
+                state.last_acquired = coord.tryAcquire(2, 2, state.mono_sec, ttl_sec) catch {
+                    state.unexpected_error = true;
+                    return true;
+                };
                 fromCoordinator(&coord, state);
                 return true;
             },
@@ -192,6 +205,10 @@ const AcmeLeaseModel = struct {
                 return true;
             },
         }
+    }
+
+    pub fn inv_no_unexpected_error(state: *const State) bool {
+        return !state.unexpected_error;
     }
 
     pub fn inv_unique_occupied_resources(state: *const State) bool {
@@ -419,17 +436,6 @@ fn checkRoutePreviewOom(allocator: std.mem.Allocator) !void {
 test "route_preview.compile survives exhaustive OOM and preserves prior IngressSnapshot on failure" {
     try sinebar.checkAllAllocationFailures(std.testing.allocator, checkRoutePreviewOom, .{});
 
-    // Seed an existing serving table; OOM during a new compile must leave it untouched.
-    var table: IngressSnapshot = .{};
-    var init_diag: ?route_preview.Diagnostic = null;
-    try route_preview.compile(std.testing.allocator, sample_routes_json, &table, &init_diag);
-    const before_match = table.matchHttp("api.example.com", "/v1/items").?;
-
-    var odometer: sinebar.StepOdometer = .{};
-    var step_alloc = sinebar.StepFailingAllocator.init(std.testing.allocator);
-    step_alloc.attachOdometer(&odometer);
-    defer step_alloc.clearOdometer();
-
     const replacement_json =
         \\{
         \\  "routes": [
@@ -443,13 +449,41 @@ test "route_preview.compile survives exhaustive OOM and preserves prior IngressS
         \\}
     ;
 
-    step_alloc.armStep(0);
-    var fail_diag: ?route_preview.Diagnostic = null;
-    try std.testing.expectError(
-        error.OutOfMemory,
-        route_preview.compile(step_alloc.allocator(), replacement_json, &table, &fail_diag),
-    );
-    const after_match = table.matchHttp("api.example.com", "/v1/items").?;
-    try std.testing.expectEqual(before_match.upstream_port, after_match.upstream_port);
-    try std.testing.expectEqual(@as(?@TypeOf(before_match), null), table.matchHttp("next.example.com", "/"));
+    var odometer: sinebar.StepOdometer = .{};
+    var step_alloc = sinebar.StepFailingAllocator.init(std.testing.allocator);
+    step_alloc.attachOdometer(&odometer);
+    defer step_alloc.clearOdometer();
+
+    // Control run: measure allocation count and confirm unarmed replacement succeeds.
+    var control_table: IngressSnapshot = .{};
+    var control_diag: ?route_preview.Diagnostic = null;
+    try route_preview.compile(std.testing.allocator, sample_routes_json, &control_table, &control_diag);
+    step_alloc.armStep(null);
+    try route_preview.compile(step_alloc.allocator(), replacement_json, &control_table, &control_diag);
+    try std.testing.expectEqual(@as(u16, 9090), control_table.matchHttp("next.example.com", "/").?.upstream_port);
+    try std.testing.expect(control_table.matchHttp("api.example.com", "/v1/items") == null);
+
+    const total_allocs = odometer.alloc_ops;
+    try std.testing.expect(total_allocs >= 2);
+
+    // For every allocation failure point, a freshly seeded serving table must stay intact.
+    const cap: u16 = @intCast(@min(total_allocs, 64));
+    for (0..cap) |idx| {
+        var table: IngressSnapshot = .{};
+        var init_diag: ?route_preview.Diagnostic = null;
+        try route_preview.compile(std.testing.allocator, sample_routes_json, &table, &init_diag);
+        const saved_port: u16 = table.matchHttp("api.example.com", "/v1/items").?.upstream_port;
+        const saved_app_port: u16 = table.matchHttp("app.example.com", "/home").?.upstream_port;
+
+        odometer = .{};
+        step_alloc.armStep(@intCast(idx));
+        var fail_diag: ?route_preview.Diagnostic = null;
+        try std.testing.expectError(
+            error.OutOfMemory,
+            route_preview.compile(step_alloc.allocator(), replacement_json, &table, &fail_diag),
+        );
+        try std.testing.expectEqual(saved_port, table.matchHttp("api.example.com", "/v1/items").?.upstream_port);
+        try std.testing.expectEqual(saved_app_port, table.matchHttp("app.example.com", "/home").?.upstream_port);
+        try std.testing.expect(table.matchHttp("next.example.com", "/") == null);
+    }
 }
