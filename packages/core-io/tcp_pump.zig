@@ -12,8 +12,8 @@ const os_driver = @import("os_driver.zig");
 const poller = @import("poller.zig");
 
 pub const ConnId = u32;
-pub const conns_max_cap: u32 = 256;
-pub const events_max_cap: u32 = 512;
+pub const conns_max_cap: u32 = 1024;
+pub const events_max_cap: u32 = 2048;
 pub const tcp_chunk_bytes_max: u32 = 4096;
 pub const tx_buf_bytes: u32 = 16 * 1024;
 
