@@ -197,9 +197,16 @@ pub const PreRouteFn = *const fn (ctx: *const RequestContext) ?Response;
 
 pub const RouteDef = struct {
     method: http_wire.Method,
+    /// Optional exact wire method token (e.g. `"LOCK"`, `"UNLOCK"`). When set,
+    /// routing matches `ctx.parsed.methodToken()` against this token.
+    method_token: ?[]const u8 = null,
     path: []const u8,
     handler: HandlerFn,
     require_client_cert_prefix: ?[]const u8 = null,
+
+    pub fn effectiveMethodToken(comptime self: RouteDef) []const u8 {
+        return self.method_token orelse self.method.asText();
+    }
 };
 
 pub const ServerConfig = struct {
@@ -212,9 +219,22 @@ pub const ServerConfig = struct {
 
 fn hasExactRoute(comptime routes: []const RouteDef, comptime method: http_wire.Method, comptime target_path: []const u8) bool {
     for (routes) |r| {
-        if (r.method == method and std.mem.eql(u8, r.path, target_path)) return true;
+        if (std.mem.eql(u8, r.effectiveMethodToken(), method.asText()) and std.mem.eql(u8, r.path, target_path)) return true;
     }
     return false;
+}
+
+fn maxAllowBufBytes(comptime routes: []const RouteDef, comptime intercept_probes: bool) usize {
+    comptime {
+        var total: usize = if (intercept_probes) "GET".len else 0;
+        var count: usize = if (intercept_probes) 1 else 0;
+        for (routes) |r| {
+            if (count > 0) total += 2;
+            total += r.effectiveMethodToken().len;
+            count += 1;
+        }
+        return @max(total, 1);
+    }
 }
 
 /// Matches a route pattern supporting exact segments, `:param` captures, and trailing `/*` wildcard.
@@ -265,6 +285,11 @@ pub fn Server(comptime config: ServerConfig) type {
     comptime {
         config.limits.validate();
         assert(config.routes.len > 0);
+        for (config.routes) |r| {
+            if (r.method_token) |tok| {
+                assert(http_wire.isValidMethodToken(tok));
+            }
+        }
     }
 
     return struct {
@@ -276,6 +301,7 @@ pub fn Server(comptime config: ServerConfig) type {
         active_connections: u32 = 0,
         shed_count: u64 = 0,
         spans: telemetry.SpanRing(256) = .{},
+        allow_buf: [maxAllowBufBytes(config.routes, config.intercept_probes)]u8 = undefined,
 
         pub fn beginDrain(self: *Self) void {
             self.draining.store(true, .release);
@@ -377,35 +403,85 @@ pub fn Server(comptime config: ServerConfig) type {
                 }
             }
 
+            var matched_path = false;
+            var allow_pos: usize = 0;
+            var seen_allow: [config.routes.len + 1][]const u8 = undefined;
+            var seen_allow_count: usize = 0;
+            const probe_serves_get = config.intercept_probes and
+                ((!custom_healthz and std.mem.eql(u8, clean_path, "/healthz")) or
+                    (!custom_readyz and std.mem.eql(u8, clean_path, "/readyz")));
+            if (probe_serves_get) {
+                matched_path = true;
+                @memcpy(self.allow_buf[0..3], "GET");
+                allow_pos = 3;
+                seen_allow[0] = "GET";
+                seen_allow_count = 1;
+            }
             inline for (config.routes) |route| {
-                if (parsed.method == route.method and matchRoute(
+                if (matchRoute(
                     route.path,
                     parsed.path,
                     &ctx.params,
                     &ctx.param_count,
                     &ctx.wildcard_rest,
                 )) {
-                    if (route.require_client_cert_prefix) |prefix| {
-                        const cert = peer_cert orelse {
-                            return .{ .status = 401, .body = .{ .slice = "client cert required" } };
-                        };
-                        if (!std.mem.startsWith(u8, cert.san_uri, prefix)) {
-                            return .{ .status = 403, .body = .{ .slice = "forbidden identity" } };
+                    const method_matches = if (route.method_token) |tok|
+                        std.mem.eql(u8, parsed.methodToken(), tok)
+                    else
+                        parsed.method == route.method;
+
+                    if (method_matches) {
+                        if (route.require_client_cert_prefix) |prefix| {
+                            const cert = peer_cert orelse {
+                                return .{ .status = 401, .body = .{ .slice = "client cert required" } };
+                            };
+                            if (!std.mem.startsWith(u8, cert.san_uri, prefix)) {
+                                return .{ .status = 403, .body = .{ .slice = "forbidden identity" } };
+                            }
+                        }
+
+                        const res = route.handler(&ctx);
+                        if (trace) |t| {
+                            _ = self.spans.push(.{
+                                .trace_id = t.trace_id,
+                                .span_id = t.span_id,
+                                .start_ns = now_ns,
+                                .duration_ns = 0,
+                                .status_code = res.status,
+                            });
+                        }
+                        return res;
+                    }
+                    matched_path = true;
+                    const tok = comptime route.effectiveMethodToken();
+                    var dup = false;
+                    for (seen_allow[0..seen_allow_count]) |prev| {
+                        if (std.mem.eql(u8, prev, tok)) {
+                            dup = true;
+                            break;
                         }
                     }
-
-                    const res = route.handler(&ctx);
-                    if (trace) |t| {
-                        _ = self.spans.push(.{
-                            .trace_id = t.trace_id,
-                            .span_id = t.span_id,
-                            .start_ns = now_ns,
-                            .duration_ns = 0,
-                            .status_code = res.status,
-                        });
+                    if (!dup) {
+                        const sep: []const u8 = if (allow_pos > 0) ", " else "";
+                        @memcpy(self.allow_buf[allow_pos..][0..sep.len], sep);
+                        allow_pos += sep.len;
+                        @memcpy(self.allow_buf[allow_pos..][0..tok.len], tok);
+                        allow_pos += tok.len;
+                        seen_allow[seen_allow_count] = tok;
+                        seen_allow_count += 1;
                     }
-                    return res;
                 }
+            }
+
+            if (matched_path) {
+                var resp = Response{
+                    .status = 405,
+                    .body = .{ .slice = "method not allowed" },
+                };
+                if (allow_pos > 0) {
+                    _ = resp.addHeader("Allow", self.allow_buf[0..allow_pos]);
+                }
+                return resp;
             }
 
             return .{ .status = 404, .body = .{ .slice = "not found" } };
@@ -600,4 +676,103 @@ test {
     _ = route_preview;
     _ = conn_pipeline;
     _ = tls_filter;
+}
+
+fn stateMethodEchoHandler(ctx: *const RequestContext) Response {
+    return .{ .status = 200, .body = .{ .slice = ctx.parsed.methodToken() } };
+}
+
+test "comptime Server dispatches extension methods (LOCK/UNLOCK) and returns 405 with Allow" {
+    const ExtServer = Server(.{
+        .routes = &.{
+            .{ .method = .GET, .path = "/v1/apps", .handler = okHandler },
+            .{ .method = .POST, .path = "/v1/apps", .handler = okHandler },
+            .{ .method = .GET, .path = "/v1/state/:id", .handler = stateMethodEchoHandler },
+            .{ .method = .OTHER, .method_token = "LOCK", .path = "/v1/state/:id", .handler = stateMethodEchoHandler },
+            .{ .method = .OTHER, .method_token = "UNLOCK", .path = "/v1/state/:id", .handler = stateMethodEchoHandler },
+        },
+    });
+    var srv: ExtServer = .{};
+
+    // Extension methods reach registered handlers with exact wire token.
+    const lock_res = srv.dispatchRaw("LOCK /v1/state/prod HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 100);
+    try std.testing.expectEqual(@as(u16, 200), lock_res.status);
+    try std.testing.expectEqualStrings("LOCK", lock_res.body.slice);
+
+    const unlock_res = srv.dispatchRaw("UNLOCK /v1/state/prod HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 101);
+    try std.testing.expectEqual(@as(u16, 200), unlock_res.status);
+    try std.testing.expectEqualStrings("UNLOCK", unlock_res.body.slice);
+
+    // Extension method against a route that only allows GET/POST returns 405 with Allow.
+    const disallowed_res = srv.dispatchRaw("LOCK /v1/apps HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 102);
+    try std.testing.expectEqual(@as(u16, 405), disallowed_res.status);
+    var allow_found: ?[]const u8 = null;
+    for (disallowed_res.headerSlice()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "Allow")) allow_found = h.value;
+    }
+    try std.testing.expectEqualStrings("GET, POST", allow_found.?);
+
+    // Unknown path still returns 404.
+    const missing_res = srv.dispatchRaw("LOCK /v1/missing HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 103);
+    try std.testing.expectEqual(@as(u16, 404), missing_res.status);
+}
+
+test "Server unions Allow across overlapping patterns and respects method_token on health probes" {
+    const OverlapServer = Server(.{
+        .routes = &.{
+            .{ .method = .GET, .path = "/api/*", .handler = okHandler },
+            .{ .method = .POST, .path = "/api/users", .handler = okHandler },
+            .{ .method = .GET, .method_token = "LOCK", .path = "/healthz", .handler = stateMethodEchoHandler },
+        },
+    });
+    var srv: OverlapServer = .{};
+
+    const res = srv.dispatchRaw("DELETE /api/users HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 100);
+    try std.testing.expectEqual(@as(u16, 405), res.status);
+    var allow_found: ?[]const u8 = null;
+    for (res.headerSlice()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "Allow")) allow_found = h.value;
+    }
+    try std.testing.expectEqualStrings("GET, POST", allow_found.?);
+
+    // A LOCK /healthz route must not suppress the built-in GET /healthz probe,
+    // and DELETE /healthz includes both the built-in GET probe and LOCK in Allow.
+    const hz = srv.dispatchRaw("GET /healthz HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 101);
+    try std.testing.expectEqual(@as(u16, 200), hz.status);
+    try std.testing.expectEqualStrings("ok", hz.body.slice);
+
+    const hz_del = srv.dispatchRaw("DELETE /healthz HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 102);
+    try std.testing.expectEqual(@as(u16, 405), hz_del.status);
+    var hz_allow: ?[]const u8 = null;
+    for (hz_del.headerSlice()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "Allow")) hz_allow = h.value;
+    }
+    try std.testing.expectEqualStrings("GET, LOCK", hz_allow.?);
+
+    // Format 405 over HTTP/1 wire and verify exact status reason.
+    var wire_buf: [512]u8 = undefined;
+    const wire = try formatHttp1Response(&res, &wire_buf);
+    try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    // Four distinct 64-byte extension tokens on the same path must never truncate Allow.
+    const t1 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const t2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const t3 = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    const t4 = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+    const LongAllowServer = Server(.{
+        .routes = &.{
+            .{ .method = .OTHER, .method_token = t1, .path = "/long", .handler = okHandler },
+            .{ .method = .OTHER, .method_token = t2, .path = "/long", .handler = okHandler },
+            .{ .method = .OTHER, .method_token = t3, .path = "/long", .handler = okHandler },
+            .{ .method = .OTHER, .method_token = t4, .path = "/long", .handler = okHandler },
+        },
+    });
+    var long_srv: LongAllowServer = .{};
+    const long_res = long_srv.dispatchRaw("GET /long HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 103);
+    try std.testing.expectEqual(@as(u16, 405), long_res.status);
+    var long_allow: ?[]const u8 = null;
+    for (long_res.headerSlice()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "Allow")) long_allow = h.value;
+    }
+    try std.testing.expectEqualStrings(t1 ++ ", " ++ t2 ++ ", " ++ t3 ++ ", " ++ t4, long_allow.?);
 }

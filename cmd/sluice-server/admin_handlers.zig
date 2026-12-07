@@ -323,7 +323,10 @@ pub fn h3AppDispatch(
     var reply_scratch: [8192]u8 = undefined;
     var decision: state.admin_policy.Decision = .forbidden;
     const res: http_server.Response = dispatch: {
-        observation.method = http_wire.Method.parse(request.method);
+        observation.method = if (http_wire.isValidMethodToken(request.method))
+            (http_wire.Method.parse(request.method) orelse .OTHER)
+        else
+            null;
         // Each new request rechecks the verified peer, before CORS,
         // authorization, rate limiting or any handler runs for it. As on TCP,
         // a name too long for the buffers keeps the request served but out

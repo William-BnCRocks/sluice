@@ -233,9 +233,13 @@ pub fn Ops(comptime Self: type) type {
             const k = name[0..namelen];
             const v = value[0..valuelen];
             if (std.mem.eql(u8, k, ":method")) {
-                const n = @min(v.len, st.method.len);
-                @memcpy(st.method[0..n], v[0..n]);
-                st.method_len = @intCast(n);
+                // Reject empty or overlong :method whole instead of truncating into a different token.
+                if (v.len == 0 or v.len > st.method.len) {
+                    st.framing_error = true;
+                    return 0;
+                }
+                @memcpy(st.method[0..v.len], v);
+                st.method_len = @intCast(v.len);
             } else if (std.mem.eql(u8, k, ":path")) {
                 // A truncated prefix could match a different route, so an overlong target is refused whole.
                 if (v.len > st.path.len) {

@@ -23,7 +23,7 @@ pub const sse_event_bytes_max: usize = 4096;
 pub const h2_streams_max: u32 = 8;
 /// Per-connection-lifetime cap on timed-out or peer-reset incomplete HTTP/2 streams before evicting the slot.
 pub const h2_stream_timeouts_max: u8 = 2;
-pub const h2_method_bytes = 16;
+pub const h2_method_bytes = http_wire.method_token_bytes_max;
 pub const h2_path_bytes = 256;
 // A full DNS hostname, optional trailing dot, colon and five-digit port.
 pub const h2_authority_bytes = http_server.snapshot.host_bytes_max + 7;
@@ -267,6 +267,7 @@ pub fn statusReason(status: u16) []const u8 {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         412 => "Precondition Failed",
         413 => "Payload Too Large",
@@ -432,6 +433,12 @@ test "StreamPump formatResponseHead omits Content-Length on 304 and 204 for none
     const h204 = try formatResponseHead(&r204, &buf);
     try std.testing.expect(std.mem.indexOf(u8, h204, "Content-Length:") == null);
     try std.testing.expect(std.mem.indexOf(u8, h204, "Transfer-Encoding:") == null);
+
+    var r405 = http_server.Response{ .status = 405, .body = .{ .slice = "method not allowed" } };
+    _ = r405.addHeader("Allow", "GET, POST");
+    const h405 = try formatResponseHead(&r405, &buf);
+    try std.testing.expect(std.mem.startsWith(u8, h405, "HTTP/1.1 405 Method Not Allowed\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, h405, "Allow: GET, POST\r\n") != null);
 }
 
 // The pump exposes an IPv4 peer address. Preserve representable client
