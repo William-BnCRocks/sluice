@@ -228,22 +228,10 @@ fn maxAllowBufBytes(comptime routes: []const RouteDef, comptime intercept_probes
     comptime {
         var total: usize = if (intercept_probes) "GET".len else 0;
         var count: usize = if (intercept_probes) 1 else 0;
-        for (routes, 0..) |r, idx| {
-            const tok = r.effectiveMethodToken();
-            var dup = intercept_probes and std.mem.eql(u8, tok, "GET");
-            if (!dup) {
-                for (routes[0..idx]) |prev| {
-                    if (std.mem.eql(u8, prev.effectiveMethodToken(), tok)) {
-                        dup = true;
-                        break;
-                    }
-                }
-            }
-            if (!dup) {
-                if (count > 0) total += 2;
-                total += tok.len;
-                count += 1;
-            }
+        for (routes) |r| {
+            if (count > 0) total += 2;
+            total += r.effectiveMethodToken().len;
+            count += 1;
         }
         return @max(total, 1);
     }
