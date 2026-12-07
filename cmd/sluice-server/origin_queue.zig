@@ -24,6 +24,7 @@ pub const Job = struct {
     ev: Event,
     generation: [34]u8,
     allow_origin: ?[]const u8,
+    vary_origin: bool,
     method: wire.Method,
     sequence: u64,
     retry_safe: bool,
@@ -124,8 +125,17 @@ pub fn decodeChunkedBodyInPlace(raw: []u8) ![]u8 {
     return raw[0..wpos];
 }
 
+pub fn varyIncludesOriginOrStar(value: []const u8) bool {
+    var tokens = std.mem.splitScalar(u8, value, ',');
+    while (tokens.next()) |raw_tok| {
+        const tok = std.mem.trim(u8, raw_tok, " \t");
+        if (std.mem.eql(u8, tok, "*") or std.ascii.eqlIgnoreCase(tok, "Origin")) return true;
+    }
+    return false;
+}
+
 /// Relay a framed HTTP/1 response without the generated response header limits.
-pub fn http1Response(raw: []u8, method: wire.Method, allow_origin: ?[]const u8, out: []u8) ![]const u8 {
+pub fn http1Response(raw: []u8, method: wire.Method, allow_origin: ?[]const u8, vary_origin: bool, out: []u8) ![]const u8 {
     const head = try wire.parseHttp1ResponseHead(raw[0..@min(raw.len, wire.header_bytes_max)]);
     const bodyless = method == .HEAD or head.status < 200 or head.status == 204 or head.status == 304;
     const payload = raw[head.body_offset..];
@@ -134,19 +144,29 @@ pub fn http1Response(raw: []u8, method: wire.Method, allow_origin: ?[]const u8, 
     var w = std.Io.Writer.fixed(out);
     try w.writeAll(raw[0 .. status_end + 2]);
     var has_cors = false;
+    var has_vary_origin = false;
+    const head_bytes = raw[0..head.body_offset];
     for (head.headers[0..head.header_count]) |field| {
-        if (http.proxy.isHopByHopHeader(field.name) or http.proxy.isNamedInAnyConnectionHeader(raw[0..head.body_offset], field.name)) continue;
+        if (http.proxy.isHopByHopHeader(field.name) or http.proxy.isNamedInAnyConnectionHeader(head_bytes, field.name)) continue;
         if (std.ascii.eqlIgnoreCase(field.name, "Content-Length")) continue;
         has_cors = has_cors or std.ascii.eqlIgnoreCase(field.name, "Access-Control-Allow-Origin");
+        if (std.ascii.eqlIgnoreCase(field.name, "Vary") and varyIncludesOriginOrStar(field.value)) {
+            has_vary_origin = true;
+        }
         try w.print("{s}: {s}\r\n", .{ field.name, field.value });
     }
     if (!bodyless) {
         try w.print("Content-Length: {d}\r\n", .{body.len});
     } else if (head.status >= 200 and head.status != 204) {
-        if (head.content_length) |len| try w.print("Content-Length: {d}\r\n", .{len});
+        if (!http.proxy.isNamedInAnyConnectionHeader(head_bytes, "Content-Length")) {
+            if (head.content_length) |len| try w.print("Content-Length: {d}\r\n", .{len});
+        }
     }
     if (!has_cors) {
         if (allow_origin) |origin| try w.print("Access-Control-Allow-Origin: {s}\r\n", .{origin});
+    }
+    if (vary_origin and !has_vary_origin) {
+        try w.writeAll("Vary: Origin\r\n");
     }
     try w.writeAll("Connection: close\r\n\r\n");
     try w.writeAll(body);
@@ -312,7 +332,7 @@ pub const Scheduler = struct {
         return deadline;
     }
 
-    pub fn submit(self: *Scheduler, route: *const http.proxy.ProxyRoute, generation: [34]u8, ev: Event, method: wire.Method, raw: []const u8, allow_origin: ?[]const u8, admission: Admission) !void {
+    pub fn submit(self: *Scheduler, route: *const http.proxy.ProxyRoute, generation: [34]u8, ev: Event, method: wire.Method, raw: []const u8, allow_origin: ?[]const u8, vary_origin: bool, admission: Admission) !void {
         if (raw.len > 20480) return error.RequestTooLarge;
         const host = route.upstream_host.slice();
         const endpoint = try Endpoint.parse(if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host, route.upstream_port);
@@ -340,6 +360,7 @@ pub const Scheduler = struct {
             job.ev = ev;
             job.generation = generation;
             job.allow_origin = allow_origin;
+            job.vary_origin = vary_origin;
             job.method = method;
             const head = try wire.parseHttp1Head(raw[0..@min(raw.len, wire.header_bytes_max)]);
             job.retry_safe = (method == .GET or method == .HEAD) and
@@ -483,11 +504,11 @@ test "held origin leaves capacity for another origin and expires once across rou
     for (1..5) |id| {
         ev.conn_id = @intCast(id);
         ev.stream_id = if (id == 2) 11 else 0;
-        try scheduler.submit(&slow, old, ev, .GET, raw, null, admission);
+        try scheduler.submit(&slow, old, ev, .GET, raw, null, false, admission);
     }
     ev.conn_id = 5;
-    try std.testing.expectError(error.QueueFull, scheduler.submit(&slow, old, ev, .GET, raw, null, admission));
-    try scheduler.submit(&fast, old, ev, .GET, raw, null, admission);
+    try std.testing.expectError(error.QueueFull, scheduler.submit(&slow, old, ev, .GET, raw, null, false, admission));
+    try scheduler.submit(&fast, old, ev, .GET, raw, null, false, admission);
     const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     _ = try fast_pair.endpoint(.b).write(reply);
     scheduler.tickWith(10, old, &driver, &receipts);
@@ -497,12 +518,12 @@ test "held origin leaves capacity for another origin and expires once across rou
     scheduler.tickWith(15, old, &driver, &receipts);
     ev.conn_id = 7;
     ev.now_ns = 16;
-    try scheduler.submit(&slow, new, ev, .GET, raw, null, admission);
-    try std.testing.expectError(error.QueueFull, scheduler.submit(&slow, new, ev, .GET, raw, null, admission));
+    try scheduler.submit(&slow, new, ev, .GET, raw, null, false, admission);
+    try std.testing.expectError(error.QueueFull, scheduler.submit(&slow, new, ev, .GET, raw, null, false, admission));
     ev.conn_id = 6;
     ev.now_ns = 20;
     // The replacement route selects the fast endpoint, while the original jobs retain their selection.
-    try scheduler.submit(&fast, new, ev, .GET, raw, null, admission);
+    try scheduler.submit(&fast, new, ev, .GET, raw, null, false, admission);
     _ = try fast_pair.endpoint(.b).write(reply);
     scheduler.tickWith(21, new, &driver, &receipts);
     try std.testing.expectEqual(8002, driver.started_on[6]);
@@ -524,7 +545,7 @@ test "held origin leaves capacity for another origin and expires once across rou
 
     ev.conn_id = 1;
     ev.now_ns = request_timeout_ns + 20;
-    try scheduler.submit(&slow, new, ev, .GET, raw, null, admission);
+    try scheduler.submit(&slow, new, ev, .GET, raw, null, false, admission);
     scheduler.tickWith(ev.now_ns, new, &driver, &receipts);
     try std.testing.expect(scheduler.busy());
     scheduler.cancel(ev.conn_id, &receipts);
@@ -533,7 +554,7 @@ test "held origin leaves capacity for another origin and expires once across rou
     try std.testing.expectEqual(2, receipts.count[1]); // earlier 504, then disconnect
     try std.testing.expectEqual(1, receipts.cancellations[1]);
 
-    try scheduler.submit(&slow, new, ev, .GET, raw, null, admission);
+    try scheduler.submit(&slow, new, ev, .GET, raw, null, false, admission);
     scheduler.deinit(&receipts);
     try std.testing.expect(!scheduler.busy());
     try std.testing.expectEqual(3, receipts.count[1]);
@@ -582,12 +603,25 @@ test "http1Response strips hop-by-hop and multi-line Connection-nominated header
         "body";
     var raw_buf: [raw_lit.len]u8 = raw_lit.*;
     var out: [512]u8 = undefined;
-    const rewritten = try http1Response(&raw_buf, .GET, "https://app.example", &out);
+    const rewritten = try http1Response(&raw_buf, .GET, "https://app.example", true, &out);
     try std.testing.expect(std.mem.indexOf(u8, rewritten, "Keep-Alive:") == null);
     try std.testing.expect(std.mem.indexOf(u8, rewritten, "X-Hop-One") == null);
     try std.testing.expect(std.mem.indexOf(u8, rewritten, "X-Hop-Two") == null);
     try std.testing.expect(std.mem.indexOf(u8, rewritten, "X-Public: visible\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, rewritten, "Access-Control-Allow-Origin: https://app.example\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, rewritten, "Content-Length: 4\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "Vary: Origin\r\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, rewritten, "Connection: close\r\n\r\nbody"));
+
+    // Request without Origin still receives Vary: Origin when CORS is configured.
+    var raw_no_origin = raw_lit.*;
+    const no_origin = try http1Response(&raw_no_origin, .GET, null, true, &out);
+    try std.testing.expect(std.mem.indexOf(u8, no_origin, "Access-Control-Allow-Origin:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, no_origin, "Vary: Origin\r\n") != null);
+
+    // HEAD response with Connection-nominated Content-Length must not re-emit Content-Length.
+    const head_lit = "HTTP/1.1 200 OK\r\nConnection: Content-Length\r\nContent-Length: 42\r\n\r\n";
+    var head_buf: [head_lit.len]u8 = head_lit.*;
+    const head_out = try http1Response(&head_buf, .HEAD, null, false, &out);
+    try std.testing.expect(std.mem.indexOf(u8, head_out, "Content-Length:") == null);
 }

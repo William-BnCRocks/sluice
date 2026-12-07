@@ -1,0 +1,594 @@
+//! Unit and integration tests for sluice-server handlers, policies, and workers.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
+const core_io = @import("core_io");
+const tls = @import("tls");
+const pki = @import("pki");
+const acme = @import("acme");
+const webrtc = @import("webrtc");
+const http_wire = @import("http_wire");
+const http_middleware = @import("http_middleware");
+const http_server = @import("http_server");
+const telemetry = @import("telemetry");
+
+const state = @import("server_state.zig");
+const admin_handlers = @import("admin_handlers.zig");
+const endpoints = @import("endpoints.zig");
+const proxy_relay = @import("proxy_relay.zig");
+const acme_tls = @import("acme_tls.zig");
+const main_mod = @import("main.zig");
+
+test "upload summary is valid JSON holding raw browser backslash values" {
+    const head = "POST /upload HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\n\r\n";
+    const req = head ++
+        "--b\r\nContent-Disposition: form-data; name=\"C:\\dir\\\"\r\n\r\nab\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\\b.txt\\\"\r\n" ++
+        "Content-Type: text/plain\r\n\r\ncde\r\n--b--\r\n";
+    var out: [endpoints.upload_json_bytes_max]u8 = undefined;
+    const resp = endpoints.handleMultipartUpload(req, &out);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("application/json", resp.content_type.?);
+    const json = resp.body.slice;
+    try std.testing.expectEqualStrings(
+        "{\"parts\":2,\"total_bytes\":5,\"first_field\":\"C:\\\\dir\\\\\",\"last_filename\":\"a\\\\b.txt\\\\\"}",
+        json,
+    );
+    const Summary = struct { parts: u32, total_bytes: usize, first_field: []const u8, last_filename: []const u8 };
+    const parsed = try std.json.parseFromSlice(Summary, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u32, 2), parsed.value.parts);
+    try std.testing.expectEqual(@as(usize, 5), parsed.value.total_bytes);
+    try std.testing.expectEqualStrings("C:\\dir\\", parsed.value.first_field);
+    try std.testing.expectEqualStrings("a\\b.txt\\", parsed.value.last_filename);
+
+    var small: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(u16, 500), endpoints.handleMultipartUpload(req, &small).status);
+    const latin1 = head ++ "--b\r\nContent-Disposition: form-data; name=\"caf\xe9\"\r\n\r\nx\r\n--b--\r\n";
+    try std.testing.expectEqual(@as(u16, 400), endpoints.handleMultipartUpload(latin1, &out).status);
+}
+
+const UploadSummary = struct { parts: u32, total_bytes: usize, first_field: []const u8, last_filename: []const u8 };
+
+/// Writes a multipart /upload request into `buf`. Each part is (name byte, name length,
+/// optional filename byte and length, body length); names and filenames are runs of one byte.
+fn writeUploadRequest(buf: []u8, parts: []const struct {
+    name: u8,
+    name_len: usize,
+    filename: ?struct { byte: u8, len: usize } = null,
+    body_len: usize = 1,
+}) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try w.writeAll("POST /upload HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\n\r\n");
+    for (parts) |part| {
+        try w.writeAll("--b\r\nContent-Disposition: form-data; name=\"");
+        try w.splatByteAll(part.name, part.name_len);
+        try w.writeByte('"');
+        if (part.filename) |f| {
+            try w.writeAll("; filename=\"");
+            try w.splatByteAll(f.byte, f.len);
+            try w.writeByte('"');
+        }
+        try w.writeAll("\r\n\r\n");
+        try w.splatByteAll('x', part.body_len);
+        try w.writeAll("\r\n");
+    }
+    try w.writeAll("--b--\r\n");
+    return w.buffered();
+}
+
+test "upload JSON envelope with maximal counts fits its reserved bytes" {
+    var buf: [endpoints.upload_json_envelope_bytes_max]u8 = undefined;
+    var json: std.Io.Writer = .fixed(&buf);
+    try std.json.Stringify.value(UploadSummary{
+        .parts = std.math.maxInt(u32),
+        .total_bytes = std.math.maxInt(usize),
+        .first_field = "",
+        .last_filename = "",
+    }, .{}, &json);
+    try std.testing.expect(json.buffered().len <= endpoints.upload_json_envelope_bytes_max);
+}
+
+test "upload 240-backslash first name fits the production buffer" {
+    var req_buf: [1024]u8 = undefined;
+    const req = try writeUploadRequest(&req_buf, &.{.{ .name = '\\', .name_len = 240, .body_len = 7 }});
+    var out: [endpoints.upload_json_bytes_max]u8 = undefined;
+    const resp = endpoints.handleMultipartUpload(req, &out);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("application/json", resp.content_type.?);
+    const parsed = try std.json.parseFromSlice(UploadSummary, std.testing.allocator, resp.body.slice, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u32, 1), parsed.value.parts);
+    try std.testing.expectEqual(@as(usize, 7), parsed.value.total_bytes);
+    const backslashes: [240]u8 = @splat('\\');
+    try std.testing.expectEqualStrings(&backslashes, parsed.value.first_field);
+    try std.testing.expectEqualStrings("", parsed.value.last_filename);
+}
+
+test "upload metadata at the combined limit with worst-case escapes is accepted" {
+    // 0x01 escapes to `\u0001` (6 bytes), the widest std.json escape; the HTML pass admits it.
+    // The limit is split between the two emitted strings. The middle part's long filename and
+    // body are not emitted, so they do not count toward the limit.
+    const first_len = 300;
+    const last_len = endpoints.upload_metadata_bytes_max - first_len;
+    var req_buf: [8192]u8 = undefined;
+    const req = try writeUploadRequest(&req_buf, &.{
+        .{ .name = 0x01, .name_len = first_len },
+        .{ .name = 'm', .name_len = 1, .filename = .{ .byte = 'z', .len = 2000 }, .body_len = 4000 },
+        .{ .name = '\t', .name_len = 3, .filename = .{ .byte = 0x01, .len = last_len }, .body_len = 2 },
+    });
+    var out: [endpoints.upload_json_bytes_max]u8 = undefined;
+    const resp = endpoints.handleMultipartUpload(req, &out);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expect(resp.body.slice.len > endpoints.upload_metadata_bytes_max * endpoints.upload_json_escape_bytes_max);
+    const parsed = try std.json.parseFromSlice(UploadSummary, std.testing.allocator, resp.body.slice, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u32, 3), parsed.value.parts);
+    try std.testing.expectEqual(@as(usize, 1 + 4000 + 2), parsed.value.total_bytes);
+    const first_expected: [first_len]u8 = @splat(0x01);
+    const last_expected: [last_len]u8 = @splat(0x01);
+    try std.testing.expectEqualStrings(&first_expected, parsed.value.first_field);
+    try std.testing.expectEqualStrings(&last_expected, parsed.value.last_filename);
+}
+
+test "upload metadata one byte over the combined limit is 413" {
+    var req_buf: [2048]u8 = undefined;
+    var out: [endpoints.upload_json_bytes_max]u8 = undefined;
+    const split = try writeUploadRequest(&req_buf, &.{
+        .{ .name = 0x01, .name_len = 300 },
+        .{ .name = 'f', .name_len = 1, .filename = .{ .byte = 0x01, .len = endpoints.upload_metadata_bytes_max - 300 + 1 } },
+    });
+    const resp = endpoints.handleMultipartUpload(split, &out);
+    try std.testing.expectEqual(@as(u16, 413), resp.status);
+    try std.testing.expectEqualStrings("upload metadata too large", resp.body.slice);
+
+    const single = try writeUploadRequest(&req_buf, &.{.{ .name = '\\', .name_len = endpoints.upload_metadata_bytes_max + 1 }});
+    try std.testing.expectEqual(@as(u16, 413), endpoints.handleMultipartUpload(single, &out).status);
+}
+
+test "admin replies retain their own formatted response until consumed" {
+    var app = admin_handlers.AppServer{};
+    var first_buf: [512]u8 = undefined;
+    var second_buf: [512]u8 = undefined;
+    const first = app.dispatchRawWithContext("GET /admin/cluster/status HTTP/1.1\r\nHost: localhost\r\n\r\n", null, 0, null, &first_buf);
+    try std.testing.expectEqual(@as(u16, 200), first.status);
+    const saved = try std.testing.allocator.dupe(u8, first.body.slice);
+    defer std.testing.allocator.free(saved);
+    const second = app.dispatchRawWithContext("GET /admin/io/offload HTTP/1.1\r\nHost: localhost\r\n\r\n", null, 0, null, &second_buf);
+    try std.testing.expectEqual(@as(u16, 200), second.status);
+    try std.testing.expect(!std.mem.eql(u8, first.body.slice, second.body.slice));
+    try std.testing.expectEqualStrings(saved, first.body.slice);
+}
+
+test "provisioned renewals are queued and report the installed identity" {
+    var app = admin_handlers.AppServer{};
+    state.global_provisioned = .{ .generation = 3, .leaf_sha256 = @splat(0xab), .client_ca_sha256 = @splat(0xcd) };
+    defer state.global_provisioned = null;
+    defer state.global_ephemeral_rotate_pending.store(false, .release);
+    const demo_generation = state.global_acme_generation;
+    const demo_state = state.global_acme_client.state;
+    const installed = "\"generation\":3,\"active_cert\":\"sha256:abababababababababababababababababababababababababababababababab\"," ++
+        "\"client_ca\":\"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}";
+
+    var buf: [512]u8 = undefined;
+    const queued = app.dispatchRawWithContext("POST /admin/acme/renew HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
+    try std.testing.expectEqual(@as(u16, 202), queued.status);
+    try std.testing.expectEqualStrings("{\"queued\":true,\"source\":\"provisioned\",\"rotations_requested\":1,\"rotations_completed\":0," ++ installed, queued.body.slice);
+    try std.testing.expect(state.global_ephemeral_rotate_pending.load(.acquire));
+    const status = app.dispatchRawWithContext("GET /admin/acme/status HTTP/1.1\r\nHost: localhost\r\n\r\n", null, 0, null, &buf);
+    try std.testing.expectEqual(@as(u16, 200), status.status);
+    try std.testing.expectEqualStrings("{\"source\":\"provisioned\",\"rotations_requested\":1,\"rotations_completed\":0," ++ installed, status.body.slice);
+    try std.testing.expectEqual(demo_generation, state.global_acme_generation);
+    try std.testing.expectEqual(demo_state, state.global_acme_client.state);
+
+    const renew = "POST /admin/acme/renew HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+    _ = app.dispatchRawWithContext(renew, null, 0, null, &buf);
+    try std.testing.expectEqual(@as(?u64, 2), state.takeRequestedRotation());
+    try std.testing.expectEqual(@as(?u64, null), state.takeRequestedRotation());
+    _ = app.dispatchRawWithContext(renew, null, 0, null, &buf);
+    try std.testing.expectEqual(@as(?u64, 3), state.takeRequestedRotation());
+}
+
+test "admin revocations reach the per-request peer check" {
+    defer state.global_revocations = .{};
+    defer state.global_revocation_sync = .{};
+    var app = admin_handlers.AppServer{};
+    var buf: [512]u8 = undefined;
+    const long_serial = [_]u8{ 0x7f, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
+    var long_peer: tls.PeerCert = .{
+        .subject_cn = "long",
+        .san_uri = "",
+        .serial = 0x51C3,
+        .serial_len = long_serial.len,
+        .issuer_sha256 = @splat(0x11),
+        .sha256 = @splat(0),
+        .not_after_epoch = 0,
+    };
+    @memcpy(long_peer.serial_bytes[0..long_serial.len], &long_serial);
+    const synced_peer: tls.PeerCert = .{ .subject_cn = "synced", .san_uri = "", .serial = 701, .issuer_sha256 = @splat(0x22), .sha256 = @splat(0), .not_after_epoch = 0 };
+    const valid_peer: tls.PeerCert = .{ .subject_cn = "valid", .san_uri = "", .serial = 702, .issuer_sha256 = @splat(0x22), .sha256 = @splat(0), .not_after_epoch = 0 };
+    try std.testing.expect(!state.isRevokedPeer(&long_peer));
+
+    // Leading zero octets in the admin text match the canonical certificate serial.
+    const add = app.dispatchRawWithContext("POST /admin/revocations/add?serial=0x00007f0102030405060708090a0b0c0d0e0f HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
+    try std.testing.expectEqual(@as(u16, 200), add.status);
+    try std.testing.expect(state.isRevokedPeer(&long_peer));
+    try std.testing.expect(!state.isRevokedPeer(&synced_peer));
+
+    const sync = app.dispatchRawWithContext("POST /admin/cluster/revoke-sync/1/701 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
+    try std.testing.expectEqual(@as(u16, 200), sync.status);
+    try std.testing.expect(state.isRevokedPeer(&synced_peer));
+    try std.testing.expect(!state.isRevokedPeer(&valid_peer));
+    try std.testing.expectEqual(@as(u32, 2), state.global_revocations.count);
+}
+
+test "revocation sync takes the operator serial forms and refuses invalid serials before any change" {
+    defer state.global_revocations = .{};
+    defer state.global_revocation_sync = .{};
+    var app = admin_handlers.AppServer{};
+    var buf: [512]u8 = undefined;
+    const Case = struct { target: []const u8, status: u16, body: []const u8 };
+    for ([_]Case{
+        .{ .target = "/admin/cluster/revoke-sync/1/0", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/0x", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/0x0000", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/5q", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/18446744073709551616", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/1/701", .status = 200, .body = "{\"applied_version\":1,\"added\":1,\"revoked_count\":1}" },
+        .{ .target = "/admin/cluster/revoke-sync/2/0", .status = 400, .body = "invalid serial" },
+        // A full 20-byte serial in hex.
+        .{ .target = "/admin/cluster/revoke-sync/2/0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", .status = 200, .body = "{\"applied_version\":2,\"added\":1,\"revoked_count\":2}" },
+        // Stale and repeated deltas are acknowledged without change.
+        .{ .target = "/admin/cluster/revoke-sync/2/702", .status = 200, .body = "{\"applied_version\":2,\"added\":0,\"revoked_count\":2}" },
+        .{ .target = "/admin/cluster/revoke-sync/3/0x00000000000002BD", .status = 200, .body = "{\"applied_version\":3,\"added\":0,\"revoked_count\":2}" },
+    }) |case| {
+        var request: [256]u8 = undefined;
+        const raw = try std.fmt.bufPrint(&request, "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", .{case.target});
+        const res = app.dispatchRawWithContext(raw, null, 0, null, &buf);
+        try std.testing.expectEqual(case.status, res.status);
+        try std.testing.expectEqualStrings(case.body, res.body.slice);
+    }
+    const s20: [tls.serial_bytes_max]u8 = @splat(0x7f);
+    try std.testing.expect(state.global_revocations.isRevokedBytesWildcard(&s20));
+    try std.testing.expect(state.global_revocations.isRevokedWildcard(701));
+    try std.testing.expect(!state.global_revocations.isRevoked(702));
+}
+
+test "option values never consume the identity-source option" {
+    const Args = struct {
+        items: []const []const u8,
+        pub fn next(self: *@This()) ?[]const u8 {
+            if (self.items.len == 0) return null;
+            defer self.items = self.items[1..];
+            return self.items[0];
+        }
+    };
+    var args: Args = .{ .items = &.{ "8444", "-token-", "--mtls-provisioned-dir", "operator" } };
+    try std.testing.expectEqualStrings("8444", (try main_mod.nextOperand(&args)).?);
+    // Other values keep their existing syntax, including a leading '-'.
+    try std.testing.expectEqualStrings("-token-", (try main_mod.nextOperand(&args)).?);
+    try std.testing.expectError(error.MissingOptionValue, main_mod.nextOperand(&args));
+    try std.testing.expectEqualStrings("operator", args.next().?);
+    try std.testing.expectEqual(null, try main_mod.nextOperand(&args));
+}
+
+test "authenticated HTTP/3 requests use the deployed trust and route policy" {
+    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    var auth: admin_handlers.H3Auth = .{ .io = std.testing.io, .token = "fixture-token", .require_client_cert = true, .cors_origin = "https://ops.example" };
+    try @import("h3_auth_test.zig").run(acme_tls.initH3Tls, admin_handlers.h3AppDispatch, &auth);
+}
+
+test "HTTP/3 admission refuses guarded state changes before invoking the handler" {
+    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    const io = std.testing.io;
+    var auth: admin_handlers.H3Auth = .{ .io = io, .token = "fixture-token", .require_client_cert = false, .cors_origin = "https://ops.example" };
+    // No TLS fields are consulted by the handler in bearer-only mode.
+    var placeholder: u8 = 0;
+    var request: http_wire.quic_h3.H3Request = .{
+        .method = "POST",
+        .path = "/admin/drain",
+        .authorization = "Bearer fixture-token",
+        .ssl = &placeholder,
+        .fetch_site = null,
+        .early_data = false,
+        .preflight = false,
+        .origin = "https://outside.example",
+    };
+    var status: [8]u8 = undefined;
+    var body: [256]u8 = undefined;
+    const preflight = admin_handlers.h3AppDispatch(&auth, .{
+        .method = "OPTIONS",
+        .path = "/admin/health",
+        .authorization = null,
+        .ssl = &placeholder,
+        .fetch_site = null,
+        .early_data = false,
+        .preflight = true,
+        .origin = "https://ops.example",
+    }, &status, &body);
+    try std.testing.expectEqualStrings("204", status[0..preflight.status_len]);
+    try std.testing.expect(preflight.preflight);
+    preflight.on_handoff.?(&auth, true);
+    const origin = admin_handlers.h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("403", status[0..origin.status_len]);
+    const canceled_before = state.global_meters.locals[@backingInt(state.meters.Local.rejected)].canceled;
+    origin.on_handoff.?(&auth, false);
+    try std.testing.expectEqual(canceled_before + 1, state.global_meters.locals[@backingInt(state.meters.Local.rejected)].canceled);
+    try std.testing.expect(!state.global_draining.load(.acquire));
+
+    state.global_rate_limiter = http_middleware.TokenBucketTable(64).init(1, 1);
+    defer state.global_rate_limiter = null;
+    // Exhaust this bucket at a future test timestamp so machine speed cannot refill it.
+    try std.testing.expect(state.global_rate_limiter.?.allow(1, std.math.maxInt(i64)));
+    request.origin = "https://ops.example";
+    const limited = admin_handlers.h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("429", status[0..limited.status_len]);
+    try std.testing.expect(limited.retry_after_one_second);
+    limited.on_handoff.?(&auth, true);
+    try std.testing.expect(!state.global_draining.load(.acquire));
+}
+
+test "startup CORS origin bound admits ordinary and maximal origins only" {
+    try endpoints.validateCorsOrigin("https://app.example");
+    try endpoints.validateCorsOrigin("*");
+    const longest: [endpoints.cors_origin_bytes_max + 1]u8 = @splat('a');
+    try endpoints.validateCorsOrigin(longest[0..endpoints.cors_origin_bytes_max]);
+    try std.testing.expectError(error.CorsOriginTooLong, endpoints.validateCorsOrigin(&longest));
+    try std.testing.expectError(error.EmptyCorsOrigin, endpoints.validateCorsOrigin(""));
+    try std.testing.expectError(error.InvalidCorsOrigin, endpoints.validateCorsOrigin("https://app.example\r\nX: y"));
+    try std.testing.expectError(error.InvalidCorsOrigin, endpoints.validateCorsOrigin(" https://app.example"));
+}
+
+test "completed HTTP/3 responses reach both the push queue and the pull ring" {
+    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    const io = std.testing.io;
+    const exporter = try std.testing.allocator.create(state.SpanExporter);
+    defer std.testing.allocator.destroy(exporter);
+    try exporter.configure(std.testing.allocator, try telemetry.otlp_export.Endpoint.parse("http://127.0.0.1:9/v1/traces"), .{});
+    state.global_span_exporter = exporter;
+    defer state.global_span_exporter = null;
+    while (state.global_spans.pop()) |_| {}
+
+    var auth: admin_handlers.H3Auth = .{ .io = io, .token = "fixture-token", .require_client_cert = false, .cors_origin = null };
+    var placeholder: u8 = 0;
+    var request: http_wire.quic_h3.H3Request = .{
+        .method = "GET",
+        .path = "/healthz",
+        .authorization = null,
+        .ssl = &placeholder,
+        .fetch_site = null,
+        .early_data = false,
+        .preflight = false,
+        .origin = null,
+        .traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    };
+    var status: [8]u8 = undefined;
+    var body: [4096]u8 = undefined;
+    const before_ns: i64 = @intCast(std.Io.Clock.real.now(io).nanoseconds);
+    const health = admin_handlers.h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("200", status[0..health.status_len]);
+    health.on_handoff.?(&auth, true);
+    // A failed handoff counts as canceled and produces no span.
+    const dropped = admin_handlers.h3AppDispatch(&auth, request, &status, &body);
+    dropped.on_handoff.?(&auth, false);
+
+    const s = exporter.stats();
+    try std.testing.expectEqual(@as(u64, 1), s.accepted);
+    try std.testing.expectEqual(@as(u32, 1), s.queued);
+    const rec = exporter.items[0];
+    try std.testing.expectEqualStrings("4bf92f3577b34da6a3ce929d0e0e4736", &std.fmt.bytesToHex(rec.trace_id, .lower));
+    try std.testing.expectEqualStrings("00f067aa0ba902b7", &std.fmt.bytesToHex(rec.parent_span_id.?, .lower));
+    try std.testing.expect(!std.mem.eql(u8, &rec.span_id, &rec.parent_span_id.?));
+    try std.testing.expect(rec.start_ns >= before_ns);
+    try std.testing.expectEqual(@as(u16, 200), rec.status_code);
+    try std.testing.expectEqualStrings("GET /healthz", rec.name.slice());
+
+    request.path = "/admin/spans";
+    request.authorization = "Bearer fixture-token";
+    request.traceparent = null;
+    const pull = admin_handlers.h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("200", status[0..pull.status_len]);
+    try std.testing.expect(std.mem.indexOf(u8, body[0..pull.body_len], "\"parentSpanId\":\"00f067aa0ba902b7\",\"name\":\"GET /healthz\"") != null);
+    pull.on_handoff.?(&auth, true);
+    try std.testing.expectEqual(@as(u32, 2), exporter.stats().queued);
+    try std.testing.expectEqualStrings("GET /admin/spans", exporter.items[1].name.slice());
+}
+
+test "a stalled collector lookup leaves requests, metrics and pulls responsive and is reaped on shutdown" {
+    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const exporter = try gpa.create(state.SpanExporter);
+    defer gpa.destroy(exporter);
+    // The fixture helper stalls for 20 s, far beyond the 300 ms attempt timeout.
+    const command = [_][]const u8{ @import("otlp_test_options").resolver_fixture, "stall" };
+    try exporter.configure(gpa, try telemetry.otlp_export.Endpoint.parse("http://collector.test:4318/v1/traces"), .{
+        .flush_interval_ms = 10,
+        .attempt_timeout_ms = 300,
+        .shutdown_timeout_ms = 300,
+        .resolver_command = &command,
+    });
+    var worker = try io.concurrent(state.SpanExporter.run, .{ exporter, io });
+    var worker_live = true;
+    defer if (worker_live) exporter.shutdown(io, &worker);
+    state.global_span_exporter = exporter;
+    defer state.global_span_exporter = null;
+    while (state.global_spans.pop()) |_| {}
+
+    var auth: admin_handlers.H3Auth = .{ .io = io, .token = "fixture-token", .require_client_cert = false, .cors_origin = null };
+    var placeholder: u8 = 0;
+    var request: http_wire.quic_h3.H3Request = .{
+        .method = "GET",
+        .path = "/healthz",
+        .authorization = null,
+        .ssl = &placeholder,
+        .fetch_site = null,
+        .early_data = false,
+        .preflight = false,
+        .origin = null,
+        .traceparent = null,
+    };
+    var status: [8]u8 = undefined;
+    var body: [8192]u8 = undefined;
+    const first = admin_handlers.h3AppDispatch(&auth, request, &status, &body);
+    first.on_handoff.?(&auth, true);
+    for (0..500) |_| {
+        if (exporter.resolver.launches.load(.acquire) != 0) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(exporter.resolver.launches.load(.acquire) != 0);
+
+    // Local work completes while lookups stall and are killed at each deadline.
+    const started = std.Io.Clock.awake.now(io);
+    for (0..20) |_| {
+        const health = admin_handlers.h3AppDispatch(&auth, request, &status, &body);
+        try std.testing.expectEqualStrings("200", status[0..health.status_len]);
+        health.on_handoff.?(&auth, true);
+        try io.sleep(.fromMilliseconds(40), .awake);
+    }
+    request.authorization = "Bearer fixture-token";
+    request.path = "/metrics";
+    const metrics = admin_handlers.h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("200", status[0..metrics.status_len]);
+    const scrape = metrics.external_body.?;
+    try std.testing.expect(std.mem.indexOf(u8, scrape.bytes, "sluice_otlp_export_failed_attempts_total ") != null);
+    scrape.release(scrape.ctx);
+    metrics.on_handoff.?(&auth, true);
+    request.path = "/admin/spans";
+    const pull = admin_handlers.h3AppDispatch(&auth, request, &status, &body);
+    try std.testing.expectEqualStrings("200", status[0..pull.status_len]);
+    try std.testing.expect(std.mem.indexOf(u8, body[0..pull.body_len], "\"name\":\"GET /healthz\"") != null);
+    pull.on_handoff.?(&auth, true);
+    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 3_000);
+    try std.testing.expect(exporter.stats().failed_attempts >= 1);
+    try std.testing.expectEqual(@as(u64, 0), exporter.stats().exported);
+
+    const stopping = std.Io.Clock.awake.now(io);
+    worker_live = false;
+    exporter.shutdown(io, &worker);
+    try std.testing.expect(stopping.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 2_000);
+    try std.testing.expect(telemetry.otlp_resolve.helperReleased(exporter.resolver.last_helper.load(.acquire)));
+    try std.testing.expect(!telemetry.otlp_resolve.unreapedChildExists());
+    const s = exporter.stats();
+    try std.testing.expectEqual(s.accepted, s.dropped_export_failed);
+    try std.testing.expectEqual(@as(u64, 23), s.accepted);
+}
+
+test {
+    _ = state.meters;
+    _ = state.admin_policy;
+    _ = state.routes;
+}
+
+test "a STUN worker canceled while it answers a datagram exits instead of waiting for the next one" {
+    var script: acme_tls.ScriptedStun = .{ .outcomes = &.{null}, .cancel_sends = true };
+    script.run(4);
+    try std.testing.expectEqual(@as(usize, 1), script.sends);
+    try std.testing.expectEqual(@as(usize, 1), script.receives);
+}
+
+test "a STUN worker skips per-datagram receive errors without spending its budget, and stops on fatal ones" {
+    // A budget of one still answers the request behind two per-datagram errors, then stops.
+    var transient: acme_tls.ScriptedStun = .{ .outcomes = &.{ error.PortUnreachable, error.MessageOversize, null, null } };
+    transient.run(1);
+    try std.testing.expectEqual(@as(usize, 3), transient.receives);
+    try std.testing.expectEqual(@as(usize, 1), transient.sends);
+
+    // A descriptor or resource error ends the worker on the spot, budget left or not.
+    var fatal: acme_tls.ScriptedStun = .{ .outcomes = &.{ error.MessageOversize, error.SystemResources, null } };
+    fatal.run(4);
+    try std.testing.expectEqual(@as(usize, 2), fatal.receives);
+    try std.testing.expectEqual(@as(usize, 0), fatal.sends);
+}
+
+test "the cancelation signal mask is unblocked for workers and restored as inherited" {
+    if (!main_mod.CancelationSignalMask.supported) return error.SkipZigTest;
+    // The mask is per thread, so this changes only the test runner's own thread, and the
+    // runner's mask is put back on every path. No signal is raised.
+    var original: std.posix.sigset_t = undefined;
+    std.posix.sigprocmask(std.posix.SIG.SETMASK, null, &original);
+    defer std.posix.sigprocmask(std.posix.SIG.SETMASK, &original, null);
+
+    var io_only = std.posix.sigemptyset();
+    std.posix.sigaddset(&io_only, .IO);
+    for ([_]bool{ true, false }) |inherited_blocked| {
+        const how: u32 = if (inherited_blocked) std.posix.SIG.BLOCK else std.posix.SIG.UNBLOCK;
+        std.posix.sigprocmask(how, &io_only, null);
+
+        const mask = main_mod.CancelationSignalMask.unblock();
+        var current: std.posix.sigset_t = undefined;
+        std.posix.sigprocmask(std.posix.SIG.SETMASK, null, &current);
+        try std.testing.expect(!std.posix.sigismember(&current, .IO));
+
+        mask.restore();
+        std.posix.sigprocmask(std.posix.SIG.SETMASK, null, &current);
+        try std.testing.expectEqual(inherited_blocked, std.posix.sigismember(&current, .IO));
+    }
+}
+
+test "proxy_relay.handleReverseProxy fails closed on unparsable upstream host without dialing loopback" {
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+    defer listener.close(io);
+
+    var route = http_server.proxy.ProxyRoute{};
+    try route.host.set("app.example.com");
+    try route.path_prefix.set("/");
+    try route.upstream_host.set("unparsable.example.invalid");
+    route.upstream_port = listener.bound_addr.port;
+
+    var out: [4096]u8 = undefined;
+    const req = "GET /hello HTTP/1.1\r\nHost: app.example.com\r\n\r\n";
+    const res = proxy_relay.handleReverseProxy(io, &route, req, .GET, .{ 127, 0, 0, 1 }, &out);
+    try std.testing.expect(!res.valid_upstream);
+    try std.testing.expectEqual(@as(u16, 502), res.status);
+    // Confirm zero loopback connection attempts reached the listener.
+    try std.testing.expect((try listener.acceptIfReady()) == null);
+
+    // Positive control: a valid loopback upstream connects and reaches the same listener.
+    try route.upstream_host.set("127.0.0.1");
+    var client_conn = try core_io.os_driver.TcpStream.connect(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port });
+    defer client_conn.close(io);
+    var accepted = (try listener.acceptIfReady()).?;
+    defer accepted.close(io);
+}
+
+test "proxy_relay.handleReverseProxyWithTimeouts returns 504 on expired connect deadline and stalled upstream" {
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
+    defer listener.close(io);
+
+    var route = http_server.proxy.ProxyRoute{};
+    try route.host.set("app.example.com");
+    try route.path_prefix.set("/");
+    try route.upstream_host.set("127.0.0.1");
+    route.upstream_port = listener.bound_addr.port;
+
+    var out: [4096]u8 = undefined;
+    const req = "GET /slow HTTP/1.1\r\nHost: app.example.com\r\n\r\n";
+
+    // Connect deadline of 0 ms expires immediately -> 504 Gateway Timeout.
+    const expired_connect = proxy_relay.handleReverseProxyWithTimeouts(io, &route, req, .GET, .{ 127, 0, 0, 1 }, &out, 0, 500);
+    try std.testing.expect(!expired_connect.valid_upstream);
+    try std.testing.expectEqual(@as(u16, 504), expired_connect.status);
+
+    // Accepted connection that never replies hits the bounded I/O deadline -> 504 Gateway Timeout.
+    const stalled = proxy_relay.handleReverseProxyWithTimeouts(io, &route, req, .GET, .{ 127, 0, 0, 1 }, &out, 1_000, 100);
+    try std.testing.expect(!stalled.valid_upstream);
+    try std.testing.expectEqual(@as(u16, 504), stalled.status);
+    if (try listener.acceptIfReady()) |accepted_conn| {
+        var c = accepted_conn;
+        c.close(io);
+    }
+}
+
+test "acme_tls.acmeHttpExchange rejects unparsable ACME host fail-closed" {
+    const io = std.testing.io;
+    var out: [256]u8 = undefined;
+    try std.testing.expectError(
+        error.InvalidAcmeHost,
+        acme_tls.acmeHttpExchange(io, "not-an-ip.example.invalid", 14000, "GET", "/directory", "", &out),
+    );
+}
