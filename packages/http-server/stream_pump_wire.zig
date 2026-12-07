@@ -13,8 +13,8 @@ const http_server = @import("root.zig");
 pub const c = if (build_options.enable_h2) http_wire.c_cores.c else struct {};
 
 pub const ConnId = u32;
-pub const conns_max_cap: u32 = 256;
-pub const events_max_cap: u32 = 512;
+pub const conns_max_cap: u32 = 1024;
+pub const events_max_cap: u32 = 2048;
 pub const req_buf_bytes: u32 = http_wire.header_bytes_max;
 pub const tx_buf_bytes: u32 = 32 * 1024;
 pub const ws_payload_bytes_max: u32 = 4096;
