@@ -1,0 +1,507 @@
+//! stream_pump_h2: HTTP/2 session lifecycle, nghttp2 callbacks, and response submission for `StreamPump`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const core_io = @import("core_io");
+const http_wire = @import("http_wire");
+const http_server = @import("root.zig");
+const wire = @import("stream_pump_wire.zig");
+
+const c = wire.c;
+const ConnId = wire.ConnId;
+const ConnMode = wire.ConnMode;
+const CloseReason = wire.CloseReason;
+const H2StreamSlot = wire.H2StreamSlot;
+const h2_streams_max = wire.h2_streams_max;
+const h2_stream_timeouts_max = wire.h2_stream_timeouts_max;
+const h2_method_bytes = wire.h2_method_bytes;
+const h2_path_bytes = wire.h2_path_bytes;
+const h2_authority_bytes = wire.h2_authority_bytes;
+const h2_extra_header_bytes = wire.h2_extra_header_bytes;
+const h2_extra_header_reserve_bytes = wire.h2_extra_header_reserve_bytes;
+const h2_auth_line_bytes = wire.h2_auth_line_bytes;
+const h2_body_bytes = wire.h2_body_bytes;
+const h2_resp_buf_bytes = wire.h2_resp_buf_bytes;
+const tx_buf_bytes = wire.tx_buf_bytes;
+const isBodylessStatus = wire.isBodylessStatus;
+const forbidsContentLengthHeader = wire.forbidsContentLengthHeader;
+const hasExplicitContentLength = wire.hasExplicitContentLength;
+const releaseResponseBodyIfStream = wire.releaseResponseBodyIfStream;
+const makeNv = wire.makeNv;
+const h2DataReadCb = wire.h2DataReadCb;
+
+pub fn Ops(comptime Self: type) type {
+    const use_h2 = Self.use_h2;
+    const ConnSlot = Self.ConnSlot;
+    const H2CbCtx = Self.H2CbCtx;
+    const max_events = Self.max_events_count;
+
+    return struct {
+        pub fn submitH2Response(
+            self: *Self,
+            conn_id: ConnId,
+            stream_id: i32,
+            resp: *const http_server.Response,
+            flush_now: bool,
+        ) !void {
+            assert(stream_id > 0);
+            if (comptime !use_h2) return error.H2Disabled;
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (slot.mode != .http2) return error.InvalidConnMode;
+            const h2_sess = slot.h2_sess orelse return error.InvalidConnMode;
+            const st = slot.findH2Stream(stream_id) orelse return error.UnknownStream;
+
+            if (resp.status >= 100 and resp.status < 200) {
+                releaseResponseBodyIfStream(resp);
+                const err_resp = http_server.Response{ .status = 500, .body = .{ .slice = "internal error" } };
+                return submitH2Response(self, conn_id, stream_id, &err_resp, flush_now);
+            }
+
+            const is_head_req = std.ascii.eqlIgnoreCase(st.method[0..st.method_len], "HEAD");
+            const suppress_body = is_head_req or isBodylessStatus(resp.status);
+
+            var status_buf: [8]u8 = undefined;
+            const status_str = std.fmt.bufPrint(&status_buf, "{d}", .{resp.status}) catch "500";
+
+            var nvs: [http_server.response_headers_max + 4]c.nghttp2_nv = undefined;
+            var nv_count: usize = 0;
+            nvs[nv_count] = makeNv(":status", status_str);
+            nv_count += 1;
+
+            if (resp.content_type) |ct| {
+                if (http_server.isCleanHeaderValue(ct)) {
+                    nvs[nv_count] = makeNv("content-type", ct);
+                    nv_count += 1;
+                }
+            }
+
+            var ra_buf: [16]u8 = undefined;
+            if (resp.retry_after_sec) |sec| {
+                if (std.fmt.bufPrint(&ra_buf, "{d}", .{sec})) |ra_str| {
+                    nvs[nv_count] = makeNv("retry-after", ra_str);
+                    nv_count += 1;
+                } else |_| {}
+            }
+
+            var lower_names: [http_server.response_headers_max][64]u8 = undefined;
+            for (resp.headerSlice(), 0..) |hdr, hi| {
+                if (!http_server.isCleanHeaderToken(hdr.name) or !http_server.isCleanHeaderValue(hdr.value)) continue;
+                if (hdr.name.len > 64) continue;
+                if (std.ascii.eqlIgnoreCase(hdr.name, "transfer-encoding") or
+                    std.ascii.eqlIgnoreCase(hdr.name, "connection") or
+                    std.ascii.eqlIgnoreCase(hdr.name, "keep-alive") or
+                    std.ascii.eqlIgnoreCase(hdr.name, "upgrade") or
+                    std.ascii.eqlIgnoreCase(hdr.name, "proxy-connection"))
+                {
+                    continue;
+                }
+                if (forbidsContentLengthHeader(resp.status) and std.ascii.eqlIgnoreCase(hdr.name, "content-length")) {
+                    continue;
+                }
+                for (hdr.name, 0..) |ch, ci| {
+                    lower_names[hi][ci] = std.ascii.toLower(ch);
+                }
+                nvs[nv_count] = makeNv(lower_names[hi][0..hdr.name.len], hdr.value);
+                nv_count += 1;
+            }
+
+            st.resp_len = 0;
+            st.resp_off = 0;
+            st.body_stream.clear();
+            if (suppress_body) {
+                releaseResponseBodyIfStream(resp);
+            } else switch (resp.body) {
+                .empty => {},
+                .slice => |s| {
+                    if (s.len <= st.resp_buf.len) {
+                        @memcpy(st.resp_buf[0..s.len], s);
+                        st.resp_len = @intCast(s.len);
+                    } else {
+                        st.body_stream = .{ .slice = .{ .data = s, .off = 0 } };
+                    }
+                },
+                .file_region => |fr| {
+                    if (comptime builtin.os.tag == .windows) {
+                        if (fr.len > 0) {
+                            st.request_dispatched = false;
+                            _ = c.nghttp2_submit_rst_stream(h2_sess, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_INTERNAL_ERROR);
+                            if (flush_now) {
+                                flushH2Tx(self, slot);
+                                Self.io_ops.drainFilterIntoTx(self, slot);
+                            }
+                            return error.UnsupportedBodySource;
+                        }
+                    }
+                    st.body_stream = .{ .file_region = .{ .fd = fr.fd, .offset = fr.offset, .remaining = fr.len } };
+                },
+                .stream => |bs| {
+                    st.body_stream = .{ .stream = .{ .ctx = bs.ctx, .nextFn = bs.nextFn, .releaseFn = bs.releaseFn } };
+                },
+            }
+
+            var provider = c.nghttp2_data_provider2{
+                .source = .{ .ptr = st },
+                .read_callback = h2DataReadCb,
+            };
+            const provider_ptr: [*c]const c.nghttp2_data_provider2 = if (suppress_body) null else &provider;
+            const rc = c.nghttp2_submit_response2(h2_sess, stream_id, &nvs, nv_count, provider_ptr);
+            if (rc != 0) {
+                st.body_stream.clear();
+                return error.H2SubmitFailed;
+            }
+            st.response_submitted = true;
+
+            if (flush_now) {
+                flushH2Tx(self, slot);
+                Self.io_ops.drainFilterIntoTx(self, slot);
+            }
+            self.flushPendingEvents();
+        }
+
+        pub fn h2OnBeginHeaders(
+            _: ?*c.nghttp2_session,
+            frame: [*c]const c.nghttp2_frame,
+            user_data: ?*anyopaque,
+        ) callconv(.c) c_int {
+            if (frame.*.hd.type != c.NGHTTP2_HEADERS or frame.*.headers.cat != c.NGHTTP2_HCAT_REQUEST) return 0;
+            const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
+            const self = cb_ctx.pump orelse return 0;
+            const slot = &self.slots[cb_ctx.slot_idx];
+            if (self.draining) {
+                if (slot.h2_sess) |hs| {
+                    _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
+                }
+                return 0;
+            }
+            if (slot.getOrAllocH2Stream(frame.*.hd.stream_id, cb_ctx.now_ns)) |_| {
+                slot.request_started_ns = null;
+            } else {
+                if (cb_ctx.last_refused_stream_id != frame.*.hd.stream_id) {
+                    cb_ctx.last_refused_stream_id = frame.*.hd.stream_id;
+                    if (slot.h2_sess) |hs| {
+                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
+                    }
+                }
+                if (!slot.hasAnyActiveH2Stream() and slot.request_started_ns == null) {
+                    slot.request_started_ns = cb_ctx.now_ns;
+                }
+            }
+            return 0;
+        }
+
+        pub fn h2OnHeader(
+            _: ?*c.nghttp2_session,
+            frame: [*c]const c.nghttp2_frame,
+            name: [*c]const u8,
+            namelen: usize,
+            value: [*c]const u8,
+            valuelen: usize,
+            _: u8,
+            user_data: ?*anyopaque,
+        ) callconv(.c) c_int {
+            if (frame.*.hd.type != c.NGHTTP2_HEADERS or frame.*.headers.cat != c.NGHTTP2_HCAT_REQUEST) return 0;
+            const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
+            const self = cb_ctx.pump orelse return 0;
+            const slot = &self.slots[cb_ctx.slot_idx];
+            if (self.draining) {
+                if (slot.findH2Stream(frame.*.hd.stream_id)) |existing| {
+                    if (!existing.request_dispatched and !existing.request_ready) {
+                        existing.reset();
+                        if (slot.h2_sess) |hs| {
+                            _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
+                        }
+                        return 0;
+                    }
+                } else {
+                    if (slot.h2_sess) |hs| {
+                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
+                    }
+                    return 0;
+                }
+            }
+            const st = slot.getOrAllocH2Stream(frame.*.hd.stream_id, cb_ctx.now_ns) orelse {
+                if (cb_ctx.last_refused_stream_id != frame.*.hd.stream_id) {
+                    cb_ctx.last_refused_stream_id = frame.*.hd.stream_id;
+                    if (slot.h2_sess) |hs| {
+                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
+                    }
+                }
+                return 0;
+            };
+            const k = name[0..namelen];
+            const v = value[0..valuelen];
+            if (std.mem.eql(u8, k, ":method")) {
+                const n = @min(v.len, st.method.len);
+                @memcpy(st.method[0..n], v[0..n]);
+                st.method_len = @intCast(n);
+            } else if (std.mem.eql(u8, k, ":path")) {
+                // A truncated prefix could match a different route, so an overlong target is refused whole.
+                if (v.len > st.path.len) {
+                    st.target_too_long = true;
+                    return 0;
+                }
+                @memcpy(st.path[0..v.len], v);
+                st.path_len = @intCast(v.len);
+            } else if (std.mem.eql(u8, k, ":scheme")) {
+                // All pseudo-headers precede Host on a valid request.
+                st.default_port = if (std.ascii.eqlIgnoreCase(v, "https")) 443 else if (std.ascii.eqlIgnoreCase(v, "http")) 80 else null;
+            } else if (std.mem.eql(u8, k, ":authority")) {
+                st.recordAuthority(v, .pseudo);
+            } else if (std.ascii.eqlIgnoreCase(k, "host")) {
+                st.recordAuthority(v, .host);
+            } else if (k.len > 0 and k[0] != ':') {
+                if (std.ascii.eqlIgnoreCase(k, "content-length")) {
+                    const trimmed = std.mem.trim(u8, v, " \t");
+                    const parsed_cl = std.fmt.parseInt(u32, trimmed, 10) catch {
+                        st.framing_error = true;
+                        return 0;
+                    };
+                    if (st.content_length_hdr) |prev| {
+                        if (prev != parsed_cl) st.framing_error = true;
+                    } else {
+                        st.content_length_hdr = parsed_cl;
+                    }
+                    if (parsed_cl > self.cfg.max_body_bytes or parsed_cl > st.body_buf.len) {
+                        st.body_overflow = true;
+                    }
+                    return 0;
+                }
+                if (std.ascii.eqlIgnoreCase(k, "authorization")) {
+                    if (st.authorization_len != null or v.len > st.authorization.len) {
+                        st.framing_error = true;
+                    } else {
+                        @memcpy(st.authorization[0..v.len], v);
+                        st.authorization_len = @intCast(v.len);
+                    }
+                    return 0;
+                }
+                const need = k.len + 2 + v.len + 2;
+                if (st.extra_hdrs_len + need <= st.extra_hdrs.len) {
+                    var pos: usize = st.extra_hdrs_len;
+                    @memcpy(st.extra_hdrs[pos .. pos + k.len], k);
+                    pos += k.len;
+                    st.extra_hdrs[pos] = ':';
+                    st.extra_hdrs[pos + 1] = ' ';
+                    pos += 2;
+                    @memcpy(st.extra_hdrs[pos .. pos + v.len], v);
+                    pos += v.len;
+                    st.extra_hdrs[pos] = '\r';
+                    st.extra_hdrs[pos + 1] = '\n';
+                    pos += 2;
+                    st.extra_hdrs_len = @intCast(pos);
+                } else {
+                    st.framing_error = true;
+                }
+            }
+            return 0;
+        }
+
+        pub fn h2OnDataChunk(
+            _: ?*c.nghttp2_session,
+            _: u8,
+            stream_id: i32,
+            data: [*c]const u8,
+            len: usize,
+            user_data: ?*anyopaque,
+        ) callconv(.c) c_int {
+            const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
+            const self = cb_ctx.pump orelse return 0;
+            const slot = &self.slots[cb_ctx.slot_idx];
+            const st = slot.findH2Stream(stream_id) orelse return 0;
+            if (self.draining and !st.request_dispatched and !st.request_ready) return 0;
+            const avail = st.body_buf.len - st.body_len;
+            if (len > avail or @as(u64, st.body_len) + len > self.cfg.max_body_bytes) {
+                st.body_overflow = true;
+                return 0;
+            }
+            if (len > 0) {
+                @memcpy(st.body_buf[st.body_len .. st.body_len + len], data[0..len]);
+                st.body_len += @intCast(len);
+            }
+            return 0;
+        }
+
+        pub fn h2OnFrameRecv(
+            _: ?*c.nghttp2_session,
+            frame: [*c]const c.nghttp2_frame,
+            user_data: ?*anyopaque,
+        ) callconv(.c) c_int {
+            const ftype = frame.*.hd.type;
+            if (user_data) |ud| {
+                const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(ud));
+                if (cb_ctx.pump) |self| {
+                    const slot = &self.slots[cb_ctx.slot_idx];
+                    if (ftype == c.NGHTTP2_HEADERS) {
+                        if (slot.findH2Stream(frame.*.hd.stream_id)) |st_hdr| {
+                            st_hdr.headers_done = true;
+                            slot.request_started_ns = null;
+                        }
+                    }
+                }
+            }
+            if ((ftype == c.NGHTTP2_HEADERS or ftype == c.NGHTTP2_DATA) and (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) != 0) {
+                const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
+                const self = cb_ctx.pump orelse return 0;
+                const slot = &self.slots[cb_ctx.slot_idx];
+                if (self.draining) {
+                    if (slot.findH2Stream(frame.*.hd.stream_id)) |st| {
+                        if (!st.request_dispatched and !st.request_ready) st.reset();
+                    }
+                    if (slot.h2_sess) |hs| {
+                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
+                    }
+                    return 0;
+                }
+                const st = slot.findH2Stream(frame.*.hd.stream_id) orelse return 0;
+                if (st.target_too_long) {
+                    const err_resp = http_server.Response{ .status = 414, .body = .{ .slice = "uri too long" } };
+                    submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                    return 0;
+                }
+                if (st.body_overflow) {
+                    const err_resp = http_server.Response{ .status = 413, .body = .{ .slice = "payload too large" } };
+                    submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                    return 0;
+                }
+                if (st.framing_error or (st.content_length_hdr != null and st.content_length_hdr.? != st.body_len)) {
+                    const err_resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
+                    submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                    return 0;
+                }
+                const raw_len = st.buildRawHttp1();
+                if (raw_len > 0) {
+                    st.raw_req_len = @intCast(raw_len);
+                    st.ready_now_ns = cb_ctx.now_ns;
+                    if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
+                        .conn_id = slot.conn_id,
+                        .slot_idx = cb_ctx.slot_idx,
+                        .stream_id = st.stream_id,
+                        .raw_len = raw_len,
+                        .now_ns = cb_ctx.now_ns,
+                        .peer_addr = slot.peer_addr,
+                    } })) {
+                        st.request_ready = false;
+                        st.request_dispatched = true;
+                    } else {
+                        st.request_ready = true;
+                    }
+                } else {
+                    const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
+                    submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                }
+            }
+            return 0;
+        }
+
+        pub fn h2OnStreamClose(
+            _: ?*c.nghttp2_session,
+            stream_id: i32,
+            _: u32,
+            user_data: ?*anyopaque,
+        ) callconv(.c) c_int {
+            const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
+            const self = cb_ctx.pump orelse return 0;
+            const slot = &self.slots[cb_ctx.slot_idx];
+            if (slot.findH2Stream(stream_id)) |st| {
+                if (!self.draining and !st.request_ready and !st.request_dispatched and !st.rst_submitted and !st.response_submitted) {
+                    slot.h2_stream_timeouts +|= 1;
+                }
+                st.reset();
+            }
+            return 0;
+        }
+
+        pub fn h2SendCb(
+            _: ?*c.nghttp2_session,
+            data: [*c]const u8,
+            length: usize,
+            _: c_int,
+            user_data: ?*anyopaque,
+        ) callconv(.c) isize {
+            const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return c.NGHTTP2_ERR_CALLBACK_FAILURE));
+            const self = cb_ctx.pump orelse return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+            const slot = &self.slots[cb_ctx.slot_idx];
+            Self.io_ops.drainFilterIntoTx(self, slot);
+            if ((slot.tx_len - slot.tx_off) > (tx_buf_bytes / 2)) {
+                return c.NGHTTP2_ERR_WOULDBLOCK;
+            }
+            const written = slot.filter.writePlainPartial(data[0..length]) catch return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+            if (written == 0) return c.NGHTTP2_ERR_WOULDBLOCK;
+            Self.io_ops.drainFilterIntoTx(self, slot);
+            return @intCast(written);
+        }
+
+        pub fn flushH2Tx(self: *Self, slot: *ConnSlot) void {
+            if (comptime !use_h2) return;
+            const h2_sess = slot.h2_sess orelse return;
+            slot.h2_cb_ctx.pump = self;
+            const rc = c.nghttp2_session_send(h2_sess);
+            Self.io_ops.drainFilterIntoTx(self, slot);
+            if (rc < 0) {
+                self.releaseSlot(slot, true, .tls_error);
+            }
+        }
+
+        pub fn initSlotH2(self: *Self, idx: usize, now_ns: i64) bool {
+            if (comptime !use_h2) return false;
+            const slot = &self.slots[idx];
+            const cbs = self.h2_cbs orelse return false;
+            const opts = self.h2_opts orelse return false;
+            slot.h2_cb_ctx = .{ .pump = self, .slot_idx = @intCast(idx), .now_ns = now_ns };
+            var sess: ?*c.nghttp2_session = null;
+            if (c.nghttp2_session_server_new2(&sess, cbs, &slot.h2_cb_ctx, opts) != 0) return false;
+            slot.h2_sess = sess;
+            slot.mode = .http2;
+            slot.request_started_ns = now_ns;
+            const iv = [_]c.nghttp2_settings_entry{
+                .{ .settings_id = c.NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, .value = h2_streams_max },
+            };
+            _ = c.nghttp2_submit_settings(sess, c.NGHTTP2_FLAG_NONE, &iv, iv.len);
+            flushH2Tx(self, slot);
+            return true;
+        }
+
+        pub fn stepSlotH2(self: *Self, idx: usize, now_ns: i64) void {
+            if (comptime !use_h2) return;
+            const slot = &self.slots[idx];
+            const h2_sess = slot.h2_sess orelse return;
+            slot.h2_cb_ctx.pump = self;
+            slot.h2_cb_ctx.slot_idx = @intCast(idx);
+            slot.h2_cb_ctx.now_ns = now_ns;
+
+            var tmp: [8192]u8 = undefined;
+            var reads: u32 = 0;
+            while (reads < 16) : (reads += 1) {
+                if (self.ev_count >= max_events or slot.hasReadyH2Stream()) {
+                    slot.backpressure_paused = true;
+                    break;
+                }
+                switch (slot.filter.readPlain(&tmp)) {
+                    .bytes => |n| {
+                        slot.last_activity_ns = now_ns;
+                        if (n > 0 and !slot.hasAnyActiveH2Stream() and slot.request_started_ns == null) {
+                            slot.request_started_ns = now_ns;
+                        }
+                        const consumed = c.nghttp2_session_mem_recv2(h2_sess, &tmp, n);
+                        if (consumed < 0) {
+                            self.releaseSlot(slot, true, .tls_error);
+                            return;
+                        }
+                        if (self.cfg.request_timeout_ns > 0 and slot.h2_stream_timeouts >= h2_stream_timeouts_max) {
+                            self.releaseSlot(slot, true, .request_timeout);
+                            return;
+                        }
+                    },
+                    .want_io => break,
+                    .eof, .err => {
+                        self.releaseSlot(slot, true, .peer_eof);
+                        return;
+                    },
+                }
+            }
+            flushH2Tx(self, slot);
+        }
+    };
+}
