@@ -24,6 +24,11 @@
             .hash = "N-V-__8AAH_2bQAhrkdRZiprwilVmoiAT3z3biWSfAOTQtu6",
             .lazy = true,
         },
+        .sinebar = .{
+            .url = "https://github.com/William-BnCRocks/sinebar/archive/b2d2894886daabe367112db15bcc7fbe7a1782d2.tar.gz",
+            .hash = "sinebar-0.1.0-X9PGUZVJCwCBFnPInKTPe68JhRE5IL7-TOsySPr80kKC",
+            .lazy = true,
+        },
     },
     .paths = .{
         "build.zig",
