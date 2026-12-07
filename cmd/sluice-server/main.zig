@@ -132,6 +132,7 @@ pub fn main(init: std.process.Init) !void {
     var h3_probe_path: []const u8 = "/healthz";
     var otlp_endpoint: ?[]const u8 = null;
     var otlp_timeout_ms: u32 = 2_000;
+    var unknown_sni: http_server.tls_filter.UnknownSniPolicy = .default_certificate;
 
     // Parsed once. Option values point into the iterator's storage on
     // Windows, so it lives until main returns, after every consumer.
@@ -234,6 +235,9 @@ pub fn main(init: std.process.Init) !void {
             const t_str = (try nextOperand(&args)) orelse return error.MissingOtlpTimeout;
             otlp_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch return error.InvalidOtlpTimeout;
             if (otlp_timeout_ms == 0) return error.InvalidOtlpTimeout;
+        } else if (std.mem.eql(u8, arg, "--unknown-sni")) {
+            const policy_str = (try nextOperand(&args)) orelse return error.MissingUnknownSniPolicy;
+            unknown_sni = try state.sni.parseUnknownSniPolicy(policy_str);
         }
     }
 
@@ -250,6 +254,7 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
                 "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n" ++
                 "                     [--otlp-endpoint http[s]://<host>[:port][/path]] [--otlp-timeout-ms <n>]\n" ++
+                "                     [--unknown-sni <default|reject-uncovered|reject>]\n" ++
                 "  --cors-origin      one exact origin or *, printable ASCII without spaces, at most {d} bytes\n" ++
                 "  --mtls-dir              generate a loopback test CA, server identity and client identity into <dir>\n" ++
                 "  --mtls-provisioned-dir  read ca.pem (client CA), server.crt (leaf and issuers) and server.key from <dir>;\n" ++
@@ -455,6 +460,7 @@ pub fn main(init: std.process.Init) !void {
         .idle_timeout_ns = @as(i64, io_timeout_ms) * 1_000_000,
         .max_body_bytes = effective_max_body_bytes,
         .enable_h2 = build_options.enable_h2,
+        .unknown_sni = unknown_sni,
     });
     defer pump.deinit();
     if (provisioned_identity) |*identity| {
