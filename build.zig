@@ -117,7 +117,7 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // Independent composable modules (12 packages).
+    // Independent composable modules (13 packages).
     const core_io_mod = b.addModule("core_io", .{
         .root_source_file = b.path("packages/core-io/root.zig"),
         .target = target,
@@ -283,7 +283,30 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // Unified umbrella module re-exporting all 12 packages for downstream consumers (Milestone 40).
+    // Embeddable ingress server runtime (TLS 1.3 TCP h2/h1/ws/sse, UDP h3/stun, proxy, ACME, mTLS, admin).
+    const ingress_imports = [_]std.Build.Module.Import{
+        .{ .name = "core_io", .module = core_io_mod },
+        .{ .name = "tls", .module = tls_mod },
+        .{ .name = "pki", .module = pki_mod },
+        .{ .name = "acme", .module = acme_mod },
+        .{ .name = "client", .module = client_mod },
+        .{ .name = "realtime", .module = realtime_mod },
+        .{ .name = "webrtc", .module = webrtc_mod },
+        .{ .name = "cluster", .module = cluster_mod },
+        .{ .name = "http_wire", .module = http_wire_mod },
+        .{ .name = "http_middleware", .module = http_middleware_mod },
+        .{ .name = "http_server", .module = http_server_mod },
+        .{ .name = "telemetry", .module = telemetry_mod },
+        .{ .name = "build_options", .module = build_options_mod },
+    };
+    const ingress_mod = b.addModule("ingress", .{
+        .root_source_file = b.path("packages/ingress/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &ingress_imports,
+    });
+
+    // Unified umbrella module re-exporting all 13 packages for downstream consumers (Milestone 40).
     const sluice_mod = b.addModule("sluice", .{
         .root_source_file = b.path("packages/sluice/root.zig"),
         .target = target,
@@ -301,6 +324,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "cluster", .module = cluster_mod },
             .{ .name = "http_server", .module = http_server_mod },
             .{ .name = "telemetry", .module = telemetry_mod },
+            .{ .name = "ingress", .module = ingress_mod },
         },
     });
 
@@ -329,30 +353,22 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(demo_exe);
 
-    // Runnable single-binary direct-TLS 1.3 server CLI.
-    const server_imports = [_]std.Build.Module.Import{
-        .{ .name = "core_io", .module = core_io_mod },
-        .{ .name = "tls", .module = tls_mod },
-        .{ .name = "pki", .module = pki_mod },
-        .{ .name = "acme", .module = acme_mod },
-        .{ .name = "client", .module = client_mod },
-        .{ .name = "realtime", .module = realtime_mod },
-        .{ .name = "webrtc", .module = webrtc_mod },
-        .{ .name = "cluster", .module = cluster_mod },
-        .{ .name = "http_wire", .module = http_wire_mod },
-        .{ .name = "http_middleware", .module = http_middleware_mod },
-        .{ .name = "http_server", .module = http_server_mod },
-        .{ .name = "telemetry", .module = telemetry_mod },
-        .{ .name = "build_options", .module = build_options_mod },
-    };
+    // Runnable single-binary direct-TLS 1.3 server CLI (thin wrapper over packages/ingress).
+    const server_cli_mod = b.createModule(.{
+        .root_source_file = b.path("cmd/sluice-server/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ingress", .module = ingress_mod },
+            .{ .name = "http_wire", .module = http_wire_mod },
+            .{ .name = "telemetry", .module = telemetry_mod },
+            .{ .name = "webrtc", .module = webrtc_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
     const server_exe = b.addExecutable(.{
         .name = "sluice-server",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("cmd/sluice-server/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &server_imports,
-        }),
+        .root_module = server_cli_mod,
     });
     b.installArtifact(server_exe);
 
@@ -500,7 +516,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the deterministic SimNet + comptime server demo");
     run_step.dependOn(&run_cmd.step);
 
-    // Unified test step covering all 12 packages.
+    // Unified test step covering all 13 packages.
     const test_step = b.step("test", "Run all package unit and deterministic simulation tests");
     // OTLP exporter tests launch this resolver helper instead of the test binary.
     const otlp_resolve_fixture = b.addExecutable(.{
@@ -533,11 +549,11 @@ pub fn build(b: *std.Build) void {
     const otlp_test_options = b.addOptions();
     otlp_test_options.addOptionPath("resolver_fixture", otlp_resolve_fixture.getEmittedBin());
     const otlp_test_import: std.Build.Module.Import = .{ .name = "otlp_test_options", .module = otlp_test_options.createModule() };
-    const server_test_mod = b.createModule(.{
-        .root_source_file = b.path("cmd/sluice-server/main.zig"),
+    const ingress_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/ingress/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &(server_imports ++ .{otlp_test_import}),
+        .imports = &(ingress_imports ++ .{otlp_test_import}),
     });
     const NamedTest = struct {
         step_name: []const u8,
@@ -549,7 +565,7 @@ pub fn build(b: *std.Build) void {
             .step_name = "test-origin-queue",
             .desc = "Run reverse-proxy origin queue unit tests",
             .mod = b.createModule(.{
-                .root_source_file = b.path("cmd/sluice-server/origin_queue.zig"),
+                .root_source_file = b.path("packages/ingress/origin_queue.zig"),
                 .target = target,
                 .optimize = optimize,
                 .imports = &.{
@@ -581,8 +597,9 @@ pub fn build(b: *std.Build) void {
         .{ .step_name = "test-webrtc", .desc = "Run webrtc package unit tests", .mod = webrtc_mod },
         .{ .step_name = "test-cluster", .desc = "Run cluster package unit tests", .mod = cluster_mod },
         .{ .step_name = "test-http-server", .desc = "Run http-server unit and pump tests", .mod = http_server_mod },
+        .{ .step_name = "test-ingress", .desc = "Run embeddable ingress server package tests", .mod = ingress_test_mod },
         .{ .step_name = "test-sluice", .desc = "Run sluice umbrella package tests", .mod = sluice_mod },
-        .{ .step_name = "test-server", .desc = "Run sluice-server binary unit tests", .mod = server_test_mod },
+        .{ .step_name = "test-server", .desc = "Run sluice-server CLI unit tests", .mod = server_cli_mod },
         .{ .step_name = "test-client-cli", .desc = "Run sluice-client CLI unit tests", .mod = client_cli_mod },
         .{ .step_name = "test-load-cli", .desc = "Run sluice-load CLI unit tests", .mod = load_cli_mod },
         .{ .step_name = "test-audit-cli", .desc = "Run sluice-audit CLI unit tests", .mod = audit_cli_mod },
