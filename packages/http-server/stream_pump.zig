@@ -302,6 +302,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     c.nghttp2_session_callbacks_set_on_header_callback(h2_cbs, h2_ops.h2OnHeader);
                     c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(h2_cbs, h2_ops.h2OnDataChunk);
                     c.nghttp2_session_callbacks_set_on_frame_recv_callback(h2_cbs, h2_ops.h2OnFrameRecv);
+                    c.nghttp2_session_callbacks_set_on_frame_send_callback(h2_cbs, h2_ops.h2OnFrameSend);
                     c.nghttp2_session_callbacks_set_on_stream_close_callback(h2_cbs, h2_ops.h2OnStreamClose);
                     c.nghttp2_session_callbacks_set_send_callback2(h2_cbs, h2_ops.h2SendCb);
                 }
@@ -411,6 +412,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     c.nghttp2_session_callbacks_set_on_header_callback(h2_cbs, h2_ops.h2OnHeader);
                     c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(h2_cbs, h2_ops.h2OnDataChunk);
                     c.nghttp2_session_callbacks_set_on_frame_recv_callback(h2_cbs, h2_ops.h2OnFrameRecv);
+                    c.nghttp2_session_callbacks_set_on_frame_send_callback(h2_cbs, h2_ops.h2OnFrameSend);
                     c.nghttp2_session_callbacks_set_on_stream_close_callback(h2_cbs, h2_ops.h2OnStreamClose);
                     c.nghttp2_session_callbacks_set_send_callback2(h2_cbs, h2_ops.h2SendCb);
                 }
@@ -1431,4 +1433,34 @@ test "StreamPump streams HTTP/1 fixed-length and chunked request bodies above re
     try std.testing.expectEqual(total_len, c_recv);
     try std.testing.expectEqual(c_exp.final(), c_act.final());
     pump.closeConn(cid2);
+    _ = pump.pollEvent();
+
+    // 3. Fixed-length read invalidates requestBytes once req_buf is consumed, while isRequestLive stays true.
+    const cid3 = try pump.openConn(70);
+    _ = pump.pollEvent();
+    const fix_hdr = "POST /fix HTTP/1.1\r\nHost: test\r\nContent-Length: 20000\r\n\r\n";
+    _ = try pump.feedRaw(cid3, fix_hdr ++ "hello", 80);
+    const ev3 = pump.pollEvent().?.http_request;
+    try std.testing.expect(pump.requestBytes(ev3) != null);
+    try std.testing.expect(pump.isRequestLive(ev3));
+    const r3 = pump.readRequestBody(cid3, 0, &dst_chunk);
+    try std.testing.expectEqual(RequestBodyRead{ .bytes = 5 }, r3);
+    try std.testing.expect(pump.requestBytes(ev3) == null);
+    try std.testing.expect(pump.isRequestLive(ev3));
+    pump.closeConn(cid3);
+    _ = pump.pollEvent();
+
+    // 4. Chunked Expect: 100-continue dispatches immediately on headers without waiting for body bytes.
+    const cid4 = try pump.openConn(90);
+    _ = pump.pollEvent();
+    const exp_hdr = "POST /exp HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n";
+    _ = try pump.feedRaw(cid4, exp_hdr, 100);
+    const ev4 = pump.pollEvent().?.http_request;
+    try std.testing.expect(ev4.body_streaming);
+    try std.testing.expectEqual(@as(?u64, null), ev4.content_length);
+    pump.sendInterimContinue(cid4, 0);
+    var cont_out: [64]u8 = undefined;
+    const cn = pump.drainRaw(cid4, &cont_out);
+    try std.testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", cont_out[0..cn]);
+    pump.closeConn(cid4);
 }
