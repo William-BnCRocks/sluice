@@ -16,6 +16,7 @@ const telemetry = @import("telemetry");
 
 const state = @import("server_state.zig");
 pub const admin_handlers = @import("admin_handlers.zig");
+pub const admin_listener = @import("admin_listener.zig");
 pub const admin_policy = @import("admin_policy.zig");
 pub const dispatch = @import("dispatch.zig");
 pub const endpoints = @import("endpoints.zig");
@@ -64,6 +65,16 @@ pub const Config = struct {
     max_body_bytes: u32 = 12_288,
     admin_token: ?[]const u8 = null,
     admin_token_path: ?[]const u8 = null,
+    /// Optional loopback-only TCP address (`127.0.0.1:port`, `localhost:port`,
+    /// or `[::1]:port`) for an isolated HTTP/1.1 admin listener. When set,
+    /// `/admin/*` returns 404 on the public TLS listener.
+    admin_listen: ?[]const u8 = null,
+    /// Optional POSIX Unix domain socket path (`chmod 0600`) for an isolated
+    /// HTTP/1.1 admin listener. Mutually exclusive with `admin_listen`.
+    admin_unix: ?[]const u8 = null,
+    /// Optional atomic cell populated with the bound TCP port of `admin_listen`
+    /// once listening (useful when `admin_listen` specifies port `0`).
+    admin_bound_port: ?*std.atomic.Value(u16) = null,
     otlp_endpoint: ?[]const u8 = null,
     otlp_timeout_ms: u32 = 2_000,
     unknown_sni: http_server.tls_filter.UnknownSniPolicy = .default_certificate,
@@ -286,9 +297,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         try state.global_proxy_config.addRoute("*", "/", hp.host, hp.port, false);
     }
 
+    if (config.admin_listen != null and config.admin_unix != null) {
+        return error.ConflictingAdminListeners;
+    }
+
     if (routes_path) |path| {
         if (state.global_proxy_config.route_count != 0) return error.CompetingProxyTables;
-        if (admin_token == null or admin_token.?.len == 0) return error.ManagedRoutesRequireAdminToken;
+        if (config.admin_unix == null and (admin_token == null or admin_token.?.len == 0)) return error.ManagedRoutesRequireAdminToken;
         const raw = try state.routes.readDocument(allocator, io, path);
         defer allocator.free(raw);
         var why: ?http_server.route_preview.Diagnostic = null;
@@ -454,6 +469,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     defer if (!listener_closed) listener.close(io);
     const saved_signals = if (config.install_signal_handlers) SavedShutdownSignals.install() else SavedShutdownSignals{};
     defer saved_signals.restore();
+
+    var isolated_admin: ?admin_listener.AdminListener = null;
+    if (config.admin_listen) |spec| {
+        isolated_admin = try admin_listener.AdminListener.bindLoopback(io, spec);
+        state.global_admin_isolated.store(true, .release);
+        if (config.admin_bound_port) |abp| {
+            abp.store(isolated_admin.?.bound_port, .release);
+        }
+    } else if (config.admin_unix) |upath| {
+        isolated_admin = try admin_listener.AdminListener.bindUnix(io, upath);
+        state.global_admin_isolated.store(true, .release);
+    }
+    defer if (isolated_admin) |*al| al.deinit(io);
+
     if (config.bound_port) |bp| {
         bp.store(listener.bound_addr.port, .release);
     }
@@ -610,6 +639,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             } else |_| {}
         }
 
+        if (isolated_admin) |*al| {
+            al.tick(io, pump, &app, admin_token);
+        }
+
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
         const poll_ms: i32 = if (state.queued_origins != null and state.queued_origins.?.busy()) 2 else 20;
         pump.stepPoll(io, &listener, poll_ms, now_ns);
@@ -743,6 +776,94 @@ test "embeddable ingress.run binds ephemeral port, rejects overlap, and restarts
     }
 }
 
+test "embeddable ingress.run isolates admin listener and drains via POST /admin/drain" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+    var bound_port = std.atomic.Value(u16).init(0);
+    var admin_port = std.atomic.Value(u16).init(0);
+    var err_seen = std.atomic.Value(bool).init(false);
+    var stop = std.atomic.Value(bool).init(false);
+
+    const Runner = struct {
+        io: std.Io,
+        bound_port: *std.atomic.Value(u16),
+        admin_port: *std.atomic.Value(u16),
+        err_seen: *std.atomic.Value(bool),
+        stop: *const std.atomic.Value(bool),
+
+        fn runThread(ctx: @This()) void {
+            run(std.testing.allocator, ctx.io, .{
+                .port = 0,
+                .admin_listen = "127.0.0.1:0",
+                .admin_token = "iso-secret",
+                .install_signal_handlers = false,
+                .use_inherited_listen_fd = false,
+                .bound_port = ctx.bound_port,
+                .admin_bound_port = ctx.admin_port,
+                .stop_requested = ctx.stop,
+            }) catch {
+                ctx.err_seen.store(true, .release);
+            };
+        }
+    };
+
+    defer state.initGlobalDefaults();
+    const thread = try std.Thread.spawn(.{}, Runner.runThread, .{Runner{
+        .io = io,
+        .bound_port = &bound_port,
+        .admin_port = &admin_port,
+        .err_seen = &err_seen,
+        .stop = &stop,
+    }});
+    defer thread.join();
+    defer {
+        stop.store(true, .release);
+        beginDrain();
+    }
+
+    var spins: u32 = 0;
+    while ((bound_port.load(.acquire) == 0 or admin_port.load(.acquire) == 0) and !err_seen.load(.acquire) and spins < 400) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(!err_seen.load(.acquire));
+    try std.testing.expect(bound_port.load(.acquire) != 0);
+    try std.testing.expect(admin_port.load(.acquire) != 0);
+    try std.testing.expect(state.global_admin_isolated.load(.acquire));
+
+    // Query GET /admin/health on the isolated admin listener with valid bearer token.
+    const admin_addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = admin_port.load(.acquire) } };
+    {
+        var conn = try core_io.os_driver.TcpStream.connectIp(io, admin_addr);
+        defer conn.close(io);
+        try conn.writeAll(io, "GET /admin/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer iso-secret\r\n\r\n");
+        var buf: [2048]u8 = undefined;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = conn.read(io, buf[n..]) catch break;
+            if (got == 0) break;
+            n += got;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "\"status\":\"ok\"") != null);
+    }
+
+    // Trigger clean drain via POST /admin/drain on the isolated admin listener.
+    {
+        var conn = try core_io.os_driver.TcpStream.connectIp(io, admin_addr);
+        defer conn.close(io);
+        try conn.writeAll(io, "POST /admin/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer iso-secret\r\n\r\n");
+        var buf: [2048]u8 = undefined;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = conn.read(io, buf[n..]) catch break;
+            if (got == 0) break;
+            n += got;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
+    }
+}
+
 test {
+    _ = @import("admin_listener.zig");
     _ = @import("server_test.zig");
 }

@@ -113,6 +113,14 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--admin-token")) {
             cfg.admin_token = try nextOperand(&args) orelse return error.MissingAdminToken;
             if (cfg.admin_token.?.len == 0) return error.EmptyAdminToken;
+        } else if (std.mem.eql(u8, arg, "--admin-listen")) {
+            const value = args.next() orelse return error.MissingAdminListen;
+            if (value.len == 0 or value[0] == '-') return error.MissingAdminListen;
+            cfg.admin_listen = value;
+        } else if (std.mem.eql(u8, arg, "--admin-unix")) {
+            const value = args.next() orelse return error.MissingAdminUnix;
+            if (value.len == 0 or value[0] == '-') return error.MissingAdminUnix;
+            cfg.admin_unix = value;
         } else if (std.mem.eql(u8, arg, "--h3-probe")) {
             if ((try nextOperand(&args))) |p_str| h3_probe_port = std.fmt.parseInt(u16, p_str, 10) catch null;
             if ((try nextOperand(&args))) |path_str| h3_probe_path = path_str;
@@ -140,7 +148,8 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>]\n" ++
                 "                     [--mtls-dir <dir> | --mtls-provisioned-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
-                "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>] [--h3-probe <port> <path>]\n" ++
+                "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>]\n" ++
+                "                     [--admin-listen <loopback:port> | --admin-unix <path>] [--h3-probe <port> <path>]\n" ++
                 "                     [--otlp-endpoint http[s]://<host>[:port][/path]] [--otlp-timeout-ms <n>]\n" ++
                 "                     [--unknown-sni <default|reject-uncovered>]\n" ++
                 "  --unknown-sni      TCP TLS unknown-SNI policy (cannot combine non-default with --h3-max > 0)\n" ++

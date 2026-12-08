@@ -107,6 +107,7 @@ pub var global_rate_limiter: ?http_middleware.TokenBucketTable(64) = null;
 pub var global_state_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 pub var global_requests_total: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 pub var global_draining: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+pub var global_admin_isolated: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 pub var global_inflight_conns: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 pub var global_revocations = tls.RevocationList{};
 
@@ -175,6 +176,7 @@ pub var global_acme_keyauth_len: usize = 25;
 
 pub fn initGlobalDefaults() void {
     global_draining.store(false, .release);
+    global_admin_isolated.store(false, .release);
     global_requests_total.store(0, .release);
     global_inflight_conns.store(0, .release);
     global_acme_reload_pending.store(false, .release);
