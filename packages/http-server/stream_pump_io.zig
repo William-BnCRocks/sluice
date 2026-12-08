@@ -392,6 +392,14 @@ pub fn Ops(comptime Self: type) type {
             drainFilterIntoTx(self, slot);
         }
 
+        pub fn sendHttp1Continue(self: *Self, conn_id: ConnId) void {
+            const idx = self.findSlotIndex(conn_id) orelse return;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done or slot.mode != .http1 or slot.body_stream != .none) return;
+            slot.filter.writePlain("HTTP/1.1 100 Continue\r\n\r\n");
+            drainFilterIntoTx(self, slot);
+        }
+
         pub fn readRequestBodyHttp1(self: *Self, conn_id: ConnId, dst: []u8) RequestBodyRead {
             const idx = self.findSlotIndex(conn_id) orelse return .err;
             const slot = &self.slots[idx];
@@ -400,9 +408,11 @@ pub fn Ops(comptime Self: type) type {
             if (dst.len == 0) return .would_block;
 
             if (slot.req_body_off > 0 and slot.req_body_off == slot.req_len) {
+                slot.req_head_consumed = true;
                 slot.req_body_off = 0;
                 slot.req_len = 0;
             } else if (slot.req_body_off > 0 and slot.req_len >= slot.req_buf.len) {
+                slot.req_head_consumed = true;
                 const rem = slot.req_len - slot.req_body_off;
                 std.mem.copyForwards(u8, slot.req_buf[0..rem], slot.req_buf[slot.req_body_off..slot.req_len]);
                 slot.req_body_off = 0;
@@ -435,9 +445,11 @@ pub fn Ops(comptime Self: type) type {
                     };
                     slot.req_body_off += @intCast(step.consumed);
                     if (slot.req_body_off == slot.req_len) {
+                        slot.req_head_consumed = true;
                         slot.req_body_off = 0;
                         slot.req_len = 0;
                     } else if (slot.req_body_off > 0) {
+                        slot.req_head_consumed = true;
                         const rem = slot.req_len - slot.req_body_off;
                         std.mem.copyForwards(u8, slot.req_buf[0..rem], slot.req_buf[slot.req_body_off..slot.req_len]);
                         slot.req_body_off = 0;
