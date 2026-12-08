@@ -84,17 +84,7 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
     const path = ctx.parsed.path;
     if (ctx.parsed.method == .GET and std.mem.eql(u8, path, "/admin/health")) {
         const draining = state.global_draining.load(.acquire);
-        const active_conns = state.global_inflight_conns.load(.acquire);
-        const req_total = state.global_requests_total.load(.acquire);
-        const routes_count: usize = if (state.managed_routes) |*ctrl|
-            ctrl.active.table.exact_count + @as(usize, @intFromBool(ctrl.active.table.has_wildcard))
-        else
-            state.global_proxy_config.route_count;
-        const body = std.fmt.bufPrint(
-            ctx.scratch,
-            "{{\"status\":\"{s}\",\"draining\":{any},\"active_connections\":{d},\"requests_total\":{d},\"routes_configured\":{d}}}",
-            .{ if (draining) "draining" else "ok", draining, active_conns, req_total, routes_count },
-        ) catch return .{ .status = 500, .body = .{ .slice = "health buffer full" } };
+        const body = if (draining) "{\"status\":\"draining\"}" else "{\"status\":\"ok\"}";
         return .{ .status = if (draining) 503 else 200, .content_type = "application/json", .body = .{ .slice = body } };
     }
 

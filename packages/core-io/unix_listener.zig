@@ -11,11 +11,14 @@ pub const UnixListener = struct {
     fd: poller.SocketHandle = poller.invalid_socket,
     path_buf: [108]u8 = @splat(0),
     path_len: usize = 0,
+    bound_inode: std.Io.File.INode = 0,
+    has_bound_inode: bool = false,
 
     /// Binds a non-blocking `AF_UNIX` `SOCK_STREAM` listener at `path`, sets
     /// `FD_CLOEXEC`, restricts socket permissions to `0600` before `listen`,
-    /// and unlinks any pre-existing socket at `path` (never unlinking regular
-    /// files or symlinks). Returns `error.UnixSocketUnsupported` on Windows.
+    /// records the bound socket's inode identity, and unlinks any pre-existing
+    /// socket at `path` (never unlinking regular files or symlinks). Returns
+    /// `error.UnixSocketUnsupported` on Windows.
     pub fn bind(io: std.Io, path: []const u8, backlog: u31) !UnixListener {
         if (comptime builtin.os.tag == .windows) return error.UnixSocketUnsupported;
         if (path.len == 0) return error.InvalidUnixSocketPath;
@@ -62,6 +65,14 @@ pub const UnixListener = struct {
             return error.ListenFailed;
         }
 
+        // Record the bound socket entry's inode so close() only unlinks our own entry.
+        if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .unix_domain_socket) {
+                self.bound_inode = st.inode;
+                self.has_bound_inode = true;
+            }
+        } else |_| {}
+
         self.fd = fd;
         return self;
     }
@@ -70,16 +81,24 @@ pub const UnixListener = struct {
         return self.fd;
     }
 
-    pub fn close(self: *UnixListener) void {
+    pub fn close(self: *UnixListener, io: std.Io) void {
         if (poller.isValid(self.fd)) {
             poller.closeSocket(self.fd);
             self.fd = poller.invalid_socket;
         }
         if (comptime builtin.os.tag != .windows) {
             if (self.path_len > 0) {
-                const path_z: [*:0]const u8 = @ptrCast(&self.path_buf);
-                _ = std.posix.system.unlink(path_z);
+                if (self.has_bound_inode) {
+                    const path = self.path_buf[0..self.path_len];
+                    if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |st| {
+                        if (st.kind == .unix_domain_socket and st.inode == self.bound_inode) {
+                            const path_z: [*:0]const u8 = @ptrCast(&self.path_buf);
+                            _ = std.posix.system.unlink(path_z);
+                        }
+                    } else |_| {}
+                }
                 self.path_len = 0;
+                self.has_bound_inode = false;
             }
         }
     }
@@ -106,4 +125,24 @@ pub fn connectBlocking(path: []const u8) !poller.SocketHandle {
         return error.ConnectFailed;
     }
     return fd;
+}
+
+test "UnixListener.close only unlinks its own socket inode and preserves replacements" {
+    if (comptime builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    var rand_bytes: [8]u8 = undefined;
+    io.random(&rand_bytes);
+    var path_buf: [96]u8 = undefined;
+    const sock_path = try std.fmt.bufPrint(&path_buf, "/tmp/sluice-unix-own-{x}.sock", .{&rand_bytes});
+
+    var listener_a = try UnixListener.bind(io, sock_path, 8);
+    var listener_b = try UnixListener.bind(io, sock_path, 8);
+    defer listener_b.close(io);
+
+    // Closing A must not unlink B's replacement socket at the same pathname.
+    listener_a.close(io);
+    const st = try std.Io.Dir.cwd().statFile(io, sock_path, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(std.Io.File.Kind.unix_domain_socket, st.kind);
+    try std.testing.expectEqual(listener_b.bound_inode, st.inode);
 }

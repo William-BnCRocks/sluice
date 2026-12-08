@@ -644,7 +644,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         }
 
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-        const poll_ms: i32 = if (state.queued_origins != null and state.queued_origins.?.busy()) 2 else 20;
+        const poll_ms: i32 = if ((state.queued_origins != null and state.queued_origins.?.busy()) or (isolated_admin != null and isolated_admin.?.hasActivePeers())) 2 else 20;
         pump.stepPoll(io, &listener, poll_ms, now_ns);
         state.global_inflight_conns.store(pump.activeCount(), .release);
 

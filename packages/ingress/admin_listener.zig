@@ -2,7 +2,8 @@
 //!
 //! Runs synchronously in bounded, non-blocking ticks on the main ingress event
 //! loop thread so control-plane mutations (`/admin/routes`, `/admin/sni`,
-//! `/admin/acme/renew`, `/admin/drain`) share zero locks with the TLS pump.
+//! `/admin/acme/renew`, `/admin/drain`) share zero locks with the TLS pump
+//! and never stall public traffic on slow or silent admin peers.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -14,7 +15,10 @@ const admin_handlers = @import("admin_handlers.zig");
 const endpoints = @import("endpoints.zig");
 
 pub const max_accepts_per_tick: usize = 4;
+pub const max_peers: usize = 4;
+pub const max_io_iters_per_tick: usize = 16;
 pub const req_buf_bytes: usize = 65_536;
+pub const tx_buf_bytes: usize = 65_536;
 pub const max_body_bytes: usize = 49_152;
 pub const peer_io_timeout_ms: i64 = 250;
 
@@ -24,11 +28,12 @@ pub const Mode = enum {
 };
 
 pub const LoopbackSpec = struct {
-    addr: core_io.Address,
+    ip: std.Io.net.IpAddress,
 };
 
 /// Parses a `host:port` specification and enforces that `host` is a loopback
-/// address (`127.0.0.0/8`, `localhost`, or `[::1]`).
+/// address (`127.0.0.0/8`, `localhost`, or `[::1]`), preserving the IPv4/IPv6
+/// address family (`localhost` maps to `127.0.0.1`, `[::1]` binds IPv6 `::1`).
 pub fn parseLoopbackListen(spec: []const u8) error{ InvalidAdminListenAddress, AdminListenMustBeLoopback }!LoopbackSpec {
     if (spec.len == 0) return error.InvalidAdminListenAddress;
 
@@ -49,8 +54,14 @@ pub fn parseLoopbackListen(spec: []const u8) error{ InvalidAdminListenAddress, A
     if (host.len == 0 or port_str.len == 0) return error.InvalidAdminListenAddress;
     const port = std.fmt.parseInt(u16, port_str, 10) catch return error.InvalidAdminListenAddress;
 
-    if (std.ascii.eqlIgnoreCase(host, "localhost") or std.mem.eql(u8, host, "::1")) {
-        return .{ .addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port } };
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) {
+        return .{ .ip = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } } };
+    }
+    if (std.mem.eql(u8, host, "::1")) {
+        return .{ .ip = .{ .ip6 = .{
+            .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+            .port = port,
+        } } };
     }
 
     // Parse dotted IPv4 literal and verify 127.0.0.0/8.
@@ -62,44 +73,103 @@ pub fn parseLoopbackListen(spec: []const u8) error{ InvalidAdminListenAddress, A
         octets[idx] = std.fmt.parseInt(u8, part, 10) catch return error.AdminListenMustBeLoopback;
     }
     if (idx != 4 or octets[0] != 127) return error.AdminListenMustBeLoopback;
-    return .{ .addr = .{ .ip_v4 = octets, .port = port } };
+    return .{ .ip = .{ .ip4 = .{ .bytes = octets, .port = port } } };
 }
+
+const PeerPhase = enum {
+    reading,
+    writing,
+};
+
+const PeerSlot = struct {
+    active: bool = false,
+    phase: PeerPhase = .reading,
+    sock: core_io.poller.SocketHandle = core_io.poller.invalid_socket,
+    deadline_ns: i96 = 0,
+    req_buf: [req_buf_bytes]u8 = undefined,
+    req_len: usize = 0,
+    header_end: ?usize = null,
+    expected_total: ?usize = null,
+    tx_buf: [tx_buf_bytes]u8 = undefined,
+    tx_len: usize = 0,
+    tx_off: usize = 0,
+
+    fn reset(self: *PeerSlot) void {
+        if (core_io.poller.isValid(self.sock)) {
+            core_io.poller.closeSocket(self.sock);
+        }
+        self.active = false;
+        self.phase = .reading;
+        self.sock = core_io.poller.invalid_socket;
+        self.deadline_ns = 0;
+        self.req_len = 0;
+        self.header_end = null;
+        self.expected_total = null;
+        self.tx_len = 0;
+        self.tx_off = 0;
+    }
+};
+
+pub const Storage = struct {
+    slots: [max_peers]PeerSlot = @splat(.{}),
+
+    pub fn closeAll(self: *Storage) void {
+        for (&self.slots) |*slot| {
+            slot.reset();
+        }
+    }
+};
+
+var default_storage: Storage = .{};
 
 pub const AdminListener = struct {
     mode: Mode,
     tcp: ?core_io.os_driver.TcpListener = null,
     unix: ?core_io.unix_listener.UnixListener = null,
     bound_port: u16 = 0,
+    storage: *Storage = &default_storage,
 
     pub fn bindLoopback(io: std.Io, spec: []const u8) !AdminListener {
         const parsed = try parseLoopbackListen(spec);
-        var listener = try core_io.os_driver.TcpListener.bind(io, parsed.addr, 32);
+        var listener = try core_io.os_driver.TcpListener.bindIp(io, parsed.ip, 32);
         errdefer listener.close(io);
         _ = listener.setListenerNonBlocking();
+        default_storage.closeAll();
         return .{
             .mode = .loopback_tcp,
             .tcp = listener,
             .bound_port = listener.bound_addr.port,
+            .storage = &default_storage,
         };
     }
 
     pub fn bindUnix(io: std.Io, path: []const u8) !AdminListener {
         const listener = try core_io.unix_listener.UnixListener.bind(io, path, 32);
+        default_storage.closeAll();
         return .{
             .mode = .unix,
             .unix = listener,
+            .storage = &default_storage,
         };
     }
 
     pub fn deinit(self: *AdminListener, io: std.Io) void {
+        self.storage.closeAll();
         if (self.tcp) |*t| {
             t.close(io);
             self.tcp = null;
         }
         if (self.unix) |*u| {
-            u.close();
+            u.close(io);
             self.unix = null;
         }
+    }
+
+    pub fn hasActivePeers(self: *const AdminListener) bool {
+        for (&self.storage.slots) |*slot| {
+            if (slot.active) return true;
+        }
+        return false;
     }
 
     fn listenHandle(self: *const AdminListener) core_io.poller.SocketHandle {
@@ -108,8 +178,9 @@ pub const AdminListener = struct {
         return core_io.poller.invalid_socket;
     }
 
-    /// Accepts and serves up to `max_accepts_per_tick` pending admin requests
-    /// without blocking the main ingress event loop.
+    /// Accepts and advances pending admin peers without blocking the main
+    /// ingress event loop. Incomplete reads and backpressured writes are
+    /// retained across ticks until completion or `peer_io_timeout_ms`.
     pub fn tick(
         self: *AdminListener,
         io: std.Io,
@@ -120,46 +191,148 @@ pub const AdminListener = struct {
         const lfd = self.listenHandle();
         if (!core_io.poller.isValid(lfd)) return;
 
+        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+
         var accepted: usize = 0;
         while (accepted < max_accepts_per_tick) : (accepted += 1) {
             const peer = switch (core_io.poller.acceptPeerNonBlocking(lfd)) {
                 .accepted => |p| p.handle,
                 .would_block, .err => break,
             };
-            defer core_io.poller.closeSocket(peer);
-            self.servePeer(io, peer, pump, app, admin_token);
+            const slot = self.allocSlot() orelse {
+                core_io.poller.closeSocket(peer);
+                break;
+            };
+            slot.active = true;
+            slot.phase = .reading;
+            slot.sock = peer;
+            slot.deadline_ns = now_ns + peer_io_timeout_ms * std.time.ns_per_ms;
+            slot.req_len = 0;
+            slot.header_end = null;
+            slot.expected_total = null;
+            slot.tx_len = 0;
+            slot.tx_off = 0;
+        }
+
+        for (&self.storage.slots) |*slot| {
+            if (!slot.active) continue;
+            if (now_ns >= slot.deadline_ns) {
+                if (slot.phase == .reading) {
+                    queueSimpleResponse(slot, 408, "text/plain", "RequestTimeout", &.{});
+                    _ = core_io.poller.sendNonBlocking(slot.sock, slot.tx_buf[0..slot.tx_len]);
+                }
+                slot.reset();
+                continue;
+            }
+            if (slot.phase == .reading) {
+                self.advanceRead(io, slot, pump, app, admin_token);
+            }
+            if (slot.active and slot.phase == .writing) {
+                advanceWrite(slot);
+            }
         }
     }
 
-    fn servePeer(
+    fn allocSlot(self: *AdminListener) ?*PeerSlot {
+        for (&self.storage.slots) |*slot| {
+            if (!slot.active) return slot;
+        }
+        return null;
+    }
+
+    fn advanceRead(
         self: *const AdminListener,
         io: std.Io,
-        peer: core_io.poller.SocketHandle,
+        slot: *PeerSlot,
         pump: *state.ServerPump,
         app: *admin_handlers.AppServer,
         admin_token: ?[]const u8,
     ) void {
-        const deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + peer_io_timeout_ms * std.time.ns_per_ms;
+        var iters: usize = 0;
+        while (iters < max_io_iters_per_tick) : (iters += 1) {
+            if (slot.expected_total) |want| {
+                if (slot.req_len >= want) {
+                    self.dispatchRequest(io, slot, slot.req_buf[0..want], pump, app, admin_token);
+                    return;
+                }
+            }
+            if (slot.req_len >= slot.req_buf.len) {
+                queueSimpleResponse(slot, 413, "text/plain", "PayloadTooLarge", &.{});
+                return;
+            }
+            switch (core_io.poller.recvNonBlocking(slot.sock, slot.req_buf[slot.req_len..])) {
+                .bytes => |n| {
+                    slot.req_len += n;
+                    if (slot.header_end == null) {
+                        if (std.mem.indexOf(u8, slot.req_buf[0..slot.req_len], "\r\n\r\n")) |idx| {
+                            const hend = idx + 4;
+                            slot.header_end = hend;
+                            const parsed = http_wire.parseHttp1Head(slot.req_buf[0..hend]) catch {
+                                queueSimpleResponse(slot, 400, "text/plain", "BadRequest", &.{});
+                                return;
+                            };
+                            if (parsed.getHeader("Transfer-Encoding") != null) {
+                                queueSimpleResponse(slot, 400, "text/plain", "BadRequest", &.{});
+                                return;
+                            }
+                            const cl: usize = if (parsed.getHeader("Content-Length")) |cl_str|
+                                std.fmt.parseInt(usize, std.mem.trim(u8, cl_str, " \t"), 10) catch {
+                                    queueSimpleResponse(slot, 400, "text/plain", "BadRequest", &.{});
+                                    return;
+                                }
+                            else
+                                0;
+                            if (cl > max_body_bytes or hend + cl > slot.req_buf.len) {
+                                queueSimpleResponse(slot, 413, "text/plain", "PayloadTooLarge", &.{});
+                                return;
+                            }
+                            slot.expected_total = hend + cl;
+                        } else if (slot.req_len > http_wire.header_bytes_max) {
+                            queueSimpleResponse(slot, 413, "text/plain", "PayloadTooLarge", &.{});
+                            return;
+                        }
+                    }
+                    if (slot.expected_total) |want| {
+                        if (slot.req_len >= want) {
+                            self.dispatchRequest(io, slot, slot.req_buf[0..want], pump, app, admin_token);
+                            return;
+                        }
+                    }
+                },
+                .would_block => return,
+                .eof => {
+                    if (slot.expected_total) |want| {
+                        if (slot.req_len >= want) {
+                            self.dispatchRequest(io, slot, slot.req_buf[0..want], pump, app, admin_token);
+                            return;
+                        }
+                    }
+                    slot.reset();
+                    return;
+                },
+                .err => {
+                    slot.reset();
+                    return;
+                },
+            }
+        }
+    }
 
-        var req_buf: [req_buf_bytes]u8 = undefined;
-        const raw_len = readHttp1Request(io, peer, &req_buf, deadline_ns) catch |err| {
-            const status: u16 = switch (err) {
-                error.PayloadTooLarge => 413,
-                error.RequestTimeout => 408,
-                else => 400,
-            };
-            writeSimpleResponse(io, peer, deadline_ns, status, "text/plain", @errorName(err), &.{});
-            return;
-        };
-        if (raw_len == 0) return;
-
-        const req_slice = req_buf[0..raw_len];
+    fn dispatchRequest(
+        self: *const AdminListener,
+        io: std.Io,
+        slot: *PeerSlot,
+        req_slice: []const u8,
+        pump: *state.ServerPump,
+        app: *admin_handlers.AppServer,
+        admin_token: ?[]const u8,
+    ) void {
         const head_end = std.mem.indexOf(u8, req_slice, "\r\n\r\n") orelse {
-            writeSimpleResponse(io, peer, deadline_ns, 400, "text/plain", "bad request", &.{});
+            queueSimpleResponse(slot, 400, "text/plain", "bad request", &.{});
             return;
         };
         const parsed = http_wire.parseHttp1Head(req_slice[0 .. head_end + 4]) catch {
-            writeSimpleResponse(io, peer, deadline_ns, 400, "text/plain", "bad request", &.{});
+            queueSimpleResponse(slot, 400, "text/plain", "bad request", &.{});
             return;
         };
 
@@ -170,7 +343,7 @@ pub const AdminListener = struct {
         switch (operation) {
             .admin, .route_control, .sni_control, .metrics => {},
             .application, .upstream => {
-                writeSimpleResponse(io, peer, deadline_ns, 404, "text/plain", "not found", &.{});
+                queueSimpleResponse(slot, 404, "text/plain", "not found", &.{});
                 return;
             },
         }
@@ -192,14 +365,14 @@ pub const AdminListener = struct {
             if (decision != .allow) {
                 if (decision == .challenge) {
                     const hdrs = [_]HeaderKV{.{ .name = "WWW-Authenticate", .value = "Bearer" }};
-                    writeSimpleResponse(io, peer, deadline_ns, 401, "text/plain", "unauthorized", &hdrs);
+                    queueSimpleResponse(slot, 401, "text/plain", "unauthorized", &hdrs);
                 } else {
-                    writeSimpleResponse(io, peer, deadline_ns, 403, "text/plain", "forbidden", &.{});
+                    queueSimpleResponse(slot, 403, "text/plain", "forbidden", &.{});
                 }
                 return;
             }
         } else if (self.mode != .unix and !is_health) {
-            writeSimpleResponse(io, peer, deadline_ns, 403, "text/plain", "forbidden", &.{});
+            queueSimpleResponse(slot, 403, "text/plain", "forbidden", &.{});
             return;
         }
 
@@ -223,7 +396,7 @@ pub const AdminListener = struct {
                 hdrs[hdr_len] = .{ .name = "Allow", .value = allow_hdr };
                 hdr_len += 1;
             }
-            writeSimpleResponse(io, peer, deadline_ns, reply.status, "application/json", reply.body, hdrs[0..hdr_len]);
+            queueSimpleResponse(slot, reply.status, "application/json", reply.body, hdrs[0..hdr_len]);
             return;
         }
 
@@ -247,20 +420,20 @@ pub const AdminListener = struct {
                     hdrs[hdr_len] = .{ .name = "Idempotency-Key", .value = control.operation() };
                     hdr_len += 1;
                 }
-                writeSimpleResponse(io, peer, deadline_ns, reply.status, "application/json", reply.body, hdrs[0..hdr_len]);
+                queueSimpleResponse(slot, reply.status, "application/json", reply.body, hdrs[0..hdr_len]);
             } else {
-                writeSimpleResponse(io, peer, deadline_ns, 404, "text/plain", "managed routes not enabled", &.{});
+                queueSimpleResponse(slot, 404, "text/plain", "managed routes not enabled", &.{});
             }
             return;
         }
 
         if (operation == .metrics) {
             const scrape = state.buildMetricsScrape() catch {
-                writeSimpleResponse(io, peer, deadline_ns, 503, "text/plain", "metrics scrape unavailable", &.{});
+                queueSimpleResponse(slot, 503, "text/plain", "metrics scrape unavailable", &.{});
                 return;
             };
             defer state.meters.Scrape.release(scrape);
-            writeSimpleResponse(io, peer, deadline_ns, 200, "text/plain; version=0.0.4", scrape.bytes.written(), &.{});
+            queueSimpleResponse(slot, 200, "text/plain; version=0.0.4", scrape.bytes.written(), &.{});
             return;
         }
 
@@ -274,92 +447,31 @@ pub const AdminListener = struct {
             else => "",
         };
         const content_type = resp.content_type orelse "application/json";
-        writeSimpleResponse(io, peer, deadline_ns, resp.status, content_type, resp_body, &.{});
+        queueSimpleResponse(slot, resp.status, content_type, resp_body, &.{});
     }
 };
+
+fn advanceWrite(slot: *PeerSlot) void {
+    var iters: usize = 0;
+    while (iters < max_io_iters_per_tick and slot.tx_off < slot.tx_len) : (iters += 1) {
+        switch (core_io.poller.sendNonBlocking(slot.sock, slot.tx_buf[slot.tx_off..slot.tx_len])) {
+            .bytes => |n| slot.tx_off += n,
+            .would_block => return,
+            .err => {
+                slot.reset();
+                return;
+            },
+        }
+    }
+    if (slot.tx_off >= slot.tx_len) {
+        slot.reset();
+    }
+}
 
 const HeaderKV = struct {
     name: []const u8,
     value: []const u8,
 };
-
-fn readHttp1Request(
-    io: std.Io,
-    sock: core_io.poller.SocketHandle,
-    buf: []u8,
-    deadline_ns: i96,
-) error{ BadRequest, PayloadTooLarge, RequestTimeout }!usize {
-    var poller = core_io.poller.Poller(1){};
-    var total: usize = 0;
-    var header_end: ?usize = null;
-    var expected_total: ?usize = null;
-
-    while (true) {
-        if (expected_total) |want| {
-            if (total >= want) return want;
-        }
-        if (total >= buf.len) return error.PayloadTooLarge;
-
-        switch (core_io.poller.recvNonBlocking(sock, buf[total..])) {
-            .bytes => |n| {
-                total += n;
-                if (header_end == null) {
-                    if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n")) |idx| {
-                        const hend = idx + 4;
-                        header_end = hend;
-                        const parsed = http_wire.parseHttp1Head(buf[0..hend]) catch return error.BadRequest;
-                        if (parsed.getHeader("Transfer-Encoding") != null) return error.BadRequest;
-                        const cl: usize = if (parsed.getHeader("Content-Length")) |cl_str|
-                            std.fmt.parseInt(usize, std.mem.trim(u8, cl_str, " \t"), 10) catch return error.BadRequest
-                        else
-                            0;
-                        if (cl > max_body_bytes or hend + cl > buf.len) return error.PayloadTooLarge;
-                        expected_total = hend + cl;
-                    } else if (total > http_wire.header_bytes_max) {
-                        return error.PayloadTooLarge;
-                    }
-                }
-            },
-            .eof => {
-                if (expected_total) |want| {
-                    return if (total >= want) want else error.BadRequest;
-                }
-                return 0;
-            },
-            .err => return error.BadRequest,
-            .would_block => {
-                const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
-                if (now_ns >= deadline_ns) return error.RequestTimeout;
-                const rem_ms: i32 = @intCast(@max(@as(i96, 1), @divTrunc(deadline_ns - now_ns, std.time.ns_per_ms)));
-                poller.clear();
-                if (!poller.add(sock, 0, true, false)) return error.BadRequest;
-                const count = poller.wait(@min(rem_ms, 50));
-                if (count == 0 and std.Io.Clock.awake.now(io).nanoseconds >= deadline_ns) {
-                    return error.RequestTimeout;
-                }
-            },
-        }
-    }
-}
-
-fn writeAllNonBlocking(io: std.Io, sock: core_io.poller.SocketHandle, data: []const u8, deadline_ns: i96) void {
-    var poller = core_io.poller.Poller(1){};
-    var sent: usize = 0;
-    while (sent < data.len) {
-        switch (core_io.poller.sendNonBlocking(sock, data[sent..])) {
-            .bytes => |n| sent += n,
-            .err => return,
-            .would_block => {
-                const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
-                if (now_ns >= deadline_ns) return;
-                const rem_ms: i32 = @intCast(@max(@as(i96, 1), @divTrunc(deadline_ns - now_ns, std.time.ns_per_ms)));
-                poller.clear();
-                if (!poller.add(sock, 0, false, true)) return;
-                _ = poller.wait(@min(rem_ms, 50));
-            },
-        }
-    }
-}
 
 fn reasonPhrase(status: u16) []const u8 {
     return switch (status) {
@@ -383,45 +495,55 @@ fn reasonPhrase(status: u16) []const u8 {
     };
 }
 
-fn writeSimpleResponse(
-    io: std.Io,
-    sock: core_io.poller.SocketHandle,
-    deadline_ns: i96,
+fn queueSimpleResponse(
+    slot: *PeerSlot,
     status: u16,
     content_type: []const u8,
     body: []const u8,
     extra_headers: []const HeaderKV,
 ) void {
-    var head_buf: [2048]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&head_buf);
-    w.print("HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n", .{
-        status,
-        reasonPhrase(status),
-        content_type,
-        body.len,
-    }) catch return;
-    for (extra_headers) |kv| {
-        w.print("{s}: {s}\r\n", .{ kv.name, kv.value }) catch return;
+    var w: std.Io.Writer = .fixed(&slot.tx_buf);
+    const ok = blk: {
+        w.print("HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n", .{
+            status,
+            reasonPhrase(status),
+            content_type,
+            body.len,
+        }) catch break :blk false;
+        for (extra_headers) |kv| {
+            w.print("{s}: {s}\r\n", .{ kv.name, kv.value }) catch break :blk false;
+        }
+        w.writeAll("\r\n") catch break :blk false;
+        if (body.len > 0) w.writeAll(body) catch break :blk false;
+        break :blk true;
+    };
+    if (!ok) {
+        const fallback = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nConnection: close\r\n\r\nresponse too big\n";
+        @memcpy(slot.tx_buf[0..fallback.len], fallback);
+        slot.tx_len = fallback.len;
+    } else {
+        slot.tx_len = w.buffered().len;
     }
-    w.writeAll("\r\n") catch return;
-    writeAllNonBlocking(io, sock, w.buffered(), deadline_ns);
-    if (body.len > 0) writeAllNonBlocking(io, sock, body, deadline_ns);
+    slot.tx_off = 0;
+    slot.phase = .writing;
 }
 
-test "parseLoopbackListen enforces loopback-only addresses" {
+test "parseLoopbackListen enforces loopback-only addresses and preserves IPv6 family" {
     const t = std.testing;
     const ok1 = try parseLoopbackListen("127.0.0.1:9090");
-    try t.expectEqual(@as(u16, 9090), ok1.addr.port);
-    try t.expectEqual([4]u8{ 127, 0, 0, 1 }, ok1.addr.ip_v4);
+    try t.expectEqual(@as(u16, 9090), ok1.ip.ip4.port);
+    try t.expectEqual([4]u8{ 127, 0, 0, 1 }, ok1.ip.ip4.bytes);
 
     const ok2 = try parseLoopbackListen("127.0.0.1:0");
-    try t.expectEqual(@as(u16, 0), ok2.addr.port);
+    try t.expectEqual(@as(u16, 0), ok2.ip.ip4.port);
 
     const ok3 = try parseLoopbackListen("localhost:8444");
-    try t.expectEqual(@as(u16, 8444), ok3.addr.port);
+    try t.expectEqual(@as(u16, 8444), ok3.ip.ip4.port);
+    try t.expectEqual([4]u8{ 127, 0, 0, 1 }, ok3.ip.ip4.bytes);
 
     const ok4 = try parseLoopbackListen("[::1]:9444");
-    try t.expectEqual(@as(u16, 9444), ok4.addr.port);
+    try t.expectEqual(@as(u16, 9444), ok4.ip.ip6.port);
+    try t.expectEqual([16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, ok4.ip.ip6.bytes);
 
     try t.expectError(error.AdminListenMustBeLoopback, parseLoopbackListen("0.0.0.0:9090"));
     try t.expectError(error.AdminListenMustBeLoopback, parseLoopbackListen("10.0.0.1:9090"));
@@ -444,15 +566,18 @@ test "AdminListener serves GET /admin/health over loopback TCP and respects drai
     var app = admin_handlers.AppServer{};
     var dummy_pump: state.ServerPump = undefined;
 
-    // Helper to send one raw HTTP/1.1 request over loopback TCP and read response.
     const exchange = struct {
         fn send(test_io: std.Io, l: *AdminListener, p: *state.ServerPump, a: *admin_handlers.AppServer, token: ?[]const u8, req: []const u8, out: []u8) ![]const u8 {
             const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = l.bound_port } };
             var conn = try core_io.os_driver.TcpStream.connectIp(test_io, addr);
             defer conn.close(test_io);
             try conn.writeAll(test_io, req);
-            // Pump admin listener tick on this thread so the non-blocking server handles it.
-            l.tick(test_io, p, a, token);
+            var spins: usize = 0;
+            while (spins < 50) : (spins += 1) {
+                l.tick(test_io, p, a, token);
+                if (!l.hasActivePeers() and spins > 0) break;
+                try test_io.sleep(.fromMilliseconds(1), .awake);
+            }
             var n: usize = 0;
             while (n < out.len) {
                 const got = conn.read(test_io, out[n..]) catch break;
@@ -467,7 +592,7 @@ test "AdminListener serves GET /admin/health over loopback TCP and respects drai
     // 1. Healthy GET /admin/health without token on loopback succeeds (200 OK).
     const r1 = try exchange(io, &listener, &dummy_pump, &app, null, "GET /admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 200 OK\r\n"));
-    try std.testing.expect(std.mem.indexOf(u8, r1, "\"status\":\"ok\"") != null);
+    try std.testing.expect(std.mem.endsWith(u8, r1, "{\"status\":\"ok\"}"));
 
     // 2. Non-health /admin/* without token on loopback fails closed (403).
     const r2 = try exchange(io, &listener, &dummy_pump, &app, null, "GET /admin/cluster/status HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
@@ -488,7 +613,51 @@ test "AdminListener serves GET /admin/health over loopback TCP and respects drai
     state.global_draining.store(true, .release);
     const r6 = try exchange(io, &listener, &dummy_pump, &app, null, "GET /admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, r6, "HTTP/1.1 503 Service Unavailable\r\n"));
-    try std.testing.expect(std.mem.indexOf(u8, r6, "\"status\":\"draining\"") != null);
+    try std.testing.expect(std.mem.endsWith(u8, r6, "{\"status\":\"draining\"}"));
+}
+
+test "AdminListener.tick does not block on silent peer and resumes split request across ticks" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+    state.initGlobalDefaults();
+    defer state.initGlobalDefaults();
+
+    var listener = try AdminListener.bindLoopback(io, "127.0.0.1:0");
+    defer listener.deinit(io);
+
+    var app = admin_handlers.AppServer{};
+    var dummy_pump: state.ServerPump = undefined;
+
+    const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = listener.bound_port } };
+    var silent = try core_io.os_driver.TcpStream.connectIp(io, addr);
+    defer silent.close(io);
+
+    var split = try core_io.os_driver.TcpStream.connectIp(io, addr);
+    defer split.close(io);
+    try split.writeAll(io, "GET /admin/hea");
+
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    listener.tick(io, &dummy_pump, &app, null);
+    const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start_ns, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 50);
+    try std.testing.expect(listener.hasActivePeers());
+
+    // Finish the split request and confirm it completes while the silent peer is still open.
+    try split.writeAll(io, "lth HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var spins: usize = 0;
+    while (spins < 20) : (spins += 1) {
+        listener.tick(io, &dummy_pump, &app, null);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var buf: [1024]u8 = undefined;
+    var n: usize = 0;
+    while (n < buf.len) {
+        const got = split.read(io, buf[n..]) catch break;
+        if (got == 0) break;
+        n += got;
+    }
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, buf[0..n], "{\"status\":\"ok\"}"));
 }
 
 test "AdminListener binds chmod 0600 Unix domain socket, serves /admin/health, and unlinks on deinit" {
@@ -516,12 +685,23 @@ test "AdminListener binds chmod 0600 Unix domain socket, serves /admin/health, a
         defer core_io.poller.closeSocket(cfd);
 
         const req = "GET /admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        const deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-        writeAllNonBlocking(io, cfd, req, deadline_ns);
+        var sent: usize = 0;
+        while (sent < req.len) {
+            switch (core_io.poller.sendNonBlocking(cfd, req[sent..])) {
+                .bytes => |n| sent += n,
+                .would_block => try io.sleep(.fromMilliseconds(1), .awake),
+                .err => return error.WriteFailed,
+            }
+        }
 
         var app = admin_handlers.AppServer{};
         var dummy_pump: state.ServerPump = undefined;
-        listener.tick(io, &dummy_pump, &app, null);
+        var tick_spins: usize = 0;
+        while (tick_spins < 20) : (tick_spins += 1) {
+            listener.tick(io, &dummy_pump, &app, null);
+            if (!listener.hasActivePeers() and tick_spins > 0) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
 
         var resp_buf: [2048]u8 = undefined;
         var got: usize = 0;
@@ -537,7 +717,7 @@ test "AdminListener binds chmod 0600 Unix domain socket, serves /admin/health, a
         try std.testing.expect(got > 0);
         const resp = resp_buf[0..got];
         try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
-        try std.testing.expect(std.mem.indexOf(u8, resp, "\"status\":\"ok\"") != null);
+        try std.testing.expect(std.mem.endsWith(u8, resp, "{\"status\":\"ok\"}"));
     }
 
     // Verify socket file was unlinked on deinit.
