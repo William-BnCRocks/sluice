@@ -34,6 +34,7 @@ pub const h2_extra_header_bytes = 1536;
 pub const h2_extra_header_reserve_bytes = 768;
 pub const h2_auth_line_bytes = 512;
 pub const h2_body_bytes = 8 * 1024;
+pub const h2_body_lookahead_bytes = 1024;
 pub const h2_raw_req_bytes: u32 = h2_method_bytes + h2_path_bytes + h2_authority_bytes +
     h2_extra_header_bytes + h2_auth_line_bytes + h2_body_bytes + "  HTTP/1.1\r\nHost: \r\nContent-Length: 65535\r\n\r\n".len;
 pub const h2_resp_buf_bytes: u32 = 4096;
@@ -519,9 +520,10 @@ pub const H2StreamSlot = struct {
     framing_error: bool = false,
     body_overflow: bool = false,
     body_streaming: bool = false,
+    body_aborted: bool = false,
     body_eof: bool = false,
     body_err: bool = false,
-    body_buf: [h2_body_bytes]u8 = @splat(0),
+    body_buf: [h2_body_bytes + h2_body_lookahead_bytes]u8 = @splat(0),
     body_off: u16 = 0,
     body_len: u16 = 0,
     body_received: u64 = 0,
@@ -558,6 +560,7 @@ pub const H2StreamSlot = struct {
         self.framing_error = false;
         self.body_overflow = false;
         self.body_streaming = false;
+        self.body_aborted = false;
         self.body_eof = false;
         self.body_err = false;
         self.body_off = 0;
@@ -679,14 +682,14 @@ test "HTTP/2 translation preserves a full set of bounded request fields" {
     st.extra_hdrs_len = st.extra_hdrs.len;
     @memset(&st.authorization, 't');
     st.authorization_len = st.authorization.len;
-    @memset(&st.body_buf, 'b');
-    st.body_len = st.body_buf.len;
+    @memset(st.body_buf[0..h2_body_bytes], 'b');
+    st.body_len = h2_body_bytes;
     const raw = st.raw_req_buf[0..st.buildRawHttp1()];
     // Only the four-digit Content-Length leaves a byte of the five-digit reserve unused.
     try std.testing.expectEqual(h2_raw_req_bytes - 1, raw.len);
     try std.testing.expect(std.mem.indexOf(u8, raw, &st.extra_hdrs) != null);
     try std.testing.expect(std.mem.indexOf(u8, raw, std.fmt.comptimePrint("\r\nContent-Length: {d}\r\n\r\n", .{h2_body_bytes})) != null);
-    try std.testing.expect(std.mem.endsWith(u8, raw, &st.body_buf));
+    try std.testing.expect(std.mem.endsWith(u8, raw, st.body_buf[0..h2_body_bytes]));
 }
 
 test "HTTP/2 translates Host and authority to one routing field" {
