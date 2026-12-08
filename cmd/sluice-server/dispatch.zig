@@ -136,6 +136,14 @@ pub fn dispatchPumpRequest(
         return;
     }
 
+    if (operation != .upstream and ev.body_streaming) {
+        pump.abortRequestBody(ev.conn_id, ev.stream_id);
+        var resp = http_server.Response{ .status = 413, .body = .{ .slice = "payload too large" } };
+        endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
+
     if (operation == .sni_control) {
         if (!pump.isLocalControlPeer(ev.conn_id) or
             !http_middleware.checkCsrf(parsed_head.method, endpoints.findHeaderValue(req_slice, "Sec-Fetch-Site")))
@@ -248,6 +256,11 @@ pub fn dispatchPumpRequest(
                     return;
                 };
                 queued = true;
+                return;
+            }
+            if (ev.body_streaming) {
+                pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 413, "payload too large");
                 return;
             }
             const slot = state.acquireStaticBufSlot() orelse {
