@@ -397,6 +397,9 @@ const UpstreamConn = struct {
         if (self.phase == .writing_body) {
             for (0..8) |_| {
                 if (self.dec_off < self.dec_len) {
+                    if (!self.req_eof) {
+                        if (try self.pollEarlyUpstreamResponse(lane, job, now, io_timeout_ns, driver, handoff)) break;
+                    }
                     switch (driver.send(lane, self, self.decoded[self.dec_off..self.dec_len])) {
                         .bytes => |n| {
                             if (n > 0) job.deadline = now + io_timeout_ns;
@@ -414,6 +417,17 @@ const UpstreamConn = struct {
                         },
                         .err => {
                             if (try self.pollEarlyUpstreamResponse(lane, job, now, io_timeout_ns, driver, handoff)) break;
+                            if (self.raw_len > 0) {
+                                const HandoffT = if (@typeInfo(@TypeOf(handoff)) == .pointer) std.meta.Child(@TypeOf(handoff)) else @TypeOf(handoff);
+                                if (@hasDecl(HandoffT, "abortRequestBody")) {
+                                    handoff.abortRequestBody(job);
+                                }
+                                self.dec_off = 0;
+                                self.dec_len = 0;
+                                self.req_aborted_early = true;
+                                self.phase = .reading;
+                                break;
+                            }
                             return error.WriteFailed;
                         },
                     }
@@ -476,20 +490,26 @@ const UpstreamConn = struct {
         }
 
         if (self.frame.mode == .head) {
-            var got_would_block = false;
-            if (self.raw_len < self.response.len and !self.eof_seen) {
-                switch (driver.recv(lane, self, self.response[self.raw_len..])) {
-                    .bytes => |n| self.raw_len += n,
-                    .eof => {
-                        if (self.raw_len == 0) return error.UpstreamClosed;
-                        self.eof_seen = true;
-                    },
-                    .would_block => got_would_block = true,
-                    .err => return error.ReadFailed,
+            var parsed = if (self.raw_len > 0)
+                try self.frame.parseHead(self.response[0..self.raw_len], job.method, self.eof_seen)
+            else
+                false;
+            if (!parsed) {
+                var got_would_block = false;
+                if (self.raw_len < self.response.len and !self.eof_seen) {
+                    switch (driver.recv(lane, self, self.response[self.raw_len..])) {
+                        .bytes => |n| self.raw_len += n,
+                        .eof => {
+                            if (self.raw_len == 0) return error.UpstreamClosed;
+                            self.eof_seen = true;
+                        },
+                        .would_block => got_would_block = true,
+                        .err => return error.ReadFailed,
+                    }
                 }
+                if (self.raw_len == 0 and got_would_block) return false;
+                parsed = try self.frame.parseHead(self.response[0..self.raw_len], job.method, self.eof_seen);
             }
-            if (self.raw_len == 0 and got_would_block) return false;
-            const parsed = try self.frame.parseHead(self.response[0..self.raw_len], job.method, self.eof_seen);
             if (!parsed) {
                 if (self.frame.start > 0) {
                     const rem = self.raw_len - self.frame.start;
@@ -2192,5 +2212,123 @@ test "origin_queue relays 100 Continue during writing_body and handles early 413
             }
         }
         try std.testing.expect(saw_aborted_conn);
+    }
+
+    // Part 3: Live loopback verification that early 413 with Connection: keep-alive closes the open socket
+    // and forces a fresh TCP accept on the subsequent request (accepts == 2).
+    {
+        const io = std.testing.io;
+        var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(io);
+        const port = listener.bound_addr.port;
+
+        var stop_flag = std.atomic.Value(bool).init(false);
+        var accepts = std.atomic.Value(u32).init(0);
+        const Args = struct {
+            io: std.Io,
+            listener: *core_io.os_driver.TcpListener,
+            stop: *std.atomic.Value(bool),
+            accepts: *std.atomic.Value(u32),
+        };
+        const srv_thread = try std.Thread.spawn(.{}, struct {
+            fn run(args: Args) void {
+                var served: u32 = 0;
+                while (!args.stop.load(.acquire) and served < 2) {
+                    const s_opt = args.listener.acceptIfReady() catch null;
+                    if (s_opt == null) {
+                        args.io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+                        continue;
+                    }
+                    var srv = s_opt.?;
+                    defer srv.close(args.io);
+                    srv.setTimeouts(2_000, 2_000);
+                    const idx = args.accepts.fetchAdd(1, .acq_rel);
+                    var buf: [2048]u8 = undefined;
+                    _ = srv.read(args.io, &buf) catch continue;
+                    if (idx == 0) {
+                        // Early 413 with keep-alive while client still has 1 MiB body to send.
+                        srv.writeAll(args.io, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nfull") catch {};
+                        args.io.sleep(std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+                    } else {
+                        srv.writeAll(args.io, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch {};
+                    }
+                    served += 1;
+                }
+            }
+        }.run, .{Args{ .io = io, .listener = &listener, .stop = &stop_flag, .accepts = &accepts }});
+        defer {
+            stop_flag.store(true, .release);
+            srv_thread.join();
+        }
+
+        const Handoff = struct {
+            status: u16 = 0,
+            done: bool = false,
+            aborted_req: bool = false,
+            failed: u16 = 0,
+            fn live(_: *@This(), _: Event) bool {
+                return true;
+            }
+            fn readRequestBody(_: *@This(), _: *const Job, _: []u8) http.stream_pump.RequestBodyRead {
+                return .would_block;
+            }
+            pub fn abortRequestBody(self: *@This(), _: *const Job) void {
+                self.aborted_req = true;
+            }
+            fn beginStream(self: *@This(), _: *const Job, head: ResponseHead) !void {
+                self.status = head.status;
+            }
+            fn canPush(_: *@This(), _: *const Job) bool {
+                return true;
+            }
+            fn pushBody(_: *@This(), _: *const Job, data: []const u8) !usize {
+                return data.len;
+            }
+            fn finishStream(self: *@This(), _: *const Job) void {
+                self.done = true;
+            }
+            fn abortStream(_: *@This(), _: *const Job) void {}
+            fn complete(self: *@This(), _: *const Job, result: Result) void {
+                if (result == .failed) self.failed = result.failed;
+            }
+        };
+
+        const sched = try std.testing.allocator.create(Scheduler);
+        defer std.testing.allocator.destroy(sched);
+        sched.* = .{};
+        var route = http.proxy.ProxyRoute{ .upstream_port = port };
+        try route.upstream_host.set("127.0.0.1");
+        const gen: [34]u8 = @splat(0);
+
+        // Request 1: streamed upload that receives early 413 with Connection: keep-alive.
+        var h1 = Handoff{};
+        defer sched.deinit(&h1);
+        const t1 = std.Io.Clock.awake.now(io);
+        const raw1 = "POST /big HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n";
+        try sched.submit(&route, gen, .{ .conn_id = 10, .slot_idx = 0, .raw_len = raw1.len, .now_ns = @intCast(@max(0, t1.nanoseconds)), .body_streaming = true, .content_length = 1048576 }, .POST, raw1, null, false, .{ .started = t1, .epoch_ns = 0 });
+        for (0..300) |_| {
+            const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+            sched.tick(now_ns, gen, &h1);
+            if (h1.done or h1.failed != 0) break;
+            io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+        }
+        try std.testing.expect(h1.done);
+        try std.testing.expect(h1.aborted_req);
+        try std.testing.expectEqual(@as(u16, 413), h1.status);
+
+        // Request 2: must open a fresh TCP connection (accepts == 2) rather than reusing the aborted one.
+        var h2 = Handoff{};
+        const t2 = std.Io.Clock.awake.now(io);
+        const raw2 = "GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        try sched.submit(&route, gen, .{ .conn_id = 11, .slot_idx = 1, .raw_len = raw2.len, .now_ns = @intCast(@max(0, t2.nanoseconds)) }, .GET, raw2, null, false, .{ .started = t2, .epoch_ns = 0 });
+        for (0..300) |_| {
+            const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+            sched.tick(now_ns, gen, &h2);
+            if (h2.done or h2.failed != 0) break;
+            io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+        }
+        try std.testing.expect(h2.done);
+        try std.testing.expectEqual(@as(u16, 200), h2.status);
+        try std.testing.expectEqual(@as(u32, 2), accepts.load(.acquire));
     }
 }
