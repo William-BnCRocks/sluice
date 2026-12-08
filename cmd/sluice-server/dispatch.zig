@@ -39,6 +39,7 @@ pub fn dispatchPumpRequest(
     const missing_peer = require_client_cert and maybe_peer == null;
     const revoked_peer = if (maybe_peer) |*peer| state.isRevokedPeer(&peer.cert) else false;
     if (missing_peer or revoked_peer) {
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         // Recover tracing where possible without letting route resolution,
         // operator authorization, or any handler run for this client.
         const rejected_head = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
@@ -62,6 +63,7 @@ pub fn dispatchPumpRequest(
 
     const head_check = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
     const parsed_head = http_wire.parseHttp1Head(head_check) catch {
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         const resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
         observation.respond(pump, ev, &resp) catch {};
         return;
@@ -94,12 +96,14 @@ pub fn dispatchPumpRequest(
         const has_acrm = parsed_head.getHeader("Access-Control-Request-Method") != null;
         const decision = endpoints.requestCors(allowed_orig, parsed_head.method, parsed_head.getHeader("Origin"), has_acrm);
         if (!decision.allowed) {
+            if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
             var resp = http_server.Response{ .status = 403, .body = .{ .slice = "cors blocked" } };
             endpoints.addCorsResponseHeaders(&resp, null, vary_static_origin);
             observation.respond(pump, ev, &resp) catch {};
             return;
         }
         if (decision.is_preflight) {
+            if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
             var resp = http_server.Response{ .status = 204 };
             endpoints.addCorsResponseHeaders(&resp, decision.allow_origin, vary_static_origin);
             const allowed_methods = if (operation == .sni_control)
@@ -121,6 +125,7 @@ pub fn dispatchPumpRequest(
     }
 
     if (auth_decision != .allow) {
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         const status: u16 = if (auth_decision == .challenge) 401 else 403;
         var resp = http_server.Response{ .status = status };
         if (auth_decision == .challenge) _ = resp.addHeader("WWW-Authenticate", "Bearer");
@@ -130,7 +135,27 @@ pub fn dispatchPumpRequest(
     }
 
     if (!state.checkRateLimit(io)) {
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         var resp = http_server.Response{ .status = 429, .retry_after_sec = 1, .body = .{ .slice = "rate limited" } };
+        endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
+
+    if (operation != .upstream and ev.body_streaming) {
+        const expect_continue = if (parsed_head.getHeader("Expect")) |exp_val|
+            std.ascii.eqlIgnoreCase(std.mem.trim(u8, exp_val, " \t"), "100-continue")
+        else
+            false;
+        if (expect_continue) {
+            if (pump.continueAndBufferRequest(ev.conn_id, ev.stream_id)) {
+                _ = state.global_requests_total.fetchSub(1, .acq_rel);
+                queued = true;
+                return;
+            } else |_| {}
+        }
+        pump.abortRequestBody(ev.conn_id, ev.stream_id);
+        var resp = http_server.Response{ .status = 413, .body = .{ .slice = "payload too large" } };
         endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
         observation.respond(pump, ev, &resp) catch {};
         return;
@@ -236,18 +261,25 @@ pub fn dispatchPumpRequest(
             const vary_proxy_origin = cors_origin != null;
             if (state.queued_origins) |scheduler| {
                 if (state.global_draining.load(.acquire)) {
+                    if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
                     proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
                     return;
                 }
                 const gen_tag: [34]u8 = if (state.managed_routes) |*ctrl| ctrl.tag else @splat(0);
                 // A successful CORS match is either the configured origin or the configured wildcard.
                 scheduler.submit(proxy_route, gen_tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null, vary_proxy_origin, observation.admission) catch |err| {
+                    if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
                     const status: u16 = if (err == error.QueueFull) 503 else if (err == error.InvalidUpstream) 502 else 400;
                     const msg: []const u8 = if (status == 503) "origin queue full" else if (status == 502) "bad gateway" else "invalid proxy request";
                     proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, status, msg);
                     return;
                 };
                 queued = true;
+                return;
+            }
+            if (ev.body_streaming) {
+                pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 413, "payload too large");
                 return;
             }
             const slot = state.acquireStaticBufSlot() orelse {
@@ -269,6 +301,7 @@ pub fn dispatchPumpRequest(
             proxy_relay.relayProxyResult(&observation, pump, ev, parsed_head.method, slot, &up_wire_buf, res, allow_origin, vary_proxy_origin);
             return;
         }
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         const nf = http_server.Response{ .status = 404, .body = .{ .slice = "no proxy route" } };
         observation.respond(pump, ev, &nf) catch {};
         return;

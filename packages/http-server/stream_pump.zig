@@ -33,6 +33,7 @@ pub const HandshakeResult = wire.HandshakeResult;
 pub const ReadResult = wire.ReadResult;
 pub const ConnMode = wire.ConnMode;
 pub const CloseReason = wire.CloseReason;
+pub const RequestBodyRead = wire.RequestBodyRead;
 pub const HttpRequestEvent = wire.HttpRequestEvent;
 pub const WsFrameEvent = wire.WsFrameEvent;
 pub const StreamPumpEvent = wire.StreamPumpEvent;
@@ -98,6 +99,16 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             request_dispatched: bool = false,
             backpressure_paused: bool = false,
             req_chunked: bool = false,
+            req_body_streaming: bool = false,
+            req_head_consumed: bool = false,
+            req_local_buffered_only: bool = false,
+            req_body_chunked: bool = false,
+            req_body_eof: bool = false,
+            req_body_err: bool = false,
+            req_body_off: u32 = 0,
+            req_body_remaining: u64 = 0,
+            req_body_content_length: ?u64 = null,
+            req_body_decoder: http_wire.ChunkedDecoder = .{},
             retained_for_drain: bool = false,
             close_after_flush: bool = false,
             peer_read_eof: bool = false,
@@ -179,12 +190,41 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 return false;
             }
 
+            pub fn clearReqBodyStream(self: *ConnSlot) void {
+                self.req_body_streaming = false;
+                self.req_head_consumed = false;
+                self.req_local_buffered_only = false;
+                self.req_body_chunked = false;
+                self.req_body_eof = false;
+                self.req_body_err = false;
+                self.req_body_off = 0;
+                self.req_body_remaining = 0;
+                self.req_body_content_length = null;
+                self.req_body_decoder = .{};
+            }
+
             pub fn hasReadyH2Stream(self: *const ConnSlot) bool {
                 if (comptime !use_h2) return false;
                 for (&self.h2_streams) |*st| {
                     if (st.active and st.request_ready and !st.request_dispatched) return true;
                 }
                 return false;
+            }
+
+            pub fn h2MaxReadableBytes(self: *const ConnSlot, stream_request_bodies: bool) usize {
+                if (comptime !use_h2) return 0;
+                if (!stream_request_bodies) return 8192;
+                var limit: usize = 8192;
+                for (&self.h2_streams) |*st| {
+                    if (!st.active or st.rst_submitted or st.response_submitted or st.body_aborted) continue;
+                    const needs_body_space = (st.body_streaming and !st.body_eof and !st.body_err) or
+                        (!st.body_streaming and !st.request_ready and !st.request_dispatched);
+                    if (!needs_body_space) continue;
+                    const buffered: usize = st.body_len - st.body_off;
+                    const avail: usize = st.body_buf.len - buffered;
+                    if (avail < limit) limit = avail;
+                }
+                return limit;
             }
 
             pub fn hasPendingTx(self: *const ConnSlot) bool {
@@ -224,6 +264,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         active_conns: u32 = 0,
         accept_enabled: bool = true,
         draining: bool = false,
+        stream_request_bodies: bool = false,
         next_conn_id: ConnId = 1,
         rr_cursor: u32 = 0,
         in_flush: bool = false,
@@ -263,6 +304,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     c.nghttp2_session_callbacks_set_on_header_callback(h2_cbs, h2_ops.h2OnHeader);
                     c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(h2_cbs, h2_ops.h2OnDataChunk);
                     c.nghttp2_session_callbacks_set_on_frame_recv_callback(h2_cbs, h2_ops.h2OnFrameRecv);
+                    c.nghttp2_session_callbacks_set_on_frame_send_callback(h2_cbs, h2_ops.h2OnFrameSend);
                     c.nghttp2_session_callbacks_set_on_stream_close_callback(h2_cbs, h2_ops.h2OnStreamClose);
                     c.nghttp2_session_callbacks_set_send_callback2(h2_cbs, h2_ops.h2SendCb);
                 }
@@ -273,6 +315,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.h2_opts = h2_opts;
             self.h2_cbs = h2_cbs;
             self.proxy_v2_mode = .off;
+            self.stream_request_bodies = false;
             self.trusted_proxies.clear();
             for (&self.slots) |*slot| {
                 slot.active = false;
@@ -298,8 +341,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.ws_frag_len = 0;
                 slot.ws_tx_frag_open = false;
                 slot.request_dispatched = false;
+                slot.clearReqBodyStream();
                 slot.backpressure_paused = false;
                 slot.req_chunked = false;
+                slot.clearReqBodyStream();
                 slot.retained_for_drain = false;
                 slot.tx_off = 0;
                 slot.tx_len = 0;
@@ -369,6 +414,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     c.nghttp2_session_callbacks_set_on_header_callback(h2_cbs, h2_ops.h2OnHeader);
                     c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(h2_cbs, h2_ops.h2OnDataChunk);
                     c.nghttp2_session_callbacks_set_on_frame_recv_callback(h2_cbs, h2_ops.h2OnFrameRecv);
+                    c.nghttp2_session_callbacks_set_on_frame_send_callback(h2_cbs, h2_ops.h2OnFrameSend);
                     c.nghttp2_session_callbacks_set_on_stream_close_callback(h2_cbs, h2_ops.h2OnStreamClose);
                     c.nghttp2_session_callbacks_set_send_callback2(h2_cbs, h2_ops.h2SendCb);
                 }
@@ -406,6 +452,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         /// Configures pre-TLS PROXY protocol v2 parsing mode (`.off`, `.optional`, `.required`).
         pub fn setProxyV2Mode(self: *Self, mode: http_server.snapshot.ProxyV2Mode) void {
             self.proxy_v2_mode = mode;
+        }
+
+        pub fn setStreamRequestBodies(self: *Self, enabled: bool) void {
+            self.stream_request_bodies = enabled;
         }
 
         /// Registers a trusted proxy IPv4 CIDR block permitted to supply pre-TLS PROXY v2 headers.
@@ -562,8 +612,19 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (ev.raw_len > st.raw_req_buf.len) return null;
                 return st.raw_req_buf[0..ev.raw_len];
             }
+            if (slot.req_head_consumed) return null;
             if (ev.raw_len > slot.req_buf.len) return null;
             return slot.req_buf[0..ev.raw_len];
+        }
+
+        pub fn isRequestLive(self: *const Self, ev: HttpRequestEvent) bool {
+            if (ev.slot_idx >= max_conns) return false;
+            const slot = &self.slots[ev.slot_idx];
+            if (!slot.active or slot.conn_id != ev.conn_id) return false;
+            if (ev.stream_id > 0) {
+                return slot.findH2StreamConst(ev.stream_id) != null;
+            }
+            return true;
         }
 
         pub fn tryPushEvent(self: *Self, ev: StreamPumpEvent) bool {
@@ -629,6 +690,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                             .raw_len = slot.ready_raw_len,
                             .now_ns = slot.ready_now_ns,
                             .peer_addr = slot.peer_addr,
+                            .body_streaming = slot.req_body_streaming,
+                            .content_length = slot.req_body_content_length,
                         } });
                         assert(pushed);
                         self.rr_cursor = @intCast((idx + 1) % max_conns);
@@ -650,6 +713,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                                         .raw_len = st.raw_req_len,
                                         .now_ns = st.ready_now_ns,
                                         .peer_addr = slot.peer_addr,
+                                        .body_streaming = st.body_streaming,
+                                        .content_length = st.content_length_hdr,
                                     } });
                                     assert(pushed);
                                     self.rr_cursor = @intCast((idx + 1) % max_conns);
@@ -668,9 +733,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         const idx: usize = (start + offset) % max_conns;
                         const slot = &self.slots[idx];
                         if (!slot.active or !slot.proxy_v2_done or !slot.backpressure_paused) continue;
-                        if (slot.mode == .http1 and slot.hasPendingH1Request()) continue;
+                        if (slot.mode == .http1 and slot.hasPendingH1Request() and !(slot.req_body_streaming and !slot.req_body_eof and !slot.req_body_err and slot.req_len < slot.req_buf.len)) continue;
                         if (comptime use_h2) {
-                            if (slot.mode == .http2 and slot.hasReadyH2Stream()) continue;
+                            if (slot.mode == .http2 and (slot.hasReadyH2Stream() or slot.h2MaxReadableBytes(self.stream_request_bodies) == 0)) continue;
                         }
                         slot.backpressure_paused = false;
                         const slot_before_ev = self.ev_count;
@@ -728,6 +793,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.ws_frag_len = 0;
             slot.ws_tx_frag_open = false;
             slot.req_chunked = false;
+            slot.clearReqBodyStream();
             slot.proxy_v2_done = true;
             slot.proxy_v2_len = 0;
             slot.tx_off = 0;
@@ -1015,6 +1081,34 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
         }
 
+        pub fn readRequestBody(self: *Self, conn_id: ConnId, stream_id: i32, dst: []u8) RequestBodyRead {
+            if (stream_id > 0) return h2_ops.readRequestBodyH2(self, conn_id, stream_id, dst);
+            return io_ops.readRequestBodyHttp1(self, conn_id, dst);
+        }
+
+        pub fn abortRequestBody(self: *Self, conn_id: ConnId, stream_id: i32) void {
+            if (stream_id > 0) {
+                h2_ops.abortRequestBodyH2(self, conn_id, stream_id);
+            } else {
+                io_ops.abortRequestBodyHttp1(self, conn_id);
+            }
+        }
+
+        pub fn sendInterimContinue(self: *Self, conn_id: ConnId, stream_id: i32) void {
+            if (stream_id > 0) {
+                h2_ops.sendH2Continue(self, conn_id, stream_id);
+            } else {
+                io_ops.sendHttp1Continue(self, conn_id);
+            }
+        }
+
+        pub fn continueAndBufferRequest(self: *Self, conn_id: ConnId, stream_id: i32) !void {
+            if (stream_id > 0) {
+                return h2_ops.continueAndBufferRequestH2(self, conn_id, stream_id);
+            }
+            return io_ops.continueAndBufferRequestHttp1(self, conn_id);
+        }
+
         pub fn respondRaw(self: *Self, conn_id: ConnId, wire_bytes: []const u8) !void {
             return io_ops.respondRaw(self, conn_id, wire_bytes);
         }
@@ -1225,4 +1319,198 @@ test "HttpPump push response streaming enforces backpressure, chunked framing, a
     try std.testing.expect(std.mem.indexOf(u8, abort_out[0..abort_len], "5\r\nhello\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, abort_out[0..abort_len], "0\r\n\r\n") == null);
     try std.testing.expectEqual(@as(u64, 1), pump.body_stream_errors);
+}
+
+test "StreamPump streams HTTP/1 fixed-length and chunked request bodies above req_buf_bytes when enabled" {
+    const Pump = StreamPump(PassThroughFilter, 4, 16);
+    var pump = try std.testing.allocator.create(Pump);
+    defer std.testing.allocator.destroy(pump);
+    try pump.initInPlace(std.testing.io, .{
+        .idle_timeout_ns = 5_000_000_000,
+        .request_timeout_ns = 5_000_000_000,
+        .max_body_bytes = 4096,
+    });
+    pump.setStreamRequestBodies(true);
+    defer pump.deinit();
+
+    // 1. Fixed Content-Length > req_buf_bytes (64 KiB)
+    const cid1 = try pump.openConn(10);
+    _ = pump.pollEvent(); // connected
+    const total_len: usize = 64 * 1024;
+    const hdr = "POST /upload HTTP/1.1\r\nHost: test\r\nContent-Length: 65536\r\n\r\n";
+    _ = try pump.feedRaw(cid1, hdr, 20);
+    const ev1 = pump.pollEvent().?;
+    try std.testing.expect(ev1 == .http_request);
+    try std.testing.expect(ev1.http_request.body_streaming);
+    try std.testing.expectEqual(@as(?u64, total_len), ev1.http_request.content_length);
+    try std.testing.expectEqualStrings(hdr, pump.requestBytes(ev1.http_request).?);
+
+    var sent: usize = 0;
+    var received: usize = 0;
+    var src_chunk: [4096]u8 = undefined;
+    var dst_chunk: [3000]u8 = undefined;
+    var expected_hasher = std.hash.Wyhash.init(0);
+    var actual_hasher = std.hash.Wyhash.init(0);
+    var fixed_iters: u32 = 0;
+    while (received < total_len) {
+        fixed_iters += 1;
+        if (fixed_iters > 4096) return error.TestTimedOut;
+        if (sent < total_len) {
+            const n = @min(src_chunk.len, total_len - sent);
+            for (0..n) |i| src_chunk[i] = @truncate((sent + i) *% 31 +% 7);
+            const fed = try pump.feedRaw(cid1, src_chunk[0..n], 30);
+            if (fed > 0) {
+                expected_hasher.update(src_chunk[0..fed]);
+                sent += fed;
+            }
+        }
+        switch (pump.readRequestBody(cid1, 0, &dst_chunk)) {
+            .bytes => |n| {
+                actual_hasher.update(dst_chunk[0..n]);
+                received += n;
+            },
+            .would_block => {},
+            .eof => break,
+            .err => return error.UnexpectedStreamError,
+        }
+    }
+    try std.testing.expectEqual(total_len, received);
+    try std.testing.expectEqual(expected_hasher.final(), actual_hasher.final());
+    try std.testing.expectEqual(RequestBodyRead.eof, pump.readRequestBody(cid1, 0, &dst_chunk));
+    pump.closeConn(cid1);
+    _ = pump.pollEvent();
+
+    // 2. Chunked request body > req_buf_bytes promotes cleanly and decodes exact bytes
+    const cid2 = try pump.openConn(40);
+    _ = pump.pollEvent(); // connected
+    const chunked_hdr = "POST /chunked HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n";
+    _ = try pump.feedRaw(cid2, chunked_hdr, 50);
+    var dispatched: ?HttpRequestEvent = null;
+    var c_sent: usize = 0;
+    var c_recv: usize = 0;
+    var c_exp = std.hash.Wyhash.init(1);
+    var c_act = std.hash.Wyhash.init(1);
+    var encoded_chunk: [4200]u8 = undefined;
+    var e_off: usize = 0;
+    var e_len: usize = 0;
+    var sent_term = false;
+    var chunk_iters: u32 = 0;
+    while (true) {
+        chunk_iters += 1;
+        if (chunk_iters > 4096) return error.TestTimedOut;
+        if (e_off == e_len) {
+            if (c_sent < total_len) {
+                const payload_n = @min(@as(usize, 4096), total_len - c_sent);
+                for (0..payload_n) |i| src_chunk[i] = @truncate((c_sent + i) *% 17 +% 3);
+                c_exp.update(src_chunk[0..payload_n]);
+                c_sent += payload_n;
+                var w = std.Io.Writer.fixed(&encoded_chunk);
+                try w.print("{x}\r\n", .{payload_n});
+                try w.writeAll(src_chunk[0..payload_n]);
+                try w.writeAll("\r\n");
+                e_off = 0;
+                e_len = w.buffered().len;
+            } else if (!sent_term) {
+                @memcpy(encoded_chunk[0..5], "0\r\n\r\n");
+                e_off = 0;
+                e_len = 5;
+                sent_term = true;
+            }
+        }
+        if (e_off < e_len) {
+            const fed = try pump.feedRaw(cid2, encoded_chunk[e_off..e_len], 60);
+            e_off += fed;
+        }
+        if (dispatched == null) {
+            if (pump.pollEvent()) |ev| {
+                if (ev == .http_request) dispatched = ev.http_request;
+            }
+        }
+        if (dispatched) |req_ev| {
+            try std.testing.expect(req_ev.body_streaming);
+            try std.testing.expectEqual(@as(?u64, null), req_ev.content_length);
+            switch (pump.readRequestBody(cid2, 0, &dst_chunk)) {
+                .bytes => |n| {
+                    c_act.update(dst_chunk[0..n]);
+                    c_recv += n;
+                },
+                .would_block => {},
+                .eof => break,
+                .err => return error.UnexpectedStreamError,
+            }
+        }
+    }
+    try std.testing.expectEqual(total_len, c_recv);
+    try std.testing.expectEqual(c_exp.final(), c_act.final());
+    pump.closeConn(cid2);
+    _ = pump.pollEvent();
+
+    // 3. Fixed-length read invalidates requestBytes once req_buf is consumed, while isRequestLive stays true.
+    const cid3 = try pump.openConn(70);
+    _ = pump.pollEvent();
+    const fix_hdr = "POST /fix HTTP/1.1\r\nHost: test\r\nContent-Length: 20000\r\n\r\n";
+    _ = try pump.feedRaw(cid3, fix_hdr ++ "hello", 80);
+    const ev3 = pump.pollEvent().?.http_request;
+    try std.testing.expect(pump.requestBytes(ev3) != null);
+    try std.testing.expect(pump.isRequestLive(ev3));
+    const r3 = pump.readRequestBody(cid3, 0, &dst_chunk);
+    try std.testing.expectEqual(RequestBodyRead{ .bytes = 5 }, r3);
+    try std.testing.expect(pump.requestBytes(ev3) == null);
+    try std.testing.expect(pump.isRequestLive(ev3));
+    pump.closeConn(cid3);
+    _ = pump.pollEvent();
+
+    // 4. Chunked Expect: 100-continue dispatches immediately on headers without waiting for body bytes.
+    const cid4 = try pump.openConn(90);
+    _ = pump.pollEvent();
+    const exp_hdr = "POST /exp HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n";
+    _ = try pump.feedRaw(cid4, exp_hdr, 100);
+    const ev4 = pump.pollEvent().?.http_request;
+    try std.testing.expect(ev4.body_streaming);
+    try std.testing.expectEqual(@as(?u64, null), ev4.content_length);
+    pump.sendInterimContinue(cid4, 0);
+    var cont_out: [64]u8 = undefined;
+    const cn = pump.drainRaw(cid4, &cont_out);
+    try std.testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", cont_out[0..cn]);
+    pump.closeConn(cid4);
+    _ = pump.pollEvent();
+
+    // 5. Local non-upstream Expect: 100-continue within max_body_bytes transitions back to buffered mode.
+    const cid5 = try pump.openConn(110);
+    _ = pump.pollEvent();
+    const local_exp = "PUT /admin/routes HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 11\r\n\r\n";
+    _ = try pump.feedRaw(cid5, local_exp, 120);
+    const ev5_stream = pump.pollEvent().?.http_request;
+    try std.testing.expect(ev5_stream.body_streaming);
+    try std.testing.expectEqual(@as(?u64, 11), ev5_stream.content_length);
+    try pump.continueAndBufferRequest(cid5, 0);
+    const cn5 = pump.drainRaw(cid5, &cont_out);
+    try std.testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", cont_out[0..cn5]);
+    _ = try pump.feedRaw(cid5, "hello world", 130);
+    const ev5_buf = pump.pollEvent().?.http_request;
+    try std.testing.expect(!ev5_buf.body_streaming);
+    try std.testing.expectEqualStrings(local_exp ++ "hello world", pump.requestBytes(ev5_buf).?);
+    pump.closeConn(cid5);
+    _ = pump.pollEvent();
+
+    // 6. Local chunked Expect: 100-continue that overflows max_body_bytes gets 413 instead of re-streaming.
+    const cid6 = try pump.openConn(140);
+    _ = pump.pollEvent();
+    const local_chunk_exp = "PUT /admin/routes HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n";
+    _ = try pump.feedRaw(cid6, local_chunk_exp, 150);
+    const ev6_stream = pump.pollEvent().?.http_request;
+    try std.testing.expect(ev6_stream.body_streaming);
+    try pump.continueAndBufferRequest(cid6, 0);
+    _ = pump.drainRaw(cid6, &cont_out);
+    var big_chunk: [4200]u8 = undefined;
+    var cw = std.Io.Writer.fixed(&big_chunk);
+    try cw.print("{x}\r\n", .{@as(usize, 4100)});
+    @memset(big_chunk[cw.buffered().len .. cw.buffered().len + 4100], 'A');
+    const chunk_end = cw.buffered().len + 4100;
+    @memcpy(big_chunk[chunk_end .. chunk_end + 7], "\r\n0\r\n\r\n");
+    _ = try pump.feedRaw(cid6, big_chunk[0 .. chunk_end + 7], 160);
+    try std.testing.expect(pump.pollEvent() == null);
+    var err_out: [256]u8 = undefined;
+    const en6 = pump.drainRaw(cid6, &err_out);
+    try std.testing.expect(std.mem.indexOf(u8, err_out[0..en6], "413 Payload Too Large") != null);
 }

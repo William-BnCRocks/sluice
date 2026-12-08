@@ -292,18 +292,23 @@ pub fn formatUpstreamRequest(
     return formatUpstreamRequestWithPersistence(raw_req, route, client_ip, out, false);
 }
 
-pub fn formatUpstreamRequestWithPersistence(
-    raw_req: []const u8,
+const UpstreamFraming = union(enum) {
+    buffered: struct { body_len: usize },
+    streamed: struct { content_length: ?u64, chunked: bool },
+};
+
+fn formatUpstreamHeadImpl(
+    raw_head: []const u8,
     route: *const ProxyRoute,
     client_ip: []const u8,
     out: []u8,
     persistent: bool,
+    framing: UpstreamFraming,
 ) ![]const u8 {
     const connection = if (persistent) "keep-alive" else "close";
-    const head_end = std.mem.indexOf(u8, raw_req, "\r\n\r\n") orelse return error.InvalidRequest;
-    const head = raw_req[0..head_end];
-    const body = raw_req[head_end + 4 ..];
-    const parsed_head = http_wire.parseHttp1Head(raw_req[0 .. head_end + 4]) catch return error.InvalidRequest;
+    const head_end = std.mem.indexOf(u8, raw_head, "\r\n\r\n") orelse return error.InvalidRequest;
+    const head = raw_head[0..head_end];
+    const parsed_head = http_wire.parseHttp1Head(raw_head[0 .. head_end + 4]) catch return error.InvalidRequest;
 
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     const req_line = lines.next() orelse return error.InvalidRequest;
@@ -335,7 +340,9 @@ pub fn formatUpstreamRequestWithPersistence(
 
     for (parsed_head.headers[0..parsed_head.header_count]) |hdr| {
         if (std.ascii.eqlIgnoreCase(hdr.name, "x-forwarded-for")) {
-            existing_xff = hdr.value;
+            if (!isNamedInAnyConnectionHeader(head, hdr.name)) {
+                existing_xff = hdr.value;
+            }
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "content-length") or std.ascii.eqlIgnoreCase(hdr.name, "transfer-encoding")) {
             had_framing_header = true;
         }
@@ -375,9 +382,22 @@ pub fn formatUpstreamRequestWithPersistence(
         pos += copied.len;
     }
 
-    if (body.len > 0 or had_framing_header) {
-        const cl_hdr = try std.fmt.bufPrint(out[pos..], "Content-Length: {d}\r\n", .{body.len});
-        pos += cl_hdr.len;
+    switch (framing) {
+        .buffered => |b| {
+            if (b.body_len > 0 or had_framing_header) {
+                const cl_hdr = try std.fmt.bufPrint(out[pos..], "Content-Length: {d}\r\n", .{b.body_len});
+                pos += cl_hdr.len;
+            }
+        },
+        .streamed => |s| {
+            if (s.chunked) {
+                const te_hdr = try std.fmt.bufPrint(out[pos..], "Transfer-Encoding: chunked\r\n", .{});
+                pos += te_hdr.len;
+            } else if (s.content_length) |cl| {
+                const cl_hdr = try std.fmt.bufPrint(out[pos..], "Content-Length: {d}\r\n", .{cl});
+                pos += cl_hdr.len;
+            }
+        },
     }
 
     const fwd = if (!route.overwrite_forwarded and existing_xff != null)
@@ -393,11 +413,41 @@ pub fn formatUpstreamRequestWithPersistence(
             .{ client_ip, client_ip, client_ip, effective_orig_host, connection },
         );
     pos += fwd.len;
-
-    if (pos + body.len > out.len) return error.BufferTooSmall;
-    @memcpy(out[pos .. pos + body.len], body);
-    pos += body.len;
     return out[0..pos];
+}
+
+pub fn formatUpstreamRequestHead(
+    raw_head: []const u8,
+    route: *const ProxyRoute,
+    client_ip: []const u8,
+    out: []u8,
+    persistent: bool,
+    content_length: ?u64,
+    chunked: bool,
+) ![]const u8 {
+    return formatUpstreamHeadImpl(raw_head, route, client_ip, out, persistent, .{
+        .streamed = .{ .content_length = content_length, .chunked = chunked },
+    });
+}
+
+pub fn formatUpstreamRequestWithPersistence(
+    raw_req: []const u8,
+    route: *const ProxyRoute,
+    client_ip: []const u8,
+    out: []u8,
+    persistent: bool,
+) ![]const u8 {
+    const head_end = std.mem.indexOf(u8, raw_req, "\r\n\r\n") orelse return error.InvalidRequest;
+    const body = raw_req[head_end + 4 ..];
+    const formatted_head = try formatUpstreamHeadImpl(raw_req[0 .. head_end + 4], route, client_ip, out, persistent, .{
+        .buffered = .{ .body_len = body.len },
+    });
+    const pos = formatted_head.len;
+    if (pos + body.len > out.len) return error.BufferTooSmall;
+    if (body.len > 0) {
+        @memcpy(out[pos .. pos + body.len], body);
+    }
+    return out[0 .. pos + body.len];
 }
 
 /// Parses a strict IPv4 literal or `"localhost"` into its 4-byte IPv4 address.
@@ -711,4 +761,48 @@ test "parseIpv4OrLocalhost and ProxyConfig reject unparsable or DNS upstreams fa
     try std.testing.expectError(error.InvalidUpstream, parseHostPort("127.0.0.1:0"));
     try std.testing.expectError(error.InvalidUpstream, parseHostPort(":8080"));
     try std.testing.expectError(error.InvalidUpstream, parseHostPort("127.0.0.1"));
+}
+
+test "formatUpstreamRequestHead writes Content-Length or Transfer-Encoding chunked for streamed uploads" {
+    var cfg = ProxyConfig{};
+    try cfg.addRoute("upload.example.com", "/v1", "127.0.0.1", 9002, true);
+    const route = cfg.matchRoute("upload.example.com", "/v1/blob").?;
+
+    const raw_head =
+        "POST /v1/blob HTTP/1.1\r\n" ++
+        "Host: upload.example.com\r\n" ++
+        "Content-Type: application/octet-stream\r\n" ++
+        "Transfer-Encoding: chunked\r\n" ++
+        "X-Custom: stream\r\n\r\n";
+
+    var out: [2048]u8 = undefined;
+    const fixed_wire = try formatUpstreamRequestHead(raw_head, route, "10.0.0.9", &out, true, 16 * 1024 * 1024, false);
+    try std.testing.expect(std.mem.startsWith(u8, fixed_wire, "POST /blob HTTP/1.1\r\nHost: upload.example.com\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, fixed_wire, "Content-Length: 16777216\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fixed_wire, "Transfer-Encoding:") == null);
+    try std.testing.expect(std.mem.endsWith(u8, fixed_wire, "Connection: keep-alive\r\n\r\n"));
+
+    const chunked_wire = try formatUpstreamRequestHead(raw_head, route, "10.0.0.9", &out, true, null, true);
+    try std.testing.expect(std.mem.indexOf(u8, chunked_wire, "Transfer-Encoding: chunked\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, chunked_wire, "Content-Length:") == null);
+    try std.testing.expect(std.mem.endsWith(u8, chunked_wire, "Connection: keep-alive\r\n\r\n"));
+}
+
+test "formatUpstreamRequest excludes Connection-nominated X-Forwarded-For even when overwrite_forwarded is false" {
+    var route = ProxyRoute{ .upstream_port = 8080, .overwrite_forwarded = false };
+    try route.upstream_host.set("127.0.0.1");
+    var out: [1024]u8 = undefined;
+    const raw =
+        "POST /upload HTTP/1.1\r\n" ++
+        "Host: example.com\r\n" ++
+        "Connection: X-Forwarded-For\r\n" ++
+        "X-Forwarded-For: 1.2.3.4\r\n" ++
+        "Content-Length: 4\r\n\r\nbody";
+    const buf_wire = try formatUpstreamRequest(raw, &route, "10.0.0.5", &out);
+    try std.testing.expect(std.mem.indexOf(u8, buf_wire, "X-Forwarded-For: 10.0.0.5\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf_wire, "1.2.3.4") == null);
+
+    const head_wire = try formatUpstreamRequestHead(raw, &route, "10.0.0.5", &out, true, 4, false);
+    try std.testing.expect(std.mem.indexOf(u8, head_wire, "X-Forwarded-For: 10.0.0.5\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, head_wire, "1.2.3.4") == null);
 }

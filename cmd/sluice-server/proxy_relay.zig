@@ -382,10 +382,26 @@ pub const QueuedProxyHandoff = struct {
     pump: *state.ServerPump,
 
     pub fn live(self: QueuedProxyHandoff, ev: http_server.stream_pump.HttpRequestEvent) bool {
-        if (self.pump.requestBytes(ev) == null) return false;
+        if (!self.pump.isRequestLive(ev)) return false;
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
         self.pump.touchConn(ev.conn_id, now_ns);
         return true;
+    }
+
+    pub fn readRequestBody(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, dst: []u8) http_server.stream_pump.RequestBodyRead {
+        const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
+        self.pump.touchConn(job.ev.conn_id, touch_ns);
+        return self.pump.readRequestBody(job.ev.conn_id, job.ev.stream_id, dst);
+    }
+
+    pub fn abortRequestBody(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
+        self.pump.abortRequestBody(job.ev.conn_id, job.ev.stream_id);
+    }
+
+    pub fn sendContinue(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
+        const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
+        self.pump.touchConn(job.ev.conn_id, touch_ns);
+        self.pump.sendInterimContinue(job.ev.conn_id, job.ev.stream_id);
     }
 
     pub fn beginStream(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, head: state.origin_queue.ResponseHead) !void {
@@ -472,11 +488,13 @@ pub const QueuedProxyHandoff = struct {
         var observation: state.Observation = .{ .admission = job.admission, .method = job.method };
         defer observation.finish(self.io);
         const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
+        if (job.req_body_streaming) self.pump.abortRequestBody(job.ev.conn_id, job.ev.stream_id);
         switch (result) {
             .canceled => {},
             .failed => |status| {
                 self.pump.touchConn(job.ev.conn_id, touch_ns);
-                proxyFailure(&observation, self.pump, job.ev, job.method, status, if (status == 504) "gateway timeout" else "bad gateway");
+                const msg: []const u8 = if (status == 504) "gateway timeout" else if (status == 400) "bad request" else "bad gateway";
+                proxyFailure(&observation, self.pump, job.ev, job.method, status, msg);
             },
         }
     }

@@ -9,6 +9,7 @@ const http_server = @import("root.zig");
 const wire = @import("stream_pump_wire.zig");
 
 const ConnId = wire.ConnId;
+const RequestBodyRead = wire.RequestBodyRead;
 const ConnMode = wire.ConnMode;
 const CloseReason = wire.CloseReason;
 const req_buf_bytes = wire.req_buf_bytes;
@@ -249,6 +250,7 @@ pub fn Ops(comptime Self: type) type {
                 slot.req_len = 0;
                 slot.expected_req_len = null;
                 slot.req_chunked = false;
+                slot.clearReqBodyStream();
                 slot.request_ready = false;
                 slot.ready_raw_len = 0;
                 slot.request_dispatched = false;
@@ -271,6 +273,7 @@ pub fn Ops(comptime Self: type) type {
             slot.body_stream = .{ .slice = .{ .data = raw_wire, .off = 0, .owner = .{ .ctx = ctx, .releaseFn = releaseFn } } };
             slot.close_reason = .response_sent;
             slot.retained_for_drain = false;
+            slot.clearReqBodyStream();
             pumpBodyStream(self, slot);
             if (slot.active) drainFilterIntoTx(self, slot);
         }
@@ -285,6 +288,7 @@ pub fn Ops(comptime Self: type) type {
             slot.req_len = 0;
             slot.expected_req_len = null;
             slot.req_chunked = false;
+            slot.clearReqBodyStream();
             slot.request_ready = false;
             slot.ready_raw_len = 0;
             slot.request_dispatched = false;
@@ -307,6 +311,7 @@ pub fn Ops(comptime Self: type) type {
 
             slot.body_stream.clear();
             slot.retained_for_drain = false;
+            slot.clearReqBodyStream();
             slot.close_reason = .response_sent;
             slot.filter.writePlain(raw_head);
             if (bodyless) {
@@ -314,6 +319,7 @@ pub fn Ops(comptime Self: type) type {
                 slot.req_len = 0;
                 slot.expected_req_len = null;
                 slot.req_chunked = false;
+                slot.clearReqBodyStream();
                 slot.request_ready = false;
                 slot.ready_raw_len = 0;
                 slot.request_dispatched = false;
@@ -386,6 +392,182 @@ pub fn Ops(comptime Self: type) type {
             drainFilterIntoTx(self, slot);
         }
 
+        pub fn sendHttp1Continue(self: *Self, conn_id: ConnId) void {
+            const idx = self.findSlotIndex(conn_id) orelse return;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done or slot.mode != .http1 or slot.body_stream != .none) return;
+            slot.filter.writePlain("HTTP/1.1 100 Continue\r\n\r\n");
+            drainFilterIntoTx(self, slot);
+        }
+
+        pub fn continueAndBufferRequestHttp1(self: *Self, conn_id: ConnId) !void {
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done or slot.mode != .http1 or !slot.req_body_streaming or slot.req_head_consumed) {
+                return error.InvalidStreamState;
+            }
+            const body_off = slot.req_body_off;
+            const is_chunked = slot.req_body_chunked;
+            const maybe_cl = slot.req_body_content_length;
+            if (!is_chunked) {
+                const cl = maybe_cl orelse 0;
+                if (cl > self.cfg.max_body_bytes or @as(u64, body_off) + cl > slot.req_buf.len) {
+                    return error.PayloadTooLarge;
+                }
+                slot.clearReqBodyStream();
+                slot.req_local_buffered_only = true;
+                slot.expected_req_len = @intCast(@as(u64, body_off) + cl);
+            } else {
+                slot.clearReqBodyStream();
+                slot.req_local_buffered_only = true;
+                slot.req_chunked = true;
+                slot.expected_req_len = body_off;
+            }
+            slot.request_ready = false;
+            slot.request_dispatched = false;
+            slot.ready_raw_len = 0;
+            slot.request_started_ns = slot.last_activity_ns;
+            slot.filter.writePlain("HTTP/1.1 100 Continue\r\n\r\n");
+            drainFilterIntoTx(self, slot);
+            stepSlot(self, idx, slot.last_activity_ns);
+        }
+
+        pub fn readRequestBodyHttp1(self: *Self, conn_id: ConnId, dst: []u8) RequestBodyRead {
+            const idx = self.findSlotIndex(conn_id) orelse return .err;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done or slot.mode != .http1 or !slot.req_body_streaming) return .err;
+            if (slot.req_body_err) return .err;
+            if (dst.len == 0) return .would_block;
+
+            if (slot.req_body_off > 0 and slot.req_body_off == slot.req_len) {
+                slot.req_head_consumed = true;
+                slot.req_body_off = 0;
+                slot.req_len = 0;
+            } else if (slot.req_body_off > 0 and slot.req_len >= slot.req_buf.len) {
+                slot.req_head_consumed = true;
+                const rem = slot.req_len - slot.req_body_off;
+                std.mem.copyForwards(u8, slot.req_buf[0..rem], slot.req_buf[slot.req_body_off..slot.req_len]);
+                slot.req_body_off = 0;
+                slot.req_len = rem;
+            }
+
+            // Always drain any plaintext still buffered inside the filter (e.g. TLS records
+            // decrypted before socket FIN set peer_read_eof).
+            if (!slot.req_body_eof and slot.req_len < slot.req_buf.len) {
+                var reads: u32 = 0;
+                while (reads < 8 and slot.req_len < slot.req_buf.len) : (reads += 1) {
+                    switch (slot.filter.readPlain(slot.req_buf[slot.req_len..])) {
+                        .bytes => |n| {
+                            slot.req_len += @intCast(n);
+                        },
+                        .want_io => break,
+                        .eof, .err => {
+                            slot.peer_read_eof = true;
+                            break;
+                        },
+                    }
+                }
+            }
+
+            if (slot.req_body_chunked) {
+                if (slot.req_body_eof) return .eof;
+                const avail = slot.req_len - slot.req_body_off;
+                if (avail > 0) {
+                    const step = slot.req_body_decoder.feed(slot.req_buf[slot.req_body_off..slot.req_len], dst) catch {
+                        slot.req_body_err = true;
+                        return .err;
+                    };
+                    slot.req_body_off += @intCast(step.consumed);
+                    if (slot.req_body_off == slot.req_len) {
+                        slot.req_head_consumed = true;
+                        slot.req_body_off = 0;
+                        slot.req_len = 0;
+                    } else if (slot.req_body_off > 0) {
+                        slot.req_head_consumed = true;
+                        const rem = slot.req_len - slot.req_body_off;
+                        std.mem.copyForwards(u8, slot.req_buf[0..rem], slot.req_buf[slot.req_body_off..slot.req_len]);
+                        slot.req_body_off = 0;
+                        slot.req_len = rem;
+                    }
+                    if (!slot.req_body_decoder.isDone() and slot.req_len < slot.req_buf.len) {
+                        var refill: u32 = 0;
+                        while (refill < 4 and slot.req_len < slot.req_buf.len) : (refill += 1) {
+                            switch (slot.filter.readPlain(slot.req_buf[slot.req_len..])) {
+                                .bytes => |rn| slot.req_len += @intCast(rn),
+                                .want_io => break,
+                                .eof, .err => {
+                                    slot.peer_read_eof = true;
+                                    break;
+                                },
+                            }
+                        }
+                    }
+                    if (step.written > 0) {
+                        if (slot.req_body_decoder.isDone()) {
+                            slot.req_body_eof = true;
+                        }
+                        return .{ .bytes = step.written };
+                    }
+                    if (slot.req_body_decoder.isDone()) {
+                        slot.req_body_eof = true;
+                        return .eof;
+                    }
+                }
+                if (slot.peer_read_eof) {
+                    slot.req_body_err = true;
+                    return .err;
+                }
+                return .would_block;
+            }
+
+            if (slot.req_body_remaining == 0) {
+                slot.req_body_eof = true;
+                return .eof;
+            }
+            const avail: usize = slot.req_len - slot.req_body_off;
+            if (avail > 0) {
+                const max_copy: usize = @intCast(@min(slot.req_body_remaining, @as(u64, dst.len)));
+                const n = @min(avail, max_copy);
+                @memcpy(dst[0..n], slot.req_buf[slot.req_body_off .. slot.req_body_off + n]);
+                slot.req_body_off += @intCast(n);
+                slot.req_body_remaining -= n;
+                if (slot.req_body_off == slot.req_len) {
+                    slot.req_head_consumed = true;
+                    slot.req_body_off = 0;
+                    slot.req_len = 0;
+                }
+                if (slot.req_body_remaining == 0) {
+                    slot.req_body_eof = true;
+                } else if (slot.req_len < slot.req_buf.len) {
+                    var refill: u32 = 0;
+                    while (refill < 4 and slot.req_len < slot.req_buf.len) : (refill += 1) {
+                        switch (slot.filter.readPlain(slot.req_buf[slot.req_len..])) {
+                            .bytes => |rn| slot.req_len += @intCast(rn),
+                            .want_io => break,
+                            .eof, .err => {
+                                slot.peer_read_eof = true;
+                                break;
+                            },
+                        }
+                    }
+                }
+                return .{ .bytes = n };
+            }
+            if (slot.peer_read_eof) {
+                slot.req_body_err = true;
+                return .err;
+            }
+            return .would_block;
+        }
+
+        pub fn abortRequestBodyHttp1(self: *Self, conn_id: ConnId) void {
+            const idx = self.findSlotIndex(conn_id) orelse return;
+            const slot = &self.slots[idx];
+            if (slot.mode != .http1) return;
+            slot.clearReqBodyStream();
+            slot.close_after_flush = true;
+        }
+
         pub fn finishBodyStream(slot: *ConnSlot) void {
             var bs = slot.body_stream;
             slot.body_stream = .none;
@@ -393,6 +575,7 @@ pub fn Ops(comptime Self: type) type {
             slot.req_len = 0;
             slot.expected_req_len = null;
             slot.req_chunked = false;
+            slot.clearReqBodyStream();
             slot.request_ready = false;
             slot.ready_raw_len = 0;
             slot.request_dispatched = false;
@@ -410,6 +593,7 @@ pub fn Ops(comptime Self: type) type {
             slot.req_len = 0;
             slot.expected_req_len = null;
             slot.req_chunked = false;
+            slot.clearReqBodyStream();
             slot.request_ready = false;
             slot.ready_raw_len = 0;
             slot.request_dispatched = false;
@@ -526,6 +710,7 @@ pub fn Ops(comptime Self: type) type {
             slot.req_len = 0;
             slot.expected_req_len = null;
             slot.req_chunked = false;
+            slot.clearReqBodyStream();
             slot.request_ready = false;
             slot.ready_raw_len = 0;
             slot.request_dispatched = false;
@@ -587,6 +772,21 @@ pub fn Ops(comptime Self: type) type {
                 } else if (slot.mode == .websocket and !slot.close_after_flush) {
                     Self.rt_ops.stepSlotWebSocket(self, slot, now_ns);
                     if (!slot.active) return;
+                } else if (slot.mode == .http1 and slot.req_body_streaming and !slot.req_body_eof and !slot.req_body_err and !slot.close_after_flush) {
+                    var reads: u32 = 0;
+                    while (reads < 16 and slot.req_len < slot.req_buf.len) : (reads += 1) {
+                        switch (slot.filter.readPlain(slot.req_buf[slot.req_len..])) {
+                            .bytes => |n| {
+                                slot.req_len += @intCast(n);
+                                slot.last_activity_ns = now_ns;
+                            },
+                            .want_io => break,
+                            .eof, .err => {
+                                slot.peer_read_eof = true;
+                                break;
+                            },
+                        }
+                    }
                 } else if (slot.mode == .http1 and !slot.hasPendingH1Request() and (!slot.close_after_flush or slot.retained_for_drain)) {
                     var reads: u32 = 0;
                     while (reads < 16 and slot.req_len < slot.req_buf.len) : (reads += 1) {
@@ -643,21 +843,86 @@ pub fn Ops(comptime Self: type) type {
                             },
                         };
 
+                        const expect_continue = if (parsed.getHeader("Expect")) |exp_val|
+                            std.ascii.eqlIgnoreCase(std.mem.trim(u8, exp_val, " \t"), "100-continue")
+                        else
+                            false;
                         if (parsed.chunked) {
-                            slot.req_chunked = true;
-                            slot.expected_req_len = parsed.body_offset;
+                            if (self.stream_request_bodies and expect_continue) {
+                                slot.req_chunked = false;
+                                slot.req_body_streaming = true;
+                                slot.req_body_chunked = true;
+                                slot.req_body_eof = false;
+                                slot.req_body_err = false;
+                                slot.req_body_off = @intCast(parsed.body_offset);
+                                slot.req_body_remaining = 0;
+                                slot.req_body_content_length = null;
+                                slot.req_body_decoder = .{};
+                                slot.expected_req_len = @intCast(parsed.body_offset);
+                                slot.retained_for_drain = false;
+                                slot.request_started_ns = null;
+                                slot.ready_raw_len = @intCast(parsed.body_offset);
+                                slot.ready_now_ns = now_ns;
+                                if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
+                                    .conn_id = slot.conn_id,
+                                    .slot_idx = @intCast(idx),
+                                    .raw_len = @intCast(parsed.body_offset),
+                                    .now_ns = now_ns,
+                                    .peer_addr = slot.peer_addr,
+                                    .body_streaming = true,
+                                    .content_length = null,
+                                } })) {
+                                    slot.request_ready = false;
+                                    slot.request_dispatched = true;
+                                } else {
+                                    slot.request_ready = true;
+                                }
+                            } else {
+                                slot.req_chunked = true;
+                                slot.expected_req_len = parsed.body_offset;
+                            }
                         } else {
                             const cl = parsed.content_length orelse 0;
-                            if (cl > self.cfg.max_body_bytes or @as(u64, parsed.body_offset) + cl > slot.req_buf.len) {
-                                sendImmediateError(
-                                    self,
-                                    slot,
-                                    "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\npayload too large",
-                                    .payload_too_large,
-                                );
-                                return;
+                            const must_stream = cl > self.cfg.max_body_bytes or @as(u64, parsed.body_offset) + cl > slot.req_buf.len;
+                            if (must_stream or (self.stream_request_bodies and expect_continue and cl > 0)) {
+                                if (!self.stream_request_bodies) {
+                                    sendImmediateError(
+                                        self,
+                                        slot,
+                                        "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\npayload too large",
+                                        .payload_too_large,
+                                    );
+                                    return;
+                                }
+                                slot.req_body_streaming = true;
+                                slot.req_body_chunked = false;
+                                slot.req_body_eof = false;
+                                slot.req_body_err = false;
+                                slot.req_body_off = @intCast(parsed.body_offset);
+                                slot.req_body_remaining = cl;
+                                slot.req_body_content_length = cl;
+                                slot.expected_req_len = @intCast(parsed.body_offset);
+                                slot.retained_for_drain = false;
+                                slot.request_started_ns = null;
+                                slot.ready_raw_len = @intCast(parsed.body_offset);
+                                slot.ready_now_ns = now_ns;
+                                if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
+                                    .conn_id = slot.conn_id,
+                                    .slot_idx = @intCast(idx),
+                                    .raw_len = @intCast(parsed.body_offset),
+                                    .now_ns = now_ns,
+                                    .peer_addr = slot.peer_addr,
+                                    .body_streaming = true,
+                                    .content_length = cl,
+                                } })) {
+                                    slot.request_ready = false;
+                                    slot.request_dispatched = true;
+                                } else {
+                                    slot.request_ready = true;
+                                }
+                            } else {
+                                slot.expected_req_len = @intCast(@as(u64, parsed.body_offset) + cl);
                             }
-                            slot.expected_req_len = @intCast(@as(u64, parsed.body_offset) + cl);
                         }
                     }
 
@@ -675,16 +940,44 @@ pub fn Ops(comptime Self: type) type {
                             );
                             return;
                         };
-                        if (res.written > self.cfg.max_body_bytes) {
-                            sendImmediateError(
-                                self,
-                                slot,
-                                "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\npayload too large",
-                                .payload_too_large,
-                            );
-                            return;
-                        }
-                        if (dec.isDone()) {
+                        if (res.written > self.cfg.max_body_bytes or (!dec.isDone() and slot.req_len >= slot.req_buf.len)) {
+                            if (!self.stream_request_bodies or slot.req_local_buffered_only) {
+                                sendImmediateError(
+                                    self,
+                                    slot,
+                                    "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\npayload too large",
+                                    .payload_too_large,
+                                );
+                                return;
+                            }
+                            slot.req_chunked = false;
+                            slot.req_body_streaming = true;
+                            slot.req_body_chunked = true;
+                            slot.req_body_eof = false;
+                            slot.req_body_err = false;
+                            slot.req_body_off = @intCast(body_off);
+                            slot.req_body_remaining = 0;
+                            slot.req_body_content_length = null;
+                            slot.req_body_decoder = .{};
+                            slot.retained_for_drain = false;
+                            slot.request_started_ns = null;
+                            slot.ready_raw_len = @intCast(body_off);
+                            slot.ready_now_ns = now_ns;
+                            if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
+                                .conn_id = slot.conn_id,
+                                .slot_idx = @intCast(idx),
+                                .raw_len = @intCast(body_off),
+                                .now_ns = now_ns,
+                                .peer_addr = slot.peer_addr,
+                                .body_streaming = true,
+                                .content_length = null,
+                            } })) {
+                                slot.request_ready = false;
+                                slot.request_dispatched = true;
+                            } else {
+                                slot.request_ready = true;
+                            }
+                        } else if (dec.isDone()) {
                             if (res.consumed != encoded_body.len) {
                                 sendImmediateError(
                                     self,
@@ -735,7 +1028,8 @@ pub fn Ops(comptime Self: type) type {
                             );
                             return;
                         }
-                    } else if (slot.expected_req_len) |exp| {
+                    } else if (!slot.req_body_streaming and slot.expected_req_len != null) {
+                        const exp = slot.expected_req_len.?;
                         if (slot.req_len >= exp) {
                             slot.retained_for_drain = false;
                             slot.request_started_ns = null;
@@ -816,9 +1110,11 @@ pub fn Ops(comptime Self: type) type {
                     self.releaseSlot(slot, true, reason);
                     continue;
                 }
-                const h1_busy = slot.mode == .http1 and slot.hasPendingH1Request();
-                const h2_busy = if (comptime use_h2) (slot.mode == .http2 and slot.hasReadyH2Stream()) else false;
-                const want_read = want_read_all and !slot.peer_read_eof and (!slot.close_after_flush or slot.retained_for_drain) and !h1_busy and !h2_busy;
+                const h1_streaming_need_read = slot.mode == .http1 and slot.req_body_streaming and !slot.req_body_eof and !slot.req_body_err and slot.req_len < slot.req_buf.len;
+                const h1_busy = slot.mode == .http1 and slot.hasPendingH1Request() and !h1_streaming_need_read;
+                const h2_busy = if (comptime use_h2) (slot.mode == .http2 and (slot.hasReadyH2Stream() or slot.h2MaxReadableBytes(self.stream_request_bodies) == 0)) else false;
+                const filter_has_rx_room = if (@hasDecl(@TypeOf(slot.filter), "availableFeedBytes")) slot.filter.availableFeedBytes() > 0 else true;
+                const want_read = want_read_all and filter_has_rx_room and !slot.peer_read_eof and (!slot.close_after_flush or slot.retained_for_drain) and !h1_busy and !h2_busy;
                 const want_write = slot.wantsSocketWrite();
                 if (!want_read and !want_write) continue;
                 _ = p.add(slot.fd, idx, want_read, want_write);
@@ -871,7 +1167,12 @@ pub fn Ops(comptime Self: type) type {
                         }
 
                         if (ev.readable and self.ev_count < max_events) {
-                            switch (core_io.poller.recvNonBlocking(slot.fd, &rx_buf)) {
+                            const max_rx = if (@hasDecl(@TypeOf(slot.filter), "availableFeedBytes"))
+                                @min(rx_buf.len, slot.filter.availableFeedBytes())
+                            else
+                                rx_buf.len;
+                            if (max_rx == 0) continue;
+                            switch (core_io.poller.recvNonBlocking(slot.fd, rx_buf[0..max_rx])) {
                                 .bytes => |n| {
                                     made_progress = true;
                                     _ = self.feedRaw(slot.conn_id, rx_buf[0..n], now_ns) catch {};

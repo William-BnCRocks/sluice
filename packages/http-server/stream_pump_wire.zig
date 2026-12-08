@@ -34,6 +34,7 @@ pub const h2_extra_header_bytes = 1536;
 pub const h2_extra_header_reserve_bytes = 768;
 pub const h2_auth_line_bytes = 512;
 pub const h2_body_bytes = 8 * 1024;
+pub const h2_body_lookahead_bytes = 1024;
 pub const h2_raw_req_bytes: u32 = h2_method_bytes + h2_path_bytes + h2_authority_bytes +
     h2_extra_header_bytes + h2_auth_line_bytes + h2_body_bytes + "  HTTP/1.1\r\nHost: \r\nContent-Length: 65535\r\n\r\n".len;
 pub const h2_resp_buf_bytes: u32 = 4096;
@@ -73,6 +74,13 @@ pub const CloseReason = enum(u8) {
     request_timeout = 9,
 };
 
+pub const RequestBodyRead = union(enum) {
+    bytes: usize,
+    would_block,
+    eof,
+    err,
+};
+
 pub const HttpRequestEvent = struct {
     conn_id: ConnId,
     slot_idx: u16,
@@ -80,6 +88,8 @@ pub const HttpRequestEvent = struct {
     raw_len: u32,
     now_ns: i64,
     peer_addr: core_io.Address = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 },
+    body_streaming: bool = false,
+    content_length: ?u64 = null,
 };
 
 pub const WsFrameEvent = struct {
@@ -257,6 +267,10 @@ pub const PassThroughFilter = struct {
 
         pub fn pendingRawBytes(self: *const ConnState) usize {
             return self.tx_len - self.tx_off;
+        }
+
+        pub fn availableFeedBytes(self: *const ConnState) usize {
+            return self.rx_buf.len - (self.rx_len - self.rx_off);
         }
     };
 };
@@ -488,6 +502,9 @@ pub const H2StreamSlot = struct {
     request_ready: bool = false,
     request_dispatched: bool = false,
     response_submitted: bool = false,
+    resp_end_stream_sent: bool = false,
+    expect_continue: bool = false,
+    local_buffered_only: bool = false,
     rst_submitted: bool = false,
     started_ns: i64 = 0,
     ready_now_ns: i64 = 0,
@@ -506,11 +523,17 @@ pub const H2StreamSlot = struct {
     extra_hdrs_len: u16 = 0,
     authorization: [h2_auth_line_bytes - "authorization: \r\n".len]u8 = undefined,
     authorization_len: ?u16 = null,
-    content_length_hdr: ?u32 = null,
+    content_length_hdr: ?u64 = null,
     framing_error: bool = false,
     body_overflow: bool = false,
-    body_buf: [h2_body_bytes]u8 = @splat(0),
+    body_streaming: bool = false,
+    body_aborted: bool = false,
+    body_eof: bool = false,
+    body_err: bool = false,
+    body_buf: [h2_body_bytes + h2_body_lookahead_bytes]u8 = @splat(0),
+    body_off: u16 = 0,
     body_len: u16 = 0,
+    body_received: u64 = 0,
     raw_req_buf: [h2_raw_req_bytes]u8 = @splat(0),
     raw_req_len: u16 = 0,
     resp_buf: [h2_resp_buf_bytes]u8 = @splat(0),
@@ -526,6 +549,9 @@ pub const H2StreamSlot = struct {
         self.request_ready = false;
         self.request_dispatched = false;
         self.response_submitted = false;
+        self.resp_end_stream_sent = false;
+        self.expect_continue = false;
+        self.local_buffered_only = false;
         self.rst_submitted = false;
         self.started_ns = 0;
         self.ready_now_ns = 0;
@@ -543,7 +569,13 @@ pub const H2StreamSlot = struct {
         self.content_length_hdr = null;
         self.framing_error = false;
         self.body_overflow = false;
+        self.body_streaming = false;
+        self.body_aborted = false;
+        self.body_eof = false;
+        self.body_err = false;
+        self.body_off = 0;
         self.body_len = 0;
+        self.body_received = 0;
         self.raw_req_len = 0;
         self.resp_len = 0;
         self.resp_off = 0;
@@ -599,6 +631,50 @@ pub const H2StreamSlot = struct {
         self.raw_req_len = @intCast(pos);
         return self.raw_req_len;
     }
+
+    pub fn compactBodyBuf(self: *H2StreamSlot) void {
+        if (self.body_off == 0) return;
+        const rem = self.body_len - self.body_off;
+        if (rem > 0) {
+            std.mem.copyForwards(u8, self.body_buf[0..rem], self.body_buf[self.body_off..self.body_len]);
+        }
+        self.body_off = 0;
+        self.body_len = rem;
+    }
+
+    pub fn buildRawHttp1Head(self: *H2StreamSlot) u16 {
+        const meth = if (self.method_len > 0) self.method[0..self.method_len] else "GET";
+        const path = if (self.path_len > 0) self.path[0..self.path_len] else "/";
+        const host = if (self.authority_len > 0) self.authority[0..self.authority_len] else "localhost";
+        var pos: usize = 0;
+        const head = std.fmt.bufPrint(
+            self.raw_req_buf[pos..],
+            "{s} {s} HTTP/1.1\r\nHost: {s}\r\n",
+            .{ meth, path, host },
+        ) catch return 0;
+        pos += head.len;
+
+        if (self.authorization_len) |len| {
+            const auth = std.fmt.bufPrint(self.raw_req_buf[pos..], "authorization: {s}\r\n", .{self.authorization[0..len]}) catch return 0;
+            pos += auth.len;
+        }
+        if (pos + self.extra_hdrs_len > self.raw_req_buf.len) return 0;
+        @memcpy(self.raw_req_buf[pos .. pos + self.extra_hdrs_len], self.extra_hdrs[0..self.extra_hdrs_len]);
+        pos += self.extra_hdrs_len;
+        if (self.content_length_hdr) |cl_val| {
+            const cl = std.fmt.bufPrint(self.raw_req_buf[pos..], "Content-Length: {d}\r\n", .{cl_val}) catch return 0;
+            pos += cl.len;
+        } else {
+            const te = std.fmt.bufPrint(self.raw_req_buf[pos..], "Transfer-Encoding: chunked\r\n", .{}) catch return 0;
+            pos += te.len;
+        }
+        if (pos + 2 > self.raw_req_buf.len) return 0;
+        self.raw_req_buf[pos] = '\r';
+        self.raw_req_buf[pos + 1] = '\n';
+        pos += 2;
+        self.raw_req_len = @intCast(pos);
+        return self.raw_req_len;
+    }
 };
 
 test "HTTP/2 translation preserves a full set of bounded request fields" {
@@ -616,14 +692,14 @@ test "HTTP/2 translation preserves a full set of bounded request fields" {
     st.extra_hdrs_len = st.extra_hdrs.len;
     @memset(&st.authorization, 't');
     st.authorization_len = st.authorization.len;
-    @memset(&st.body_buf, 'b');
-    st.body_len = st.body_buf.len;
+    @memset(st.body_buf[0..h2_body_bytes], 'b');
+    st.body_len = h2_body_bytes;
     const raw = st.raw_req_buf[0..st.buildRawHttp1()];
     // Only the four-digit Content-Length leaves a byte of the five-digit reserve unused.
     try std.testing.expectEqual(h2_raw_req_bytes - 1, raw.len);
     try std.testing.expect(std.mem.indexOf(u8, raw, &st.extra_hdrs) != null);
     try std.testing.expect(std.mem.indexOf(u8, raw, std.fmt.comptimePrint("\r\nContent-Length: {d}\r\n\r\n", .{h2_body_bytes})) != null);
-    try std.testing.expect(std.mem.endsWith(u8, raw, &st.body_buf));
+    try std.testing.expect(std.mem.endsWith(u8, raw, st.body_buf[0..h2_body_bytes]));
 }
 
 test "HTTP/2 translates Host and authority to one routing field" {

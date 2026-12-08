@@ -477,6 +477,7 @@ pub fn main(init: std.process.Init) !void {
         };
     }
     const require_client_cert = cacert_pem_path != null or mtls_provisioned_dir != null;
+    pump.setStreamRequestBodies(state.queued_origins != null);
     if (proxy_v2) {
         pump.setProxyV2Mode(.required);
         // Trust loopback proxy peers (127.0.0.0/8) on the local listener by default.
