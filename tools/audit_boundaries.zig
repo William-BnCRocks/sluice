@@ -187,7 +187,8 @@ fn advanceLine(source: []const u8, cursor_idx: *usize, cursor_line: *usize, targ
 }
 
 fn testTargetFor(rel_path: []const u8) []const u8 {
-    if (std.mem.eql(u8, rel_path, "cmd/sluice-server/origin_queue.zig")) return "zig build test-origin-queue";
+    if (std.mem.eql(u8, rel_path, "packages/ingress/origin_queue.zig")) return "zig build test-origin-queue";
+    if (std.mem.startsWith(u8, rel_path, "packages/ingress/")) return "zig build test-ingress -Dprofile=full";
     if (std.mem.startsWith(u8, rel_path, "cmd/sluice-server/")) return "zig build test-server -Dprofile=full";
     if (std.mem.startsWith(u8, rel_path, "cmd/sluice-client/")) return "zig build test-client-cli -Dprofile=tls";
     if (std.mem.startsWith(u8, rel_path, "cmd/sluice-load/")) return "zig build test-load-cli -Dprofile=full";
@@ -620,4 +621,7 @@ test "countCodeAndTestLines unions same-line test blocks and testTargetFor route
     try std.testing.expectEqualStrings("zig build test-http-server -Dprofile=tls", testTargetFor("packages/http-server/serve_tls.zig"));
     try std.testing.expectEqualStrings("zig build test-http-server -Dprofile=tls", testTargetFor("packages/http-server/serve_tls_test.zig"));
     try std.testing.expectEqualStrings("zig build test-http-server -Dprofile=tls", testTargetFor("packages/http-server/serve_test.zig"));
+    try std.testing.expectEqualStrings("zig build test-origin-queue", testTargetFor("packages/ingress/origin_queue.zig"));
+    try std.testing.expectEqualStrings("zig build test-ingress -Dprofile=full", testTargetFor("packages/ingress/root.zig"));
+    try std.testing.expectEqualStrings("zig build test-server -Dprofile=full", testTargetFor("cmd/sluice-server/main.zig"));
 }
