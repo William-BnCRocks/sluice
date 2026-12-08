@@ -984,6 +984,37 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return io_ops.respondRawOwned(self, conn_id, raw, ctx, release);
         }
 
+        pub fn beginPushResponseHead(self: *Self, conn_id: ConnId, raw_head: []const u8, chunked: bool, bodyless: bool) !void {
+            return io_ops.beginPushResponseHead(self, conn_id, raw_head, chunked, bodyless);
+        }
+
+        pub fn beginPushH2Response(self: *Self, conn_id: ConnId, stream_id: i32, resp: *const http_server.Response, bodyless: bool) !void {
+            return h2_ops.beginPushH2Response(self, conn_id, stream_id, resp, bodyless);
+        }
+
+        pub fn canPushResponse(self: *const Self, conn_id: ConnId, stream_id: i32) bool {
+            if (stream_id > 0) return h2_ops.canPushResponseH2(self, conn_id, stream_id);
+            return io_ops.canPushResponseHttp1(self, conn_id);
+        }
+
+        pub fn pushResponseBytes(self: *Self, conn_id: ConnId, stream_id: i32, data: []const u8) !usize {
+            if (stream_id > 0) return h2_ops.pushResponseBytesH2(self, conn_id, stream_id, data);
+            return io_ops.pushResponseBytesHttp1(self, conn_id, data);
+        }
+
+        pub fn finishPushResponse(self: *Self, conn_id: ConnId, stream_id: i32) !void {
+            if (stream_id > 0) return h2_ops.finishPushResponseH2(self, conn_id, stream_id);
+            return io_ops.finishPushResponseHttp1(self, conn_id);
+        }
+
+        pub fn abortPushResponse(self: *Self, conn_id: ConnId, stream_id: i32) void {
+            if (stream_id > 0) {
+                h2_ops.abortPushResponseH2(self, conn_id, stream_id);
+            } else {
+                io_ops.abortPushResponseHttp1(self, conn_id);
+            }
+        }
+
         pub fn respondRaw(self: *Self, conn_id: ConnId, wire_bytes: []const u8) !void {
             return io_ops.respondRaw(self, conn_id, wire_bytes);
         }
@@ -1131,4 +1162,67 @@ test "StreamPump supports more than 256 concurrent connections up to 1024" {
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "HttpPump push response streaming enforces backpressure, chunked framing, and clean mid-stream abort" {
+    const io = std.testing.io;
+    var pump = try StreamPump(PassThroughFilter, 4, 16).init(io, .{ .idle_timeout_ns = 1_000_000_000 });
+    defer pump.deinit();
+
+    // 1. Chunked push response with backpressure: fill tx_buf above half, verify push returns 0 until drained.
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent(); // .connected
+    _ = try pump.feedRaw(cid, "GET /big HTTP/1.1\r\nHost: local\r\n\r\n", 1);
+    const req_ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(req_ev == .http_request);
+
+    try pump.beginPushResponseHead(cid, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", true, false);
+    try std.testing.expect(pump.canPushResponse(cid, 0));
+
+    var block: [8192]u8 = @splat('A');
+    const n1 = try pump.pushResponseBytes(cid, 0, &block);
+    try std.testing.expectEqual(@as(usize, 8192), n1);
+    const n2 = try pump.pushResponseBytes(cid, 0, &block);
+    try std.testing.expectEqual(@as(usize, 8192), n2);
+    // Now pending tx > tx_buf_bytes / 2 (16384): next push must backpressure with 0.
+    try std.testing.expect(!pump.canPushResponse(cid, 0));
+    try std.testing.expectEqual(@as(usize, 0), try pump.pushResponseBytes(cid, 0, &block));
+
+    // Drain everything pushed so far.
+    var wire_out: [32768]u8 = undefined;
+    var total_out: usize = 0;
+    while (true) {
+        const d = pump.drainRaw(cid, wire_out[total_out..]);
+        if (d == 0) break;
+        total_out += d;
+    }
+    try std.testing.expect(pump.canPushResponse(cid, 0));
+    try std.testing.expectEqual(@as(usize, 4), try pump.pushResponseBytes(cid, 0, "tail"));
+    try pump.finishPushResponse(cid, 0);
+    while (true) {
+        const d = pump.drainRaw(cid, wire_out[total_out..]);
+        if (d == 0) break;
+        total_out += d;
+    }
+    try std.testing.expect(std.mem.endsWith(u8, wire_out[0..total_out], "4\r\ntail\r\n0\r\n\r\n"));
+
+    // 2. Aborted chunked push response must NOT emit a terminating 0\r\n\r\n chunk.
+    const cid2 = try pump.openConn(10);
+    while (pump.pollEvent()) |_| {}
+    _ = try pump.feedRaw(cid2, "GET /abort HTTP/1.1\r\nHost: local\r\n\r\n", 11);
+    while (pump.pollEvent()) |_| {}
+    try pump.beginPushResponseHead(cid2, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", true, false);
+    try std.testing.expectEqual(@as(usize, 5), try pump.pushResponseBytes(cid2, 0, "hello"));
+    pump.abortPushResponse(cid2, 0);
+
+    var abort_out: [512]u8 = undefined;
+    var abort_len: usize = 0;
+    while (true) {
+        const d = pump.drainRaw(cid2, abort_out[abort_len..]);
+        if (d == 0) break;
+        abort_len += d;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, abort_out[0..abort_len], "5\r\nhello\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, abort_out[0..abort_len], "0\r\n\r\n") == null);
+    try std.testing.expectEqual(@as(u64, 1), pump.body_stream_errors);
 }

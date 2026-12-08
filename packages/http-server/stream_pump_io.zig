@@ -297,6 +297,95 @@ pub fn Ops(comptime Self: type) type {
             drainFilterIntoTx(self, slot);
         }
 
+        /// Starts a push-based HTTP/1.1 streaming response using a pre-formatted header block.
+        pub fn beginPushResponseHead(self: *Self, conn_id: ConnId, raw_head: []const u8, chunked: bool, bodyless: bool) !void {
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done) return error.HandshakeIncomplete;
+            if (slot.mode != .http1) return error.InvalidConnMode;
+            if (raw_head.len > tx_buf_bytes) return error.BufferTooSmall;
+
+            slot.body_stream.clear();
+            slot.retained_for_drain = false;
+            slot.close_reason = .response_sent;
+            slot.filter.writePlain(raw_head);
+            if (bodyless) {
+                std.crypto.secureZero(u8, &slot.req_buf);
+                slot.req_len = 0;
+                slot.expected_req_len = null;
+                slot.req_chunked = false;
+                slot.request_ready = false;
+                slot.ready_raw_len = 0;
+                slot.request_dispatched = false;
+                slot.request_started_ns = null;
+                slot.filter.shutdown();
+                slot.close_after_flush = true;
+            } else {
+                slot.body_stream = .{ .push = .{ .chunked = chunked, .eof = false } };
+            }
+            drainFilterIntoTx(self, slot);
+        }
+
+        pub fn canPushResponseHttp1(self: *const Self, conn_id: ConnId) bool {
+            const idx = self.findSlotIndex(conn_id) orelse return false;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done or slot.mode != .http1) return false;
+            if (slot.body_stream != .push or slot.body_stream.push.eof) return false;
+            const pending_tx: usize = (slot.tx_len - slot.tx_off) + slot.filter.pendingRawBytes();
+            return pending_tx <= (tx_buf_bytes / 2);
+        }
+
+        /// Pushes body bytes to an active HTTP/1.1 push response. Returns 0 when downstream
+        /// backpressure is active; callers should retry after draining.
+        pub fn pushResponseBytesHttp1(self: *Self, conn_id: ConnId, data: []const u8) !usize {
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done) return error.HandshakeIncomplete;
+            if (slot.mode != .http1) return error.InvalidConnMode;
+            if (slot.body_stream != .push or slot.body_stream.push.eof) return error.InvalidStreamState;
+            if (data.len == 0) return 0;
+
+            drainFilterIntoTx(self, slot);
+            const pending_tx: usize = (slot.tx_len - slot.tx_off) + slot.filter.pendingRawBytes();
+            if (pending_tx > (tx_buf_bytes / 2)) return 0;
+
+            const n = @min(data.len, 8192);
+            if (slot.body_stream.push.chunked) {
+                var hdr_buf: [24]u8 = undefined;
+                const ch_hdr = std.fmt.bufPrint(&hdr_buf, "{x}\r\n", .{n}) catch return error.BufferTooSmall;
+                slot.filter.writePlain(ch_hdr);
+                slot.filter.writePlain(data[0..n]);
+                slot.filter.writePlain("\r\n");
+            } else {
+                slot.filter.writePlain(data[0..n]);
+            }
+            drainFilterIntoTx(self, slot);
+            return n;
+        }
+
+        pub fn finishPushResponseHttp1(self: *Self, conn_id: ConnId) !void {
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done) return error.HandshakeIncomplete;
+            if (slot.mode != .http1) return error.InvalidConnMode;
+            if (slot.body_stream == .none and slot.close_after_flush) return;
+            if (slot.body_stream != .push) return error.InvalidStreamState;
+
+            if (slot.body_stream.push.chunked) {
+                slot.filter.writePlain("0\r\n\r\n");
+            }
+            finishBodyStream(slot);
+            drainFilterIntoTx(self, slot);
+        }
+
+        pub fn abortPushResponseHttp1(self: *Self, conn_id: ConnId) void {
+            const idx = self.findSlotIndex(conn_id) orelse return;
+            const slot = &self.slots[idx];
+            if (slot.mode != .http1 or slot.body_stream != .push) return;
+            abortBodyStream(self, slot);
+            drainFilterIntoTx(self, slot);
+        }
+
         pub fn finishBodyStream(slot: *ConnSlot) void {
             var bs = slot.body_stream;
             slot.body_stream = .none;
@@ -414,6 +503,7 @@ pub fn Ops(comptime Self: type) type {
                     slot.filter.writePlain("0\r\n\r\n");
                     finishBodyStream(slot);
                 },
+                .push => {},
             }
         }
 

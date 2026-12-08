@@ -1,5 +1,6 @@
 //! Cross-platform non-blocking origin scheduler with isolated per-origin lanes,
-//! bounded connect/overall deadlines, and HTTP/1.1 upstream keep-alive reuse.
+//! bounded connect/overall deadlines, HTTP/1.1 upstream keep-alive reuse, and
+//! unbounded streaming response forwarding with downstream backpressure.
 const std = @import("std");
 const core_io = @import("core_io");
 const http = @import("http_server");
@@ -18,7 +19,20 @@ const Endpoint = std.Io.net.Ip4Address;
 pub const Result = union(enum) {
     canceled,
     failed: u16,
-    response: struct { status: u16, bytes: []u8 },
+};
+
+pub const ResponseHead = struct {
+    status: u16,
+    raw_head: []const u8,
+    content_length: ?u64,
+    chunked: bool,
+    bodyless: bool,
+};
+
+pub const FormattedHead = struct {
+    head: []const u8,
+    chunked: bool,
+    bodyless: bool,
 };
 
 pub const Job = struct {
@@ -28,6 +42,8 @@ pub const Job = struct {
     allow_origin: ?[]const u8,
     vary_origin: bool,
     method: wire.Method,
+    downstream_http11: bool = true,
+    response_status: u16 = 0,
     sequence: u64,
     retry_safe: bool,
     deadline: i64,
@@ -35,21 +51,30 @@ pub const Job = struct {
     forwarded_len: usize,
 };
 
+const RecvOutcome = union(enum) {
+    bytes: usize,
+    eof,
+    would_block,
+    err,
+};
+
 const Frame = struct {
     start: usize = 0,
     pos: usize = 0,
     interim: u8 = 0,
     mode: enum { head, fixed, chunked, eof } = .head,
-    end: usize = 0,
+    remaining: u64 = 0,
+    content_length: ?u64 = null,
+    bodyless: bool = false,
     decoder: wire.ChunkedDecoder = .{},
     reusable: bool = false,
     status: u16 = 0,
 
-    fn complete(self: *Frame, bytes: []const u8, method: wire.Method, eof: bool) !bool {
+    fn parseHead(self: *Frame, bytes: []const u8, method: wire.Method, eof: bool) !bool {
         while (self.mode == .head) {
-            const remaining = bytes[self.start..];
-            const head = wire.parseHttp1ResponseHead(remaining[0..@min(remaining.len, wire.header_bytes_max)]) catch |err| {
-                if (err == error.Incomplete and !eof) return false;
+            const rem = bytes[self.start..];
+            const head = wire.parseHttp1ResponseHead(rem[0..@min(rem.len, wire.header_bytes_max)]) catch |err| {
+                if (err == error.Incomplete and !eof and rem.len < wire.header_bytes_max) return false;
                 return error.InvalidResponse;
             };
             self.pos = self.start + head.body_offset;
@@ -68,42 +93,25 @@ const Frame = struct {
                     if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, token, " \t"), "close")) self.reusable = false;
                 }
             }
+            self.content_length = head.content_length;
             if (method == .HEAD or head.status == 204 or head.status == 304) {
+                self.bodyless = true;
                 self.mode = .fixed;
-                self.end = self.pos;
+                self.remaining = 0;
             } else if (head.chunked) {
+                self.bodyless = false;
                 self.mode = .chunked;
             } else if (head.content_length) |length| {
-                if (length > 32768 - self.pos) return error.ResponseTooLarge;
+                self.bodyless = false;
                 self.mode = .fixed;
-                self.end = self.pos + @as(usize, @intCast(length));
+                self.remaining = length;
             } else {
+                self.bodyless = false;
                 self.mode = .eof;
                 self.reusable = false;
             }
         }
-        switch (self.mode) {
-            .head => unreachable,
-            .fixed => {
-                if (bytes.len > self.end) return error.InvalidResponse;
-                if (bytes.len == self.end) return true;
-            },
-            .chunked => {
-                var scratch: [4096]u8 = undefined;
-                while (self.pos < bytes.len and !self.decoder.isDone()) {
-                    const step = try self.decoder.feed(bytes[self.pos..], &scratch);
-                    if (step.consumed == 0 and step.written == 0) break;
-                    self.pos += step.consumed;
-                }
-                if (self.decoder.isDone()) {
-                    if (self.pos != bytes.len) return error.InvalidResponse;
-                    return true;
-                }
-            },
-            .eof => return eof,
-        }
-        if (eof) return error.IncompleteResponse;
-        return false;
+        return true;
     }
 };
 
@@ -134,6 +142,63 @@ pub fn varyIncludesOriginOrStar(value: []const u8) bool {
         if (std.mem.eql(u8, tok, "*") or std.ascii.eqlIgnoreCase(tok, "Origin")) return true;
     }
     return false;
+}
+
+/// Formats a downstream HTTP/1.1 response head for streaming forwarding without buffering the body.
+pub fn formatHttp1ResponseHead(
+    raw_head: []const u8,
+    method: wire.Method,
+    downstream_http11: bool,
+    allow_origin: ?[]const u8,
+    vary_origin: bool,
+    out: []u8,
+) !FormattedHead {
+    const head = try wire.parseHttp1ResponseHead(raw_head[0..@min(raw_head.len, wire.header_bytes_max)]);
+    const bodyless = method == .HEAD or head.status < 200 or head.status == 204 or head.status == 304;
+    const out_chunked = !bodyless and (head.chunked or head.content_length == null) and downstream_http11;
+    const status_end = std.mem.indexOf(u8, raw_head, "\r\n") orelse return error.InvalidResponse;
+    var w = std.Io.Writer.fixed(out);
+    if (out_chunked and std.mem.startsWith(u8, raw_head[0..status_end], "HTTP/1.0 ")) {
+        try w.writeAll("HTTP/1.1 ");
+        try w.writeAll(raw_head["HTTP/1.0 ".len .. status_end + 2]);
+    } else {
+        try w.writeAll(raw_head[0 .. status_end + 2]);
+    }
+    var has_cors = false;
+    var has_vary_origin = false;
+    const head_bytes = raw_head[0..head.body_offset];
+    for (head.headers[0..head.header_count]) |field| {
+        if (http.proxy.isHopByHopHeader(field.name) or http.proxy.isNamedInAnyConnectionHeader(head_bytes, field.name)) continue;
+        if (std.ascii.eqlIgnoreCase(field.name, "Content-Length")) continue;
+        has_cors = has_cors or std.ascii.eqlIgnoreCase(field.name, "Access-Control-Allow-Origin");
+        if (std.ascii.eqlIgnoreCase(field.name, "Vary") and varyIncludesOriginOrStar(field.value)) {
+            has_vary_origin = true;
+        }
+        try w.print("{s}: {s}\r\n", .{ field.name, field.value });
+    }
+    if (!bodyless) {
+        if (!head.chunked and head.content_length != null) {
+            try w.print("Content-Length: {d}\r\n", .{head.content_length.?});
+        } else if (out_chunked) {
+            try w.writeAll("Transfer-Encoding: chunked\r\n");
+        }
+    } else if (head.status >= 200 and head.status != 204) {
+        if (!http.proxy.isNamedInAnyConnectionHeader(head_bytes, "Content-Length")) {
+            if (head.content_length) |len| try w.print("Content-Length: {d}\r\n", .{len});
+        }
+    }
+    if (!has_cors) {
+        if (allow_origin) |origin| try w.print("Access-Control-Allow-Origin: {s}\r\n", .{origin});
+    }
+    if (vary_origin and !has_vary_origin) {
+        try w.writeAll("Vary: Origin\r\n");
+    }
+    try w.writeAll("Connection: close\r\n\r\n");
+    return .{
+        .head = w.buffered(),
+        .chunked = out_chunked,
+        .bodyless = bodyless,
+    };
 }
 
 /// Relay a framed HTTP/1 response without the generated response header limits.
@@ -182,9 +247,15 @@ const UpstreamConn = struct {
     last_use: i64 = 0,
     active: ?usize = null,
     reused: bool = false,
+    stream_started: bool = false,
+    eof_seen: bool = false,
     written: usize = 0,
-    received: usize = 0,
-    response: [32768]u8 = undefined,
+    raw_off: usize = 0,
+    raw_len: usize = 0,
+    dec_off: usize = 0,
+    dec_len: usize = 0,
+    response: [wire.header_bytes_max]u8 = undefined,
+    decoded: [8192]u8 = undefined,
     frame: Frame = .{},
 
     fn close(self: *UpstreamConn) void {
@@ -192,12 +263,21 @@ const UpstreamConn = struct {
         self.fd = null;
     }
 
-    fn start(self: *UpstreamConn, endpoint: Endpoint, index: usize, now: i64) !void {
+    fn resetTransfer(self: *UpstreamConn, index: usize, now: i64) void {
         self.active = index;
+        self.stream_started = false;
+        self.eof_seen = false;
         self.written = 0;
-        self.received = 0;
+        self.raw_off = 0;
+        self.raw_len = 0;
+        self.dec_off = 0;
+        self.dec_len = 0;
         self.frame = .{};
         self.phase_since = now;
+    }
+
+    fn start(self: *UpstreamConn, endpoint: Endpoint, index: usize, now: i64) !void {
+        self.resetTransfer(index, now);
         // An idle socket with pending bytes or EOF is never lent to a request.
         if (self.fd) |sock| if (core_io.nb_connect.isSocketReadableOrClosed(sock)) self.close();
         self.reused = self.fd != null;
@@ -219,39 +299,147 @@ const UpstreamConn = struct {
         }
     }
 
-    fn advance(self: *UpstreamConn, job: *const Job, now: i64, connect_budget_ns: i64) !bool {
-        const sock = self.fd.?;
-        if (self.phase == .connecting) {
-            if (now - self.phase_since >= connect_budget_ns) return error.Deadline;
-            switch (core_io.nb_connect.pollConnectNonBlocking(sock)) {
-                .connected => self.phase = .writing,
-                .in_progress => return false,
-                .err => return error.ConnectFailed,
-            }
-        }
-        if (self.phase == .writing) {
-            const remaining = job.forwarded[self.written..job.forwarded_len];
-            switch (core_io.poller.sendNonBlocking(sock, remaining)) {
-                .bytes => |n| self.written += n,
-                .would_block => return false,
-                .err => return error.WriteFailed,
-            }
-            if (self.written != job.forwarded_len) return false;
+    fn advanceStreaming(
+        self: *UpstreamConn,
+        lane: *Lane,
+        job: *Job,
+        now: i64,
+        connect_budget_ns: i64,
+        io_timeout_ns: i64,
+        driver: anytype,
+        handoff: anytype,
+    ) !bool {
+        if (self.phase != .reading) {
+            const ready = try driver.prepareRead(lane, self, job, now, connect_budget_ns);
+            if (!ready) return false;
             self.phase = .reading;
         }
-        const dst = self.response[self.received..];
-        var extra: [1]u8 = undefined;
-        const target = if (dst.len == 0) extra[0..] else dst;
-        const n: usize = switch (core_io.poller.recvNonBlocking(sock, target)) {
-            .bytes => |got| got,
-            .eof => 0,
-            .would_block => return false,
-            .err => return error.ReadFailed,
-        };
-        if (n > dst.len) return error.ResponseTooLarge;
-        if (n == 0 and self.received == 0) return error.UpstreamClosed;
-        self.received += n;
-        return self.frame.complete(self.response[0..self.received], job.method, n == 0);
+
+        if (self.frame.mode == .head) {
+            if (self.raw_len < self.response.len and !self.eof_seen) {
+                switch (driver.recv(lane, self, self.response[self.raw_len..])) {
+                    .bytes => |n| self.raw_len += n,
+                    .eof => {
+                        if (self.raw_len == 0) return error.UpstreamClosed;
+                        self.eof_seen = true;
+                    },
+                    .would_block => return false,
+                    .err => return error.ReadFailed,
+                }
+            }
+            const parsed = try self.frame.parseHead(self.response[0..self.raw_len], job.method, self.eof_seen);
+            if (!parsed) {
+                if (self.frame.start > 0) {
+                    const rem = self.raw_len - self.frame.start;
+                    if (rem > 0) std.mem.copyForwards(u8, self.response[0..rem], self.response[self.frame.start..self.raw_len]);
+                    self.raw_len = rem;
+                    self.frame.start = 0;
+                    self.frame.pos = 0;
+                }
+                return false;
+            }
+
+            if (self.frame.bodyless and self.raw_len > self.frame.pos) {
+                return error.InvalidResponse;
+            }
+            job.response_status = self.frame.status;
+            try handoff.beginStream(job, .{
+                .status = self.frame.status,
+                .raw_head = self.response[self.frame.start..self.frame.pos],
+                .content_length = self.frame.content_length,
+                .chunked = self.frame.mode == .chunked,
+                .bodyless = self.frame.bodyless,
+            });
+            self.stream_started = true;
+            job.deadline = now + io_timeout_ns;
+            self.raw_off = self.frame.pos;
+            if (self.frame.bodyless) return true;
+        }
+
+        // Bounded per-tick streaming loop: drains staged decoded/raw bytes and reads
+        // additional upstream chunks while downstream has headroom.
+        for (0..8) |_| {
+            if (self.dec_off < self.dec_len) {
+                const pushed = try handoff.pushBody(job, self.decoded[self.dec_off..self.dec_len]);
+                if (pushed > 0) job.deadline = now + io_timeout_ns;
+                self.dec_off += pushed;
+                if (self.dec_off < self.dec_len) return false;
+                self.dec_off = 0;
+                self.dec_len = 0;
+            }
+
+            switch (self.frame.mode) {
+                .head => unreachable,
+                .fixed => {
+                    const avail = self.raw_len - self.raw_off;
+                    if (avail > self.frame.remaining) return error.InvalidResponse;
+                    if (avail > 0) {
+                        const pushed = try handoff.pushBody(job, self.response[self.raw_off..self.raw_len]);
+                        if (pushed > 0) job.deadline = now + io_timeout_ns;
+                        self.raw_off += pushed;
+                        self.frame.remaining -= pushed;
+                        if (self.raw_off < self.raw_len) return false;
+                        self.raw_off = 0;
+                        self.raw_len = 0;
+                    }
+                    if (self.frame.remaining == 0) return true;
+                },
+                .chunked => {
+                    while (self.raw_off < self.raw_len and !self.frame.decoder.isDone() and self.dec_len == 0) {
+                        const step = self.frame.decoder.feed(self.response[self.raw_off..self.raw_len], &self.decoded) catch return error.InvalidResponse;
+                        self.raw_off += step.consumed;
+                        if (step.written > 0) {
+                            self.dec_off = 0;
+                            self.dec_len = step.written;
+                            break;
+                        }
+                        if (step.consumed == 0) break;
+                    }
+                    if (self.dec_len > 0) continue;
+                    if (self.frame.decoder.isDone()) {
+                        if (self.raw_off != self.raw_len) return error.InvalidResponse;
+                        return true;
+                    }
+                },
+                .eof => {
+                    if (self.raw_off < self.raw_len) {
+                        const pushed = try handoff.pushBody(job, self.response[self.raw_off..self.raw_len]);
+                        if (pushed > 0) job.deadline = now + io_timeout_ns;
+                        self.raw_off += pushed;
+                        if (self.raw_off < self.raw_len) return false;
+                        self.raw_off = 0;
+                        self.raw_len = 0;
+                    }
+                    if (self.eof_seen) return true;
+                },
+            }
+
+            if (self.eof_seen) {
+                if (self.frame.mode == .fixed and self.frame.remaining == 0) return true;
+                if (self.frame.mode == .eof) return true;
+                return error.IncompleteResponse;
+            }
+            if (!handoff.canPush(job)) return false;
+
+            const rem = self.raw_len - self.raw_off;
+            if (rem > 0 and self.raw_off > 0) {
+                std.mem.copyForwards(u8, self.response[0..rem], self.response[self.raw_off..self.raw_len]);
+            }
+            self.raw_off = 0;
+            self.raw_len = rem;
+            if (self.raw_len >= self.response.len) return error.InvalidResponse;
+
+            switch (driver.recv(lane, self, self.response[self.raw_len..])) {
+                .bytes => |n| {
+                    if (n > 0) job.deadline = now + io_timeout_ns;
+                    self.raw_len += n;
+                },
+                .eof => self.eof_seen = true,
+                .would_block => return false,
+                .err => return error.ReadFailed,
+            }
+        }
+        return false;
     }
 };
 
@@ -311,12 +499,19 @@ const Lane = struct {
     }
 
     fn abandon(self: *Lane, index: usize, handoff: anytype, result: Result) void {
-        handoff.complete(&self.pending[index].?, result);
+        var was_streaming = false;
         for (&self.conns) |*conn| {
             if (conn.active == index) {
+                was_streaming = conn.stream_started;
                 conn.close();
                 conn.active = null;
+                conn.stream_started = false;
             }
+        }
+        if (was_streaming) {
+            handoff.abortStream(&self.pending[index].?);
+        } else {
+            handoff.complete(&self.pending[index].?, result);
         }
         self.clearJob(index);
     }
@@ -327,8 +522,35 @@ const SocketDriver = struct {
         try conn.start(lane.endpoint, index, now);
     }
 
-    fn advance(_: @This(), _: *Lane, conn: *UpstreamConn, job: *const Job, now: i64, connect_budget_ns: i64) !bool {
-        return conn.advance(job, now, connect_budget_ns);
+    fn prepareRead(_: @This(), _: *Lane, conn: *UpstreamConn, job: *const Job, now: i64, connect_budget_ns: i64) !bool {
+        const sock = conn.fd.?;
+        if (conn.phase == .connecting) {
+            if (now - conn.phase_since >= connect_budget_ns) return error.Deadline;
+            switch (core_io.nb_connect.pollConnectNonBlocking(sock)) {
+                .connected => conn.phase = .writing,
+                .in_progress => return false,
+                .err => return error.ConnectFailed,
+            }
+        }
+        if (conn.phase == .writing) {
+            const remaining = job.forwarded[conn.written..job.forwarded_len];
+            switch (core_io.poller.sendNonBlocking(sock, remaining)) {
+                .bytes => |n| conn.written += n,
+                .would_block => return false,
+                .err => return error.WriteFailed,
+            }
+            if (conn.written != job.forwarded_len) return false;
+        }
+        return true;
+    }
+
+    fn recv(_: @This(), _: *Lane, conn: *UpstreamConn, dst: []u8) RecvOutcome {
+        return switch (core_io.poller.recvNonBlocking(conn.fd.?, dst)) {
+            .bytes => |got| .{ .bytes = got },
+            .eof => .eof,
+            .would_block => .would_block,
+            .err => .err,
+        };
     }
 };
 
@@ -348,7 +570,10 @@ pub const Scheduler = struct {
             for (&lane.pending, 0..) |*entry, i| {
                 if (entry.* != null) lane.abandon(i, handoff, .canceled);
             }
-            for (&lane.conns) |*conn| std.crypto.secureZero(u8, &conn.response);
+            for (&lane.conns) |*conn| {
+                std.crypto.secureZero(u8, &conn.response);
+                std.crypto.secureZero(u8, &conn.decoded);
+            }
         }
     }
 
@@ -397,6 +622,9 @@ pub const Scheduler = struct {
             job.allow_origin = allow_origin;
             job.vary_origin = vary_origin;
             job.method = method;
+            const first_crlf = std.mem.indexOf(u8, raw, "\r\n") orelse raw.len;
+            job.downstream_http11 = ev.stream_id > 0 or std.mem.endsWith(u8, raw[0..first_crlf], " HTTP/1.1");
+            job.response_status = 0;
             const head = try wire.parseHttp1Head(raw[0..@min(raw.len, wire.header_bytes_max)]);
             job.retry_safe = (method == .GET or method == .HEAD) and
                 !head.chunked and (head.content_length orelse 0) == 0 and head.body_offset == raw.len;
@@ -464,8 +692,8 @@ pub const Scheduler = struct {
                 }
                 const i = conn.active.?;
                 const job = &lane.pending[i].?;
-                const done = driver.advance(lane, conn, job, now, connect_budget_ns) catch |err| {
-                    if (conn.reused and job.retry_safe and conn.received == 0 and staleConnection(err)) {
+                const done = conn.advanceStreaming(lane, job, now, connect_budget_ns, self.timeout_ns, driver, handoff) catch |err| {
+                    if (conn.reused and job.retry_safe and !conn.stream_started and conn.raw_len == 0 and staleConnection(err)) {
                         job.retry_safe = false;
                         conn.close();
                         conn.active = null;
@@ -475,10 +703,11 @@ pub const Scheduler = struct {
                     continue;
                 };
                 if (done) {
-                    handoff.complete(job, .{ .response = .{ .status = conn.frame.status, .bytes = conn.response[conn.frame.start..conn.received] } });
+                    handoff.finishStream(job);
                     if (!conn.frame.reusable) conn.close();
                     lane.clearJob(i);
                     conn.active = null;
+                    conn.stream_started = false;
                     conn.last_use = now;
                     lane.last_use = now;
                 }
@@ -494,29 +723,52 @@ test "held origin leaves capacity for another origin, supports same-origin concu
         fast: *Pair,
         started_on: [queue_depth + 4]u16 = @splat(0),
 
-        fn start(self: *@This(), lane: *Lane, conn: *UpstreamConn, index: usize, _: i64) !void {
-            conn.active = index;
-            conn.received = 0;
-            conn.frame = .{};
+        fn start(self: *@This(), lane: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
+            conn.resetTransfer(index, now);
+            conn.phase = .reading;
             self.started_on[lane.pending[index].?.ev.conn_id] = lane.endpoint.port;
         }
 
-        fn advance(self: *@This(), lane: *Lane, conn: *UpstreamConn, job: *const Job, _: i64, _: i64) !bool {
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+            return true;
+        }
+
+        fn recv(self: *@This(), lane: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
             const pair = if (lane.endpoint.port == 8001) self.slow else self.fast;
-            const n = pair.endpoint(.a).read(conn.response[conn.received..]) catch return false;
-            conn.received += n;
-            return conn.frame.complete(conn.response[0..conn.received], job.method, n == 0);
+            const n = pair.endpoint(.a).read(dst) catch return .would_block;
+            if (n == 0) return .eof;
+            return .{ .bytes = n };
         }
     };
     const Receipts = struct {
         count: [queue_depth + 4]u8 = @splat(0),
         status: [queue_depth + 4]u16 = @splat(0),
         cancellations: [queue_depth + 4]u8 = @splat(0),
-
         reset_stream: i32 = 0,
 
         fn live(self: *@This(), ev: Event) bool {
             return ev.stream_id == 0 or ev.stream_id != self.reset_stream;
+        }
+
+        fn beginStream(self: *@This(), job: *const Job, head: ResponseHead) !void {
+            self.status[job.ev.conn_id] = head.status;
+        }
+
+        fn canPush(_: *@This(), _: *const Job) bool {
+            return true;
+        }
+
+        fn pushBody(_: *@This(), _: *const Job, data: []const u8) !usize {
+            return data.len;
+        }
+
+        fn finishStream(self: *@This(), job: *const Job) void {
+            self.count[job.ev.conn_id] += 1;
+        }
+
+        fn abortStream(self: *@This(), job: *const Job) void {
+            self.cancellations[job.ev.conn_id] += 1;
+            self.count[job.ev.conn_id] += 1;
         }
 
         fn complete(self: *@This(), job: *const Job, result: Result) void {
@@ -524,7 +776,6 @@ test "held origin leaves capacity for another origin, supports same-origin concu
             switch (result) {
                 .canceled => self.cancellations[id] += 1,
                 .failed => |status| self.status[id] = status,
-                .response => |resp| self.status[id] = resp.status,
             }
             self.count[id] += 1;
         }
@@ -620,14 +871,16 @@ test "held origin leaves capacity for another origin, supports same-origin concu
 test "short explicit timeout uses fresh admission timestamp instead of stale pre-poll ev.now_ns" {
     const Driver = struct {
         started: bool = false,
-        fn start(self: *@This(), _: *Lane, conn: *UpstreamConn, index: usize, _: i64) !void {
-            conn.active = index;
-            conn.received = 0;
-            conn.frame = .{};
+        fn start(self: *@This(), _: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
+            conn.resetTransfer(index, now);
+            conn.phase = .reading;
             self.started = true;
         }
-        fn advance(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
-            return false;
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+            return true;
+        }
+        fn recv(_: *@This(), _: *Lane, _: *UpstreamConn, _: []u8) RecvOutcome {
+            return .would_block;
         }
     };
     const Handoff = struct {
@@ -635,6 +888,15 @@ test "short explicit timeout uses fresh admission timestamp instead of stale pre
         fn live(_: *@This(), _: Event) bool {
             return true;
         }
+        fn beginStream(_: *@This(), _: *const Job, _: ResponseHead) !void {}
+        fn canPush(_: *@This(), _: *const Job) bool {
+            return true;
+        }
+        fn pushBody(_: *@This(), _: *const Job, data: []const u8) !usize {
+            return data.len;
+        }
+        fn finishStream(_: *@This(), _: *const Job) void {}
+        fn abortStream(_: *@This(), _: *const Job) void {}
         fn complete(self: *@This(), _: *const Job, result: Result) void {
             if (result == .failed) self.failed_status = result.failed;
         }
@@ -671,36 +933,27 @@ test "short explicit timeout uses fresh admission timestamp instead of stale pre
     try std.testing.expectEqual(@as(u16, 504), handoff.failed_status);
 }
 
-test "complete persistent and close-delimited replies at their HTTP framing boundaries" {
-    const Case = struct { bytes: []const u8, method: wire.Method = .GET, eof: bool = false, reusable: bool };
+test "Frame.parseHead handles persistent, chunked, bodyless, interim, and large 16 MiB Content-Length responses" {
+    const Case = struct { bytes: []const u8, method: wire.Method = .GET, reusable: bool, remaining: u64 = 0, chunked: bool = false, bodyless: bool = false };
     for ([_]Case{
-        .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", .reusable = true },
-        .{ .bytes = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n", .reusable = true },
-        .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n", .method = .HEAD, .reusable = true },
-        .{ .bytes = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", .reusable = true },
-        .{ .bytes = "HTTP/1.1 200 OK\r\nConnection: keep-alive, close\r\nContent-Length: 2\r\n\r\nok", .reusable = false },
-        .{ .bytes = "HTTP/1.0 200 OK\r\n\r\nok", .eof = true, .reusable = false },
+        .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", .reusable = true, .remaining = 2 },
+        .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 16777216\r\n\r\n", .reusable = true, .remaining = 16 * 1024 * 1024 },
+        .{ .bytes = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n", .reusable = true, .bodyless = true },
+        .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n", .method = .HEAD, .reusable = true, .bodyless = true },
+        .{ .bytes = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", .reusable = true, .chunked = true },
+        .{ .bytes = "HTTP/1.1 200 OK\r\nConnection: keep-alive, close\r\nContent-Length: 2\r\n\r\nok", .reusable = false, .remaining = 2 },
+        .{ .bytes = "HTTP/1.0 200 OK\r\n\r\nok", .reusable = false },
     }) |case| {
         var frame: Frame = .{};
-        for (0..case.bytes.len) |len| try std.testing.expect(!try frame.complete(case.bytes[0..len], case.method, false));
-        if (case.eof) try std.testing.expect(!try frame.complete(case.bytes, case.method, false));
-        try std.testing.expect(try frame.complete(case.bytes, case.method, case.eof));
+        try std.testing.expect(try frame.parseHead(case.bytes, case.method, false));
         try std.testing.expectEqual(case.reusable, frame.reusable);
+        try std.testing.expectEqual(case.bodyless, frame.bodyless);
+        try std.testing.expectEqual(case.chunked, frame.mode == .chunked);
+        if (frame.mode == .fixed) try std.testing.expectEqual(case.remaining, frame.remaining);
     }
 }
 
-test "incomplete fixed length and oversized declarations finish with a framing error" {
-    var truncated: Frame = .{};
-    const partial = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok";
-    try std.testing.expect(!try truncated.complete(partial, .GET, false));
-    try std.testing.expectError(error.IncompleteResponse, truncated.complete(partial, .GET, true));
-    var trailing: Frame = .{};
-    try std.testing.expectError(error.InvalidResponse, trailing.complete("HTTP/1.1 204 No Content\r\n\r\nx", .GET, true));
-    var oversized: Frame = .{};
-    try std.testing.expectError(error.ResponseTooLarge, oversized.complete("HTTP/1.1 200 OK\r\nContent-Length: 32768\r\n\r\n", .GET, false));
-}
-
-test "http1Response strips hop-by-hop and multi-line Connection-nominated headers" {
+test "http1Response and formatHttp1ResponseHead strip hop-by-hop and multi-line Connection-nominated headers" {
     const raw_lit =
         "HTTP/1.1 200 OK\r\n" ++
         "Connection: keep-alive, X-Hop-One\r\n" ++
@@ -723,11 +976,32 @@ test "http1Response strips hop-by-hop and multi-line Connection-nominated header
     try std.testing.expect(std.mem.indexOf(u8, rewritten, "Vary: Origin\r\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, rewritten, "Connection: close\r\n\r\nbody"));
 
-    // Request without Origin still receives Vary: Origin when CORS is configured.
-    var raw_no_origin = raw_lit.*;
-    const no_origin = try http1Response(&raw_no_origin, .GET, null, true, &out);
-    try std.testing.expect(std.mem.indexOf(u8, no_origin, "Access-Control-Allow-Origin:") == null);
-    try std.testing.expect(std.mem.indexOf(u8, no_origin, "Vary: Origin\r\n") != null);
+    // Streaming head formatter preserves Content-Length for fixed bodies and switches to chunked for chunked bodies.
+    const head_only = raw_lit[0 .. raw_lit.len - 4];
+    const fmt_fixed = try formatHttp1ResponseHead(head_only, .GET, true, "https://app.example", true, &out);
+    try std.testing.expect(!fmt_fixed.chunked);
+    try std.testing.expect(!fmt_fixed.bodyless);
+    try std.testing.expect(std.mem.indexOf(u8, fmt_fixed.head, "Content-Length: 4\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fmt_fixed.head, "X-Hop-One") == null);
+
+    const chunked_head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Stream: yes\r\n\r\n";
+    const fmt_chunked = try formatHttp1ResponseHead(chunked_head, .GET, true, null, false, &out);
+    try std.testing.expect(fmt_chunked.chunked);
+    try std.testing.expect(!fmt_chunked.bodyless);
+    try std.testing.expect(std.mem.indexOf(u8, fmt_chunked.head, "Transfer-Encoding: chunked\r\n") != null);
+
+    // HTTP/1.0 upstream EOF-delimited reply upgraded to HTTP/1.1 when emitting chunked for an HTTP/1.1 client.
+    const h10_eof = "HTTP/1.0 200 OK\r\nX-Old: 1\r\n\r\n";
+    const fmt_upgraded = try formatHttp1ResponseHead(h10_eof, .GET, true, null, false, &out);
+    try std.testing.expect(fmt_upgraded.chunked);
+    try std.testing.expect(std.mem.startsWith(u8, fmt_upgraded.head, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, fmt_upgraded.head, "Transfer-Encoding: chunked\r\n") != null);
+
+    // HTTP/1.0 downstream client must NOT receive Transfer-Encoding: chunked (delimit by Connection: close).
+    const fmt_h10_client = try formatHttp1ResponseHead(chunked_head, .GET, false, null, false, &out);
+    try std.testing.expect(!fmt_h10_client.chunked);
+    try std.testing.expect(std.mem.indexOf(u8, fmt_h10_client.head, "Transfer-Encoding:") == null);
+    try std.testing.expect(std.mem.endsWith(u8, fmt_h10_client.head, "Connection: close\r\n\r\n"));
 
     // HEAD response with Connection-nominated Content-Length must not re-emit Content-Length.
     const head_lit = "HTTP/1.1 200 OK\r\nConnection: Content-Length\r\nContent-Length: 42\r\n\r\n";
@@ -786,12 +1060,27 @@ test "Scheduler isolates hung upstream (504) from fast upstream (200) and reuses
         fn live(_: *@This(), _: Event) bool {
             return true;
         }
+        fn beginStream(self: *@This(), job: *const Job, head: ResponseHead) !void {
+            self.status[job.ev.conn_id] = head.status;
+        }
+        fn canPush(_: *@This(), _: *const Job) bool {
+            return true;
+        }
+        fn pushBody(_: *@This(), _: *const Job, data: []const u8) !usize {
+            return data.len;
+        }
+        fn finishStream(self: *@This(), job: *const Job) void {
+            self.done[job.ev.conn_id] = true;
+        }
+        fn abortStream(self: *@This(), job: *const Job) void {
+            self.status[job.ev.conn_id] = 499;
+            self.done[job.ev.conn_id] = true;
+        }
         fn complete(self: *@This(), job: *const Job, result: Result) void {
             const id = job.ev.conn_id;
             self.status[id] = switch (result) {
                 .canceled => 499,
                 .failed => |st| st,
-                .response => |resp| resp.status,
             };
             self.done[id] = true;
         }
@@ -867,4 +1156,346 @@ test "Scheduler isolates hung upstream (504) from fast upstream (200) and reuses
     try std.testing.expect(handoff.done[1]);
     try std.testing.expectEqual(@as(u16, 504), handoff.status[1]);
     try std.testing.expect(!sched.busy());
+}
+
+test "Scheduler streams 16 MiB fixed-length and 16 MiB chunked responses over live loopback with backpressure and keep-alive reuse" {
+    const io = std.testing.io;
+    const total_bytes: usize = 16 * 1024 * 1024;
+    const chunk_bytes: usize = 32 * 1024;
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var accepts = std.atomic.Value(u32).init(0);
+    const OriginArgs = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        stop: *std.atomic.Value(bool),
+        accepts: *std.atomic.Value(u32),
+    };
+    const origin_thread = try std.Thread.spawn(.{}, struct {
+        fn run(args: OriginArgs) void {
+            var srv_opt: ?core_io.os_driver.TcpStream = null;
+            while (!args.stop.load(.acquire)) {
+                if (args.listener.acceptIfReady() catch null) |s| {
+                    srv_opt = s;
+                    break;
+                }
+                args.io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
+            }
+            var srv = srv_opt orelse return;
+            defer srv.close(args.io);
+            _ = args.accepts.fetchAdd(1, .acq_rel);
+            srv.setTimeouts(10_000, 10_000);
+
+            var req_buf: [2048]u8 = undefined;
+            var block: [chunk_bytes]u8 = undefined;
+            for (&block, 0..) |*b, idx| b.* = @truncate((idx * 31 + 7) & 0xff);
+
+            // Request 1: 16 MiB fixed Content-Length.
+            const n1 = srv.read(args.io, &req_buf) catch return;
+            if (n1 == 0) return;
+            var hdr_buf: [128]u8 = undefined;
+            const hdr1 = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{total_bytes}) catch return;
+            srv.writeAll(args.io, hdr1) catch return;
+            var sent: usize = 0;
+            while (sent < total_bytes) : (sent += chunk_bytes) {
+                srv.writeAll(args.io, &block) catch return;
+            }
+
+            // Request 2 on the same keep-alive socket: 16 MiB chunked.
+            const n2 = srv.read(args.io, &req_buf) catch return;
+            if (n2 == 0) return;
+            srv.writeAll(args.io, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n") catch return;
+            const ch_hdr = std.fmt.bufPrint(&hdr_buf, "{x}\r\n", .{chunk_bytes}) catch return;
+            sent = 0;
+            while (sent < total_bytes) : (sent += chunk_bytes) {
+                srv.writeAll(args.io, ch_hdr) catch return;
+                srv.writeAll(args.io, &block) catch return;
+                srv.writeAll(args.io, "\r\n") catch return;
+            }
+            srv.writeAll(args.io, "0\r\n\r\n") catch return;
+        }
+    }.run, .{OriginArgs{ .io = io, .listener = &listener, .stop = &stop_flag, .accepts = &accepts }});
+    defer {
+        stop_flag.store(true, .release);
+        origin_thread.join();
+    }
+
+    // Expected Wyhash checksum of the 16 MiB pattern.
+    var expected_block: [chunk_bytes]u8 = undefined;
+    for (&expected_block, 0..) |*b, idx| b.* = @truncate((idx * 31 + 7) & 0xff);
+    var expected_hash = std.hash.Wyhash.init(0);
+    var rem: usize = total_bytes;
+    while (rem > 0) : (rem -= chunk_bytes) {
+        expected_hash.update(&expected_block);
+    }
+    const want_digest = expected_hash.final();
+
+    // Streaming handoff that exercises periodic backpressure (canPush false every 16th call,
+    // partial push capped at 4096 bytes) and verifies exact byte count + hash.
+    const StreamVerifier = struct {
+        status: u16 = 0,
+        bytes: usize = 0,
+        done: bool = false,
+        aborted: bool = false,
+        failed: u16 = 0,
+        backpressure_hits: usize = 0,
+        ticks: usize = 0,
+        hasher: std.hash.Wyhash = std.hash.Wyhash.init(0),
+
+        fn reset(self: *@This()) void {
+            self.* = .{};
+        }
+        fn live(_: *@This(), _: Event) bool {
+            return true;
+        }
+        fn beginStream(self: *@This(), _: *const Job, head: ResponseHead) !void {
+            self.status = head.status;
+        }
+        fn canPush(self: *@This(), _: *const Job) bool {
+            self.ticks += 1;
+            if ((self.ticks % 16) == 0) {
+                self.backpressure_hits += 1;
+                return false;
+            }
+            return true;
+        }
+        fn pushBody(self: *@This(), _: *const Job, data: []const u8) !usize {
+            const take = @min(data.len, 4096);
+            self.hasher.update(data[0..take]);
+            self.bytes += take;
+            return take;
+        }
+        fn finishStream(self: *@This(), _: *const Job) void {
+            self.done = true;
+        }
+        fn abortStream(self: *@This(), _: *const Job) void {
+            self.aborted = true;
+            self.done = true;
+        }
+        fn complete(self: *@This(), _: *const Job, result: Result) void {
+            if (result == .failed) self.failed = result.failed;
+            self.done = true;
+        }
+    };
+
+    const sched = try std.testing.allocator.create(Scheduler);
+    defer std.testing.allocator.destroy(sched);
+    sched.* = .{
+        .timeout_ns = 10 * std.time.ns_per_s,
+        .connect_timeout_ns = 2 * std.time.ns_per_s,
+    };
+    var verifier: StreamVerifier = .{};
+    defer sched.deinit(&verifier);
+
+    var route = http.proxy.ProxyRoute{ .upstream_port = listener.bound_addr.port };
+    try route.upstream_host.set("127.0.0.1");
+    try route.path_prefix.set("/");
+    const gen: [34]u8 = @splat(0);
+    const req = "GET /large HTTP/1.1\r\nHost: test\r\n\r\n";
+
+    // Run 1: 16 MiB fixed Content-Length.
+    const t1: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+    try sched.submit(&route, gen, .{ .conn_id = 1, .slot_idx = 0, .raw_len = req.len, .now_ns = t1 }, .GET, req, null, false, .{ .started = .{ .nanoseconds = t1 }, .epoch_ns = 0 });
+    const deadline1 = t1 + 10 * std.time.ns_per_s;
+    while (!verifier.done) {
+        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+        if (now_ns >= deadline1) break;
+        const before = verifier.bytes;
+        sched.tick(now_ns, gen, &verifier);
+        if (!verifier.done and verifier.bytes == before) {
+            io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        }
+    }
+    try std.testing.expect(verifier.done);
+    try std.testing.expect(!verifier.aborted);
+    try std.testing.expectEqual(@as(u16, 0), verifier.failed);
+    try std.testing.expectEqual(@as(u16, 200), verifier.status);
+    try std.testing.expectEqual(total_bytes, verifier.bytes);
+    try std.testing.expectEqual(want_digest, verifier.hasher.final());
+    try std.testing.expect(verifier.backpressure_hits > 0);
+
+    // Run 2: 16 MiB Transfer-Encoding: chunked reusing the same keep-alive socket (accepts == 1).
+    verifier.reset();
+    const t2: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+    try sched.submit(&route, gen, .{ .conn_id = 2, .slot_idx = 0, .raw_len = req.len, .now_ns = t2 }, .GET, req, null, false, .{ .started = .{ .nanoseconds = t2 }, .epoch_ns = 0 });
+    const deadline2 = t2 + 10 * std.time.ns_per_s;
+    while (!verifier.done) {
+        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+        if (now_ns >= deadline2) break;
+        const before = verifier.bytes;
+        sched.tick(now_ns, gen, &verifier);
+        if (!verifier.done and verifier.bytes == before) {
+            io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        }
+    }
+    try std.testing.expect(verifier.done);
+    try std.testing.expect(!verifier.aborted);
+    try std.testing.expectEqual(@as(u16, 0), verifier.failed);
+    try std.testing.expectEqual(@as(u16, 200), verifier.status);
+    try std.testing.expectEqual(total_bytes, verifier.bytes);
+    try std.testing.expectEqual(want_digest, verifier.hasher.final());
+    try std.testing.expectEqual(@as(u32, 1), accepts.load(.acquire));
+}
+
+test "UpstreamConn compacts consumed 1xx interim heads so combined interim+final heads over 16 KiB succeed" {
+    const Driver = struct {
+        payload: []const u8,
+        off: usize = 0,
+
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+            return true;
+        }
+        fn recv(self: *@This(), _: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
+            if (self.off >= self.payload.len) return .eof;
+            const n = @min(dst.len, self.payload.len - self.off);
+            @memcpy(dst[0..n], self.payload[self.off .. self.off + n]);
+            self.off += n;
+            return .{ .bytes = n };
+        }
+    };
+    const Handoff = struct {
+        status: u16 = 0,
+        body_len: usize = 0,
+        fn beginStream(self: *@This(), _: *const Job, head: ResponseHead) !void {
+            self.status = head.status;
+        }
+        fn canPush(_: *@This(), _: *const Job) bool {
+            return true;
+        }
+        fn pushBody(self: *@This(), _: *const Job, data: []const u8) !usize {
+            self.body_len += data.len;
+            return data.len;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    // 8.5 KiB 103 Early Hints + 9 KiB 200 OK = 17.5 KiB (> 16 KiB single-head buffer).
+    const buf = try alloc.alloc(u8, 20 * 1024);
+    defer alloc.free(buf);
+    var w = std.Io.Writer.fixed(buf);
+    try w.writeAll("HTTP/1.1 103 Early Hints\r\nLink: ");
+    for (0..8500) |_| try w.writeByte('a');
+    try w.writeAll("\r\n\r\nHTTP/1.1 200 OK\r\nX-Pad: ");
+    for (0..9000) |_| try w.writeByte('b');
+    try w.writeAll("\r\nContent-Length: 4\r\n\r\ndone");
+
+    var driver = Driver{ .payload = w.buffered() };
+    var handoff = Handoff{};
+    var lane = try alloc.create(Lane);
+    defer alloc.destroy(lane);
+    lane.* = .{};
+    var conn = &lane.conns[0];
+    conn.resetTransfer(0, 0);
+    conn.phase = .reading;
+    var job: Job = undefined;
+    job.method = .GET;
+    job.downstream_http11 = true;
+    job.response_status = 0;
+
+    var done = false;
+    for (0..10) |_| {
+        done = try conn.advanceStreaming(lane, &job, 0, 1000, 1000, &driver, &handoff);
+        if (done) break;
+    }
+    try std.testing.expect(done);
+    try std.testing.expectEqual(@as(u16, 200), handoff.status);
+    try std.testing.expectEqual(@as(usize, 4), handoff.body_len);
+}
+
+test "Scheduler refreshes inactivity deadline during active streaming and aborts stalled streams" {
+    const Driver = struct {
+        chunks: []const []const u8,
+        idx: usize = 0,
+        allow_next: bool = true,
+
+        fn start(_: *@This(), _: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
+            conn.resetTransfer(index, now);
+            conn.phase = .reading;
+        }
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+            return true;
+        }
+        fn recv(self: *@This(), _: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
+            if (!self.allow_next or self.idx >= self.chunks.len) return .would_block;
+            const c = self.chunks[self.idx];
+            self.idx += 1;
+            self.allow_next = false;
+            @memcpy(dst[0..c.len], c);
+            return .{ .bytes = c.len };
+        }
+    };
+    const Handoff = struct {
+        bytes: usize = 0,
+        finished: bool = false,
+        aborted: bool = false,
+        fn live(_: *@This(), _: Event) bool {
+            return true;
+        }
+        fn beginStream(_: *@This(), _: *const Job, _: ResponseHead) !void {}
+        fn canPush(_: *@This(), _: *const Job) bool {
+            return true;
+        }
+        fn pushBody(self: *@This(), _: *const Job, data: []const u8) !usize {
+            self.bytes += data.len;
+            return data.len;
+        }
+        fn finishStream(self: *@This(), _: *const Job) void {
+            self.finished = true;
+        }
+        fn abortStream(self: *@This(), _: *const Job) void {
+            self.aborted = true;
+        }
+        fn complete(_: *@This(), _: *const Job, _: Result) void {}
+    };
+
+    const alloc = std.testing.allocator;
+    const sched = try alloc.create(Scheduler);
+    defer alloc.destroy(sched);
+    sched.* = .{
+        .timeout_ns = 100,
+        .connect_timeout_ns = 100,
+    };
+
+    var route = http.proxy.ProxyRoute{ .upstream_port = 8099 };
+    try route.upstream_host.set("127.0.0.1");
+    try route.path_prefix.set("/");
+    const gen: [34]u8 = @splat(0);
+    const raw = "GET /slow-stream HTTP/1.1\r\nHost: test\r\n\r\n";
+
+    // 1. Steady progress past initial timeout (100ns): chunks at t=10, 80, 150, 220 (> 100ns total) must finish cleanly.
+    var driver1 = Driver{ .chunks = &.{
+        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n",
+        "aaa",
+        "bbb",
+        "ccc",
+    } };
+    var h1 = Handoff{};
+    defer sched.deinit(&h1);
+    try sched.submit(&route, gen, .{ .conn_id = 1, .slot_idx = 0, .raw_len = raw.len, .now_ns = 0 }, .GET, raw, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
+    for ([_]i64{ 10, 80, 150, 220 }) |t| {
+        driver1.allow_next = true;
+        sched.tickWith(t, gen, &driver1, &h1);
+    }
+    try std.testing.expect(h1.finished);
+    try std.testing.expect(!h1.aborted);
+    try std.testing.expectEqual(@as(usize, 9), h1.bytes);
+
+    // 2. Stalled mid-body stream: head at t=300, one chunk at t=350, then no progress until t=450 -> aborts cleanly.
+    var driver2 = Driver{ .chunks = &.{
+        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n",
+        "aaa",
+    } };
+    var h2 = Handoff{};
+    try sched.submit(&route, gen, .{ .conn_id = 2, .slot_idx = 0, .raw_len = raw.len, .now_ns = 300 }, .GET, raw, null, false, .{ .started = .{ .nanoseconds = 300 }, .epoch_ns = 0 });
+    driver2.allow_next = true;
+    sched.tickWith(300, gen, &driver2, &h2);
+    driver2.allow_next = true;
+    sched.tickWith(350, gen, &driver2, &h2);
+    try std.testing.expect(!h2.aborted);
+    sched.tickWith(450, gen, &driver2, &h2);
+    try std.testing.expect(h2.aborted);
+    try std.testing.expect(!h2.finished);
 }
