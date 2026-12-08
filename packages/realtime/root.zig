@@ -220,14 +220,83 @@ pub fn isSdpContentType(content_type: ?[]const u8) bool {
     return std.ascii.eqlIgnoreCase(media, "application/sdp");
 }
 
+fn isValidWhipLocation(value: []const u8) bool {
+    if (value.len == 0) return false;
+    for (value) |b| {
+        if (b < 0x21 or b > 0x7e) return false;
+    }
+    return true;
+}
+
+/// Validates an RFC 9110 §8.8.3 opaque ETag value (`*etagc`: `%x21 / %x23-7E / %x80-FF`).
+/// Empty values and obs-text bytes are permitted; quotes, spaces, CTLs, and DEL are rejected.
+fn isValidWhipEtag(value: []const u8) bool {
+    for (value) |b| {
+        if (b < 0x21 or b == '"' or b == 0x7f) return false;
+    }
+    return true;
+}
+
+fn isValidWhipLinkUri(value: []const u8) bool {
+    if (value.len == 0) return false;
+    for (value) |b| {
+        if (b < 0x21 or b > 0x7e or b == '<' or b == '>') return false;
+    }
+    return true;
+}
+
+fn decimalDigits(n: usize) usize {
+    var v = n;
+    var digits: usize = 1;
+    while (v >= 10) : (v /= 10) digits += 1;
+    return digits;
+}
+
+fn whipCreatedResponseLen(
+    resource_location_len: usize,
+    etag_len: usize,
+    ice_server_url_len: usize,
+    answer_sdp_len: usize,
+) error{NoSpaceLeft}!usize {
+    const fixed_len =
+        ("HTTP/1.1 201 Created\r\n" ++
+            "Content-Type: application/sdp\r\n" ++
+            "Location: " ++ "\r\n" ++
+            "ETag: \"" ++ "\"\r\n" ++
+            "Link: <" ++ ">; rel=\"ice-server\"\r\n" ++
+            "Content-Length: " ++ "\r\n\r\n").len;
+    var total: usize = fixed_len;
+    total = std.math.add(usize, total, resource_location_len) catch return error.NoSpaceLeft;
+    total = std.math.add(usize, total, etag_len) catch return error.NoSpaceLeft;
+    total = std.math.add(usize, total, ice_server_url_len) catch return error.NoSpaceLeft;
+    total = std.math.add(usize, total, decimalDigits(answer_sdp_len)) catch return error.NoSpaceLeft;
+    total = std.math.add(usize, total, answer_sdp_len) catch return error.NoSpaceLeft;
+    return total;
+}
+
 /// Formats a WHIP/WHEP 201 Created HTTP/1.1 response with Location, ETag, and ICE Link header.
+/// Validates all header-bound values and output capacity (with overflow-checked length arithmetic)
+/// before writing any bytes to `out`.
+/// Intentionally returns `error{ InvalidHeader, NoSpaceLeft }` (matching `formatSseEvent` and
+/// `formatSseComment`) so callers must handle rejected header values fail-closed.
 pub fn formatWhipCreatedResponse(
     out: []u8,
     resource_location: []const u8,
     etag: []const u8,
     ice_server_url: []const u8,
     answer_sdp: []const u8,
-) error{NoSpaceLeft}![]const u8 {
+) error{ InvalidHeader, NoSpaceLeft }![]const u8 {
+    if (!isValidWhipLocation(resource_location)) return error.InvalidHeader;
+    if (!isValidWhipEtag(etag)) return error.InvalidHeader;
+    if (!isValidWhipLinkUri(ice_server_url)) return error.InvalidHeader;
+
+    const needed = try whipCreatedResponseLen(
+        resource_location.len,
+        etag.len,
+        ice_server_url.len,
+        answer_sdp.len,
+    );
+    if (needed > out.len) return error.NoSpaceLeft;
     return std.fmt.bufPrint(
         out,
         "HTTP/1.1 201 Created\r\n" ++
@@ -323,4 +392,88 @@ test "SSE multi-line formatting, keepalive comments, and WHIP 201 response" {
     const whip = try formatWhipCreatedResponse(&whip_buf, "/whip/sess-1", "v1", "stun:stun.sluice.dev:3478", "v=0\r\n");
     try std.testing.expect(std.mem.indexOf(u8, whip, "HTTP/1.1 201 Created") != null);
     try std.testing.expect(std.mem.indexOf(u8, whip, "Location: /whip/sess-1") != null);
+}
+
+test "WHIP 201 response validates header-bound values without partial output" {
+    var buf: [512]u8 = undefined;
+    const expected =
+        "HTTP/1.1 201 Created\r\n" ++
+        "Content-Type: application/sdp\r\n" ++
+        "Location: /whip/sess-1\r\n" ++
+        "ETag: \"v1\"\r\n" ++
+        "Link: <stun:stun.sluice.dev:3478>; rel=\"ice-server\"\r\n" ++
+        "Content-Length: 5\r\n\r\n" ++
+        "v=0\r\n";
+    const ok = try formatWhipCreatedResponse(&buf, "/whip/sess-1", "v1", "stun:stun.sluice.dev:3478", "v=0\r\n");
+    try std.testing.expectEqualStrings(expected, ok);
+
+    const bad_locations = [_][]const u8{
+        "",
+        "/whip/a\r\nX-Injected: 1",
+        "/whip/a\nb",
+        "/whip/a\rb",
+        "/whip/a\x00b",
+        "/whip/a b",
+        "/whip/a\x7fb",
+    };
+    for (bad_locations) |bad| {
+        @memset(&buf, 0xAA);
+        try std.testing.expectError(
+            error.InvalidHeader,
+            formatWhipCreatedResponse(&buf, bad, "v1", "stun:stun.sluice.dev:3478", "v=0\r\n"),
+        );
+        try std.testing.expect(std.mem.allEqual(u8, &buf, 0xAA));
+    }
+
+    // RFC 9110 §8.8.3 allows empty ETags and obs-text bytes (0x80..0xFF).
+    const empty_etag = try formatWhipCreatedResponse(&buf, "/whip/sess-1", "", "stun:stun.sluice.dev:3478", "v=0\r\n");
+    try std.testing.expect(std.mem.indexOf(u8, empty_etag, "ETag: \"\"\r\n") != null);
+    const obs_etag = try formatWhipCreatedResponse(&buf, "/whip/sess-1", "v\x80\xff", "stun:stun.sluice.dev:3478", "v=0\r\n");
+    try std.testing.expect(std.mem.indexOf(u8, obs_etag, "ETag: \"v\x80\xff\"\r\n") != null);
+
+    // Checked length helper fails closed with NoSpaceLeft on usize overflow.
+    try std.testing.expectError(error.NoSpaceLeft, whipCreatedResponseLen(std.math.maxInt(usize), 1, 1, 0));
+
+    const bad_etags = [_][]const u8{
+        "v1\"\r\nX-Injected: 1",
+        "v\"1",
+        "v1\nb",
+        "v1\x00",
+        "v1\x7f",
+        "v 1",
+    };
+    for (bad_etags) |bad| {
+        @memset(&buf, 0xBB);
+        try std.testing.expectError(
+            error.InvalidHeader,
+            formatWhipCreatedResponse(&buf, "/whip/sess-1", bad, "stun:stun.sluice.dev:3478", "v=0\r\n"),
+        );
+        try std.testing.expect(std.mem.allEqual(u8, &buf, 0xBB));
+    }
+
+    const bad_links = [_][]const u8{
+        "",
+        "stun:a:3478>; rel=\"evil\"; <stun:b",
+        "stun:a:3478>\r\nX-Injected: 1",
+        "<stun:a:3478",
+        "stun:a:3478\nb",
+        "stun:a:3478\x00",
+        "stun:a 3478",
+    };
+    for (bad_links) |bad| {
+        @memset(&buf, 0xCC);
+        try std.testing.expectError(
+            error.InvalidHeader,
+            formatWhipCreatedResponse(&buf, "/whip/sess-1", "v1", bad, "v=0\r\n"),
+        );
+        try std.testing.expect(std.mem.allEqual(u8, &buf, 0xCC));
+    }
+
+    // Undersized buffer fails cleanly with NoSpaceLeft and zero partial writes.
+    var small: [32]u8 = @splat(0xDD);
+    try std.testing.expectError(
+        error.NoSpaceLeft,
+        formatWhipCreatedResponse(&small, "/whip/sess-1", "v1", "stun:stun.sluice.dev:3478", "v=0\r\n"),
+    );
+    try std.testing.expect(std.mem.allEqual(u8, &small, 0xDD));
 }
