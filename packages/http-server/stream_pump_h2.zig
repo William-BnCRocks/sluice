@@ -330,14 +330,15 @@ pub fn Ops(comptime Self: type) type {
             const idx = self.findSlotIndex(conn_id) orelse return .err;
             const slot = &self.slots[idx];
             if (slot.mode != .http2) return .err;
-            const st = slot.findH2Stream(stream_id) orelse return .err;
+            var st = slot.findH2Stream(stream_id) orelse return .err;
             if (!st.body_streaming) return .err;
             if (st.body_err) return .err;
             if (dst.len == 0) return .would_block;
             if (st.body_off == st.body_len and !st.body_eof and !st.body_err) {
                 stepSlotH2(self, idx, slot.last_activity_ns);
                 if (!slot.active or slot.conn_id != conn_id) return .err;
-                if (st.body_err) return .err;
+                st = slot.findH2Stream(stream_id) orelse return .err;
+                if (!st.body_streaming or st.body_aborted or st.body_err) return .err;
             }
             const avail: usize = st.body_len - st.body_off;
             if (avail > 0) {
@@ -365,7 +366,7 @@ pub fn Ops(comptime Self: type) type {
             st.body_eof = true;
             st.body_off = 0;
             st.body_len = 0;
-            if (st.response_submitted and !st.rst_submitted and st.resp_off == st.resp_len and st.body_stream == .none) {
+            if (st.resp_end_stream_sent and !st.rst_submitted) {
                 if (slot.h2_sess) |hs| {
                     st.rst_submitted = true;
                     _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_NO_ERROR);
@@ -522,6 +523,9 @@ pub fn Ops(comptime Self: type) type {
                     }
                     return 0;
                 }
+                if (std.ascii.eqlIgnoreCase(k, "expect") and std.ascii.eqlIgnoreCase(std.mem.trim(u8, v, " \t"), "100-continue")) {
+                    st.expect_continue = true;
+                }
                 const need = k.len + 2 + v.len + 2;
                 if (st.extra_hdrs_len + need <= st.extra_hdrs.len) {
                     var pos: usize = st.extra_hdrs_len;
@@ -556,7 +560,7 @@ pub fn Ops(comptime Self: type) type {
             const slot = &self.slots[cb_ctx.slot_idx];
             const st = slot.findH2Stream(stream_id) orelse return 0;
             if (st.body_aborted or st.response_submitted or st.rst_submitted) {
-                if (st.body_aborted and st.response_submitted and !st.rst_submitted and st.resp_off == st.resp_len and st.body_stream == .none) {
+                if (st.body_aborted and st.resp_end_stream_sent and !st.rst_submitted) {
                     if (slot.h2_sess) |hs| {
                         st.rst_submitted = true;
                         _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_NO_ERROR);
@@ -655,6 +659,9 @@ pub fn Ops(comptime Self: type) type {
                         if (slot.findH2Stream(frame.*.hd.stream_id)) |st_hdr| {
                             st_hdr.headers_done = true;
                             slot.request_started_ns = null;
+                            if (self.stream_request_bodies and st_hdr.expect_continue and (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0) {
+                                st_hdr.body_streaming = true;
+                            }
                             if (st_hdr.body_streaming and (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0 and !st_hdr.request_ready and !st_hdr.request_dispatched) {
                                 if (st_hdr.target_too_long) {
                                     const err_resp = http_server.Response{ .status = 414, .body = .{ .slice = "uri too long" } };
@@ -710,6 +717,10 @@ pub fn Ops(comptime Self: type) type {
                 const st = slot.findH2Stream(frame.*.hd.stream_id) orelse return 0;
                 if (st.body_aborted or st.response_submitted or st.rst_submitted) return 0;
                 if (st.body_streaming) {
+                    // Note: nghttp2 itself enforces content-length on END_STREAM and may reset
+                    // a short stream with PROTOCOL_ERROR before this callback fires, which clears
+                    // the stream slot so origin_queue abandons and closes the upstream socket
+                    // without retry. This guard handles any remaining mismatch.
                     if (st.content_length_hdr) |cl| {
                         if (st.body_received != cl) {
                             st.body_err = true;
@@ -758,6 +769,29 @@ pub fn Ops(comptime Self: type) type {
                 } else {
                     const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
                     submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                }
+            }
+            return 0;
+        }
+
+        pub fn h2OnFrameSend(
+            session: ?*c.nghttp2_session,
+            frame: [*c]const c.nghttp2_frame,
+            user_data: ?*anyopaque,
+        ) callconv(.c) c_int {
+            const ftype = frame.*.hd.type;
+            if ((ftype == c.NGHTTP2_HEADERS or ftype == c.NGHTTP2_DATA) and (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) != 0) {
+                const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
+                const self = cb_ctx.pump orelse return 0;
+                const slot = &self.slots[cb_ctx.slot_idx];
+                if (slot.findH2Stream(frame.*.hd.stream_id)) |st| {
+                    st.resp_end_stream_sent = true;
+                    if (st.body_aborted and !st.rst_submitted) {
+                        if (session) |hs| {
+                            st.rst_submitted = true;
+                            _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, st.stream_id, c.NGHTTP2_NO_ERROR);
+                        }
+                    }
                 }
             }
             return 0;
