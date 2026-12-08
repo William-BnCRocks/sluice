@@ -100,6 +100,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             backpressure_paused: bool = false,
             req_chunked: bool = false,
             req_body_streaming: bool = false,
+            req_head_consumed: bool = false,
             req_body_chunked: bool = false,
             req_body_eof: bool = false,
             req_body_err: bool = false,
@@ -190,6 +191,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
             pub fn clearReqBodyStream(self: *ConnSlot) void {
                 self.req_body_streaming = false;
+                self.req_head_consumed = false;
                 self.req_body_chunked = false;
                 self.req_body_eof = false;
                 self.req_body_err = false;
@@ -212,7 +214,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (!stream_request_bodies) return 8192;
                 var limit: usize = 8192;
                 for (&self.h2_streams) |*st| {
-                    if (!st.active or st.rst_submitted or st.response_submitted) continue;
+                    if (!st.active or st.rst_submitted or st.response_submitted or st.body_aborted) continue;
                     const needs_body_space = (st.body_streaming and !st.body_eof and !st.body_err) or
                         (!st.body_streaming and !st.request_ready and !st.request_dispatched);
                     if (!needs_body_space) continue;
@@ -606,8 +608,19 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (ev.raw_len > st.raw_req_buf.len) return null;
                 return st.raw_req_buf[0..ev.raw_len];
             }
+            if (slot.req_head_consumed) return null;
             if (ev.raw_len > slot.req_buf.len) return null;
             return slot.req_buf[0..ev.raw_len];
+        }
+
+        pub fn isRequestLive(self: *const Self, ev: HttpRequestEvent) bool {
+            if (ev.slot_idx >= max_conns) return false;
+            const slot = &self.slots[ev.slot_idx];
+            if (!slot.active or slot.conn_id != ev.conn_id) return false;
+            if (ev.stream_id > 0) {
+                return slot.findH2StreamConst(ev.stream_id) != null;
+            }
+            return true;
         }
 
         pub fn tryPushEvent(self: *Self, ev: StreamPumpEvent) bool {
@@ -1076,6 +1089,14 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
         }
 
+        pub fn sendInterimContinue(self: *Self, conn_id: ConnId, stream_id: i32) void {
+            if (stream_id > 0) {
+                h2_ops.sendH2Continue(self, conn_id, stream_id);
+            } else {
+                io_ops.sendHttp1Continue(self, conn_id);
+            }
+        }
+
         pub fn respondRaw(self: *Self, conn_id: ConnId, wire_bytes: []const u8) !void {
             return io_ops.respondRaw(self, conn_id, wire_bytes);
         }
@@ -1318,7 +1339,10 @@ test "StreamPump streams HTTP/1 fixed-length and chunked request bodies above re
     var dst_chunk: [3000]u8 = undefined;
     var expected_hasher = std.hash.Wyhash.init(0);
     var actual_hasher = std.hash.Wyhash.init(0);
+    var fixed_iters: u32 = 0;
     while (received < total_len) {
+        fixed_iters += 1;
+        if (fixed_iters > 4096) return error.TestTimedOut;
         if (sent < total_len) {
             const n = @min(src_chunk.len, total_len - sent);
             for (0..n) |i| src_chunk[i] = @truncate((sent + i) *% 31 +% 7);
@@ -1358,7 +1382,10 @@ test "StreamPump streams HTTP/1 fixed-length and chunked request bodies above re
     var e_off: usize = 0;
     var e_len: usize = 0;
     var sent_term = false;
+    var chunk_iters: u32 = 0;
     while (true) {
+        chunk_iters += 1;
+        if (chunk_iters > 4096) return error.TestTimedOut;
         if (e_off == e_len) {
             if (c_sent < total_len) {
                 const payload_n = @min(@as(usize, 4096), total_len - c_sent);
