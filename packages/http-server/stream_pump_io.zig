@@ -419,7 +419,9 @@ pub fn Ops(comptime Self: type) type {
                 slot.req_len = rem;
             }
 
-            if (!slot.req_body_eof and !slot.peer_read_eof and slot.req_len < slot.req_buf.len) {
+            // Always drain any plaintext still buffered inside the filter (e.g. TLS records
+            // decrypted before socket FIN set peer_read_eof).
+            if (!slot.req_body_eof and slot.req_len < slot.req_buf.len) {
                 var reads: u32 = 0;
                 while (reads < 8 and slot.req_len < slot.req_buf.len) : (reads += 1) {
                     switch (slot.filter.readPlain(slot.req_buf[slot.req_len..])) {
@@ -455,6 +457,19 @@ pub fn Ops(comptime Self: type) type {
                         slot.req_body_off = 0;
                         slot.req_len = rem;
                     }
+                    if (!slot.req_body_decoder.isDone() and slot.req_len < slot.req_buf.len) {
+                        var refill: u32 = 0;
+                        while (refill < 4 and slot.req_len < slot.req_buf.len) : (refill += 1) {
+                            switch (slot.filter.readPlain(slot.req_buf[slot.req_len..])) {
+                                .bytes => |rn| slot.req_len += @intCast(rn),
+                                .want_io => break,
+                                .eof, .err => {
+                                    slot.peer_read_eof = true;
+                                    break;
+                                },
+                            }
+                        }
+                    }
                     if (step.written > 0) {
                         if (slot.req_body_decoder.isDone()) {
                             slot.req_body_eof = true;
@@ -485,11 +500,24 @@ pub fn Ops(comptime Self: type) type {
                 slot.req_body_off += @intCast(n);
                 slot.req_body_remaining -= n;
                 if (slot.req_body_off == slot.req_len) {
+                    slot.req_head_consumed = true;
                     slot.req_body_off = 0;
                     slot.req_len = 0;
                 }
                 if (slot.req_body_remaining == 0) {
                     slot.req_body_eof = true;
+                } else if (slot.req_len < slot.req_buf.len) {
+                    var refill: u32 = 0;
+                    while (refill < 4 and slot.req_len < slot.req_buf.len) : (refill += 1) {
+                        switch (slot.filter.readPlain(slot.req_buf[slot.req_len..])) {
+                            .bytes => |rn| slot.req_len += @intCast(rn),
+                            .want_io => break,
+                            .eof, .err => {
+                                slot.peer_read_eof = true;
+                                break;
+                            },
+                        }
+                    }
                 }
                 return .{ .bytes = n };
             }
@@ -783,12 +811,48 @@ pub fn Ops(comptime Self: type) type {
                             },
                         };
 
+                        const expect_continue = if (parsed.getHeader("Expect")) |exp_val|
+                            std.ascii.eqlIgnoreCase(std.mem.trim(u8, exp_val, " \t"), "100-continue")
+                        else
+                            false;
                         if (parsed.chunked) {
-                            slot.req_chunked = true;
-                            slot.expected_req_len = parsed.body_offset;
+                            if (self.stream_request_bodies and expect_continue) {
+                                slot.req_chunked = false;
+                                slot.req_body_streaming = true;
+                                slot.req_body_chunked = true;
+                                slot.req_body_eof = false;
+                                slot.req_body_err = false;
+                                slot.req_body_off = @intCast(parsed.body_offset);
+                                slot.req_body_remaining = 0;
+                                slot.req_body_content_length = null;
+                                slot.req_body_decoder = .{};
+                                slot.expected_req_len = @intCast(parsed.body_offset);
+                                slot.retained_for_drain = false;
+                                slot.request_started_ns = null;
+                                slot.ready_raw_len = @intCast(parsed.body_offset);
+                                slot.ready_now_ns = now_ns;
+                                if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
+                                    .conn_id = slot.conn_id,
+                                    .slot_idx = @intCast(idx),
+                                    .raw_len = @intCast(parsed.body_offset),
+                                    .now_ns = now_ns,
+                                    .peer_addr = slot.peer_addr,
+                                    .body_streaming = true,
+                                    .content_length = null,
+                                } })) {
+                                    slot.request_ready = false;
+                                    slot.request_dispatched = true;
+                                } else {
+                                    slot.request_ready = true;
+                                }
+                            } else {
+                                slot.req_chunked = true;
+                                slot.expected_req_len = parsed.body_offset;
+                            }
                         } else {
                             const cl = parsed.content_length orelse 0;
-                            if (cl > self.cfg.max_body_bytes or @as(u64, parsed.body_offset) + cl > slot.req_buf.len) {
+                            const must_stream = cl > self.cfg.max_body_bytes or @as(u64, parsed.body_offset) + cl > slot.req_buf.len;
+                            if (must_stream or (self.stream_request_bodies and expect_continue and cl > 0)) {
                                 if (!self.stream_request_bodies) {
                                     sendImmediateError(
                                         self,
@@ -1017,7 +1081,8 @@ pub fn Ops(comptime Self: type) type {
                 const h1_streaming_need_read = slot.mode == .http1 and slot.req_body_streaming and !slot.req_body_eof and !slot.req_body_err and slot.req_len < slot.req_buf.len;
                 const h1_busy = slot.mode == .http1 and slot.hasPendingH1Request() and !h1_streaming_need_read;
                 const h2_busy = if (comptime use_h2) (slot.mode == .http2 and (slot.hasReadyH2Stream() or slot.h2MaxReadableBytes(self.stream_request_bodies) == 0)) else false;
-                const want_read = want_read_all and !slot.peer_read_eof and (!slot.close_after_flush or slot.retained_for_drain) and !h1_busy and !h2_busy;
+                const filter_has_rx_room = if (@hasDecl(@TypeOf(slot.filter), "availableFeedBytes")) slot.filter.availableFeedBytes() > 0 else true;
+                const want_read = want_read_all and filter_has_rx_room and !slot.peer_read_eof and (!slot.close_after_flush or slot.retained_for_drain) and !h1_busy and !h2_busy;
                 const want_write = slot.wantsSocketWrite();
                 if (!want_read and !want_write) continue;
                 _ = p.add(slot.fd, idx, want_read, want_write);
@@ -1070,7 +1135,12 @@ pub fn Ops(comptime Self: type) type {
                         }
 
                         if (ev.readable and self.ev_count < max_events) {
-                            switch (core_io.poller.recvNonBlocking(slot.fd, &rx_buf)) {
+                            const max_rx = if (@hasDecl(@TypeOf(slot.filter), "availableFeedBytes"))
+                                @min(rx_buf.len, slot.filter.availableFeedBytes())
+                            else
+                                rx_buf.len;
+                            if (max_rx == 0) continue;
+                            switch (core_io.poller.recvNonBlocking(slot.fd, rx_buf[0..max_rx])) {
                                 .bytes => |n| {
                                     made_progress = true;
                                     _ = self.feedRaw(slot.conn_id, rx_buf[0..n], now_ns) catch {};
