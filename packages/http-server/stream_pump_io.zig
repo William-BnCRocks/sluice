@@ -400,6 +400,38 @@ pub fn Ops(comptime Self: type) type {
             drainFilterIntoTx(self, slot);
         }
 
+        pub fn continueAndBufferRequestHttp1(self: *Self, conn_id: ConnId) !void {
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done or slot.mode != .http1 or !slot.req_body_streaming or slot.req_head_consumed) {
+                return error.InvalidStreamState;
+            }
+            const body_off = slot.req_body_off;
+            const is_chunked = slot.req_body_chunked;
+            const maybe_cl = slot.req_body_content_length;
+            if (!is_chunked) {
+                const cl = maybe_cl orelse 0;
+                if (cl > self.cfg.max_body_bytes or @as(u64, body_off) + cl > slot.req_buf.len) {
+                    return error.PayloadTooLarge;
+                }
+                slot.clearReqBodyStream();
+                slot.req_local_buffered_only = true;
+                slot.expected_req_len = @intCast(@as(u64, body_off) + cl);
+            } else {
+                slot.clearReqBodyStream();
+                slot.req_local_buffered_only = true;
+                slot.req_chunked = true;
+                slot.expected_req_len = body_off;
+            }
+            slot.request_ready = false;
+            slot.request_dispatched = false;
+            slot.ready_raw_len = 0;
+            slot.request_started_ns = slot.last_activity_ns;
+            slot.filter.writePlain("HTTP/1.1 100 Continue\r\n\r\n");
+            drainFilterIntoTx(self, slot);
+            stepSlot(self, idx, slot.last_activity_ns);
+        }
+
         pub fn readRequestBodyHttp1(self: *Self, conn_id: ConnId, dst: []u8) RequestBodyRead {
             const idx = self.findSlotIndex(conn_id) orelse return .err;
             const slot = &self.slots[idx];
@@ -909,7 +941,7 @@ pub fn Ops(comptime Self: type) type {
                             return;
                         };
                         if (res.written > self.cfg.max_body_bytes or (!dec.isDone() and slot.req_len >= slot.req_buf.len)) {
-                            if (!self.stream_request_bodies) {
+                            if (!self.stream_request_bodies or slot.req_local_buffered_only) {
                                 sendImmediateError(
                                     self,
                                     slot,
