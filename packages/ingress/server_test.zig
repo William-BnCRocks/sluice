@@ -20,7 +20,7 @@ const dispatch = @import("dispatch.zig");
 const endpoints = @import("endpoints.zig");
 const proxy_relay = @import("proxy_relay.zig");
 const acme_tls = @import("acme_tls.zig");
-const main_mod = @import("main.zig");
+const main_mod = @import("root.zig");
 
 test "upload summary is valid JSON holding raw browser backslash values" {
     const head = "POST /upload HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\n\r\n";
