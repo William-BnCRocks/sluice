@@ -20,6 +20,7 @@ pub const admin_listener = @import("admin_listener.zig");
 pub const admin_policy = @import("admin_policy.zig");
 pub const dispatch = @import("dispatch.zig");
 pub const endpoints = @import("endpoints.zig");
+pub const http_companion = @import("http_companion.zig");
 pub const acme_tls = @import("acme_tls.zig");
 pub const proxy_relay = @import("proxy_relay.zig");
 pub const origin_queue = @import("origin_queue.zig");
@@ -75,6 +76,20 @@ pub const Config = struct {
     /// Optional atomic cell populated with the bound TCP port of `admin_listen`
     /// once listening (useful when `admin_listen` specifies port `0`).
     admin_bound_port: ?*std.atomic.Value(u16) = null,
+    /// Optional plain-HTTP companion listen address (e.g. `0.0.0.0:80` or
+    /// `127.0.0.1:8080`) that serves ACME HTTP-01 challenges
+    /// (`/.well-known/acme-challenge/<token>`) and redirects all other paths
+    /// to HTTPS (`308 Permanent Redirect`).
+    http_listen: ?[]const u8 = null,
+    /// Optional HTTPS target port emitted in companion `Location` redirects.
+    /// Defaults to the bound HTTPS listener port (omitted when 443).
+    http_redirect_port: ?u16 = null,
+    /// Optional atomic cell populated with the bound TCP port of `http_listen`
+    /// once listening (useful when `http_listen` specifies port `0`).
+    http_bound_port: ?*std.atomic.Value(u16) = null,
+    /// Optional caller-owned RFC 8555 HTTP-01 responder consulted by the
+    /// companion plain-HTTP listener on `/.well-known/acme-challenge/<token>`.
+    http01_responder: ?*const acme.rfc8555.Http01Responder = null,
     otlp_endpoint: ?[]const u8 = null,
     otlp_timeout_ms: u32 = 2_000,
     unknown_sni: http_server.tls_filter.UnknownSniPolicy = .default_certificate,
@@ -483,6 +498,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     }
     defer if (isolated_admin) |*al| al.deinit(io);
 
+    var companion_http: ?http_companion.HttpCompanionListener = null;
+    if (config.http_listen) |hspec| {
+        const redirect_port = config.http_redirect_port orelse listener.bound_addr.port;
+        companion_http = try http_companion.HttpCompanionListener.bind(io, hspec, redirect_port);
+        if (config.http_bound_port) |hbp| {
+            hbp.store(companion_http.?.bound_port, .release);
+        }
+    }
+    defer if (companion_http) |*ch| ch.deinit(io);
+
     if (config.bound_port) |bp| {
         bp.store(listener.bound_addr.port, .release);
     }
@@ -569,12 +594,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
                 listener.close(io);
                 listener_closed = true;
             }
+            if (companion_http) |*ch| ch.stopAccepting(io);
             const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (drain_deadline_ns == null) {
                 const admitted = if (state.queued_origins) |scheduler| scheduler.latestDeadline(now_ns) else now_ns;
                 drain_deadline_ns = admitted + 500 * std.time.ns_per_ms;
             }
-            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) {
+            const admin_idle = isolated_admin == null or !isolated_admin.?.hasActivePeers();
+            const http_idle = companion_http == null or !companion_http.?.hasActivePeers();
+            if ((pump.activeCount() == 0 and admin_idle and http_idle) or now_ns >= drain_deadline_ns.?) {
                 if (listener_invalid_draining and !is_draining and !hit_max) {
                     return error.AcceptFailed;
                 }
@@ -642,9 +670,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         if (isolated_admin) |*al| {
             al.tick(io, pump, &app, admin_token);
         }
+        if (companion_http) |*ch| {
+            ch.tick(io, config.http01_responder);
+        }
 
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-        const poll_ms: i32 = if ((state.queued_origins != null and state.queued_origins.?.busy()) or (isolated_admin != null and isolated_admin.?.hasActivePeers())) 2 else 20;
+        const poll_ms: i32 = if ((state.queued_origins != null and state.queued_origins.?.busy()) or (isolated_admin != null and isolated_admin.?.hasActivePeers()) or (companion_http != null and companion_http.?.hasActivePeers())) 2 else 20;
         pump.stepPoll(io, &listener, poll_ms, now_ns);
         state.global_inflight_conns.store(pump.activeCount(), .release);
 
@@ -863,7 +894,99 @@ test "embeddable ingress.run isolates admin listener and drains via POST /admin/
     }
 }
 
+test "ingress.run serves ACME HTTP-01 and HTTPS redirects on companion http_listen" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+    var bound_port = std.atomic.Value(u16).init(0);
+    var http_port = std.atomic.Value(u16).init(0);
+    var err_seen = std.atomic.Value(bool).init(false);
+    var stop = std.atomic.Value(bool).init(false);
+
+    var responder = acme.rfc8555.Http01Responder{};
+    const far_future: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds) + 60 * std.time.ns_per_s);
+    try responder.install("edge.example.com", "live-tok-01", "live-tok-01.key-auth", 42, far_future);
+
+    const Runner = struct {
+        io: std.Io,
+        bound_port: *std.atomic.Value(u16),
+        http_port: *std.atomic.Value(u16),
+        err_seen: *std.atomic.Value(bool),
+        stop: *const std.atomic.Value(bool),
+        responder: *const acme.rfc8555.Http01Responder,
+
+        fn main(self: @This()) void {
+            run(std.testing.allocator, self.io, .{
+                .port = 0,
+                .http_listen = "127.0.0.1:0",
+                .http_redirect_port = 443,
+                .http_bound_port = self.http_port,
+                .http01_responder = self.responder,
+                .install_signal_handlers = false,
+                .use_inherited_listen_fd = false,
+                .bound_port = self.bound_port,
+                .stop_requested = self.stop,
+            }) catch {
+                self.err_seen.store(true, .release);
+            };
+        }
+    };
+
+    const thread = try std.Thread.spawn(.{}, Runner.main, .{Runner{
+        .io = io,
+        .bound_port = &bound_port,
+        .http_port = &http_port,
+        .err_seen = &err_seen,
+        .stop = &stop,
+        .responder = &responder,
+    }});
+    defer thread.join();
+    defer {
+        stop.store(true, .release);
+        beginDrain();
+    }
+
+    var spins: u32 = 0;
+    while ((bound_port.load(.acquire) == 0 or http_port.load(.acquire) == 0) and !err_seen.load(.acquire) and spins < 400) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(!err_seen.load(.acquire));
+    try std.testing.expect(bound_port.load(.acquire) != 0);
+    try std.testing.expect(http_port.load(.acquire) != 0);
+
+    const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = http_port.load(.acquire) } };
+    {
+        var conn = try core_io.os_driver.TcpStream.connectIp(io, addr);
+        defer conn.close(io);
+        try conn.writeAll(io, "GET /.well-known/acme-challenge/live-tok-01 HTTP/1.1\r\nHost: edge.example.com\r\n\r\n");
+        var buf: [2048]u8 = undefined;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = conn.read(io, buf[n..]) catch break;
+            if (got == 0) break;
+            n += got;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.endsWith(u8, buf[0..n], "\r\n\r\nlive-tok-01.key-auth"));
+    }
+
+    {
+        var conn = try core_io.os_driver.TcpStream.connectIp(io, addr);
+        defer conn.close(io);
+        try conn.writeAll(io, "GET /app?x=1 HTTP/1.1\r\nHost: edge.example.com:80\r\n\r\n");
+        var buf: [2048]u8 = undefined;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = conn.read(io, buf[n..]) catch break;
+            if (got == 0) break;
+            n += got;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 308 Permanent Redirect\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "Location: https://edge.example.com/app?x=1\r\n") != null);
+    }
+}
+
 test {
     _ = @import("admin_listener.zig");
+    _ = @import("http_companion.zig");
     _ = @import("server_test.zig");
 }
