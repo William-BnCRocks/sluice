@@ -143,6 +143,17 @@ pub fn dispatchPumpRequest(
     }
 
     if (operation != .upstream and ev.body_streaming) {
+        const expect_continue = if (parsed_head.getHeader("Expect")) |exp_val|
+            std.ascii.eqlIgnoreCase(std.mem.trim(u8, exp_val, " \t"), "100-continue")
+        else
+            false;
+        if (expect_continue) {
+            if (pump.continueAndBufferRequest(ev.conn_id, ev.stream_id)) {
+                _ = state.global_requests_total.fetchSub(1, .acq_rel);
+                queued = true;
+                return;
+            } else |_| {}
+        }
         pump.abortRequestBody(ev.conn_id, ev.stream_id);
         var resp = http_server.Response{ .status = 413, .body = .{ .slice = "payload too large" } };
         endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
