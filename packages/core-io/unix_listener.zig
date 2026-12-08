@@ -1,0 +1,109 @@
+//! Portable POSIX `AF_UNIX` `SOCK_STREAM` non-blocking listener and client
+//! connector sealed inside `core-io` (zero dynamic allocation, `chmod 0600`).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const poller = @import("poller.zig");
+
+pub const max_path_bytes: usize = 104;
+
+pub const UnixListener = struct {
+    fd: poller.SocketHandle = poller.invalid_socket,
+    path_buf: [108]u8 = @splat(0),
+    path_len: usize = 0,
+
+    /// Binds a non-blocking `AF_UNIX` `SOCK_STREAM` listener at `path`, sets
+    /// `FD_CLOEXEC`, restricts socket permissions to `0600` before `listen`,
+    /// and unlinks any pre-existing socket at `path` (never unlinking regular
+    /// files or symlinks). Returns `error.UnixSocketUnsupported` on Windows.
+    pub fn bind(io: std.Io, path: []const u8, backlog: u31) !UnixListener {
+        if (comptime builtin.os.tag == .windows) return error.UnixSocketUnsupported;
+        if (path.len == 0) return error.InvalidUnixSocketPath;
+        const max_sun = @sizeOf(@FieldType(std.posix.sockaddr.un, "path")) - 1;
+        if (path.len > max_sun or path.len > max_path_bytes) return error.UnixSocketPathTooLong;
+        if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidUnixSocketPath;
+
+        var self = UnixListener{ .path_len = path.len };
+        @memcpy(self.path_buf[0..path.len], path);
+        self.path_buf[path.len] = 0;
+        const path_z: [*:0]const u8 = @ptrCast(&self.path_buf);
+
+        // Only unlink a pre-existing path if stat confirms it is already a socket.
+        if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .unix_domain_socket) {
+                _ = std.posix.system.unlink(path_z);
+            } else {
+                return error.AddressInUse;
+            }
+        } else |_| {}
+
+        const sock_rc = std.posix.system.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
+        if (std.posix.errno(sock_rc) != .SUCCESS) return error.SocketCreateFailed;
+        const fd: poller.SocketHandle = @intCast(sock_rc);
+        errdefer poller.closeSocket(fd);
+
+        if (!poller.setNonBlocking(fd)) return error.SocketConfigFailed;
+        _ = std.posix.system.fcntl(fd, std.posix.F.SETFD, @as(usize, std.posix.FD_CLOEXEC));
+
+        var sun: std.posix.sockaddr.un = std.mem.zeroes(std.posix.sockaddr.un);
+        sun.family = std.posix.AF.UNIX;
+        @memcpy(sun.path[0..path.len], path);
+
+        const addr_len: std.posix.socklen_t = @intCast(@offsetOf(std.posix.sockaddr.un, "path") + path.len + 1);
+        const bind_rc = std.posix.system.bind(fd, @ptrCast(&sun), addr_len);
+        if (std.posix.errno(bind_rc) != .SUCCESS) return error.BindFailed;
+        errdefer _ = std.posix.system.unlink(path_z);
+
+        // Restrict socket file to owner read/write before listening.
+        if (std.posix.errno(std.posix.system.chmod(path_z, 0o600)) != .SUCCESS) {
+            return error.ChmodFailed;
+        }
+        if (std.posix.errno(std.posix.system.listen(fd, backlog)) != .SUCCESS) {
+            return error.ListenFailed;
+        }
+
+        self.fd = fd;
+        return self;
+    }
+
+    pub fn handle(self: *const UnixListener) poller.SocketHandle {
+        return self.fd;
+    }
+
+    pub fn close(self: *UnixListener) void {
+        if (poller.isValid(self.fd)) {
+            poller.closeSocket(self.fd);
+            self.fd = poller.invalid_socket;
+        }
+        if (comptime builtin.os.tag != .windows) {
+            if (self.path_len > 0) {
+                const path_z: [*:0]const u8 = @ptrCast(&self.path_buf);
+                _ = std.posix.system.unlink(path_z);
+                self.path_len = 0;
+            }
+        }
+    }
+};
+
+/// Connects a blocking `AF_UNIX` `SOCK_STREAM` client socket to `path`.
+pub fn connectBlocking(path: []const u8) !poller.SocketHandle {
+    if (comptime builtin.os.tag == .windows) return error.UnixSocketUnsupported;
+    if (path.len == 0) return error.InvalidUnixSocketPath;
+    const max_sun = @sizeOf(@FieldType(std.posix.sockaddr.un, "path")) - 1;
+    if (path.len > max_sun or path.len > max_path_bytes) return error.UnixSocketPathTooLong;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidUnixSocketPath;
+
+    const sock_rc = std.posix.system.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
+    if (std.posix.errno(sock_rc) != .SUCCESS) return error.SocketCreateFailed;
+    const fd: poller.SocketHandle = @intCast(sock_rc);
+    errdefer poller.closeSocket(fd);
+
+    var sun: std.posix.sockaddr.un = std.mem.zeroes(std.posix.sockaddr.un);
+    sun.family = std.posix.AF.UNIX;
+    @memcpy(sun.path[0..path.len], path);
+    const addr_len: std.posix.socklen_t = @intCast(@offsetOf(std.posix.sockaddr.un, "path") + path.len + 1);
+    if (std.posix.errno(std.posix.system.connect(fd, @ptrCast(&sun), addr_len)) != .SUCCESS) {
+        return error.ConnectFailed;
+    }
+    return fd;
+}

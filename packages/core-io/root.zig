@@ -8,6 +8,7 @@ pub const proxy_v2 = @import("proxy_v2.zig");
 pub const listen_fds = @import("listen_fds.zig");
 pub const udp_offload = @import("udp_offload.zig");
 pub const os_driver = @import("os_driver.zig");
+pub const unix_listener = @import("unix_listener.zig");
 pub const poller = @import("poller.zig");
 pub const nb_connect = @import("nb_connect.zig");
 pub const Poller = poller.Poller;
