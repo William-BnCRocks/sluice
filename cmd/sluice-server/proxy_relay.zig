@@ -382,7 +382,7 @@ pub const QueuedProxyHandoff = struct {
     pump: *state.ServerPump,
 
     pub fn live(self: QueuedProxyHandoff, ev: http_server.stream_pump.HttpRequestEvent) bool {
-        if (self.pump.requestBytes(ev) == null) return false;
+        if (!self.pump.isRequestLive(ev)) return false;
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
         self.pump.touchConn(ev.conn_id, now_ns);
         return true;
@@ -392,6 +392,16 @@ pub const QueuedProxyHandoff = struct {
         const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
         self.pump.touchConn(job.ev.conn_id, touch_ns);
         return self.pump.readRequestBody(job.ev.conn_id, job.ev.stream_id, dst);
+    }
+
+    pub fn abortRequestBody(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
+        self.pump.abortRequestBody(job.ev.conn_id, job.ev.stream_id);
+    }
+
+    pub fn sendContinue(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
+        const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
+        self.pump.touchConn(job.ev.conn_id, touch_ns);
+        self.pump.sendInterimContinue(job.ev.conn_id, job.ev.stream_id);
     }
 
     pub fn beginStream(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, head: state.origin_queue.ResponseHead) !void {

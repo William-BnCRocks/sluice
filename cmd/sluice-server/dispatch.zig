@@ -121,6 +121,7 @@ pub fn dispatchPumpRequest(
     }
 
     if (auth_decision != .allow) {
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         const status: u16 = if (auth_decision == .challenge) 401 else 403;
         var resp = http_server.Response{ .status = status };
         if (auth_decision == .challenge) _ = resp.addHeader("WWW-Authenticate", "Bearer");
@@ -130,6 +131,7 @@ pub fn dispatchPumpRequest(
     }
 
     if (!state.checkRateLimit(io)) {
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         var resp = http_server.Response{ .status = 429, .retry_after_sec = 1, .body = .{ .slice = "rate limited" } };
         endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
         observation.respond(pump, ev, &resp) catch {};
@@ -244,12 +246,14 @@ pub fn dispatchPumpRequest(
             const vary_proxy_origin = cors_origin != null;
             if (state.queued_origins) |scheduler| {
                 if (state.global_draining.load(.acquire)) {
+                    if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
                     proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
                     return;
                 }
                 const gen_tag: [34]u8 = if (state.managed_routes) |*ctrl| ctrl.tag else @splat(0);
                 // A successful CORS match is either the configured origin or the configured wildcard.
                 scheduler.submit(proxy_route, gen_tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null, vary_proxy_origin, observation.admission) catch |err| {
+                    if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
                     const status: u16 = if (err == error.QueueFull) 503 else if (err == error.InvalidUpstream) 502 else 400;
                     const msg: []const u8 = if (status == 503) "origin queue full" else if (status == 502) "bad gateway" else "invalid proxy request";
                     proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, status, msg);
@@ -282,6 +286,7 @@ pub fn dispatchPumpRequest(
             proxy_relay.relayProxyResult(&observation, pump, ev, parsed_head.method, slot, &up_wire_buf, res, allow_origin, vary_proxy_origin);
             return;
         }
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         const nf = http_server.Response{ .status = 404, .body = .{ .slice = "no proxy route" } };
         observation.respond(pump, ev, &nf) catch {};
         return;
