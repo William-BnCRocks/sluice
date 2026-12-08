@@ -392,7 +392,7 @@ pub const QueuedProxyHandoff = struct {
         const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
         self.pump.touchConn(job.ev.conn_id, touch_ns);
         if (job.ev.stream_id == 0) {
-            var head_buf: [http_wire.header_bytes_max + 1024]u8 = undefined;
+            var head_buf: [http_wire.header_bytes_max + endpoints.cors_origin_bytes_max + 512]u8 = undefined;
             const formatted = try state.origin_queue.formatHttp1ResponseHead(
                 head.raw_head,
                 job.method,
@@ -463,7 +463,7 @@ pub const QueuedProxyHandoff = struct {
     }
 
     pub fn abortStream(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
-        var observation: state.Observation = .{ .admission = job.admission, .method = job.method, .status = job.response_status };
+        var observation: state.Observation = .{ .admission = job.admission, .method = job.method };
         defer observation.finish(self.io);
         self.pump.abortPushResponse(job.ev.conn_id, job.ev.stream_id);
     }

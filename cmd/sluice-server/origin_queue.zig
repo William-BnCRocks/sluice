@@ -305,6 +305,7 @@ const UpstreamConn = struct {
         job: *Job,
         now: i64,
         connect_budget_ns: i64,
+        io_timeout_ns: i64,
         driver: anytype,
         handoff: anytype,
     ) !bool {
@@ -350,6 +351,7 @@ const UpstreamConn = struct {
                 .bodyless = self.frame.bodyless,
             });
             self.stream_started = true;
+            job.deadline = now + io_timeout_ns;
             self.raw_off = self.frame.pos;
             if (self.frame.bodyless) return true;
         }
@@ -359,6 +361,7 @@ const UpstreamConn = struct {
         for (0..8) |_| {
             if (self.dec_off < self.dec_len) {
                 const pushed = try handoff.pushBody(job, self.decoded[self.dec_off..self.dec_len]);
+                if (pushed > 0) job.deadline = now + io_timeout_ns;
                 self.dec_off += pushed;
                 if (self.dec_off < self.dec_len) return false;
                 self.dec_off = 0;
@@ -372,6 +375,7 @@ const UpstreamConn = struct {
                     if (avail > self.frame.remaining) return error.InvalidResponse;
                     if (avail > 0) {
                         const pushed = try handoff.pushBody(job, self.response[self.raw_off..self.raw_len]);
+                        if (pushed > 0) job.deadline = now + io_timeout_ns;
                         self.raw_off += pushed;
                         self.frame.remaining -= pushed;
                         if (self.raw_off < self.raw_len) return false;
@@ -400,6 +404,7 @@ const UpstreamConn = struct {
                 .eof => {
                     if (self.raw_off < self.raw_len) {
                         const pushed = try handoff.pushBody(job, self.response[self.raw_off..self.raw_len]);
+                        if (pushed > 0) job.deadline = now + io_timeout_ns;
                         self.raw_off += pushed;
                         if (self.raw_off < self.raw_len) return false;
                         self.raw_off = 0;
@@ -425,7 +430,10 @@ const UpstreamConn = struct {
             if (self.raw_len >= self.response.len) return error.InvalidResponse;
 
             switch (driver.recv(lane, self, self.response[self.raw_len..])) {
-                .bytes => |n| self.raw_len += n,
+                .bytes => |n| {
+                    if (n > 0) job.deadline = now + io_timeout_ns;
+                    self.raw_len += n;
+                },
                 .eof => self.eof_seen = true,
                 .would_block => return false,
                 .err => return error.ReadFailed,
@@ -684,7 +692,7 @@ pub const Scheduler = struct {
                 }
                 const i = conn.active.?;
                 const job = &lane.pending[i].?;
-                const done = conn.advanceStreaming(lane, job, now, connect_budget_ns, driver, handoff) catch |err| {
+                const done = conn.advanceStreaming(lane, job, now, connect_budget_ns, self.timeout_ns, driver, handoff) catch |err| {
                     if (conn.reused and job.retry_safe and !conn.stream_started and conn.raw_len == 0 and staleConnection(err)) {
                         job.retry_safe = false;
                         conn.close();
@@ -1389,10 +1397,105 @@ test "UpstreamConn compacts consumed 1xx interim heads so combined interim+final
 
     var done = false;
     for (0..10) |_| {
-        done = try conn.advanceStreaming(lane, &job, 0, 1000, &driver, &handoff);
+        done = try conn.advanceStreaming(lane, &job, 0, 1000, 1000, &driver, &handoff);
         if (done) break;
     }
     try std.testing.expect(done);
     try std.testing.expectEqual(@as(u16, 200), handoff.status);
     try std.testing.expectEqual(@as(usize, 4), handoff.body_len);
+}
+
+test "Scheduler refreshes inactivity deadline during active streaming and aborts stalled streams" {
+    const Driver = struct {
+        chunks: []const []const u8,
+        idx: usize = 0,
+        allow_next: bool = true,
+
+        fn start(_: *@This(), _: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
+            conn.resetTransfer(index, now);
+            conn.phase = .reading;
+        }
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+            return true;
+        }
+        fn recv(self: *@This(), _: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
+            if (!self.allow_next or self.idx >= self.chunks.len) return .would_block;
+            const c = self.chunks[self.idx];
+            self.idx += 1;
+            self.allow_next = false;
+            @memcpy(dst[0..c.len], c);
+            return .{ .bytes = c.len };
+        }
+    };
+    const Handoff = struct {
+        bytes: usize = 0,
+        finished: bool = false,
+        aborted: bool = false,
+        fn live(_: *@This(), _: Event) bool {
+            return true;
+        }
+        fn beginStream(_: *@This(), _: *const Job, _: ResponseHead) !void {}
+        fn canPush(_: *@This(), _: *const Job) bool {
+            return true;
+        }
+        fn pushBody(self: *@This(), _: *const Job, data: []const u8) !usize {
+            self.bytes += data.len;
+            return data.len;
+        }
+        fn finishStream(self: *@This(), _: *const Job) void {
+            self.finished = true;
+        }
+        fn abortStream(self: *@This(), _: *const Job) void {
+            self.aborted = true;
+        }
+        fn complete(_: *@This(), _: *const Job, _: Result) void {}
+    };
+
+    const alloc = std.testing.allocator;
+    const sched = try alloc.create(Scheduler);
+    defer alloc.destroy(sched);
+    sched.* = .{
+        .timeout_ns = 100,
+        .connect_timeout_ns = 100,
+    };
+
+    var route = http.proxy.ProxyRoute{ .upstream_port = 8099 };
+    try route.upstream_host.set("127.0.0.1");
+    try route.path_prefix.set("/");
+    const gen: [34]u8 = @splat(0);
+    const raw = "GET /slow-stream HTTP/1.1\r\nHost: test\r\n\r\n";
+
+    // 1. Steady progress past initial timeout (100ns): chunks at t=10, 80, 150, 220 (> 100ns total) must finish cleanly.
+    var driver1 = Driver{ .chunks = &.{
+        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n",
+        "aaa",
+        "bbb",
+        "ccc",
+    } };
+    var h1 = Handoff{};
+    defer sched.deinit(&h1);
+    try sched.submit(&route, gen, .{ .conn_id = 1, .slot_idx = 0, .raw_len = raw.len, .now_ns = 0 }, .GET, raw, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
+    for ([_]i64{ 10, 80, 150, 220 }) |t| {
+        driver1.allow_next = true;
+        sched.tickWith(t, gen, &driver1, &h1);
+    }
+    try std.testing.expect(h1.finished);
+    try std.testing.expect(!h1.aborted);
+    try std.testing.expectEqual(@as(usize, 9), h1.bytes);
+
+    // 2. Stalled mid-body stream: head at t=300, one chunk at t=350, then no progress until t=450 -> aborts cleanly.
+    var driver2 = Driver{ .chunks = &.{
+        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n",
+        "aaa",
+    } };
+    var h2 = Handoff{};
+    try sched.submit(&route, gen, .{ .conn_id = 2, .slot_idx = 0, .raw_len = raw.len, .now_ns = 300 }, .GET, raw, null, false, .{ .started = .{ .nanoseconds = 300 }, .epoch_ns = 0 });
+    driver2.allow_next = true;
+    sched.tickWith(300, gen, &driver2, &h2);
+    driver2.allow_next = true;
+    sched.tickWith(350, gen, &driver2, &h2);
+    try std.testing.expect(!h2.aborted);
+    sched.tickWith(450, gen, &driver2, &h2);
+    try std.testing.expect(h2.aborted);
+    try std.testing.expect(!h2.finished);
 }

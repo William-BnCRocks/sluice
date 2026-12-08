@@ -168,6 +168,10 @@ pub fn Ops(comptime Self: type) type {
             bodyless: bool,
         ) !void {
             assert(stream_id > 0);
+            if (resp.body != .empty) {
+                releaseResponseBodyIfStream(resp);
+                return error.UnsupportedBodySource;
+            }
             if (comptime !use_h2) return error.H2Disabled;
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
