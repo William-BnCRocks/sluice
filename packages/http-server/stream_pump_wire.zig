@@ -123,6 +123,10 @@ pub const BodyStreamState = union(enum) {
         nextFn: *const fn (ctx: *anyopaque, buf: []u8) anyerror!?u32,
         releaseFn: ?*const fn (ctx: *anyopaque) void = null,
     },
+    push: struct {
+        chunked: bool = false,
+        eof: bool = false,
+    },
 
     pub fn clear(self: *BodyStreamState) void {
         const old = self.*;
@@ -688,8 +692,15 @@ pub fn h2DataReadCb(
             @memcpy(buf[0..n], st.resp_buf[st.resp_off .. st.resp_off + n]);
             st.resp_off += @intCast(n);
         }
-        if (st.resp_off >= st.resp_len and st.body_stream == .none) {
-            data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
+        if (st.resp_off >= st.resp_len) {
+            switch (st.body_stream) {
+                .none => data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF,
+                .push => |p| if (p.eof) {
+                    st.body_stream = .none;
+                    data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
+                },
+                else => {},
+            }
         }
         return @intCast(n);
     }
@@ -764,6 +775,14 @@ pub fn h2DataReadCb(
             st.body_stream.clear();
             data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
             return 0;
+        },
+        .push => |p| {
+            if (p.eof) {
+                st.body_stream = .none;
+                data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
+                return 0;
+            }
+            return c.NGHTTP2_ERR_DEFERRED;
         },
     }
 }

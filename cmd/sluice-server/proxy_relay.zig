@@ -388,6 +388,85 @@ pub const QueuedProxyHandoff = struct {
         return true;
     }
 
+    pub fn beginStream(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, head: state.origin_queue.ResponseHead) !void {
+        const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
+        self.pump.touchConn(job.ev.conn_id, touch_ns);
+        if (job.ev.stream_id == 0) {
+            var head_buf: [http_wire.header_bytes_max + 1024]u8 = undefined;
+            const formatted = try state.origin_queue.formatHttp1ResponseHead(
+                head.raw_head,
+                job.method,
+                job.allow_origin,
+                job.vary_origin,
+                &head_buf,
+            );
+            try self.pump.beginPushResponseHead(job.ev.conn_id, formatted.head, formatted.chunked, formatted.bodyless);
+            return;
+        }
+
+        const sep = std.mem.indexOf(u8, head.raw_head, "\r\n\r\n") orelse return error.InvalidResponse;
+        const up_head = head.raw_head[0..sep];
+        var resp = http_server.Response{
+            .status = head.status,
+            .content_type = if (http_server.proxy.isNamedInAnyConnectionHeader(up_head, "Content-Type")) null else endpoints.findHeaderValue(up_head, "Content-Type"),
+        };
+
+        var has_acao = false;
+        var has_vary_origin = false;
+        const first_crlf_opt = std.mem.indexOf(u8, up_head, "\r\n");
+        const hdr_section = if (first_crlf_opt) |idx| up_head[idx + 2 ..] else "";
+        if (hdr_section.len > 0) {
+            var hdr_it = std.mem.splitSequence(u8, hdr_section, "\r\n");
+            while (hdr_it.next()) |line| {
+                if (line.len == 0) continue;
+                const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidResponse;
+                const hname = std.mem.trim(u8, line[0..colon], " \t");
+                const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                if (std.ascii.eqlIgnoreCase(hname, "Transfer-Encoding")) continue;
+                if (std.ascii.eqlIgnoreCase(hname, "Content-Length") and head.chunked) continue;
+                if (state.isHopByHopHeader(hname) or http_server.proxy.isNamedInAnyConnectionHeader(up_head, hname)) continue;
+                if (!resp.addHeader(hname, hval)) return error.InvalidResponse;
+                if (std.ascii.eqlIgnoreCase(hname, "Access-Control-Allow-Origin")) {
+                    has_acao = true;
+                } else if (std.ascii.eqlIgnoreCase(hname, "Vary") and state.origin_queue.varyIncludesOriginOrStar(hval)) {
+                    has_vary_origin = true;
+                }
+            }
+        }
+        if (job.allow_origin) |ao| {
+            if (!has_acao) _ = resp.addHeader("Access-Control-Allow-Origin", ao);
+        }
+        if (job.vary_origin and !has_vary_origin) {
+            _ = resp.addHeader("Vary", "Origin");
+        }
+        try self.pump.beginPushH2Response(job.ev.conn_id, job.ev.stream_id, &resp, head.bodyless);
+    }
+
+    pub fn canPush(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) bool {
+        return self.pump.canPushResponse(job.ev.conn_id, job.ev.stream_id);
+    }
+
+    pub fn pushBody(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, data: []const u8) !usize {
+        const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
+        self.pump.touchConn(job.ev.conn_id, touch_ns);
+        return self.pump.pushResponseBytes(job.ev.conn_id, job.ev.stream_id, data);
+    }
+
+    pub fn finishStream(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
+        var observation: state.Observation = .{ .admission = job.admission, .method = job.method, .status = job.response_status };
+        defer observation.finish(self.io);
+        const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
+        self.pump.touchConn(job.ev.conn_id, touch_ns);
+        self.pump.finishPushResponse(job.ev.conn_id, job.ev.stream_id) catch {};
+        _ = state.global_proxy_forwarded.fetchAdd(1, .monotonic);
+    }
+
+    pub fn abortStream(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
+        var observation: state.Observation = .{ .admission = job.admission, .method = job.method, .status = job.response_status };
+        defer observation.finish(self.io);
+        self.pump.abortPushResponse(job.ev.conn_id, job.ev.stream_id);
+    }
+
     pub fn complete(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, result: state.origin_queue.Result) void {
         var observation: state.Observation = .{ .admission = job.admission, .method = job.method };
         defer observation.finish(self.io);
@@ -397,28 +476,6 @@ pub const QueuedProxyHandoff = struct {
             .failed => |status| {
                 self.pump.touchConn(job.ev.conn_id, touch_ns);
                 proxyFailure(&observation, self.pump, job.ev, job.method, status, if (status == 504) "gateway timeout" else "bad gateway");
-            },
-            .response => |response| {
-                self.pump.touchConn(job.ev.conn_id, touch_ns);
-                const slot = state.acquireStaticBufSlot() orelse {
-                    proxyFailure(&observation, self.pump, job.ev, job.method, 503, "proxy buffers busy");
-                    return;
-                };
-                if (job.ev.stream_id == 0) {
-                    const downstream = state.origin_queue.http1Response(response.bytes, job.method, job.allow_origin, job.vary_origin, &slot.data) catch {
-                        state.StaticBufSlot.releaseFn(slot);
-                        proxyFailure(&observation, self.pump, job.ev, job.method, 502, "invalid upstream response");
-                        return;
-                    };
-                    self.pump.respondRawOwned(job.ev.conn_id, downstream, slot, state.StaticBufSlot.releaseFn) catch {
-                        state.StaticBufSlot.releaseFn(slot);
-                        return;
-                    };
-                    observation.status = response.status;
-                } else {
-                    relayProxyResult(&observation, self.pump, job.ev, job.method, slot, response.bytes, .{ .wire = response.bytes, .status = response.status, .valid_upstream = true }, job.allow_origin, job.vary_origin);
-                }
-                _ = state.global_proxy_forwarded.fetchAdd(1, .monotonic);
             },
         }
     }
