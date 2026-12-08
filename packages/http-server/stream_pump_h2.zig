@@ -334,6 +334,11 @@ pub fn Ops(comptime Self: type) type {
             if (!st.body_streaming) return .err;
             if (st.body_err) return .err;
             if (dst.len == 0) return .would_block;
+            if (st.body_off == st.body_len and !st.body_eof and !st.body_err) {
+                stepSlotH2(self, idx, slot.last_activity_ns);
+                if (!slot.active or slot.conn_id != conn_id) return .err;
+                if (st.body_err) return .err;
+            }
             const avail: usize = st.body_len - st.body_off;
             if (avail > 0) {
                 const n = @min(avail, dst.len);
@@ -355,10 +360,41 @@ pub fn Ops(comptime Self: type) type {
             const slot = &self.slots[idx];
             if (slot.mode != .http2) return;
             const st = slot.findH2Stream(stream_id) orelse return;
+            st.body_aborted = true;
             st.body_streaming = false;
             st.body_eof = true;
             st.body_off = 0;
             st.body_len = 0;
+            if (st.response_submitted and !st.rst_submitted and st.resp_off == st.resp_len and st.body_stream == .none) {
+                if (slot.h2_sess) |hs| {
+                    st.rst_submitted = true;
+                    _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_NO_ERROR);
+                    flushH2Tx(self, slot);
+                    Self.io_ops.drainFilterIntoTx(self, slot);
+                }
+            }
+        }
+
+        pub fn sendH2Continue(self: *Self, conn_id: ConnId, stream_id: i32) void {
+            if (comptime !use_h2) return;
+            const idx = self.findSlotIndex(conn_id) orelse return;
+            const slot = &self.slots[idx];
+            if (slot.mode != .http2) return;
+            const h2_sess = slot.h2_sess orelse return;
+            const st = slot.findH2Stream(stream_id) orelse return;
+            if (st.response_submitted or st.rst_submitted or st.body_aborted) return;
+            const status_name = ":status";
+            const status_val = "100";
+            var nv = [1]c.nghttp2_nv{.{
+                .name = @constCast(status_name.ptr),
+                .value = @constCast(status_val.ptr),
+                .namelen = status_name.len,
+                .valuelen = status_val.len,
+                .flags = c.NGHTTP2_NV_FLAG_NONE,
+            }};
+            _ = c.nghttp2_submit_headers(h2_sess, c.NGHTTP2_FLAG_NONE, stream_id, null, &nv, 1, null);
+            flushH2Tx(self, slot);
+            Self.io_ops.drainFilterIntoTx(self, slot);
         }
 
         pub fn h2OnBeginHeaders(
@@ -468,7 +504,7 @@ pub fn Ops(comptime Self: type) type {
                     } else {
                         st.content_length_hdr = parsed_cl;
                     }
-                    if (parsed_cl > self.cfg.max_body_bytes or parsed_cl > st.body_buf.len) {
+                    if (parsed_cl > self.cfg.max_body_bytes or parsed_cl > wire.h2_body_bytes) {
                         if (self.stream_request_bodies) {
                             st.body_streaming = true;
                         } else {
@@ -519,6 +555,15 @@ pub fn Ops(comptime Self: type) type {
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
             const st = slot.findH2Stream(stream_id) orelse return 0;
+            if (st.body_aborted or st.response_submitted or st.rst_submitted) {
+                if (st.body_aborted and st.response_submitted and !st.rst_submitted and st.resp_off == st.resp_len and st.body_stream == .none) {
+                    if (slot.h2_sess) |hs| {
+                        st.rst_submitted = true;
+                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_NO_ERROR);
+                    }
+                }
+                return 0;
+            }
             if (self.draining and !st.request_dispatched and !st.request_ready) return 0;
             if (st.body_streaming) {
                 if (st.body_eof or st.body_err) return 0;
@@ -541,7 +586,7 @@ pub fn Ops(comptime Self: type) type {
                 return 0;
             }
             const avail = st.body_buf.len - st.body_len;
-            const limit: usize = @min(@as(usize, self.cfg.max_body_bytes), st.body_buf.len);
+            const limit: usize = @min(@as(usize, self.cfg.max_body_bytes), wire.h2_body_bytes);
             if (len > avail or @as(u64, st.body_len) + len > limit) {
                 if (!self.stream_request_bodies or len > avail) {
                     st.body_overflow = true;
@@ -663,6 +708,7 @@ pub fn Ops(comptime Self: type) type {
                     return 0;
                 }
                 const st = slot.findH2Stream(frame.*.hd.stream_id) orelse return 0;
+                if (st.body_aborted or st.response_submitted or st.rst_submitted) return 0;
                 if (st.body_streaming) {
                     if (st.content_length_hdr) |cl| {
                         if (st.body_received != cl) {
