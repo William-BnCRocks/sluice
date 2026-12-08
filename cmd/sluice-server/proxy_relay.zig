@@ -396,6 +396,7 @@ pub const QueuedProxyHandoff = struct {
             const formatted = try state.origin_queue.formatHttp1ResponseHead(
                 head.raw_head,
                 job.method,
+                job.downstream_http11,
                 job.allow_origin,
                 job.vary_origin,
                 &head_buf,

@@ -42,6 +42,7 @@ pub const Job = struct {
     allow_origin: ?[]const u8,
     vary_origin: bool,
     method: wire.Method,
+    downstream_http11: bool = true,
     response_status: u16 = 0,
     sequence: u64,
     retry_safe: bool,
@@ -147,15 +148,22 @@ pub fn varyIncludesOriginOrStar(value: []const u8) bool {
 pub fn formatHttp1ResponseHead(
     raw_head: []const u8,
     method: wire.Method,
+    downstream_http11: bool,
     allow_origin: ?[]const u8,
     vary_origin: bool,
     out: []u8,
 ) !FormattedHead {
     const head = try wire.parseHttp1ResponseHead(raw_head[0..@min(raw_head.len, wire.header_bytes_max)]);
     const bodyless = method == .HEAD or head.status < 200 or head.status == 204 or head.status == 304;
+    const out_chunked = !bodyless and (head.chunked or head.content_length == null) and downstream_http11;
     const status_end = std.mem.indexOf(u8, raw_head, "\r\n") orelse return error.InvalidResponse;
     var w = std.Io.Writer.fixed(out);
-    try w.writeAll(raw_head[0 .. status_end + 2]);
+    if (out_chunked and std.mem.startsWith(u8, raw_head[0..status_end], "HTTP/1.0 ")) {
+        try w.writeAll("HTTP/1.1 ");
+        try w.writeAll(raw_head["HTTP/1.0 ".len .. status_end + 2]);
+    } else {
+        try w.writeAll(raw_head[0 .. status_end + 2]);
+    }
     var has_cors = false;
     var has_vary_origin = false;
     const head_bytes = raw_head[0..head.body_offset];
@@ -168,13 +176,11 @@ pub fn formatHttp1ResponseHead(
         }
         try w.print("{s}: {s}\r\n", .{ field.name, field.value });
     }
-    var out_chunked = false;
     if (!bodyless) {
         if (!head.chunked and head.content_length != null) {
             try w.print("Content-Length: {d}\r\n", .{head.content_length.?});
-        } else {
+        } else if (out_chunked) {
             try w.writeAll("Transfer-Encoding: chunked\r\n");
-            out_chunked = true;
         }
     } else if (head.status >= 200 and head.status != 204) {
         if (!http.proxy.isNamedInAnyConnectionHeader(head_bytes, "Content-Length")) {
@@ -321,7 +327,16 @@ const UpstreamConn = struct {
                 }
             }
             const parsed = try self.frame.parseHead(self.response[0..self.raw_len], job.method, self.eof_seen);
-            if (!parsed) return false;
+            if (!parsed) {
+                if (self.frame.start > 0) {
+                    const rem = self.raw_len - self.frame.start;
+                    if (rem > 0) std.mem.copyForwards(u8, self.response[0..rem], self.response[self.frame.start..self.raw_len]);
+                    self.raw_len = rem;
+                    self.frame.start = 0;
+                    self.frame.pos = 0;
+                }
+                return false;
+            }
 
             if (self.frame.bodyless and self.raw_len > self.frame.pos) {
                 return error.InvalidResponse;
@@ -599,6 +614,8 @@ pub const Scheduler = struct {
             job.allow_origin = allow_origin;
             job.vary_origin = vary_origin;
             job.method = method;
+            const first_crlf = std.mem.indexOf(u8, raw, "\r\n") orelse raw.len;
+            job.downstream_http11 = ev.stream_id > 0 or std.mem.endsWith(u8, raw[0..first_crlf], " HTTP/1.1");
             job.response_status = 0;
             const head = try wire.parseHttp1Head(raw[0..@min(raw.len, wire.header_bytes_max)]);
             job.retry_safe = (method == .GET or method == .HEAD) and
@@ -953,17 +970,30 @@ test "http1Response and formatHttp1ResponseHead strip hop-by-hop and multi-line 
 
     // Streaming head formatter preserves Content-Length for fixed bodies and switches to chunked for chunked bodies.
     const head_only = raw_lit[0 .. raw_lit.len - 4];
-    const fmt_fixed = try formatHttp1ResponseHead(head_only, .GET, "https://app.example", true, &out);
+    const fmt_fixed = try formatHttp1ResponseHead(head_only, .GET, true, "https://app.example", true, &out);
     try std.testing.expect(!fmt_fixed.chunked);
     try std.testing.expect(!fmt_fixed.bodyless);
     try std.testing.expect(std.mem.indexOf(u8, fmt_fixed.head, "Content-Length: 4\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, fmt_fixed.head, "X-Hop-One") == null);
 
     const chunked_head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Stream: yes\r\n\r\n";
-    const fmt_chunked = try formatHttp1ResponseHead(chunked_head, .GET, null, false, &out);
+    const fmt_chunked = try formatHttp1ResponseHead(chunked_head, .GET, true, null, false, &out);
     try std.testing.expect(fmt_chunked.chunked);
     try std.testing.expect(!fmt_chunked.bodyless);
     try std.testing.expect(std.mem.indexOf(u8, fmt_chunked.head, "Transfer-Encoding: chunked\r\n") != null);
+
+    // HTTP/1.0 upstream EOF-delimited reply upgraded to HTTP/1.1 when emitting chunked for an HTTP/1.1 client.
+    const h10_eof = "HTTP/1.0 200 OK\r\nX-Old: 1\r\n\r\n";
+    const fmt_upgraded = try formatHttp1ResponseHead(h10_eof, .GET, true, null, false, &out);
+    try std.testing.expect(fmt_upgraded.chunked);
+    try std.testing.expect(std.mem.startsWith(u8, fmt_upgraded.head, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, fmt_upgraded.head, "Transfer-Encoding: chunked\r\n") != null);
+
+    // HTTP/1.0 downstream client must NOT receive Transfer-Encoding: chunked (delimit by Connection: close).
+    const fmt_h10_client = try formatHttp1ResponseHead(chunked_head, .GET, false, null, false, &out);
+    try std.testing.expect(!fmt_h10_client.chunked);
+    try std.testing.expect(std.mem.indexOf(u8, fmt_h10_client.head, "Transfer-Encoding:") == null);
+    try std.testing.expect(std.mem.endsWith(u8, fmt_h10_client.head, "Connection: close\r\n\r\n"));
 
     // HEAD response with Connection-nominated Content-Length must not re-emit Content-Length.
     const head_lit = "HTTP/1.1 200 OK\r\nConnection: Content-Length\r\nContent-Length: 42\r\n\r\n";
@@ -1261,10 +1291,15 @@ test "Scheduler streams 16 MiB fixed-length and 16 MiB chunked responses over li
     // Run 1: 16 MiB fixed Content-Length.
     const t1: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
     try sched.submit(&route, gen, .{ .conn_id = 1, .slot_idx = 0, .raw_len = req.len, .now_ns = t1 }, .GET, req, null, false, .{ .started = .{ .nanoseconds = t1 }, .epoch_ns = 0 });
-    for (0..20_000) |_| {
+    const deadline1 = t1 + 10 * std.time.ns_per_s;
+    while (!verifier.done) {
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+        if (now_ns >= deadline1) break;
+        const before = verifier.bytes;
         sched.tick(now_ns, gen, &verifier);
-        if (verifier.done) break;
+        if (!verifier.done and verifier.bytes == before) {
+            io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        }
     }
     try std.testing.expect(verifier.done);
     try std.testing.expect(!verifier.aborted);
@@ -1278,10 +1313,15 @@ test "Scheduler streams 16 MiB fixed-length and 16 MiB chunked responses over li
     verifier.reset();
     const t2: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
     try sched.submit(&route, gen, .{ .conn_id = 2, .slot_idx = 0, .raw_len = req.len, .now_ns = t2 }, .GET, req, null, false, .{ .started = .{ .nanoseconds = t2 }, .epoch_ns = 0 });
-    for (0..20_000) |_| {
+    const deadline2 = t2 + 10 * std.time.ns_per_s;
+    while (!verifier.done) {
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+        if (now_ns >= deadline2) break;
+        const before = verifier.bytes;
         sched.tick(now_ns, gen, &verifier);
-        if (verifier.done) break;
+        if (!verifier.done and verifier.bytes == before) {
+            io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        }
     }
     try std.testing.expect(verifier.done);
     try std.testing.expect(!verifier.aborted);
@@ -1290,4 +1330,69 @@ test "Scheduler streams 16 MiB fixed-length and 16 MiB chunked responses over li
     try std.testing.expectEqual(total_bytes, verifier.bytes);
     try std.testing.expectEqual(want_digest, verifier.hasher.final());
     try std.testing.expectEqual(@as(u32, 1), accepts.load(.acquire));
+}
+
+test "UpstreamConn compacts consumed 1xx interim heads so combined interim+final heads over 16 KiB succeed" {
+    const Driver = struct {
+        payload: []const u8,
+        off: usize = 0,
+
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+            return true;
+        }
+        fn recv(self: *@This(), _: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
+            if (self.off >= self.payload.len) return .eof;
+            const n = @min(dst.len, self.payload.len - self.off);
+            @memcpy(dst[0..n], self.payload[self.off .. self.off + n]);
+            self.off += n;
+            return .{ .bytes = n };
+        }
+    };
+    const Handoff = struct {
+        status: u16 = 0,
+        body_len: usize = 0,
+        fn beginStream(self: *@This(), _: *const Job, head: ResponseHead) !void {
+            self.status = head.status;
+        }
+        fn canPush(_: *@This(), _: *const Job) bool {
+            return true;
+        }
+        fn pushBody(self: *@This(), _: *const Job, data: []const u8) !usize {
+            self.body_len += data.len;
+            return data.len;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    // 8.5 KiB 103 Early Hints + 9 KiB 200 OK = 17.5 KiB (> 16 KiB single-head buffer).
+    const buf = try alloc.alloc(u8, 20 * 1024);
+    defer alloc.free(buf);
+    var w = std.Io.Writer.fixed(buf);
+    try w.writeAll("HTTP/1.1 103 Early Hints\r\nLink: ");
+    for (0..8500) |_| try w.writeByte('a');
+    try w.writeAll("\r\n\r\nHTTP/1.1 200 OK\r\nX-Pad: ");
+    for (0..9000) |_| try w.writeByte('b');
+    try w.writeAll("\r\nContent-Length: 4\r\n\r\ndone");
+
+    var driver = Driver{ .payload = w.buffered() };
+    var handoff = Handoff{};
+    var lane = try alloc.create(Lane);
+    defer alloc.destroy(lane);
+    lane.* = .{};
+    var conn = &lane.conns[0];
+    conn.resetTransfer(0, 0);
+    conn.phase = .reading;
+    var job: Job = undefined;
+    job.method = .GET;
+    job.downstream_http11 = true;
+    job.response_status = 0;
+
+    var done = false;
+    for (0..10) |_| {
+        done = try conn.advanceStreaming(lane, &job, 0, 1000, &driver, &handoff);
+        if (done) break;
+    }
+    try std.testing.expect(done);
+    try std.testing.expectEqual(@as(u16, 200), handoff.status);
+    try std.testing.expectEqual(@as(usize, 4), handoff.body_len);
 }
