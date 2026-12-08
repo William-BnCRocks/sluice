@@ -1,4 +1,4 @@
-//! sluice: Unified umbrella module re-exporting all 12 composable networking
+//! sluice: Unified umbrella module re-exporting all 13 composable networking
 //! packages plus top-level ergonomic aliases for downstream Zig consumers.
 
 const std = @import("std");
@@ -17,6 +17,7 @@ pub const webrtc = @import("webrtc");
 pub const cluster = @import("cluster");
 pub const http_server = @import("http_server");
 pub const telemetry = @import("telemetry");
+pub const ingress = @import("ingress");
 
 // Ergonomic top-level aliases for common server, client, and deterministic pump types.
 pub const Limits = core_io.Limits;
