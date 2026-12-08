@@ -101,6 +101,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             req_chunked: bool = false,
             req_body_streaming: bool = false,
             req_head_consumed: bool = false,
+            req_local_buffered_only: bool = false,
             req_body_chunked: bool = false,
             req_body_eof: bool = false,
             req_body_err: bool = false,
@@ -192,6 +193,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             pub fn clearReqBodyStream(self: *ConnSlot) void {
                 self.req_body_streaming = false;
                 self.req_head_consumed = false;
+                self.req_local_buffered_only = false;
                 self.req_body_chunked = false;
                 self.req_body_eof = false;
                 self.req_body_err = false;
@@ -791,6 +793,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.ws_frag_len = 0;
             slot.ws_tx_frag_open = false;
             slot.req_chunked = false;
+            slot.clearReqBodyStream();
             slot.proxy_v2_done = true;
             slot.proxy_v2_len = 0;
             slot.tx_off = 0;
@@ -1097,6 +1100,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             } else {
                 io_ops.sendHttp1Continue(self, conn_id);
             }
+        }
+
+        pub fn continueAndBufferRequest(self: *Self, conn_id: ConnId, stream_id: i32) !void {
+            if (stream_id > 0) {
+                return h2_ops.continueAndBufferRequestH2(self, conn_id, stream_id);
+            }
+            return io_ops.continueAndBufferRequestHttp1(self, conn_id);
         }
 
         pub fn respondRaw(self: *Self, conn_id: ConnId, wire_bytes: []const u8) !void {
@@ -1463,4 +1473,44 @@ test "StreamPump streams HTTP/1 fixed-length and chunked request bodies above re
     const cn = pump.drainRaw(cid4, &cont_out);
     try std.testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", cont_out[0..cn]);
     pump.closeConn(cid4);
+    _ = pump.pollEvent();
+
+    // 5. Local non-upstream Expect: 100-continue within max_body_bytes transitions back to buffered mode.
+    const cid5 = try pump.openConn(110);
+    _ = pump.pollEvent();
+    const local_exp = "PUT /admin/routes HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 11\r\n\r\n";
+    _ = try pump.feedRaw(cid5, local_exp, 120);
+    const ev5_stream = pump.pollEvent().?.http_request;
+    try std.testing.expect(ev5_stream.body_streaming);
+    try std.testing.expectEqual(@as(?u64, 11), ev5_stream.content_length);
+    try pump.continueAndBufferRequest(cid5, 0);
+    const cn5 = pump.drainRaw(cid5, &cont_out);
+    try std.testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", cont_out[0..cn5]);
+    _ = try pump.feedRaw(cid5, "hello world", 130);
+    const ev5_buf = pump.pollEvent().?.http_request;
+    try std.testing.expect(!ev5_buf.body_streaming);
+    try std.testing.expectEqualStrings(local_exp ++ "hello world", pump.requestBytes(ev5_buf).?);
+    pump.closeConn(cid5);
+    _ = pump.pollEvent();
+
+    // 6. Local chunked Expect: 100-continue that overflows max_body_bytes gets 413 instead of re-streaming.
+    const cid6 = try pump.openConn(140);
+    _ = pump.pollEvent();
+    const local_chunk_exp = "PUT /admin/routes HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n";
+    _ = try pump.feedRaw(cid6, local_chunk_exp, 150);
+    const ev6_stream = pump.pollEvent().?.http_request;
+    try std.testing.expect(ev6_stream.body_streaming);
+    try pump.continueAndBufferRequest(cid6, 0);
+    _ = pump.drainRaw(cid6, &cont_out);
+    var big_chunk: [4200]u8 = undefined;
+    var cw = std.Io.Writer.fixed(&big_chunk);
+    try cw.print("{x}\r\n", .{@as(usize, 4100)});
+    @memset(big_chunk[cw.buffered().len .. cw.buffered().len + 4100], 'A');
+    const chunk_end = cw.buffered().len + 4100;
+    @memcpy(big_chunk[chunk_end .. chunk_end + 7], "\r\n0\r\n\r\n");
+    _ = try pump.feedRaw(cid6, big_chunk[0 .. chunk_end + 7], 160);
+    try std.testing.expect(pump.pollEvent() == null);
+    var err_out: [256]u8 = undefined;
+    const en6 = pump.drainRaw(cid6, &err_out);
+    try std.testing.expect(std.mem.indexOf(u8, err_out[0..en6], "413 Payload Too Large") != null);
 }
