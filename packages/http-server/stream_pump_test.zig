@@ -1763,3 +1763,239 @@ test "HttpPump clears request read deadline once complete request arrives so str
     }
     try std.testing.expect(std.mem.indexOf(u8, out[0..total], "chunk") != null);
 }
+
+test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB upload without Content-Length, and ignores late DATA after abort" {
+    if (comptime !build_options.enable_h2) return;
+
+    const H2PlainFilter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = struct {
+            inner: PassThroughFilter.ConnState = .{},
+            pub fn init(ctx: *Context) !@This() {
+                return .{ .inner = try PassThroughFilter.ConnState.init(ctx) };
+            }
+            pub fn deinit(self: *@This()) void {
+                self.inner.deinit();
+            }
+            pub fn feedRaw(self: *@This(), raw: []const u8) usize {
+                return self.inner.feedRaw(raw);
+            }
+            pub fn stepHandshake(_: *@This()) HandshakeResult {
+                return .ready;
+            }
+            pub fn selectedAlpn(_: *const @This()) []const u8 {
+                return "h2";
+            }
+            pub fn shutdown(self: *@This()) void {
+                self.inner.shutdown();
+            }
+            pub fn readPlain(self: *@This(), out: []u8) ReadResult {
+                return self.inner.readPlain(out);
+            }
+            pub fn writePlain(self: *@This(), plain: []const u8) void {
+                self.inner.writePlain(plain);
+            }
+            pub fn writePlainPartial(self: *@This(), plain: []const u8) !usize {
+                return self.inner.writePlainPartial(plain);
+            }
+            pub fn drainRaw(self: *@This(), out: []u8) usize {
+                return self.inner.drainRaw(out);
+            }
+            pub fn pendingRawBytes(self: *const @This()) usize {
+                return self.inner.pendingRawBytes();
+            }
+        };
+    };
+
+    const ClientFeed = struct {
+        payload: []const u8,
+        off: usize = 0,
+        send_empty_eof_frame: bool = false,
+        sent_payload: bool = false,
+        fn readCb(
+            _: ?*c.nghttp2_session,
+            _: i32,
+            buf: [*c]u8,
+            length: usize,
+            data_flags: [*c]u32,
+            source: [*c]c.nghttp2_data_source,
+            _: ?*anyopaque,
+        ) callconv(.c) isize {
+            const self: *@This() = @ptrCast(@alignCast(source.*.ptr));
+            if (self.off < self.payload.len) {
+                const n = @min(length, self.payload.len - self.off);
+                @memcpy(buf[0..n], self.payload[self.off .. self.off + n]);
+                self.off += n;
+                if (self.off == self.payload.len and !self.send_empty_eof_frame) {
+                    data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
+                }
+                return @intCast(n);
+            }
+            data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
+            return 0;
+        }
+    };
+
+    const pump = try std.testing.allocator.create(StreamPump(H2PlainFilter, 4, 32));
+    defer std.testing.allocator.destroy(pump);
+    pump.* = try StreamPump(H2PlainFilter, 4, 32).init(std.testing.io, .{ .enable_h2 = true });
+    pump.setStreamRequestBodies(true);
+    defer pump.deinit();
+
+    const cid = try pump.openConn(10);
+    _ = pump.pollEvent(); // connected
+
+    var cbs: ?*c.nghttp2_session_callbacks = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cbs));
+    defer c.nghttp2_session_callbacks_del(cbs);
+    var client_sess: ?*c.nghttp2_session = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&client_sess, cbs, null));
+    defer c.nghttp2_session_del(client_sess);
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(client_sess, c.NGHTTP2_FLAG_NONE, null, 0));
+
+    const WireBridge = struct {
+        tx_buf: [65536]u8 = undefined,
+        tx_off: usize = 0,
+        tx_len: usize = 0,
+        fn step(self: *@This(), p: *StreamPump(H2PlainFilter, 4, 32), id: ConnId, cli: ?*c.nghttp2_session, now: i64) !void {
+            var tmp: [4096]u8 = undefined;
+            for (0..16) |_| {
+                var progressed = false;
+                const s_len = p.drainRaw(id, &tmp);
+                if (s_len > 0) {
+                    _ = c.nghttp2_session_mem_recv2(cli, &tmp, s_len);
+                    progressed = true;
+                }
+                if (self.tx_off == self.tx_len) {
+                    self.tx_off = 0;
+                    self.tx_len = 0;
+                    var out_ptr: [*c]const u8 = null;
+                    const c_len = c.nghttp2_session_mem_send2(cli, &out_ptr);
+                    if (c_len > 0) {
+                        const u_len: usize = @intCast(c_len);
+                        @memcpy(self.tx_buf[0..u_len], out_ptr[0..u_len]);
+                        self.tx_len = u_len;
+                        progressed = true;
+                    }
+                }
+                if (self.tx_off < self.tx_len) {
+                    const fed = try p.feedRaw(id, self.tx_buf[self.tx_off..self.tx_len], now);
+                    if (fed > 0) {
+                        self.tx_off += fed;
+                        progressed = true;
+                    }
+                }
+                if (!progressed) break;
+            }
+        }
+    };
+    var bridge = WireBridge{};
+
+    try bridge.step(pump, cid, client_sess, 20);
+
+    const nvs = [_]c.nghttp2_nv{
+        .{ .name = @constCast(":method"), .value = @constCast("POST"), .namelen = 7, .valuelen = 4, .flags = c.NGHTTP2_NV_FLAG_NONE },
+        .{ .name = @constCast(":scheme"), .value = @constCast("https"), .namelen = 7, .valuelen = 5, .flags = c.NGHTTP2_NV_FLAG_NONE },
+        .{ .name = @constCast(":authority"), .value = @constCast("test.local"), .namelen = 10, .valuelen = 10, .flags = c.NGHTTP2_NV_FLAG_NONE },
+        .{ .name = @constCast(":path"), .value = @constCast("/upload"), .namelen = 5, .valuelen = 7, .flags = c.NGHTTP2_NV_FLAG_NONE },
+    };
+
+    // Case 1: Exact-fit 8 KiB body with separate 0-length END_STREAM frame -> buffered (non-streaming).
+    var exact_body: [8192]u8 = undefined;
+    for (&exact_body, 0..) |*b, i| b.* = @truncate(i *% 13 +% 5);
+    var feed1 = ClientFeed{ .payload = &exact_body, .send_empty_eof_frame = true };
+    var dp1 = c.nghttp2_data_provider2{ .source = .{ .ptr = &feed1 }, .read_callback = ClientFeed.readCb };
+    const sid1 = c.nghttp2_submit_request2(client_sess, null, &nvs, nvs.len, &dp1, null);
+    try std.testing.expect(sid1 > 0);
+    var ev1_opt: ?stream_pump.HttpRequestEvent = null;
+    for (0..32) |_| {
+        try bridge.step(pump, cid, client_sess, 30);
+        if (pump.pollEvent()) |ev| {
+            if (ev == .http_request) {
+                ev1_opt = ev.http_request;
+                break;
+            }
+        }
+    }
+    const ev1 = ev1_opt orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(sid1, ev1.stream_id);
+    try std.testing.expect(!ev1.body_streaming);
+    const r200 = http_server.Response{ .status = 200, .body = .{ .slice = "ok" } };
+    try pump.respondStream(cid, sid1, &r200);
+    try bridge.step(pump, cid, client_sess, 35);
+
+    // Case 2: 20 KiB upload without Content-Length -> promotes cleanly and streams all bytes.
+    var big_body: [20 * 1024]u8 = undefined;
+    for (&big_body, 0..) |*b, i| b.* = @truncate(i *% 29 +% 11);
+    const want_hash = std.hash.Wyhash.hash(0, &big_body);
+    var feed2 = ClientFeed{ .payload = &big_body };
+    var dp2 = c.nghttp2_data_provider2{ .source = .{ .ptr = &feed2 }, .read_callback = ClientFeed.readCb };
+    const sid2 = c.nghttp2_submit_request2(client_sess, null, &nvs, nvs.len, &dp2, null);
+    try std.testing.expect(sid2 > 0);
+    var ev2_opt: ?stream_pump.HttpRequestEvent = null;
+    var got_hasher = std.hash.Wyhash.init(0);
+    var got_len: usize = 0;
+    var rx_buf: [2048]u8 = undefined;
+    var eof_seen = false;
+    for (0..256) |_| {
+        try bridge.step(pump, cid, client_sess, 40);
+        if (ev2_opt == null) {
+            if (pump.pollEvent()) |ev| {
+                if (ev == .http_request) ev2_opt = ev.http_request;
+            }
+        }
+        if (ev2_opt) |ev2| {
+            try std.testing.expect(ev2.body_streaming);
+            try std.testing.expectEqual(@as(?u64, null), ev2.content_length);
+            switch (pump.readRequestBody(cid, sid2, &rx_buf)) {
+                .bytes => |n| {
+                    got_hasher.update(rx_buf[0..n]);
+                    got_len += n;
+                },
+                .eof => {
+                    eof_seen = true;
+                    break;
+                },
+                .would_block => {},
+                .err => return error.TestUnexpectedResult,
+            }
+        }
+    }
+    try std.testing.expect(eof_seen);
+    try std.testing.expectEqual(big_body.len, got_len);
+    try std.testing.expectEqual(want_hash, got_hasher.final());
+    try pump.respondStream(cid, sid2, &r200);
+    try bridge.step(pump, cid, client_sess, 45);
+
+    // Case 3: Aborted/413-rejected H2 upload without Content-Length ignores late DATA + END_STREAM and never re-dispatches.
+    var feed3 = ClientFeed{ .payload = &big_body };
+    var dp3 = c.nghttp2_data_provider2{ .source = .{ .ptr = &feed3 }, .read_callback = ClientFeed.readCb };
+    const sid3 = c.nghttp2_submit_request2(client_sess, null, &nvs, nvs.len, &dp3, null);
+    try std.testing.expect(sid3 > 0);
+    var ev3_opt: ?stream_pump.HttpRequestEvent = null;
+    for (0..64) |_| {
+        try bridge.step(pump, cid, client_sess, 50);
+        if (pump.pollEvent()) |ev| {
+            if (ev == .http_request) {
+                ev3_opt = ev.http_request;
+                break;
+            }
+        }
+    }
+    const ev3 = ev3_opt orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(sid3, ev3.stream_id);
+    try std.testing.expect(ev3.body_streaming);
+    pump.abortRequestBody(cid, sid3);
+    const r413 = http_server.Response{ .status = 413, .body = .{ .slice = "payload too large" } };
+    try pump.respondStream(cid, sid3, &r413);
+    // Drain all remaining client DATA + END_STREAM frames and ensure NO second http_request event is emitted.
+    for (0..64) |_| {
+        try bridge.step(pump, cid, client_sess, 60);
+        while (pump.pollEvent()) |ev| {
+            if (ev == .http_request and ev.http_request.stream_id == sid3) {
+                return error.DuplicateDispatchAfterAbort;
+            }
+        }
+    }
+}
