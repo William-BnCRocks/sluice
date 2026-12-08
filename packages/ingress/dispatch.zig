@@ -73,6 +73,11 @@ pub fn dispatchPumpRequest(
     const request_path = http_server.route_preview.pathWithoutQuery(parsed_head.path);
     const routing: state.admin_policy.Routing = if (state.managed_routes != null) .managed_proxy else if (state.global_proxy_config.route_count != 0) .legacy_proxy else .application;
     const operation = state.admin_policy.resolve(parsed_head.path, routing);
+    if (state.global_admin_isolated.load(.acquire) and (operation == .admin or operation == .route_control or operation == .sni_control)) {
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+        observation.respond(pump, ev, &.{ .status = 404, .body = .{ .slice = "not found" } }) catch {};
+        return;
+    }
     var authorization: ?[]const u8 = null;
     var proxy_operator_credential = false;
     var authorization_count: usize = 0;

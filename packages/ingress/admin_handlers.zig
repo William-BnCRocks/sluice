@@ -82,6 +82,13 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
     defer state.unlockState();
 
     const path = ctx.parsed.path;
+    const clean_path = http_server.route_preview.pathWithoutQuery(path);
+    if (ctx.parsed.method == .GET and std.mem.eql(u8, clean_path, "/admin/health")) {
+        const draining = state.global_draining.load(.acquire);
+        const body = if (draining) "{\"status\":\"draining\"}" else "{\"status\":\"ok\"}";
+        return .{ .status = if (draining) 503 else 200, .content_type = "application/json", .body = .{ .slice = body } };
+    }
+
     if (ctx.parsed.method == .GET and std.mem.eql(u8, path, "/admin/cluster/status")) {
         const cur_epoch = if (state.global_stek_ring.currentEncryptKey()) |k| k.epoch else 0;
         var active_leases: u32 = 0;
@@ -272,7 +279,11 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
         else => "OTHER",
     };
     const res = http_server.admin_api.dispatchAdmin(&admin_state, method_str, path, ctx.scratch);
-    return .{ .status = res.status, .body = .{ .slice = res.body } };
+    const ct: ?[]const u8 = if (ctx.parsed.method == .GET and std.mem.eql(u8, clean_path, "/admin/metrics") and res.status == 200)
+        "text/plain; version=0.0.4"
+    else
+        null;
+    return .{ .status = res.status, .content_type = ct, .body = .{ .slice = res.body } };
 }
 
 pub const AppServer = http_server.Server(.{
@@ -339,6 +350,9 @@ pub fn h3AppDispatch(
             if (state.isRevokedPeer(&peer.?.cert)) break :dispatch .{ .status = 403, .body = if (is_head) .empty else .{ .slice = "client certificate revoked" } };
         }
         const operation = state.admin_policy.resolve(request.path, .application);
+        if (state.global_admin_isolated.load(.acquire) and (operation == .admin or operation == .route_control or operation == .sni_control)) {
+            break :dispatch .{ .status = 404 };
+        }
         decision = state.admin_policy.authorize(operation, policy.token, request.authorization);
         const method = observation.method orelse break :dispatch .{ .status = 400 };
         for (request.path) |ch| if (ch <= 0x20 or ch == 0x7f) break :dispatch .{ .status = 400 };
