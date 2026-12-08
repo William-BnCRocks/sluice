@@ -398,6 +398,39 @@ pub fn Ops(comptime Self: type) type {
             Self.io_ops.drainFilterIntoTx(self, slot);
         }
 
+        pub fn continueAndBufferRequestH2(self: *Self, conn_id: ConnId, stream_id: i32) !void {
+            if (comptime !use_h2) return error.InvalidConnMode;
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done or slot.mode != .http2) return error.InvalidConnMode;
+            const st = slot.findH2Stream(stream_id) orelse return error.UnknownConn;
+            if (!st.body_streaming or st.body_aborted or st.body_err or st.body_off != 0) return error.InvalidStreamState;
+            const limit: usize = @min(@as(usize, self.cfg.max_body_bytes), wire.h2_body_bytes);
+            if (st.content_length_hdr) |cl| {
+                if (cl > limit) return error.PayloadTooLarge;
+            }
+            if (st.body_len > limit) return error.PayloadTooLarge;
+
+            sendH2Continue(self, conn_id, stream_id);
+            st.body_streaming = false;
+            st.expect_continue = false;
+            st.local_buffered_only = true;
+            st.request_ready = false;
+            st.request_dispatched = false;
+            if (st.body_eof) {
+                const raw_len = st.buildRawHttp1();
+                if (raw_len > 0) {
+                    st.raw_req_len = raw_len;
+                    st.ready_now_ns = slot.last_activity_ns;
+                    st.request_ready = true;
+                    self.flushPendingEvents();
+                } else {
+                    const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
+                    submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                }
+            }
+        }
+
         pub fn h2OnBeginHeaders(
             _: ?*c.nghttp2_session,
             frame: [*c]const c.nghttp2_frame,
@@ -592,7 +625,7 @@ pub fn Ops(comptime Self: type) type {
             const avail = st.body_buf.len - st.body_len;
             const limit: usize = @min(@as(usize, self.cfg.max_body_bytes), wire.h2_body_bytes);
             if (len > avail or @as(u64, st.body_len) + len > limit) {
-                if (!self.stream_request_bodies or len > avail) {
+                if (!self.stream_request_bodies or st.local_buffered_only or len > avail) {
                     st.body_overflow = true;
                     return 0;
                 }
