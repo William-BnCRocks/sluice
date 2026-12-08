@@ -16,8 +16,9 @@ pub const UnixListener = struct {
 
     /// Binds a non-blocking `AF_UNIX` `SOCK_STREAM` listener at `path`, sets
     /// `FD_CLOEXEC`, restricts socket permissions to `0600` before `listen`,
-    /// records the bound socket's inode identity, and unlinks any pre-existing
-    /// socket at `path` (never unlinking regular files or symlinks). Returns
+    /// records the bound socket's inode identity, and unlinks only stale
+    /// (dead, `ECONNREFUSED`) sockets at `path`. Returns `error.AddressInUse`
+    /// if a live listener is already bound or if `path` is not a socket, and
     /// `error.UnixSocketUnsupported` on Windows.
     pub fn bind(io: std.Io, path: []const u8, backlog: u31) !UnixListener {
         if (comptime builtin.os.tag == .windows) return error.UnixSocketUnsupported;
@@ -31,12 +32,29 @@ pub const UnixListener = struct {
         self.path_buf[path.len] = 0;
         const path_z: [*:0]const u8 = @ptrCast(&self.path_buf);
 
-        // Only unlink a pre-existing path if stat confirms it is already a socket.
+        var sun: std.posix.sockaddr.un = std.mem.zeroes(std.posix.sockaddr.un);
+        sun.family = std.posix.AF.UNIX;
+        @memcpy(sun.path[0..path.len], path);
+        const addr_len: std.posix.socklen_t = @intCast(@offsetOf(std.posix.sockaddr.un, "path") + path.len + 1);
+
+        // Only unlink a pre-existing path if stat confirms it is a stale socket
+        // (probing with a non-blocking connect returns ECONNREFUSED).
         if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |st| {
-            if (st.kind == .unix_domain_socket) {
-                _ = std.posix.system.unlink(path_z);
-            } else {
+            if (st.kind != .unix_domain_socket) {
                 return error.AddressInUse;
+            }
+            const probe_rc = std.posix.system.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
+            if (std.posix.errno(probe_rc) != .SUCCESS) return error.SocketCreateFailed;
+            const probe_fd: poller.SocketHandle = @intCast(probe_rc);
+            defer poller.closeSocket(probe_fd);
+            _ = poller.setNonBlocking(probe_fd);
+            const conn_rc = std.posix.system.connect(probe_fd, @ptrCast(&sun), addr_len);
+            switch (std.posix.errno(conn_rc)) {
+                .CONNREFUSED => {
+                    _ = std.posix.system.unlink(path_z);
+                },
+                .NOENT => {},
+                else => return error.AddressInUse,
             }
         } else |_| {}
 
@@ -48,11 +66,6 @@ pub const UnixListener = struct {
         if (!poller.setNonBlocking(fd)) return error.SocketConfigFailed;
         _ = std.posix.system.fcntl(fd, std.posix.F.SETFD, @as(usize, std.posix.FD_CLOEXEC));
 
-        var sun: std.posix.sockaddr.un = std.mem.zeroes(std.posix.sockaddr.un);
-        sun.family = std.posix.AF.UNIX;
-        @memcpy(sun.path[0..path.len], path);
-
-        const addr_len: std.posix.socklen_t = @intCast(@offsetOf(std.posix.sockaddr.un, "path") + path.len + 1);
         const bind_rc = std.posix.system.bind(fd, @ptrCast(&sun), addr_len);
         if (std.posix.errno(bind_rc) != .SUCCESS) return error.BindFailed;
         errdefer _ = std.posix.system.unlink(path_z);
@@ -127,7 +140,7 @@ pub fn connectBlocking(path: []const u8) !poller.SocketHandle {
     return fd;
 }
 
-test "UnixListener.close only unlinks its own socket inode and preserves replacements" {
+test "UnixListener rejects live socket hijack, recovers stale socket, and preserves replacements on close" {
     if (comptime builtin.os.tag == .windows) return;
     const io = std.testing.io;
 
@@ -136,11 +149,18 @@ test "UnixListener.close only unlinks its own socket inode and preserves replace
     var path_buf: [96]u8 = undefined;
     const sock_path = try std.fmt.bufPrint(&path_buf, "/tmp/sluice-unix-own-{x}.sock", .{&rand_bytes});
 
+    // 1. Live socket at path must not be hijacked by a second bind.
     var listener_a = try UnixListener.bind(io, sock_path, 8);
+    try std.testing.expectError(error.AddressInUse, UnixListener.bind(io, sock_path, 8));
+
+    // 2. Simulate an uncleaned stale socket (fd closed without unlink): new bind recovers it.
+    poller.closeSocket(listener_a.fd);
+    listener_a.fd = poller.invalid_socket;
+
     var listener_b = try UnixListener.bind(io, sock_path, 8);
     defer listener_b.close(io);
 
-    // Closing A must not unlink B's replacement socket at the same pathname.
+    // 3. Closing A must not unlink B's replacement socket at the same pathname.
     listener_a.close(io);
     const st = try std.Io.Dir.cwd().statFile(io, sock_path, .{ .follow_symlinks = false });
     try std.testing.expectEqual(std.Io.File.Kind.unix_domain_socket, st.kind);

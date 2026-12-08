@@ -287,6 +287,17 @@ pub const AdminListener = struct {
                                 return;
                             }
                             slot.expected_total = hend + cl;
+                            if (parsed.getHeader("Expect")) |expect_raw| {
+                                const expect_val = std.mem.trim(u8, expect_raw, " \t");
+                                if (std.ascii.eqlIgnoreCase(expect_val, "100-continue")) {
+                                    if (cl > 0 and slot.req_len < hend + cl) {
+                                        _ = core_io.poller.sendNonBlocking(slot.sock, "HTTP/1.1 100 Continue\r\n\r\n");
+                                    }
+                                } else {
+                                    queueSimpleResponse(slot, 417, "text/plain", "ExpectationFailed", &.{});
+                                    return;
+                                }
+                            }
                         } else if (slot.req_len > http_wire.header_bytes_max) {
                             queueSimpleResponse(slot, 413, "text/plain", "PayloadTooLarge", &.{});
                             return;
@@ -327,14 +338,21 @@ pub const AdminListener = struct {
         app: *admin_handlers.AppServer,
         admin_token: ?[]const u8,
     ) void {
+        var observation = state.Observation.begin(io);
+        defer observation.finish(io);
+        _ = state.global_requests_total.fetchAdd(1, .acq_rel);
+
         const head_end = std.mem.indexOf(u8, req_slice, "\r\n\r\n") orelse {
+            observation.status = 400;
             queueSimpleResponse(slot, 400, "text/plain", "bad request", &.{});
             return;
         };
         const parsed = http_wire.parseHttp1Head(req_slice[0 .. head_end + 4]) catch {
+            observation.status = 400;
             queueSimpleResponse(slot, 400, "text/plain", "bad request", &.{});
             return;
         };
+        observation.method = parsed.method;
 
         const request_path = http_server.route_preview.pathWithoutQuery(parsed.path);
         const operation = state.admin_policy.resolve(parsed.path, .application);
@@ -343,6 +361,7 @@ pub const AdminListener = struct {
         switch (operation) {
             .admin, .route_control, .sni_control, .metrics => {},
             .application, .upstream => {
+                observation.status = 404;
                 queueSimpleResponse(slot, 404, "text/plain", "not found", &.{});
                 return;
             },
@@ -365,13 +384,16 @@ pub const AdminListener = struct {
             if (decision != .allow) {
                 if (decision == .challenge) {
                     const hdrs = [_]HeaderKV{.{ .name = "WWW-Authenticate", .value = "Bearer" }};
+                    observation.status = 401;
                     queueSimpleResponse(slot, 401, "text/plain", "unauthorized", &hdrs);
                 } else {
+                    observation.status = 403;
                     queueSimpleResponse(slot, 403, "text/plain", "forbidden", &.{});
                 }
                 return;
             }
         } else if (self.mode != .unix and !is_health) {
+            observation.status = 403;
             queueSimpleResponse(slot, 403, "text/plain", "forbidden", &.{});
             return;
         }
@@ -396,6 +418,7 @@ pub const AdminListener = struct {
                 hdrs[hdr_len] = .{ .name = "Allow", .value = allow_hdr };
                 hdr_len += 1;
             }
+            observation.status = reply.status;
             queueSimpleResponse(slot, reply.status, "application/json", reply.body, hdrs[0..hdr_len]);
             return;
         }
@@ -420,8 +443,10 @@ pub const AdminListener = struct {
                     hdrs[hdr_len] = .{ .name = "Idempotency-Key", .value = control.operation() };
                     hdr_len += 1;
                 }
+                observation.status = reply.status;
                 queueSimpleResponse(slot, reply.status, "application/json", reply.body, hdrs[0..hdr_len]);
             } else {
+                observation.status = 404;
                 queueSimpleResponse(slot, 404, "text/plain", "managed routes not enabled", &.{});
             }
             return;
@@ -429,17 +454,17 @@ pub const AdminListener = struct {
 
         if (operation == .metrics) {
             const scrape = state.buildMetricsScrape() catch {
+                observation.status = 503;
                 queueSimpleResponse(slot, 503, "text/plain", "metrics scrape unavailable", &.{});
                 return;
             };
             defer state.meters.Scrape.release(scrape);
+            observation.status = 200;
             queueSimpleResponse(slot, 200, "text/plain; version=0.0.4", scrape.bytes.written(), &.{});
             return;
         }
 
         // Dispatch remaining /admin/* endpoints via AppServer.
-        var observation = state.Observation.begin(io);
-        observation.method = parsed.method;
         var reply_scratch: [8192]u8 = undefined;
         const resp = app.dispatchRawWithContext(req_slice, null, 0, &observation, &reply_scratch);
         const resp_body: []const u8 = switch (resp.body) {
@@ -447,6 +472,7 @@ pub const AdminListener = struct {
             else => "",
         };
         const content_type = resp.content_type orelse "application/json";
+        observation.status = resp.status;
         queueSimpleResponse(slot, resp.status, content_type, resp_body, &.{});
     }
 };
@@ -488,6 +514,7 @@ fn reasonPhrase(status: u16) []const u8 {
         412 => "Precondition Failed",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        417 => "Expectation Failed",
         422 => "Unprocessable Content",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
@@ -722,4 +749,94 @@ test "AdminListener binds chmod 0600 Unix domain socket, serves /admin/health, a
 
     // Verify socket file was unlinked on deinit.
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, sock_path, .{ .follow_symlinks = false }));
+}
+
+test "AdminListener handles Expect: 100-continue, health query strings, metrics content-type, and request accounting" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+    state.initGlobalDefaults();
+    defer state.initGlobalDefaults();
+
+    var listener = try AdminListener.bindLoopback(io, "127.0.0.1:0");
+    defer listener.deinit(io);
+
+    var app = admin_handlers.AppServer{};
+    var dummy_pump: state.ServerPump = undefined;
+    const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = listener.bound_port } };
+
+    // 1. GET /admin/health?probe=1 succeeds with 200 OK and increments global_requests_total.
+    {
+        var conn = try core_io.os_driver.TcpStream.connectIp(io, addr);
+        defer conn.close(io);
+        try conn.writeAll(io, "GET /admin/health?probe=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var spins: usize = 0;
+        while (spins < 30) : (spins += 1) {
+            listener.tick(io, &dummy_pump, &app, null);
+            if (!listener.hasActivePeers() and spins > 0) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        var buf: [1024]u8 = undefined;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = conn.read(io, buf[n..]) catch break;
+            if (got == 0) break;
+            n += got;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.endsWith(u8, buf[0..n], "{\"status\":\"ok\"}"));
+        try std.testing.expectEqual(@as(u64, 1), state.global_requests_total.load(.acquire));
+    }
+
+    // 2. GET /admin/metrics returns text/plain; version=0.0.4 (not application/json).
+    {
+        var conn = try core_io.os_driver.TcpStream.connectIp(io, addr);
+        defer conn.close(io);
+        try conn.writeAll(io, "GET /admin/metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\n\r\n");
+        var spins: usize = 0;
+        while (spins < 30) : (spins += 1) {
+            listener.tick(io, &dummy_pump, &app, "tok");
+            if (!listener.hasActivePeers() and spins > 0) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        var buf: [4096]u8 = undefined;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = conn.read(io, buf[n..]) catch break;
+            if (got == 0) break;
+            n += got;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "Content-Type: text/plain; version=0.0.4\r\n") != null);
+    }
+
+    // 3. Expect: 100-continue sends interim 100 Continue so client can transmit body before deadline.
+    {
+        var conn = try core_io.os_driver.TcpStream.connectIp(io, addr);
+        defer conn.close(io);
+        try conn.writeAll(io, "POST /admin/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n");
+        var spins: usize = 0;
+        while (spins < 10) : (spins += 1) {
+            listener.tick(io, &dummy_pump, &app, "tok");
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        var interim: [64]u8 = undefined;
+        const got_interim = try conn.read(io, &interim);
+        try std.testing.expect(std.mem.startsWith(u8, interim[0..got_interim], "HTTP/1.1 100 Continue\r\n\r\n"));
+
+        try conn.writeAll(io, "{}");
+        spins = 0;
+        while (spins < 30) : (spins += 1) {
+            listener.tick(io, &dummy_pump, &app, "tok");
+            if (!listener.hasActivePeers() and spins > 0) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        var buf: [1024]u8 = undefined;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = conn.read(io, buf[n..]) catch break;
+            if (got == 0) break;
+            n += got;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
+    }
 }

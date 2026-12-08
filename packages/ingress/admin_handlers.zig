@@ -82,7 +82,8 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
     defer state.unlockState();
 
     const path = ctx.parsed.path;
-    if (ctx.parsed.method == .GET and std.mem.eql(u8, path, "/admin/health")) {
+    const clean_path = http_server.route_preview.pathWithoutQuery(path);
+    if (ctx.parsed.method == .GET and std.mem.eql(u8, clean_path, "/admin/health")) {
         const draining = state.global_draining.load(.acquire);
         const body = if (draining) "{\"status\":\"draining\"}" else "{\"status\":\"ok\"}";
         return .{ .status = if (draining) 503 else 200, .content_type = "application/json", .body = .{ .slice = body } };
@@ -278,7 +279,11 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
         else => "OTHER",
     };
     const res = http_server.admin_api.dispatchAdmin(&admin_state, method_str, path, ctx.scratch);
-    return .{ .status = res.status, .body = .{ .slice = res.body } };
+    const ct: ?[]const u8 = if (ctx.parsed.method == .GET and std.mem.eql(u8, clean_path, "/admin/metrics") and res.status == 200)
+        "text/plain; version=0.0.4"
+    else
+        null;
+    return .{ .status = res.status, .content_type = ct, .body = .{ .slice = res.body } };
 }
 
 pub const AppServer = http_server.Server(.{
