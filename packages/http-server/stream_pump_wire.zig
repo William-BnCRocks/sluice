@@ -268,6 +268,10 @@ pub const PassThroughFilter = struct {
         pub fn pendingRawBytes(self: *const ConnState) usize {
             return self.tx_len - self.tx_off;
         }
+
+        pub fn availableFeedBytes(self: *const ConnState) usize {
+            return self.rx_buf.len - (self.rx_len - self.rx_off);
+        }
     };
 };
 
@@ -498,6 +502,8 @@ pub const H2StreamSlot = struct {
     request_ready: bool = false,
     request_dispatched: bool = false,
     response_submitted: bool = false,
+    resp_end_stream_sent: bool = false,
+    expect_continue: bool = false,
     rst_submitted: bool = false,
     started_ns: i64 = 0,
     ready_now_ns: i64 = 0,
@@ -542,6 +548,8 @@ pub const H2StreamSlot = struct {
         self.request_ready = false;
         self.request_dispatched = false;
         self.response_submitted = false;
+        self.resp_end_stream_sent = false;
+        self.expect_continue = false;
         self.rst_submitted = false;
         self.started_ns = 0;
         self.ready_now_ns = 0;

@@ -39,6 +39,7 @@ pub fn dispatchPumpRequest(
     const missing_peer = require_client_cert and maybe_peer == null;
     const revoked_peer = if (maybe_peer) |*peer| state.isRevokedPeer(&peer.cert) else false;
     if (missing_peer or revoked_peer) {
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         // Recover tracing where possible without letting route resolution,
         // operator authorization, or any handler run for this client.
         const rejected_head = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
@@ -62,6 +63,7 @@ pub fn dispatchPumpRequest(
 
     const head_check = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
     const parsed_head = http_wire.parseHttp1Head(head_check) catch {
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         const resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
         observation.respond(pump, ev, &resp) catch {};
         return;
@@ -94,12 +96,14 @@ pub fn dispatchPumpRequest(
         const has_acrm = parsed_head.getHeader("Access-Control-Request-Method") != null;
         const decision = endpoints.requestCors(allowed_orig, parsed_head.method, parsed_head.getHeader("Origin"), has_acrm);
         if (!decision.allowed) {
+            if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
             var resp = http_server.Response{ .status = 403, .body = .{ .slice = "cors blocked" } };
             endpoints.addCorsResponseHeaders(&resp, null, vary_static_origin);
             observation.respond(pump, ev, &resp) catch {};
             return;
         }
         if (decision.is_preflight) {
+            if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
             var resp = http_server.Response{ .status = 204 };
             endpoints.addCorsResponseHeaders(&resp, decision.allow_origin, vary_static_origin);
             const allowed_methods = if (operation == .sni_control)
