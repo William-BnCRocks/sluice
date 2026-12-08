@@ -1,6 +1,7 @@
 //! sluice-server: Thin CLI wrapper around `ingress.run`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const ingress = @import("ingress");
 const http_wire = @import("http_wire");
@@ -27,7 +28,7 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     var first_arg = true;
     while (args.next()) |arg| {
-        if (first_arg and std.mem.eql(u8, arg, ingress.state.otlp_resolve_subcommand)) {
+        if (first_arg and std.mem.eql(u8, arg, ingress.otlp_resolve_subcommand)) {
             const host = args.next() orelse return error.MissingResolverHost;
             const lifetime_ms = args.next() orelse return error.MissingResolverLifetime;
             if (args.next() != null) return error.UnexpectedArgument;
@@ -38,7 +39,7 @@ pub fn main(init: std.process.Init) !void {
             const old = args.next() orelse return error.MissingOldTable;
             const new = args.next() orelse return error.MissingCandidateTable;
             if (args.next() != null) return error.UnexpectedArgument;
-            return ingress.state.routes.offlineDiff(init, old, new);
+            return ingress.offlineRoutesDiff(init, old, new);
         }
         first_arg = false;
         // Every error below is an option without a usable value.
@@ -50,7 +51,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--workers")) {
             if (try nextOperand(&args)) |w_str| {
                 const parsed = std.fmt.parseInt(u32, w_str, 10) catch 1;
-                cfg.workers = std.math.clamp(parsed, 1, ingress.state.workers_max);
+                cfg.workers = std.math.clamp(parsed, 1, ingress.workers_max);
             }
         } else if (std.mem.eql(u8, arg, "--max-requests")) {
             if (try nextOperand(&args)) |n_str| cfg.max_requests = std.fmt.parseInt(u32, n_str, 10) catch 0;
@@ -123,12 +124,12 @@ pub fn main(init: std.process.Init) !void {
             if (cfg.otlp_timeout_ms == 0) return error.InvalidOtlpTimeout;
         } else if (std.mem.eql(u8, arg, "--unknown-sni")) {
             const policy_str = (try nextOperand(&args)) orelse return error.MissingUnknownSniPolicy;
-            cfg.unknown_sni = try ingress.state.sni.parseUnknownSniPolicy(policy_str);
+            cfg.unknown_sni = try ingress.parseUnknownSniPolicy(policy_str);
         }
     }
 
-    if (cfg.cors_origin) |origin| try ingress.endpoints.checkConfiguredCorsOrigin(origin);
-    try ingress.state.sni.validateUnknownSniStartup(cfg.unknown_sni, cfg.h3_max);
+    if (cfg.cors_origin) |origin| try ingress.checkConfiguredCorsOrigin(origin);
+    try ingress.validateUnknownSniStartup(cfg.unknown_sni, cfg.h3_max);
     if (show_help) {
         std.debug.print(
             "sluice-server — TlsPump-powered single-binary direct-TLS 1.3 (TCP h2+h1+ws+sse, UDP h3+stun, ACME hot-swap, mTLS, Proxy, Static, Admin) server\n" ++
@@ -147,7 +148,7 @@ pub fn main(init: std.process.Init) !void {
                 "  --mtls-dir              generate a loopback test CA, server identity and client identity into <dir>\n" ++
                 "  --mtls-provisioned-dir  read ca.pem (client CA), server.crt (leaf and issuers) and server.key from <dir>;\n" ++
                 "                          nothing is generated or written there\n",
-            .{ingress.endpoints.cors_origin_bytes_max},
+            .{ingress.cors_origin_bytes_max},
         );
         return;
     }
@@ -157,6 +158,8 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    try ingress.validateAdminTokenConflict(cfg.admin_token, cfg.admin_token_path);
+
     if (h3_probe_port) |target_port| {
         const res = try http_wire.quic_h3.h3GetWithOptions(io, target_port, h3_probe_path, .{
             .verify_peer = false,
@@ -164,6 +167,20 @@ pub fn main(init: std.process.Init) !void {
         });
         std.debug.print("HTTP/3 {s} {s}\n", .{ res.status[0..res.status_len], res.body[0..res.body_len] });
         return;
+    }
+
+    // The resolver helper re-executes this CLI binary. On Linux `/proc/self/exe`
+    // still names the running image after the file is replaced on disk.
+    var self_exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const self_exe: []const u8 = if (builtin.os.tag == .linux)
+        "/proc/self/exe"
+    else if (cfg.otlp_endpoint != null)
+        self_exe_buf[0..try std.process.executablePath(io, &self_exe_buf)]
+    else
+        "";
+    const otlp_resolver_command = [_][]const u8{ self_exe, ingress.otlp_resolve_subcommand };
+    if (cfg.otlp_endpoint != null) {
+        cfg.otlp_resolver_command = &otlp_resolver_command;
     }
 
     try ingress.run(init.gpa, io, cfg);

@@ -107,7 +107,6 @@ pub var global_rate_limiter: ?http_middleware.TokenBucketTable(64) = null;
 pub var global_state_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 pub var global_requests_total: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 pub var global_draining: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
-pub var global_listen_fd: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
 pub var global_inflight_conns: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 pub var global_revocations = tls.RevocationList{};
 
@@ -176,14 +175,16 @@ pub var global_acme_keyauth_len: usize = 25;
 
 pub fn initGlobalDefaults() void {
     global_draining.store(false, .release);
-    global_listen_fd.store(-1, .release);
     global_requests_total.store(0, .release);
     global_inflight_conns.store(0, .release);
     global_acme_reload_pending.store(false, .release);
     global_ephemeral_rotate_pending.store(false, .release);
+    managed_routes = null;
     global_rate_limiter = null;
     global_proxy_config = .{};
     global_provisioned = null;
+    global_revocations = .{};
+    global_revocation_sync = .{};
     @memcpy(global_acme_token_buf[0..7], "tok-123");
     global_acme_token_len = 7;
     @memcpy(global_acme_keyauth_buf[0..25], "tok-123.sluice-thumbprint");

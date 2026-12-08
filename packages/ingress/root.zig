@@ -14,7 +14,7 @@ const http_middleware = @import("http_middleware");
 const http_server = @import("http_server");
 const telemetry = @import("telemetry");
 
-pub const state = @import("server_state.zig");
+const state = @import("server_state.zig");
 pub const admin_handlers = @import("admin_handlers.zig");
 pub const admin_policy = @import("admin_policy.zig");
 pub const dispatch = @import("dispatch.zig");
@@ -25,6 +25,18 @@ pub const origin_queue = @import("origin_queue.zig");
 pub const request_metrics = @import("request_metrics.zig");
 pub const route_control = @import("route_control.zig");
 pub const sni_control = @import("sni_control.zig");
+
+pub const otlp_resolve_subcommand = state.otlp_resolve_subcommand;
+pub const workers_max = state.workers_max;
+pub const cors_origin_bytes_max = endpoints.cors_origin_bytes_max;
+pub const checkConfiguredCorsOrigin = endpoints.checkConfiguredCorsOrigin;
+pub const offlineRoutesDiff = route_control.offlineDiff;
+pub const parseUnknownSniPolicy = sni_control.parseUnknownSniPolicy;
+pub const validateUnknownSniStartup = sni_control.validateUnknownSniStartup;
+
+pub fn validateAdminTokenConflict(admin_token: ?[]const u8, admin_token_path: ?[]const u8) error{ConflictingAdminCredentials}!void {
+    if (admin_token != null and admin_token_path != null) return error.ConflictingAdminCredentials;
+}
 
 /// Runtime configuration for the embeddable ingress server.
 pub const Config = struct {
@@ -61,42 +73,62 @@ pub const Config = struct {
     install_signal_handlers: bool = true,
     /// Adopt a systemd `LISTEN_FDS` socket when present in the environment.
     use_inherited_listen_fd: bool = true,
+    /// Resolver command invoked for named OTLP collector hosts. Leave empty
+    /// for numeric IP collectors; named collectors require a valid command.
+    otlp_resolver_command: []const []const u8 = &.{},
     /// Environment passed to the OTLP DNS resolver helper subprocess.
     resolver_environ: std.process.Environ = .empty,
     /// Optional atomic cell populated with the bound TCP port once listening
     /// (useful when `port == 0` for ephemeral port allocation).
     bound_port: ?*std.atomic.Value(u16) = null,
+    /// Optional per-run stop flag checked alongside `beginDrain()`; setting
+    /// this before `run()` finishes startup still drains cleanly.
+    stop_requested: ?*const std.atomic.Value(bool) = null,
 };
 
-/// Signals the running ingress server to stop accepting new connections, close
-/// the listening socket to wake the poll loop, and drain in-flight requests.
+var active_run: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+var inherited_listen_fd_consumed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+/// Signals the running ingress server to stop accepting new connections and
+/// drain in-flight requests. The listening socket remains owned and closed
+/// exclusively by the `run()` loop thread.
 pub fn beginDrain() void {
     state.global_draining.store(true, .release);
-    const fd = state.global_listen_fd.swap(-1, .acq_rel);
-    if (fd >= 0) {
-        if (builtin.os.tag != .windows) {
-            _ = std.posix.system.close(fd);
-        }
-    }
 }
 
 fn handleShutdownSignal(_: std.posix.SIG) callconv(.c) void {
     beginDrain();
 }
 
-fn installShutdownSignals() void {
-    if (builtin.os.tag == .windows) return;
-    const act = std.posix.Sigaction{
-        .handler = .{ .handler = handleShutdownSignal },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(std.posix.SIG.TERM, &act, null);
-    std.posix.sigaction(std.posix.SIG.INT, &act, null);
-}
+const SavedShutdownSignals = struct {
+    const supported = builtin.os.tag != .windows;
+    installed: bool = false,
+    prev_term: if (supported) std.posix.Sigaction else void = undefined,
+    prev_int: if (supported) std.posix.Sigaction else void = undefined,
+
+    fn install() SavedShutdownSignals {
+        if (!supported) return .{};
+        const act = std.posix.Sigaction{
+            .handler = .{ .handler = handleShutdownSignal },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        var saved = SavedShutdownSignals{ .installed = true };
+        std.posix.sigaction(std.posix.SIG.TERM, &act, &saved.prev_term);
+        std.posix.sigaction(std.posix.SIG.INT, &act, &saved.prev_int);
+        return saved;
+    }
+
+    fn restore(self: *const SavedShutdownSignals) void {
+        if (!supported or !self.installed) return;
+        std.posix.sigaction(std.posix.SIG.TERM, &self.prev_term, null);
+        std.posix.sigaction(std.posix.SIG.INT, &self.prev_int, null);
+    }
+};
 
 fn detectInheritedListenFd() ?i32 {
     if (builtin.os.tag == .windows) return null;
+    if (inherited_listen_fd_consumed.load(.acquire)) return null;
     const raw_fds = std.c.getenv("LISTEN_FDS") orelse return null;
     const raw_pid = std.c.getenv("LISTEN_PID");
     const fds_slice = std.mem.span(raw_fds);
@@ -104,7 +136,24 @@ fn detectInheritedListenFd() ?i32 {
     const self_pid: i32 = @intCast(std.c.getpid());
     const range = (core_io.listen_fds.parseEnv(@intCast(self_pid), pid_slice, fds_slice) catch return null) orelse return null;
     if (range.count == 0) return null;
+    if (inherited_listen_fd_consumed.swap(true, .acq_rel)) return null;
     return range.fdAt(0);
+}
+
+fn queryInheritedPort(fd: i32, fallback_port: u16) u16 {
+    if (builtin.os.tag == .windows) return fallback_port;
+    var sa: std.posix.sockaddr.storage = std.mem.zeroes(std.posix.sockaddr.storage);
+    var sa_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+    if (std.posix.errno(std.posix.system.getsockname(fd, @ptrCast(&sa), &sa_len)) != .SUCCESS) return fallback_port;
+    if (sa.family == std.posix.AF.INET) {
+        const sin: *const std.posix.sockaddr.in = @ptrCast(@alignCast(&sa));
+        return std.mem.bigToNative(u16, sin.port);
+    }
+    if (sa.family == std.posix.AF.INET6) {
+        const sin6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(&sa));
+        return std.mem.bigToNative(u16, sin6.port);
+    }
+    return fallback_port;
 }
 
 /// Returns the value for the option just read, or null when the arguments end.
@@ -153,6 +202,11 @@ pub const CancelationSignalMask = struct {
 /// shutdown signal arrives (when `install_signal_handlers` is true), or
 /// `max_requests` is reached.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
+    if (active_run.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
+        return error.AlreadyRunning;
+    }
+    defer active_run.store(false, .release);
+
     // Deferred first so it runs last: after the UDP worker cancel defers below,
     // and before the runtime restores signal dispositions when run returns.
     const cancelation_mask = CancelationSignalMask.unblock();
@@ -199,8 +253,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         std.crypto.secureZero(u8, bytes);
         allocator.free(bytes);
     };
+    try validateAdminTokenConflict(admin_token, admin_token_path);
     if (admin_token_path) |path| {
-        if (admin_token != null) return error.ConflictingAdminCredentials;
         token_storage = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(http_wire.header_bytes_max));
         admin_token = std.mem.trimEnd(u8, token_storage.?, "\r\n");
         if (admin_token.?.len == 0) return error.EmptyAdminToken;
@@ -243,19 +297,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             return err;
         };
     }
-    defer if (state.managed_routes) |*control| control.deinit();
+    defer if (state.managed_routes) |*control| {
+        control.deinit();
+        state.managed_routes = null;
+    };
     state.installRouteMeters();
 
-    // The resolver helper re-executes this binary. On Linux `/proc/self/exe`
-    // still names the running image after the file is replaced on disk.
-    var self_exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const self_exe: []const u8 = if (builtin.os.tag == .linux)
-        "/proc/self/exe"
-    else if (otlp_endpoint != null)
-        self_exe_buf[0..try std.process.executablePath(io, &self_exe_buf)]
-    else
-        "";
-    const otlp_resolver_command = [_][]const u8{ self_exe, state.otlp_resolve_subcommand };
     // Declared before the listeners so its shutdown runs after every request path stops.
     var otlp_worker: ?std.Io.Future(void) = null;
     defer if (otlp_worker) |*worker| {
@@ -271,7 +318,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         try exporter.configure(allocator, endpoint, .{
             .attempt_timeout_ms = otlp_timeout_ms,
             .shutdown_timeout_ms = otlp_timeout_ms,
-            .resolver_command = &otlp_resolver_command,
+            .resolver_command = config.otlp_resolver_command,
             .resolver_environ = config.resolver_environ,
         });
         otlp_worker = try io.concurrent(state.SpanExporter.run, .{ exporter, io });
@@ -400,16 +447,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
 
     const inherited_fd = if (config.use_inherited_listen_fd) detectInheritedListenFd() else null;
     var listener = if (inherited_fd) |fd|
-        core_io.os_driver.TcpListener.fromInheritedFd(@intCast(fd), .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port })
+        core_io.os_driver.TcpListener.fromInheritedFd(@intCast(fd), .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = queryInheritedPort(fd, port) })
     else
         try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port }, 128);
-    state.global_listen_fd.store(@intCast(listener.handle()), .release);
-    if (config.install_signal_handlers) {
-        installShutdownSignals();
-    }
-    defer {
-        if (state.global_listen_fd.swap(-1, .acq_rel) >= 0) listener.close(io);
-    }
+    var listener_closed = false;
+    defer if (!listener_closed) listener.close(io);
+    const saved_signals = if (config.install_signal_handlers) SavedShutdownSignals.install() else SavedShutdownSignals{};
+    defer saved_signals.restore();
     if (config.bound_port) |bp| {
         bp.store(listener.bound_addr.port, .release);
     }
@@ -483,12 +527,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     var drain_deadline_ns: ?i96 = null;
     var listener_invalid_draining = false;
     while (true) {
+        if (config.stop_requested) |stop| {
+            if (stop.load(.acquire)) state.global_draining.store(true, .release);
+        }
         const is_draining = state.global_draining.load(.acquire);
         const hit_max = (max_requests > 0 and state.global_requests_total.load(.acquire) >= max_requests);
         if (is_draining) app.beginDrain();
 
         if (is_draining or hit_max or listener_invalid_draining) {
             pump.stopAccepting();
+            if (!listener_closed) {
+                listener.close(io);
+                listener_closed = true;
+            }
             const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (drain_deadline_ns == null) {
                 const admitted = if (state.queued_origins) |scheduler| scheduler.latestDeadline(now_ns) else now_ns;
@@ -567,7 +618,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         while (pump.pollEvent()) |ev| {
             switch (ev) {
                 .http_request => |req_ev| {
-                    if (max_requests == 0 or state.global_requests_total.load(.acquire) < max_requests) {
+                    const draining_now = state.global_draining.load(.acquire) or listener_invalid_draining;
+                    if (!draining_now and (max_requests == 0 or state.global_requests_total.load(.acquire) < max_requests)) {
                         dispatch.dispatchPumpRequest(io, pump, &app, req_ev, static_dir, cors_origin, admin_token, require_client_cert, io_timeout_ms);
                     } else {
                         var observation = state.Observation.begin(io);
@@ -606,16 +658,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     }
 }
 
-test "embeddable ingress.run binds ephemeral port and drains cleanly via beginDrain" {
+test "embeddable ingress.run binds ephemeral port, rejects overlap, and restarts cleanly" {
     if (!build_options.enable_tls or builtin.os.tag == .windows) return;
     const io = std.testing.io;
     var bound_port = std.atomic.Value(u16).init(0);
     var err_seen = std.atomic.Value(bool).init(false);
+    var stop = std.atomic.Value(bool).init(false);
 
     const Runner = struct {
         io: std.Io,
         bound_port: *std.atomic.Value(u16),
         err_seen: *std.atomic.Value(bool),
+        stop: *const std.atomic.Value(bool),
 
         fn runThread(ctx: @This()) void {
             run(std.testing.allocator, ctx.io, .{
@@ -623,6 +677,7 @@ test "embeddable ingress.run binds ephemeral port and drains cleanly via beginDr
                 .install_signal_handlers = false,
                 .use_inherited_listen_fd = false,
                 .bound_port = ctx.bound_port,
+                .stop_requested = ctx.stop,
             }) catch {
                 ctx.err_seen.store(true, .release);
             };
@@ -630,23 +685,62 @@ test "embeddable ingress.run binds ephemeral port and drains cleanly via beginDr
     };
 
     defer state.initGlobalDefaults();
-    const thread = try std.Thread.spawn(.{}, Runner.runThread, .{Runner{
-        .io = io,
-        .bound_port = &bound_port,
-        .err_seen = &err_seen,
-    }});
-    defer thread.join();
-    defer beginDrain();
+    {
+        const thread = try std.Thread.spawn(.{}, Runner.runThread, .{Runner{
+            .io = io,
+            .bound_port = &bound_port,
+            .err_seen = &err_seen,
+            .stop = &stop,
+        }});
+        defer thread.join();
+        defer {
+            stop.store(true, .release);
+            beginDrain();
+        }
 
-    // Wait for listener bind (bounded at 2s).
-    var spins: u32 = 0;
-    while (bound_port.load(.acquire) == 0 and !err_seen.load(.acquire) and spins < 400) : (spins += 1) {
-        try io.sleep(.fromMilliseconds(5), .awake);
+        // Wait for listener bind (bounded at 2s).
+        var spins: u32 = 0;
+        while (bound_port.load(.acquire) == 0 and !err_seen.load(.acquire) and spins < 400) : (spins += 1) {
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try std.testing.expect(!err_seen.load(.acquire));
+        try std.testing.expect(bound_port.load(.acquire) != 0);
+
+        // Overlapping run must be rejected before resetting shared state.
+        try std.testing.expectError(error.AlreadyRunning, run(std.testing.allocator, io, .{
+            .port = 0,
+            .cors_origin = "",
+            .install_signal_handlers = false,
+            .use_inherited_listen_fd = false,
+        }));
+
+        beginDrain();
     }
-    try std.testing.expect(!err_seen.load(.acquire));
-    try std.testing.expect(bound_port.load(.acquire) != 0);
 
-    beginDrain();
+    // Sequential restart after clean drain succeeds and resets revocation state.
+    bound_port.store(0, .release);
+    stop.store(false, .release);
+    {
+        const thread = try std.Thread.spawn(.{}, Runner.runThread, .{Runner{
+            .io = io,
+            .bound_port = &bound_port,
+            .err_seen = &err_seen,
+            .stop = &stop,
+        }});
+        defer thread.join();
+        defer {
+            stop.store(true, .release);
+            beginDrain();
+        }
+
+        var spins: u32 = 0;
+        while (bound_port.load(.acquire) == 0 and !err_seen.load(.acquire) and spins < 400) : (spins += 1) {
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try std.testing.expect(!err_seen.load(.acquire));
+        try std.testing.expect(bound_port.load(.acquire) != 0);
+        beginDrain();
+    }
 }
 
 test {
