@@ -1,0 +1,466 @@
+//! Inbound HTTP/1.1 and HTTP/2 request dispatch for sluice-server.
+
+const std = @import("std");
+const core_io = @import("core_io");
+const tls = @import("tls");
+const http_wire = @import("http_wire");
+const http_middleware = @import("http_middleware");
+const http_server = @import("http_server");
+const telemetry = @import("telemetry");
+const state = @import("server_state.zig");
+const admin_handlers = @import("admin_handlers.zig");
+const endpoints = @import("endpoints.zig");
+const proxy_relay = @import("proxy_relay.zig");
+
+pub fn dispatchPumpRequest(
+    io: std.Io,
+    pump: *state.ServerPump,
+    app: *admin_handlers.AppServer,
+    ev: http_server.stream_pump.HttpRequestEvent,
+    static_dir: ?[]const u8,
+    cors_origin: ?[]const u8,
+    admin_token: ?[]const u8,
+    require_client_cert: bool,
+    io_timeout_ms: u32,
+) void {
+    const req_slice = pump.requestBytes(ev) orelse return;
+    var observation = state.Observation.begin(io);
+    var queued = false;
+    defer if (!queued) observation.finish(io);
+    _ = state.global_requests_total.fetchAdd(1, .acq_rel);
+
+    // Read the verified peer once; the same certificate is used for routing.
+    // Its full serial and issuer decide revocation even when a name is too
+    // long for the buffers, but such a certificate is not passed to handlers.
+    var peer_cn_buf: [state.peer_cn_bytes_max]u8 = undefined;
+    var peer_san_buf: [state.peer_san_bytes_max]u8 = undefined;
+    const maybe_peer = pump.extractVerifiedPeer(ev.conn_id, &peer_cn_buf, &peer_san_buf);
+    const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer) |*peer| peer.forApplication() else null;
+    const missing_peer = require_client_cert and maybe_peer == null;
+    const revoked_peer = if (maybe_peer) |*peer| state.isRevokedPeer(&peer.cert) else false;
+    if (missing_peer or revoked_peer) {
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+        // Recover tracing where possible without letting route resolution,
+        // operator authorization, or any handler run for this client.
+        const rejected_head = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
+        if (http_wire.parseHttp1Head(rejected_head)) |parsed| {
+            observation.method = parsed.method;
+            var saw_traceparent = false;
+            for (parsed.headers[0..parsed.header_count]) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, "traceparent")) {
+                    observation.admission.parent = if (saw_traceparent) null else telemetry.TraceContext.parseTraceparent(header.value);
+                    saw_traceparent = true;
+                }
+            }
+        } else |_| {}
+        const resp = http_server.Response{
+            .status = 403,
+            .body = .{ .slice = if (missing_peer) "client certificate unavailable" else "client certificate revoked" },
+        };
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
+
+    const head_check = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
+    const parsed_head = http_wire.parseHttp1Head(head_check) catch {
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+        const resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    };
+
+    observation.method = parsed_head.method;
+    const request_path = http_server.route_preview.pathWithoutQuery(parsed_head.path);
+    const routing: state.admin_policy.Routing = if (state.managed_routes != null) .managed_proxy else if (state.global_proxy_config.route_count != 0) .legacy_proxy else .application;
+    const operation = state.admin_policy.resolve(parsed_head.path, routing);
+    var authorization: ?[]const u8 = null;
+    var proxy_operator_credential = false;
+    var authorization_count: usize = 0;
+    var saw_traceparent = false;
+    for (parsed_head.headers[0..parsed_head.header_count]) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "traceparent")) {
+            observation.admission.parent = if (saw_traceparent) null else telemetry.TraceContext.parseTraceparent(header.value);
+            saw_traceparent = true;
+        }
+        if (std.ascii.eqlIgnoreCase(header.name, "Authorization")) {
+            authorization_count += 1;
+            authorization = if (authorization_count == 1) header.value else null;
+            if (operation == .upstream and state.admin_policy.authorize(.admin, admin_token, header.value) == .allow) proxy_operator_credential = true;
+        }
+    }
+    const auth_decision: state.admin_policy.Decision = if (proxy_operator_credential) .forbidden else state.admin_policy.authorize(operation, admin_token, authorization);
+    const vary_static_origin = cors_origin != null and operation == .application and std.mem.startsWith(u8, request_path, "/static/");
+    // CORS preflight & Origin validation when --cors-origin is configured.
+    var allow_origin: ?[]const u8 = null;
+    if (cors_origin) |allowed_orig| {
+        const has_acrm = parsed_head.getHeader("Access-Control-Request-Method") != null;
+        const decision = endpoints.requestCors(allowed_orig, parsed_head.method, parsed_head.getHeader("Origin"), has_acrm);
+        if (!decision.allowed) {
+            if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+            var resp = http_server.Response{ .status = 403, .body = .{ .slice = "cors blocked" } };
+            endpoints.addCorsResponseHeaders(&resp, null, vary_static_origin);
+            observation.respond(pump, ev, &resp) catch {};
+            return;
+        }
+        if (decision.is_preflight) {
+            if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+            var resp = http_server.Response{ .status = 204 };
+            endpoints.addCorsResponseHeaders(&resp, decision.allow_origin, vary_static_origin);
+            const allowed_methods = if (operation == .sni_control)
+                "GET, PUT, DELETE, OPTIONS"
+            else
+                "GET, POST, OPTIONS";
+            _ = resp.addHeader("Access-Control-Allow-Methods", allowed_methods);
+            const allowed_headers = if (operation == .route_control)
+                "Authorization, Content-Type, If-Match, Idempotency-Key, Sluice-Route-File-SHA256"
+            else if (operation == .sni_control)
+                "Authorization, Content-Type"
+            else
+                "Authorization";
+            _ = resp.addHeader("Access-Control-Allow-Headers", allowed_headers);
+            observation.respond(pump, ev, &resp) catch {};
+            return;
+        }
+        allow_origin = decision.allow_origin;
+    }
+
+    if (auth_decision != .allow) {
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+        const status: u16 = if (auth_decision == .challenge) 401 else 403;
+        var resp = http_server.Response{ .status = status };
+        if (auth_decision == .challenge) _ = resp.addHeader("WWW-Authenticate", "Bearer");
+        if (allow_origin) |origin| _ = resp.addHeader("Access-Control-Allow-Origin", origin);
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
+
+    if (!state.checkRateLimit(io)) {
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+        var resp = http_server.Response{ .status = 429, .retry_after_sec = 1, .body = .{ .slice = "rate limited" } };
+        endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
+
+    if (operation != .upstream and ev.body_streaming) {
+        const expect_continue = if (parsed_head.getHeader("Expect")) |exp_val|
+            std.ascii.eqlIgnoreCase(std.mem.trim(u8, exp_val, " \t"), "100-continue")
+        else
+            false;
+        if (expect_continue) {
+            if (pump.continueAndBufferRequest(ev.conn_id, ev.stream_id)) {
+                _ = state.global_requests_total.fetchSub(1, .acq_rel);
+                queued = true;
+                return;
+            } else |_| {}
+        }
+        pump.abortRequestBody(ev.conn_id, ev.stream_id);
+        var resp = http_server.Response{ .status = 413, .body = .{ .slice = "payload too large" } };
+        endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
+
+    if (operation == .sni_control) {
+        if (!pump.isLocalControlPeer(ev.conn_id) or
+            !http_middleware.checkCsrf(parsed_head.method, endpoints.findHeaderValue(req_slice, "Sec-Fetch-Site")))
+        {
+            observation.respond(pump, ev, &.{ .status = 403 }) catch {};
+            return;
+        }
+        if (parsed_head.early_data and !parsed_head.method.isIdempotent()) {
+            observation.respond(pump, ev, &.{ .status = 425 }) catch {};
+            return;
+        }
+        observation.admission.route = .{ .local = .sni };
+        var reply_buf: [state.sni.reply_bytes_max]u8 = undefined;
+        const reply = state.sni.handle(
+            io,
+            &pump.filter_ctx,
+            parsed_head.method,
+            request_path,
+            parsed_head.getHeader("Content-Type"),
+            req_slice[parsed_head.body_offset..],
+            &reply_buf,
+        );
+        var response = http_server.Response{
+            .status = reply.status,
+            .content_type = "application/json",
+            .body = .{ .slice = reply.body },
+        };
+        if (reply.allow) |allow_hdr| _ = response.addHeader("Allow", allow_hdr);
+        if (allow_origin) |origin| _ = response.addHeader("Access-Control-Allow-Origin", origin);
+        _ = response.addHeader("Cache-Control", "no-store");
+        observation.respond(pump, ev, &response) catch {};
+        return;
+    }
+
+    if (state.managed_routes) |*control| {
+        if (operation == .route_control) {
+            if (!pump.isLocalControlPeer(ev.conn_id) or
+                !http_middleware.checkCsrf(parsed_head.method, endpoints.findHeaderValue(req_slice, "Sec-Fetch-Site")))
+            {
+                observation.respond(pump, ev, &.{ .status = 403 }) catch {};
+                return;
+            }
+            if (parsed_head.early_data and !parsed_head.method.isIdempotent()) {
+                observation.respond(pump, ev, &.{ .status = 425 }) catch {};
+                return;
+            }
+            const slot = state.acquireStaticBufSlot() orelse {
+                observation.respond(pump, ev, &.{ .status = 503 }) catch {};
+                return;
+            };
+            observation.admission.route = .{ .local = .routes };
+            const prior_tag = control.tag;
+            var diagnostic: [192]u8 = undefined;
+            const reply = control.handle(io, @tagName(parsed_head.method), request_path, req_slice[parsed_head.body_offset..], .{
+                .file_digest = endpoints.findHeaderValue(req_slice, "Sluice-Route-File-SHA256"),
+                .base = endpoints.findHeaderValue(req_slice, "If-Match"),
+                .operation_id = endpoints.findHeaderValue(req_slice, "Idempotency-Key"),
+            }, &diagnostic);
+            if (!std.mem.eql(u8, &prior_tag, &control.tag)) state.installRouteMeters();
+            @memcpy(slot.data[0..reply.body.len], reply.body);
+            slot.len = reply.body.len;
+            var response = http_server.Response{
+                .status = reply.status,
+                .content_type = "application/json",
+                .body = .{ .stream = .{ .ctx = slot, .nextFn = state.StaticBufSlot.nextFn, .releaseFn = state.StaticBufSlot.releaseFn } },
+            };
+            if (allow_origin) |origin| {
+                _ = response.addHeader("Access-Control-Allow-Origin", origin);
+                _ = response.addHeader("Access-Control-Expose-Headers", "ETag, Idempotency-Key");
+            }
+            _ = response.addHeader("ETag", &control.tag);
+            _ = response.addHeader("Cache-Control", "no-store");
+            if (control.operation_len != 0) _ = response.addHeader("Idempotency-Key", control.operation());
+            observation.respond(pump, ev, &response) catch {
+                state.StaticBufSlot.releaseFn(slot);
+            };
+            return;
+        }
+    }
+
+    // Reverse proxy traffic is dispatched BEFORE Sluice's own CSRF check so upstream apps
+    // manage their own CSRF policies while receiving verified client IP and original Host headers.
+    if (operation == .upstream) {
+        var route_index: usize = undefined;
+        const selected: ?http_server.proxy.ProxyRoute = blk: {
+            const host = parsed_head.getHeader("Host");
+            if (state.managed_routes) |*control| break :blk control.matchWithIndex(host, parsed_head.path, &route_index);
+            const route = state.global_proxy_config.matchRoute(host, parsed_head.path) orelse break :blk null;
+            route_index = (@intFromPtr(route) - @intFromPtr(&state.global_proxy_config.routes[0])) / @sizeOf(http_server.proxy.ProxyRoute);
+            break :blk route.*;
+        };
+        if (selected != null) {
+            state.lockState();
+            observation.admission.route = state.global_meters.borrow(route_index);
+            state.unlockState();
+        } else observation.admission.route = .{ .local = .unmatched };
+        if (selected) |*proxy_route| {
+            const vary_proxy_origin = cors_origin != null;
+            if (state.queued_origins) |scheduler| {
+                if (state.global_draining.load(.acquire)) {
+                    if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                    proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
+                    return;
+                }
+                const gen_tag: [34]u8 = if (state.managed_routes) |*ctrl| ctrl.tag else @splat(0);
+                // A successful CORS match is either the configured origin or the configured wildcard.
+                scheduler.submit(proxy_route, gen_tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null, vary_proxy_origin, observation.admission) catch |err| {
+                    if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                    const status: u16 = if (err == error.QueueFull) 503 else if (err == error.InvalidUpstream) 502 else 400;
+                    const msg: []const u8 = if (status == 503) "origin queue full" else if (status == 502) "bad gateway" else "invalid proxy request";
+                    proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, status, msg);
+                    return;
+                };
+                queued = true;
+                return;
+            }
+            if (ev.body_streaming) {
+                pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 413, "payload too large");
+                return;
+            }
+            const slot = state.acquireStaticBufSlot() orelse {
+                const busy = http_server.Response{ .status = 503, .body = .{ .slice = "proxy buffers busy" } };
+                observation.respond(pump, ev, &busy) catch {};
+                return;
+            };
+            var up_wire_buf: [32768]u8 = undefined;
+            const res = proxy_relay.handleReverseProxyWithTimeouts(
+                io,
+                proxy_route,
+                req_slice,
+                parsed_head.method,
+                ev.peer_addr.ip_v4,
+                &up_wire_buf,
+                proxy_relay.default_connect_timeout_ms,
+                io_timeout_ms,
+            );
+            proxy_relay.relayProxyResult(&observation, pump, ev, parsed_head.method, slot, &up_wire_buf, res, allow_origin, vary_proxy_origin);
+            return;
+        }
+        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+        const nf = http_server.Response{ .status = 404, .body = .{ .slice = "no proxy route" } };
+        observation.respond(pump, ev, &nf) catch {};
+        return;
+    }
+
+    // CSRF Sec-Fetch-Site guard on Sluice's own mutating endpoints (/admin/*, /whip, /upload, app routes).
+    if (!http_middleware.checkCsrf(parsed_head.method, endpoints.findHeaderValue(req_slice, "Sec-Fetch-Site"))) {
+        var resp = http_server.Response{ .status = 403, .body = .{ .slice = "csrf blocked" } };
+        if (vary_static_origin) endpoints.addCorsResponseHeaders(&resp, allow_origin, true);
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
+
+    if (parsed_head.method == .POST and std.mem.eql(u8, parsed_head.path, "/upload")) {
+        observation.admission.route = .{ .local = .multipart };
+        var json_buf: [endpoints.upload_json_bytes_max]u8 = undefined;
+        const resp = endpoints.handleMultipartUpload(req_slice, &json_buf);
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
+
+    if (parsed_head.method == .POST and std.mem.eql(u8, parsed_head.path, "/whip")) {
+        observation.admission.route = .{ .local = .whip };
+        var loc_buf: [64]u8 = undefined;
+        var etag_buf: [32]u8 = undefined;
+        var sdp_buf: [512]u8 = undefined;
+        const resp = endpoints.handleWhipEndpoint(req_slice, &loc_buf, &etag_buf, &sdp_buf);
+        observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
+
+    if (std.mem.startsWith(u8, parsed_head.path, "/static/")) {
+        observation.admission.route = .{ .local = .static };
+        if (static_dir) |sdir| {
+            const slot = state.acquireStaticBufSlot() orelse {
+                var busy = http_server.Response{ .status = 503, .body = .{ .slice = "static buffers busy" } };
+                endpoints.addCorsResponseHeaders(&busy, allow_origin, vary_static_origin);
+                observation.respond(pump, ev, &busy) catch {};
+                return;
+            };
+            var etag_buf: [64]u8 = undefined;
+            var range_buf: [64]u8 = undefined;
+            var resp = endpoints.handleStaticFile(io, sdir, req_slice, &slot.data, &etag_buf, &range_buf);
+            endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
+            const inline_limit = endpoints.inlineResponseLimit(ev.stream_id, allow_origin);
+            const retained = blk: {
+                if (resp.body == .slice) {
+                    const sl = resp.body.slice;
+                    const s_ptr = @intFromPtr(sl.ptr);
+                    const b_start = @intFromPtr(&slot.data[0]);
+                    const b_end = b_start + slot.data.len;
+                    if (sl.len > inline_limit and s_ptr >= b_start and s_ptr < b_end) {
+                        slot.start = s_ptr - b_start;
+                        slot.len = sl.len;
+                        slot.off = 0;
+                        resp.body = .{ .stream = .{
+                            .ctx = slot,
+                            .nextFn = state.StaticBufSlot.nextFn,
+                            .releaseFn = state.StaticBufSlot.releaseFn,
+                        } };
+                        break :blk true;
+                    }
+                }
+                break :blk false;
+            };
+            if (retained) {
+                observation.respond(pump, ev, &resp) catch {
+                    state.StaticBufSlot.releaseFn(slot);
+                };
+            } else {
+                observation.respond(pump, ev, &resp) catch {};
+                state.StaticBufSlot.releaseFn(slot);
+            }
+        } else {
+            var clean_buf: [512]u8 = undefined;
+            const status: u16 = if (http_middleware.sanitizeStaticPath(parsed_head.path["/static/".len..], &clean_buf)) |_| 404 else |_| 400;
+            var resp = http_server.Response{ .status = status, .body = .{ .slice = "not found" } };
+            endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
+            observation.respond(pump, ev, &resp) catch {};
+        }
+        return;
+    }
+
+    if (parsed_head.method == .GET and std.mem.eql(u8, parsed_head.path, "/events")) {
+        observation.admission.route = .{ .local = .sse };
+        if (ev.stream_id > 0) {
+            const sse_payload = "id: 1\nevent: tick\ndata: hello-sse\n\nid: 2\nevent: tick\ndata: world-sse\n\n";
+            var resp = http_server.Response{
+                .status = 200,
+                .content_type = "text/event-stream",
+                .body = .{ .slice = sse_payload },
+            };
+            _ = resp.addHeader("Cache-Control", "no-cache");
+            observation.respond(pump, ev, &resp) catch {};
+        } else {
+            pump.beginSse(ev.conn_id) catch return;
+            observation.status = 200;
+            pump.sendSseEvent(ev.conn_id, "1", "tick", "hello-sse", null) catch {};
+            pump.sendSseEvent(ev.conn_id, "2", "tick", "world-sse", null) catch {};
+        }
+        return;
+    }
+
+    if (parsed_head.method == .GET and std.mem.eql(u8, parsed_head.path, "/ws")) {
+        observation.admission.route = .{ .local = .websocket };
+        if (ev.stream_id > 0) {
+            const bad = http_server.Response{ .status = 400, .body = .{ .slice = "websocket upgrade requires HTTP/1.1" } };
+            observation.respond(pump, ev, &bad) catch {};
+            return;
+        }
+        if (endpoints.findHeaderValue(req_slice, "Sec-WebSocket-Key")) |ws_key| {
+            pump.upgradeWebSocket(ev.conn_id, ws_key) catch return;
+            observation.status = 101;
+        } else {
+            const bad = http_server.Response{ .status = 400, .body = .{ .slice = "missing key" } };
+            observation.respond(pump, ev, &bad) catch {};
+        }
+        return;
+    }
+
+    var reply_scratch: [8192]u8 = undefined;
+    observation.enterApplication(parsed_head.method, request_path);
+    var resp = app.dispatchRawWithContext(req_slice, peer_cert_ptr, ev.now_ns, &observation, &reply_scratch);
+    if (resp.status == 425) observation.admission.route = .{ .local = .rejected };
+    if (allow_origin) |ao| {
+        _ = resp.addHeader("Access-Control-Allow-Origin", ao);
+    }
+    const app_inline_limit = endpoints.inlineResponseLimit(ev.stream_id, allow_origin);
+    if (resp.body == .slice and resp.body.slice.len > app_inline_limit) {
+        const sl = resp.body.slice;
+        const slot = state.acquireStaticBufSlot() orelse {
+            const busy = http_server.Response{ .status = 503, .body = .{ .slice = "response buffers busy" } };
+            observation.respond(pump, ev, &busy) catch {};
+            return;
+        };
+        if (sl.len > slot.data.len) {
+            state.StaticBufSlot.releaseFn(slot);
+            const too_large = http_server.Response{ .status = 500, .body = .{ .slice = "response too large" } };
+            observation.respond(pump, ev, &too_large) catch {};
+            return;
+        }
+        @memcpy(slot.data[0..sl.len], sl);
+        slot.start = 0;
+        slot.len = sl.len;
+        slot.off = 0;
+        resp.body = .{ .stream = .{
+            .ctx = slot,
+            .nextFn = state.StaticBufSlot.nextFn,
+            .releaseFn = state.StaticBufSlot.releaseFn,
+        } };
+        observation.respond(pump, ev, &resp) catch {
+            state.StaticBufSlot.releaseFn(slot);
+        };
+        return;
+    }
+    observation.respond(pump, ev, &resp) catch |err| {
+        // H2 clears an adopted stream itself if submission fails.
+        if (err != error.H2SubmitFailed and resp.body == .stream) {
+            if (resp.body.stream.releaseFn) |release| release(resp.body.stream.ctx);
+        }
+    };
+}
