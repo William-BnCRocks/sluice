@@ -160,6 +160,166 @@ pub fn Ops(comptime Self: type) type {
             self.flushPendingEvents();
         }
 
+        pub fn beginPushH2Response(
+            self: *Self,
+            conn_id: ConnId,
+            stream_id: i32,
+            resp: *const http_server.Response,
+            bodyless: bool,
+        ) !void {
+            assert(stream_id > 0);
+            if (comptime !use_h2) return error.H2Disabled;
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (slot.mode != .http2) return error.InvalidConnMode;
+            const h2_sess = slot.h2_sess orelse return error.InvalidConnMode;
+            const st = slot.findH2Stream(stream_id) orelse return error.UnknownStream;
+
+            if (resp.status >= 100 and resp.status < 200) {
+                const err_resp = http_server.Response{ .status = 500, .body = .{ .slice = "internal error" } };
+                return submitH2Response(self, conn_id, stream_id, &err_resp, true);
+            }
+
+            const is_head_req = std.ascii.eqlIgnoreCase(st.method[0..st.method_len], "HEAD");
+            const suppress_body = bodyless or is_head_req or isBodylessStatus(resp.status);
+
+            var status_buf: [8]u8 = undefined;
+            const status_str = std.fmt.bufPrint(&status_buf, "{d}", .{resp.status}) catch "500";
+
+            var nvs: [http_server.response_headers_max + 4]c.nghttp2_nv = undefined;
+            var nv_count: usize = 0;
+            nvs[nv_count] = makeNv(":status", status_str);
+            nv_count += 1;
+
+            if (resp.content_type) |ct| {
+                if (http_server.isCleanHeaderValue(ct)) {
+                    nvs[nv_count] = makeNv("content-type", ct);
+                    nv_count += 1;
+                }
+            }
+
+            var ra_buf: [16]u8 = undefined;
+            if (resp.retry_after_sec) |sec| {
+                if (std.fmt.bufPrint(&ra_buf, "{d}", .{sec})) |ra_str| {
+                    nvs[nv_count] = makeNv("retry-after", ra_str);
+                    nv_count += 1;
+                } else |_| {}
+            }
+
+            var lower_names: [http_server.response_headers_max][64]u8 = undefined;
+            for (resp.headerSlice(), 0..) |hdr, hi| {
+                if (!http_server.isCleanHeaderToken(hdr.name) or !http_server.isCleanHeaderValue(hdr.value)) continue;
+                if (hdr.name.len > 64) continue;
+                if (std.ascii.eqlIgnoreCase(hdr.name, "transfer-encoding") or
+                    std.ascii.eqlIgnoreCase(hdr.name, "connection") or
+                    std.ascii.eqlIgnoreCase(hdr.name, "keep-alive") or
+                    std.ascii.eqlIgnoreCase(hdr.name, "upgrade") or
+                    std.ascii.eqlIgnoreCase(hdr.name, "proxy-connection"))
+                {
+                    continue;
+                }
+                if (forbidsContentLengthHeader(resp.status) and std.ascii.eqlIgnoreCase(hdr.name, "content-length")) {
+                    continue;
+                }
+                for (hdr.name, 0..) |ch, ci| {
+                    lower_names[hi][ci] = std.ascii.toLower(ch);
+                }
+                nvs[nv_count] = makeNv(lower_names[hi][0..hdr.name.len], hdr.value);
+                nv_count += 1;
+            }
+
+            st.resp_len = 0;
+            st.resp_off = 0;
+            st.body_stream.clear();
+            if (!suppress_body) {
+                st.body_stream = .{ .push = .{ .chunked = false, .eof = false } };
+            }
+
+            var provider = c.nghttp2_data_provider2{
+                .source = .{ .ptr = st },
+                .read_callback = h2DataReadCb,
+            };
+            const provider_ptr: [*c]const c.nghttp2_data_provider2 = if (suppress_body) null else &provider;
+            const rc = c.nghttp2_submit_response2(h2_sess, stream_id, &nvs, nv_count, provider_ptr);
+            if (rc != 0) {
+                st.body_stream.clear();
+                return error.H2SubmitFailed;
+            }
+            st.response_submitted = true;
+            flushH2Tx(self, slot);
+            Self.io_ops.drainFilterIntoTx(self, slot);
+            self.flushPendingEvents();
+        }
+
+        pub fn canPushResponseH2(self: *const Self, conn_id: ConnId, stream_id: i32) bool {
+            if (comptime !use_h2) return false;
+            const idx = self.findSlotIndex(conn_id) orelse return false;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done or slot.mode != .http2) return false;
+            const st = slot.findH2StreamConst(stream_id) orelse return false;
+            if (st.body_stream != .push or st.body_stream.push.eof) return false;
+            if (st.resp_off < st.resp_len) return false;
+            const pending_tx: usize = (slot.tx_len - slot.tx_off) + slot.filter.pendingRawBytes();
+            return pending_tx <= (tx_buf_bytes / 2);
+        }
+
+        pub fn pushResponseBytesH2(self: *Self, conn_id: ConnId, stream_id: i32, data: []const u8) !usize {
+            if (comptime !use_h2) return error.H2Disabled;
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (slot.mode != .http2) return error.InvalidConnMode;
+            const h2_sess = slot.h2_sess orelse return error.InvalidConnMode;
+            const st = slot.findH2Stream(stream_id) orelse return error.UnknownStream;
+            if (st.body_stream != .push or st.body_stream.push.eof) return error.InvalidStreamState;
+            if (data.len == 0) return 0;
+
+            if (st.resp_off < st.resp_len) {
+                flushH2Tx(self, slot);
+                if (!slot.active) return error.UnknownConn;
+                if (st.resp_off < st.resp_len) return 0;
+            }
+            Self.io_ops.drainFilterIntoTx(self, slot);
+            const pending_tx: usize = (slot.tx_len - slot.tx_off) + slot.filter.pendingRawBytes();
+            if (pending_tx > (tx_buf_bytes / 2)) return 0;
+
+            const n = @min(data.len, st.resp_buf.len);
+            @memcpy(st.resp_buf[0..n], data[0..n]);
+            st.resp_off = 0;
+            st.resp_len = @intCast(n);
+            _ = c.nghttp2_session_resume_data(h2_sess, stream_id);
+            flushH2Tx(self, slot);
+            return n;
+        }
+
+        pub fn finishPushResponseH2(self: *Self, conn_id: ConnId, stream_id: i32) !void {
+            if (comptime !use_h2) return error.H2Disabled;
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (slot.mode != .http2) return error.InvalidConnMode;
+            const h2_sess = slot.h2_sess orelse return error.InvalidConnMode;
+            const st = slot.findH2Stream(stream_id) orelse return error.UnknownStream;
+            if (st.body_stream == .none and st.response_submitted) return;
+            if (st.body_stream != .push) return error.InvalidStreamState;
+
+            st.body_stream.push.eof = true;
+            _ = c.nghttp2_session_resume_data(h2_sess, stream_id);
+            flushH2Tx(self, slot);
+        }
+
+        pub fn abortPushResponseH2(self: *Self, conn_id: ConnId, stream_id: i32) void {
+            if (comptime !use_h2) return;
+            const idx = self.findSlotIndex(conn_id) orelse return;
+            const slot = &self.slots[idx];
+            if (slot.mode != .http2) return;
+            const h2_sess = slot.h2_sess orelse return;
+            const st = slot.findH2Stream(stream_id) orelse return;
+            st.body_stream.clear();
+            st.resp_len = 0;
+            st.resp_off = 0;
+            _ = c.nghttp2_submit_rst_stream(h2_sess, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_INTERNAL_ERROR);
+            flushH2Tx(self, slot);
+        }
+
         pub fn h2OnBeginHeaders(
             _: ?*c.nghttp2_session,
             frame: [*c]const c.nghttp2_frame,
