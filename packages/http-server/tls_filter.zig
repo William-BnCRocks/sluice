@@ -484,16 +484,18 @@ pub const Tls13BioFilter = struct {
             const new_ctx = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
             errdefer c.SSL_CTX_free(new_ctx);
             try pki.x509.copyServerCredentials(identity.ctx, new_ctx);
-            // Preserve client-certificate authentication from an existing per-host slot or the default context.
+            // Inherit client-certificate authentication from the current default context first
+            // so rotated client CAs take effect immediately; fall back to an existing per-host
+            // slot only when the default context does not enforce client auth.
             var inherited = false;
-            if (self.findSniEntry(clean_host)) |entry| {
-                if (entry.ssl_ctx) |existing_ctx| {
-                    inherited = try pki.x509.inheritClientAuth(existing_ctx, new_ctx);
-                }
+            if (self.ssl_ctx) |default_ctx| {
+                inherited = try pki.x509.inheritClientAuth(default_ctx, new_ctx);
             }
             if (!inherited) {
-                if (self.ssl_ctx) |default_ctx| {
-                    _ = try pki.x509.inheritClientAuth(default_ctx, new_ctx);
+                if (self.findSniEntry(clean_host)) |entry| {
+                    if (entry.ssl_ctx) |existing_ctx| {
+                        _ = try pki.x509.inheritClientAuth(existing_ctx, new_ctx);
+                    }
                 }
             }
             return self.installSniSlot(clean_host, new_ctx, null);
@@ -607,7 +609,7 @@ pub const Tls13BioFilter = struct {
                 c.SSL_CTX_set_verify(new_ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
             }
 
-            return self.installDefaultContext(new_ctx);
+            return try self.installDefaultContext(new_ctx);
         }
 
         pub fn reloadServerCredentials(self: *Context, source: *anyopaque) !u64 {
@@ -615,10 +617,19 @@ pub const Tls13BioFilter = struct {
             const new_ctx = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
             errdefer c.SSL_CTX_free(new_ctx);
             try pki.x509.copyServerCredentials(source, new_ctx);
-            return self.installDefaultContext(new_ctx);
+            return try self.installDefaultContext(new_ctx);
         }
 
-        fn installDefaultContext(self: *Context, new_ctx: *c.SSL_CTX) u64 {
+        fn installDefaultContext(self: *Context, new_ctx: *c.SSL_CTX) !u64 {
+            // Propagate rotated default client-auth trust and verify mode to all occupied SNI entries
+            // before swapping the default context so retired client CAs are never left active.
+            for (&self.sni_entries) |*entry| {
+                if (entry.occupied) {
+                    if (entry.ssl_ctx) |entry_ctx| {
+                        _ = try pki.x509.inheritClientAuth(new_ctx, entry_ctx);
+                    }
+                }
+            }
             if (self.ssl_ctx) |old_ctx| c.SSL_CTX_free(old_ctx);
             if (self.ephemeral_leaf) |*old_leaf| {
                 old_leaf.deinit();
@@ -1591,6 +1602,82 @@ test "setSniPem preserves mTLS verification and sniSelectCallback rejects malfor
             const peer = c.SSL_get_peer_certificate(cli_ssl) orelse return error.MissingPeerCert;
             defer c.X509_free(peer);
             try std.testing.expectEqual(@as(u64, 602), try pki.x509.extractCertSerial(peer));
+        }
+
+        // Rotating the default context to a new client CA refreshes existing SNI entries
+        // and subsequent setSniPem replacements inherit the new CA rather than the retired one.
+        var harness_b = try pki.x509.LoopbackMtlsHarness.init(
+            "localhost",
+            "DNS:localhost",
+            "sni-mtls-client-b",
+            "URI:spiffe://cluster.local/sni-mtls-client-b",
+        );
+        defer harness_b.deinit();
+        const rot_src = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
+        defer c.SSL_CTX_free(rot_src);
+        try harness_b.configureServerSslCtx(rot_src, true);
+        _ = try ctx.reloadServerCredentials(rot_src);
+
+        // Retired CA A client is now rejected on tenant.test.
+        {
+            var srv = try Tls13BioFilter.ConnState.init(&ctx);
+            defer srv.deinit();
+            const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+            defer c.SSL_CTX_free(cli_ctx);
+            try harness.configureClientSslCtx(cli_ctx, true);
+            const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+            defer c.SSL_free(cli_ssl);
+            _ = c.SSL_set_tlsext_host_name(cli_ssl, "tenant.test");
+            var cli_int: ?*c.BIO = null;
+            var cli_net: ?*c.BIO = null;
+            try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384));
+            defer _ = c.BIO_free(cli_net);
+            c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+            c.SSL_set_connect_state(cli_ssl);
+            try std.testing.expect(!runMemoryBioHandshake(&srv, cli_ssl, cli_net.?));
+        }
+
+        // New CA B client succeeds on tenant.test (trusting harness's root for the tenant.test leaf).
+        {
+            var srv = try Tls13BioFilter.ConnState.init(&ctx);
+            defer srv.deinit();
+            const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+            defer c.SSL_CTX_free(cli_ctx);
+            // Present client cert signed by rotated CA B, and trust harness's root for the tenant.test server leaf.
+            try harness.configureClientSslCtx(cli_ctx, false);
+            if (c.SSL_CTX_use_certificate(cli_ctx, @ptrCast(harness_b.client_leaf.cert)) != 1) return error.CertLoadFailed;
+            if (c.SSL_CTX_add_extra_chain_cert(cli_ctx, @ptrCast(c.X509_dup(@ptrCast(harness_b.inter_ca.cert)))) != 1) return error.CertLoadFailed;
+            if (c.SSL_CTX_use_PrivateKey(cli_ctx, @ptrCast(harness_b.client_leaf.pkey)) != 1) return error.KeyLoadFailed;
+            const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+            defer c.SSL_free(cli_ssl);
+            _ = c.SSL_set_tlsext_host_name(cli_ssl, "tenant.test");
+            var cli_int: ?*c.BIO = null;
+            var cli_net: ?*c.BIO = null;
+            try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384));
+            defer _ = c.BIO_free(cli_net);
+            c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+            c.SSL_set_connect_state(cli_ssl);
+            try std.testing.expect(runMemoryBioHandshake(&srv, cli_ssl, cli_net.?));
+        }
+
+        // Re-installing tenant.test via setSniPem keeps CA B and still rejects retired CA A.
+        _ = try ctx.setSniPem("tenant.test", chain_pem, key_pem, now);
+        {
+            var srv = try Tls13BioFilter.ConnState.init(&ctx);
+            defer srv.deinit();
+            const cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
+            defer c.SSL_CTX_free(cli_ctx);
+            try harness.configureClientSslCtx(cli_ctx, true);
+            const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+            defer c.SSL_free(cli_ssl);
+            _ = c.SSL_set_tlsext_host_name(cli_ssl, "tenant.test");
+            var cli_int: ?*c.BIO = null;
+            var cli_net: ?*c.BIO = null;
+            try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384));
+            defer _ = c.BIO_free(cli_net);
+            c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+            c.SSL_set_connect_state(cli_ssl);
+            try std.testing.expect(!runMemoryBioHandshake(&srv, cli_ssl, cli_net.?));
         }
     }
 }

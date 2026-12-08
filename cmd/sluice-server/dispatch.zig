@@ -102,9 +102,15 @@ pub fn dispatchPumpRequest(
         if (decision.is_preflight) {
             var resp = http_server.Response{ .status = 204 };
             endpoints.addCorsResponseHeaders(&resp, decision.allow_origin, vary_static_origin);
-            _ = resp.addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            const allowed_methods = if (operation == .sni_control)
+                "GET, PUT, DELETE, OPTIONS"
+            else
+                "GET, POST, OPTIONS";
+            _ = resp.addHeader("Access-Control-Allow-Methods", allowed_methods);
             const allowed_headers = if (operation == .route_control)
                 "Authorization, Content-Type, If-Match, Idempotency-Key, Sluice-Route-File-SHA256"
+            else if (operation == .sni_control)
+                "Authorization, Content-Type"
             else
                 "Authorization";
             _ = resp.addHeader("Access-Control-Allow-Headers", allowed_headers);
@@ -127,6 +133,40 @@ pub fn dispatchPumpRequest(
         var resp = http_server.Response{ .status = 429, .retry_after_sec = 1, .body = .{ .slice = "rate limited" } };
         endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
         observation.respond(pump, ev, &resp) catch {};
+        return;
+    }
+
+    if (operation == .sni_control) {
+        if (!pump.isLocalControlPeer(ev.conn_id) or
+            !http_middleware.checkCsrf(parsed_head.method, endpoints.findHeaderValue(req_slice, "Sec-Fetch-Site")))
+        {
+            observation.respond(pump, ev, &.{ .status = 403 }) catch {};
+            return;
+        }
+        if (parsed_head.early_data and !parsed_head.method.isIdempotent()) {
+            observation.respond(pump, ev, &.{ .status = 425 }) catch {};
+            return;
+        }
+        observation.admission.route = .{ .local = .sni };
+        var reply_buf: [state.sni.reply_bytes_max]u8 = undefined;
+        const reply = state.sni.handle(
+            io,
+            &pump.filter_ctx,
+            parsed_head.method,
+            request_path,
+            parsed_head.getHeader("Content-Type"),
+            req_slice[parsed_head.body_offset..],
+            &reply_buf,
+        );
+        var response = http_server.Response{
+            .status = reply.status,
+            .content_type = "application/json",
+            .body = .{ .slice = reply.body },
+        };
+        if (reply.allow) |allow_hdr| _ = response.addHeader("Allow", allow_hdr);
+        if (allow_origin) |origin| _ = response.addHeader("Access-Control-Allow-Origin", origin);
+        _ = response.addHeader("Cache-Control", "no-store");
+        observation.respond(pump, ev, &response) catch {};
         return;
     }
 

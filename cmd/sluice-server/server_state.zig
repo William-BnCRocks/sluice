@@ -17,6 +17,7 @@ const http_server = @import("http_server");
 const telemetry = @import("telemetry");
 
 pub const routes = @import("route_control.zig");
+pub const sni = @import("sni_control.zig");
 pub const meters = @import("request_metrics.zig");
 pub const admin_policy = @import("admin_policy.zig");
 pub const origin_queue = @import("origin_queue.zig");

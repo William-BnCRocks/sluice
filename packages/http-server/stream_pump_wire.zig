@@ -24,7 +24,7 @@ pub const h2_streams_max: u32 = 8;
 /// Per-connection-lifetime cap on timed-out or peer-reset incomplete HTTP/2 streams before evicting the slot.
 pub const h2_stream_timeouts_max: u8 = 2;
 pub const h2_method_bytes = http_wire.method_token_bytes_max;
-pub const h2_path_bytes = 256;
+pub const h2_path_bytes = 512;
 // A full DNS hostname, optional trailing dot, colon and five-digit port.
 pub const h2_authority_bytes = http_server.snapshot.host_bytes_max + 7;
 /// Ordinary request fields, kept in arrival order. Leaves room for a browser
@@ -33,7 +33,7 @@ pub const h2_authority_bytes = http_server.snapshot.host_bytes_max + 7;
 pub const h2_extra_header_bytes = 1536;
 pub const h2_extra_header_reserve_bytes = 768;
 pub const h2_auth_line_bytes = 512;
-pub const h2_body_bytes = 1024;
+pub const h2_body_bytes = 8 * 1024;
 pub const h2_raw_req_bytes: u32 = h2_method_bytes + h2_path_bytes + h2_authority_bytes +
     h2_extra_header_bytes + h2_auth_line_bytes + h2_body_bytes + "  HTTP/1.1\r\nHost: \r\nContent-Length: 65535\r\n\r\n".len;
 pub const h2_resp_buf_bytes: u32 = 4096;
@@ -618,7 +618,7 @@ test "HTTP/2 translation preserves a full set of bounded request fields" {
     // Only the four-digit Content-Length leaves a byte of the five-digit reserve unused.
     try std.testing.expectEqual(h2_raw_req_bytes - 1, raw.len);
     try std.testing.expect(std.mem.indexOf(u8, raw, &st.extra_hdrs) != null);
-    try std.testing.expect(std.mem.indexOf(u8, raw, "\r\nContent-Length: 1024\r\n\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, std.fmt.comptimePrint("\r\nContent-Length: {d}\r\n\r\n", .{h2_body_bytes})) != null);
     try std.testing.expect(std.mem.endsWith(u8, raw, &st.body_buf));
 }
 

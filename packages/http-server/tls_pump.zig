@@ -351,7 +351,9 @@ test "TlsPump stepPoll serves live TLS 1.3 under slowloris peers, enforces 413, 
         fn run(args: ServerArgs) void {
             var app: TestApp = .{};
             var ctx = AppCtx{ .name = "lockfree" };
-            var pump = TlsPump(16, 64).init(args.io, .{
+            const pump = std.testing.allocator.create(TlsPump(16, 64)) catch return;
+            defer std.testing.allocator.destroy(pump);
+            pump.initInPlace(args.io, .{
                 .idle_timeout_ns = 3_000_000_000,
                 .max_body_bytes = 64,
             }) catch return;
@@ -475,9 +477,9 @@ test "TlsPump negotiates ALPN h2, multiplexes concurrent HTTP/2 streams and refu
     if (!build_options.enable_tls or !build_options.enable_h2) return;
     const io = std.testing.io;
 
-    // The 256-byte route is the exact prefix of the 257-byte target, so truncation would reach it.
-    const full_path: []const u8 = &("/".* ++ @as([255]u8, @splat('t')));
-    const long_path: []const u8 = &(full_path[0..256].* ++ "x".*);
+    // The max-length route is the exact prefix of the overlong target, so truncation would reach it.
+    const full_path: []const u8 = &("/".* ++ @as([stream_pump.h2_path_bytes - 1]u8, @splat('t')));
+    const long_path: []const u8 = &(full_path[0..stream_pump.h2_path_bytes].* ++ "x".*);
     const FullTarget = struct {
         var hits: u32 = 0;
         fn handle(_: *const http_server.RequestContext) http_server.Response {

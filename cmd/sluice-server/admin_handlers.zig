@@ -354,7 +354,7 @@ pub fn h3AppDispatch(
         }
         if (!state.checkRateLimit(policy.io)) break :dispatch .{ .status = 429 };
         // Managed publication stays on its single TCP dispatcher.
-        if (operation == .route_control) break :dispatch .{ .status = 404 };
+        if (operation == .route_control or operation == .sni_control) break :dispatch .{ .status = 404 };
         if (request.early_data and !method.isIdempotent()) break :dispatch .{ .status = 425 };
         if (!http_middleware.checkCsrf(method, request.fetch_site)) break :dispatch .{ .status = 403 };
         observation.enterApplication(method, http_server.route_preview.pathWithoutQuery(request.path));
