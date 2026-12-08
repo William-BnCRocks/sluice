@@ -73,6 +73,13 @@ pub const CloseReason = enum(u8) {
     request_timeout = 9,
 };
 
+pub const RequestBodyRead = union(enum) {
+    bytes: usize,
+    would_block,
+    eof,
+    err,
+};
+
 pub const HttpRequestEvent = struct {
     conn_id: ConnId,
     slot_idx: u16,
@@ -80,6 +87,8 @@ pub const HttpRequestEvent = struct {
     raw_len: u32,
     now_ns: i64,
     peer_addr: core_io.Address = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 },
+    body_streaming: bool = false,
+    content_length: ?u64 = null,
 };
 
 pub const WsFrameEvent = struct {
@@ -506,11 +515,16 @@ pub const H2StreamSlot = struct {
     extra_hdrs_len: u16 = 0,
     authorization: [h2_auth_line_bytes - "authorization: \r\n".len]u8 = undefined,
     authorization_len: ?u16 = null,
-    content_length_hdr: ?u32 = null,
+    content_length_hdr: ?u64 = null,
     framing_error: bool = false,
     body_overflow: bool = false,
+    body_streaming: bool = false,
+    body_eof: bool = false,
+    body_err: bool = false,
     body_buf: [h2_body_bytes]u8 = @splat(0),
+    body_off: u16 = 0,
     body_len: u16 = 0,
+    body_received: u64 = 0,
     raw_req_buf: [h2_raw_req_bytes]u8 = @splat(0),
     raw_req_len: u16 = 0,
     resp_buf: [h2_resp_buf_bytes]u8 = @splat(0),
@@ -543,7 +557,12 @@ pub const H2StreamSlot = struct {
         self.content_length_hdr = null;
         self.framing_error = false;
         self.body_overflow = false;
+        self.body_streaming = false;
+        self.body_eof = false;
+        self.body_err = false;
+        self.body_off = 0;
         self.body_len = 0;
+        self.body_received = 0;
         self.raw_req_len = 0;
         self.resp_len = 0;
         self.resp_off = 0;
@@ -596,6 +615,50 @@ pub const H2StreamSlot = struct {
             @memcpy(self.raw_req_buf[pos .. pos + self.body_len], self.body_buf[0..self.body_len]);
             pos += self.body_len;
         }
+        self.raw_req_len = @intCast(pos);
+        return self.raw_req_len;
+    }
+
+    pub fn compactBodyBuf(self: *H2StreamSlot) void {
+        if (self.body_off == 0) return;
+        const rem = self.body_len - self.body_off;
+        if (rem > 0) {
+            std.mem.copyForwards(u8, self.body_buf[0..rem], self.body_buf[self.body_off..self.body_len]);
+        }
+        self.body_off = 0;
+        self.body_len = rem;
+    }
+
+    pub fn buildRawHttp1Head(self: *H2StreamSlot) u16 {
+        const meth = if (self.method_len > 0) self.method[0..self.method_len] else "GET";
+        const path = if (self.path_len > 0) self.path[0..self.path_len] else "/";
+        const host = if (self.authority_len > 0) self.authority[0..self.authority_len] else "localhost";
+        var pos: usize = 0;
+        const head = std.fmt.bufPrint(
+            self.raw_req_buf[pos..],
+            "{s} {s} HTTP/1.1\r\nHost: {s}\r\n",
+            .{ meth, path, host },
+        ) catch return 0;
+        pos += head.len;
+
+        if (self.authorization_len) |len| {
+            const auth = std.fmt.bufPrint(self.raw_req_buf[pos..], "authorization: {s}\r\n", .{self.authorization[0..len]}) catch return 0;
+            pos += auth.len;
+        }
+        if (pos + self.extra_hdrs_len > self.raw_req_buf.len) return 0;
+        @memcpy(self.raw_req_buf[pos .. pos + self.extra_hdrs_len], self.extra_hdrs[0..self.extra_hdrs_len]);
+        pos += self.extra_hdrs_len;
+        if (self.content_length_hdr) |cl_val| {
+            const cl = std.fmt.bufPrint(self.raw_req_buf[pos..], "Content-Length: {d}\r\n", .{cl_val}) catch return 0;
+            pos += cl.len;
+        } else {
+            const te = std.fmt.bufPrint(self.raw_req_buf[pos..], "Transfer-Encoding: chunked\r\n", .{}) catch return 0;
+            pos += te.len;
+        }
+        if (pos + 2 > self.raw_req_buf.len) return 0;
+        self.raw_req_buf[pos] = '\r';
+        self.raw_req_buf[pos + 1] = '\n';
+        pos += 2;
         self.raw_req_len = @intCast(pos);
         return self.raw_req_len;
     }
