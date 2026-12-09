@@ -672,7 +672,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_tests.step);
     }
 
-    const audit_step = b.step("audit", "Check formatting, boundary invariants, package tests, and cross-compile Windows core-io and client tests");
+    const audit_step = b.step("audit", "Check formatting, boundary invariants, package tests, and cross-compile Windows and mobile PIC client targets");
     const fmt_check = b.addFmt(.{
         .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("packages"), b.path("cmd"), b.path("examples"), b.path("tools") },
         .check = true,
@@ -707,14 +707,49 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(audit_boundaries_step);
     audit_step.dependOn(test_step);
     const windows = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows });
-    const win_options = b.addOptions();
-    addProtocolOptions(win_options, false, false, false, false, false);
-    const win = client_modules.forCoreTarget(b, windows, optimize, win_options.createModule());
+    const core_cross_options = b.addOptions();
+    addProtocolOptions(core_cross_options, false, false, false, false, false);
+    const core_cross_options_mod = core_cross_options.createModule();
+    const win = client_modules.forCoreTarget(b, windows, optimize, core_cross_options_mod, null);
     for ([_]*std.Build.Module{ win.core_io, win.client }) |mod| {
         const cross_tests = b.addTest(.{ .root_module = mod });
         _ = cross_tests.getEmittedBin();
         audit_step.dependOn(&cross_tests.step);
     }
+
+    const check_mobile_pic_step = b.step(
+        "check-mobile-pic",
+        "Cross-compile PIC-safe ReleaseSafe static libraries for the client module on aarch64-linux-android and aarch64-ios",
+    );
+    const MobilePicTarget = struct {
+        name: []const u8,
+        query: std.Target.Query,
+    };
+    const mobile_pic_targets = [_]MobilePicTarget{
+        .{ .name = "sluice-mobile-pic-android", .query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .android } },
+        .{ .name = "sluice-mobile-pic-ios", .query = .{ .cpu_arch = .aarch64, .os_tag = .ios } },
+    };
+    for (mobile_pic_targets) |mobile_target| {
+        const resolved = b.resolveTargetQuery(mobile_target.query);
+        const mobile_mods = client_modules.forCoreTarget(b, resolved, .ReleaseSafe, core_cross_options_mod, true);
+        const probe_mod = b.createModule(.{
+            .root_source_file = b.path("tests/mobile_pic_client.zig"),
+            .target = resolved,
+            .optimize = .ReleaseSafe,
+            .pic = true,
+            .imports = &.{
+                .{ .name = "client", .module = mobile_mods.client },
+            },
+        });
+        const probe_lib = b.addLibrary(.{
+            .name = mobile_target.name,
+            .linkage = .static,
+            .root_module = probe_mod,
+        });
+        _ = probe_lib.getEmittedBin();
+        check_mobile_pic_step.dependOn(&probe_lib.step);
+    }
+    audit_step.dependOn(check_mobile_pic_step);
 
     const enable_sinebar = b.option(
         bool,
@@ -891,13 +926,21 @@ const ClientModules = struct {
         mods.client.addImport("build_options", options);
     }
 
-    fn forCoreTarget(mods: ClientModules, b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, options: *std.Build.Module) ClientModules {
+    fn forCoreTarget(
+        mods: ClientModules,
+        b: *std.Build,
+        target: std.Build.ResolvedTarget,
+        optimize: std.builtin.OptimizeMode,
+        options: *std.Build.Module,
+        pic: ?bool,
+    ) ClientModules {
         var core: ClientModules = undefined;
         inline for (@typeInfo(ClientModules).@"struct".field_names) |name| {
             @field(core, name) = b.createModule(.{
                 .root_source_file = @field(mods, name).root_source_file,
                 .target = target,
                 .optimize = optimize,
+                .pic = pic,
             });
         }
         core.addImports(options);
