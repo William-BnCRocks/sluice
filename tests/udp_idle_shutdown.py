@@ -15,7 +15,9 @@ import signal
 import socket
 import ssl
 import struct
+from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 import threading
 import time
 
@@ -104,21 +106,25 @@ def finish(proc, reader):
 
 
 def start(binary, mask_sigio):
-    with sigio_blocked(mask_sigio):
-        proc = subprocess.Popen([binary, "--port", "0", "--admin-token", "fixture-token", "--h3-max", str(BUDGET),
-                                 "--stun-max", str(BUDGET), "--stun-port", "0"], stderr=subprocess.PIPE)
-    reader = None
-    try:
-        line = read_first_line(proc, time.monotonic() + STARTUP)
-        reader = threading.Thread(target=discard, args=(proc.stderr,), daemon=True)
-        reader.start()
-        match = re.search(r"listening on https://127\.0\.0\.1:(\d+) .*h3_max=(\d+) stun_max=(\d+)@(\d+)", line)
-        assert match, line
-        assert match.group(2) == match.group(3) == str(BUDGET), line
-        return proc, reader, int(match.group(1)), int(match.group(4))
-    except BaseException:
-        finish(proc, reader)
-        raise
+    with TemporaryDirectory() as token_dir:
+        token_file = Path(token_dir) / "admin.token"
+        token_file.write_text("fixture-token\n")
+        os.chmod(token_file, 0o600)
+        with sigio_blocked(mask_sigio):
+            proc = subprocess.Popen([binary, "--port", "0", "--admin-token-file", str(token_file), "--h3-max", str(BUDGET),
+                                     "--stun-max", str(BUDGET), "--stun-port", "0"], stderr=subprocess.PIPE)
+        reader = None
+        try:
+            line = read_first_line(proc, time.monotonic() + STARTUP)
+            reader = threading.Thread(target=discard, args=(proc.stderr,), daemon=True)
+            reader.start()
+            match = re.search(r"listening on https://127\.0\.0\.1:(\d+) .*h3_max=(\d+) stun_max=(\d+)@(\d+)", line)
+            assert match, line
+            assert match.group(2) == match.group(3) == str(BUDGET), line
+            return proc, reader, int(match.group(1)), int(match.group(4))
+        except BaseException:
+            finish(proc, reader)
+            raise
 
 
 def exercise(binary, port, stun_port):

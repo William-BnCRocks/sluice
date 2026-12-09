@@ -1,6 +1,7 @@
 """Verify complete HTTP/3 metrics scrapes with aioquic and a generated mutual-TLS chain."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -81,8 +82,11 @@ def run(binary, directory, count):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     origin = "https://app.example" if count == 1 else "https://" + "a" * (origin_limit(binary) - len("https://"))
+    token_file = directory / "admin.token"
+    token_file.write_text("fixture-token\n")
+    os.chmod(token_file, 0o600)
     proc = subprocess.Popen([binary, "--port", str(port), "--mtls-dir", str(chain), "--routes-file", str(table),
-                             "--admin-token", "fixture-token", "--cors-origin", origin, "--h3-max", "13"])
+                             "--admin-token-file", str(token_file), "--cors-origin", origin, "--h3-max", "13"])
     try:
         for _ in range(300):
             if proc.poll() is not None:
