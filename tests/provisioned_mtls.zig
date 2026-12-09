@@ -749,7 +749,8 @@ pub fn main(init: std.process.Init) !void {
     // No other option takes the identity source as its value.
     try fx.expectRefused("port-value.log", &.{ "--port", "--mtls-provisioned-dir", "operator" }, "--port requires a value");
     try fx.expectRefused("domain-value.log", &.{ "--port", "0", "--acme-domain", "--mtls-provisioned-dir", "operator" }, "--acme-domain requires a value");
-    try fx.expectRefused("token-value.log", &.{ "--port", "0", "--admin-token", "--mtls-provisioned-dir", "operator" }, "--admin-token requires a value");
+    try fx.expectRefused("token-value.log", &.{ "--port", "0", "--admin-token-file", "--mtls-provisioned-dir", "operator" }, "--admin-token-file requires a value");
+    try fx.expectRefused("inline-token.log", &.{ "--port", "0", "--admin-token", "fixture-secret", "--mtls-provisioned-dir", "operator" }, "InlineAdminTokenNotSupported");
     try fx.expectRefused("static-value.log", &.{ "--port", "0", "--static-dir", "--mtls-provisioned-dir", "operator" }, "--static-dir requires a value");
     if (exists(io, scratch, "--mtls-provisioned-dir")) return error.FixtureDirectoryCreated;
     if (!std.mem.eql(u8, &operator_before, &try snapshot(io, scratch, "operator"))) return error.OperatorMaterialChanged;
@@ -825,7 +826,9 @@ pub fn main(init: std.process.Init) !void {
         .key = try std.fmt.bufPrint(&rotated_paths[2], "{s}/rotated-client/client.key", .{scratch_path}),
     };
 
-    var rotating = try fx.start("rotating.log", &.{ "--port", "0", "--h3-max", "8", "--admin-token", rotation_token, "--mtls-provisioned-dir", "rotating" });
+    try acme.storage.writeFileAtomic(io, scratch, "admin.token", rotation_token);
+    try setMode(io, scratch, "admin.token", 0o600);
+    var rotating = try fx.start("rotating.log", &.{ "--port", "0", "--h3-max", "8", "--admin-token-file", "admin.token", "--mtls-provisioned-dir", "rotating" });
     var rotating_running = true;
     defer if (rotating_running) {
         _ = stop(io, &rotating.child) catch {};
@@ -928,7 +931,7 @@ pub fn main(init: std.process.Init) !void {
 
     try writeMaterial(io, scratch, "ca-gen-1", &ca_pem, "server.crt", &server_chain, "server.key", &server_key);
     try publishGeneration(io, scratch, "ca-gen-1", "ca-live");
-    var ca_server = try fx.start("ca-rotation.log", &.{ "--port", "0", "--h3-max", "64", "--admin-token", rotation_token, "--mtls-provisioned-dir", "ca-live" });
+    var ca_server = try fx.start("ca-rotation.log", &.{ "--port", "0", "--h3-max", "64", "--admin-token-file", "admin.token", "--mtls-provisioned-dir", "ca-live" });
     var ca_server_running = true;
     defer if (ca_server_running) {
         _ = stop(io, &ca_server.child) catch {};
@@ -1043,7 +1046,7 @@ pub fn main(init: std.process.Init) !void {
     if (!(try stop(io, &ca_server.child)).success()) return error.UnexpectedShutdown;
 
     // A start from the same set installs the intermediate anchor on both transports.
-    var anchored = try fx.start("intermediate-start.log", &.{ "--port", "0", "--h3-max", "8", "--admin-token", rotation_token, "--mtls-provisioned-dir", "ca-live" });
+    var anchored = try fx.start("intermediate-start.log", &.{ "--port", "0", "--h3-max", "8", "--admin-token-file", "admin.token", "--mtls-provisioned-dir", "ca-live" });
     var anchored_running = true;
     defer if (anchored_running) {
         _ = stop(io, &anchored.child) catch {};
@@ -1082,7 +1085,7 @@ pub fn main(init: std.process.Init) !void {
     var long_name_paths: [3][512]u8 = undefined;
     var long_name_client = try writeClient(io, scratch, scratch_path, "long-name-client", &ca_pem, &long_name_leaf, &inter, &long_name_paths);
 
-    var revoking = try fx.start("revocation.log", &.{ "--port", "0", "--h3-max", "32", "--admin-token", rotation_token, "--mtls-provisioned-dir", "operator" });
+    var revoking = try fx.start("revocation.log", &.{ "--port", "0", "--h3-max", "32", "--admin-token-file", "admin.token", "--mtls-provisioned-dir", "operator" });
     var revoking_running = true;
     defer if (revoking_running) {
         _ = stop(io, &revoking.child) catch {};
