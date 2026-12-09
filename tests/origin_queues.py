@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import socket
 import ssl
@@ -165,7 +166,10 @@ def run(binary, baseline, rounds, http2):
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
-        args = [binary, "--port", str(port), "--routes-file", str(table), "--admin-token", "fixture",
+        token_file = directory / "admin.token"
+        token_file.write_text("fixture\n")
+        os.chmod(token_file, 0o600)
+        args = [binary, "--port", str(port), "--routes-file", str(table), "--admin-token-file", str(token_file),
                 "--cors-origin", "https://app.example", "--io-timeout-ms", "1500"]
         if baseline:
             args.append("--disable-origin-queue")

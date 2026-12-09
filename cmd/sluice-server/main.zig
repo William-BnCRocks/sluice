@@ -21,6 +21,20 @@ pub fn main(init: std.process.Init) !void {
     var h3_probe_port: ?u16 = null;
     var h3_probe_path: []const u8 = "/healthz";
 
+    // Pre-scan all raw arguments so a preceding value-taking option cannot
+    // swallow an inline --admin-token flag and bypass rejection.
+    {
+        var scan = try init.minimal.args.iterateAllocator(init.gpa);
+        defer scan.deinit();
+        _ = scan.next();
+        while (scan.next()) |raw_arg| {
+            if (isInlineAdminTokenArg(raw_arg)) {
+                std.debug.print("sluice-server: --admin-token is not supported; pass --admin-token-file <path> instead\n", .{});
+                return error.InlineAdminTokenNotSupported;
+            }
+        }
+    }
+
     // Parsed once. Option values point into the iterator's storage on
     // Windows, so it lives until main returns, after every consumer.
     var args = try init.minimal.args.iterateAllocator(init.gpa);
@@ -114,9 +128,8 @@ pub fn main(init: std.process.Init) !void {
             if (try nextOperand(&args)) |b_str| cfg.max_body_bytes = std.fmt.parseInt(u32, b_str, 10) catch 12_288;
         } else if (std.mem.eql(u8, arg, "--admin-token-file")) {
             cfg.admin_token_path = try nextOperand(&args) orelse return error.MissingAdminTokenFile;
-        } else if (std.mem.eql(u8, arg, "--admin-token")) {
-            cfg.admin_token = try nextOperand(&args) orelse return error.MissingAdminToken;
-            if (cfg.admin_token.?.len == 0) return error.EmptyAdminToken;
+        } else if (try parseAdminTokenFileEquals(arg)) |token_path| {
+            cfg.admin_token_path = token_path;
         } else if (std.mem.eql(u8, arg, "--admin-listen")) {
             const value = args.next() orelse return error.MissingAdminListen;
             if (value.len == 0 or value[0] == '-') return error.MissingAdminListen;
@@ -154,13 +167,13 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(
             "sluice-server — TlsPump-powered single-binary direct-TLS 1.3 (TCP h2+h1+ws+sse, UDP h3+stun, ACME hot-swap, mTLS, Proxy, Static, Admin) server\n" ++
                 "Usage: sluice-server routes diff OLD.json NEW.json\n" ++
-                "       sluice-server [--routes-file TABLE.json --admin-token TOKEN] [--origin-queue-prototype]\n" ++
+                "       sluice-server [--routes-file TABLE.json --admin-token-file <file>] [--origin-queue-prototype]\n" ++
                 "       sluice-server [--port <port>] [--workers <1..16>] [--max-requests <n>] [--h3-max <n>]\n" ++
                 "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--static-root <dir>] [--rate-limit <burst>]\n" ++
                 "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>]\n" ++
                 "                     [--mtls-dir <dir> | --mtls-provisioned-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
-                "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>]\n" ++
+                "                     [--acme-domain <host>] [--admin-token-file <file>]\n" ++
                 "                     [--admin-listen <loopback:port> | --admin-unix <path>] [--http-listen <addr:port>]\n" ++
                 "                     [--http-redirect-port <port>] [--h3-probe <port> <path>]\n" ++
                 "                     [--otlp-endpoint http[s]://<host>[:port][/path]] [--otlp-timeout-ms <n>]\n" ++
@@ -208,7 +221,32 @@ pub fn main(init: std.process.Init) !void {
     try ingress.run(init.gpa, io, cfg);
 }
 
+fn isInlineAdminTokenArg(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--admin-token") or std.mem.startsWith(u8, arg, "--admin-token=");
+}
+
+fn parseAdminTokenFileEquals(arg: []const u8) error{MissingAdminTokenFile}!?[]const u8 {
+    const prefix = "--admin-token-file=";
+    if (!std.mem.startsWith(u8, arg, prefix)) return null;
+    const value = arg[prefix.len..];
+    if (value.len == 0) return error.MissingAdminTokenFile;
+    return value;
+}
+
 test "sluice-server CLI forwards nextOperand and CancelationSignalMask from ingress" {
     try std.testing.expect(@TypeOf(nextOperand) == @TypeOf(ingress.nextOperand));
     try std.testing.expect(CancelationSignalMask == ingress.CancelationSignalMask);
+}
+
+test "sluice-server CLI rejects inline --admin-token flags while allowing --admin-token-file" {
+    try std.testing.expect(isInlineAdminTokenArg("--admin-token"));
+    try std.testing.expect(isInlineAdminTokenArg("--admin-token=fixture-secret"));
+    try std.testing.expect(!isInlineAdminTokenArg("--admin-token-file"));
+    try std.testing.expect(!isInlineAdminTokenArg("--admin-token-file=/etc/sluice/admin.token"));
+    try std.testing.expectEqualStrings(
+        "/etc/sluice/admin.token",
+        (try parseAdminTokenFileEquals("--admin-token-file=/etc/sluice/admin.token")).?,
+    );
+    try std.testing.expectEqual(@as(?[]const u8, null), try parseAdminTokenFileEquals("--admin-token-file"));
+    try std.testing.expectError(error.MissingAdminTokenFile, parseAdminTokenFileEquals("--admin-token-file="));
 }

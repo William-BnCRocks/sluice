@@ -56,7 +56,28 @@ def run(binary, check_http2=False, check_http3=False):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
 
-        args = [binary, "--routes-file", str(old), "--admin-token", "local-test", "--port", str(port),
+        for bad_args in (
+            ["--port", "0", "--admin-token", "do-not-echo-secret"],
+            ["--port", "0", "--admin-token=do-not-echo-secret"],
+            ["--workers", "--admin-token=do-not-echo-secret", "--port", "0"],
+        ):
+            inline_probe = subprocess.run(
+                [binary, *bad_args],
+                capture_output=True, text=True, timeout=10,
+            )
+            assert inline_probe.returncode != 0, inline_probe
+            assert "InlineAdminTokenNotSupported" in inline_probe.stderr, inline_probe
+            assert "do-not-echo-secret" not in inline_probe.stderr and "do-not-echo-secret" not in inline_probe.stdout
+        empty_file_probe = subprocess.run(
+            [binary, "--port", "0", "--admin-token-file="],
+            capture_output=True, text=True, timeout=10,
+        )
+        assert empty_file_probe.returncode != 0, empty_file_probe
+        assert "MissingAdminTokenFile" in empty_file_probe.stderr, empty_file_probe
+        local_token_file = directory / "local-admin.token"
+        local_token_file.write_text("local-test\n")
+        os.chmod(local_token_file, 0o600)
+        args = [binary, "--routes-file", str(old), "--admin-token-file", str(local_token_file), "--port", str(port),
                 "--cors-origin", "https://allowed.example.test"]
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         tls.check_hostname = False
@@ -274,13 +295,13 @@ def run(binary, check_http2=False, check_http3=False):
         status, headers, live = request("/admin/routes", headers=auth)
         assert status == 200 and headers["ETag"] == limited_tag and live == initial
         stop()
-        args[:] = [binary, "--port", str(port), "--admin-token", "local-test"]
+        args[:] = [binary, "--port", str(port), f"--admin-token-file={local_token_file}"]
         stop = start()
         assert request("/metrics?view=app")[0] == 401
         assert request("/metrics?view=app", headers=auth)[0] == 200
         stop()
         args[:] = [binary, "--upstream", f"127.0.0.1:{first}", "--port", str(port),
-                   "--admin-token", "local-test"]
+                   "--admin-token-file", str(local_token_file)]
         stop = start()
         assert request("/metrics")[0] == 401
         assert request("/metrics?view=app")[0] == 401

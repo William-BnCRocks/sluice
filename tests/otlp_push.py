@@ -10,6 +10,7 @@ import signal
 import socket
 import ssl
 import subprocess
+from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 import time
 
@@ -366,8 +367,12 @@ def run(binary, http3):
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
+    token_dir = TemporaryDirectory()
+    token_file = Path(token_dir.name) / "admin.token"
+    token_file.write_text(TOKEN + "\n")
+    os.chmod(token_file, 0o600)
     # The collector is addressed by name, which a resolver helper process resolves.
-    args = [binary, "--port", str(port), "--admin-token", TOKEN,
+    args = [binary, "--port", str(port), "--admin-token-file", str(token_file),
             "--otlp-endpoint", f"http://localhost:{collector.port}/v1/traces", "--otlp-timeout-ms", "500"]
     if http3:
         args.extend(["--h3-max", "1"])
@@ -517,6 +522,7 @@ def run(binary, http3):
         client.close()
         stop(proc)
         collector.stop()
+        token_dir.cleanup()
 
 
 if __name__ == "__main__":

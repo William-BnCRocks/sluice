@@ -5,6 +5,7 @@ from email.parser import BytesHeaderParser
 from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -33,7 +34,11 @@ def service(binary, directory, origin):
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
-    args = [binary, "--port", str(port), "--admin-token", "fixture"]
+    token_dir = TemporaryDirectory()
+    token_file = Path(token_dir.name) / "admin.token"
+    token_file.write_text("fixture\n")
+    os.chmod(token_file, 0o600)
+    args = [binary, "--port", str(port), "--admin-token-file", str(token_file)]
     if directory is not None:
         args.extend(["--static-dir", str(directory)])
     if origin is not None:
@@ -53,6 +58,7 @@ def service(binary, directory, origin):
         yield port
     finally:
         stop(proc)
+        token_dir.cleanup()
 
 
 def startup_failure(binary, *args):
