@@ -62,6 +62,14 @@ pub const Key = struct {
         return key;
     }
 
+    pub fn initStatic(host: []const u8, path: []const u8, static_dir: []const u8) Key {
+        var key: Key = .{ .port = 0 };
+        key.host.setLower(host) catch unreachable;
+        key.path.set(path) catch unreachable;
+        key.upstream.set(static_dir) catch unreachable;
+        return key;
+    }
+
     fn eql(a: *const Key, b: *const Key) bool {
         return a.port == b.port and std.mem.eql(u8, a.host.slice(), b.host.slice()) and
             std.mem.eql(u8, a.path.slice(), b.path.slice()) and std.mem.eql(u8, a.upstream.slice(), b.upstream.slice());
@@ -280,4 +288,12 @@ test "a held request retains its route meter across replacement and reordering" 
     registry.finish(aborted, 5, true);
     try std.testing.expectEqual(@as(u64, 1), registry.slots[quick.proxy].counts.canceled);
     try std.testing.expectEqual(@as(u64, 1), registry.slots[quick.proxy].counts.hist.total_count);
+}
+
+test "Key.initStatic preserves directory case while lowercasing host" {
+    const a = Key.initStatic("App.Example", "/docs", "Sites/App");
+    const b = Key.initStatic("app.example", "/docs", "sites/app");
+    try std.testing.expectEqualStrings("app.example", a.host.slice());
+    try std.testing.expectEqualStrings("Sites/App", a.upstream.slice());
+    try std.testing.expect(!a.eql(&b));
 }

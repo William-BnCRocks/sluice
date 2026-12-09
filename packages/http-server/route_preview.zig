@@ -10,7 +10,7 @@ pub const Diagnostic = struct { route_index: usize, reason: []const u8 };
 pub const CompileOptions = struct {
     /// Permit per-route `static_dir` targets (must be true only when an operator
     /// `--static-root` jail is configured, or during offline `routes diff`).
-    allow_static_routes: bool = true,
+    allow_static_routes: bool = false,
 };
 
 const Binding = struct {
@@ -141,7 +141,7 @@ fn sortStrings(strings: *Strings) void {
 
 const Destination = union(enum) {
     upstream: struct { host: []const u8, port: u16 },
-    static: struct { static_dir: []const u8, spa_fallback: bool },
+    static: struct { path_prefix: []const u8, static_dir: []const u8, spa_fallback: bool },
 
     pub fn jsonStringify(self: Destination, jw: anytype) !void {
         switch (self) {
@@ -154,7 +154,7 @@ const Destination = union(enum) {
 fn destination(route: ?*const snap.IngressRoute) ?Destination {
     const r = route orelse return null;
     if (r.is_static) {
-        return .{ .static = .{ .static_dir = r.static_dir.slice(), .spa_fallback = r.spa_fallback } };
+        return .{ .static = .{ .path_prefix = r.path_prefix.slice(), .static_dir = r.static_dir.slice(), .spa_fallback = r.spa_fallback } };
     }
     const host = r.upstream_host.slice();
     return .{ .upstream = .{ .host = if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host, .port = r.upstream_port } };
@@ -168,7 +168,9 @@ fn same(a: ?Destination, b: ?Destination) bool {
             .static => false,
         },
         .static => |sa| switch (b.?) {
-            .static => |sb| sa.spa_fallback == sb.spa_fallback and std.mem.eql(u8, sa.static_dir, sb.static_dir),
+            .static => |sb| sa.spa_fallback == sb.spa_fallback and
+                std.mem.eql(u8, sa.path_prefix, sb.path_prefix) and
+                std.mem.eql(u8, sa.static_dir, sb.static_dir),
             .upstream => false,
         },
     };
@@ -296,15 +298,21 @@ test "route_preview compiles static_dir routes, enforces allow_static_routes, an
     const static_doc =
         \\{"routes":[{"host":"app.example.test","path_prefix":"/","static_dir":"sites/app","spa_fallback":true}]}
     ;
-    // Fail closed when allow_static_routes is false.
-    try std.testing.expectError(error.InvalidRoute, compileWithOptions(gpa, static_doc, old, &why, .{ .allow_static_routes = false }));
+    // Default compile fails closed when allow_static_routes is not opted in.
+    try std.testing.expectError(error.InvalidRoute, compile(gpa, static_doc, old, &why));
     try std.testing.expectEqualStrings("static_root_not_configured", why.?.reason);
 
-    // Reject conflicting upstream + static_dir.
+    // Reject conflicting upstream + static_dir and strip_prefix on static_dir.
     const both_doc =
         \\{"routes":[{"host":"app.example.test","upstream_host":"127.0.0.1","upstream_port":9001,"static_dir":"sites/app"}]}
     ;
-    try std.testing.expectError(error.InvalidRoute, compile(gpa, both_doc, old, &why));
+    try std.testing.expectError(error.InvalidRoute, compileWithOptions(gpa, both_doc, old, &why, .{ .allow_static_routes = true }));
+    try std.testing.expectEqualStrings("conflicting_route_target", why.?.reason);
+
+    const strip_static_doc =
+        \\{"routes":[{"host":"app.example.test","path_prefix":"/docs","static_dir":"sites/app","strip_prefix":true}]}
+    ;
+    try std.testing.expectError(error.InvalidRoute, compileWithOptions(gpa, strip_static_doc, old, &why, .{ .allow_static_routes = true }));
     try std.testing.expectEqualStrings("conflicting_route_target", why.?.reason);
 
     // Diff upstream -> static_dir change.
@@ -312,11 +320,24 @@ test "route_preview compiles static_dir routes, enforces allow_static_routes, an
         \\{"routes":[{"host":"app.example.test","path_prefix":"/","upstream_host":"127.0.0.1","upstream_port":9001}]}
     ;
     try compile(gpa, up_doc, old, &why);
-    try compile(gpa, static_doc, new, &why);
+    try compileWithOptions(gpa, static_doc, new, &why, .{ .allow_static_routes = true });
     var buf: [1024]u8 = undefined;
     var out = std.Io.Writer.fixed(&buf);
     try diff(gpa, old, new, &out);
     const text = out.buffered();
     try std.testing.expect(std.mem.indexOf(u8, text, "\"static_dir\":\"sites/app\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\"spa_fallback\":true") != null);
+
+    // Diff static route adding a narrower path_prefix pointing at the same static_dir emits a change row.
+    const static_with_guide =
+        \\{"routes":[{"host":"app.example.test","path_prefix":"/","static_dir":"sites/app","spa_fallback":true},{"host":"app.example.test","path_prefix":"/guide","static_dir":"sites/app","spa_fallback":true}]}
+    ;
+    try compileWithOptions(gpa, static_doc, old, &why, .{ .allow_static_routes = true });
+    try compileWithOptions(gpa, static_with_guide, new, &why, .{ .allow_static_routes = true });
+    var buf2: [1024]u8 = undefined;
+    var out2 = std.Io.Writer.fixed(&buf2);
+    try diff(gpa, old, new, &out2);
+    const text2 = out2.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, text2, "\"path\":\"/guide\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text2, "\"path_prefix\":\"/guide\"") != null);
 }
