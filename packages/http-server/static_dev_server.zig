@@ -3,11 +3,13 @@
 //!
 //! Designed for local web and WebAssembly development workflows (`zig build serve`):
 //! - Ordered multi-root directory lookup (e.g., overlay source assets before build output).
-//! - Extension-based MIME table covering HTML, JS/MJS, WASM, glTF/GLB, CSS, JSON, and images.
+//! - Extension-based MIME table covering HTML, JS/MJS, WASM, glTF/GLB, video/audio, CSS, JSON, and images.
 //! - `Cache-Control: no-store` by default so rebuilt bundles are never cached stale.
+//! - O(1) stat-based weak `ETag` (`If-None-Match` -> `304 Not Modified`) and RFC 9110 single-range
+//!   `Range: bytes=...` (`206 Partial Content`, `Accept-Ranges: bytes`, `416 Range Not Satisfiable`).
 //! - Strict path canonicalization (`..`, `\`, `:`, NUL, control bytes, percent-encoded traversal)
 //!   and `O_NOFOLLOW` / `O_NONBLOCK` regular-file enforcement.
-//! - Bounded fixed-buffer streaming so large `.wasm` / `.glb` files serve without heap allocation.
+//! - Bounded fixed-buffer streaming so large `.wasm` / `.glb` / `.mp4` files serve without heap allocation.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -66,11 +68,24 @@ pub fn contentTypeForPath(path: []const u8) []const u8 {
     if (std.ascii.eqlIgnoreCase(ext, "svg")) return "image/svg+xml";
     if (std.ascii.eqlIgnoreCase(ext, "gif")) return "image/gif";
     if (std.ascii.eqlIgnoreCase(ext, "ico")) return "image/x-icon";
+    if (std.ascii.eqlIgnoreCase(ext, "mp4") or std.ascii.eqlIgnoreCase(ext, "m4v")) return "video/mp4";
+    if (std.ascii.eqlIgnoreCase(ext, "webm")) return "video/webm";
+    if (std.ascii.eqlIgnoreCase(ext, "mov")) return "video/quicktime";
+    if (std.ascii.eqlIgnoreCase(ext, "mp3")) return "audio/mpeg";
+    if (std.ascii.eqlIgnoreCase(ext, "ogg")) return "audio/ogg";
+    if (std.ascii.eqlIgnoreCase(ext, "wav")) return "audio/wav";
     if (std.ascii.eqlIgnoreCase(ext, "woff2")) return "font/woff2";
     if (std.ascii.eqlIgnoreCase(ext, "woff")) return "font/woff";
     if (std.ascii.eqlIgnoreCase(ext, "txt")) return "text/plain; charset=utf-8";
     if (std.ascii.eqlIgnoreCase(ext, "xml")) return "application/xml; charset=utf-8";
     return "application/octet-stream";
+}
+
+/// Formats an O(1) stat-based weak entity tag (`W/"<size_hex>-<mtime_hex>-<ctime_hex>-<inode_hex>"`) without reading file bytes.
+pub fn formatWeakEtag(size: u64, mtime_ns: i96, ctime_ns: i96, inode: u64, out: []u8) std.fmt.BufPrintError![]const u8 {
+    const mtime_bits: u96 = @bitCast(mtime_ns);
+    const ctime_bits: u96 = @bitCast(ctime_ns);
+    return std.fmt.bufPrint(out, "W/\"{x}-{x}-{x}-{x}\"", .{ size, mtime_bits, ctime_bits, inode });
 }
 
 pub const cache_control_bytes_max: usize = 256;
@@ -217,6 +232,9 @@ fn isValidPathSegment(seg: []const u8) bool {
 fn openRegularUnderRoot(io: std.Io, root_path: []const u8, rel_path: []const u8) OpenError!struct {
     file: std.Io.File,
     size: u64,
+    mtime_ns: i96,
+    ctime_ns: i96,
+    inode: u64,
 } {
     if (rel_path.len == 0) return error.InvalidPath;
 
@@ -258,12 +276,19 @@ fn openRegularUnderRoot(io: std.Io, root_path: []const u8, rel_path: []const u8)
     const st = file.stat(io) catch return error.NotFound;
     if (st.kind == .directory) return error.IsDir;
     if (st.kind != .file) return error.NotRegularFile;
-    return .{ .file = file, .size = st.size };
+    const inode_u64: u64 = if (@typeInfo(@TypeOf(st.inode)).int.signedness == .signed)
+        @bitCast(st.inode)
+    else
+        st.inode;
+    return .{ .file = file, .size = st.size, .mtime_ns = st.mtime.nanoseconds, .ctime_ns = st.ctime.nanoseconds, .inode = inode_u64 };
 }
 
 const ResolvedAsset = struct {
     file: std.Io.File,
     size: u64,
+    mtime_ns: i96,
+    ctime_ns: i96,
+    inode: u64,
     served_path_len: usize,
 };
 
@@ -278,7 +303,7 @@ fn openFromOrderedRoots(
         if (root_path.len == 0) continue;
         if (openRegularUnderRoot(io, root_path, rel_path)) |opened| {
             @memcpy(served_path_buf[0..rel_path.len], rel_path);
-            return .{ .file = opened.file, .size = opened.size, .served_path_len = rel_path.len };
+            return .{ .file = opened.file, .size = opened.size, .mtime_ns = opened.mtime_ns, .ctime_ns = opened.ctime_ns, .inode = opened.inode, .served_path_len = rel_path.len };
         } else |err| switch (err) {
             error.SymlinkRejected, error.NotRegularFile, error.InvalidPath => return err,
             error.IsDir => {
@@ -288,7 +313,7 @@ fn openFromOrderedRoots(
                     @memcpy(served_path_buf[rel_path.len + 1 .. rel_path.len + 1 + index_file.len], index_file);
                     const sub = served_path_buf[0 .. rel_path.len + 1 + index_file.len];
                     if (openRegularUnderRoot(io, root_path, sub)) |opened_idx| {
-                        return .{ .file = opened_idx.file, .size = opened_idx.size, .served_path_len = sub.len };
+                        return .{ .file = opened_idx.file, .size = opened_idx.size, .mtime_ns = opened_idx.mtime_ns, .ctime_ns = opened_idx.ctime_ns, .inode = opened_idx.inode, .served_path_len = sub.len };
                     } else |idx_err| switch (idx_err) {
                         error.SymlinkRejected, error.NotRegularFile, error.InvalidPath => return idx_err,
                         error.NotFound, error.IsDir => {},
@@ -311,7 +336,7 @@ fn sendSimpleResponse(
     is_head: bool,
     write_timeout_ms: u32,
 ) void {
-    var hdr_buf: [512]u8 = undefined;
+    var hdr_buf: [1024]u8 = undefined;
     const reason = serve_wire.statusReason(status);
     const head = if (extra_header) |eh|
         std.fmt.bufPrint(
@@ -330,6 +355,86 @@ fn sendSimpleResponse(
     if (!is_head and body.len > 0) {
         _ = serve_wire.writePlainAll(io, stream, body, write_timeout_ms, null);
     }
+}
+
+fn sendNotModifiedResponse(
+    io: std.Io,
+    stream: *const core_io.os_driver.TcpStream,
+    etag: []const u8,
+    cache_control: []const u8,
+    write_timeout_ms: u32,
+) void {
+    var hdr_buf: [1024]u8 = undefined;
+    const head = std.fmt.bufPrint(
+        &hdr_buf,
+        "HTTP/1.1 304 Not Modified\r\nETag: {s}\r\nCache-Control: {s}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        .{ etag, cache_control },
+    ) catch return;
+    _ = serve_wire.writePlainAll(io, stream, head, write_timeout_ms, null);
+}
+
+fn sendRangeNotSatisfiableResponse(
+    io: std.Io,
+    stream: *const core_io.os_driver.TcpStream,
+    total_size: u64,
+    cache_control: []const u8,
+    write_timeout_ms: u32,
+) void {
+    const body = "range not satisfiable";
+    var hdr_buf: [1024]u8 = undefined;
+    const head = std.fmt.bufPrint(
+        &hdr_buf,
+        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nContent-Range: bytes */{d}\r\nAccept-Ranges: bytes\r\nCache-Control: {s}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        .{ body.len, total_size, cache_control },
+    ) catch return;
+    if (!serve_wire.writePlainAll(io, stream, head, write_timeout_ms, null)) return;
+    _ = serve_wire.writePlainAll(io, stream, body, write_timeout_ms, null);
+}
+
+fn streamFileSlice(
+    io: std.Io,
+    stream: *const core_io.os_driver.TcpStream,
+    file: std.Io.File,
+    start_offset: u64,
+    total_len: u64,
+    chunk_buf: *[stream_chunk_bytes]u8,
+    write_timeout_ms: u32,
+) void {
+    var offset = start_offset;
+    var remaining = total_len;
+    while (remaining > 0) {
+        const want: usize = @intCast(@min(remaining, chunk_buf.len));
+        const got = file.readPositionalAll(io, chunk_buf[0..want], offset) catch return;
+        if (got == 0) return;
+        if (!serve_wire.writePlainAll(io, stream, chunk_buf[0..got], write_timeout_ms, null)) return;
+        offset += got;
+        remaining -= got;
+    }
+}
+
+/// RFC 9110 §13.1.1: If-Match requires strong comparison. Since static_dev_server emits a
+/// weak ETag, only `*` matches an existing file; any explicit tag fails with 412.
+fn ifMatchSatisfied(parsed: *const http_wire.ParsedRequest) bool {
+    var saw_if_match = false;
+    for (parsed.headers[0..parsed.header_count]) |hdr| {
+        if (!std.ascii.eqlIgnoreCase(hdr.name, "if-match")) continue;
+        saw_if_match = true;
+        var it = std.mem.splitScalar(u8, hdr.value, ',');
+        while (it.next()) |raw_item| {
+            const item = std.mem.trim(u8, raw_item, " \t");
+            if (std.mem.eql(u8, item, "*")) return true;
+        }
+    }
+    return !saw_if_match;
+}
+
+/// Evaluates all `If-None-Match` header lines in the request (RFC 9110 §5.3).
+fn ifNoneMatchMatches(parsed: *const http_wire.ParsedRequest, etag: []const u8) bool {
+    for (parsed.headers[0..parsed.header_count]) |hdr| {
+        if (!std.ascii.eqlIgnoreCase(hdr.name, "if-none-match")) continue;
+        if (http_middleware.etagMatches(hdr.value, etag)) return true;
+    }
+    return false;
 }
 
 fn handleConnection(
@@ -384,11 +489,55 @@ fn handleConnection(
     defer asset.file.close(io);
 
     const content_type = contentTypeForPath(served_path_buf[0..asset.served_path_len]);
-    var hdr_buf: [512]u8 = undefined;
+    var etag_buf: [128]u8 = undefined;
+    const etag = formatWeakEtag(asset.size, asset.mtime_ns, asset.ctime_ns, asset.inode, &etag_buf) catch {
+        sendSimpleResponse(io, stream, 500, "header format error", null, cfg.cache_control, is_head, cfg.write_timeout_ms);
+        return;
+    };
+
+    if (!ifMatchSatisfied(&parsed)) {
+        sendSimpleResponse(io, stream, 412, "precondition failed", null, cfg.cache_control, is_head, cfg.write_timeout_ms);
+        return;
+    }
+
+    if (ifNoneMatchMatches(&parsed, etag)) {
+        sendNotModifiedResponse(io, stream, etag, cfg.cache_control, cfg.write_timeout_ms);
+        return;
+    }
+
+    var hdr_buf: [1024]u8 = undefined;
+
+    // RFC 9110 §13.1.5: If-Range requires strong comparison, which a weak ETag can never satisfy;
+    // when If-Range is present we ignore Range and return the full 200 OK representation.
+    if (!is_head and parsed.getHeader("if-range") == null) {
+        if (parsed.getHeader("range")) |range_hdr| {
+            if (http_middleware.parseByteRange(range_hdr, asset.size)) |br| {
+                const range_len = br.length();
+                const head_206 = std.fmt.bufPrint(
+                    &hdr_buf,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nContent-Range: bytes {d}-{d}/{d}\r\nAccept-Ranges: bytes\r\nETag: {s}\r\nCache-Control: {s}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                    .{ content_type, range_len, br.start, br.end_inclusive, asset.size, etag, cfg.cache_control },
+                ) catch {
+                    sendSimpleResponse(io, stream, 500, "header format error", null, cfg.cache_control, false, cfg.write_timeout_ms);
+                    return;
+                };
+                if (!serve_wire.writePlainAll(io, stream, head_206, cfg.write_timeout_ms, null)) return;
+                streamFileSlice(io, stream, asset.file, br.start, range_len, chunk_buf, cfg.write_timeout_ms);
+                return;
+            } else |err| switch (err) {
+                error.RangeNotSatisfiable => {
+                    sendRangeNotSatisfiableResponse(io, stream, asset.size, cfg.cache_control, cfg.write_timeout_ms);
+                    return;
+                },
+                error.InvalidRange => {},
+            }
+        }
+    }
+
     const head = std.fmt.bufPrint(
         &hdr_buf,
-        "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: {s}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        .{ content_type, asset.size, cfg.cache_control },
+        "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nAccept-Ranges: bytes\r\nETag: {s}\r\nCache-Control: {s}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        .{ content_type, asset.size, etag, cfg.cache_control },
     ) catch {
         sendSimpleResponse(io, stream, 500, "header format error", null, cfg.cache_control, is_head, cfg.write_timeout_ms);
         return;
@@ -397,15 +546,7 @@ fn handleConnection(
     if (!serve_wire.writePlainAll(io, stream, head, cfg.write_timeout_ms, null)) return;
     if (is_head) return;
 
-    var offset: u64 = 0;
-    while (offset < asset.size) {
-        const remaining = asset.size - offset;
-        const want: usize = @intCast(@min(remaining, chunk_buf.len));
-        const got = asset.file.readPositionalAll(io, chunk_buf[0..want], offset) catch return;
-        if (got == 0) return;
-        if (!serve_wire.writePlainAll(io, stream, chunk_buf[0..got], cfg.write_timeout_ms, null)) return;
-        offset += got;
-    }
+    streamFileSlice(io, stream, asset.file, 0, asset.size, chunk_buf, cfg.write_timeout_ms);
 }
 
 /// Validates `cfg` and binds a `TcpListener` on `cfg.host:cfg.port`.
@@ -482,8 +623,32 @@ test "contentTypeForPath covers web, WASM, and 3D asset MIME types" {
     try std.testing.expectEqualStrings("text/css; charset=utf-8", contentTypeForPath("style.css"));
     try std.testing.expectEqualStrings("application/json; charset=utf-8", contentTypeForPath("manifest.json"));
     try std.testing.expectEqualStrings("image/png", contentTypeForPath("tex/albedo.png"));
+    try std.testing.expectEqualStrings("image/jpeg", contentTypeForPath("photos/hero.JPG"));
+    try std.testing.expectEqualStrings("video/mp4", contentTypeForPath("media/clip.mp4"));
+    try std.testing.expectEqualStrings("video/mp4", contentTypeForPath("media/clip.m4v"));
+    try std.testing.expectEqualStrings("video/webm", contentTypeForPath("media/clip.webm"));
+    try std.testing.expectEqualStrings("video/quicktime", contentTypeForPath("media/clip.mov"));
+    try std.testing.expectEqualStrings("audio/mpeg", contentTypeForPath("audio/theme.mp3"));
+    try std.testing.expectEqualStrings("audio/ogg", contentTypeForPath("audio/theme.ogg"));
+    try std.testing.expectEqualStrings("audio/wav", contentTypeForPath("audio/sfx.wav"));
     try std.testing.expectEqualStrings("application/octet-stream", contentTypeForPath("assets/README"));
     try std.testing.expectEqualStrings("application/octet-stream", contentTypeForPath("dir.v1/noext"));
+}
+
+test "formatWeakEtag formats O(1) stat-based weak ETags deterministically and reflects ctime/inode changes" {
+    var buf1: [128]u8 = undefined;
+    var buf2: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("W/\"100-2a-3b-7\"", try formatWeakEtag(256, 42, 59, 7, &buf1));
+    try std.testing.expectEqualStrings("W/\"0-0-0-0\"", try formatWeakEtag(0, 0, 0, 0, &buf1));
+    const a = try formatWeakEtag(256, 42, 59, 7, &buf1);
+    const b = try formatWeakEtag(256, 42, 60, 7, &buf2);
+    try std.testing.expect(!std.mem.eql(u8, a, b));
+    const c = try formatWeakEtag(256, 42, 59, 8, &buf2);
+    try std.testing.expect(!std.mem.eql(u8, a, c));
+    var neg_buf: [128]u8 = undefined;
+    const neg = try formatWeakEtag(10, -1, -2, 3, &neg_buf);
+    try std.testing.expect(std.mem.startsWith(u8, neg, "W/\"a-"));
+    try std.testing.expect(std.mem.endsWith(u8, neg, "-3\""));
 }
 
 test "resolvePath decodes safe percent escapes, maps index files, and rejects traversal, drive prefixes, and control bytes" {
@@ -691,5 +856,219 @@ test "static_dev_server serves ordered roots, percent-encoded names, absolute-fo
         const raw = try sendRawHttp1ForTest(io, addr, "POST /index.html HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", &resp_buf);
         try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 405 Method Not Allowed\r\n"));
         try std.testing.expect(std.mem.indexOf(u8, raw, "Allow: GET, HEAD\r\n") != null);
+    }
+}
+
+fn extractHeaderValueForTest(raw_resp: []const u8, name: []const u8) ?[]const u8 {
+    const head_end = std.mem.indexOf(u8, raw_resp, "\r\n\r\n") orelse return null;
+    const head = raw_resp[0..head_end];
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], name)) {
+            return std.mem.trim(u8, line[colon + 1 ..], " \t");
+        }
+    }
+    return null;
+}
+
+test "static_dev_server serves byte-range 206, 304 ETag, 416 unsatisfiable, and multi-chunk binary media over loopback TCP" {
+    if (comptime builtin.os.tag == .windows) return;
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "media");
+
+    // 40 KiB binary .mp4 fixture (>2x the 16 KiB stream chunk buffer) to verify multi-chunk 206 streaming.
+    var mp4_bytes: [40 * 1024 + 37]u8 = undefined;
+    for (&mp4_bytes, 0..) |*b, i| b.* = @truncate((i *% 53) +% 19);
+    @memcpy(mp4_bytes[4..8], "ftyp");
+    try tmp.dir.writeFile(io, .{ .sub_path = "media/clip.mp4", .data = &mp4_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "media/empty.bin", .data = "" });
+
+    var media_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const media_path = media_path_buf[0..try tmp.dir.realPathFile(io, "media", &media_path_buf)];
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
+    defer listener.close(io);
+    const addr = listener.bound_addr;
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const roots = [_][]const u8{media_path};
+
+    const ServerThread = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        roots: []const []const u8,
+        stop_flag: *const std.atomic.Value(bool),
+
+        fn main(self: @This()) void {
+            runListener(self.io, self.listener, .{
+                .roots = self.roots,
+                .read_timeout_ms = 2_000,
+                .write_timeout_ms = 2_000,
+                .stop_flag = self.stop_flag,
+            }) catch {};
+        }
+    };
+
+    const thread = try std.Thread.spawn(.{}, ServerThread.main, .{ServerThread{
+        .io = io,
+        .listener = &listener,
+        .roots = &roots,
+        .stop_flag = &stop_flag,
+    }});
+    defer {
+        stop_flag.store(true, .release);
+        thread.join();
+    }
+
+    var resp_buf: [48 * 1024]u8 = undefined;
+    var etag_copy_buf: [128]u8 = undefined;
+    var etag_slice: []const u8 = "";
+
+    // 1. HEAD /clip.mp4 advertises video/mp4, Accept-Ranges: bytes, ETag, and full Content-Length with 0 body bytes.
+    {
+        const raw = try sendRawHttp1ForTest(io, addr, "HEAD /clip.mp4 HTTP/1.1\r\nHost: localhost\r\n\r\n", &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expectEqualStrings("video/mp4", extractHeaderValueForTest(raw, "Content-Type") orelse "");
+        try std.testing.expectEqualStrings("bytes", extractHeaderValueForTest(raw, "Accept-Ranges") orelse "");
+        const etag = extractHeaderValueForTest(raw, "ETag") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.startsWith(u8, etag, "W/\""));
+        @memcpy(etag_copy_buf[0..etag.len], etag);
+        etag_slice = etag_copy_buf[0..etag.len];
+        try std.testing.expect(std.mem.endsWith(u8, raw, "\r\n\r\n"));
+    }
+
+    // 2. GET with Range: bytes=0-1023 returns 206 Partial Content and exact initial 1024 bytes.
+    {
+        const raw = try sendRawHttp1ForTest(io, addr, "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1023\r\n\r\n", &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 206 Partial Content\r\n"));
+        try std.testing.expectEqualStrings("video/mp4", extractHeaderValueForTest(raw, "Content-Type") orelse "");
+        try std.testing.expectEqualStrings("1024", extractHeaderValueForTest(raw, "Content-Length") orelse "");
+        try std.testing.expectEqualStrings("bytes 0-1023/40997", extractHeaderValueForTest(raw, "Content-Range") orelse "");
+        try std.testing.expectEqualStrings("bytes", extractHeaderValueForTest(raw, "Accept-Ranges") orelse "");
+        try std.testing.expectEqualStrings(etag_slice, extractHeaderValueForTest(raw, "ETag") orelse "");
+        const body_start = (std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult) + 4;
+        try std.testing.expectEqualSlices(u8, mp4_bytes[0..1024], raw[body_start..]);
+    }
+
+    // 3. Mid-file multi-chunk Range (>16 KiB) streams exact byte slice across chunk boundaries.
+    {
+        const raw = try sendRawHttp1ForTest(io, addr, "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=10000-29999\r\n\r\n", &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 206 Partial Content\r\n"));
+        try std.testing.expectEqualStrings("20000", extractHeaderValueForTest(raw, "Content-Length") orelse "");
+        try std.testing.expectEqualStrings("bytes 10000-29999/40997", extractHeaderValueForTest(raw, "Content-Range") orelse "");
+        const body_start = (std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult) + 4;
+        try std.testing.expectEqualSlices(u8, mp4_bytes[10000..30000], raw[body_start..]);
+    }
+
+    // 4. Suffix Range: bytes=-256 returns the exact final 256 bytes.
+    {
+        const raw = try sendRawHttp1ForTest(io, addr, "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=-256\r\n\r\n", &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 206 Partial Content\r\n"));
+        try std.testing.expectEqualStrings("256", extractHeaderValueForTest(raw, "Content-Length") orelse "");
+        try std.testing.expectEqualStrings("bytes 40741-40996/40997", extractHeaderValueForTest(raw, "Content-Range") orelse "");
+        const body_start = (std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult) + 4;
+        try std.testing.expectEqualSlices(u8, mp4_bytes[mp4_bytes.len - 256 ..], raw[body_start..]);
+    }
+
+    // 5. Out-of-bounds Range returns 416 Range Not Satisfiable with Content-Range: bytes */<total>.
+    {
+        const raw = try sendRawHttp1ForTest(io, addr, "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=999999-\r\n\r\n", &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 416 Range Not Satisfiable\r\n"));
+        try std.testing.expectEqualStrings("bytes */40997", extractHeaderValueForTest(raw, "Content-Range") orelse "");
+        try std.testing.expectEqualStrings("bytes", extractHeaderValueForTest(raw, "Accept-Ranges") orelse "");
+    }
+
+    // 6. Range on 0-byte file returns 416 Range Not Satisfiable with Content-Range: bytes */0.
+    {
+        const raw = try sendRawHttp1ForTest(io, addr, "GET /empty.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-0\r\n\r\n", &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 416 Range Not Satisfiable\r\n"));
+        try std.testing.expectEqualStrings("bytes */0", extractHeaderValueForTest(raw, "Content-Range") orelse "");
+    }
+
+    // 7. If-None-Match matching ETag returns 304 Not Modified with 0 body bytes (precedence over Range).
+    {
+        var req_buf: [256]u8 = undefined;
+        const req = try std.fmt.bufPrint(
+            &req_buf,
+            "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {s}\r\nRange: bytes=0-15\r\n\r\n",
+            .{etag_slice},
+        );
+        const raw = try sendRawHttp1ForTest(io, addr, req, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 304 Not Modified\r\n"));
+        try std.testing.expectEqualStrings(etag_slice, extractHeaderValueForTest(raw, "ETag") orelse "");
+        try std.testing.expect(std.mem.endsWith(u8, raw, "\r\n\r\n"));
+    }
+
+    // 8. Malformed or multi-range Range header ignores Range and serves full 200 OK.
+    {
+        const raw = try sendRawHttp1ForTest(io, addr, "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-10, 20-30\r\n\r\n", &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+        const body_start = (std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult) + 4;
+        try std.testing.expectEqualSlices(u8, &mp4_bytes, raw[body_start..]);
+    }
+
+    // 9. If-Range with weak ETag falls back to full 200 OK per RFC 9110 §13.1.5.
+    {
+        var req_buf: [256]u8 = undefined;
+        const req = try std.fmt.bufPrint(
+            &req_buf,
+            "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nIf-Range: {s}\r\nRange: bytes=0-15\r\n\r\n",
+            .{etag_slice},
+        );
+        const raw = try sendRawHttp1ForTest(io, addr, req, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+        const body_start = (std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult) + 4;
+        try std.testing.expectEqualSlices(u8, &mp4_bytes, raw[body_start..]);
+    }
+
+    // 10. Multiple If-None-Match header lines: match on second line still returns 304 Not Modified.
+    {
+        var req_buf: [320]u8 = undefined;
+        const req = try std.fmt.bufPrint(
+            &req_buf,
+            "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"other\"\r\nIf-None-Match: {s}\r\n\r\n",
+            .{etag_slice},
+        );
+        const raw = try sendRawHttp1ForTest(io, addr, req, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 304 Not Modified\r\n"));
+        try std.testing.expectEqualStrings(etag_slice, extractHeaderValueForTest(raw, "ETag") orelse "");
+        try std.testing.expect(std.mem.endsWith(u8, raw, "\r\n\r\n"));
+    }
+
+    // 11. Failed If-Match precondition returns 412 Precondition Failed before If-None-Match or Range.
+    {
+        const raw1 = try sendRawHttp1ForTest(
+            io,
+            addr,
+            "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nIf-Match: \"obsolete\"\r\nIf-None-Match: *\r\n\r\n",
+            &resp_buf,
+        );
+        try std.testing.expect(std.mem.startsWith(u8, raw1, "HTTP/1.1 412 Precondition Failed\r\n"));
+
+        const raw2 = try sendRawHttp1ForTest(
+            io,
+            addr,
+            "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nIf-Match: \"obsolete\"\r\nRange: bytes=0-15\r\n\r\n",
+            &resp_buf,
+        );
+        try std.testing.expect(std.mem.startsWith(u8, raw2, "HTTP/1.1 412 Precondition Failed\r\n"));
+    }
+
+    // 12. If-Match: * succeeds on an existing file and proceeds to Range (206).
+    {
+        const raw = try sendRawHttp1ForTest(
+            io,
+            addr,
+            "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nIf-Match: *\r\nRange: bytes=0-15\r\n\r\n",
+            &resp_buf,
+        );
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 206 Partial Content\r\n"));
+        try std.testing.expectEqualStrings("16", extractHeaderValueForTest(raw, "Content-Length") orelse "");
     }
 }
