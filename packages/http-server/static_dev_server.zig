@@ -81,10 +81,11 @@ pub fn contentTypeForPath(path: []const u8) []const u8 {
     return "application/octet-stream";
 }
 
-/// Formats an O(1) stat-based weak entity tag (`W/"<size_hex>-<mtime_hex>"`) without reading file bytes.
-pub fn formatWeakEtag(size: u64, mtime_ns: i96, out: []u8) std.fmt.BufPrintError![]const u8 {
+/// Formats an O(1) stat-based weak entity tag (`W/"<size_hex>-<mtime_hex>-<ctime_hex>-<inode_hex>"`) without reading file bytes.
+pub fn formatWeakEtag(size: u64, mtime_ns: i96, ctime_ns: i96, inode: u64, out: []u8) std.fmt.BufPrintError![]const u8 {
     const mtime_bits: u96 = @bitCast(mtime_ns);
-    return std.fmt.bufPrint(out, "W/\"{x}-{x}\"", .{ size, mtime_bits });
+    const ctime_bits: u96 = @bitCast(ctime_ns);
+    return std.fmt.bufPrint(out, "W/\"{x}-{x}-{x}-{x}\"", .{ size, mtime_bits, ctime_bits, inode });
 }
 
 pub const cache_control_bytes_max: usize = 256;
@@ -232,6 +233,8 @@ fn openRegularUnderRoot(io: std.Io, root_path: []const u8, rel_path: []const u8)
     file: std.Io.File,
     size: u64,
     mtime_ns: i96,
+    ctime_ns: i96,
+    inode: u64,
 } {
     if (rel_path.len == 0) return error.InvalidPath;
 
@@ -273,13 +276,19 @@ fn openRegularUnderRoot(io: std.Io, root_path: []const u8, rel_path: []const u8)
     const st = file.stat(io) catch return error.NotFound;
     if (st.kind == .directory) return error.IsDir;
     if (st.kind != .file) return error.NotRegularFile;
-    return .{ .file = file, .size = st.size, .mtime_ns = st.mtime.nanoseconds };
+    const inode_u64: u64 = if (@typeInfo(@TypeOf(st.inode)).int.signedness == .signed)
+        @bitCast(st.inode)
+    else
+        st.inode;
+    return .{ .file = file, .size = st.size, .mtime_ns = st.mtime.nanoseconds, .ctime_ns = st.ctime.nanoseconds, .inode = inode_u64 };
 }
 
 const ResolvedAsset = struct {
     file: std.Io.File,
     size: u64,
     mtime_ns: i96,
+    ctime_ns: i96,
+    inode: u64,
     served_path_len: usize,
 };
 
@@ -294,7 +303,7 @@ fn openFromOrderedRoots(
         if (root_path.len == 0) continue;
         if (openRegularUnderRoot(io, root_path, rel_path)) |opened| {
             @memcpy(served_path_buf[0..rel_path.len], rel_path);
-            return .{ .file = opened.file, .size = opened.size, .mtime_ns = opened.mtime_ns, .served_path_len = rel_path.len };
+            return .{ .file = opened.file, .size = opened.size, .mtime_ns = opened.mtime_ns, .ctime_ns = opened.ctime_ns, .inode = opened.inode, .served_path_len = rel_path.len };
         } else |err| switch (err) {
             error.SymlinkRejected, error.NotRegularFile, error.InvalidPath => return err,
             error.IsDir => {
@@ -304,7 +313,7 @@ fn openFromOrderedRoots(
                     @memcpy(served_path_buf[rel_path.len + 1 .. rel_path.len + 1 + index_file.len], index_file);
                     const sub = served_path_buf[0 .. rel_path.len + 1 + index_file.len];
                     if (openRegularUnderRoot(io, root_path, sub)) |opened_idx| {
-                        return .{ .file = opened_idx.file, .size = opened_idx.size, .mtime_ns = opened_idx.mtime_ns, .served_path_len = sub.len };
+                        return .{ .file = opened_idx.file, .size = opened_idx.size, .mtime_ns = opened_idx.mtime_ns, .ctime_ns = opened_idx.ctime_ns, .inode = opened_idx.inode, .served_path_len = sub.len };
                     } else |idx_err| switch (idx_err) {
                         error.SymlinkRejected, error.NotRegularFile, error.InvalidPath => return idx_err,
                         error.NotFound, error.IsDir => {},
@@ -403,6 +412,31 @@ fn streamFileSlice(
     }
 }
 
+/// RFC 9110 §13.1.1: If-Match requires strong comparison. Since static_dev_server emits a
+/// weak ETag, only `*` matches an existing file; any explicit tag fails with 412.
+fn ifMatchSatisfied(parsed: *const http_wire.ParsedRequest) bool {
+    var saw_if_match = false;
+    for (parsed.headers[0..parsed.header_count]) |hdr| {
+        if (!std.ascii.eqlIgnoreCase(hdr.name, "if-match")) continue;
+        saw_if_match = true;
+        var it = std.mem.splitScalar(u8, hdr.value, ',');
+        while (it.next()) |raw_item| {
+            const item = std.mem.trim(u8, raw_item, " \t");
+            if (std.mem.eql(u8, item, "*")) return true;
+        }
+    }
+    return !saw_if_match;
+}
+
+/// Evaluates all `If-None-Match` header lines in the request (RFC 9110 §5.3).
+fn ifNoneMatchMatches(parsed: *const http_wire.ParsedRequest, etag: []const u8) bool {
+    for (parsed.headers[0..parsed.header_count]) |hdr| {
+        if (!std.ascii.eqlIgnoreCase(hdr.name, "if-none-match")) continue;
+        if (http_middleware.etagMatches(hdr.value, etag)) return true;
+    }
+    return false;
+}
+
 fn handleConnection(
     io: std.Io,
     stream: *const core_io.os_driver.TcpStream,
@@ -455,17 +489,20 @@ fn handleConnection(
     defer asset.file.close(io);
 
     const content_type = contentTypeForPath(served_path_buf[0..asset.served_path_len]);
-    var etag_buf: [64]u8 = undefined;
-    const etag = formatWeakEtag(asset.size, asset.mtime_ns, &etag_buf) catch {
+    var etag_buf: [128]u8 = undefined;
+    const etag = formatWeakEtag(asset.size, asset.mtime_ns, asset.ctime_ns, asset.inode, &etag_buf) catch {
         sendSimpleResponse(io, stream, 500, "header format error", null, cfg.cache_control, is_head, cfg.write_timeout_ms);
         return;
     };
 
-    if (parsed.getHeader("if-none-match")) |inm| {
-        if (http_middleware.etagMatches(inm, etag)) {
-            sendNotModifiedResponse(io, stream, etag, cfg.cache_control, cfg.write_timeout_ms);
-            return;
-        }
+    if (!ifMatchSatisfied(&parsed)) {
+        sendSimpleResponse(io, stream, 412, "precondition failed", null, cfg.cache_control, is_head, cfg.write_timeout_ms);
+        return;
+    }
+
+    if (ifNoneMatchMatches(&parsed, etag)) {
+        sendNotModifiedResponse(io, stream, etag, cfg.cache_control, cfg.write_timeout_ms);
+        return;
     }
 
     var hdr_buf: [1024]u8 = undefined;
@@ -598,14 +635,20 @@ test "contentTypeForPath covers web, WASM, and 3D asset MIME types" {
     try std.testing.expectEqualStrings("application/octet-stream", contentTypeForPath("dir.v1/noext"));
 }
 
-test "formatWeakEtag formats O(1) stat-based weak ETags deterministically" {
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("W/\"100-2a\"", try formatWeakEtag(256, 42, &buf));
-    try std.testing.expectEqualStrings("W/\"0-0\"", try formatWeakEtag(0, 0, &buf));
-    var neg_buf: [64]u8 = undefined;
-    const neg = try formatWeakEtag(10, -1, &neg_buf);
+test "formatWeakEtag formats O(1) stat-based weak ETags deterministically and reflects ctime/inode changes" {
+    var buf1: [128]u8 = undefined;
+    var buf2: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("W/\"100-2a-3b-7\"", try formatWeakEtag(256, 42, 59, 7, &buf1));
+    try std.testing.expectEqualStrings("W/\"0-0-0-0\"", try formatWeakEtag(0, 0, 0, 0, &buf1));
+    const a = try formatWeakEtag(256, 42, 59, 7, &buf1);
+    const b = try formatWeakEtag(256, 42, 60, 7, &buf2);
+    try std.testing.expect(!std.mem.eql(u8, a, b));
+    const c = try formatWeakEtag(256, 42, 59, 8, &buf2);
+    try std.testing.expect(!std.mem.eql(u8, a, c));
+    var neg_buf: [128]u8 = undefined;
+    const neg = try formatWeakEtag(10, -1, -2, 3, &neg_buf);
     try std.testing.expect(std.mem.startsWith(u8, neg, "W/\"a-"));
-    try std.testing.expect(std.mem.endsWith(u8, neg, "\""));
+    try std.testing.expect(std.mem.endsWith(u8, neg, "-3\""));
 }
 
 test "resolvePath decodes safe percent escapes, maps index files, and rejects traversal, drive prefixes, and control bytes" {
@@ -884,7 +927,7 @@ test "static_dev_server serves byte-range 206, 304 ETag, 416 unsatisfiable, and 
     }
 
     var resp_buf: [48 * 1024]u8 = undefined;
-    var etag_copy_buf: [64]u8 = undefined;
+    var etag_copy_buf: [128]u8 = undefined;
     var etag_slice: []const u8 = "";
 
     // 1. HEAD /clip.mp4 advertises video/mp4, Accept-Ranges: bytes, ETag, and full Content-Length with 0 body bytes.
@@ -982,5 +1025,50 @@ test "static_dev_server serves byte-range 206, 304 ETag, 416 unsatisfiable, and 
         try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
         const body_start = (std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult) + 4;
         try std.testing.expectEqualSlices(u8, &mp4_bytes, raw[body_start..]);
+    }
+
+    // 10. Multiple If-None-Match header lines: match on second line still returns 304 Not Modified.
+    {
+        var req_buf: [320]u8 = undefined;
+        const req = try std.fmt.bufPrint(
+            &req_buf,
+            "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"other\"\r\nIf-None-Match: {s}\r\n\r\n",
+            .{etag_slice},
+        );
+        const raw = try sendRawHttp1ForTest(io, addr, req, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 304 Not Modified\r\n"));
+        try std.testing.expectEqualStrings(etag_slice, extractHeaderValueForTest(raw, "ETag") orelse "");
+        try std.testing.expect(std.mem.endsWith(u8, raw, "\r\n\r\n"));
+    }
+
+    // 11. Failed If-Match precondition returns 412 Precondition Failed before If-None-Match or Range.
+    {
+        const raw1 = try sendRawHttp1ForTest(
+            io,
+            addr,
+            "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nIf-Match: \"obsolete\"\r\nIf-None-Match: *\r\n\r\n",
+            &resp_buf,
+        );
+        try std.testing.expect(std.mem.startsWith(u8, raw1, "HTTP/1.1 412 Precondition Failed\r\n"));
+
+        const raw2 = try sendRawHttp1ForTest(
+            io,
+            addr,
+            "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nIf-Match: \"obsolete\"\r\nRange: bytes=0-15\r\n\r\n",
+            &resp_buf,
+        );
+        try std.testing.expect(std.mem.startsWith(u8, raw2, "HTTP/1.1 412 Precondition Failed\r\n"));
+    }
+
+    // 12. If-Match: * succeeds on an existing file and proceeds to Range (206).
+    {
+        const raw = try sendRawHttp1ForTest(
+            io,
+            addr,
+            "GET /clip.mp4 HTTP/1.1\r\nHost: localhost\r\nIf-Match: *\r\nRange: bytes=0-15\r\n\r\n",
+            &resp_buf,
+        );
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 206 Partial Content\r\n"));
+        try std.testing.expectEqualStrings("16", extractHeaderValueForTest(raw, "Content-Length") orelse "");
     }
 }

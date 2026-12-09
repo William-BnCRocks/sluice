@@ -29,6 +29,7 @@ pub fn statusReason(status: u16) []const u8 {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        412 => "Precondition Failed",
         413 => "Payload Too Large",
         416 => "Range Not Satisfiable",
         425 => "Too Early",
