@@ -244,6 +244,7 @@ pub fn build(b: *std.Build) void {
         .core_io = core_io_mod,
         .tls = tls_mod,
         .pki = pki_mod,
+        .http_framing = http_framing_mod,
         .http_wire = http_wire_mod,
         .client = client_mod,
     };
@@ -323,6 +324,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "core_io", .module = core_io_mod },
             .{ .name = "tls", .module = tls_mod },
             .{ .name = "pki", .module = pki_mod },
+            .{ .name = "http_framing", .module = http_framing_mod },
             .{ .name = "http_wire", .module = http_wire_mod },
             .{ .name = "http_middleware", .module = http_middleware_mod },
             .{ .name = "acme", .module = acme_mod },
@@ -449,6 +451,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/http-wire/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "http_framing", .module = http_framing_mod },
+        },
     });
     const static_http_middleware_mod = b.createModule(.{
         .root_source_file = b.path("packages/http-middleware/root.zig"),
@@ -774,11 +779,17 @@ fn makeSinebarAuditImports(
             .{ .name = "build_options", .module = core_opts_mod },
         },
     });
+    const http_framing = b.createModule(.{
+        .root_source_file = b.path("packages/http-wire/framing.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const http_wire = b.createModule(.{
         .root_source_file = b.path("packages/http-wire/root.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "http_framing", .module = http_framing },
             .{ .name = "core_io", .module = core_io },
             .{ .name = "tls", .module = tls },
             .{ .name = "build_options", .module = core_opts_mod },
@@ -860,6 +871,7 @@ const ClientModules = struct {
     core_io: *std.Build.Module,
     tls: *std.Build.Module,
     pki: *std.Build.Module,
+    http_framing: *std.Build.Module,
     http_wire: *std.Build.Module,
     client: *std.Build.Module,
 
@@ -868,6 +880,7 @@ const ClientModules = struct {
         mods.tls.addImport("build_options", options);
         mods.pki.addImport("tls", mods.tls);
         mods.pki.addImport("build_options", options);
+        mods.http_wire.addImport("http_framing", mods.http_framing);
         mods.http_wire.addImport("core_io", mods.core_io);
         mods.http_wire.addImport("tls", mods.tls);
         mods.http_wire.addImport("build_options", options);

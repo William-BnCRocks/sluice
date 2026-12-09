@@ -8,6 +8,7 @@ pub const version = "0.3.0";
 pub const core_io = @import("core_io");
 pub const tls = @import("tls");
 pub const pki = @import("pki");
+pub const http_framing = @import("http_framing");
 pub const http_wire = @import("http_wire");
 pub const http_middleware = @import("http_middleware");
 pub const acme = @import("acme");
@@ -122,6 +123,10 @@ test "sluice umbrella re-exports compile and compose cleanly" {
     const resp = app.dispatchRaw(raw, null, 0);
     try std.testing.expectEqual(@as(u16, 200), resp.status);
     try std.testing.expectEqualStrings("sluice", resp.body.slice);
+    comptime {
+        std.debug.assert(http_framing.ParsedRequest == http_wire.ParsedRequest);
+        std.debug.assert(http_framing.Method == http_wire.Method);
+    }
 }
 
 test "Move 3 scope gate enforces transport-only umbrella exports and serve entrypoint budget" {

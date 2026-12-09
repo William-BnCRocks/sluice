@@ -3,7 +3,7 @@
 //! `ParsedRequestSpans` (immune to buffer reallocation), plus HTTP/2 Rapid Reset
 //! & 0-RTT protocol guard configs.
 
-pub const framing = @import("framing.zig");
+pub const framing = @import("http_framing");
 pub const c_cores = @import("c_cores.zig");
 pub const multipart = framing.multipart;
 pub const streaming = framing.streaming;
