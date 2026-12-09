@@ -15,6 +15,7 @@ comptime {
 pub const host_bytes_max: usize = 253;
 pub const path_bytes_max: usize = 128;
 pub const upstream_host_bytes_max: usize = 128;
+pub const static_dir_bytes_max: usize = 128;
 
 pub const connect_timeout_ms_min: u32 = 50;
 pub const connect_timeout_ms_max: u32 = 60_000;
@@ -48,6 +49,9 @@ pub const RefuseReason = enum(u8) {
     invalid_path_prefix,
     invalid_upstream_host,
     invalid_upstream_port,
+    invalid_static_dir,
+    conflicting_route_target,
+    missing_route_target,
     invalid_timeout,
     input_too_long,
     drain_in_progress,
@@ -65,8 +69,13 @@ pub const RouteSpec = struct {
     /// Exact hostname (e.g. "api.example.com") or one-label wildcard ("*.example.com").
     host: []const u8,
     path_prefix: []const u8 = "/",
-    upstream_host: []const u8,
-    upstream_port: u16,
+    upstream_host: []const u8 = "",
+    upstream_port: u16 = 0,
+    /// Relative static directory under the operator-configured `--static-root` jail.
+    /// Mutually exclusive with `upstream_host` / `upstream_port`.
+    static_dir: ?[]const u8 = null,
+    /// When true on a `static_dir` route, missing files fall back to `<static_dir>/index.html`.
+    spa_fallback: bool = false,
     strip_prefix: bool = false,
     /// Preserves the client's original Host header by default; set false to rewrite to upstream.
     preserve_host: bool = true,
@@ -114,6 +123,9 @@ pub const IngressRoute = struct {
     path_prefix: BoundedBytes(path_bytes_max) = .{},
     upstream_host: BoundedBytes(upstream_host_bytes_max) = .{},
     upstream_port: u16 = 0,
+    static_dir: BoundedBytes(static_dir_bytes_max) = .{},
+    is_static: bool = false,
+    spa_fallback: bool = false,
     strip_prefix: bool = false,
     preserve_host: bool = true,
     connect_timeout_ms: u32 = 1_000,
@@ -268,6 +280,25 @@ fn isCleanHostOrBareIpv6(s: []const u8) bool {
     return isValidBareIpv6(s);
 }
 
+/// Validates a relative `static_dir` path strictly under the operator's `--static-root` jail.
+/// Accepts `"."` (the jail root itself) or clean `'/'`-separated relative segments without
+/// leading/trailing slashes, empty segments, `"."`, `".."`, backslashes, drive colons, or control bytes.
+pub fn isValidRelativeStaticDir(s: []const u8) bool {
+    if (s.len == 0 or s.len > static_dir_bytes_max) return false;
+    if (std.mem.eql(u8, s, ".")) return true;
+    if (s[0] == '/' or s[s.len - 1] == '/') return false;
+    for (s) |ch| {
+        if (ch == 0 or ch == '\\' or ch == ':' or ch < 0x20 or ch == 0x7f) return false;
+    }
+    var it = std.mem.splitScalar(u8, s, '/');
+    var count: usize = 0;
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+        count += 1;
+    }
+    return count > 0;
+}
+
 fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
     if (spec.host.len == 0) return .empty_host;
     if (spec.host.len > host_bytes_max or
@@ -275,6 +306,9 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
         spec.upstream_host.len > upstream_host_bytes_max)
     {
         return .input_too_long;
+    }
+    if (spec.static_dir) |sdir| {
+        if (sdir.len > static_dir_bytes_max) return .input_too_long;
     }
     const clean_host = stripTrailingDot(spec.host);
     if (clean_host.len == 0) return .invalid_host;
@@ -293,9 +327,21 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
 
     if (spec.path_prefix.len == 0 or spec.path_prefix[0] != '/') return .invalid_path_prefix;
     if (spec.l4_passthrough and !std.mem.eql(u8, spec.path_prefix, "/")) return .invalid_path_prefix;
-    const clean_upstream = stripTrailingDot(spec.upstream_host);
-    if (clean_upstream.len == 0 or !isCleanHostOrBareIpv6(clean_upstream)) return .invalid_upstream_host;
-    if (spec.upstream_port == 0) return .invalid_upstream_port;
+
+    const has_static = spec.static_dir != null;
+    const has_upstream = spec.upstream_host.len != 0 or spec.upstream_port != 0;
+    if (has_static and has_upstream) return .conflicting_route_target;
+    if (has_static) {
+        if (spec.l4_passthrough or spec.allow_websocket or spec.upstream_h2c or spec.proxy_v2_write) {
+            return .conflicting_route_target;
+        }
+        if (!isValidRelativeStaticDir(spec.static_dir.?)) return .invalid_static_dir;
+    } else {
+        if (spec.spa_fallback) return .conflicting_route_target;
+        const clean_upstream = stripTrailingDot(spec.upstream_host);
+        if (clean_upstream.len == 0 or !isCleanHostOrBareIpv6(clean_upstream)) return .invalid_upstream_host;
+        if (spec.upstream_port == 0) return .invalid_upstream_port;
+    }
     if (spec.connect_timeout_ms < connect_timeout_ms_min or spec.connect_timeout_ms > connect_timeout_ms_max) {
         return .invalid_timeout;
     }
@@ -379,7 +425,9 @@ pub const IngressSnapshot = struct {
             var dst: *IngressRoute = if (is_wc) &self.wildcard_route else &self.exact_routes[self.exact_count];
             dst.* = .{
                 .is_wildcard = is_wc,
-                .upstream_port = spec.upstream_port,
+                .upstream_port = if (spec.static_dir != null) 0 else spec.upstream_port,
+                .is_static = spec.static_dir != null,
+                .spa_fallback = spec.spa_fallback,
                 .strip_prefix = spec.strip_prefix,
                 .preserve_host = spec.preserve_host,
                 .connect_timeout_ms = spec.connect_timeout_ms,
@@ -392,7 +440,11 @@ pub const IngressSnapshot = struct {
             };
             dst.host.setLower(stripTrailingDot(spec.host)) catch unreachable;
             dst.path_prefix.set(spec.path_prefix) catch unreachable;
-            dst.upstream_host.set(stripTrailingDot(spec.upstream_host)) catch unreachable;
+            if (spec.static_dir) |sdir| {
+                dst.static_dir.set(sdir) catch unreachable;
+            } else {
+                dst.upstream_host.set(stripTrailingDot(spec.upstream_host)) catch unreachable;
+            }
 
             if (is_wc) {
                 self.has_wildcard = true;
@@ -506,7 +558,7 @@ pub const RoutePin = struct {
 };
 
 fn routeMatchesUpstream(route: *const IngressRoute, clean_host: []const u8, port: u16) bool {
-    if (route.upstream_port != port) return false;
+    if (route.is_static or route.upstream_port != port) return false;
     return std.ascii.eqlIgnoreCase(route.upstream_host.slice(), clean_host);
 }
 
@@ -630,7 +682,7 @@ pub const SnapshotStore = struct {
     ) ?RoutePin {
         assert(!handle.is_route_pin);
         if (self.listener_draining or !self.isHandleValid(handle)) return null;
-        if (self.isUpstreamDraining(route.upstream_host.slice(), route.upstream_port)) return null;
+        if (!route.is_static and self.isUpstreamDraining(route.upstream_host.slice(), route.upstream_port)) return null;
         const s = handle.slot;
         const snap = &self.slots[s];
         var h = handle;
@@ -671,7 +723,7 @@ pub const SnapshotStore = struct {
     pub fn acquireRouteHttp(self: *SnapshotStore, raw_host: []const u8, raw_path: []const u8) ?RoutePin {
         if (self.listener_draining) return null;
         const route = self.active().matchHttp(raw_host, raw_path) orelse return null;
-        if (self.isUpstreamDraining(route.upstream_host.slice(), route.upstream_port)) return null;
+        if (!route.is_static and self.isUpstreamDraining(route.upstream_host.slice(), route.upstream_port)) return null;
         return self.pinMatchedRoute(route);
     }
 
@@ -681,7 +733,7 @@ pub const SnapshotStore = struct {
     pub fn acquireRouteSni(self: *SnapshotStore, raw_sni_host: []const u8) ?RoutePin {
         if (self.listener_draining) return null;
         const route = self.active().matchSni(raw_sni_host) orelse return null;
-        if (self.isUpstreamDraining(route.upstream_host.slice(), route.upstream_port)) return null;
+        if (!route.is_static and self.isUpstreamDraining(route.upstream_host.slice(), route.upstream_port)) return null;
         return self.pinMatchedRoute(route);
     }
 
@@ -1279,4 +1331,62 @@ test "IngressSnapshot.matchHttp matches equivalent IPv6 spellings and rejects co
     try std.testing.expectEqual(RefuseReason.invalid_host, snap.buildFromSpecs(2, &bad_exact, .off, .overwrite_and_strip).refused.reason);
     const bad_wc = [_]RouteSpec{.{ .host = "*.a..b.example.com", .upstream_host = "127.0.0.1", .upstream_port = 9008 }};
     try std.testing.expectEqual(RefuseReason.invalid_wildcard, snap.buildFromSpecs(2, &bad_wc, .off, .overwrite_and_strip).refused.reason);
+}
+
+test "IngressSnapshot validates and matches per-route static_dir targets" {
+    const alloc = std.testing.allocator;
+    const store = try alloc.create(SnapshotStore);
+    defer alloc.destroy(store);
+    store.initInPlace();
+
+    const valid = [_]RouteSpec{
+        .{ .host = "docs.example.com", .path_prefix = "/", .static_dir = "sites/docs", .spa_fallback = true },
+        .{ .host = "docs.example.com", .path_prefix = "/api", .upstream_host = "127.0.0.1", .upstream_port = 8080 },
+        .{ .host = "root.example.com", .path_prefix = "/", .static_dir = "." },
+    };
+    const res = store.apply(&valid, .off, .overwrite_and_strip);
+    try std.testing.expect(res == .applied);
+
+    const r_docs = store.active().matchHttp("docs.example.com", "/guide/intro").?;
+    try std.testing.expect(r_docs.is_static);
+    try std.testing.expect(r_docs.spa_fallback);
+    try std.testing.expectEqualStrings("sites/docs", r_docs.static_dir.slice());
+
+    const r_api = store.active().matchHttp("docs.example.com", "/api/v1").?;
+    try std.testing.expect(!r_api.is_static);
+    try std.testing.expectEqual(@as(u16, 8080), r_api.upstream_port);
+
+    const r_root = store.active().matchHttp("root.example.com", "/").?;
+    try std.testing.expect(r_root.is_static);
+    try std.testing.expectEqualStrings(".", r_root.static_dir.slice());
+
+    // Reject conflicting upstream + static_dir.
+    const both = [_]RouteSpec{
+        .{ .host = "bad.example.com", .upstream_host = "127.0.0.1", .upstream_port = 8080, .static_dir = "docs" },
+    };
+    try std.testing.expectEqual(RefuseReason.conflicting_route_target, store.apply(&both, .off, .overwrite_and_strip).refused.reason);
+
+    // Reject spa_fallback on an upstream route.
+    const bad_spa = [_]RouteSpec{
+        .{ .host = "bad.example.com", .upstream_host = "127.0.0.1", .upstream_port = 8080, .spa_fallback = true },
+    };
+    try std.testing.expectEqual(RefuseReason.conflicting_route_target, store.apply(&bad_spa, .off, .overwrite_and_strip).refused.reason);
+
+    // Reject invalid static_dir paths.
+    const bad_dirs = [_][]const u8{
+        "",
+        "/etc/passwd",
+        "../outside",
+        "sites/../outside",
+        "sites/./docs",
+        "sites//docs",
+        "sites/docs/",
+        "sites\\docs",
+        "C:docs",
+        "bad\x00dir",
+    };
+    for (bad_dirs) |bad| {
+        const specs = [_]RouteSpec{.{ .host = "bad.example.com", .static_dir = bad }};
+        try std.testing.expectEqual(RefuseReason.invalid_static_dir, store.apply(&specs, .off, .overwrite_and_strip).refused.reason);
+    }
 }
