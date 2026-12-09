@@ -1141,7 +1141,18 @@ pub const Http01Responder = struct {
         key_auth_len: u16 = 0,
     };
 
+    lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     entries: [responder_entries_max]Entry = @splat(.{}),
+
+    fn acquire(self: *Http01Responder) void {
+        while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn release(self: *Http01Responder) void {
+        self.lock.store(0, .release);
+    }
 
     pub fn install(
         self: *Http01Responder,
@@ -1157,6 +1168,9 @@ pub const Http01Responder = struct {
         var norm_buf: [domain_bytes_max]u8 = undefined;
         const norm_domain = normalizeHost(host_domain, &norm_buf) orelse return error.InvalidInput;
 
+        self.acquire();
+        defer self.release();
+
         var free_slot: ?*Entry = null;
         for (&self.entries) |*e| {
             if (e.active) {
@@ -1171,15 +1185,18 @@ pub const Http01Responder = struct {
         }
 
         const slot = free_slot orelse return error.TableFull;
-        slot.active = true;
         slot.order_id = order_id;
         slot.deadline_ns = deadline_ns;
         _ = BoundedStr.copy(&slot.domain_buf, &slot.domain_len, norm_domain);
         _ = BoundedStr.copy(&slot.token_buf, &slot.token_len, token);
         _ = BoundedStr.copy(&slot.key_auth_buf, &slot.key_auth_len, key_authorization);
+        slot.active = true;
     }
 
     pub fn clearByOrder(self: *Http01Responder, order_id: u64) u32 {
+        self.acquire();
+        defer self.release();
+
         var cleared: u32 = 0;
         for (&self.entries) |*e| {
             if (e.active and e.order_id == order_id) {
@@ -1191,6 +1208,9 @@ pub const Http01Responder = struct {
     }
 
     pub fn clearByToken(self: *Http01Responder, token: []const u8) bool {
+        self.acquire();
+        defer self.release();
+
         for (&self.entries) |*e| {
             if (e.active and std.mem.eql(u8, e.token_buf[0..e.token_len], token)) {
                 e.active = false;
@@ -1201,6 +1221,9 @@ pub const Http01Responder = struct {
     }
 
     pub fn clearByTokenAndOrder(self: *Http01Responder, token: []const u8, order_id: u64) bool {
+        self.acquire();
+        defer self.release();
+
         for (&self.entries) |*e| {
             if (e.active and e.order_id == order_id and std.mem.eql(u8, e.token_buf[0..e.token_len], token)) {
                 e.active = false;
@@ -1210,8 +1233,65 @@ pub const Http01Responder = struct {
         return false;
     }
 
+    /// Thread-safe lookup that copies the matched key authorization into
+    /// `out_buf` under the responder lock so concurrent `install`/`clear*`
+    /// calls cannot race with the caller reading `reply.body`.
+    pub fn serveInto(
+        self: *Http01Responder,
+        method: HttpMethod,
+        raw_path: []const u8,
+        host_header: ?[]const u8,
+        now_ns: i64,
+        out_buf: []u8,
+    ) ResponderReply {
+        if (method != .GET and method != .HEAD) {
+            return .{ .status = 404, .body = "" };
+        }
+        if (!std.mem.startsWith(u8, raw_path, http01_prefix)) {
+            return .{ .status = 404, .body = "" };
+        }
+        const token = raw_path[http01_prefix.len..];
+        if (token.len == 0 or std.mem.indexOfScalar(u8, token, '/') != null) {
+            return .{ .status = 404, .body = "" };
+        }
+        const host_raw = host_header orelse return .{ .status = 404, .body = "" };
+        var norm_buf: [domain_bytes_max]u8 = undefined;
+        const norm_host = normalizeHost(host_raw, &norm_buf) orelse return .{ .status = 404, .body = "" };
+
+        self.acquire();
+        defer self.release();
+
+        for (&self.entries) |*e| {
+            if (!e.active) continue;
+            if (!std.mem.eql(u8, e.token_buf[0..e.token_len], token)) continue;
+            if (now_ns > e.deadline_ns) return .{ .status = 404, .body = "" };
+            if (!std.mem.eql(u8, e.domain_buf[0..e.domain_len], norm_host)) return .{ .status = 404, .body = "" };
+            if (method == .HEAD) {
+                return .{
+                    .status = 200,
+                    .body = "",
+                    .content_type = "text/plain",
+                    .cache_control = "no-store",
+                };
+            }
+            if (e.key_auth_len > out_buf.len) {
+                return .{ .status = 500, .body = "" };
+            }
+            @memcpy(out_buf[0..e.key_auth_len], e.key_auth_buf[0..e.key_auth_len]);
+            return .{
+                .status = 200,
+                .body = out_buf[0..e.key_auth_len],
+                .content_type = "text/plain",
+                .cache_control = "no-store",
+            };
+        }
+        return .{ .status = 404, .body = "" };
+    }
+
+    /// Single-threaded lookup returning a slice directly into the responder's
+    /// internal slot buffer. Concurrent callers should use `serveInto`.
     pub fn serve(
-        self: *const Http01Responder,
+        self: *Http01Responder,
         method: HttpMethod,
         raw_path: []const u8,
         host_header: ?[]const u8,
@@ -1230,6 +1310,9 @@ pub const Http01Responder = struct {
         const host_raw = host_header orelse return .{ .status = 404, .body = "" };
         var norm_buf: [domain_bytes_max]u8 = undefined;
         const norm_host = normalizeHost(host_raw, &norm_buf) orelse return .{ .status = 404, .body = "" };
+
+        self.acquire();
+        defer self.release();
 
         for (&self.entries) |*e| {
             if (!e.active) continue;
