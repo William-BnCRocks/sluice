@@ -86,6 +86,7 @@ pub const executeOnTransport = client.executeOnTransport;
 pub const readResponseHeadOnTransport = client.readResponseHeadOnTransport;
 pub const readResponseHead = client.readResponseHead;
 pub const requestHttp1 = client.requestHttp1;
+pub const requestHttp1Loopback = client.requestHttp1Loopback;
 pub const requestTls13 = client.requestTls13;
 pub const ChunkedDecoder = http_wire.ChunkedDecoder;
 pub const SseDecoder = http_wire.SseDecoder;
