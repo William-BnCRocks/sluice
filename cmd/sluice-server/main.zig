@@ -21,6 +21,20 @@ pub fn main(init: std.process.Init) !void {
     var h3_probe_port: ?u16 = null;
     var h3_probe_path: []const u8 = "/healthz";
 
+    // Pre-scan all raw arguments so a preceding value-taking option cannot
+    // swallow an inline --admin-token flag and bypass rejection.
+    {
+        var scan = try init.minimal.args.iterateAllocator(init.gpa);
+        defer scan.deinit();
+        _ = scan.next();
+        while (scan.next()) |raw_arg| {
+            if (isInlineAdminTokenArg(raw_arg)) {
+                std.debug.print("sluice-server: --admin-token is not supported; pass --admin-token-file <path> instead\n", .{});
+                return error.InlineAdminTokenNotSupported;
+            }
+        }
+    }
+
     // Parsed once. Option values point into the iterator's storage on
     // Windows, so it lives until main returns, after every consumer.
     var args = try init.minimal.args.iterateAllocator(init.gpa);
@@ -42,10 +56,6 @@ pub fn main(init: std.process.Init) !void {
             return ingress.offlineRoutesDiff(init, old, new);
         }
         first_arg = false;
-        if (isInlineAdminTokenArg(arg)) {
-            std.debug.print("sluice-server: --admin-token is not supported; pass --admin-token-file <path> instead\n", .{});
-            return error.InlineAdminTokenNotSupported;
-        }
         // Every error below is an option without a usable value.
         errdefer std.debug.print("{s} requires a value\n", .{arg});
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -118,6 +128,8 @@ pub fn main(init: std.process.Init) !void {
             if (try nextOperand(&args)) |b_str| cfg.max_body_bytes = std.fmt.parseInt(u32, b_str, 10) catch 12_288;
         } else if (std.mem.eql(u8, arg, "--admin-token-file")) {
             cfg.admin_token_path = try nextOperand(&args) orelse return error.MissingAdminTokenFile;
+        } else if (try parseAdminTokenFileEquals(arg)) |token_path| {
+            cfg.admin_token_path = token_path;
         } else if (std.mem.eql(u8, arg, "--admin-listen")) {
             const value = args.next() orelse return error.MissingAdminListen;
             if (value.len == 0 or value[0] == '-') return error.MissingAdminListen;
@@ -213,6 +225,14 @@ fn isInlineAdminTokenArg(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "--admin-token") or std.mem.startsWith(u8, arg, "--admin-token=");
 }
 
+fn parseAdminTokenFileEquals(arg: []const u8) error{MissingAdminTokenFile}!?[]const u8 {
+    const prefix = "--admin-token-file=";
+    if (!std.mem.startsWith(u8, arg, prefix)) return null;
+    const value = arg[prefix.len..];
+    if (value.len == 0) return error.MissingAdminTokenFile;
+    return value;
+}
+
 test "sluice-server CLI forwards nextOperand and CancelationSignalMask from ingress" {
     try std.testing.expect(@TypeOf(nextOperand) == @TypeOf(ingress.nextOperand));
     try std.testing.expect(CancelationSignalMask == ingress.CancelationSignalMask);
@@ -223,4 +243,10 @@ test "sluice-server CLI rejects inline --admin-token flags while allowing --admi
     try std.testing.expect(isInlineAdminTokenArg("--admin-token=fixture-secret"));
     try std.testing.expect(!isInlineAdminTokenArg("--admin-token-file"));
     try std.testing.expect(!isInlineAdminTokenArg("--admin-token-file=/etc/sluice/admin.token"));
+    try std.testing.expectEqualStrings(
+        "/etc/sluice/admin.token",
+        (try parseAdminTokenFileEquals("--admin-token-file=/etc/sluice/admin.token")).?,
+    );
+    try std.testing.expectEqual(@as(?[]const u8, null), try parseAdminTokenFileEquals("--admin-token-file"));
+    try std.testing.expectError(error.MissingAdminTokenFile, parseAdminTokenFileEquals("--admin-token-file="));
 }
