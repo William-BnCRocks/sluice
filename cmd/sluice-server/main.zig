@@ -73,6 +73,10 @@ pub fn main(init: std.process.Init) !void {
             cfg.cors_origin = value;
         } else if (std.mem.eql(u8, arg, "--static-dir")) {
             cfg.static_dir = try nextOperand(&args);
+        } else if (std.mem.eql(u8, arg, "--static-root")) {
+            const value = args.next() orelse return error.MissingStaticRoot;
+            if (value.len == 0 or value[0] == '-') return error.MissingStaticRoot;
+            cfg.static_root = value;
         } else if (std.mem.eql(u8, arg, "--cert-dir")) {
             const value = args.next() orelse return error.MissingCertDir;
             if (value.len == 0 or value[0] == '-') return error.MissingCertDir;
@@ -152,7 +156,7 @@ pub fn main(init: std.process.Init) !void {
                 "Usage: sluice-server routes diff OLD.json NEW.json\n" ++
                 "       sluice-server [--routes-file TABLE.json --admin-token TOKEN] [--origin-queue-prototype]\n" ++
                 "       sluice-server [--port <port>] [--workers <1..16>] [--max-requests <n>] [--h3-max <n>]\n" ++
-                "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--rate-limit <burst>]\n" ++
+                "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--static-root <dir>] [--rate-limit <burst>]\n" ++
                 "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>]\n" ++
                 "                     [--mtls-dir <dir> | --mtls-provisioned-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
