@@ -278,9 +278,19 @@ fn openFileJailed(
         return error.InvalidPath;
     }
 
-    // Step 3: open leaf without following symlinks and verify regular file.
-    const file = cur_dir.openFile(io, prev_seg, .{ .follow_symlinks = false }) catch |err| {
-        return mapFileOpenErr(err);
+    // Step 3: open leaf without following symlinks or blocking on FIFOs, then verify regular file.
+    const file: std.Io.File = if (builtin.os.tag == .windows)
+        cur_dir.openFile(io, prev_seg, .{ .follow_symlinks = false }) catch |err| {
+            return mapFileOpenErr(err);
+        }
+    else blk_posix: {
+        const fd = std.posix.openat(
+            cur_dir.handle,
+            prev_seg,
+            .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
+            0,
+        ) catch |err| return mapFileOpenErr(err);
+        break :blk_posix .{ .handle = fd, .flags = .{ .nonblocking = true } };
     };
     errdefer file.close(io);
     const st = file.stat(io) catch return error.NotFound;
@@ -315,6 +325,7 @@ pub fn contentTypeForPath(path: []const u8) []const u8 {
 fn serveOpenedStaticFile(
     io: std.Io,
     file: std.Io.File,
+    method: http_wire.Method,
     req_slice: []const u8,
     content_type: ?[]const u8,
     file_buf: []u8,
@@ -347,24 +358,26 @@ fn serveOpenedStaticFile(
         }
     }
 
-    if (findHeaderValue(req_slice, "Range")) |rng_hdr| {
-        if (http_middleware.parseByteRange(rng_hdr, data.len)) |br| {
-            const part = data[@intCast(br.start)..@intCast(br.end_inclusive + 1)];
-            const cr = std.fmt.bufPrint(range_buf, "bytes {d}-{d}/{d}", .{ br.start, br.end_inclusive, data.len }) catch "";
-            var resp = http_server.Response{ .status = 206, .body = .{ .slice = part } };
-            if (content_type) |ct| resp.content_type = ct;
-            _ = resp.addHeader("ETag", etag);
-            _ = resp.addHeader("Accept-Ranges", "bytes");
-            if (cr.len > 0) _ = resp.addHeader("Content-Range", cr);
-            return resp;
-        } else |err| switch (err) {
-            error.RangeNotSatisfiable => {
-                const cr = std.fmt.bufPrint(range_buf, "bytes */{d}", .{data.len}) catch "";
-                var resp = http_server.Response{ .status = 416, .body = .{ .slice = "range not satisfiable" } };
+    if (method == .GET) {
+        if (findHeaderValue(req_slice, "Range")) |rng_hdr| {
+            if (http_middleware.parseByteRange(rng_hdr, data.len)) |br| {
+                const part = data[@intCast(br.start)..@intCast(br.end_inclusive + 1)];
+                const cr = std.fmt.bufPrint(range_buf, "bytes {d}-{d}/{d}", .{ br.start, br.end_inclusive, data.len }) catch "";
+                var resp = http_server.Response{ .status = 206, .body = .{ .slice = part } };
+                if (content_type) |ct| resp.content_type = ct;
+                _ = resp.addHeader("ETag", etag);
+                _ = resp.addHeader("Accept-Ranges", "bytes");
                 if (cr.len > 0) _ = resp.addHeader("Content-Range", cr);
                 return resp;
-            },
-            error.InvalidRange => {},
+            } else |err| switch (err) {
+                error.RangeNotSatisfiable => {
+                    const cr = std.fmt.bufPrint(range_buf, "bytes */{d}", .{data.len}) catch "";
+                    var resp = http_server.Response{ .status = 416, .body = .{ .slice = "range not satisfiable" } };
+                    if (cr.len > 0) _ = resp.addHeader("Content-Range", cr);
+                    return resp;
+                },
+                error.InvalidRange => {},
+            }
         }
     }
 
@@ -414,6 +427,7 @@ pub fn handleStaticRoute(
 
     var clean_buf: [512]u8 = undefined;
     var index_buf: [544]u8 = undefined;
+    var dir_index_buf: [560]u8 = undefined;
     var target_rel: []const u8 = "index.html";
     var explicit_index = false;
 
@@ -446,7 +460,7 @@ pub fn handleStaticRoute(
     var served_path = target_rel;
     const file = openFileJailed(io, static_root, route_static_dir, target_rel) catch |err| switch (err) {
         error.IsDir => blk: {
-            const dir_idx = std.fmt.bufPrint(&index_buf, "{s}/index.html", .{target_rel}) catch
+            const dir_idx = std.fmt.bufPrint(&dir_index_buf, "{s}/index.html", .{target_rel}) catch
                 return .{ .status = 400, .body = .{ .slice = "invalid static" } };
             served_path = dir_idx;
             break :blk openFileJailed(io, static_root, route_static_dir, dir_idx) catch |idx_err| switch (idx_err) {
@@ -471,7 +485,7 @@ pub fn handleStaticRoute(
     };
     defer file.close(io);
 
-    return serveOpenedStaticFile(io, file, req_slice, contentTypeForPath(served_path), file_buf, etag_buf, range_buf);
+    return serveOpenedStaticFile(io, file, method, req_slice, contentTypeForPath(served_path), file_buf, etag_buf, range_buf);
 }
 
 pub fn handleStaticFile(
@@ -500,7 +514,7 @@ pub fn handleStaticFile(
         return .{ .status = 404, .body = .{ .slice = "not found" } };
     defer file.close(io);
 
-    return serveOpenedStaticFile(io, file, req_slice, null, file_buf, etag_buf, range_buf);
+    return serveOpenedStaticFile(io, file, .GET, req_slice, null, file_buf, etag_buf, range_buf);
 }
 
 test "handleStaticRoute serves prefix-stripped files, index.html, SPA fallback, ETag, Range, HEAD, and rejects symlinks" {
@@ -617,5 +631,53 @@ test "handleStaticRoute serves prefix-stripped files, index.html, SPA fallback, 
         // Route static_dir symlink rejected.
         const r_sym_site = handleStaticRoute(io, static_root, "sites/escape_site", "/docs", true, .GET, "/docs/outside.txt", "GET /docs/outside.txt HTTP/1.1\r\nHost: docs.test\r\n\r\n", &file_buf, &etag_buf, &range_buf);
         try std.testing.expectEqual(@as(u16, 404), r_sym_site.status);
+    }
+}
+
+test "handleStaticRoute handles index.html directory, HEAD Range, empty-file Range, and FIFO without blocking" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "root/sites/app/diridx/index.html");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/sites/app/diridx/index.html/index.html", .data = "nested-index" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/sites/app/sample.txt", .data = "abcdef" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/sites/app/empty.txt", .data = "" });
+
+    var root_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, "root", &root_path_buf);
+    const static_root = root_path_buf[0..root_len];
+
+    var file_buf: [4096]u8 = undefined;
+    var etag_buf: [64]u8 = undefined;
+    var range_buf: [64]u8 = undefined;
+
+    // Trailing-slash directory containing a subdirectory named index.html must not alias buffers or crash.
+    const r_diridx = handleStaticRoute(io, static_root, "sites/app", "/", false, .GET, "/diridx/", "GET /diridx/ HTTP/1.1\r\nHost: a\r\n\r\n", &file_buf, &etag_buf, &range_buf);
+    try std.testing.expectEqual(@as(u16, 200), r_diridx.status);
+    try std.testing.expectEqualStrings("nested-index", r_diridx.body.slice);
+
+    // HEAD ignores Range per RFC 9110 §14.2 (returns 200 for both valid and out-of-bounds ranges).
+    const r_head_rng = handleStaticRoute(io, static_root, "sites/app", "/", false, .HEAD, "/sample.txt", "HEAD /sample.txt HTTP/1.1\r\nHost: a\r\nRange: bytes=0-1\r\n\r\n", &file_buf, &etag_buf, &range_buf);
+    try std.testing.expectEqual(@as(u16, 200), r_head_rng.status);
+    const r_head_oob = handleStaticRoute(io, static_root, "sites/app", "/", false, .HEAD, "/sample.txt", "HEAD /sample.txt HTTP/1.1\r\nHost: a\r\nRange: bytes=999-1000\r\n\r\n", &file_buf, &etag_buf, &range_buf);
+    try std.testing.expectEqual(@as(u16, 200), r_head_oob.status);
+
+    // Empty file: unknown Range unit returns 200; valid bytes= range returns 416.
+    const r_empty_unit = handleStaticRoute(io, static_root, "sites/app", "/", false, .GET, "/empty.txt", "GET /empty.txt HTTP/1.1\r\nHost: a\r\nRange: widgets=0-1\r\n\r\n", &file_buf, &etag_buf, &range_buf);
+    try std.testing.expectEqual(@as(u16, 200), r_empty_unit.status);
+    const r_empty_bytes = handleStaticRoute(io, static_root, "sites/app", "/", false, .GET, "/empty.txt", "GET /empty.txt HTTP/1.1\r\nHost: a\r\nRange: bytes=0-1\r\n\r\n", &file_buf, &etag_buf, &range_buf);
+    try std.testing.expectEqual(@as(u16, 416), r_empty_bytes.status);
+
+    // POSIX: FIFO without writer must not block openFileJailed; returns 404 immediately.
+    if (builtin.os.tag == .linux) {
+        var fifo_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const fifo_path = try std.fmt.bufPrint(fifo_path_buf[0 .. fifo_path_buf.len - 1], "{s}/sites/app/pipe", .{static_root});
+        fifo_path_buf[fifo_path.len] = 0;
+        const fifo_z: [*:0]const u8 = fifo_path_buf[0..fifo_path.len :0];
+        const rc = std.os.linux.mknodat(std.os.linux.AT.FDCWD, fifo_z, std.os.linux.S.IFIFO | 0o600, 0);
+        try std.testing.expectEqual(@as(usize, 0), rc);
+        const r_fifo = handleStaticRoute(io, static_root, "sites/app", "/", false, .GET, "/pipe", "GET /pipe HTTP/1.1\r\nHost: a\r\n\r\n", &file_buf, &etag_buf, &range_buf);
+        try std.testing.expectEqual(@as(u16, 404), r_fifo.status);
     }
 }
