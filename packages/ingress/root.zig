@@ -89,7 +89,7 @@ pub const Config = struct {
     http_bound_port: ?*std.atomic.Value(u16) = null,
     /// Optional caller-owned RFC 8555 HTTP-01 responder consulted by the
     /// companion plain-HTTP listener on `/.well-known/acme-challenge/<token>`.
-    http01_responder: ?*const acme.rfc8555.Http01Responder = null,
+    http01_responder: ?*acme.rfc8555.Http01Responder = null,
     otlp_endpoint: ?[]const u8 = null,
     otlp_timeout_ms: u32 = 2_000,
     unknown_sni: http_server.tls_filter.UnknownSniPolicy = .default_certificate,
@@ -896,6 +896,8 @@ test "embeddable ingress.run isolates admin listener and drains via POST /admin/
 
 test "ingress.run serves ACME HTTP-01 and HTTPS redirects on companion http_listen" {
     if (!build_options.enable_tls or builtin.os.tag == .windows) return;
+    state.initGlobalDefaults();
+    defer state.initGlobalDefaults();
     const io = std.testing.io;
     var bound_port = std.atomic.Value(u16).init(0);
     var http_port = std.atomic.Value(u16).init(0);
@@ -912,7 +914,7 @@ test "ingress.run serves ACME HTTP-01 and HTTPS redirects on companion http_list
         http_port: *std.atomic.Value(u16),
         err_seen: *std.atomic.Value(bool),
         stop: *const std.atomic.Value(bool),
-        responder: *const acme.rfc8555.Http01Responder,
+        responder: *acme.rfc8555.Http01Responder,
 
         fn main(self: @This()) void {
             run(std.testing.allocator, self.io, .{
