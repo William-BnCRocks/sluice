@@ -37,6 +37,7 @@
         "cmd",
         "examples",
         "tools",
+        "tests/mobile_pic_client.zig",
         "LICENSE",
         "README.md",
     },
