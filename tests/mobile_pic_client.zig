@@ -48,11 +48,43 @@ export fn sluice_mobile_pic_probe(seed: u64) u64 {
     acc +%= resp.status;
     acc +%= resp.body.len;
 
-    _ = &client.requestHttp1;
-    _ = &client.readResponseHead;
-    _ = &client.requestTls13;
-    _ = &client.TlsClientContext.init;
-    _ = &client.TlsClientConnection.connect;
-
     return acc;
+}
+
+export fn sluice_mobile_pic_request_http1(
+    io_ptr: *const anyopaque,
+    ip0: u8,
+    ip1: u8,
+    ip2: u8,
+    ip3: u8,
+    port: u16,
+) u32 {
+    const io: *const std.Io = @ptrCast(@alignCast(io_ptr));
+    var wire_buf: [512]u8 = undefined;
+    var resp_buf: [1024]u8 = undefined;
+    const resp = client.requestHttp1(
+        io.*,
+        .{ .ip_v4 = .{ ip0, ip1, ip2, ip3 }, .port = port },
+        .{ .host = "example.com", .path = "/health", .max_read_calls = 4 },
+        &wire_buf,
+        &resp_buf,
+    ) catch return 0;
+    return @as(u32, resp.status) +% @as(u32, @truncate(resp.body.len));
+}
+
+export fn sluice_mobile_pic_read_response_head(
+    io_ptr: *const anyopaque,
+    stream_ptr: *anyopaque,
+) u32 {
+    const io: *const std.Io = @ptrCast(@alignCast(io_ptr));
+    var wire_buf: [512]u8 = undefined;
+    var head_buf: [1024]u8 = undefined;
+    const head = client.readResponseHead(
+        io.*,
+        @ptrCast(@alignCast(stream_ptr)),
+        .{ .host = "example.com", .path = "/health", .max_read_calls = 4 },
+        &wire_buf,
+        &head_buf,
+    ) catch return 0;
+    return @as(u32, head.status) +% @as(u32, @truncate(head.initial_body.len));
 }
