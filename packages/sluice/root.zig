@@ -59,6 +59,7 @@ pub const HttpPump = http_server.HttpPump;
 pub const Tls13BioFilter = http_server.Tls13BioFilter;
 pub const serveHttpPump = http_server.serveHttpPump;
 pub const serveHttpPumpListener = http_server.serveHttpPumpListener;
+pub const static_dev_server = http_server.static_dev_server;
 pub const TlsPump = http_server.TlsPump;
 pub const TlsPumpConfig = http_server.TlsPumpConfig;
 pub const TlsPumpEvent = http_server.TlsPumpEvent;
