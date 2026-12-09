@@ -912,3 +912,55 @@ pub fn normalizeDechunkedRequest(
     std.mem.copyForwards(u8, buf[pos .. pos + decoded_body.len], decoded_body);
     return @intCast(pos + decoded_body.len);
 }
+
+/// Incremental HTTP/1 header-block terminator (`\r\n\r\n`) scanner.
+/// Inspects each newly arrived byte in `0..http_wire.header_bytes_max` at most once
+/// so `StreamPump` avoids O(N^2) rescans across fragmented reads.
+pub const Http1HeadScanner = struct {
+    pub const Status = enum(u8) {
+        incomplete = 0,
+        ready = 1,
+        too_large = 2,
+    };
+
+    /// Byte offset up to which the request buffer has already been scanned.
+    scan_off: u32 = 0,
+    /// Matched prefix length of `\r\n\r\n` (`0..=3`).
+    crlf_state: u2 = 0,
+    /// True once `\r\n\r\n` was matched within `0..http_wire.header_bytes_max`.
+    found: bool = false,
+    /// Total bytes inspected across `advance` calls since the last `reset`.
+    bytes_scanned: u64 = 0,
+
+    pub fn reset(self: *Http1HeadScanner) void {
+        self.* = .{};
+    }
+
+    /// Advances the scanner over monotonically growing prefixes of the same request buffer until `reset`.
+    pub fn advance(self: *Http1HeadScanner, buf: []const u8) Status {
+        if (self.found) return .ready;
+        assert(buf.len >= self.scan_off);
+        const limit: usize = @min(buf.len, http_wire.header_bytes_max);
+        var i: usize = self.scan_off;
+        while (i < limit) : (i += 1) {
+            const b = buf[i];
+            self.bytes_scanned += 1;
+            switch (self.crlf_state) {
+                0 => self.crlf_state = if (b == '\r') 1 else 0,
+                1 => self.crlf_state = if (b == '\n') 2 else if (b == '\r') 1 else 0,
+                2 => self.crlf_state = if (b == '\r') 3 else 0,
+                3 => {
+                    if (b == '\n') {
+                        self.found = true;
+                        self.scan_off = @intCast(i + 1);
+                        return .ready;
+                    }
+                    self.crlf_state = if (b == '\r') 1 else 0;
+                },
+            }
+        }
+        self.scan_off = @intCast(i);
+        if (buf.len >= http_wire.header_bytes_max) return .too_large;
+        return .incomplete;
+    }
+};

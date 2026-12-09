@@ -40,6 +40,7 @@ pub fn Ops(comptime Self: type) type {
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.head_scanner.reset();
             slot.req_chunked = false;
             slot.request_ready = false;
             slot.ready_raw_len = 0;
@@ -132,6 +133,7 @@ pub fn Ops(comptime Self: type) type {
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.head_scanner.reset();
             slot.req_chunked = false;
             slot.request_ready = false;
             slot.ready_raw_len = 0;
