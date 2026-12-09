@@ -109,7 +109,10 @@ jobs:
 
       - name: Live multi-worker TLS 1.3 H1 + H2 + Admin smoke test
         run: |
-          ./zig-out/bin/sluice-server --port 18443 --workers 4 --max-requests 4 --admin-token ci-smoke &
+          SMOKE_TOKEN_FILE="$RUNNER_TEMP/ci-smoke-token"
+          printf '%s' 'ci-smoke' > "$SMOKE_TOKEN_FILE"
+          chmod 600 "$SMOKE_TOKEN_FILE"
+          ./zig-out/bin/sluice-server --port 18443 --workers 4 --max-requests 4 --admin-token-file "$SMOKE_TOKEN_FILE" &
           SRV_PID=$!
           sleep 0.5
           test "$(curl -sk --http1.1 https://127.0.0.1:18443/healthz)" = "ok"
@@ -130,7 +133,10 @@ jobs:
           AUDIT_CERT_DIR="$RUNNER_TEMP/audit-certs"
           rm -rf "$AUDIT_CERT_DIR"
           mkdir -p "$AUDIT_CERT_DIR"
-          ./zig-out/bin/sluice-server --port 18444 --workers 4 --admin-token ci-audit-secret --max-body-bytes 1048576 --cert-dir "$AUDIT_CERT_DIR" &
+          AUDIT_TOKEN_FILE="$RUNNER_TEMP/ci-audit-token"
+          printf '%s' 'ci-audit-secret' > "$AUDIT_TOKEN_FILE"
+          chmod 600 "$AUDIT_TOKEN_FILE"
+          ./zig-out/bin/sluice-server --port 18444 --workers 4 --admin-token-file "$AUDIT_TOKEN_FILE" --max-body-bytes 1048576 --cert-dir "$AUDIT_CERT_DIR" &
           SRV_PID=$!
           for _ in $(seq 1 50); do
             if [ -s "$AUDIT_CERT_DIR/current/fullchain.pem" ]; then
