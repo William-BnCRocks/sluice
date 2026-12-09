@@ -1999,3 +1999,177 @@ test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB uplo
         }
     }
 }
+
+test "Http1HeadScanner scans each byte once across tricky CRLF boundaries and size limits" {
+    const Scanner = stream_pump.Http1HeadScanner;
+
+    // Tricky overlapping CR/LF sequences fed 1 byte at a time.
+    const cases = [_][]const u8{
+        "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET / HTTP/1.1\r\nX-A: v\r\r\n\r\n",
+        "GET / HTTP/1.1\r\nX-B: v\r\n\r\r\n\r\n",
+        "GET / HTTP/1.1\r\nX-C: v\r\n\nHost: a\r\n\r\n",
+        "GET / HTTP/1.1\r\nX-D: v\r\n\rxHost: a\r\n\r\n",
+    };
+    for (cases) |raw| {
+        var sc: Scanner = .{};
+        for (1..raw.len) |n| {
+            try std.testing.expectEqual(Scanner.Status.incomplete, sc.advance(raw[0..n]));
+            try std.testing.expectEqual(@as(u64, n), sc.bytes_scanned);
+        }
+        try std.testing.expectEqual(Scanner.Status.ready, sc.advance(raw));
+        try std.testing.expectEqual(@as(u64, raw.len), sc.bytes_scanned);
+        // Subsequent advance calls after ready perform zero additional scans.
+        try std.testing.expectEqual(Scanner.Status.ready, sc.advance(raw));
+        try std.testing.expectEqual(@as(u64, raw.len), sc.bytes_scanned);
+    }
+
+    // Exact header_bytes_max boundary: terminator ending at byte header_bytes_max succeeds.
+    var exact_ok: [http_wire.header_bytes_max]u8 = @splat('a');
+    @memcpy(exact_ok[0..16], "GET / HTTP/1.1\r\n");
+    @memcpy(exact_ok[exact_ok.len - 4 ..], "\r\n\r\n");
+    {
+        var sc: Scanner = .{};
+        try std.testing.expectEqual(Scanner.Status.incomplete, sc.advance(exact_ok[0 .. exact_ok.len - 1]));
+        try std.testing.expectEqual(@as(u64, exact_ok.len - 1), sc.bytes_scanned);
+        try std.testing.expectEqual(Scanner.Status.ready, sc.advance(&exact_ok));
+        try std.testing.expectEqual(@as(u64, exact_ok.len), sc.bytes_scanned);
+    }
+
+    // Missing terminator at header_bytes_max (even with trailing \r\n\r) returns too_large.
+    var exact_bad: [http_wire.header_bytes_max]u8 = @splat('b');
+    @memcpy(exact_bad[0..16], "GET / HTTP/1.1\r\n");
+    @memcpy(exact_bad[exact_bad.len - 3 ..], "\r\n\r");
+    {
+        var sc: Scanner = .{};
+        try std.testing.expectEqual(Scanner.Status.incomplete, sc.advance(exact_bad[0 .. exact_bad.len - 1]));
+        try std.testing.expectEqual(Scanner.Status.too_large, sc.advance(&exact_bad));
+        try std.testing.expectEqual(@as(u64, http_wire.header_bytes_max), sc.bytes_scanned);
+    }
+
+    // Short header followed by body extending past header_bytes_max succeeds without scanning body.
+    var with_body: [http_wire.header_bytes_max + 64]u8 = @splat('x');
+    const short_head = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 16448\r\n\r\n";
+    @memcpy(with_body[0..short_head.len], short_head);
+    {
+        var sc: Scanner = .{};
+        try std.testing.expectEqual(Scanner.Status.ready, sc.advance(&with_body));
+        try std.testing.expectEqual(@as(u64, short_head.len), sc.bytes_scanned);
+    }
+}
+
+test "StreamPump HTTP/1 header scanning is linear under 1-byte drips and preserves framing/limits" {
+    var pump = try HttpPump(4, 16).init(std.testing.io, .{
+        .idle_timeout_ns = 10_000_000_000,
+        .request_timeout_ns = 30_000_000_000,
+    });
+    defer pump.deinit();
+
+    // Case 1: Large valid header dripped 1 byte at a time scans each byte exactly once.
+    const c1 = try pump.openConn(0);
+    while (pump.pollEvent()) |_| {}
+
+    var large_req: [8192]u8 = undefined;
+    const prefix = "GET /inc HTTP/1.1\r\nHost: local\r\nX-Pad: ";
+    const suffix = "\r\n\r\n";
+    @memcpy(large_req[0..prefix.len], prefix);
+    @memset(large_req[prefix.len .. large_req.len - suffix.len], 'z');
+    @memcpy(large_req[large_req.len - suffix.len ..], suffix);
+
+    for (0..large_req.len) |i| {
+        _ = try pump.feedRaw(c1, large_req[i .. i + 1], @intCast(i));
+    }
+
+    var got_req = false;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .http_request and ev.http_request.conn_id == c1) {
+            got_req = true;
+            try std.testing.expectEqual(@as(u32, large_req.len), ev.http_request.raw_len);
+        }
+    }
+    try std.testing.expect(got_req);
+    const idx1 = pump.findSlotIndex(c1) orelse return error.ExpectedSlot;
+    try std.testing.expectEqual(@as(u64, large_req.len), pump.slots[idx1].head_scanner.bytes_scanned);
+
+    // Respond and verify the scanner resets immediately and on slot reuse.
+    const resp = http_server.Response{
+        .status = 200,
+        .body = .{ .slice = "ok" },
+    };
+    _ = try pump.respond(c1, &resp);
+    try std.testing.expectEqual(@as(u64, 0), pump.slots[idx1].head_scanner.bytes_scanned);
+    try std.testing.expectEqual(@as(u32, 0), pump.slots[idx1].head_scanner.scan_off);
+    try std.testing.expect(!pump.slots[idx1].head_scanner.found);
+
+    var sink: [512]u8 = undefined;
+    _ = pump.drainRaw(c1, &sink);
+    while (pump.pollEvent()) |_| {}
+
+    const c1_reused = try pump.openConn(10_000);
+    while (pump.pollEvent()) |_| {}
+    const idx1_reused = pump.findSlotIndex(c1_reused) orelse return error.ExpectedSlot;
+    try std.testing.expectEqual(idx1, idx1_reused);
+
+    const req2 = "GET /second HTTP/1.1\r\nHost: local\r\n\r\n";
+    for (0..req2.len) |i| {
+        _ = try pump.feedRaw(c1_reused, req2[i .. i + 1], @intCast(10_000 + i));
+    }
+    var got_req2 = false;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .http_request and ev.http_request.conn_id == c1_reused) {
+            got_req2 = true;
+            try std.testing.expectEqual(@as(u32, req2.len), ev.http_request.raw_len);
+        }
+    }
+    try std.testing.expect(got_req2);
+    try std.testing.expectEqual(@as(u64, req2.len), pump.slots[idx1_reused].head_scanner.bytes_scanned);
+
+    // Case 2: Unterminated header dripped up to header_bytes_max returns 431 with linear scan count.
+    const c2 = try pump.openConn(0);
+    while (pump.pollEvent()) |_| {}
+    const idx2 = pump.findSlotIndex(c2) orelse return error.ExpectedSlot;
+
+    const hdr_start = "GET /big HTTP/1.1\r\nHost: local\r\nX-Fill: ";
+    _ = try pump.feedRaw(c2, hdr_start, 0);
+    var sent: usize = hdr_start.len;
+    const chunk: [64]u8 = @splat('a');
+    while (sent + chunk.len < http_wire.header_bytes_max) {
+        _ = try pump.feedRaw(c2, &chunk, @intCast(sent));
+        sent += chunk.len;
+    }
+    // Drip final bytes 1 at a time up to header_bytes_max - 1.
+    while (sent + 1 < http_wire.header_bytes_max) : (sent += 1) {
+        _ = try pump.feedRaw(c2, "a", @intCast(sent));
+    }
+    try std.testing.expectEqual(@as(u64, http_wire.header_bytes_max - 1), pump.slots[idx2].head_scanner.bytes_scanned);
+    // Final byte crosses header_bytes_max -> immediate 431.
+    _ = try pump.feedRaw(c2, "a", @intCast(sent));
+    const n431 = pump.drainRaw(c2, &sink);
+    try std.testing.expect(std.mem.startsWith(u8, sink[0..n431], "HTTP/1.1 431 "));
+
+    // Case 3: Conflicting CL + TE framing still returns 400 after incremental scan completes.
+    const c3 = try pump.openConn(0);
+    while (pump.pollEvent()) |_| {}
+    const bad_req = "POST /smuggle HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    for (0..bad_req.len) |i| {
+        _ = try pump.feedRaw(c3, bad_req[i .. i + 1], @intCast(i));
+    }
+    const n400 = pump.drainRaw(c3, &sink);
+    try std.testing.expect(std.mem.startsWith(u8, sink[0..n400], "HTTP/1.1 400 "));
+
+    // Case 4: Request timeout still fires during a slow header drip before terminator.
+    const c4 = try pump.openConn(0);
+    while (pump.pollEvent()) |_| {}
+    _ = try pump.feedRaw(c4, "GET /slow ", 1_000_000_000);
+    _ = try pump.feedRaw(c4, "HTTP/1.1\r\n", 9_000_000_000);
+    _ = try pump.feedRaw(c4, "Host: a\r\n", 17_000_000_000);
+    _ = try pump.feedRaw(c4, "X-Drip: 1", 25_000_000_000);
+    _ = pump.tick(32_000_000_000);
+    var timed_out = false;
+    while (pump.pollEvent()) |ev| {
+        if (ev == .closed and ev.closed.conn_id == c4 and ev.closed.reason == .request_timeout) {
+            timed_out = true;
+        }
+    }
+    try std.testing.expect(timed_out);
+}

@@ -249,6 +249,7 @@ pub fn Ops(comptime Self: type) type {
                 std.crypto.secureZero(u8, &slot.req_buf);
                 slot.req_len = 0;
                 slot.expected_req_len = null;
+                slot.head_scanner.reset();
                 slot.req_chunked = false;
                 slot.clearReqBodyStream();
                 slot.request_ready = false;
@@ -287,6 +288,7 @@ pub fn Ops(comptime Self: type) type {
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.head_scanner.reset();
             slot.req_chunked = false;
             slot.clearReqBodyStream();
             slot.request_ready = false;
@@ -318,6 +320,7 @@ pub fn Ops(comptime Self: type) type {
                 std.crypto.secureZero(u8, &slot.req_buf);
                 slot.req_len = 0;
                 slot.expected_req_len = null;
+                slot.head_scanner.reset();
                 slot.req_chunked = false;
                 slot.clearReqBodyStream();
                 slot.request_ready = false;
@@ -574,6 +577,7 @@ pub fn Ops(comptime Self: type) type {
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.head_scanner.reset();
             slot.req_chunked = false;
             slot.clearReqBodyStream();
             slot.request_ready = false;
@@ -592,6 +596,7 @@ pub fn Ops(comptime Self: type) type {
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.head_scanner.reset();
             slot.req_chunked = false;
             slot.clearReqBodyStream();
             slot.request_ready = false;
@@ -709,6 +714,7 @@ pub fn Ops(comptime Self: type) type {
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.head_scanner.reset();
             slot.req_chunked = false;
             slot.clearReqBodyStream();
             slot.request_ready = false;
@@ -818,6 +824,22 @@ pub fn Ops(comptime Self: type) type {
 
                     if (slot.req_len > 0 and slot.expected_req_len == null) {
                         const head_slice = slot.req_buf[0..slot.req_len];
+                        switch (slot.head_scanner.advance(head_slice)) {
+                            .incomplete => {
+                                drainFilterIntoTx(self, slot);
+                                return;
+                            },
+                            .too_large => {
+                                sendImmediateError(
+                                    self,
+                                    slot,
+                                    "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\nheaders too large",
+                                    .bad_request,
+                                );
+                                return;
+                            },
+                            .ready => {},
+                        }
                         const parsed = http_wire.parseHttp1Head(head_slice) catch |err| switch (err) {
                             error.Incomplete => {
                                 drainFilterIntoTx(self, slot);
