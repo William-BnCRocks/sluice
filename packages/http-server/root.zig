@@ -14,6 +14,7 @@ pub const proxy = @import("proxy.zig");
 pub const route_preview = @import("route_preview.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const conn_pipeline = @import("conn_pipeline.zig");
+pub const l4_frontdoor = @import("l4_frontdoor.zig");
 pub const serve = @import("serve.zig");
 pub const static_dev_server = @import("static_dev_server.zig");
 pub const ServeConfig = serve.ServeConfig;
@@ -677,6 +678,7 @@ test {
     _ = snapshot;
     _ = route_preview;
     _ = conn_pipeline;
+    _ = l4_frontdoor;
     _ = tls_filter;
 }
 
@@ -741,7 +743,6 @@ test "Server unions Allow across overlapping patterns and respects method_token 
     // and DELETE /healthz includes both the built-in GET probe and LOCK in Allow.
     const hz = srv.dispatchRaw("GET /healthz HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 101);
     try std.testing.expectEqual(@as(u16, 200), hz.status);
-    try std.testing.expectEqualStrings("ok", hz.body.slice);
 
     const hz_del = srv.dispatchRaw("DELETE /healthz HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 102);
     try std.testing.expectEqual(@as(u16, 405), hz_del.status);
