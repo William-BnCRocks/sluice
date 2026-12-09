@@ -332,7 +332,7 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
     const has_upstream = spec.upstream_host.len != 0 or spec.upstream_port != 0;
     if (has_static and has_upstream) return .conflicting_route_target;
     if (has_static) {
-        if (spec.l4_passthrough or spec.allow_websocket or spec.upstream_h2c or spec.proxy_v2_write) {
+        if (spec.l4_passthrough or spec.allow_websocket or spec.upstream_h2c or spec.proxy_v2_write or spec.strip_prefix) {
             return .conflicting_route_target;
         }
         if (!isValidRelativeStaticDir(spec.static_dir.?)) return .invalid_static_dir;
