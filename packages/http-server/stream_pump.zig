@@ -41,6 +41,7 @@ pub const PassThroughFilter = wire.PassThroughFilter;
 pub const H2StreamSlot = wire.H2StreamSlot;
 pub const h2DataReadCb = wire.h2DataReadCb;
 pub const normalizeDechunkedRequest = wire.normalizeDechunkedRequest;
+pub const Http1HeadScanner = wire.Http1HeadScanner;
 
 const h2_stream_timeouts_max = wire.h2_stream_timeouts_max;
 const BodyStreamState = wire.BodyStreamState;
@@ -119,6 +120,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             req_buf: [req_buf_bytes]u8 = @splat(0),
             req_len: u32 = 0,
             expected_req_len: ?u32 = null,
+            head_scanner: Http1HeadScanner = .{},
             ws_frag_opcode: ?realtime.WsOpcode = null,
             ws_frag_len: u16 = 0,
             ws_frag_buf: [ws_payload_bytes_max]u8 = @splat(0),
@@ -337,6 +339,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.ready_now_ns = 0;
                 slot.req_len = 0;
                 slot.expected_req_len = null;
+                slot.head_scanner.reset();
                 slot.ws_frag_opcode = null;
                 slot.ws_frag_len = 0;
                 slot.ws_tx_frag_open = false;
@@ -789,6 +792,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             std.crypto.secureZero(u8, &slot.ws_frag_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.head_scanner.reset();
             slot.ws_frag_opcode = null;
             slot.ws_frag_len = 0;
             slot.ws_tx_frag_open = false;
