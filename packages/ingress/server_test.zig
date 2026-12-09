@@ -630,7 +630,7 @@ test "dispatch /admin/sni live push, SNI selection, unknown-SNI rejection, and d
                 while (ctx.pump.pollEvent()) |ev| {
                     switch (ev) {
                         .http_request => |req_ev| {
-                            dispatch.dispatchPumpRequest(ctx.io, ctx.pump, &app, req_ev, null, null, "sni-secret", false, 2_000);
+                            dispatch.dispatchPumpRequest(ctx.io, ctx.pump, &app, req_ev, null, null, null, "sni-secret", false, 2_000);
                         },
                         else => {},
                     }
