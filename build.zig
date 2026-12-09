@@ -435,12 +435,37 @@ pub fn build(b: *std.Build) void {
     live_audit_step.dependOn(&run_audit.step);
 
     // Zero-C-dep static HTTP/1.1 dev server CLI for local web and WASM workflows.
+    // Built on a dedicated C-free core module graph so `sluice-static` never links
+    // libc or C TLS/HTTP libraries regardless of top-level `-Dprofile`.
+    const static_http_wire_mod = b.createModule(.{
+        .root_source_file = b.path("packages/http-wire/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const static_http_middleware_mod = b.createModule(.{
+        .root_source_file = b.path("packages/http-middleware/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "http_wire", .module = static_http_wire_mod },
+        },
+    });
+    const static_dev_server_mod = b.createModule(.{
+        .root_source_file = b.path("packages/http-server/static_dev_server.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
+            .{ .name = "http_wire", .module = static_http_wire_mod },
+            .{ .name = "http_middleware", .module = static_http_middleware_mod },
+        },
+    });
     const static_cli_mod = b.createModule(.{
         .root_source_file = b.path("cmd/sluice-static/main.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "http_server", .module = http_server_mod },
+            .{ .name = "static_dev_server", .module = static_dev_server_mod },
         },
     });
     const static_exe = b.addExecutable(.{
@@ -448,6 +473,8 @@ pub fn build(b: *std.Build) void {
         .root_module = static_cli_mod,
     });
     b.installArtifact(static_exe);
+    _ = addStaticDevServerStepForArtifact(b, static_exe, .{});
+    _ = &addStaticDevServerStep;
 
     // Live operator-provisioned mTLS check against the server binary over loopback TCP and QUIC.
     const provisioned_mtls_exe = b.addExecutable(.{
@@ -1054,19 +1081,16 @@ pub const StaticDevServerStepOptions = struct {
     description: []const u8 = "Serve static web assets over HTTP/1.1 with Sluice (zero C deps)",
     host: []const u8 = "127.0.0.1",
     default_port: u16 = 8080,
-    roots: []const []const u8 = &.{"."},
+    roots: []const []const u8 = &.{},
     index_file: []const u8 = "index.html",
     depends_on: []const *std.Build.Step = &.{},
 };
 
-/// Wires a `zig build <name>` step (default `serve`) backed by Sluice's
-/// zero-C-dep `sluice-static` binary for downstream Zig/WASM web consumers.
-pub fn addStaticDevServerStep(
+fn addStaticDevServerStepForArtifact(
     b: *std.Build,
-    sluice_dep: *std.Build.Dependency,
+    exe: *std.Build.Step.Compile,
     opts: StaticDevServerStepOptions,
 ) *std.Build.Step {
-    const exe = sluice_dep.artifact("sluice-static");
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.addArgs(&.{ "--host", opts.host });
     run_cmd.addArgs(&.{ "--port", b.fmt("{d}", .{opts.default_port}) });
@@ -1077,10 +1101,18 @@ pub fn addStaticDevServerStep(
     for (opts.depends_on) |dep_step| {
         run_cmd.step.dependOn(dep_step);
     }
-    if (b.args) |extra_args| {
-        run_cmd.addArgs(extra_args);
-    }
+    run_cmd.addPassthruArgs();
     const step = b.step(opts.name, opts.description);
     step.dependOn(&run_cmd.step);
     return step;
+}
+
+/// Wires a `zig build <name>` step (default `serve`) backed by Sluice's
+/// zero-C-dep `sluice-static` binary for downstream Zig/WASM web consumers.
+pub fn addStaticDevServerStep(
+    b: *std.Build,
+    sluice_dep: *std.Build.Dependency,
+    opts: StaticDevServerStepOptions,
+) *std.Build.Step {
+    return addStaticDevServerStepForArtifact(b, sluice_dep.artifact("sluice-static"), opts);
 }

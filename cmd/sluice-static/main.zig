@@ -4,8 +4,7 @@
 //!   sluice-static [--host 127.0.0.1] [--port 8080] [--root DIR]... [--max-requests N]
 
 const std = @import("std");
-const http_server = @import("http_server");
-const dev = http_server.static_dev_server;
+const dev = @import("static_dev_server");
 
 pub const CliConfig = struct {
     host: []const u8 = "127.0.0.1",
@@ -105,13 +104,9 @@ pub fn main(init: std.process.Init) !void {
     var listener = try dev.bindListener(io, srv_cfg);
     defer listener.close(io);
 
-    const bound_port = listener.bound_addr.port;
-    const is_ipv6_literal = std.mem.indexOfScalar(u8, cli.host, ':') != null;
-    if (is_ipv6_literal) {
-        std.debug.print("sluice-static listening on http://[{s}]:{d}/\n", .{ cli.host, bound_port });
-    } else {
-        std.debug.print("sluice-static listening on http://{s}:{d}/\n", .{ cli.host, bound_port });
-    }
+    var url_buf: [64]u8 = undefined;
+    const listen_url = try dev.formatListenUrl(listener.bound_addr, &url_buf);
+    std.debug.print("sluice-static listening on {s}\n", .{listen_url});
     try dev.runListener(io, &listener, srv_cfg);
 }
 

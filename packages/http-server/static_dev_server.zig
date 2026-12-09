@@ -5,7 +5,7 @@
 //! - Ordered multi-root directory lookup (e.g., overlay source assets before build output).
 //! - Extension-based MIME table covering HTML, JS/MJS, WASM, glTF/GLB, CSS, JSON, and images.
 //! - `Cache-Control: no-store` by default so rebuilt bundles are never cached stale.
-//! - Strict path canonicalization (`..`, `\`, NUL, control bytes, percent-encoded traversal)
+//! - Strict path canonicalization (`..`, `\`, `:`, NUL, control bytes, percent-encoded traversal)
 //!   and `O_NOFOLLOW` / `O_NONBLOCK` regular-file enforcement.
 //! - Bounded fixed-buffer streaming so large `.wasm` / `.glb` files serve without heap allocation.
 
@@ -35,6 +35,15 @@ pub const Config = struct {
 };
 
 pub const ResolveError = http_middleware.PathError || error{InvalidIndexFile};
+
+/// Formats the actual bound listener address as an HTTP origin URL.
+pub fn formatListenUrl(addr: core_io.Address, out: []u8) std.fmt.BufPrintError![]const u8 {
+    return std.fmt.bufPrint(
+        out,
+        "http://{d}.{d}.{d}.{d}:{d}/",
+        .{ addr.ip_v4[0], addr.ip_v4[1], addr.ip_v4[2], addr.ip_v4[3], addr.port },
+    );
+}
 
 /// Maps a file path's extension (ASCII case-insensitive) to its HTTP `Content-Type`.
 pub fn contentTypeForPath(path: []const u8) []const u8 {
@@ -88,9 +97,19 @@ pub fn validateConfig(cfg: Config) error{InvalidConfig}!void {
     }
 }
 
-/// Canonicalizes an HTTP request target into a safe relative filesystem path.
+fn hexVal(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+/// Canonicalizes an HTTP request target into a safe, percent-decoded relative filesystem path.
 /// `/` and directory-trailing paths (`/dir/`) resolve to `index_file` (default `index.html`).
-/// Rejects `..`, `\`, NUL, control bytes, and percent-encoded path traversal.
+/// Rejects `..`, `\`, `:`, NUL, control bytes, malformed `%` escapes, and percent-encoded
+/// path separators, dots, NULs, colons, or control bytes.
 pub fn resolvePath(raw_target: []const u8, index_file: []const u8, out: []u8) ResolveError![]const u8 {
     if (!isValidIndexFile(index_file)) return error.InvalidIndexFile;
     const clean_index = index_file;
@@ -103,25 +122,71 @@ pub fn resolvePath(raw_target: []const u8, index_file: []const u8, out: []u8) Re
     }
     const clean_target = raw_target[0..end];
     if (clean_target.len == 0 or clean_target[0] != '/') return error.InvalidByte;
+    if (clean_target.len > http_middleware.static_path_bytes_max) return error.PathTooLong;
 
     const trailing_slash = clean_target[clean_target.len - 1] == '/';
-    const sanitized = http_middleware.sanitizeStaticPath(clean_target, out) catch |err| switch (err) {
-        error.EmptyPath => {
-            if (clean_index.len > out.len) return error.BufferTooSmall;
-            @memcpy(out[0..clean_index.len], clean_index);
-            return out[0..clean_index.len];
-        },
-        else => return err,
-    };
 
-    if (trailing_slash) {
-        if (sanitized.len + 1 + clean_index.len > out.len) return error.BufferTooSmall;
-        out[sanitized.len] = '/';
-        @memcpy(out[sanitized.len + 1 .. sanitized.len + 1 + clean_index.len], clean_index);
-        return out[0 .. sanitized.len + 1 + clean_index.len];
+    var written: usize = 0;
+    var seg_buf: [http_middleware.static_path_bytes_max]u8 = undefined;
+    var seg_it = std.mem.splitScalar(u8, clean_target, '/');
+    while (seg_it.next()) |seg| {
+        if (seg.len == 0) continue;
+
+        var seg_len: usize = 0;
+        var i: usize = 0;
+        while (i < seg.len) : (i += 1) {
+            const ch = seg[i];
+            if (ch == 0 or ch == '\\' or ch == ':' or ch < 0x20 or ch == 0x7f) {
+                return error.InvalidByte;
+            }
+            if (ch == '%') {
+                if (i + 2 >= seg.len) return error.InvalidByte;
+                const hi = hexVal(seg[i + 1]) orelse return error.InvalidByte;
+                const lo = hexVal(seg[i + 2]) orelse return error.InvalidByte;
+                const decoded: u8 = (hi << 4) | lo;
+                if (decoded == 0 or decoded == '/' or decoded == '\\' or decoded == '.') {
+                    return error.PathTraversal;
+                }
+                if (decoded == ':' or decoded < 0x20 or decoded == 0x7f) {
+                    return error.InvalidByte;
+                }
+                seg_buf[seg_len] = decoded;
+                seg_len += 1;
+                i += 2;
+            } else {
+                seg_buf[seg_len] = ch;
+                seg_len += 1;
+            }
+        }
+
+        const decoded_seg = seg_buf[0..seg_len];
+        if (std.mem.eql(u8, decoded_seg, ".")) continue;
+        if (std.mem.eql(u8, decoded_seg, "..")) return error.PathTraversal;
+
+        if (written > 0) {
+            if (written >= out.len) return error.BufferTooSmall;
+            out[written] = '/';
+            written += 1;
+        }
+        if (written + decoded_seg.len > out.len) return error.BufferTooSmall;
+        @memcpy(out[written .. written + decoded_seg.len], decoded_seg);
+        written += decoded_seg.len;
     }
 
-    return sanitized;
+    if (written == 0) {
+        if (clean_index.len > out.len) return error.BufferTooSmall;
+        @memcpy(out[0..clean_index.len], clean_index);
+        return out[0..clean_index.len];
+    }
+
+    if (trailing_slash) {
+        if (written + 1 + clean_index.len > out.len) return error.BufferTooSmall;
+        out[written] = '/';
+        @memcpy(out[written + 1 .. written + 1 + clean_index.len], clean_index);
+        return out[0 .. written + 1 + clean_index.len];
+    }
+
+    return out[0..written];
 }
 
 const OpenError = error{
@@ -141,6 +206,14 @@ fn mapOpenErr(err: anyerror) OpenError {
     };
 }
 
+fn isValidPathSegment(seg: []const u8) bool {
+    if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+        return false;
+    }
+    if (std.mem.indexOfAny(u8, seg, ":\\") != null) return false;
+    return true;
+}
+
 fn openRegularUnderRoot(io: std.Io, root_path: []const u8, rel_path: []const u8) OpenError!struct {
     file: std.Io.File,
     size: u64,
@@ -157,9 +230,7 @@ fn openRegularUnderRoot(io: std.Io, root_path: []const u8, rel_path: []const u8)
     var seg_it = std.mem.splitScalar(u8, rel_path, '/');
     var prev_seg = seg_it.next() orelse return error.InvalidPath;
     while (seg_it.next()) |next_seg| {
-        if (prev_seg.len == 0 or std.mem.eql(u8, prev_seg, ".") or std.mem.eql(u8, prev_seg, "..")) {
-            return error.InvalidPath;
-        }
+        if (!isValidPathSegment(prev_seg)) return error.InvalidPath;
         const next_dir = cur_dir.openDir(io, prev_seg, .{ .follow_symlinks = false }) catch |err| {
             return mapOpenErr(err);
         };
@@ -169,12 +240,7 @@ fn openRegularUnderRoot(io: std.Io, root_path: []const u8, rel_path: []const u8)
         prev_seg = next_seg;
     }
 
-    if (prev_seg.len == 0 or std.mem.eql(u8, prev_seg, ".") or std.mem.eql(u8, prev_seg, "..")) {
-        return error.InvalidPath;
-    }
-    if (builtin.os.tag == .windows and std.mem.indexOfScalar(u8, prev_seg, ':') != null) {
-        return error.InvalidPath;
-    }
+    if (!isValidPathSegment(prev_seg)) return error.InvalidPath;
 
     const file: std.Io.File = if (builtin.os.tag == .windows)
         cur_dir.openFile(io, prev_seg, .{ .follow_symlinks = false }) catch |err| return mapOpenErr(err)
@@ -273,23 +339,28 @@ fn handleConnection(
     read_buf: *[http_wire.header_bytes_max]u8,
     chunk_buf: *[stream_chunk_bytes]u8,
 ) void {
+    defer std.crypto.secureZero(u8, read_buf);
+
     stream.setTimeouts(cfg.read_timeout_ms, cfg.write_timeout_ms);
 
     const outcome = serve_wire.readHttp1Request(io, stream, read_buf, 0, cfg.read_timeout_ms, cfg.read_timeout_ms);
     const raw_req = switch (outcome) {
         .ok => |bytes| bytes,
         .payload_too_large => {
-            sendSimpleResponse(io, stream, 413, "payload too large", null, cfg.cache_control, false, cfg.write_timeout_ms);
+            const is_head_raw = serve_wire.isHeadRequestBytes(read_buf);
+            sendSimpleResponse(io, stream, 413, "payload too large", null, cfg.cache_control, is_head_raw, cfg.write_timeout_ms);
             return;
         },
         .bad_request => {
-            sendSimpleResponse(io, stream, 400, "bad request", null, cfg.cache_control, false, cfg.write_timeout_ms);
+            const is_head_raw = serve_wire.isHeadRequestBytes(read_buf);
+            sendSimpleResponse(io, stream, 400, "bad request", null, cfg.cache_control, is_head_raw, cfg.write_timeout_ms);
             return;
         },
     };
 
     const parsed = http_wire.parseHttp1Head(raw_req) catch {
-        sendSimpleResponse(io, stream, 400, "bad request", null, cfg.cache_control, false, cfg.write_timeout_ms);
+        const is_head_raw = serve_wire.isHeadRequestBytes(raw_req);
+        sendSimpleResponse(io, stream, 400, "bad request", null, cfg.cache_control, is_head_raw, cfg.write_timeout_ms);
         return;
     };
 
@@ -300,7 +371,7 @@ fn handleConnection(
     }
 
     var rel_buf: [path_buf_bytes]u8 = undefined;
-    const rel_path = resolvePath(parsed.path, cfg.index_file, &rel_buf) catch {
+    const rel_path = resolvePath(parsed.originPath(), cfg.index_file, &rel_buf) catch {
         sendSimpleResponse(io, stream, 400, "invalid path", null, cfg.cache_control, is_head, cfg.write_timeout_ms);
         return;
     };
@@ -354,7 +425,7 @@ pub fn runListener(io: std.Io, listener: *core_io.os_driver.TcpListener, cfg: Co
         if (listener_mode_changed) _ = listener.setListenerBlocking();
     };
 
-    var read_buf: [http_wire.header_bytes_max]u8 = undefined;
+    var read_buf: [http_wire.header_bytes_max]u8 = @splat(0);
     var chunk_buf: [stream_chunk_bytes]u8 = undefined;
 
     var handled: u32 = 0;
@@ -389,6 +460,18 @@ pub fn run(io: std.Io, cfg: Config) !void {
     try runListener(io, &listener, cfg);
 }
 
+test "formatListenUrl formats bound IPv4 address and port" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "http://127.0.0.1:8080/",
+        try formatListenUrl(.{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 8080 }, &buf),
+    );
+    try std.testing.expectEqualStrings(
+        "http://0.0.0.0:9090/",
+        try formatListenUrl(.{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = 9090 }, &buf),
+    );
+}
+
 test "contentTypeForPath covers web, WASM, and 3D asset MIME types" {
     try std.testing.expectEqualStrings("text/html; charset=utf-8", contentTypeForPath("index.html"));
     try std.testing.expectEqualStrings("text/javascript; charset=utf-8", contentTypeForPath("app.mjs"));
@@ -403,16 +486,26 @@ test "contentTypeForPath covers web, WASM, and 3D asset MIME types" {
     try std.testing.expectEqualStrings("application/octet-stream", contentTypeForPath("dir.v1/noext"));
 }
 
-test "resolvePath maps index files and rejects traversal, backslashes, and NUL" {
+test "resolvePath decodes safe percent escapes, maps index files, and rejects traversal, drive prefixes, and control bytes" {
     var buf: [path_buf_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("index.html", try resolvePath("/", "index.html", &buf));
     try std.testing.expectEqualStrings("index.html", try resolvePath("/?v=2#top", "index.html", &buf));
     try std.testing.expectEqualStrings("sub/index.html", try resolvePath("/sub/", "index.html", &buf));
     try std.testing.expectEqualStrings("pkg/app.wasm", try resolvePath("/pkg/app.wasm?t=123", "index.html", &buf));
+    try std.testing.expectEqualStrings("hello world.txt", try resolvePath("/hello%20world.txt", "index.html", &buf));
+    try std.testing.expectEqualStrings("100%.txt", try resolvePath("/100%25.txt", "index.html", &buf));
 
     try std.testing.expectError(error.PathTraversal, resolvePath("/../secret.txt", "index.html", &buf));
     try std.testing.expectError(error.PathTraversal, resolvePath("/a/../../secret.txt", "index.html", &buf));
     try std.testing.expectError(error.PathTraversal, resolvePath("/%2e%2e/secret.txt", "index.html", &buf));
+    try std.testing.expectError(error.PathTraversal, resolvePath("/a%2fb.txt", "index.html", &buf));
+    try std.testing.expectError(error.PathTraversal, resolvePath("/a%5cb.txt", "index.html", &buf));
+    try std.testing.expectError(error.PathTraversal, resolvePath("/a%00b.txt", "index.html", &buf));
+    try std.testing.expectError(error.InvalidByte, resolvePath("/C:/Windows/win.ini", "index.html", &buf));
+    try std.testing.expectError(error.InvalidByte, resolvePath("/sub/C:/Windows/win.ini", "index.html", &buf));
+    try std.testing.expectError(error.InvalidByte, resolvePath("/C%3A/Windows/win.ini", "index.html", &buf));
+    try std.testing.expectError(error.InvalidByte, resolvePath("/a%0ab.txt", "index.html", &buf));
+    try std.testing.expectError(error.InvalidByte, resolvePath("/a%2", "index.html", &buf));
     try std.testing.expectError(error.InvalidByte, resolvePath("/a\\b.txt", "index.html", &buf));
     try std.testing.expectError(error.InvalidByte, resolvePath("/a\x00b.txt", "index.html", &buf));
     try std.testing.expectError(error.InvalidByte, resolvePath("relative.txt", "index.html", &buf));
@@ -437,7 +530,7 @@ fn sendRawHttp1ForTest(
     return out_buf[0..total];
 }
 
-test "static_dev_server serves ordered roots, WASM/GLB assets, HEAD, 404, 405, and rejects traversal/symlinks over loopback TCP" {
+test "static_dev_server serves ordered roots, percent-encoded names, absolute-form targets, WASM/GLB assets, HEAD, 404, 405, and rejects traversal/symlinks over loopback TCP" {
     if (comptime builtin.os.tag == .windows) return;
 
     const io = std.testing.io;
@@ -449,6 +542,7 @@ test "static_dev_server serves ordered roots, WASM/GLB assets, HEAD, 404, 405, a
     try tmp.dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "OUTSIDE_ROOT" });
     try tmp.dir.writeFile(io, .{ .sub_path = "overlay/index.html", .data = "<!doctype html><h1>overlay</h1>" });
     try tmp.dir.writeFile(io, .{ .sub_path = "overlay/sub/index.html", .data = "<h1>sub-index</h1>" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay/hello world.txt", .data = "spaced-asset-ok" });
     try tmp.dir.writeFile(io, .{ .sub_path = "base/index.html", .data = "<h1>base-should-be-shadowed</h1>" });
     const wasm_magic = [_]u8{ 0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00 };
     try tmp.dir.writeFile(io, .{ .sub_path = "base/app.wasm", .data = &wasm_magic });
@@ -547,28 +641,52 @@ test "static_dev_server serves ordered roots, WASM/GLB assets, HEAD, 404, 405, a
         try std.testing.expectEqualSlices(u8, &glb_bytes, raw[body_start..]);
     }
 
-    // 6. Missing asset returns 404 Not Found.
+    // 6. Percent-encoded filename resolves cleanly.
+    {
+        const raw = try sendRawHttp1ForTest(io, addr, "GET /hello%20world.txt HTTP/1.1\r\nHost: localhost\r\n\r\n", &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.endsWith(u8, raw, "\r\n\r\nspaced-asset-ok"));
+    }
+
+    // 7. Absolute-form HTTP/1.1 request target resolves cleanly via originPath().
+    {
+        const raw = try sendRawHttp1ForTest(io, addr, "GET http://127.0.0.1/app.wasm HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+        const body_start = (std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult) + 4;
+        try std.testing.expectEqualSlices(u8, &wasm_magic, raw[body_start..]);
+    }
+
+    // 8. Missing asset returns 404 Not Found.
     {
         const raw = try sendRawHttp1ForTest(io, addr, "GET /does-not-exist.mjs HTTP/1.1\r\nHost: localhost\r\n\r\n", &resp_buf);
         try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 404 Not Found\r\n"));
     }
 
-    // 7. Traversal and percent-encoded traversal return 400 Bad Request.
+    // 9. Traversal, percent-encoded traversal, and drive-prefixed paths return 400 Bad Request.
     {
         const raw1 = try sendRawHttp1ForTest(io, addr, "GET /../secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n", &resp_buf);
         try std.testing.expect(std.mem.startsWith(u8, raw1, "HTTP/1.1 400 Bad Request\r\n"));
         const raw2 = try sendRawHttp1ForTest(io, addr, "GET /%2e%2e/secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n", &resp_buf);
         try std.testing.expect(std.mem.startsWith(u8, raw2, "HTTP/1.1 400 Bad Request\r\n"));
+        const raw3 = try sendRawHttp1ForTest(io, addr, "GET /C:/Windows/win.ini HTTP/1.1\r\nHost: localhost\r\n\r\n", &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw3, "HTTP/1.1 400 Bad Request\r\n"));
     }
 
-    // 8. Symlink escape is refused (404, never leaks OUTSIDE_ROOT).
+    // 10. Malformed HEAD request returns 400 with zero body bytes.
+    {
+        const raw = try sendRawHttp1ForTest(io, addr, "HEAD / HTTP/1.1\r\n\r\n", &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 Bad Request\r\n"));
+        try std.testing.expect(std.mem.endsWith(u8, raw, "\r\n\r\n"));
+    }
+
+    // 11. Symlink escape is refused (404, never leaks OUTSIDE_ROOT).
     {
         const raw = try sendRawHttp1ForTest(io, addr, "GET /leak.txt HTTP/1.1\r\nHost: localhost\r\n\r\n", &resp_buf);
         try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 404 Not Found\r\n"));
         try std.testing.expect(std.mem.indexOf(u8, raw, "OUTSIDE_ROOT") == null);
     }
 
-    // 9. POST returns 405 Method Not Allowed with Allow: GET, HEAD.
+    // 12. POST returns 405 Method Not Allowed with Allow: GET, HEAD.
     {
         const raw = try sendRawHttp1ForTest(io, addr, "POST /index.html HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", &resp_buf);
         try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 405 Method Not Allowed\r\n"));
