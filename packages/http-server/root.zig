@@ -15,6 +15,7 @@ pub const route_preview = @import("route_preview.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const conn_pipeline = @import("conn_pipeline.zig");
 pub const serve = @import("serve.zig");
+pub const static_dev_server = @import("static_dev_server.zig");
 pub const ServeConfig = serve.ServeConfig;
 pub const TlsServeConfig = serve.TlsServeConfig;
 pub const formatHttp1Response = serve.formatHttp1Response;
@@ -664,6 +665,7 @@ test "Response.sandboxedHtml and setCookie enforce fail-closed security invarian
 test {
     _ = admin_api;
     _ = serve;
+    _ = static_dev_server;
     _ = stream_pump;
     _ = tls_pump;
     _ = @import("live_loopback.zig");
