@@ -51,18 +51,48 @@ fn respondWithStaticBufSlot(
     }
 }
 
+pub const DispatchOptions = struct {
+    static_dir: ?[]const u8 = null,
+    static_root: ?[]const u8 = null,
+    cors_origin: ?[]const u8 = null,
+    admin_token: ?[]const u8 = null,
+    require_client_cert: bool = false,
+    io_timeout_ms: u32 = 30_000,
+};
+
 pub fn dispatchPumpRequest(
     io: std.Io,
     pump: *state.ServerPump,
     app: *admin_handlers.AppServer,
     ev: http_server.stream_pump.HttpRequestEvent,
     static_dir: ?[]const u8,
-    static_root: ?[]const u8,
     cors_origin: ?[]const u8,
     admin_token: ?[]const u8,
     require_client_cert: bool,
     io_timeout_ms: u32,
 ) void {
+    dispatchPumpRequestWithOptions(io, pump, app, ev, .{
+        .static_dir = static_dir,
+        .cors_origin = cors_origin,
+        .admin_token = admin_token,
+        .require_client_cert = require_client_cert,
+        .io_timeout_ms = io_timeout_ms,
+    });
+}
+
+pub fn dispatchPumpRequestWithOptions(
+    io: std.Io,
+    pump: *state.ServerPump,
+    app: *admin_handlers.AppServer,
+    ev: http_server.stream_pump.HttpRequestEvent,
+    opts: DispatchOptions,
+) void {
+    const static_dir = opts.static_dir;
+    const static_root = opts.static_root;
+    const cors_origin = opts.cors_origin;
+    const admin_token = opts.admin_token;
+    const require_client_cert = opts.require_client_cert;
+    const io_timeout_ms = opts.io_timeout_ms;
     const req_slice = pump.requestBytes(ev) orelse return;
     var observation = state.Observation.begin(io);
     var queued = false;
