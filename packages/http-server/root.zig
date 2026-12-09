@@ -743,6 +743,7 @@ test "Server unions Allow across overlapping patterns and respects method_token 
     // and DELETE /healthz includes both the built-in GET probe and LOCK in Allow.
     const hz = srv.dispatchRaw("GET /healthz HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 101);
     try std.testing.expectEqual(@as(u16, 200), hz.status);
+    try std.testing.expectEqualStrings("ok", hz.body.slice);
 
     const hz_del = srv.dispatchRaw("DELETE /healthz HTTP/1.1\r\nHost: ctrl\r\n\r\n", null, 102);
     try std.testing.expectEqual(@as(u16, 405), hz_del.status);

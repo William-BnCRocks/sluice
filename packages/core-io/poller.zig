@@ -1140,6 +1140,25 @@ pub fn decodeIpv4Sockaddr(storage: *const [128]u8, len: usize) struct { ip_v4: [
     return .{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = 0 };
 }
 
+/// Queries the local bound IP address and port of an accepted or connected
+/// socket via `getsockname`. Returns `null` if the handle is invalid or
+/// `getsockname` fails.
+pub fn socketLocalIp(sock: SocketHandle) ?std.Io.net.IpAddress {
+    if (!isValid(sock)) return null;
+    var local_buf: [128]u8 align(8) = @splat(0);
+    if (comptime is_windows) {
+        var local_len: i32 = @intCast(local_buf.len);
+        if (ws2.getsockname(sock, @ptrCast(&local_buf), &local_len) != 0) return null;
+        return decodeIpAddressSockaddr(&local_buf, if (local_len > 0) @intCast(local_len) else 0);
+    } else {
+        var local_len: std.posix.socklen_t = @intCast(local_buf.len);
+        if (std.posix.errno(std.posix.system.getsockname(sock, @ptrCast(&local_buf), &local_len)) != .SUCCESS) {
+            return null;
+        }
+        return decodeIpAddressSockaddr(&local_buf, @intCast(local_len));
+    }
+}
+
 /// Non-blocking accept on a listener socket returning a non-blocking client
 /// socket with both the legacy IPv4 projection and the full `std.Io.net.IpAddress`.
 ///
