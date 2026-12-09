@@ -161,6 +161,14 @@ pub fn build(b: *std.Build) void {
         pki_mod.linkLibrary(libcrypto.?);
     }
 
+    // Permanently pure-Zig, zero-C, zero-network HTTP/1.1 framing codec submodule
+    // for strictly offline / no-TLS downstream builds regardless of -Dprofile.
+    const http_framing_mod = b.addModule("http_framing", .{
+        .root_source_file = b.path("packages/http-wire/framing.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const any_c_proto = enable_tls or enable_h2 or enable_quic;
     const http_wire_mod = b.addModule("http_wire", .{
         .root_source_file = b.path("packages/http-wire/root.zig"),
@@ -621,6 +629,7 @@ pub fn build(b: *std.Build) void {
         .{ .step_name = "test-core-io", .desc = "Run core-io unit and simulation tests", .mod = core_io_mod },
         .{ .step_name = "test-tls", .desc = "Run tls package unit tests", .mod = tls_mod },
         .{ .step_name = "test-pki", .desc = "Run pki package unit tests", .mod = pki_mod },
+        .{ .step_name = "test-http-framing", .desc = "Run offline zero-C http-framing codec tests", .mod = http_framing_mod },
         .{ .step_name = "test-http-wire", .desc = "Run http-wire parser and framing tests", .mod = http_wire_mod },
         .{
             .step_name = "test-telemetry",
