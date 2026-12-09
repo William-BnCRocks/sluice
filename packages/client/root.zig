@@ -856,6 +856,31 @@ pub fn requestHttp1(
     return response;
 }
 
+/// Connects to `127.0.0.1:port` over plaintext HTTP/1.1 for local loopback
+/// integration tests, preserving the full bounded client pipeline (timeouts,
+/// cooperative cancellation, streaming uploads, response sinks, and `secureZero`
+/// credential wiping) without relaxing SSRF policy for non-loopback destinations.
+pub fn requestHttp1Loopback(
+    io: std.Io,
+    port: u16,
+    opts: RequestOptions,
+    wire_scratch: []u8,
+    resp_buf: []u8,
+) !ClientResponse {
+    if (opts.abort_reach) |reach| reach.* = .before_request_write;
+    if (port == 0) return error.InvalidPort;
+    var local_opts = opts;
+    local_opts.enforce_ssrf = true;
+    local_opts.ssrf_policy.allow_loopback = true;
+    return requestHttp1(
+        io,
+        .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port },
+        local_opts,
+        wire_scratch,
+        resp_buf,
+    );
+}
+
 test {
     _ = windows_socket;
     _ = policy;
@@ -864,6 +889,7 @@ test {
     _ = tls_conn;
     _ = @import("tls_conn_test.zig");
     _ = @import("http_test.zig");
+    _ = @import("loopback_test.zig");
     _ = @import("tls_test.zig");
     _ = @import("streaming_test.zig");
     _ = @import("streaming_socket_test.zig");
