@@ -696,7 +696,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
                 .http_request => |req_ev| {
                     const draining_now = state.global_draining.load(.acquire) or listener_invalid_draining;
                     if (!draining_now and (max_requests == 0 or state.global_requests_total.load(.acquire) < max_requests)) {
-                        dispatch.dispatchPumpRequest(io, pump, &app, req_ev, static_dir, static_root, cors_origin, admin_token, require_client_cert, io_timeout_ms);
+                        dispatch.dispatchPumpRequestWithOptions(io, pump, &app, req_ev, .{
+                            .static_dir = static_dir,
+                            .static_root = static_root,
+                            .cors_origin = cors_origin,
+                            .admin_token = admin_token,
+                            .require_client_cert = require_client_cert,
+                            .io_timeout_ms = io_timeout_ms,
+                        });
                     } else {
                         var observation = state.Observation.begin(io);
                         if (req_ev.stream_id > 0) {
