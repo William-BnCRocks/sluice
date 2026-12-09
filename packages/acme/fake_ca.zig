@@ -112,7 +112,7 @@ pub const FakeCa = struct {
     stats: Stats = .{},
     /// When set, acknowledging an HTTP-01 challenge fetches the key authorization from
     /// this responder exactly as a validating CA would.
-    responder: ?*const rfc8555.Http01Responder = null,
+    responder: ?*rfc8555.Http01Responder = null,
 
     accounts: [accounts_max]Account = @splat(.{}),
     account_count: usize = 0,

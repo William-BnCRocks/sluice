@@ -170,9 +170,9 @@ pub const ProvisionedIdentity = struct {
 pub var global_provisioned: ?ProvisionedIdentity = null;
 
 pub var global_acme_token_buf: [128]u8 = @splat(0);
-pub var global_acme_token_len: usize = 7;
+pub var global_acme_token_len: usize = 0;
 pub var global_acme_keyauth_buf: [256]u8 = @splat(0);
-pub var global_acme_keyauth_len: usize = 25;
+pub var global_acme_keyauth_len: usize = 0;
 
 pub fn initGlobalDefaults() void {
     global_draining.store(false, .release);
@@ -187,10 +187,8 @@ pub fn initGlobalDefaults() void {
     global_provisioned = null;
     global_revocations = .{};
     global_revocation_sync = .{};
-    @memcpy(global_acme_token_buf[0..7], "tok-123");
-    global_acme_token_len = 7;
-    @memcpy(global_acme_keyauth_buf[0..25], "tok-123.sluice-thumbprint");
-    global_acme_keyauth_len = 25;
+    global_acme_token_len = 0;
+    global_acme_keyauth_len = 0;
     global_stek_ring = .{};
     global_stek_ring.rotate(1, @splat(0xA1));
     global_stek_epoch = 1;

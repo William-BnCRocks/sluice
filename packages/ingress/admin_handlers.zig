@@ -67,7 +67,7 @@ pub fn acmeChallengeHandler(ctx: *const http_server.RequestContext) http_server.
     defer state.unlockState();
     const tok = ctx.param("token") orelse return .{ .status = 400, .body = .{ .slice = "missing token" } };
     const expected = state.global_acme_token_buf[0..state.global_acme_token_len];
-    if (std.mem.eql(u8, tok, expected)) {
+    if (expected.len > 0 and std.mem.eql(u8, tok, expected)) {
         if (state.global_acme_keyauth_len > ctx.scratch.len) return .{ .status = 500 };
         const reply = ctx.scratch[0..state.global_acme_keyauth_len];
         @memcpy(reply, state.global_acme_keyauth_buf[0..state.global_acme_keyauth_len]);

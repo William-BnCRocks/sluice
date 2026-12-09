@@ -71,6 +71,7 @@ const win_ipv6_v6only: i32 = 27;
 const win_wsa_flag_overlapped: u32 = 0x01;
 const win_wsa_flag_no_handle_inherit: u32 = 0x80;
 const win_handle_flag_inherit: u32 = 0x00000001;
+const win_sd_send: i32 = 1;
 
 const ws2 = if (is_windows) struct {
     extern "ws2_32" fn WSAStartup(wVersionRequested: u16, lpWSAData: *[512]u8) callconv(.winapi) i32;
@@ -93,6 +94,7 @@ const ws2 = if (is_windows) struct {
     extern "ws2_32" fn setsockopt(s: SocketHandle, level: i32, optname: i32, optval: [*]const u8, optlen: i32) callconv(.winapi) i32;
     extern "ws2_32" fn getsockopt(s: SocketHandle, level: i32, optname: i32, optval: [*]u8, optlen: *i32) callconv(.winapi) i32;
     extern "ws2_32" fn closesocket(s: SocketHandle) callconv(.winapi) i32;
+    extern "ws2_32" fn shutdown(s: SocketHandle, how: i32) callconv(.winapi) i32;
     extern "ws2_32" fn accept(s: SocketHandle, addr: ?*anyopaque, addrlen: ?*i32) callconv(.winapi) SocketHandle;
     extern "ws2_32" fn recv(s: SocketHandle, buf: [*]u8, len: i32, flags: i32) callconv(.winapi) i32;
     extern "ws2_32" fn send(s: SocketHandle, buf: [*]const u8, len: i32, flags: i32) callconv(.winapi) i32;
@@ -1324,6 +1326,15 @@ pub fn closeSocket(sock: SocketHandle) void {
         }
     } else {
         _ = std.posix.system.close(sock);
+    }
+}
+
+pub fn shutdownWrite(sock: SocketHandle) void {
+    if (!isValid(sock)) return;
+    if (comptime is_windows) {
+        _ = ws2.shutdown(sock, win_sd_send);
+    } else {
+        _ = std.posix.system.shutdown(sock, std.posix.SHUT.WR);
     }
 }
 

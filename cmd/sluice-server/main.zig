@@ -121,6 +121,14 @@ pub fn main(init: std.process.Init) !void {
             const value = args.next() orelse return error.MissingAdminUnix;
             if (value.len == 0 or value[0] == '-') return error.MissingAdminUnix;
             cfg.admin_unix = value;
+        } else if (std.mem.eql(u8, arg, "--http-listen")) {
+            const value = args.next() orelse return error.MissingHttpListen;
+            if (value.len == 0 or value[0] == '-') return error.MissingHttpListen;
+            cfg.http_listen = value;
+        } else if (std.mem.eql(u8, arg, "--http-redirect-port")) {
+            const value = args.next() orelse return error.MissingHttpRedirectPort;
+            cfg.http_redirect_port = std.fmt.parseInt(u16, value, 10) catch return error.InvalidHttpRedirectPort;
+            if (cfg.http_redirect_port.? == 0) return error.InvalidHttpRedirectPort;
         } else if (std.mem.eql(u8, arg, "--h3-probe")) {
             if ((try nextOperand(&args))) |p_str| h3_probe_port = std.fmt.parseInt(u16, p_str, 10) catch null;
             if ((try nextOperand(&args))) |path_str| h3_probe_path = path_str;
@@ -149,7 +157,8 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--mtls-dir <dir> | --mtls-provisioned-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
                 "                     [--acme-domain <host>] [--admin-token <token> | --admin-token-file <file>]\n" ++
-                "                     [--admin-listen <loopback:port> | --admin-unix <path>] [--h3-probe <port> <path>]\n" ++
+                "                     [--admin-listen <loopback:port> | --admin-unix <path>] [--http-listen <addr:port>]\n" ++
+                "                     [--http-redirect-port <port>] [--h3-probe <port> <path>]\n" ++
                 "                     [--otlp-endpoint http[s]://<host>[:port][/path]] [--otlp-timeout-ms <n>]\n" ++
                 "                     [--unknown-sni <default|reject-uncovered>]\n" ++
                 "  --unknown-sni      TCP TLS unknown-SNI policy (cannot combine non-default with --h3-max > 0)\n" ++
