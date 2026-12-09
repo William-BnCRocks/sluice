@@ -112,7 +112,6 @@ pub const RangeError = error{
 
 /// Parses a single `Range: bytes=...` header against `total_len` bytes.
 pub fn parseByteRange(header_value: []const u8, total_len: u64) RangeError!ByteRange {
-    if (total_len == 0) return error.RangeNotSatisfiable;
     const trimmed = std.mem.trim(u8, header_value, " \t");
     const prefix = "bytes=";
     if (!std.mem.startsWith(u8, trimmed, prefix)) return error.InvalidRange;
@@ -130,7 +129,7 @@ pub fn parseByteRange(header_value: []const u8, total_len: u64) RangeError!ByteR
     if (left.len == 0) {
         // Suffix range: `-N` (last N bytes).
         const suffix = std.fmt.parseInt(u64, right, 10) catch return error.InvalidRange;
-        if (suffix == 0) return error.RangeNotSatisfiable;
+        if (suffix == 0 or total_len == 0) return error.RangeNotSatisfiable;
         const start = if (suffix >= total_len) 0 else total_len - suffix;
         return .{ .start = start, .end_inclusive = total_len - 1 };
     }
@@ -571,6 +570,9 @@ test "ETag, Range, and Accept-Encoding negotiation" {
     try std.testing.expectEqual(@as(u64, 999), r2.end_inclusive);
 
     try std.testing.expectError(error.RangeNotSatisfiable, parseByteRange("bytes=1000-1200", 1000));
+    try std.testing.expectError(error.InvalidRange, parseByteRange("widgets=0-1", 0));
+    try std.testing.expectError(error.RangeNotSatisfiable, parseByteRange("bytes=0-1", 0));
+    try std.testing.expectError(error.RangeNotSatisfiable, parseByteRange("bytes=-1", 0));
 
     try std.testing.expectEqual(ContentEncoding.zstd, negotiateEncoding("gzip, br, zstd"));
     try std.testing.expectEqual(ContentEncoding.br, negotiateEncoding("zstd;q=0, br, gzip"));

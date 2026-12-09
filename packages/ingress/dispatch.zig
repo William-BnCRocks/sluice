@@ -12,6 +12,54 @@ const admin_handlers = @import("admin_handlers.zig");
 const endpoints = @import("endpoints.zig");
 const proxy_relay = @import("proxy_relay.zig");
 
+fn respondWithStaticBufSlot(
+    observation: *state.Observation,
+    pump: *state.ServerPump,
+    ev: http_server.stream_pump.HttpRequestEvent,
+    slot: *state.StaticBufSlot,
+    resp: *http_server.Response,
+    allow_origin: ?[]const u8,
+) void {
+    const inline_limit = endpoints.inlineResponseLimit(ev.stream_id, allow_origin);
+    const retained = blk: {
+        if (resp.body == .slice) {
+            const sl = resp.body.slice;
+            const s_ptr = @intFromPtr(sl.ptr);
+            const b_start = @intFromPtr(&slot.data[0]);
+            const b_end = b_start + slot.data.len;
+            if (sl.len > inline_limit and s_ptr >= b_start and s_ptr < b_end) {
+                slot.start = s_ptr - b_start;
+                slot.len = sl.len;
+                slot.off = 0;
+                resp.body = .{ .stream = .{
+                    .ctx = slot,
+                    .nextFn = state.StaticBufSlot.nextFn,
+                    .releaseFn = state.StaticBufSlot.releaseFn,
+                } };
+                break :blk true;
+            }
+        }
+        break :blk false;
+    };
+    if (retained) {
+        observation.respond(pump, ev, resp) catch {
+            state.StaticBufSlot.releaseFn(slot);
+        };
+    } else {
+        observation.respond(pump, ev, resp) catch {};
+        state.StaticBufSlot.releaseFn(slot);
+    }
+}
+
+pub const DispatchOptions = struct {
+    static_dir: ?[]const u8 = null,
+    static_root: ?[]const u8 = null,
+    cors_origin: ?[]const u8 = null,
+    admin_token: ?[]const u8 = null,
+    require_client_cert: bool = false,
+    io_timeout_ms: u32 = 30_000,
+};
+
 pub fn dispatchPumpRequest(
     io: std.Io,
     pump: *state.ServerPump,
@@ -23,6 +71,28 @@ pub fn dispatchPumpRequest(
     require_client_cert: bool,
     io_timeout_ms: u32,
 ) void {
+    dispatchPumpRequestWithOptions(io, pump, app, ev, .{
+        .static_dir = static_dir,
+        .cors_origin = cors_origin,
+        .admin_token = admin_token,
+        .require_client_cert = require_client_cert,
+        .io_timeout_ms = io_timeout_ms,
+    });
+}
+
+pub fn dispatchPumpRequestWithOptions(
+    io: std.Io,
+    pump: *state.ServerPump,
+    app: *admin_handlers.AppServer,
+    ev: http_server.stream_pump.HttpRequestEvent,
+    opts: DispatchOptions,
+) void {
+    const static_dir = opts.static_dir;
+    const static_root = opts.static_root;
+    const cors_origin = opts.cors_origin;
+    const admin_token = opts.admin_token;
+    const require_client_cert = opts.require_client_cert;
+    const io_timeout_ms = opts.io_timeout_ms;
     const req_slice = pump.requestBytes(ev) orelse return;
     var observation = state.Observation.begin(io);
     var queued = false;
@@ -250,61 +320,98 @@ pub fn dispatchPumpRequest(
     // manage their own CSRF policies while receiving verified client IP and original Host headers.
     if (operation == .upstream) {
         var route_index: usize = undefined;
-        const selected: ?http_server.proxy.ProxyRoute = blk: {
+        const selected: ?state.routes.MatchedRoute = blk: {
             const host = parsed_head.getHeader("Host");
-            if (state.managed_routes) |*control| break :blk control.matchWithIndex(host, parsed_head.path, &route_index);
+            if (state.managed_routes) |*control| break :blk control.matchTargetWithIndex(host, parsed_head.path, &route_index);
             const route = state.global_proxy_config.matchRoute(host, parsed_head.path) orelse break :blk null;
             route_index = (@intFromPtr(route) - @intFromPtr(&state.global_proxy_config.routes[0])) / @sizeOf(http_server.proxy.ProxyRoute);
-            break :blk route.*;
+            break :blk .{ .proxy = route.* };
         };
         if (selected != null) {
             state.lockState();
             observation.admission.route = state.global_meters.borrow(route_index);
             state.unlockState();
         } else observation.admission.route = .{ .local = .unmatched };
-        if (selected) |*proxy_route| {
+        if (selected) |*matched| {
             const vary_proxy_origin = cors_origin != null;
-            if (state.queued_origins) |scheduler| {
-                if (state.global_draining.load(.acquire)) {
+            switch (matched.*) {
+                .static => |*static_route| {
                     if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
-                    proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
+                    const sroot = static_root orelse {
+                        var nf = http_server.Response{ .status = 404, .body = .{ .slice = "static root not configured" } };
+                        endpoints.addCorsResponseHeaders(&nf, allow_origin, vary_proxy_origin);
+                        observation.respond(pump, ev, &nf) catch {};
+                        return;
+                    };
+                    const slot = state.acquireStaticBufSlot() orelse {
+                        var busy = http_server.Response{ .status = 503, .body = .{ .slice = "static buffers busy" } };
+                        endpoints.addCorsResponseHeaders(&busy, allow_origin, vary_proxy_origin);
+                        observation.respond(pump, ev, &busy) catch {};
+                        return;
+                    };
+                    var etag_buf: [64]u8 = undefined;
+                    var range_buf: [64]u8 = undefined;
+                    var resp = endpoints.handleStaticRoute(
+                        io,
+                        sroot,
+                        static_route.static_dir.slice(),
+                        static_route.path_prefix.slice(),
+                        static_route.spa_fallback,
+                        parsed_head.method,
+                        parsed_head.path,
+                        req_slice,
+                        &slot.data,
+                        &etag_buf,
+                        &range_buf,
+                    );
+                    endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_proxy_origin);
+                    respondWithStaticBufSlot(&observation, pump, ev, slot, &resp, allow_origin);
                     return;
-                }
-                const gen_tag: [34]u8 = if (state.managed_routes) |*ctrl| ctrl.tag else @splat(0);
-                // A successful CORS match is either the configured origin or the configured wildcard.
-                scheduler.submit(proxy_route, gen_tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null, vary_proxy_origin, observation.admission) catch |err| {
-                    if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
-                    const status: u16 = if (err == error.QueueFull) 503 else if (err == error.InvalidUpstream) 502 else 400;
-                    const msg: []const u8 = if (status == 503) "origin queue full" else if (status == 502) "bad gateway" else "invalid proxy request";
-                    proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, status, msg);
+                },
+                .proxy => |*proxy_route| {
+                    if (state.queued_origins) |scheduler| {
+                        if (state.global_draining.load(.acquire)) {
+                            if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                            proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
+                            return;
+                        }
+                        const gen_tag: [34]u8 = if (state.managed_routes) |*ctrl| ctrl.tag else @splat(0);
+                        // A successful CORS match is either the configured origin or the configured wildcard.
+                        scheduler.submit(proxy_route, gen_tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null, vary_proxy_origin, observation.admission) catch |err| {
+                            if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                            const status: u16 = if (err == error.QueueFull) 503 else if (err == error.InvalidUpstream) 502 else 400;
+                            const msg: []const u8 = if (status == 503) "origin queue full" else if (status == 502) "bad gateway" else "invalid proxy request";
+                            proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, status, msg);
+                            return;
+                        };
+                        queued = true;
+                        return;
+                    }
+                    if (ev.body_streaming) {
+                        pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                        proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 413, "payload too large");
+                        return;
+                    }
+                    const slot = state.acquireStaticBufSlot() orelse {
+                        const busy = http_server.Response{ .status = 503, .body = .{ .slice = "proxy buffers busy" } };
+                        observation.respond(pump, ev, &busy) catch {};
+                        return;
+                    };
+                    var up_wire_buf: [32768]u8 = undefined;
+                    const res = proxy_relay.handleReverseProxyWithTimeouts(
+                        io,
+                        proxy_route,
+                        req_slice,
+                        parsed_head.method,
+                        ev.peer_addr.ip_v4,
+                        &up_wire_buf,
+                        proxy_relay.default_connect_timeout_ms,
+                        io_timeout_ms,
+                    );
+                    proxy_relay.relayProxyResult(&observation, pump, ev, parsed_head.method, slot, &up_wire_buf, res, allow_origin, vary_proxy_origin);
                     return;
-                };
-                queued = true;
-                return;
+                },
             }
-            if (ev.body_streaming) {
-                pump.abortRequestBody(ev.conn_id, ev.stream_id);
-                proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 413, "payload too large");
-                return;
-            }
-            const slot = state.acquireStaticBufSlot() orelse {
-                const busy = http_server.Response{ .status = 503, .body = .{ .slice = "proxy buffers busy" } };
-                observation.respond(pump, ev, &busy) catch {};
-                return;
-            };
-            var up_wire_buf: [32768]u8 = undefined;
-            const res = proxy_relay.handleReverseProxyWithTimeouts(
-                io,
-                proxy_route,
-                req_slice,
-                parsed_head.method,
-                ev.peer_addr.ip_v4,
-                &up_wire_buf,
-                proxy_relay.default_connect_timeout_ms,
-                io_timeout_ms,
-            );
-            proxy_relay.relayProxyResult(&observation, pump, ev, parsed_head.method, slot, &up_wire_buf, res, allow_origin, vary_proxy_origin);
-            return;
         }
         if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         const nf = http_server.Response{ .status = 404, .body = .{ .slice = "no proxy route" } };
@@ -351,35 +458,7 @@ pub fn dispatchPumpRequest(
             var range_buf: [64]u8 = undefined;
             var resp = endpoints.handleStaticFile(io, sdir, req_slice, &slot.data, &etag_buf, &range_buf);
             endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
-            const inline_limit = endpoints.inlineResponseLimit(ev.stream_id, allow_origin);
-            const retained = blk: {
-                if (resp.body == .slice) {
-                    const sl = resp.body.slice;
-                    const s_ptr = @intFromPtr(sl.ptr);
-                    const b_start = @intFromPtr(&slot.data[0]);
-                    const b_end = b_start + slot.data.len;
-                    if (sl.len > inline_limit and s_ptr >= b_start and s_ptr < b_end) {
-                        slot.start = s_ptr - b_start;
-                        slot.len = sl.len;
-                        slot.off = 0;
-                        resp.body = .{ .stream = .{
-                            .ctx = slot,
-                            .nextFn = state.StaticBufSlot.nextFn,
-                            .releaseFn = state.StaticBufSlot.releaseFn,
-                        } };
-                        break :blk true;
-                    }
-                }
-                break :blk false;
-            };
-            if (retained) {
-                observation.respond(pump, ev, &resp) catch {
-                    state.StaticBufSlot.releaseFn(slot);
-                };
-            } else {
-                observation.respond(pump, ev, &resp) catch {};
-                state.StaticBufSlot.releaseFn(slot);
-            }
+            respondWithStaticBufSlot(&observation, pump, ev, slot, &resp, allow_origin);
         } else {
             var clean_buf: [512]u8 = undefined;
             const status: u16 = if (http_middleware.sanitizeStaticPath(parsed_head.path["/static/".len..], &clean_buf)) |_| 404 else |_| 400;

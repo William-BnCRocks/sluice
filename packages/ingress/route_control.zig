@@ -16,15 +16,32 @@ fn freshTag(io: std.Io) !Tag {
     return tag;
 }
 
+pub const InitOptions = struct {
+    /// Permit per-route `static_dir` targets (must only be enabled when the
+    /// operator configures `--static-root` / `Config.static_root`).
+    allow_static_routes: bool = false,
+};
+
+pub const StaticRoute = struct {
+    path_prefix: http.snapshot.BoundedBytes(http.snapshot.path_bytes_max) = .{},
+    static_dir: http.snapshot.BoundedBytes(http.snapshot.static_dir_bytes_max) = .{},
+    spa_fallback: bool = false,
+};
+
+pub const MatchedRoute = union(enum) {
+    proxy: http.proxy.ProxyRoute,
+    static: StaticRoute,
+};
+
 const Prepared = struct {
     table: *Table,
     raw: []u8,
 
-    fn init(gpa: Allocator, raw: []const u8, diagnostic: *?preview.Diagnostic) !Prepared {
+    fn init(gpa: Allocator, raw: []const u8, diagnostic: *?preview.Diagnostic, options: preview.CompileOptions) !Prepared {
         const table = try gpa.create(Table);
         errdefer gpa.destroy(table);
         table.* = .{};
-        try preview.compile(gpa, raw, table, diagnostic);
+        try preview.compileWithOptions(gpa, raw, table, diagnostic, options);
         return .{ .table = table, .raw = try gpa.dupe(u8, raw) };
     }
 
@@ -48,6 +65,7 @@ pub const PublicationHeaders = struct {
 pub const Control = struct {
     gpa: Allocator,
     startup_path: []const u8,
+    allow_static_routes: bool = false,
     active: Prepared,
     tag: Tag,
     previous: ?Tag = null,
@@ -55,8 +73,25 @@ pub const Control = struct {
     operation_len: usize = 0,
 
     pub fn init(gpa: Allocator, io: std.Io, startup_path: []const u8, raw: []const u8, why: *?preview.Diagnostic) !Control {
+        return initWithOptions(gpa, io, startup_path, raw, why, .{});
+    }
+
+    pub fn initWithOptions(
+        gpa: Allocator,
+        io: std.Io,
+        startup_path: []const u8,
+        raw: []const u8,
+        why: *?preview.Diagnostic,
+        options: InitOptions,
+    ) !Control {
         const tag = try freshTag(io);
-        return .{ .gpa = gpa, .startup_path = startup_path, .active = try Prepared.init(gpa, raw, why), .tag = tag };
+        return .{
+            .gpa = gpa,
+            .startup_path = startup_path,
+            .allow_static_routes = options.allow_static_routes,
+            .active = try Prepared.init(gpa, raw, why, .{ .allow_static_routes = options.allow_static_routes }),
+            .tag = tag,
+        };
     }
 
     pub fn deinit(self: *Control) void {
@@ -75,9 +110,27 @@ pub const Control = struct {
     }
 
     pub fn matchWithIndex(self: *const Control, host: ?[]const u8, path: []const u8, index: *usize) ?http.proxy.ProxyRoute {
+        return switch (self.matchTargetWithIndex(host, path, index) orelse return null) {
+            .proxy => |p| p,
+            .static => null,
+        };
+    }
+
+    pub fn matchTarget(self: *const Control, host: ?[]const u8, path: []const u8) ?MatchedRoute {
+        var route_index: usize = undefined;
+        return self.matchTargetWithIndex(host, path, &route_index);
+    }
+
+    pub fn matchTargetWithIndex(self: *const Control, host: ?[]const u8, path: []const u8, index: *usize) ?MatchedRoute {
         const table = self.active.table;
         const route = table.matchHttp(host orelse return null, path) orelse return null;
         index.* = if (route == &table.wildcard_route) table.exact_count else (@intFromPtr(route) - @intFromPtr(&table.exact_routes[0])) / @sizeOf(http.snapshot.IngressRoute);
+        if (route.is_static) {
+            var st = StaticRoute{ .spa_fallback = route.spa_fallback };
+            st.path_prefix.set(route.path_prefix.slice()) catch unreachable;
+            st.static_dir.set(route.static_dir.slice()) catch unreachable;
+            return .{ .static = st };
+        }
         var result = http.proxy.ProxyRoute{
             .upstream_port = route.upstream_port,
             .strip_prefix = route.strip_prefix,
@@ -85,7 +138,7 @@ pub const Control = struct {
         };
         result.upstream_host.set(route.upstream_host.slice()) catch unreachable;
         result.path_prefix.set(route.path_prefix.slice()) catch unreachable;
-        return result;
+        return .{ .proxy = result };
     }
 
     pub fn handle(self: *Control, io: std.Io, method: []const u8, path: []const u8, body: []const u8, headers: PublicationHeaders, scratch: []u8) Reply {
@@ -129,7 +182,7 @@ pub const Control = struct {
         }
         const raw = staged orelse body;
         var why: ?preview.Diagnostic = null;
-        const next = Prepared.init(self.gpa, raw, &why) catch |err| {
+        const next = Prepared.init(self.gpa, raw, &why, .{ .allow_static_routes = self.allow_static_routes }) catch |err| {
             const detail = if (why) |v| std.fmt.bufPrint(scratch, "{{\"route_index\":{d},\"error\":\"{s}\"}}", .{ v.route_index, v.reason }) catch unreachable else std.fmt.bufPrint(scratch, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch unreachable;
             return .{ .status = if (err == error.OutOfMemory) 503 else 400, .body = detail };
         };
@@ -212,7 +265,7 @@ pub fn offlineDiff(init: std.process.Init, old_path: []const u8, new_path: []con
         count += 1;
         table.* = .{};
         var why: ?preview.Diagnostic = null;
-        preview.compile(gpa, raw, table, &why) catch |err| {
+        preview.compileWithOptions(gpa, raw, table, &why, .{ .allow_static_routes = true }) catch |err| {
             if (why) |v| std.debug.print("{s}: route {d}: {s}\n", .{ path, v.route_index, v.reason });
             return err;
         };
@@ -221,4 +274,42 @@ pub fn offlineDiff(init: std.process.Init, old_path: []const u8, new_path: []con
     var writer = std.Io.File.stdout().writer(init.io, &buffer);
     try preview.diff(gpa, tables[0], tables[1], &writer.interface);
     try writer.interface.flush();
+}
+
+test "control fails closed on static_dir without static_root and allows it when enabled" {
+    const io = std.testing.io;
+    const empty = "{\"routes\":[]}";
+    const static_candidate = "{\"routes\":[{\"host\":\"docs.example\",\"path_prefix\":\"/docs\",\"static_dir\":\"sites/docs\",\"spa_fallback\":true}]}";
+
+    // Default Control.init fails closed on static_dir.
+    var why: ?preview.Diagnostic = null;
+    try std.testing.expectError(error.InvalidRoute, Control.init(std.testing.allocator, io, "", static_candidate, &why));
+    try std.testing.expectEqualStrings("static_root_not_configured", why.?.reason);
+
+    var closed = try Control.init(std.testing.allocator, io, "", empty, &why);
+    defer closed.deinit();
+    var scratch: [192]u8 = undefined;
+    const base_closed = closed.tag;
+    const hdrs_closed: PublicationHeaders = .{ .file_digest = null, .base = &base_closed, .operation_id = "op-static-denied" };
+    const denied = closed.handle(io, "POST", "/admin/routes/apply", static_candidate, hdrs_closed, &scratch);
+    try std.testing.expectEqual(@as(u16, 400), denied.status);
+    try std.testing.expect(std.mem.indexOf(u8, denied.body, "static_root_not_configured") != null);
+
+    // Enabled Control accepts static_dir and matches it as .static.
+    var open = try Control.initWithOptions(std.testing.allocator, io, "", empty, &why, .{ .allow_static_routes = true });
+    defer open.deinit();
+    const base_open = open.tag;
+    const hdrs_open: PublicationHeaders = .{ .file_digest = null, .base = &base_open, .operation_id = "op-static-ok" };
+    const applied = open.handle(io, "POST", "/admin/routes/apply", static_candidate, hdrs_open, &scratch);
+    try std.testing.expectEqual(@as(u16, 200), applied.status);
+
+    var idx: usize = 99;
+    const matched = open.matchTargetWithIndex("docs.example", "/docs/guide", &idx).?;
+    try std.testing.expectEqual(@as(usize, 0), idx);
+    try std.testing.expect(matched == .static);
+    try std.testing.expectEqualStrings("/docs", matched.static.path_prefix.slice());
+    try std.testing.expectEqualStrings("sites/docs", matched.static.static_dir.slice());
+    try std.testing.expect(matched.static.spa_fallback);
+    // Proxy-only matcher returns null for static routes.
+    try std.testing.expect(open.match("docs.example", "/docs/guide") == null);
 }

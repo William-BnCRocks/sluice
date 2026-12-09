@@ -8,6 +8,7 @@ const core_io = @import("core_io");
 const tls = @import("tls");
 const pki = @import("pki");
 const acme = @import("acme");
+const client = @import("client");
 const webrtc = @import("webrtc");
 const http_wire = @import("http_wire");
 const http_middleware = @import("http_middleware");
@@ -54,6 +55,10 @@ pub const Config = struct {
     mtls_dir: ?[]const u8 = null,
     mtls_provisioned_dir: ?[]const u8 = null,
     static_dir: ?[]const u8 = null,
+    /// Operator jail root directory for per-route `static_dir` targets in
+    /// `route_control`. When null, `route_control` fails closed and refuses
+    /// any route table containing a `static_dir` target.
+    static_root: ?[]const u8 = null,
     cors_origin: ?[]const u8 = null,
     origin_queue_prototype: bool = false,
     disable_origin_queue: bool = false,
@@ -258,6 +263,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     const mtls_dir: ?[]const u8 = config.mtls_dir;
     const mtls_provisioned_dir: ?[]const u8 = config.mtls_provisioned_dir;
     var static_dir: ?[]const u8 = config.static_dir;
+    const static_root: ?[]const u8 = config.static_root;
     var cors_origin: ?[]const u8 = config.cors_origin;
     const origin_queue_prototype: bool = config.origin_queue_prototype;
     const disable_origin_queue: bool = config.disable_origin_queue;
@@ -316,13 +322,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         return error.ConflictingAdminListeners;
     }
 
+    if (static_root) |sroot| {
+        if (sroot.len == 0 or std.mem.indexOfScalar(u8, sroot, 0) != null) return error.InvalidStaticRoot;
+    }
+
     if (routes_path) |path| {
         if (state.global_proxy_config.route_count != 0) return error.CompetingProxyTables;
         if (config.admin_unix == null and (admin_token == null or admin_token.?.len == 0)) return error.ManagedRoutesRequireAdminToken;
         const raw = try state.routes.readDocument(allocator, io, path);
         defer allocator.free(raw);
         var why: ?http_server.route_preview.Diagnostic = null;
-        state.managed_routes = state.routes.Control.init(allocator, io, path, raw, &why) catch |err| {
+        state.managed_routes = state.routes.Control.initWithOptions(allocator, io, path, raw, &why, .{
+            .allow_static_routes = static_root != null,
+        }) catch |err| {
             if (why) |v| std.debug.print("route {d}: {s}\n", .{ v.route_index, v.reason });
             return err;
         };
@@ -684,7 +696,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
                 .http_request => |req_ev| {
                     const draining_now = state.global_draining.load(.acquire) or listener_invalid_draining;
                     if (!draining_now and (max_requests == 0 or state.global_requests_total.load(.acquire) < max_requests)) {
-                        dispatch.dispatchPumpRequest(io, pump, &app, req_ev, static_dir, cors_origin, admin_token, require_client_cert, io_timeout_ms);
+                        dispatch.dispatchPumpRequestWithOptions(io, pump, &app, req_ev, .{
+                            .static_dir = static_dir,
+                            .static_root = static_root,
+                            .cors_origin = cors_origin,
+                            .admin_token = admin_token,
+                            .require_client_cert = require_client_cert,
+                            .io_timeout_ms = io_timeout_ms,
+                        });
                     } else {
                         var observation = state.Observation.begin(io);
                         if (req_ev.stream_id > 0) {
@@ -991,4 +1010,136 @@ test {
     _ = @import("admin_listener.zig");
     _ = @import("http_companion.zig");
     _ = @import("server_test.zig");
+}
+
+test "ingress.run enforces static_root jail and serves per-route static_dir with SPA fallback and HEAD" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return;
+    state.initGlobalDefaults();
+    defer state.initGlobalDefaults();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "root/sites/app");
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "OUTSIDE_SECRET" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/sites/app/index.html", .data = "<h1>SPA</h1>" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/sites/app/app.js", .data = "console.log('ok');" });
+
+    var secret_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const secret_len = try tmp.dir.realPathFile(io, "secret.txt", &secret_path_buf);
+    try tmp.dir.symLink(io, secret_path_buf[0..secret_len], "root/sites/app/leak.txt", .{});
+
+    const routes_json =
+        \\{"routes":[{"host":"app.test","path_prefix":"/","static_dir":"sites/app","spa_fallback":true}]}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "routes.json", .data = routes_json });
+
+    var routes_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const routes_len = try tmp.dir.realPathFile(io, "routes.json", &routes_path_buf);
+    const routes_path = routes_path_buf[0..routes_len];
+
+    var root_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, "root", &root_path_buf);
+    const static_root = root_path_buf[0..root_len];
+
+    // 1. Fail closed when static_root is unset.
+    try std.testing.expectError(error.InvalidRoute, run(std.testing.allocator, io, .{
+        .port = 0,
+        .routes_path = routes_path,
+        .admin_token = "test-static-root-token-123456",
+        .install_signal_handlers = false,
+        .use_inherited_listen_fd = false,
+    }));
+
+    // 2. Serve per-route static_dir over live TLS when static_root is configured.
+    var bound_port = std.atomic.Value(u16).init(0);
+    var err_seen = std.atomic.Value(bool).init(false);
+    var stop = std.atomic.Value(bool).init(false);
+
+    const Runner = struct {
+        io: std.Io,
+        routes_path: []const u8,
+        static_root: []const u8,
+        bound_port: *std.atomic.Value(u16),
+        err_seen: *std.atomic.Value(bool),
+        stop: *const std.atomic.Value(bool),
+
+        fn main(self: @This()) void {
+            run(std.testing.allocator, self.io, .{
+                .port = 0,
+                .routes_path = self.routes_path,
+                .static_root = self.static_root,
+                .admin_token = "test-static-root-token-123456",
+                .install_signal_handlers = false,
+                .use_inherited_listen_fd = false,
+                .bound_port = self.bound_port,
+                .stop_requested = self.stop,
+            }) catch {
+                self.err_seen.store(true, .release);
+            };
+        }
+    };
+
+    const thread = try std.Thread.spawn(.{}, Runner.main, .{Runner{
+        .io = io,
+        .routes_path = routes_path,
+        .static_root = static_root,
+        .bound_port = &bound_port,
+        .err_seen = &err_seen,
+        .stop = &stop,
+    }});
+    defer thread.join();
+    defer {
+        stop.store(true, .release);
+        beginDrain();
+    }
+
+    var spins: u32 = 0;
+    while (bound_port.load(.acquire) == 0 and !err_seen.load(.acquire) and spins < 400) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(!err_seen.load(.acquire));
+    const port = bound_port.load(.acquire);
+    try std.testing.expect(port != 0);
+
+    const addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port };
+    const allow_local = client.SsrfPolicy{ .allow_loopback = true };
+    var wire_scratch: [16384]u8 = undefined;
+    var resp_buf: [4096]u8 = undefined;
+
+    // GET / -> index.html
+    const r_idx = try client.requestTls13(io, addr, .{
+        .request = .{ .host = "app.test", .path = "/", .ssrf_policy = allow_local, .read_timeout_ms = 2_000 },
+        .server_name = "localhost",
+        .verify_peer = false,
+    }, &wire_scratch, &resp_buf);
+    try std.testing.expectEqual(@as(u16, 200), r_idx.status);
+    try std.testing.expectEqualStrings("<h1>SPA</h1>", r_idx.body);
+
+    // GET /deep/spa/route -> SPA fallback index.html
+    const r_spa = try client.requestTls13(io, addr, .{
+        .request = .{ .host = "app.test", .path = "/deep/spa/route", .ssrf_policy = allow_local, .read_timeout_ms = 2_000 },
+        .server_name = "localhost",
+        .verify_peer = false,
+    }, &wire_scratch, &resp_buf);
+    try std.testing.expectEqual(@as(u16, 200), r_spa.status);
+    try std.testing.expectEqualStrings("<h1>SPA</h1>", r_spa.body);
+
+    // HEAD /app.js -> 200 with Content-Length: 18 and empty body on wire
+    const r_head = try client.requestTls13(io, addr, .{
+        .request = .{ .method = .HEAD, .host = "app.test", .path = "/app.js", .ssrf_policy = allow_local, .read_timeout_ms = 2_000 },
+        .server_name = "localhost",
+        .verify_peer = false,
+    }, &wire_scratch, &resp_buf);
+    try std.testing.expectEqual(@as(u16, 200), r_head.status);
+    try std.testing.expectEqual(@as(usize, 0), r_head.body.len);
+
+    // GET /leak.txt (symlink escape) -> 404 Not Found
+    const r_leak = try client.requestTls13(io, addr, .{
+        .request = .{ .host = "app.test", .path = "/leak.txt", .ssrf_policy = allow_local, .read_timeout_ms = 2_000 },
+        .server_name = "localhost",
+        .verify_peer = false,
+    }, &wire_scratch, &resp_buf);
+    try std.testing.expectEqual(@as(u16, 404), r_leak.status);
 }
