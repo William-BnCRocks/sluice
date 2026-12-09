@@ -15,29 +15,59 @@ test "requestHttp1Loopback rejects port 0 and completes bounded loopback exchang
     try std.testing.expectEqual(root.AbortReach.before_request_write, reach);
 
     var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 1);
-    defer listener.close(io);
+    var listener_closed = false;
+    defer if (!listener_closed) listener.close(io);
 
+    var stop = std.atomic.Value(bool).init(false);
     const ServerCtx = struct {
         io: std.Io,
         listener: *core_io.os_driver.TcpListener,
+        stop: *std.atomic.Value(bool),
         fn run(ctx: *@This()) void {
-            var peer = ctx.listener.accept(ctx.io) catch return;
+            _ = ctx.listener.setListenerNonBlocking();
+            var accepted_peer: ?core_io.os_driver.TcpStream = null;
+            while (!ctx.stop.load(.acquire)) {
+                accepted_peer = ctx.listener.acceptIfReady() catch return;
+                if (accepted_peer != null) break;
+                ctx.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch return;
+            }
+            var peer = accepted_peer orelse return;
             defer peer.close(ctx.io);
+            _ = peer.setNonBlocking();
             var req_buf: [1024]u8 = undefined;
             var total: usize = 0;
-            while (total < req_buf.len) {
-                const n = peer.read(ctx.io, req_buf[total..]) catch break;
-                if (n == 0) break;
-                total += n;
-                if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n") != null) break;
+            while (total < req_buf.len and !ctx.stop.load(.acquire)) {
+                switch (peer.recvNonBlocking(req_buf[total..])) {
+                    .bytes => |n| {
+                        if (n == 0) break;
+                        total += n;
+                        if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n") != null) break;
+                    },
+                    .would_block => ctx.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch return,
+                    .eof, .err => break,
+                }
             }
             const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Loopback: yes\r\nConnection: close\r\n\r\nok";
-            peer.writeAll(ctx.io, reply) catch {};
+            var written: usize = 0;
+            while (written < reply.len and !ctx.stop.load(.acquire)) {
+                switch (peer.sendNonBlocking(reply[written..])) {
+                    .bytes => |n| written += n,
+                    .would_block => ctx.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch return,
+                    .err => return,
+                }
+            }
         }
     };
-    var srv_ctx: ServerCtx = .{ .io = io, .listener = &listener };
+    var srv_ctx: ServerCtx = .{ .io = io, .listener = &listener, .stop = &stop };
     const thread = try std.Thread.spawn(.{}, ServerCtx.run, .{&srv_ctx});
-    defer thread.join();
+    defer {
+        stop.store(true, .release);
+        thread.join();
+        if (!listener_closed) {
+            listener.close(io);
+            listener_closed = true;
+        }
+    }
 
     const secret = "loopback-secret-token";
     const result = try root.requestHttp1Loopback(io, listener.bound_addr.port, .{
