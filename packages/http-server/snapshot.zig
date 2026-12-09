@@ -340,6 +340,13 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
         if (spec.spa_fallback) return .conflicting_route_target;
         const clean_upstream = stripTrailingDot(spec.upstream_host);
         if (clean_upstream.len == 0 or !isCleanHostOrBareIpv6(clean_upstream)) return .invalid_upstream_host;
+        if (spec.l4_passthrough and !std.mem.eql(u8, clean_upstream, "localhost")) {
+            const addr_text = if (clean_upstream.len >= 2 and clean_upstream[0] == '[' and clean_upstream[clean_upstream.len - 1] == ']')
+                clean_upstream[1 .. clean_upstream.len - 1]
+            else
+                clean_upstream;
+            _ = std.Io.net.IpAddress.parse(addr_text, 1) catch return .invalid_upstream_host;
+        }
         if (spec.upstream_port == 0) return .invalid_upstream_port;
     }
     if (spec.connect_timeout_ms < connect_timeout_ms_min or spec.connect_timeout_ms > connect_timeout_ms_max) {
@@ -1389,4 +1396,43 @@ test "IngressSnapshot validates and matches per-route static_dir targets" {
         const specs = [_]RouteSpec{.{ .host = "bad.example.com", .static_dir = bad }};
         try std.testing.expectEqual(RefuseReason.invalid_static_dir, store.apply(&specs, .off, .overwrite_and_strip).refused.reason);
     }
+}
+
+test "validateRouteSpec rejects DNS upstream_host for l4_passthrough routes" {
+    try std.testing.expectEqual(
+        @as(?RefuseReason, .invalid_upstream_host),
+        validateRouteSpec(.{
+            .host = "pass.example.com",
+            .upstream_host = "backend.internal",
+            .upstream_port = 8443,
+            .l4_passthrough = true,
+        }),
+    );
+    try std.testing.expectEqual(
+        @as(?RefuseReason, null),
+        validateRouteSpec(.{
+            .host = "pass.example.com",
+            .upstream_host = "127.0.0.1",
+            .upstream_port = 8443,
+            .l4_passthrough = true,
+        }),
+    );
+    try std.testing.expectEqual(
+        @as(?RefuseReason, null),
+        validateRouteSpec(.{
+            .host = "pass.example.com",
+            .upstream_host = "localhost",
+            .upstream_port = 8443,
+            .l4_passthrough = true,
+        }),
+    );
+    try std.testing.expectEqual(
+        @as(?RefuseReason, null),
+        validateRouteSpec(.{
+            .host = "pass.example.com",
+            .upstream_host = "::1",
+            .upstream_port = 8443,
+            .l4_passthrough = true,
+        }),
+    );
 }
