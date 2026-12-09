@@ -15,6 +15,8 @@ const conn_pipeline = @import("conn_pipeline.zig");
 const ns_per_ms: i64 = std.time.ns_per_ms;
 const ns_per_s: u64 = std.time.ns_per_s;
 const io_chunk_bytes: usize = 4096;
+const stop_check_interval_ms: i32 = 50;
+const accept_backoff_ms: i64 = 25;
 
 /// Fixed-point nanosecond token-bucket rate limiter (zero heap, zero float).
 pub const TokenBucket = struct {
@@ -75,6 +77,7 @@ pub const L4FrontDoorStats = struct {
     upstream_connect_timeout: u64 = 0,
     peek_timeout: u64 = 0,
     idle_timeout: u64 = 0,
+    drain_closed: u64 = 0,
     completed: u64 = 0,
     bytes_to_upstream: u64 = 0,
     bytes_to_downstream: u64 = 0,
@@ -182,6 +185,17 @@ fn parseUpstreamIp(host: []const u8, port: u16) ?std.Io.net.IpAddress {
     return std.Io.net.IpAddress.parse(clean, port) catch null;
 }
 
+fn clampDeadlineMs(current_limit: ?i32, now_ns: i64, deadline_ns: i64) ?i32 {
+    const rem_ns = deadline_ns - now_ns;
+    const rem_ms: i32 = if (rem_ns <= 0)
+        0
+    else blk: {
+        const ceil_ms: i64 = @divTrunc(rem_ns + ns_per_ms - 1, ns_per_ms);
+        break :blk @intCast(@min(ceil_ms, @as(i64, std.math.maxInt(i32))));
+    };
+    return if (current_limit) |cur| @min(cur, rem_ms) else rem_ms;
+}
+
 /// Fixed-capacity non-blocking L4 SNI-passthrough front door backed by `ConnPipeline`.
 pub fn L4FrontDoor(comptime capacity_max: u32) type {
     comptime {
@@ -200,6 +214,7 @@ pub fn L4FrontDoor(comptime capacity_max: u32) type {
         poll: poller.Poller(max_fds) = .{},
         slots: [capacity_max]ConnSlot = @splat(.{}),
         effective_max_conns: u32 = capacity_max,
+        accept_backoff_until_ns: i64 = 0,
 
         pub fn initInPlace(self: *Self, config: L4FrontDoorConfig) void {
             const eff_max: u32 = if (config.max_connections == 0)
@@ -211,6 +226,7 @@ pub fn L4FrontDoor(comptime capacity_max: u32) type {
             self.stats = .{};
             self.poll.clear();
             self.effective_max_conns = eff_max;
+            self.accept_backoff_until_ns = 0;
             for (&self.slots) |*slot| {
                 slot.* = .{};
             }
@@ -229,13 +245,22 @@ pub fn L4FrontDoor(comptime capacity_max: u32) type {
         /// Returns `false` when the listener encounters a fatal accept error.
         pub fn step(
             self: *Self,
+            io: std.Io,
             listener: *const os_driver.TcpListener,
             store: *snapshot.SnapshotStore,
-            now_ns: i64,
             wait_ms: i32,
         ) bool {
+            const pre_now_ns: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+            self.sweepDrainedSlots(store);
+            self.sweepTimeouts(store, pre_now_ns);
+
+            if (self.accept_backoff_until_ns > 0 and pre_now_ns >= self.accept_backoff_until_ns) {
+                self.accept_backoff_until_ns = 0;
+            }
+
             self.poll.clear();
-            const accept_open = self.config.max_accepts == 0 or self.stats.accepted < self.config.max_accepts;
+            const accept_open = (self.config.max_accepts == 0 or self.stats.accepted < self.config.max_accepts) and
+                self.accept_backoff_until_ns == 0;
             if (accept_open) {
                 _ = self.poll.add(listener.handle(), token_listener, true, false);
             }
@@ -272,7 +297,12 @@ pub fn L4FrontDoor(comptime capacity_max: u32) type {
                 }
             }
 
-            const ready_count = self.poll.wait(wait_ms);
+            const eff_wait_ms = self.computeEffectiveWaitMs(pre_now_ns, wait_ms);
+            const ready_count = self.poll.wait(eff_wait_ms);
+            const post_now_ns: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+
+            self.sweepDrainedSlots(store);
+
             if (ready_count > 0) {
                 var idx: usize = 0;
                 while (idx < self.poll.len) : (idx += 1) {
@@ -281,7 +311,7 @@ pub fn L4FrontDoor(comptime capacity_max: u32) type {
                     if (ev.token == token_listener) {
                         if (ev.err) return false;
                         if (ev.readable) {
-                            if (!self.acceptPending(listener, store, now_ns)) return false;
+                            if (!self.acceptPending(listener, store, post_now_ns)) return false;
                         }
                         continue;
                     }
@@ -290,11 +320,11 @@ pub fn L4FrontDoor(comptime capacity_max: u32) type {
                     const is_upstream = (rel % 2) == 1;
                     if (slot_idx >= capacity_max) continue;
                     if (self.slots[slot_idx].phase == .free) continue;
-                    self.handleSocketEvent(slot_idx, is_upstream, ev, store, now_ns);
+                    self.handleSocketEvent(slot_idx, is_upstream, ev, store, post_now_ns);
                 }
             }
 
-            self.sweepTimeouts(store, now_ns);
+            self.sweepTimeouts(store, post_now_ns);
             return true;
         }
 
@@ -318,8 +348,65 @@ pub fn L4FrontDoor(comptime capacity_max: u32) type {
                 if (self.config.max_accepts > 0 and self.stats.accepted >= self.config.max_accepts and self.stats.active == 0) {
                     break;
                 }
-                const now_ns: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
-                if (!self.step(listener, store, now_ns, poll_ms)) break;
+                if (!self.step(io, listener, store, poll_ms)) break;
+            }
+        }
+
+        fn effectiveIdleNs(self: *const Self, slot: *const ConnSlot) i64 {
+            const global_ms = self.config.idle_timeout_ms;
+            const route_ms: u32 = if (slot.pipeline.matched_route) |r| r.idle_timeout_ms else 0;
+            const eff_ms: u32 = if (global_ms > 0 and route_ms > 0)
+                @min(global_ms, route_ms)
+            else if (route_ms > 0)
+                route_ms
+            else
+                global_ms;
+            return @as(i64, eff_ms) * ns_per_ms;
+        }
+
+        fn computeEffectiveWaitMs(self: *const Self, now_ns: i64, wait_ms: i32) i32 {
+            var limit: ?i32 = if (wait_ms >= 0) wait_ms else null;
+            if (self.config.stop_flag != null) {
+                limit = if (limit) |cur| @min(cur, stop_check_interval_ms) else stop_check_interval_ms;
+            }
+            if (self.accept_backoff_until_ns > 0) {
+                limit = clampDeadlineMs(limit, now_ns, self.accept_backoff_until_ns);
+            }
+            for (0..capacity_max) |idx| {
+                const slot = &self.slots[idx];
+                switch (slot.phase) {
+                    .free => {},
+                    .peeking => {
+                        if (self.config.peek_timeout_ms > 0) {
+                            limit = clampDeadlineMs(limit, now_ns, slot.deadline_ns);
+                        }
+                    },
+                    .connecting => {
+                        if (self.config.connect_timeout_ms > 0) {
+                            limit = clampDeadlineMs(limit, now_ns, slot.deadline_ns);
+                        }
+                    },
+                    .splicing => {
+                        const idle_ns = self.effectiveIdleNs(slot);
+                        if (idle_ns > 0) {
+                            limit = clampDeadlineMs(limit, now_ns, slot.last_activity_ns + idle_ns);
+                        }
+                    },
+                }
+            }
+            return limit orelse -1;
+        }
+
+        fn sweepDrainedSlots(self: *Self, store: *snapshot.SnapshotStore) void {
+            for (0..capacity_max) |idx| {
+                const slot = &self.slots[idx];
+                if (slot.phase == .free) continue;
+                const pin_invalid = if (slot.pipeline.route_pin) |pin| !store.isPinValid(pin) else false;
+                const handle_invalid = if (slot.pipeline.handle) |h| !store.isHandleValid(h) else false;
+                if (pin_invalid or handle_invalid) {
+                    self.stats.drain_closed += 1;
+                    self.closeSlot(idx, store, false);
+                }
             }
         }
 
@@ -329,14 +416,19 @@ pub fn L4FrontDoor(comptime capacity_max: u32) type {
             store: *snapshot.SnapshotStore,
             now_ns: i64,
         ) bool {
-            const local_ip = listener.boundIp();
             var accepted_this_tick: u32 = 0;
             const tick_cap: u32 = @max(16, self.effective_max_conns);
             while (accepted_this_tick < tick_cap) : (accepted_this_tick += 1) {
                 if (self.config.max_accepts > 0 and self.stats.accepted >= self.config.max_accepts) break;
                 switch (poller.acceptPeerNonBlocking(listener.handle())) {
                     .would_block => break,
-                    .err => |kind| return kind.isRecoverable(),
+                    .err => |kind| {
+                        if (kind == .resource_exhausted) {
+                            self.accept_backoff_until_ns = now_ns + accept_backoff_ms * ns_per_ms;
+                            return true;
+                        }
+                        return kind.isRecoverable();
+                    },
                     .accepted => |peer| {
                         if (self.stats.active >= self.effective_max_conns) {
                             poller.closeSocket(peer.handle);
@@ -351,6 +443,11 @@ pub fn L4FrontDoor(comptime capacity_max: u32) type {
                         const slot_idx = self.findFreeSlot() orelse {
                             poller.closeSocket(peer.handle);
                             self.stats.rejected_cap += 1;
+                            continue;
+                        };
+                        const local_ip = poller.socketLocalIp(peer.handle) orelse {
+                            poller.closeSocket(peer.handle);
+                            self.stats.sni_rejected += 1;
                             continue;
                         };
                         const endpoint = buildPeerEndpoint(peer.peer_ip, local_ip);
@@ -465,7 +562,12 @@ pub fn L4FrontDoor(comptime capacity_max: u32) type {
                 },
                 .bytes => |n| {
                     slot.last_activity_ns = now_ns;
-                    _ = slot.pipeline.feedDownstream(tmp[0..n]);
+                    const accepted = slot.pipeline.feedDownstream(tmp[0..n]);
+                    if (accepted < n and (slot.pipeline.stage == .proxy_v2_peek or slot.pipeline.stage == .sni_peek)) {
+                        self.stats.sni_rejected += 1;
+                        self.closeSlot(slot_idx, store, false);
+                        return;
+                    }
                 },
             }
 
@@ -634,7 +736,6 @@ pub fn L4FrontDoor(comptime capacity_max: u32) type {
         }
 
         fn sweepTimeouts(self: *Self, store: *snapshot.SnapshotStore, now_ns: i64) void {
-            const idle_ns: i64 = @as(i64, self.config.idle_timeout_ms) * ns_per_ms;
             for (0..capacity_max) |idx| {
                 const slot = &self.slots[idx];
                 switch (slot.phase) {
@@ -652,6 +753,7 @@ pub fn L4FrontDoor(comptime capacity_max: u32) type {
                         }
                     },
                     .splicing => {
+                        const idle_ns = self.effectiveIdleNs(slot);
                         if (idle_ns > 0 and now_ns - slot.last_activity_ns >= idle_ns) {
                             self.stats.idle_timeout += 1;
                             self.closeSlot(idx, store, false);
@@ -970,5 +1072,395 @@ test "L4FrontDoor enforces max_connections cap and accept rate limit" {
 
     try std.testing.expectEqual(@as(u64, 1), fd.stats.accepted);
     try std.testing.expect(fd.stats.rejected_cap + fd.stats.rejected_rate_limit >= 2);
+    try std.testing.expectEqual(@as(u32, 0), fd.stats.active);
+}
+
+test "L4FrontDoor closes established splice when route pin is invalidated by drainUpstream" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var backend_listener = try os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer backend_listener.close(io);
+    const backend_port = backend_listener.bound_addr.port;
+
+    var front_listener = try os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer front_listener.close(io);
+    const front_port = front_listener.bound_addr.port;
+
+    const store = try alloc.create(snapshot.SnapshotStore);
+    defer alloc.destroy(store);
+    store.* = .{};
+
+    const specs = [_]snapshot.RouteSpec{
+        .{
+            .host = "drain.example.com",
+            .upstream_host = "127.0.0.1",
+            .upstream_port = backend_port,
+            .l4_passthrough = true,
+        },
+    };
+    try std.testing.expect(store.apply(&specs, .off, .overwrite_and_strip) == .applied);
+
+    const fd = try alloc.create(L4FrontDoor(4));
+    defer alloc.destroy(fd);
+    var stop_flag = std.atomic.Value(bool).init(false);
+    fd.initInPlace(.{
+        .max_connections = 4,
+        .peek_timeout_ms = 2_000,
+        .connect_timeout_ms = 2_000,
+        .idle_timeout_ms = 30_000,
+        .stop_flag = &stop_flag,
+    });
+
+    var backend_connected = std.atomic.Value(bool).init(false);
+    var backend_closed = std.atomic.Value(bool).init(false);
+
+    const BackendArgs = struct {
+        io: std.Io,
+        listener: *os_driver.TcpListener,
+        connected: *std.atomic.Value(bool),
+        closed: *std.atomic.Value(bool),
+    };
+    const BackendRunner = struct {
+        fn run(args: BackendArgs) void {
+            var conn = args.listener.accept(args.io) catch return;
+            defer conn.close(args.io);
+            var buf: [512]u8 = undefined;
+            const n = conn.read(args.io, &buf) catch return;
+            if (n == 0) return;
+            args.connected.store(true, .release);
+            while (true) {
+                const r = conn.read(args.io, &buf) catch break;
+                if (r == 0) break;
+            }
+            args.closed.store(true, .release);
+        }
+    };
+    const backend_thread = try std.Thread.spawn(.{}, BackendRunner.run, .{BackendArgs{
+        .io = io,
+        .listener = &backend_listener,
+        .connected = &backend_connected,
+        .closed = &backend_closed,
+    }});
+
+    const FrontArgs = struct {
+        io: std.Io,
+        fd: *L4FrontDoor(4),
+        listener: *os_driver.TcpListener,
+        store: *snapshot.SnapshotStore,
+    };
+    const FrontRunner = struct {
+        fn run(args: FrontArgs) void {
+            args.fd.runLoop(args.io, args.listener, args.store, 10);
+        }
+    };
+    const front_thread = try std.Thread.spawn(.{}, FrontRunner.run, .{FrontArgs{
+        .io = io,
+        .fd = fd,
+        .listener = &front_listener,
+        .store = store,
+    }});
+
+    var hello_buf: [256]u8 = undefined;
+    const hello = buildTestClientHello("drain.example.com", &hello_buf);
+    var client = try os_driver.TcpStream.connect(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = front_port });
+    defer client.close(io);
+    try client.writeAll(io, hello);
+
+    var wait_rounds: u32 = 0;
+    while (!backend_connected.load(.acquire) and wait_rounds < 100) : (wait_rounds += 1) {
+        io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(backend_connected.load(.acquire));
+
+    const drain_start = try store.drainUpstream("127.0.0.1", backend_port, 1_000, 1);
+    try std.testing.expect(drain_start == .remaining);
+    const drain_res = try store.drainUpstream("127.0.0.1", backend_port, 2_000, 1);
+    try std.testing.expect(drain_res == .proved_zero);
+
+    wait_rounds = 0;
+    while (!backend_closed.load(.acquire) and wait_rounds < 100) : (wait_rounds += 1) {
+        io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    stop_flag.store(true, .release);
+    front_thread.join();
+    backend_thread.join();
+
+    try std.testing.expect(backend_closed.load(.acquire));
+    try std.testing.expect(fd.stats.drain_closed >= 1);
+    try std.testing.expectEqual(@as(u32, 0), fd.stats.active);
+}
+
+test "L4FrontDoor emits real local IP in PROXY v2 headers on wildcard IPv4 and IPv6 listeners" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    // 1. IPv4 wildcard listener (0.0.0.0:0)
+    {
+        var backend_listener = try os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer backend_listener.close(io);
+        const backend_port = backend_listener.bound_addr.port;
+
+        var front_listener = try os_driver.TcpListener.bindIp(io, .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } }, 8);
+        defer front_listener.close(io);
+        const front_port = front_listener.boundIp().ip4.port;
+
+        const store = try alloc.create(snapshot.SnapshotStore);
+        defer alloc.destroy(store);
+        store.* = .{};
+        const specs = [_]snapshot.RouteSpec{
+            .{
+                .host = "wild4.example.com",
+                .upstream_host = "127.0.0.1",
+                .upstream_port = backend_port,
+                .l4_passthrough = true,
+                .proxy_v2_write = true,
+            },
+        };
+        try std.testing.expect(store.apply(&specs, .off, .overwrite_and_strip) == .applied);
+
+        const fd = try alloc.create(L4FrontDoor(4));
+        defer alloc.destroy(fd);
+        fd.initInPlace(.{
+            .max_connections = 4,
+            .peek_timeout_ms = 2_000,
+            .connect_timeout_ms = 2_000,
+            .idle_timeout_ms = 5_000,
+            .max_accepts = 1,
+        });
+
+        var dst_ok = std.atomic.Value(bool).init(false);
+        const BackendArgs = struct {
+            io: std.Io,
+            listener: *os_driver.TcpListener,
+            expected_port: u16,
+            ok: *std.atomic.Value(bool),
+        };
+        const BackendRunner = struct {
+            fn run(args: BackendArgs) void {
+                var conn = args.listener.accept(args.io) catch return;
+                defer conn.close(args.io);
+                var buf: [512]u8 = undefined;
+                var total: usize = 0;
+                while (total < core_io.proxy_v2.inet4_header_bytes) {
+                    const n = conn.read(args.io, buf[total..]) catch return;
+                    if (n == 0) break;
+                    total += n;
+                }
+                const hdr = core_io.proxy_v2.parse(buf[0..total]) catch return;
+                if (hdr.endpoint == .inet4) {
+                    const ep = hdr.endpoint.inet4;
+                    if (std.mem.eql(u8, &ep.dst_ip, &.{ 127, 0, 0, 1 }) and ep.dst_port == args.expected_port) {
+                        args.ok.store(true, .release);
+                    }
+                }
+            }
+        };
+        const backend_thread = try std.Thread.spawn(.{}, BackendRunner.run, .{BackendArgs{
+            .io = io,
+            .listener = &backend_listener,
+            .expected_port = front_port,
+            .ok = &dst_ok,
+        }});
+
+        const FrontArgs = struct {
+            io: std.Io,
+            fd: *L4FrontDoor(4),
+            listener: *os_driver.TcpListener,
+            store: *snapshot.SnapshotStore,
+        };
+        const FrontRunner = struct {
+            fn run(args: FrontArgs) void {
+                args.fd.runLoop(args.io, args.listener, args.store, 10);
+            }
+        };
+        const front_thread = try std.Thread.spawn(.{}, FrontRunner.run, .{FrontArgs{
+            .io = io,
+            .fd = fd,
+            .listener = &front_listener,
+            .store = store,
+        }});
+
+        var hello_buf: [256]u8 = undefined;
+        const hello = buildTestClientHello("wild4.example.com", &hello_buf);
+        var c = try os_driver.TcpStream.connect(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = front_port });
+        try c.writeAll(io, hello);
+        poller.shutdownWrite(c.handle());
+        var drain: [16]u8 = undefined;
+        _ = c.read(io, &drain) catch {};
+        c.close(io);
+
+        front_thread.join();
+        backend_thread.join();
+        try std.testing.expect(dst_ok.load(.acquire));
+    }
+
+    // 2. IPv6 wildcard listener ([::]:0), skipped if host lacks IPv6 loopback
+    var front6 = os_driver.TcpListener.bindIp(io, .{ .ip6 = std.Io.net.Ip6Address.unspecified(0) }, 8) catch return;
+    defer front6.close(io);
+    const front6_port = front6.boundIp().ip6.port;
+
+    var backend_listener = try os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer backend_listener.close(io);
+    const backend_port = backend_listener.bound_addr.port;
+
+    const store = try alloc.create(snapshot.SnapshotStore);
+    defer alloc.destroy(store);
+    store.* = .{};
+    const specs = [_]snapshot.RouteSpec{
+        .{
+            .host = "wild6.example.com",
+            .upstream_host = "127.0.0.1",
+            .upstream_port = backend_port,
+            .l4_passthrough = true,
+            .proxy_v2_write = true,
+        },
+    };
+    try std.testing.expect(store.apply(&specs, .off, .overwrite_and_strip) == .applied);
+
+    const fd = try alloc.create(L4FrontDoor(4));
+    defer alloc.destroy(fd);
+    fd.initInPlace(.{
+        .max_connections = 4,
+        .peek_timeout_ms = 2_000,
+        .connect_timeout_ms = 2_000,
+        .idle_timeout_ms = 5_000,
+        .max_accepts = 1,
+    });
+
+    var dst6_ok = std.atomic.Value(bool).init(false);
+    const Backend6Args = struct {
+        io: std.Io,
+        listener: *os_driver.TcpListener,
+        expected_port: u16,
+        ok: *std.atomic.Value(bool),
+    };
+    const Backend6Runner = struct {
+        fn run(args: Backend6Args) void {
+            var conn = args.listener.accept(args.io) catch return;
+            defer conn.close(args.io);
+            var buf: [512]u8 = undefined;
+            var total: usize = 0;
+            while (total < core_io.proxy_v2.inet6_header_bytes) {
+                const n = conn.read(args.io, buf[total..]) catch return;
+                if (n == 0) break;
+                total += n;
+            }
+            const hdr = core_io.proxy_v2.parse(buf[0..total]) catch return;
+            if (hdr.endpoint == .inet6) {
+                const ep = hdr.endpoint.inet6;
+                const zero16: [16]u8 = @splat(0);
+                if (!std.mem.eql(u8, &ep.dst_ip, &zero16) and ep.dst_port == args.expected_port) {
+                    args.ok.store(true, .release);
+                }
+            }
+        }
+    };
+    const backend_thread = try std.Thread.spawn(.{}, Backend6Runner.run, .{Backend6Args{
+        .io = io,
+        .listener = &backend_listener,
+        .expected_port = front6_port,
+        .ok = &dst6_ok,
+    }});
+
+    const Front6Args = struct {
+        io: std.Io,
+        fd: *L4FrontDoor(4),
+        listener: *os_driver.TcpListener,
+        store: *snapshot.SnapshotStore,
+    };
+    const Front6Runner = struct {
+        fn run(args: Front6Args) void {
+            args.fd.runLoop(args.io, args.listener, args.store, 10);
+        }
+    };
+    const front_thread = try std.Thread.spawn(.{}, Front6Runner.run, .{Front6Args{
+        .io = io,
+        .fd = fd,
+        .listener = &front6,
+        .store = store,
+    }});
+
+    var hello_buf: [256]u8 = undefined;
+    const hello = buildTestClientHello("wild6.example.com", &hello_buf);
+    var c6 = os_driver.TcpStream.connectIp(io, .{ .ip6 = std.Io.net.Ip6Address.loopback(front6_port) }) catch {
+        // IPv6 loopback connect unavailable in this environment.
+        front6.close(io);
+        backend_listener.close(io);
+        front_thread.join();
+        backend_thread.join();
+        return;
+    };
+    try c6.writeAll(io, hello);
+    poller.shutdownWrite(c6.handle());
+    var drain: [16]u8 = undefined;
+    _ = c6.read(io, &drain) catch {};
+    c6.close(io);
+
+    front_thread.join();
+    backend_thread.join();
+    try std.testing.expect(dst6_ok.load(.acquire));
+}
+
+test "L4FrontDoor clamps poll_ms=-1 to peek_timeout_ms and stop_flag" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var front_listener = try os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer front_listener.close(io);
+    const front_port = front_listener.bound_addr.port;
+
+    const store = try alloc.create(snapshot.SnapshotStore);
+    defer alloc.destroy(store);
+    store.* = .{};
+    const specs = [_]snapshot.RouteSpec{
+        .{
+            .host = "silent.example.com",
+            .upstream_host = "127.0.0.1",
+            .upstream_port = 1,
+            .l4_passthrough = true,
+        },
+    };
+    try std.testing.expect(store.apply(&specs, .off, .overwrite_and_strip) == .applied);
+
+    const fd = try alloc.create(L4FrontDoor(4));
+    defer alloc.destroy(fd);
+    var stop_flag = std.atomic.Value(bool).init(false);
+    fd.initInPlace(.{
+        .max_connections = 4,
+        .peek_timeout_ms = 50,
+        .connect_timeout_ms = 2_000,
+        .idle_timeout_ms = 5_000,
+        .stop_flag = &stop_flag,
+    });
+
+    const FrontArgs = struct {
+        io: std.Io,
+        fd: *L4FrontDoor(4),
+        listener: *os_driver.TcpListener,
+        store: *snapshot.SnapshotStore,
+    };
+    const FrontRunner = struct {
+        fn run(args: FrontArgs) void {
+            args.fd.runLoop(args.io, args.listener, args.store, -1);
+        }
+    };
+    const front_thread = try std.Thread.spawn(.{}, FrontRunner.run, .{FrontArgs{
+        .io = io,
+        .fd = fd,
+        .listener = &front_listener,
+        .store = store,
+    }});
+
+    // Connect and stay silent; peek_timeout_ms=50 must close the connection even with poll_ms=-1.
+    var silent = try os_driver.TcpStream.connect(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = front_port });
+    defer silent.close(io);
+    var drain: [16]u8 = undefined;
+    _ = silent.read(io, &drain) catch {};
+
+    stop_flag.store(true, .release);
+    front_thread.join();
+
+    try std.testing.expectEqual(@as(u64, 1), fd.stats.peek_timeout);
     try std.testing.expectEqual(@as(u32, 0), fd.stats.active);
 }
