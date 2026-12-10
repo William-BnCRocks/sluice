@@ -102,8 +102,13 @@ pub const Config = struct {
     /// Embedders managing their own signal loop can set this to `false` and
     /// call `beginDrain()` directly.
     install_signal_handlers: bool = true,
-    /// Adopt a systemd `LISTEN_FDS` socket when present in the environment.
+    /// Adopt systemd `LISTEN_FDS` / `LISTEN_FDNAMES` sockets when present in the environment.
     use_inherited_listen_fd: bool = true,
+    /// Optional pre-parsed inherited listener set (`LISTEN_FDS` / `LISTEN_FDNAMES`).
+    /// When non-null, `run()` adopts matching roles (`https`, `http`, `admin`, `quic`)
+    /// from this set instead of reading process environment variables and closes any
+    /// unadopted descriptors before entering the event loop.
+    inherited_fds: ?core_io.listen_fds.ActivationSet = null,
     /// Resolver command invoked for named OTLP collector hosts. Leave empty
     /// for numeric IP collectors; named collectors require a valid command.
     otlp_resolver_command: []const []const u8 = &.{},
@@ -157,34 +162,20 @@ const SavedShutdownSignals = struct {
     }
 };
 
-fn detectInheritedListenFd() ?i32 {
+fn detectInheritedListenFds() ?core_io.listen_fds.ActivationSet {
     if (builtin.os.tag == .windows) return null;
     if (inherited_listen_fd_consumed.load(.acquire)) return null;
     const raw_fds = std.c.getenv("LISTEN_FDS") orelse return null;
     const raw_pid = std.c.getenv("LISTEN_PID");
+    const raw_names = std.c.getenv("LISTEN_FDNAMES");
     const fds_slice = std.mem.span(raw_fds);
     const pid_slice: ?[]const u8 = if (raw_pid) |p| std.mem.span(p) else null;
+    const names_slice: ?[]const u8 = if (raw_names) |n| std.mem.span(n) else null;
     const self_pid: i32 = @intCast(std.c.getpid());
-    const range = (core_io.listen_fds.parseEnv(@intCast(self_pid), pid_slice, fds_slice) catch return null) orelse return null;
-    if (range.count == 0) return null;
+    const set = (core_io.listen_fds.parseEnvWithNames(@intCast(self_pid), pid_slice, fds_slice, names_slice) catch return null) orelse return null;
+    if (set.count == 0) return null;
     if (inherited_listen_fd_consumed.swap(true, .acq_rel)) return null;
-    return range.fdAt(0);
-}
-
-fn queryInheritedPort(fd: i32, fallback_port: u16) u16 {
-    if (builtin.os.tag == .windows) return fallback_port;
-    var sa: std.posix.sockaddr.storage = std.mem.zeroes(std.posix.sockaddr.storage);
-    var sa_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
-    if (std.posix.errno(std.posix.system.getsockname(fd, @ptrCast(&sa), &sa_len)) != .SUCCESS) return fallback_port;
-    if (sa.family == std.posix.AF.INET) {
-        const sin: *const std.posix.sockaddr.in = @ptrCast(@alignCast(&sa));
-        return std.mem.bigToNative(u16, sin.port);
-    }
-    if (sa.family == std.posix.AF.INET6) {
-        const sin6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(&sa));
-        return std.mem.bigToNative(u16, sin6.port);
-    }
-    return fallback_port;
+    return set;
 }
 
 /// Returns the value for the option just read, or null when the arguments end.
@@ -487,9 +478,28 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         try pump.allowTrustedProxyIpv4(.{ 127, 0, 0, 1 }, 8);
     }
 
-    const inherited_fd = if (config.use_inherited_listen_fd) detectInheritedListenFd() else null;
-    var listener = if (inherited_fd) |fd|
-        core_io.os_driver.TcpListener.fromInheritedFd(@intCast(fd), .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = queryInheritedPort(fd, port) })
+    var activation: ?core_io.listen_fds.ActivationSet = config.inherited_fds orelse
+        (if (config.use_inherited_listen_fd) detectInheritedListenFds() else null);
+    defer if (activation) |*act| {
+        _ = act.closeUnusedPosix();
+    };
+    var adopted_any_fd = false;
+
+    const inherited_https_fd: ?i32 = if (activation) |*act| blk: {
+        if (act.takeByRole(.https)) |entry| break :blk entry.fd;
+        if (!act.has_names) {
+            if (act.takeUnnamedByTransport(.tcp)) |entry| break :blk entry.fd;
+            if (act.takeUnnamed(0)) |entry| break :blk entry.fd;
+        }
+        break :blk null;
+    } else null;
+    if (inherited_https_fd != null) adopted_any_fd = true;
+
+    var listener = if (inherited_https_fd) |fd|
+        core_io.os_driver.TcpListener.fromInheritedFd(
+            @intCast(fd),
+            .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = core_io.listen_fds.queryBoundPortPosix(fd, port) },
+        )
     else
         try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port }, 128);
     var listener_closed = false;
@@ -498,7 +508,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     defer saved_signals.restore();
 
     var isolated_admin: ?admin_listener.AdminListener = null;
-    if (config.admin_listen) |spec| {
+    const inherited_admin_fd: ?i32 = if (activation) |*act|
+        if (act.takeByRole(.admin)) |entry| entry.fd else null
+    else
+        null;
+    if (inherited_admin_fd) |fd| {
+        adopted_any_fd = true;
+        isolated_admin = admin_listener.AdminListener.adoptInheritedFd(fd) catch |err| {
+            core_io.poller.closeSocket(@intCast(fd));
+            return err;
+        };
+        state.global_admin_isolated.store(true, .release);
+        if (config.admin_bound_port) |abp| {
+            abp.store(isolated_admin.?.bound_port, .release);
+        }
+    } else if (config.admin_listen) |spec| {
         isolated_admin = try admin_listener.AdminListener.bindLoopback(io, spec);
         state.global_admin_isolated.store(true, .release);
         if (config.admin_bound_port) |abp| {
@@ -511,7 +535,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     defer if (isolated_admin) |*al| al.deinit(io);
 
     var companion_http: ?http_companion.HttpCompanionListener = null;
-    if (config.http_listen) |hspec| {
+    const inherited_http_fd: ?i32 = if (activation) |*act|
+        if (act.takeByRole(.http)) |entry| entry.fd else null
+    else
+        null;
+    if (inherited_http_fd) |fd| {
+        adopted_any_fd = true;
+        const redirect_port = config.http_redirect_port orelse listener.bound_addr.port;
+        companion_http = http_companion.HttpCompanionListener.adoptInheritedFd(fd, 80, redirect_port) catch |err| {
+            core_io.poller.closeSocket(@intCast(fd));
+            return err;
+        };
+        if (config.http_bound_port) |hbp| {
+            hbp.store(companion_http.?.bound_port, .release);
+        }
+    } else if (config.http_listen) |hspec| {
         const redirect_port = config.http_redirect_port orelse listener.bound_addr.port;
         companion_http = try http_companion.HttpCompanionListener.bind(io, hspec, redirect_port);
         if (config.http_bound_port) |hbp| {
@@ -527,10 +565,30 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     var h3_slot: ?http_wire.quic_h3.H3ContextSlot = null;
     defer if (h3_slot) |slot| http_wire.quic_h3.deinitH3ServerContext(slot.current);
     var h3_udp: ?core_io.os_driver.UdpSocket = null;
-    if (h3_max > 0 or inherited_fd == null) {
+    const inherited_quic_fd: ?i32 = if (activation) |*act| blk: {
+        if (act.takeByRole(.quic)) |entry| break :blk entry.fd;
+        if (!act.has_names) {
+            if (act.takeUnnamedByTransport(.udp)) |entry| break :blk entry.fd;
+        }
+        break :blk null;
+    } else null;
+    if (inherited_quic_fd) |fd| {
+        adopted_any_fd = true;
+        const quic_port = core_io.listen_fds.queryBoundPortPosix(fd, listener.bound_addr.port);
+        h3_udp = core_io.os_driver.UdpSocket.fromInheritedFd(
+            @intCast(fd),
+            .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = quic_port },
+        );
+    } else if (h3_max > 0 or inherited_https_fd == null) {
         h3_udp = core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port }) catch null;
     }
     defer if (h3_udp) |*u| u.close(io);
+
+    // Close any inherited descriptors that did not match a configured role
+    // before spawning background tasks or entering the event loop.
+    if (activation) |*act| {
+        _ = act.closeUnusedPosix();
+    }
 
     var h3_task: ?std.Io.Future(void) = null;
     defer if (h3_task) |*task| task.cancel(io);
@@ -580,7 +638,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         }});
     }
 
-    const sock_mode: []const u8 = if (inherited_fd != null) "listen_fds" else "bind";
+    const sock_mode: []const u8 = if (adopted_any_fd) "listen_fds" else "bind";
     std.debug.print(
         "sluice-server listening on https://127.0.0.1:{d} (pump=TlsPump, socket={s}, proxy_v2={any}, TCP h2+h1+ws+sse+whip+multipart, UDP h3_max={d} stun_max={d}@{d}, cert={s}, rate_limit={d})\n",
         .{ listener.bound_addr.port, sock_mode, proxy_v2, h3_max, stun_max, state.global_webrtc_session.local_port, cert_status, rate_limit_burst },
@@ -607,6 +665,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
                 listener_closed = true;
             }
             if (companion_http) |*ch| ch.stopAccepting(io);
+            if (isolated_admin) |*al| al.stopAccepting(io);
             const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (drain_deadline_ns == null) {
                 const admitted = if (state.queued_origins) |scheduler| scheduler.latestDeadline(now_ns) else now_ns;
@@ -1142,4 +1201,274 @@ test "ingress.run enforces static_root jail and serves per-route static_dir with
         .verify_peer = false,
     }, &wire_scratch, &resp_buf);
     try std.testing.expectEqual(@as(u16, 404), r_leak.status);
+}
+
+fn bindDetachedLoopbackTcpFd(io: std.Io) !struct { fd: i32, port: u16 } {
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 32);
+    defer listener.close(io);
+    const port = listener.bound_addr.port;
+    const dup_fd = try core_io.listen_fds.dupFdPosix(@intCast(listener.handle()));
+    return .{ .fd = dup_fd, .port = port };
+}
+
+test "ingress.run adopts named LISTEN_FDS (https, http, admin) and closes unused fds" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return;
+    state.initGlobalDefaults();
+    defer state.initGlobalDefaults();
+    const io = std.testing.io;
+
+    const https_sock = try bindDetachedLoopbackTcpFd(io);
+    const http_sock = try bindDetachedLoopbackTcpFd(io);
+    const admin_sock = try bindDetachedLoopbackTcpFd(io);
+    const unused_sock = try bindDetachedLoopbackTcpFd(io);
+
+    const set = try core_io.listen_fds.ActivationSet.fromSlice(&.{
+        .{ .fd = https_sock.fd, .name = "https" },
+        .{ .fd = http_sock.fd, .name = "http" },
+        .{ .fd = admin_sock.fd, .name = "admin" },
+        .{ .fd = unused_sock.fd, .name = "unused-extra" },
+    });
+
+    var bound_port = std.atomic.Value(u16).init(0);
+    var http_port = std.atomic.Value(u16).init(0);
+    var admin_port = std.atomic.Value(u16).init(0);
+    var err_seen = std.atomic.Value(bool).init(false);
+    var stop = std.atomic.Value(bool).init(false);
+
+    const Runner = struct {
+        io: std.Io,
+        set: core_io.listen_fds.ActivationSet,
+        bound_port: *std.atomic.Value(u16),
+        http_port: *std.atomic.Value(u16),
+        admin_port: *std.atomic.Value(u16),
+        err_seen: *std.atomic.Value(bool),
+        stop: *const std.atomic.Value(bool),
+
+        fn runThread(ctx: @This()) void {
+            run(std.testing.allocator, ctx.io, .{
+                .port = 0,
+                .admin_token = "handover-secret",
+                .install_signal_handlers = false,
+                .use_inherited_listen_fd = false,
+                .inherited_fds = ctx.set,
+                .bound_port = ctx.bound_port,
+                .http_bound_port = ctx.http_port,
+                .admin_bound_port = ctx.admin_port,
+                .stop_requested = ctx.stop,
+            }) catch {
+                ctx.err_seen.store(true, .release);
+            };
+        }
+    };
+
+    const thread = try std.Thread.spawn(.{}, Runner.runThread, .{Runner{
+        .io = io,
+        .set = set,
+        .bound_port = &bound_port,
+        .http_port = &http_port,
+        .admin_port = &admin_port,
+        .err_seen = &err_seen,
+        .stop = &stop,
+    }});
+    defer thread.join();
+    defer {
+        stop.store(true, .release);
+        beginDrain();
+    }
+
+    var spins: u32 = 0;
+    while ((bound_port.load(.acquire) == 0 or http_port.load(.acquire) == 0 or admin_port.load(.acquire) == 0) and !err_seen.load(.acquire) and spins < 400) : (spins += 1) {
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(!err_seen.load(.acquire));
+    try std.testing.expectEqual(https_sock.port, bound_port.load(.acquire));
+    try std.testing.expectEqual(http_sock.port, http_port.load(.acquire));
+    try std.testing.expectEqual(admin_sock.port, admin_port.load(.acquire));
+
+    // Unused descriptor must have been closed before entering the event loop.
+    try std.testing.expect(!core_io.listen_fds.isFdOpenPosix(unused_sock.fd));
+
+    // Companion plain-HTTP inherited fd serves 308 redirect to inherited HTTPS port.
+    {
+        const http_addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = http_sock.port } };
+        var conn = try core_io.os_driver.TcpStream.connectIp(io, http_addr);
+        defer conn.close(io);
+        try conn.writeAll(io, "GET /hello HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n");
+        var buf: [1024]u8 = undefined;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = conn.read(io, buf[n..]) catch break;
+            if (got == 0) break;
+            n += got;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 308 Permanent Redirect\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "https://example.test:") != null);
+    }
+
+    // Isolated admin inherited fd serves /admin/health and triggers clean drain via /admin/drain.
+    const admin_addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = admin_sock.port } };
+    {
+        var conn = try core_io.os_driver.TcpStream.connectIp(io, admin_addr);
+        defer conn.close(io);
+        try conn.writeAll(io, "GET /admin/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer handover-secret\r\n\r\n");
+        var buf: [2048]u8 = undefined;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = conn.read(io, buf[n..]) catch break;
+            if (got == 0) break;
+            n += got;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "\"status\":\"ok\"") != null);
+    }
+    {
+        var conn = try core_io.os_driver.TcpStream.connectIp(io, admin_addr);
+        defer conn.close(io);
+        try conn.writeAll(io, "POST /admin/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer handover-secret\r\n\r\n");
+        var buf: [2048]u8 = undefined;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = conn.read(io, buf[n..]) catch break;
+            if (got == 0) break;
+            n += got;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
+    }
+}
+
+test "zero-downtime socket handover: old instance drains while new instance accepts queued connections" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return;
+    state.initGlobalDefaults();
+    defer state.initGlobalDefaults();
+    const io = std.testing.io;
+
+    // Supervisor binds the listening sockets once and hands dup'd descriptors to each generation.
+    const supervisor_https = try bindDetachedLoopbackTcpFd(io);
+    defer core_io.listen_fds.closeFdPosix(supervisor_https.fd);
+    const supervisor_http = try bindDetachedLoopbackTcpFd(io);
+    defer core_io.listen_fds.closeFdPosix(supervisor_http.fd);
+
+    const dup_https_a = try core_io.listen_fds.dupFdPosix(supervisor_https.fd);
+    const dup_http_a = try core_io.listen_fds.dupFdPosix(supervisor_http.fd);
+
+    const Runner = struct {
+        io: std.Io,
+        set: core_io.listen_fds.ActivationSet,
+        bound_port: *std.atomic.Value(u16),
+        http_port: *std.atomic.Value(u16),
+        err_seen: *std.atomic.Value(bool),
+        stop: *const std.atomic.Value(bool),
+
+        fn runThread(ctx: @This()) void {
+            run(std.testing.allocator, ctx.io, .{
+                .port = 0,
+                .install_signal_handlers = false,
+                .use_inherited_listen_fd = false,
+                .inherited_fds = ctx.set,
+                .bound_port = ctx.bound_port,
+                .http_bound_port = ctx.http_port,
+                .stop_requested = ctx.stop,
+            }) catch {
+                ctx.err_seen.store(true, .release);
+            };
+        }
+    };
+
+    const http_addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = supervisor_http.port } };
+
+    // Generation A adopts the sockets, serves a live request, then drains and exits.
+    {
+        const set_a = try core_io.listen_fds.ActivationSet.fromSlice(&.{
+            .{ .fd = dup_https_a, .name = "https" },
+            .{ .fd = dup_http_a, .name = "http" },
+        });
+        var bound_port = std.atomic.Value(u16).init(0);
+        var http_port = std.atomic.Value(u16).init(0);
+        var err_seen = std.atomic.Value(bool).init(false);
+        var stop = std.atomic.Value(bool).init(false);
+
+        const thread_a = try std.Thread.spawn(.{}, Runner.runThread, .{Runner{
+            .io = io,
+            .set = set_a,
+            .bound_port = &bound_port,
+            .http_port = &http_port,
+            .err_seen = &err_seen,
+            .stop = &stop,
+        }});
+        defer thread_a.join();
+        defer {
+            stop.store(true, .release);
+            beginDrain();
+        }
+
+        var spins: u32 = 0;
+        while ((bound_port.load(.acquire) == 0 or http_port.load(.acquire) == 0) and !err_seen.load(.acquire) and spins < 400) : (spins += 1) {
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try std.testing.expect(!err_seen.load(.acquire));
+
+        var conn_a = try core_io.os_driver.TcpStream.connectIp(io, http_addr);
+        defer conn_a.close(io);
+        try conn_a.writeAll(io, "GET /gen-a HTTP/1.1\r\nHost: handover.test\r\nConnection: close\r\n\r\n");
+        var buf: [1024]u8 = undefined;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = conn_a.read(io, buf[n..]) catch break;
+            if (got == 0) break;
+            n += got;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 308 Permanent Redirect\r\n"));
+        beginDrain();
+    }
+
+    // While no worker process is active, a client connects to the supervisor-held socket;
+    // the kernel accept queue holds it without ECONNREFUSED until Generation B starts.
+    var queued_conn = try core_io.os_driver.TcpStream.connectIp(io, http_addr);
+    defer queued_conn.close(io);
+    try queued_conn.writeAll(io, "GET /gen-b HTTP/1.1\r\nHost: handover.test\r\nConnection: close\r\n\r\n");
+
+    const dup_https_b = try core_io.listen_fds.dupFdPosix(supervisor_https.fd);
+    const dup_http_b = try core_io.listen_fds.dupFdPosix(supervisor_http.fd);
+
+    {
+        const set_b = try core_io.listen_fds.ActivationSet.fromSlice(&.{
+            .{ .fd = dup_https_b, .name = "https" },
+            .{ .fd = dup_http_b, .name = "http" },
+        });
+        var bound_port = std.atomic.Value(u16).init(0);
+        var http_port = std.atomic.Value(u16).init(0);
+        var err_seen = std.atomic.Value(bool).init(false);
+        var stop = std.atomic.Value(bool).init(false);
+
+        const thread_b = try std.Thread.spawn(.{}, Runner.runThread, .{Runner{
+            .io = io,
+            .set = set_b,
+            .bound_port = &bound_port,
+            .http_port = &http_port,
+            .err_seen = &err_seen,
+            .stop = &stop,
+        }});
+        defer thread_b.join();
+        defer {
+            stop.store(true, .release);
+            beginDrain();
+        }
+
+        var spins: u32 = 0;
+        while ((bound_port.load(.acquire) == 0 or http_port.load(.acquire) == 0) and !err_seen.load(.acquire) and spins < 400) : (spins += 1) {
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try std.testing.expect(!err_seen.load(.acquire));
+
+        var buf: [1024]u8 = undefined;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = queued_conn.read(io, buf[n..]) catch break;
+            if (got == 0) break;
+            n += got;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 308 Permanent Redirect\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "/gen-b") != null);
+        beginDrain();
+    }
 }
