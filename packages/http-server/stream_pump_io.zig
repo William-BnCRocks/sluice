@@ -373,6 +373,10 @@ pub fn Ops(comptime Self: type) type {
         }
 
         pub fn finishPushResponseHttp1(self: *Self, conn_id: ConnId) !void {
+            return finishPushResponseWithTrailersHttp1(self, conn_id, "");
+        }
+
+        pub fn finishPushResponseWithTrailersHttp1(self: *Self, conn_id: ConnId, raw_trailers: []const u8) !void {
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
             if (!slot.handshake_done) return error.HandshakeIncomplete;
@@ -381,7 +385,39 @@ pub fn Ops(comptime Self: type) type {
             if (slot.body_stream != .push) return error.InvalidStreamState;
 
             if (slot.body_stream.push.chunked) {
-                slot.filter.writePlain("0\r\n\r\n");
+                var out: [4096 + 8]u8 = undefined;
+                var pos: usize = 0;
+                @memcpy(out[0..3], "0\r\n");
+                pos = 3;
+                if (raw_trailers.len > 0) {
+                    var it = std.mem.splitSequence(u8, raw_trailers, "\r\n");
+                    while (it.next()) |line| {
+                        if (line.len == 0) continue;
+                        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                        const raw_name = std.mem.trim(u8, line[0..colon], " \t");
+                        const raw_val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                        if (raw_name.len == 0 or raw_name[0] == ':') continue;
+                        if (!http_server.isCleanHeaderToken(raw_name) or !http_server.isCleanHeaderValue(raw_val)) continue;
+                        if (wire.isForbiddenTrailer(raw_name)) continue;
+                        const need = raw_name.len + 2 + raw_val.len + 2;
+                        if (pos + need + 2 > out.len) return error.TrailersTooLarge;
+                        @memcpy(out[pos .. pos + raw_name.len], raw_name);
+                        pos += raw_name.len;
+                        out[pos] = ':';
+                        out[pos + 1] = ' ';
+                        pos += 2;
+                        @memcpy(out[pos .. pos + raw_val.len], raw_val);
+                        pos += raw_val.len;
+                        out[pos] = '\r';
+                        out[pos + 1] = '\n';
+                        pos += 2;
+                    }
+                }
+                out[pos] = '\r';
+                out[pos + 1] = '\n';
+                pos += 2;
+                drainFilterIntoTx(self, slot);
+                slot.filter.writePlain(out[0..pos]);
             }
             finishBodyStream(slot);
             drainFilterIntoTx(self, slot);

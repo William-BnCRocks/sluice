@@ -2229,3 +2229,218 @@ test "StreamPump raw tunnel mode preserves pipelined client bytes, relays bidire
     try std.testing.expectEqualStrings("UPSTREAM-REPLY", out[0..n2]);
     try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
 }
+
+test "StreamPump H2 finishPushResponseWithTrailers delivers DATA followed by trailing HEADERS with END_STREAM" {
+    if (comptime !build_options.enable_h2) return;
+    const wire = @import("stream_pump_wire.zig");
+
+    const H2PlainFilter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = struct {
+            inner: PassThroughFilter.ConnState = .{},
+            pub fn init(ctx: *Context) !@This() {
+                return .{ .inner = try PassThroughFilter.ConnState.init(ctx) };
+            }
+            pub fn deinit(self: *@This()) void {
+                self.inner.deinit();
+            }
+            pub fn feedRaw(self: *@This(), raw: []const u8) usize {
+                return self.inner.feedRaw(raw);
+            }
+            pub fn stepHandshake(_: *@This()) HandshakeResult {
+                return .ready;
+            }
+            pub fn selectedAlpn(_: *const @This()) []const u8 {
+                return "h2";
+            }
+            pub fn shutdown(self: *@This()) void {
+                self.inner.shutdown();
+            }
+            pub fn readPlain(self: *@This(), out: []u8) ReadResult {
+                return self.inner.readPlain(out);
+            }
+            pub fn writePlain(self: *@This(), plain: []const u8) void {
+                self.inner.writePlain(plain);
+            }
+            pub fn writePlainPartial(self: *@This(), plain: []const u8) !usize {
+                return self.inner.writePlainPartial(plain);
+            }
+            pub fn drainRaw(self: *@This(), out: []u8) usize {
+                return self.inner.drainRaw(out);
+            }
+            pub fn pendingRawBytes(self: *const @This()) usize {
+                return self.inner.pendingRawBytes();
+            }
+        };
+    };
+
+    const Cli = struct {
+        saw_status_200: bool = false,
+        saw_grpc_status: bool = false,
+        saw_grpc_message: bool = false,
+        closed: bool = false,
+        body: [64]u8 = @splat(0),
+        body_len: usize = 0,
+        fn onHeader(
+            _: ?*c.nghttp2_session,
+            frame: [*c]const c.nghttp2_frame,
+            name: [*c]const u8,
+            namelen: usize,
+            value: [*c]const u8,
+            valuelen: usize,
+            _: u8,
+            ud: ?*anyopaque,
+        ) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            if (frame.*.hd.type != c.NGHTTP2_HEADERS) return 0;
+            const k = name[0..namelen];
+            const v = value[0..valuelen];
+            if (std.mem.eql(u8, k, ":status") and std.mem.eql(u8, v, "200")) st.saw_status_200 = true;
+            if (std.mem.eql(u8, k, "grpc-status") and std.mem.eql(u8, v, "0")) st.saw_grpc_status = true;
+            if (std.mem.eql(u8, k, "grpc-message") and std.mem.eql(u8, v, "ok")) st.saw_grpc_message = true;
+            return 0;
+        }
+        fn onData(_: ?*c.nghttp2_session, _: u8, _: i32, data: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            const n = @min(len, st.body.len - st.body_len);
+            @memcpy(st.body[st.body_len .. st.body_len + n], data[0..n]);
+            st.body_len += n;
+            return 0;
+        }
+        fn onClose(_: ?*c.nghttp2_session, _: i32, _: u32, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            st.closed = true;
+            return 0;
+        }
+    };
+
+    const pump = try std.testing.allocator.create(StreamPump(H2PlainFilter, 4, 32));
+    defer std.testing.allocator.destroy(pump);
+    pump.* = try StreamPump(H2PlainFilter, 4, 32).init(std.testing.io, .{ .enable_h2 = true });
+    defer pump.deinit();
+
+    const cid = try pump.openConn(10);
+    _ = pump.pollEvent();
+
+    var cli: Cli = .{};
+    var cbs: ?*c.nghttp2_session_callbacks = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cbs));
+    defer c.nghttp2_session_callbacks_del(cbs);
+    c.nghttp2_session_callbacks_set_on_header_callback(cbs, Cli.onHeader);
+    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, Cli.onData);
+    c.nghttp2_session_callbacks_set_on_stream_close_callback(cbs, Cli.onClose);
+
+    var sess: ?*c.nghttp2_session = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&sess, cbs, &cli));
+    defer c.nghttp2_session_del(sess);
+    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(sess, c.NGHTTP2_FLAG_NONE, null, 0));
+    var req = [_]c.nghttp2_nv{
+        wire.makeNv(":method", "POST"),
+        wire.makeNv(":scheme", "https"),
+        wire.makeNv(":authority", "grpc.test"),
+        wire.makeNv(":path", "/svc/Call"),
+        wire.makeNv("content-type", "application/grpc"),
+        wire.makeNv("te", "trailers"),
+    };
+    const sid = c.nghttp2_submit_request2(sess, null, &req, req.len, null, null);
+    try std.testing.expectEqual(@as(i32, 1), sid);
+
+    var responded = false;
+    var step: usize = 0;
+    while (step < 32 and !cli.closed) : (step += 1) {
+        var out_ptr: [*c]const u8 = null;
+        while (true) {
+            const n = c.nghttp2_session_mem_send2(sess, &out_ptr);
+            if (n <= 0) break;
+            _ = try pump.feedRaw(cid, out_ptr[0..@intCast(n)], 100 + @as(i64, @intCast(step)));
+        }
+        while (pump.pollEvent()) |ev| {
+            switch (ev) {
+                .http_request => |r| {
+                    responded = true;
+                    var resp = http_server.Response{ .status = 200, .content_type = "application/grpc" };
+                    try pump.beginPushH2Response(cid, r.stream_id, &resp, false);
+                    const pushed = try pump.pushResponseBytes(cid, r.stream_id, "\x00\x00\x00\x00\x02hi");
+                    try std.testing.expectEqual(@as(usize, 7), pushed);
+                    try pump.finishPushResponseWithTrailers(cid, r.stream_id, "grpc-status: 0\r\ngrpc-message: ok\r\n");
+                },
+                else => {},
+            }
+        }
+        var rx: [4096]u8 = undefined;
+        while (true) {
+            const got = pump.drainRaw(cid, &rx);
+            if (got == 0) break;
+            try std.testing.expect(c.nghttp2_session_mem_recv2(sess, &rx, got) >= 0);
+        }
+    }
+
+    try std.testing.expect(responded);
+    try std.testing.expect(cli.saw_status_200);
+    try std.testing.expect(cli.closed);
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00\x02hi", cli.body[0..cli.body_len]);
+    try std.testing.expect(cli.saw_grpc_status);
+    try std.testing.expect(cli.saw_grpc_message);
+}
+
+test "StreamPump HTTP/1.1 finishPushResponseWithTrailers emits chunked trailers and strips forbidden names; H2 validates trailer bounds" {
+    const wire = @import("stream_pump_wire.zig");
+
+    // 1. HTTP/1.1 chunked response emits valid trailers between 0\r\n and final \r\n and strips forbidden names.
+    {
+        var pump = try HttpPump(4, 16).init(std.testing.io, .{});
+        defer pump.deinit();
+
+        const cid = try pump.openConn(10);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(cid, "GET /stream HTTP/1.1\r\nHost: local\r\n\r\n", 15);
+        _ = pump.pollEvent();
+
+        const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        try pump.beginPushResponseHead(cid, head, true, false);
+        _ = try pump.pushResponseBytes(cid, 0, "hello");
+        try pump.finishPushResponseWithTrailers(
+            cid,
+            0,
+            "grpc-status: 0\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nHost: evil\r\n:status: 200\r\nX-Custom: yes\r\n",
+        );
+
+        var out: [1024]u8 = undefined;
+        const n = pump.drainRaw(cid, &out);
+        const res = out[0..n];
+        try std.testing.expect(std.mem.indexOf(u8, res, "5\r\nhello\r\n0\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res, "grpc-status: 0\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res, "X-Custom: yes\r\n") != null);
+        try std.testing.expect(std.mem.endsWith(u8, res, "\r\n\r\n"));
+        // Forbidden trailers must not appear after the 0\r\n terminator.
+        const zero_pos = std.mem.indexOf(u8, res, "0\r\n").?;
+        const trailer_section = res[zero_pos + 3 ..];
+        try std.testing.expect(std.mem.indexOf(u8, trailer_section, "Transfer-Encoding") == null);
+        try std.testing.expect(std.mem.indexOf(u8, trailer_section, "Content-Length") == null);
+        try std.testing.expect(std.mem.indexOf(u8, trailer_section, "Host:") == null);
+        try std.testing.expect(std.mem.indexOf(u8, trailer_section, ":status") == null);
+    }
+
+    // 2. validateH2Trailers accepts up to 64 trailers and rejects >64 trailers or >64-byte names.
+    {
+        var many_ok: [40 * 10]u8 = undefined;
+        var pos: usize = 0;
+        for (0..40) |i| {
+            const line = std.fmt.bufPrint(many_ok[pos..], "x-{d:0>2}: ok\r\n", .{i}) catch unreachable;
+            pos += line.len;
+        }
+        try std.testing.expect(wire.validateH2Trailers(many_ok[0..pos]));
+
+        var too_many: [65 * 10]u8 = undefined;
+        pos = 0;
+        for (0..65) |i| {
+            const line = std.fmt.bufPrint(too_many[pos..], "x-{d:0>2}: ok\r\n", .{i}) catch unreachable;
+            pos += line.len;
+        }
+        try std.testing.expect(!wire.validateH2Trailers(too_many[0..pos]));
+
+        const long_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ ": v\r\n";
+        try std.testing.expect(!wire.validateH2Trailers(long_name));
+    }
+}

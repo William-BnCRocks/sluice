@@ -541,6 +541,9 @@ pub const H2StreamSlot = struct {
     resp_len: u32 = 0,
     resp_off: u32 = 0,
     body_stream: BodyStreamState = .none,
+    trailer_buf: [2048]u8 = @splat(0),
+    trailer_len: u16 = 0,
+    trailers_submitted: bool = false,
 
     pub fn reset(self: *H2StreamSlot) void {
         std.crypto.secureZero(u8, &self.body_buf);
@@ -580,6 +583,9 @@ pub const H2StreamSlot = struct {
         self.raw_req_len = 0;
         self.resp_len = 0;
         self.resp_off = 0;
+        std.crypto.secureZero(u8, &self.trailer_buf);
+        self.trailer_len = 0;
+        self.trailers_submitted = false;
         self.body_stream.clear();
     }
 
@@ -747,8 +753,92 @@ pub fn makeNv(name: []const u8, value: []const u8) c.nghttp2_nv {
     };
 }
 
+pub const h2_trailers_max: usize = 64;
+pub const h2_trailer_name_max: usize = 64;
+
+pub fn isForbiddenTrailer(name: []const u8) bool {
+    const forbidden = [_][]const u8{
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+        "te",
+        "host",
+        "content-length",
+        "authorization",
+    };
+    for (forbidden) |f| {
+        if (std.ascii.eqlIgnoreCase(name, f)) return true;
+    }
+    return false;
+}
+
+pub fn validateH2Trailers(raw_trailers: []const u8) bool {
+    var count: usize = 0;
+    var it = std.mem.splitSequence(u8, raw_trailers, "\r\n");
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const raw_name = std.mem.trim(u8, line[0..colon], " \t");
+        const raw_val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (raw_name.len == 0 or raw_name[0] == ':') continue;
+        if (raw_name.len > h2_trailer_name_max) return false;
+        if (!http_server.isCleanHeaderToken(raw_name) or !http_server.isCleanHeaderValue(raw_val)) continue;
+        if (isForbiddenTrailer(raw_name)) continue;
+        count += 1;
+        if (count > h2_trailers_max) return false;
+    }
+    return true;
+}
+
+fn finishPushEofWithOptionalTrailers(
+    session: ?*c.nghttp2_session,
+    stream_id: i32,
+    st: *H2StreamSlot,
+    data_flags: [*c]u32,
+) bool {
+    st.body_stream = .none;
+    if (st.trailer_len > 0 and !st.trailers_submitted and session != null) {
+        var nvs: [h2_trailers_max]c.nghttp2_nv = undefined;
+        var lower_names: [h2_trailers_max][h2_trailer_name_max]u8 = undefined;
+        var nv_count: usize = 0;
+        var it = std.mem.splitSequence(u8, st.trailer_buf[0..st.trailer_len], "\r\n");
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const raw_name = std.mem.trim(u8, line[0..colon], " \t");
+            const raw_val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (raw_name.len == 0 or raw_name[0] == ':') continue;
+            if (raw_name.len > h2_trailer_name_max) {
+                return false;
+            }
+            if (!http_server.isCleanHeaderToken(raw_name) or !http_server.isCleanHeaderValue(raw_val)) continue;
+            if (isForbiddenTrailer(raw_name)) continue;
+            if (nv_count >= nvs.len) {
+                return false;
+            }
+            for (raw_name, 0..) |ch, ci| {
+                lower_names[nv_count][ci] = std.ascii.toLower(ch);
+            }
+            nvs[nv_count] = makeNv(lower_names[nv_count][0..raw_name.len], raw_val);
+            nv_count += 1;
+        }
+        if (nv_count > 0) {
+            st.trailers_submitted = true;
+            if (c.nghttp2_submit_trailer(session, stream_id, &nvs, nv_count) == 0) {
+                data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF | c.NGHTTP2_DATA_FLAG_NO_END_STREAM;
+                return true;
+            }
+            return false;
+        }
+    }
+    data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
+    return true;
+}
+
 pub fn h2DataReadCb(
-    _: ?*c.nghttp2_session,
+    session: ?*c.nghttp2_session,
     stream_id: i32,
     buf: [*c]u8,
     length: usize,
@@ -773,8 +863,9 @@ pub fn h2DataReadCb(
             switch (st.body_stream) {
                 .none => data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF,
                 .push => |p| if (p.eof) {
-                    st.body_stream = .none;
-                    data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
+                    if (!finishPushEofWithOptionalTrailers(session, stream_id, st, data_flags)) {
+                        return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+                    }
                 },
                 else => {},
             }
@@ -855,8 +946,9 @@ pub fn h2DataReadCb(
         },
         .push => |p| {
             if (p.eof) {
-                st.body_stream = .none;
-                data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
+                if (!finishPushEofWithOptionalTrailers(session, stream_id, st, data_flags)) {
+                    return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+                }
                 return 0;
             }
             return c.NGHTTP2_ERR_DEFERRED;
