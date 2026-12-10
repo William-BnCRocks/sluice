@@ -385,7 +385,10 @@ pub fn Ops(comptime Self: type) type {
             if (slot.body_stream != .push) return error.InvalidStreamState;
 
             if (slot.body_stream.push.chunked) {
-                slot.filter.writePlain("0\r\n");
+                var out: [4096 + 8]u8 = undefined;
+                var pos: usize = 0;
+                @memcpy(out[0..3], "0\r\n");
+                pos = 3;
                 if (raw_trailers.len > 0) {
                     var it = std.mem.splitSequence(u8, raw_trailers, "\r\n");
                     while (it.next()) |line| {
@@ -396,13 +399,25 @@ pub fn Ops(comptime Self: type) type {
                         if (raw_name.len == 0 or raw_name[0] == ':') continue;
                         if (!http_server.isCleanHeaderToken(raw_name) or !http_server.isCleanHeaderValue(raw_val)) continue;
                         if (wire.isForbiddenTrailer(raw_name)) continue;
-                        slot.filter.writePlain(raw_name);
-                        slot.filter.writePlain(": ");
-                        slot.filter.writePlain(raw_val);
-                        slot.filter.writePlain("\r\n");
+                        const need = raw_name.len + 2 + raw_val.len + 2;
+                        if (pos + need + 2 > out.len) return error.TrailersTooLarge;
+                        @memcpy(out[pos .. pos + raw_name.len], raw_name);
+                        pos += raw_name.len;
+                        out[pos] = ':';
+                        out[pos + 1] = ' ';
+                        pos += 2;
+                        @memcpy(out[pos .. pos + raw_val.len], raw_val);
+                        pos += raw_val.len;
+                        out[pos] = '\r';
+                        out[pos + 1] = '\n';
+                        pos += 2;
                     }
                 }
-                slot.filter.writePlain("\r\n");
+                out[pos] = '\r';
+                out[pos + 1] = '\n';
+                pos += 2;
+                drainFilterIntoTx(self, slot);
+                slot.filter.writePlain(out[0..pos]);
             }
             finishBodyStream(slot);
             drainFilterIntoTx(self, slot);
