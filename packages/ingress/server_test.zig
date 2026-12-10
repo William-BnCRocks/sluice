@@ -791,3 +791,294 @@ test "validateUnknownSniStartup rejects unbootstrappable reject mode and H3 poli
     try t.expectError(error.UnsupportedUnknownSniBootstrap, state.sni.validateUnknownSniStartup(.reject, 8));
     try t.expectError(error.UnsupportedH3UnknownSniPolicy, state.sni.validateUnknownSniStartup(.reject_uncovered, 8));
 }
+
+test "live loopback TLS reverse proxy upgrades allow_websocket route and tunnels RFC 6455 frames end-to-end" {
+    if (!build_options.enable_tls) return;
+    const t = std.testing;
+    const io = t.io;
+    const realtime = @import("realtime");
+
+    // 1. Bind a real loopback TCP upstream that performs RFC 6455 handshake and echoes one text frame.
+    var up_listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer up_listener.close(io);
+    const up_port = up_listener.bound_addr.port;
+
+    const UpCtx = struct {
+        io: std.Io,
+        listener: *core_io.os_driver.TcpListener,
+        saw_upgrade: *std.atomic.Value(bool),
+
+        fn run(ctx: @This()) void {
+            var stream = ctx.listener.accept(ctx.io) catch return;
+            defer stream.close(ctx.io);
+
+            var req_buf: [4096]u8 = undefined;
+            var req_len: usize = 0;
+            while (req_len < req_buf.len) {
+                const n = stream.read(ctx.io, req_buf[req_len..]) catch return;
+                if (n == 0) return;
+                req_len += n;
+                if (std.mem.indexOf(u8, req_buf[0..req_len], "\r\n\r\n") != null) break;
+            }
+            const head = req_buf[0..req_len];
+            if (std.mem.indexOf(u8, head, "Upgrade: websocket\r\n") != null) {
+                ctx.saw_upgrade.store(true, .release);
+            }
+            const ws_key = endpoints.findHeaderValue(head, "Sec-WebSocket-Key") orelse return;
+            var accept_key: [28]u8 = undefined;
+            realtime.computeAcceptKey(ws_key, &accept_key);
+
+            var resp_buf: [256]u8 = undefined;
+            const resp = std.fmt.bufPrint(
+                &resp_buf,
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: chat\r\n\r\n",
+                .{accept_key},
+            ) catch return;
+            stream.writeAll(ctx.io, resp) catch return;
+
+            // Read one masked client WebSocket text frame and echo it back unmasked.
+            var frame_buf: [512]u8 = undefined;
+            var frame_len: usize = 0;
+            while (frame_len < frame_buf.len) {
+                const n = stream.read(ctx.io, frame_buf[frame_len..]) catch return;
+                if (n == 0) return;
+                frame_len += n;
+                const fh = realtime.parseFrameHeader(frame_buf[0..frame_len], true) catch |err| switch (err) {
+                    error.Incomplete => continue,
+                    else => return,
+                };
+                const total = fh.header_len + @as(usize, @intCast(fh.payload_len));
+                if (frame_len < total) continue;
+                var payload: [128]u8 = undefined;
+                const plen: usize = @intCast(fh.payload_len);
+                @memcpy(payload[0..plen], frame_buf[fh.header_len..total]);
+                for (payload[0..plen], 0..) |*b, idx| b.* ^= fh.mask_key[idx & 3];
+
+                var reply_payload: [160]u8 = undefined;
+                const reply_text = std.fmt.bufPrint(&reply_payload, "echo:{s}", .{payload[0..plen]}) catch return;
+                var enc_buf: [256]u8 = undefined;
+                const enc = realtime.encodeServerFrame(.text, true, reply_text, &enc_buf) catch return;
+                stream.writeAll(ctx.io, enc) catch return;
+                return;
+            }
+        }
+    };
+
+    var saw_upgrade = std.atomic.Value(bool).init(false);
+    const up_thread = try std.Thread.spawn(.{}, UpCtx.run, .{UpCtx{
+        .io = io,
+        .listener = &up_listener,
+        .saw_upgrade = &saw_upgrade,
+    }});
+    var up_joined = false;
+    defer if (!up_joined) up_thread.join();
+
+    // 2. Configure managed routes with allow_websocket=true and start live TlsPump + origin_queue.
+    var route_json_buf: [512]u8 = undefined;
+    const route_json = try std.fmt.bufPrint(
+        &route_json_buf,
+        "{{\"routes\":[{{\"host\":\"ws.test\",\"path_prefix\":\"/chat\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":{d},\"strip_prefix\":true,\"allow_websocket\":true}}]}}",
+        .{up_port},
+    );
+    var diag: ?http_server.route_preview.Diagnostic = null;
+    var control = try state.routes.Control.init(t.allocator, io, "test-routes.json", route_json, &diag);
+    defer control.deinit();
+
+    const prev_routes = state.managed_routes;
+    const prev_sched = state.queued_origins;
+    state.managed_routes = control;
+    defer {
+        state.managed_routes = prev_routes;
+        state.queued_origins = prev_sched;
+    }
+
+    const sched = try t.allocator.create(state.origin_queue.Scheduler);
+    defer t.allocator.destroy(sched);
+    sched.* = .{};
+    state.queued_origins = sched;
+
+    const pump = try t.allocator.create(state.ServerPump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(io, .{
+        .idle_timeout_ns = 3_000_000_000,
+        .max_body_bytes = 12 * 1024,
+        .enable_h2 = false,
+    });
+    defer pump.deinit();
+
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
+    defer listener.close(io);
+    const addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port };
+
+    var done = std.atomic.Value(bool).init(false);
+    const LoopCtx = struct {
+        io: std.Io,
+        pump: *state.ServerPump,
+        listener: *core_io.os_driver.TcpListener,
+        sched: *state.origin_queue.Scheduler,
+        done: *std.atomic.Value(bool),
+
+        fn run(ctx: @This()) void {
+            var app: admin_handlers.AppServer = .{};
+            const handoff = proxy_relay.QueuedProxyHandoff{ .io = ctx.io, .pump = ctx.pump };
+            defer ctx.sched.deinit(handoff);
+            while (!ctx.done.load(.acquire)) {
+                const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(ctx.io).nanoseconds));
+                ctx.pump.stepPoll(ctx.io, ctx.listener, 5, now_ns);
+                while (ctx.pump.pollEvent()) |ev| {
+                    switch (ev) {
+                        .http_request => |req_ev| {
+                            dispatch.dispatchPumpRequest(ctx.io, ctx.pump, &app, req_ev, null, null, null, false, 2_000);
+                        },
+                        .closed => |cl| ctx.sched.cancel(cl.conn_id, handoff),
+                        else => {},
+                    }
+                }
+                const gen: [34]u8 = if (state.managed_routes) |*c| c.tag else @splat(0);
+                ctx.sched.tick(now_ns, gen, handoff);
+                _ = ctx.pump.tick(now_ns);
+            }
+        }
+    };
+
+    const server_thread = try std.Thread.spawn(.{}, LoopCtx.run, .{LoopCtx{
+        .io = io,
+        .pump = pump,
+        .listener = &listener,
+        .sched = sched,
+        .done = &done,
+    }});
+    defer {
+        done.store(true, .release);
+        server_thread.join();
+    }
+
+    // 3. Connect TLS 1.3 client, perform WebSocket upgrade, send masked frame, verify echoed server frame.
+    var tls_ctx = try client.TlsClientContext.init(io, .{ .verify_peer = false });
+    defer tls_ctx.deinit();
+    var conn = try client.TlsClientConnection.connect(io, &tls_ctx, addr, .{
+        .server_name = "localhost",
+        .enforce_ssrf = false,
+        .read_timeout_ms = 2_000,
+        .write_timeout_ms = 2_000,
+    });
+    defer conn.deinit();
+
+    const TlsRw = struct {
+        fn flushTx(c: *client.TlsClientConnection, io_val: std.Io) !void {
+            var wire: [4096]u8 = undefined;
+            while (c.pipe.pendingCiphertext() > 0) {
+                const n = c.pipe.drainCiphertext(&wire);
+                if (n == 0) break;
+                var off: usize = 0;
+                while (off < n) {
+                    switch (c.stream.sendNonBlocking(wire[off..n])) {
+                        .bytes => |w| off += w,
+                        .would_block => io_val.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {},
+                        .err => return error.TlsWriteFailed,
+                    }
+                }
+            }
+        }
+
+        fn writeAll(c: *client.TlsClientConnection, io_val: std.Io, data: []const u8) !void {
+            var off: usize = 0;
+            while (off < data.len) {
+                switch (c.pipe.writePlain(data[off..])) {
+                    .wrote => |w| {
+                        off += w;
+                        try flushTx(c, io_val);
+                    },
+                    .want_write => try flushTx(c, io_val),
+                    else => return error.TlsWriteFailed,
+                }
+            }
+        }
+
+        fn readSome(c: *client.TlsClientConnection, io_val: std.Io, out: []u8) !usize {
+            var raw: [4096]u8 = undefined;
+            var attempts: usize = 0;
+            while (attempts < 4000) : (attempts += 1) {
+                switch (c.pipe.readPlain(out)) {
+                    .bytes => |n| return n,
+                    .eof => return 0,
+                    .want_write => try flushTx(c, io_val),
+                    .want_read => {
+                        switch (c.stream.recvNonBlocking(&raw)) {
+                            .bytes => |got| _ = try c.pipe.feedCiphertext(raw[0..got]),
+                            .would_block => io_val.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {},
+                            .eof => {
+                                c.pipe.eofCiphertext();
+                                return 0;
+                            },
+                            .err => return error.TlsReadFailed,
+                        }
+                    },
+                    .failed => return error.TlsReadFailed,
+                }
+            }
+            return error.TimedOut;
+        }
+    };
+
+    const ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    var expected_accept: [28]u8 = undefined;
+    realtime.computeAcceptKey(ws_key, &expected_accept);
+    const upgrade_req =
+        "GET /chat/live HTTP/1.1\r\n" ++
+        "Host: ws.test\r\n" ++
+        "Upgrade: websocket\r\n" ++
+        "Connection: Upgrade\r\n" ++
+        "Sec-WebSocket-Key: " ++ ws_key ++ "\r\n" ++
+        "Sec-WebSocket-Version: 13\r\n" ++
+        "Sec-WebSocket-Protocol: chat\r\n\r\n";
+    try TlsRw.writeAll(&conn, io, upgrade_req);
+
+    var rx_buf: [1024]u8 = undefined;
+    var rx_len: usize = 0;
+    while (rx_len < rx_buf.len) {
+        const n = try TlsRw.readSome(&conn, io, rx_buf[rx_len..]);
+        if (n == 0) break;
+        rx_len += n;
+        if (std.mem.indexOf(u8, rx_buf[0..rx_len], "\r\n\r\n") != null) break;
+    }
+    const resp_head = rx_buf[0..rx_len];
+    try t.expect(std.mem.startsWith(u8, resp_head, "HTTP/1.1 101 Switching Protocols\r\n"));
+    try t.expect(std.mem.indexOf(u8, resp_head, &expected_accept) != null);
+    try t.expect(std.mem.indexOf(u8, resp_head, "Sec-WebSocket-Protocol: chat\r\n") != null);
+
+    const msg = "hello-ws-proxy";
+    const mask = [4]u8{ 0x37, 0xfa, 0x21, 0x3d };
+    var cli_frame: [2 + 4 + msg.len]u8 = undefined;
+    cli_frame[0] = 0x81;
+    cli_frame[1] = 0x80 | @as(u8, @intCast(msg.len));
+    cli_frame[2..6].* = mask;
+    @memcpy(cli_frame[6..], msg);
+    for (cli_frame[6..], 0..) |*b, idx| b.* ^= mask[idx & 3];
+    try TlsRw.writeAll(&conn, io, &cli_frame);
+
+    var echo_buf: [256]u8 = undefined;
+    var echo_len: usize = 0;
+    var got_echo = false;
+    while (echo_len < echo_buf.len) {
+        const n = try TlsRw.readSome(&conn, io, echo_buf[echo_len..]);
+        if (n == 0) break;
+        echo_len += n;
+        const fh = realtime.parseFrameHeader(echo_buf[0..echo_len], false) catch |err| switch (err) {
+            error.Incomplete => continue,
+            else => return err,
+        };
+        const total = fh.header_len + @as(usize, @intCast(fh.payload_len));
+        if (echo_len >= total) {
+            try t.expectEqual(realtime.WsOpcode.text, fh.opcode);
+            try t.expectEqualStrings("echo:hello-ws-proxy", echo_buf[fh.header_len..total]);
+            got_echo = true;
+            break;
+        }
+    }
+    try t.expect(got_echo);
+
+    up_thread.join();
+    up_joined = true;
+    try t.expect(saw_upgrade.load(.acquire));
+}

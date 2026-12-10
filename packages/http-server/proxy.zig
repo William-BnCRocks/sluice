@@ -5,6 +5,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const http_wire = @import("http_wire");
+const realtime = @import("realtime");
 const snapshot = @import("snapshot.zig");
 
 pub const routes_max: u32 = 32;
@@ -37,6 +38,8 @@ pub const ProxyRoute = struct {
     /// Overwrites `X-Forwarded-For`, `X-Real-IP`, and `Fly-Client-IP` with the verified peer IP
     /// and strips client-spoofed `Forwarded` / `X-Forwarded-*` headers by default.
     overwrite_forwarded: bool = true,
+    /// Permits HTTP/1.1 WebSocket (`Upgrade: websocket`) pass-through and raw tunneling on this route.
+    allow_websocket: bool = false,
 };
 
 pub const ProxyConfig = struct {
@@ -172,6 +175,7 @@ pub const ProxyConfig = struct {
         strip_prefix: bool = false,
         preserve_host: bool = true,
         overwrite_forwarded: bool = true,
+        allow_websocket: bool = false,
     };
 
     const JsonDoc = struct {
@@ -215,6 +219,7 @@ pub const ProxyConfig = struct {
                 r.preserve_host,
                 r.overwrite_forwarded,
             );
+            cfg.routes[cfg.route_count - 1].allow_websocket = r.allow_websocket;
         }
         return cfg;
     }
@@ -295,7 +300,100 @@ pub fn formatUpstreamRequest(
 const UpstreamFraming = union(enum) {
     buffered: struct { body_len: usize },
     streamed: struct { content_length: ?u64, chunked: bool },
+    websocket_upgrade,
 };
+
+fn headerListContainsToken(val: []const u8, token: []const u8) bool {
+    var it = std.mem.splitScalar(u8, val, ',');
+    while (it.next()) |part| {
+        const trimmed = std.mem.trim(u8, part, " \t");
+        if (trimmed.len > 0 and std.ascii.eqlIgnoreCase(trimmed, token)) return true;
+    }
+    return false;
+}
+
+/// Returns the client's `Sec-WebSocket-Key` if `raw_head` is a valid RFC 6455
+/// HTTP/1.1 WebSocket upgrade request, or `null` otherwise.
+pub fn isWebSocketUpgradeRequest(raw_head: []const u8) ?[]const u8 {
+    const parsed = http_wire.parseHttp1Head(raw_head[0..@min(raw_head.len, http_wire.header_bytes_max)]) catch return null;
+    if (parsed.method != .GET) return null;
+    if (parsed.chunked or (parsed.content_length orelse 0) != 0) return null;
+
+    var has_upgrade_ws = false;
+    var has_conn_upgrade = false;
+    var has_version_13 = false;
+    var ws_key: ?[]const u8 = null;
+
+    for (parsed.headers[0..parsed.header_count]) |hdr| {
+        if (std.ascii.eqlIgnoreCase(hdr.name, "upgrade")) {
+            const val = std.mem.trim(u8, hdr.value, " \t");
+            if (!std.ascii.eqlIgnoreCase(val, "websocket")) return null;
+            has_upgrade_ws = true;
+        } else if (std.ascii.eqlIgnoreCase(hdr.name, "connection")) {
+            if (headerListContainsToken(hdr.value, "upgrade")) has_conn_upgrade = true;
+        } else if (std.ascii.eqlIgnoreCase(hdr.name, "sec-websocket-version")) {
+            const val = std.mem.trim(u8, hdr.value, " \t");
+            if (!std.mem.eql(u8, val, "13")) return null;
+            has_version_13 = true;
+        } else if (std.ascii.eqlIgnoreCase(hdr.name, "sec-websocket-key")) {
+            if (ws_key != null) return null;
+            const val = std.mem.trim(u8, hdr.value, " \t");
+            if (val.len == 0 or val.len > 64) return null;
+            for (val) |ch| {
+                if (ch <= 0x20 or ch >= 0x7f) return null;
+            }
+            ws_key = val;
+        }
+    }
+
+    if (!has_upgrade_ws or !has_conn_upgrade or !has_version_13) return null;
+    return ws_key;
+}
+
+/// Validates an upstream HTTP/1.1 `101 Switching Protocols` WebSocket handshake response
+/// against the client's `Sec-WebSocket-Key`.
+pub fn validateWebSocketUpgradeResponse(raw_head: []const u8, ws_key: []const u8) bool {
+    const parsed = http_wire.parseHttp1ResponseHead(raw_head[0..@min(raw_head.len, http_wire.header_bytes_max)]) catch return false;
+    if (parsed.status != 101) return false;
+
+    var expected_accept: [28]u8 = undefined;
+    realtime.computeAcceptKey(ws_key, &expected_accept);
+
+    var has_upgrade_ws = false;
+    var has_conn_upgrade = false;
+    var has_valid_accept = false;
+
+    for (parsed.headers[0..parsed.header_count]) |hdr| {
+        if (std.ascii.eqlIgnoreCase(hdr.name, "upgrade")) {
+            const val = std.mem.trim(u8, hdr.value, " \t");
+            if (!std.ascii.eqlIgnoreCase(val, "websocket")) return false;
+            has_upgrade_ws = true;
+        } else if (std.ascii.eqlIgnoreCase(hdr.name, "connection")) {
+            if (headerListContainsToken(hdr.value, "upgrade")) has_conn_upgrade = true;
+        } else if (std.ascii.eqlIgnoreCase(hdr.name, "sec-websocket-accept")) {
+            const val = std.mem.trim(u8, hdr.value, " \t");
+            if (has_valid_accept or !std.mem.eql(u8, val, &expected_accept)) return false;
+            has_valid_accept = true;
+        }
+    }
+    return has_upgrade_ws and has_conn_upgrade and has_valid_accept;
+}
+
+/// Formats a validated upstream `101 Switching Protocols` response head for the downstream client.
+pub fn formatDownstreamUpgradeHead(raw_head: []const u8, out: []u8) ![]const u8 {
+    const parsed = try http_wire.parseHttp1ResponseHead(raw_head[0..@min(raw_head.len, http_wire.header_bytes_max)]);
+    if (parsed.status != 101) return error.InvalidResponse;
+    const head_bytes = raw_head[0..parsed.body_offset];
+    var w = std.Io.Writer.fixed(out);
+    try w.writeAll("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n");
+    for (parsed.headers[0..parsed.header_count]) |field| {
+        if (isHopByHopHeader(field.name) or isNamedInAnyConnectionHeader(head_bytes, field.name)) continue;
+        if (std.ascii.eqlIgnoreCase(field.name, "content-length") or std.ascii.eqlIgnoreCase(field.name, "transfer-encoding")) continue;
+        try w.print("{s}: {s}\r\n", .{ field.name, field.value });
+    }
+    try w.writeAll("\r\n");
+    return w.buffered();
+}
 
 fn formatUpstreamHeadImpl(
     raw_head: []const u8,
@@ -305,7 +403,8 @@ fn formatUpstreamHeadImpl(
     persistent: bool,
     framing: UpstreamFraming,
 ) ![]const u8 {
-    const connection = if (persistent) "keep-alive" else "close";
+    const is_ws = framing == .websocket_upgrade;
+    const connection = if (is_ws) "Upgrade" else if (persistent) "keep-alive" else "close";
     const head_end = std.mem.indexOf(u8, raw_head, "\r\n\r\n") orelse return error.InvalidRequest;
     const head = raw_head[0..head_end];
     const parsed_head = http_wire.parseHttp1Head(raw_head[0 .. head_end + 4]) catch return error.InvalidRequest;
@@ -398,6 +497,10 @@ fn formatUpstreamHeadImpl(
                 pos += cl_hdr.len;
             }
         },
+        .websocket_upgrade => {
+            const up_hdr = try std.fmt.bufPrint(out[pos..], "Upgrade: websocket\r\n", .{});
+            pos += up_hdr.len;
+        },
     }
 
     const fwd = if (!route.overwrite_forwarded and existing_xff != null)
@@ -428,6 +531,17 @@ pub fn formatUpstreamRequestHead(
     return formatUpstreamHeadImpl(raw_head, route, client_ip, out, persistent, .{
         .streamed = .{ .content_length = content_length, .chunked = chunked },
     });
+}
+
+pub fn formatUpstreamWebSocketRequest(
+    raw_head: []const u8,
+    route: *const ProxyRoute,
+    client_ip: []const u8,
+    out: []u8,
+) ![]const u8 {
+    if (!route.allow_websocket) return error.UpgradeNotAllowed;
+    if (isWebSocketUpgradeRequest(raw_head) == null) return error.InvalidRequest;
+    return formatUpstreamHeadImpl(raw_head, route, client_ip, out, false, .websocket_upgrade);
 }
 
 pub fn formatUpstreamRequestWithPersistence(
@@ -805,4 +919,75 @@ test "formatUpstreamRequest excludes Connection-nominated X-Forwarded-For even w
     const head_wire = try formatUpstreamRequestHead(raw, &route, "10.0.0.5", &out, true, 4, false);
     try std.testing.expect(std.mem.indexOf(u8, head_wire, "X-Forwarded-For: 10.0.0.5\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, head_wire, "1.2.3.4") == null);
+}
+
+test "WebSocket upgrade detection, upstream forwarding, and 101 validation obey route.allow_websocket" {
+    const json =
+        \\{
+        \\  "routes": [
+        \\    { "host": "ws.example.com", "path_prefix": "/chat", "upstream_host": "127.0.0.1", "upstream_port": 9010, "strip_prefix": true, "allow_websocket": true },
+        \\    { "host": "no-ws.example.com", "path_prefix": "/", "upstream_host": "127.0.0.1", "upstream_port": 9011 }
+        \\  ]
+        \\}
+    ;
+    const cfg = try ProxyConfig.parseJson(json);
+    const ws_route = cfg.matchRoute("ws.example.com", "/chat/room1").?;
+    try std.testing.expect(ws_route.allow_websocket);
+    const no_ws_route = cfg.matchRoute("no-ws.example.com", "/chat/room1").?;
+    try std.testing.expect(!no_ws_route.allow_websocket);
+
+    const ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const raw_ws =
+        "GET /chat/room1?token=abc HTTP/1.1\r\n" ++
+        "Host: ws.example.com\r\n" ++
+        "Upgrade: websocket\r\n" ++
+        "Connection: keep-alive, Upgrade\r\n" ++
+        "Sec-WebSocket-Key: " ++ ws_key ++ "\r\n" ++
+        "Sec-WebSocket-Version: 13\r\n" ++
+        "Sec-WebSocket-Protocol: chat, superchat\r\n" ++
+        "X-Forwarded-For: 1.2.3.4\r\n\r\n";
+
+    try std.testing.expectEqualStrings(ws_key, isWebSocketUpgradeRequest(raw_ws).?);
+
+    // Non-GET or wrong version is not a valid WebSocket upgrade.
+    const bad_ver =
+        "GET /chat/room1 HTTP/1.1\r\nHost: ws.example.com\r\nUpgrade: websocket\r\n" ++
+        "Connection: Upgrade\r\nSec-WebSocket-Key: " ++ ws_key ++ "\r\nSec-WebSocket-Version: 12\r\n\r\n";
+    try std.testing.expect(isWebSocketUpgradeRequest(bad_ver) == null);
+
+    // Route with allow_websocket=false refuses WebSocket forwarding and strips Upgrade in normal forwarding.
+    var out: [1024]u8 = undefined;
+    try std.testing.expectError(error.UpgradeNotAllowed, formatUpstreamWebSocketRequest(raw_ws, no_ws_route, "198.51.100.4", &out));
+    const normal_wire = try formatUpstreamRequest(raw_ws, no_ws_route, "198.51.100.4", &out);
+    try std.testing.expect(std.mem.indexOf(u8, normal_wire, "Upgrade:") == null);
+
+    // Route with allow_websocket=true preserves Upgrade, Connection: Upgrade, Sec-WebSocket-*, and overwrites XFF.
+    const ws_wire = try formatUpstreamWebSocketRequest(raw_ws, ws_route, "198.51.100.4", &out);
+    try std.testing.expect(std.mem.startsWith(u8, ws_wire, "GET /room1?token=abc HTTP/1.1\r\nHost: ws.example.com\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, ws_wire, "Upgrade: websocket\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ws_wire, "Connection: Upgrade\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ws_wire, "Sec-WebSocket-Key: " ++ ws_key ++ "\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ws_wire, "Sec-WebSocket-Version: 13\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ws_wire, "Sec-WebSocket-Protocol: chat, superchat\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ws_wire, "X-Forwarded-For: 198.51.100.4\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ws_wire, "1.2.3.4") == null);
+
+    // Validate 101 response against RFC 6455 Sec-WebSocket-Accept.
+    var accept: [28]u8 = undefined;
+    realtime.computeAcceptKey(ws_key, &accept);
+    var resp_buf: [512]u8 = undefined;
+    const valid_101 = try std.fmt.bufPrint(
+        &resp_buf,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade, X-Hop\r\nX-Hop: drop\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: chat\r\n\r\n",
+        .{accept},
+    );
+    try std.testing.expect(validateWebSocketUpgradeResponse(valid_101, ws_key));
+    try std.testing.expect(!validateWebSocketUpgradeResponse(valid_101, "wrong-key-value-12345678"));
+
+    var down_buf: [512]u8 = undefined;
+    const down_head = try formatDownstreamUpgradeHead(valid_101, &down_buf);
+    try std.testing.expect(std.mem.startsWith(u8, down_head, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, down_head, "Sec-WebSocket-Accept: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, down_head, "Sec-WebSocket-Protocol: chat\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, down_head, "X-Hop:") == null);
 }
