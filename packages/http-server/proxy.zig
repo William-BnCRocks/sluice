@@ -40,6 +40,8 @@ pub const ProxyRoute = struct {
     overwrite_forwarded: bool = true,
     /// Permits HTTP/1.1 WebSocket (`Upgrade: websocket`) pass-through and raw tunneling on this route.
     allow_websocket: bool = false,
+    /// Forwards HTTP requests to the upstream origin using cleartext HTTP/2 prior knowledge (h2c / gRPC).
+    upstream_h2c: bool = false,
 };
 
 pub const ProxyConfig = struct {
@@ -176,6 +178,7 @@ pub const ProxyConfig = struct {
         preserve_host: bool = true,
         overwrite_forwarded: bool = true,
         allow_websocket: bool = false,
+        upstream_h2c: bool = false,
     };
 
     const JsonDoc = struct {
@@ -220,6 +223,7 @@ pub const ProxyConfig = struct {
                 r.overwrite_forwarded,
             );
             cfg.routes[cfg.route_count - 1].allow_websocket = r.allow_websocket;
+            cfg.routes[cfg.route_count - 1].upstream_h2c = r.upstream_h2c;
         }
         return cfg;
     }
