@@ -14,6 +14,7 @@ pub const proxy = @import("proxy.zig");
 pub const route_preview = @import("route_preview.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const conn_pipeline = @import("conn_pipeline.zig");
+pub const l4_frontdoor = @import("l4_frontdoor.zig");
 pub const serve = @import("serve.zig");
 pub const static_dev_server = @import("static_dev_server.zig");
 pub const ServeConfig = serve.ServeConfig;
@@ -677,6 +678,7 @@ test {
     _ = snapshot;
     _ = route_preview;
     _ = conn_pipeline;
+    _ = l4_frontdoor;
     _ = tls_filter;
 }
 
