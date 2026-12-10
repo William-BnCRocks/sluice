@@ -2811,7 +2811,9 @@ test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirect
 
     // 1. HTTP/2 stream_id > 0 cannot perform HTTP/1.1 WebSocket upgrade.
     {
-        var sched = Scheduler{};
+        const sched = try std.testing.allocator.create(Scheduler);
+        defer std.testing.allocator.destroy(sched);
+        sched.* = .{};
         const h2_ev = Event{ .conn_id = 1, .slot_idx = 0, .stream_id = 1, .raw_len = @intCast(req.len), .now_ns = 1_000 };
         try std.testing.expectError(error.InvalidRequest, sched.submit(&route, gen, h2_ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 }));
     }
@@ -2822,7 +2824,9 @@ test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirect
         var pair = try Pair.init(&pair_mem);
         var driver = Driver{ .pair = &pair };
         var handoff = TunnelHandoff{};
-        var sched = Scheduler{};
+        const sched = try std.testing.allocator.create(Scheduler);
+        defer std.testing.allocator.destroy(sched);
+        sched.* = .{};
         const ev = Event{ .conn_id = 2, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
         try sched.submit(&route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
 
@@ -2860,7 +2864,9 @@ test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirect
         var pair = try Pair.init(&pair_mem);
         var driver = Driver{ .pair = &pair };
         var handoff = TunnelHandoff{};
-        var sched = Scheduler{};
+        const sched = try std.testing.allocator.create(Scheduler);
+        defer std.testing.allocator.destroy(sched);
+        sched.* = .{};
         const ev = Event{ .conn_id = 3, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
         try sched.submit(&route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
         _ = try pair.endpoint(.b).write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: invalid-accept-0000000000000\r\n\r\n");
@@ -2875,7 +2881,9 @@ test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirect
         var pair = try Pair.init(&pair_mem);
         var driver = Driver{ .pair = &pair };
         var handoff = TunnelHandoff{};
-        var sched = Scheduler{};
+        const sched = try std.testing.allocator.create(Scheduler);
+        defer std.testing.allocator.destroy(sched);
+        sched.* = .{};
         const ev = Event{ .conn_id = 4, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
         try sched.submit(&route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
         _ = try pair.endpoint(.b).write("HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\ndenied");
@@ -2892,7 +2900,9 @@ test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirect
         var pair = try Pair.init(&pair_mem);
         var driver = Driver{ .pair = &pair };
         var handoff = TunnelHandoff{};
-        var sched = Scheduler{};
+        const sched = try std.testing.allocator.create(Scheduler);
+        defer std.testing.allocator.destroy(sched);
+        sched.* = .{};
         const ev = Event{ .conn_id = 5, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
         try sched.submit(&no_ws_route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
         _ = try pair.endpoint(.b).write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
@@ -2984,7 +2994,9 @@ test "Scheduler WebSocket tunnel drains staged bytes on half-close, reserves HTT
 
         var driver = BackpressureDriver{};
         var handoff = BackpressureHandoff{};
-        var sched = Scheduler{};
+        const sched = try std.testing.allocator.create(Scheduler);
+        defer std.testing.allocator.destroy(sched);
+        sched.* = .{};
         const ev = Event{ .conn_id = 10, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
         try sched.submit(&route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
 
@@ -3081,7 +3093,9 @@ test "Scheduler WebSocket tunnel drains staged bytes on half-close, reserves HTT
 
         var driver = UpstreamBackpressureDriver{};
         var handoff = ClientStagedHandoff{};
-        var sched = Scheduler{};
+        const sched = try std.testing.allocator.create(Scheduler);
+        defer std.testing.allocator.destroy(sched);
+        sched.* = .{};
         const ev = Event{ .conn_id = 11, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
         try sched.submit(&route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
 
@@ -3107,7 +3121,9 @@ test "Scheduler WebSocket tunnel drains staged bytes on half-close, reserves HTT
 
     // 3. Tunnel admission reserves at least 1 connection slot per origin lane for ordinary HTTP requests.
     {
-        var sched = Scheduler{};
+        const sched = try std.testing.allocator.create(Scheduler);
+        defer std.testing.allocator.destroy(sched);
+        sched.* = .{};
         for (0..conns_per_lane - 1) |i| {
             const ev = Event{ .conn_id = @intCast(20 + i), .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
             try sched.submit(&route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
