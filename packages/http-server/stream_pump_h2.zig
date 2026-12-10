@@ -110,6 +110,8 @@ pub fn Ops(comptime Self: type) type {
 
             st.resp_len = 0;
             st.resp_off = 0;
+            st.trailer_len = 0;
+            st.trailers_submitted = false;
             st.body_stream.clear();
             if (suppress_body) {
                 releaseResponseBodyIfStream(resp);
@@ -297,6 +299,10 @@ pub fn Ops(comptime Self: type) type {
         }
 
         pub fn finishPushResponseH2(self: *Self, conn_id: ConnId, stream_id: i32) !void {
+            return finishPushResponseWithTrailersH2(self, conn_id, stream_id, "");
+        }
+
+        pub fn finishPushResponseWithTrailersH2(self: *Self, conn_id: ConnId, stream_id: i32, raw_trailers: []const u8) !void {
             if (comptime !use_h2) return error.H2Disabled;
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
@@ -305,7 +311,15 @@ pub fn Ops(comptime Self: type) type {
             const st = slot.findH2Stream(stream_id) orelse return error.UnknownStream;
             if (st.body_stream == .none and st.response_submitted) return;
             if (st.body_stream != .push) return error.InvalidStreamState;
+            if (raw_trailers.len > st.trailer_buf.len) return error.TrailersTooLarge;
 
+            if (raw_trailers.len > 0) {
+                @memcpy(st.trailer_buf[0..raw_trailers.len], raw_trailers);
+                st.trailer_len = @intCast(raw_trailers.len);
+            } else {
+                st.trailer_len = 0;
+            }
+            st.trailers_submitted = false;
             st.body_stream.push.eof = true;
             _ = c.nghttp2_session_resume_data(h2_sess, stream_id);
             flushH2Tx(self, slot);
@@ -321,6 +335,8 @@ pub fn Ops(comptime Self: type) type {
             st.body_stream.clear();
             st.resp_len = 0;
             st.resp_off = 0;
+            st.trailer_len = 0;
+            st.trailers_submitted = false;
             _ = c.nghttp2_submit_rst_stream(h2_sess, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_INTERNAL_ERROR);
             flushH2Tx(self, slot);
         }
