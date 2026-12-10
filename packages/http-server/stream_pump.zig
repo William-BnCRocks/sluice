@@ -1121,6 +1121,26 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return rt_ops.upgradeWebSocket(self, conn_id, ws_key);
         }
 
+        pub fn beginRawTunnel(self: *Self, conn_id: ConnId, response_head: []const u8) !void {
+            return io_ops.beginRawTunnel(self, conn_id, response_head);
+        }
+
+        pub fn readTunnelBytes(self: *Self, conn_id: ConnId, dst: []u8) RequestBodyRead {
+            return io_ops.readTunnelBytes(self, conn_id, dst);
+        }
+
+        pub fn canWriteTunnel(self: *const Self, conn_id: ConnId) bool {
+            return io_ops.canWriteTunnel(self, conn_id);
+        }
+
+        pub fn writeTunnelBytes(self: *Self, conn_id: ConnId, data: []const u8) !usize {
+            return io_ops.writeTunnelBytes(self, conn_id, data);
+        }
+
+        pub fn closeTunnel(self: *Self, conn_id: ConnId) void {
+            return io_ops.closeTunnel(self, conn_id);
+        }
+
         pub fn sendWsFrame(self: *Self, conn_id: ConnId, opcode: realtime.WsOpcode, payload: []const u8) !void {
             return rt_ops.sendWsFrame(self, conn_id, opcode, payload);
         }
