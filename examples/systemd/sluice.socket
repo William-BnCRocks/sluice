@@ -3,7 +3,9 @@ Description=Sluice HTTPS Socket (unprivileged LISTEN_FDS activation)
 
 [Socket]
 ListenStream=0.0.0.0:443
-# Multi-fd LISTEN_FDS and IPv6 listener adoption are planned; keep a single ListenStream until then.
+FileDescriptorName=https
+# Add companion .socket units with FileDescriptorName=http, admin, or quic
+# and list them in sluice.service Sockets= for multi-fd LISTEN_FDNAMES adoption.
 NoDelay=true
 ReusePort=true
 Backlog=1024
