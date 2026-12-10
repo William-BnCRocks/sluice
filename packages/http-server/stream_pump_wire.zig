@@ -810,11 +810,14 @@ fn finishPushEofWithOptionalTrailers(
             const raw_name = std.mem.trim(u8, line[0..colon], " \t");
             const raw_val = std.mem.trim(u8, line[colon + 1 ..], " \t");
             if (raw_name.len == 0 or raw_name[0] == ':') continue;
-            if (raw_name.len > h2_trailer_name_max or nv_count >= nvs.len) {
+            if (raw_name.len > h2_trailer_name_max) {
                 return false;
             }
             if (!http_server.isCleanHeaderToken(raw_name) or !http_server.isCleanHeaderValue(raw_val)) continue;
             if (isForbiddenTrailer(raw_name)) continue;
+            if (nv_count >= nvs.len) {
+                return false;
+            }
             for (raw_name, 0..) |ch, ci| {
                 lower_names[nv_count][ci] = std.ascii.toLower(ch);
             }

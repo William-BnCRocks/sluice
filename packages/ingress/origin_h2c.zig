@@ -12,6 +12,8 @@ pub const rx_data_cap: usize = 16384;
 pub const tx_buf_cap: usize = 32768;
 pub const req_buf_cap: usize = 20480;
 pub const trailers_buf_cap: usize = 2048;
+pub const trailers_max_count: usize = 64;
+pub const trailer_name_max: usize = 64;
 const min_tx_headroom: usize = 16400;
 
 pub const H2cResponseHead = struct {
@@ -96,6 +98,7 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
     resp_hdr_lines_len: usize = 0,
     trailers_buf: [trailers_buf_cap]u8 = @splat(0),
     trailers_len: u16 = 0,
+    trailers_count: u16 = 0,
     tx_buf: [tx_buf_cap]u8 = undefined,
     tx_off: usize = 0,
     tx_len: usize = 0,
@@ -139,6 +142,7 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
         self.resp_head_len = 0;
         self.resp_hdr_lines_len = 0;
         self.trailers_len = 0;
+        self.trailers_count = 0;
         self.tx_off = 0;
         self.tx_len = 0;
         self.rx_data_off = 0;
@@ -172,6 +176,7 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
         self.resp_head_len = 0;
         self.resp_hdr_lines_len = 0;
         self.trailers_len = 0;
+        self.trailers_count = 0;
         self.rx_data_off = 0;
         self.rx_data_len = 0;
         self.req_off = 0;
@@ -532,6 +537,10 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
 
         if (self.receiving_trailers) {
             if (k.len == 0 or k[0] == ':') return 0;
+            if (k.len > trailer_name_max or self.trailers_count >= trailers_max_count) {
+                self.resp_head_err = true;
+                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+            }
             if (!http.isCleanHeaderToken(k) or !http.isCleanHeaderValue(v)) {
                 self.resp_head_err = true;
                 return c.NGHTTP2_ERR_CALLBACK_FAILURE;
@@ -553,6 +562,7 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
             self.trailers_buf[pos + 1] = '\n';
             pos += 2;
             self.trailers_len = @intCast(pos);
+            self.trailers_count += 1;
             return 0;
         }
 

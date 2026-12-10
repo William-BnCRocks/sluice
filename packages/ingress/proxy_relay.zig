@@ -479,7 +479,10 @@ pub const QueuedProxyHandoff = struct {
         defer observation.finish(self.io);
         const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
         self.pump.touchConn(job.ev.conn_id, touch_ns);
-        self.pump.finishPushResponseWithTrailers(job.ev.conn_id, job.ev.stream_id, raw_trailers) catch {};
+        self.pump.finishPushResponseWithTrailers(job.ev.conn_id, job.ev.stream_id, raw_trailers) catch {
+            self.pump.abortPushResponse(job.ev.conn_id, job.ev.stream_id);
+            return;
+        };
         _ = state.global_proxy_forwarded.fetchAdd(1, .monotonic);
     }
 
