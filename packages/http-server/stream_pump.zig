@@ -1077,6 +1077,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return io_ops.finishPushResponseHttp1(self, conn_id);
         }
 
+        pub fn finishPushResponseWithTrailers(self: *Self, conn_id: ConnId, stream_id: i32, raw_trailers: []const u8) !void {
+            if (stream_id > 0) return h2_ops.finishPushResponseWithTrailersH2(self, conn_id, stream_id, raw_trailers);
+            return io_ops.finishPushResponseHttp1(self, conn_id);
+        }
+
         pub fn abortPushResponse(self: *Self, conn_id: ConnId, stream_id: i32) void {
             if (stream_id > 0) {
                 h2_ops.abortPushResponseH2(self, conn_id, stream_id);
