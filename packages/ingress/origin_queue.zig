@@ -769,7 +769,12 @@ const UpstreamConn = struct {
             }
 
             if (self.h2c.resp_head_err) return error.InvalidResponse;
-            if (self.h2c.stream_closed and self.h2c.stream_rst_code != 0) return error.ReadFailed;
+            if (self.h2c.takeContinuePending()) {
+                const HandoffT = if (@typeInfo(@TypeOf(handoff)) == .pointer) std.meta.Child(@TypeOf(handoff)) else @TypeOf(handoff);
+                if (@hasDecl(HandoffT, "sendContinue")) handoff.sendContinue(job);
+                progressed = true;
+            }
+            if (self.h2c.stream_closed and (self.h2c.stream_rst_code != 0 or !self.h2c.resp_end_stream)) return error.ReadFailed;
 
             if (self.h2c.resp_headers_done and !self.stream_started) {
                 const h = self.h2c.responseHead(job.method);
@@ -808,10 +813,26 @@ const UpstreamConn = struct {
                 }
             }
 
-            if (self.stream_started and (self.h2c.resp_end_stream or self.h2c.stream_closed) and self.h2c.rxPending().len == 0) {
+            if (self.stream_started and self.h2c.resp_end_stream and self.h2c.rxPending().len == 0) {
+                if (job.req_body_streaming and !self.h2c.req_eof) {
+                    const HandoffT = if (@typeInfo(@TypeOf(handoff)) == .pointer) std.meta.Child(@TypeOf(handoff)) else @TypeOf(handoff);
+                    if (@hasDecl(HandoffT, "abortRequestBody")) handoff.abortRequestBody(job);
+                    self.req_aborted_early = true;
+                    self.h2c.cancelStream();
+                    while (self.h2c.txPending().len > 0) {
+                        switch (driver.send(lane, self, self.h2c.txPending())) {
+                            .bytes => |n| {
+                                if (n == 0) break;
+                                self.h2c.advanceTx(n);
+                                self.h2c.drainTx() catch break;
+                            },
+                            .would_block, .err => break,
+                        }
+                    }
+                }
                 return true;
             }
-            if (self.eof_seen) return error.ReadFailed;
+            if (self.eof_seen and !self.h2c.resp_end_stream) return error.ReadFailed;
             if (!progressed) break;
         }
         return false;
@@ -1235,7 +1256,7 @@ pub const Scheduler = struct {
                         } else {
                             handoff.finishStream(job);
                         }
-                        if (!conn.h2c.canReuse() or conn.req_aborted_early) conn.close();
+                        if (conn.eof_seen or conn.req_aborted_early or !conn.h2c.canReuse()) conn.close();
                     } else {
                         handoff.finishStream(job);
                         if (!conn.frame.reusable or conn.req_aborted_early) conn.close();
@@ -3319,4 +3340,246 @@ test "origin_queue upstream_h2c relays 24 KiB body under backpressure with trail
     }
     try std.testing.expectEqual(@as(u32, 2), handoff.finished);
     try std.testing.expectEqual(@as(u32, 1), handoff.aborted);
+}
+
+test "origin_queue upstream_h2c handles early response during streaming body, EOF after END_STREAM, and RST_STREAM(NO_ERROR)" {
+    if (comptime !build_options.enable_h2) return;
+    const c = wire.c_cores.c;
+    const Pair = @import("core_io").SimStreamPair;
+
+    const Mode = enum { early_413, eof_after_end_stream, rst_no_error };
+    const H2Origin = struct {
+        mode: Mode = .early_413,
+        saw_cancel: bool = false,
+
+        fn onStreamClose(_: ?*c.nghttp2_session, _: i32, error_code: u32, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            if (error_code == c.NGHTTP2_CANCEL) st.saw_cancel = true;
+            return 0;
+        }
+
+        fn dataRead(
+            session: ?*c.nghttp2_session,
+            stream_id: i32,
+            buf: [*c]u8,
+            length: usize,
+            data_flags: [*c]u32,
+            source: [*c]c.nghttp2_data_source,
+            _: ?*anyopaque,
+        ) callconv(.c) isize {
+            const st: *@This() = @ptrCast(@alignCast(source.*.ptr.?));
+            if (st.mode == .rst_no_error) {
+                _ = c.nghttp2_submit_rst_stream(session, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_NO_ERROR);
+                return c.NGHTTP2_ERR_DEFERRED;
+            }
+            const msg = "buffered-after-fin";
+            const n = @min(msg.len, length);
+            @memcpy(buf[0..n], msg[0..n]);
+            data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
+            return @intCast(n);
+        }
+
+        fn onFrameRecv(session: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, ud: ?*anyopaque) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            if (frame.*.hd.type != c.NGHTTP2_HEADERS) return 0;
+            if (st.mode == .early_413) {
+                var hdrs = [_]c.nghttp2_nv{
+                    .{ .name = @constCast(":status"), .value = @constCast("413"), .namelen = 7, .valuelen = 3, .flags = c.NGHTTP2_NV_FLAG_NONE },
+                };
+                _ = c.nghttp2_submit_response2(session, frame.*.hd.stream_id, &hdrs, hdrs.len, null);
+                return 0;
+            }
+            if ((frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0) return 0;
+            var hdrs = [_]c.nghttp2_nv{
+                .{ .name = @constCast(":status"), .value = @constCast("200"), .namelen = 7, .valuelen = 3, .flags = c.NGHTTP2_NV_FLAG_NONE },
+            };
+            var prd = c.nghttp2_data_provider2{ .source = .{ .ptr = st }, .read_callback = dataRead };
+            _ = c.nghttp2_submit_response2(session, frame.*.hd.stream_id, &hdrs, hdrs.len, &prd);
+            return 0;
+        }
+    };
+
+    const Driver = struct {
+        pair: *Pair,
+        srv: *c.nghttp2_session,
+        starts: u32 = 0,
+        emit_eof_when_empty: bool = false,
+        fn pumpOrigin(self: *@This()) void {
+            var tmp: [4096]u8 = undefined;
+            while (true) {
+                const rn = self.pair.endpoint(.b).read(&tmp) catch 0;
+                if (rn == 0) break;
+                _ = c.nghttp2_session_mem_recv2(self.srv, &tmp, rn);
+            }
+            var out_ptr: [*c]const u8 = null;
+            while (true) {
+                const sn = c.nghttp2_session_mem_send2(self.srv, &out_ptr);
+                if (sn <= 0) break;
+                _ = self.pair.endpoint(.b).write(out_ptr[0..@intCast(sn)]) catch break;
+            }
+        }
+        fn start(self: *@This(), lane: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
+            const job = &lane.pending[index].?;
+            const reuse = conn.is_h2c and conn.h2c.canReuse();
+            conn.resetTransfer(index, now);
+            conn.is_h2c = job.upstream_h2c;
+            conn.reused = reuse;
+            conn.phase = .h2c;
+            if (!reuse) self.starts += 1;
+        }
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+            return true;
+        }
+        fn send(self: *@This(), _: *Lane, _: *UpstreamConn, data: []const u8) SendOutcome {
+            const n = self.pair.endpoint(.a).write(data) catch return .would_block;
+            self.pumpOrigin();
+            return .{ .bytes = n };
+        }
+        fn recv(self: *@This(), _: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
+            self.pumpOrigin();
+            const n = self.pair.endpoint(.a).read(dst) catch return if (self.emit_eof_when_empty) .eof else .would_block;
+            if (n == 0) return .eof;
+            return .{ .bytes = n };
+        }
+    };
+
+    const Handoff = struct {
+        body: [256]u8 = @splat(0),
+        body_len: usize = 0,
+        status: u16 = 0,
+        finished: u32 = 0,
+        aborted: u32 = 0,
+        req_body_aborted: u32 = 0,
+        allow_push: bool = true,
+        stream_req_body: bool = false,
+
+        fn live(_: *@This(), _: Event) bool {
+            return true;
+        }
+        fn readRequestBody(self: *@This(), _: *const Job, _: []u8) http.stream_pump.RequestBodyRead {
+            return if (self.stream_req_body) .would_block else .eof;
+        }
+        pub fn abortRequestBody(self: *@This(), _: *const Job) void {
+            self.req_body_aborted += 1;
+        }
+        fn beginStream(self: *@This(), _: *const Job, head: ResponseHead) !void {
+            self.status = head.status;
+        }
+        fn canPush(self: *@This(), _: *const Job) bool {
+            return self.allow_push;
+        }
+        fn pushBody(self: *@This(), _: *const Job, data: []const u8) !usize {
+            const n = @min(data.len, self.body.len - self.body_len);
+            @memcpy(self.body[self.body_len .. self.body_len + n], data[0..n]);
+            self.body_len += n;
+            return n;
+        }
+        fn finishStream(self: *@This(), _: *const Job) void {
+            self.finished += 1;
+        }
+        fn abortStream(self: *@This(), _: *const Job) void {
+            self.aborted += 1;
+        }
+        fn complete(self: *@This(), _: *const Job, _: Result) void {
+            self.aborted += 1;
+        }
+    };
+
+    var route = http.proxy.ProxyRoute{ .upstream_port = 9021, .upstream_h2c = true };
+    try route.upstream_host.set("127.0.0.1");
+    try route.path_prefix.set("/");
+    const gen: [34]u8 = @splat('h');
+    const req = "POST /upload HTTP/1.1\r\nHost: grpc.test\r\nContent-Length: 100\r\n\r\n";
+
+    // Case 1: Early 413 response while streaming request body is still open -> aborts req body, cancels stream, does not reuse.
+    {
+        var origin = H2Origin{ .mode = .early_413 };
+        var cbs: ?*c.nghttp2_session_callbacks = null;
+        try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cbs));
+        defer c.nghttp2_session_callbacks_del(cbs);
+        c.nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, H2Origin.onFrameRecv);
+        c.nghttp2_session_callbacks_set_on_stream_close_callback(cbs, H2Origin.onStreamClose);
+        var srv: ?*c.nghttp2_session = null;
+        try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_server_new(&srv, cbs, &origin));
+        defer c.nghttp2_session_del(srv);
+        try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(srv, c.NGHTTP2_FLAG_NONE, null, 0));
+
+        var pair_storage: [16384]u8 = undefined;
+        var pair = try Pair.init(&pair_storage);
+        const sched = try std.testing.allocator.create(Scheduler);
+        defer std.testing.allocator.destroy(sched);
+        sched.* = .{};
+        var driver = Driver{ .pair = &pair, .srv = srv.? };
+        var handoff = Handoff{ .stream_req_body = true };
+        defer sched.deinit(&handoff);
+
+        try sched.submit(&route, gen, .{ .conn_id = 1, .slot_idx = 0, .stream_id = 1, .raw_len = @intCast(req.len), .now_ns = 10, .peer_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 1000 }, .body_streaming = true }, .POST, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
+        var t: i64 = 10;
+        while (sched.busy() and t < 200) : (t += 1) sched.tickWith(t, gen, &driver, &handoff);
+        try std.testing.expectEqual(@as(u16, 413), handoff.status);
+        try std.testing.expectEqual(@as(u32, 1), handoff.finished);
+        try std.testing.expectEqual(@as(u32, 1), handoff.req_body_aborted);
+        try std.testing.expect(!sched.lanes[0].conns[0].is_h2c);
+    }
+
+    // Case 2: Upstream TCP FIN after END_STREAM while downstream push is initially paused -> drains cleanly.
+    {
+        var origin = H2Origin{ .mode = .eof_after_end_stream };
+        var cbs: ?*c.nghttp2_session_callbacks = null;
+        try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cbs));
+        defer c.nghttp2_session_callbacks_del(cbs);
+        c.nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, H2Origin.onFrameRecv);
+        var srv: ?*c.nghttp2_session = null;
+        try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_server_new(&srv, cbs, &origin));
+        defer c.nghttp2_session_del(srv);
+        try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(srv, c.NGHTTP2_FLAG_NONE, null, 0));
+
+        var pair_storage: [16384]u8 = undefined;
+        var pair = try Pair.init(&pair_storage);
+        const sched = try std.testing.allocator.create(Scheduler);
+        defer std.testing.allocator.destroy(sched);
+        sched.* = .{};
+        var driver = Driver{ .pair = &pair, .srv = srv.?, .emit_eof_when_empty = true };
+        var handoff = Handoff{ .allow_push = false };
+        defer sched.deinit(&handoff);
+
+        const get_req = "GET /fin HTTP/1.1\r\nHost: grpc.test\r\n\r\n";
+        try sched.submit(&route, gen, .{ .conn_id = 2, .slot_idx = 0, .stream_id = 1, .raw_len = @intCast(get_req.len), .now_ns = 10, .peer_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 1001 } }, .GET, get_req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
+        var t: i64 = 10;
+        while (t < 30) : (t += 1) sched.tickWith(t, gen, &driver, &handoff);
+        handoff.allow_push = true;
+        while (sched.busy() and t < 200) : (t += 1) sched.tickWith(t, gen, &driver, &handoff);
+        try std.testing.expectEqual(@as(u32, 1), handoff.finished);
+        try std.testing.expectEqual(@as(u32, 0), handoff.aborted);
+        try std.testing.expectEqualStrings("buffered-after-fin", handoff.body[0..handoff.body_len]);
+    }
+
+    // Case 3: Upstream RST_STREAM(NO_ERROR) before END_STREAM -> aborts instead of completing.
+    {
+        var origin = H2Origin{ .mode = .rst_no_error };
+        var cbs: ?*c.nghttp2_session_callbacks = null;
+        try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cbs));
+        defer c.nghttp2_session_callbacks_del(cbs);
+        c.nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, H2Origin.onFrameRecv);
+        var srv: ?*c.nghttp2_session = null;
+        try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_server_new(&srv, cbs, &origin));
+        defer c.nghttp2_session_del(srv);
+        try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(srv, c.NGHTTP2_FLAG_NONE, null, 0));
+
+        var pair_storage: [16384]u8 = undefined;
+        var pair = try Pair.init(&pair_storage);
+        const sched = try std.testing.allocator.create(Scheduler);
+        defer std.testing.allocator.destroy(sched);
+        sched.* = .{};
+        var driver = Driver{ .pair = &pair, .srv = srv.? };
+        var handoff = Handoff{};
+        defer sched.deinit(&handoff);
+
+        const get_req = "GET /rst0 HTTP/1.1\r\nHost: grpc.test\r\n\r\n";
+        try sched.submit(&route, gen, .{ .conn_id = 3, .slot_idx = 0, .stream_id = 1, .raw_len = @intCast(get_req.len), .now_ns = 10, .peer_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 1002 } }, .GET, get_req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
+        var t: i64 = 10;
+        while (sched.busy() and t < 200) : (t += 1) sched.tickWith(t, gen, &driver, &handoff);
+        try std.testing.expectEqual(@as(u32, 0), handoff.finished);
+        try std.testing.expectEqual(@as(u32, 1), handoff.aborted);
+    }
 }
