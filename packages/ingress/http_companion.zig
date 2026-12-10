@@ -214,6 +214,39 @@ pub const HttpCompanionListener = struct {
         };
     }
 
+    /// Adopts an already-bound TCP listening descriptor (from systemd
+    /// `LISTEN_FDS` / `LISTEN_FDNAMES`) backed by the process-wide static
+    /// storage pool.
+    pub fn adoptInheritedFd(fd: i32, port: u16, https_port: u16) !HttpCompanionListener {
+        if (default_storage_in_use.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
+            return error.DefaultStorageInUse;
+        }
+        errdefer default_storage_in_use.store(false, .release);
+        var listener = try adoptInheritedFdWithStorage(fd, port, https_port, &default_storage);
+        listener.owns_default_storage = true;
+        return listener;
+    }
+
+    pub fn adoptInheritedFdWithStorage(fd: i32, port: u16, https_port: u16, storage: *Storage) !HttpCompanionListener {
+        if (comptime @import("builtin").os.tag == .windows) return error.InvalidHttpListenAddress;
+        const kind = core_io.listen_fds.classifySocketPosix(fd);
+        if (!kind.isTcp()) return error.InvalidHttpListenAddress;
+        const resolved_port = core_io.listen_fds.queryBoundPortPosix(fd, port);
+        var listener = core_io.os_driver.TcpListener.fromInheritedFd(
+            @intCast(fd),
+            .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = resolved_port },
+        );
+        _ = listener.setListenerNonBlocking();
+        storage.closeAll();
+        return .{
+            .tcp = listener,
+            .bound_port = resolved_port,
+            .https_port = https_port,
+            .storage = storage,
+            .owns_default_storage = false,
+        };
+    }
+
     /// Stops accepting new plain-HTTP connections while allowing already
     /// accepted peers to finish writing their responses during drain.
     pub fn stopAccepting(self: *HttpCompanionListener, io: std.Io) void {
