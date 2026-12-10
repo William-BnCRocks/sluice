@@ -1079,7 +1079,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         pub fn finishPushResponseWithTrailers(self: *Self, conn_id: ConnId, stream_id: i32, raw_trailers: []const u8) !void {
             if (stream_id > 0) return h2_ops.finishPushResponseWithTrailersH2(self, conn_id, stream_id, raw_trailers);
-            return io_ops.finishPushResponseHttp1(self, conn_id);
+            return io_ops.finishPushResponseWithTrailersHttp1(self, conn_id, raw_trailers);
         }
 
         pub fn abortPushResponse(self: *Self, conn_id: ConnId, stream_id: i32) void {
