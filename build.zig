@@ -628,6 +628,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "http_wire", .module = http_wire_mod },
                     .{ .name = "http_server", .module = http_server_mod },
                     .{ .name = "telemetry", .module = telemetry_mod },
+                    .{ .name = "build_options", .module = build_options_mod },
                 },
             }),
         },
