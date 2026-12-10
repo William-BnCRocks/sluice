@@ -379,7 +379,7 @@ pub fn dispatchPumpRequestWithOptions(
                         // A successful CORS match is either the configured origin or the configured wildcard.
                         scheduler.submit(proxy_route, gen_tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null, vary_proxy_origin, observation.admission) catch |err| {
                             if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
-                            const status: u16 = if (err == error.QueueFull) 503 else if (err == error.InvalidUpstream) 502 else 400;
+                            const status: u16 = if (err == error.QueueFull) 503 else if (err == error.InvalidUpstream or err == error.H2Disabled) 502 else 400;
                             const msg: []const u8 = if (status == 503) "origin queue full" else if (status == 502) "bad gateway" else "invalid proxy request";
                             proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, status, msg);
                             return;
