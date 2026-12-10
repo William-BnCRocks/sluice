@@ -576,7 +576,21 @@ pub fn Ops(comptime Self: type) type {
             const slot = &self.slots[idx];
             if (!slot.handshake_done) return error.HandshakeIncomplete;
             if (slot.mode != .http1) return error.InvalidConnMode;
-            if (response_head.len == 0 or response_head.len > h1_resp_head_bytes) return error.BufferTooSmall;
+            if (response_head.len == 0 or response_head.len > http_wire.header_bytes_max) return error.BufferTooSmall;
+
+            drainFilterIntoTx(self, slot);
+            const pending_tx: usize = (slot.tx_len - slot.tx_off) + slot.filter.pendingRawBytes();
+            if (pending_tx + response_head.len + 512 > tx_buf_bytes) return error.BufferTooSmall;
+
+            var off: usize = 0;
+            var iters: u32 = 0;
+            while (off < response_head.len and iters < 32) : (iters += 1) {
+                const wrote = try slot.filter.writePlainPartial(response_head[off..]);
+                drainFilterIntoTx(self, slot);
+                if (wrote == 0) return error.BufferTooSmall;
+                off += wrote;
+            }
+            if (off != response_head.len) return error.BufferTooSmall;
 
             var trailing_len: u32 = 0;
             if (slot.expected_req_len) |exp| {
@@ -604,9 +618,6 @@ pub fn Ops(comptime Self: type) type {
             slot.retained_for_drain = false;
             slot.close_after_flush = false;
             slot.mode = .tunnel;
-
-            slot.filter.writePlain(response_head);
-            drainFilterIntoTx(self, slot);
         }
 
         pub fn readTunnelBytes(self: *Self, conn_id: ConnId, dst: []u8) RequestBodyRead {
