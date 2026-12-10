@@ -23,6 +23,7 @@ const Binding = struct {
     strip_prefix: bool = false,
     preserve_host: bool = true,
     allow_websocket: bool = false,
+    upstream_h2c: bool = false,
 };
 
 /// Only accepts bindings the managed HTTP dispatcher can actually serve.
@@ -74,6 +75,7 @@ pub fn compileWithOptions(
                 .strip_prefix = r.strip_prefix,
                 .preserve_host = r.preserve_host,
                 .allow_websocket = r.allow_websocket,
+                .upstream_h2c = r.upstream_h2c,
             };
         } else {
             if (r.spa_fallback) {
@@ -102,6 +104,7 @@ pub fn compileWithOptions(
                 .strip_prefix = r.strip_prefix,
                 .preserve_host = r.preserve_host,
                 .allow_websocket = r.allow_websocket,
+                .upstream_h2c = r.upstream_h2c,
             };
         }
     }
@@ -363,5 +366,28 @@ test "route_preview compiles allow_websocket on upstream routes and rejects it o
     ;
     try std.testing.expectError(error.InvalidRoute, compileWithOptions(gpa, bad_json, &table, &diag, .{ .allow_static_routes = true }));
     try std.testing.expect(diag != null);
+    try std.testing.expectEqualStrings("conflicting_route_target", diag.?.reason);
+}
+
+test "route_preview compiles upstream_h2c on upstream routes and rejects it on static routes" {
+    var table = Table{};
+    var diag: ?Diagnostic = null;
+    try compile(
+        std.testing.allocator,
+        \\{"routes":[{"host":"grpc.example.com","path_prefix":"/api","upstream_host":"127.0.0.1","upstream_port":9020,"upstream_h2c":true}]}
+    ,
+        &table,
+        &diag,
+    );
+    const matched = table.matchHttp("grpc.example.com", "/api/v1") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(matched.upstream_h2c);
+    try std.testing.expectError(error.InvalidRoute, compileWithOptions(
+        std.testing.allocator,
+        \\{"routes":[{"host":"static.example.com","path_prefix":"/","static_dir":"site","upstream_h2c":true}]}
+    ,
+        &table,
+        &diag,
+        .{ .allow_static_routes = true },
+    ));
     try std.testing.expectEqualStrings("conflicting_route_target", diag.?.reason);
 }

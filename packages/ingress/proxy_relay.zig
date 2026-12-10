@@ -440,6 +440,7 @@ pub const QueuedProxyHandoff = struct {
                 const hname = std.mem.trim(u8, line[0..colon], " \t");
                 const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
                 if (std.ascii.eqlIgnoreCase(hname, "Transfer-Encoding")) continue;
+                if (std.ascii.eqlIgnoreCase(hname, "Content-Type")) continue;
                 if (std.ascii.eqlIgnoreCase(hname, "Content-Length") and head.chunked) continue;
                 if (state.isHopByHopHeader(hname) or http_server.proxy.isNamedInAnyConnectionHeader(up_head, hname)) continue;
                 if (!resp.addHeader(hname, hval)) return error.InvalidResponse;
@@ -470,11 +471,15 @@ pub const QueuedProxyHandoff = struct {
     }
 
     pub fn finishStream(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
+        self.finishStreamWithTrailers(job, "");
+    }
+
+    pub fn finishStreamWithTrailers(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, raw_trailers: []const u8) void {
         var observation: state.Observation = .{ .admission = job.admission, .method = job.method, .status = job.response_status };
         defer observation.finish(self.io);
         const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
         self.pump.touchConn(job.ev.conn_id, touch_ns);
-        self.pump.finishPushResponse(job.ev.conn_id, job.ev.stream_id) catch {};
+        self.pump.finishPushResponseWithTrailers(job.ev.conn_id, job.ev.stream_id, raw_trailers) catch {};
         _ = state.global_proxy_forwarded.fetchAdd(1, .monotonic);
     }
 
