@@ -484,6 +484,45 @@ pub const QueuedProxyHandoff = struct {
         self.pump.abortPushResponse(job.ev.conn_id, job.ev.stream_id);
     }
 
+    pub fn beginTunnel(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, raw_head: []const u8) !void {
+        const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
+        self.pump.touchConn(job.ev.conn_id, touch_ns);
+        var head_buf: [http_wire.header_bytes_max]u8 = undefined;
+        const formatted = try http_server.proxy.formatDownstreamUpgradeHead(raw_head, &head_buf);
+        try self.pump.beginRawTunnel(job.ev.conn_id, formatted);
+    }
+
+    pub fn readTunnelBytes(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, dst: []u8) http_server.stream_pump.RequestBodyRead {
+        const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
+        self.pump.touchConn(job.ev.conn_id, touch_ns);
+        return self.pump.readTunnelBytes(job.ev.conn_id, dst);
+    }
+
+    pub fn canWriteTunnel(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) bool {
+        return self.pump.canWriteTunnel(job.ev.conn_id);
+    }
+
+    pub fn writeTunnelBytes(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, data: []const u8) !usize {
+        const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
+        self.pump.touchConn(job.ev.conn_id, touch_ns);
+        return self.pump.writeTunnelBytes(job.ev.conn_id, data);
+    }
+
+    pub fn finishTunnel(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
+        var observation: state.Observation = .{ .admission = job.admission, .method = job.method, .status = job.response_status };
+        defer observation.finish(self.io);
+        const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
+        self.pump.touchConn(job.ev.conn_id, touch_ns);
+        self.pump.closeTunnel(job.ev.conn_id);
+        _ = state.global_proxy_forwarded.fetchAdd(1, .monotonic);
+    }
+
+    pub fn abortTunnel(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
+        var observation: state.Observation = .{ .admission = job.admission, .method = job.method, .status = job.response_status };
+        defer observation.finish(self.io);
+        self.pump.closeTunnel(job.ev.conn_id);
+    }
+
     pub fn complete(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, result: state.origin_queue.Result) void {
         var observation: state.Observation = .{ .admission = job.admission, .method = job.method };
         defer observation.finish(self.io);

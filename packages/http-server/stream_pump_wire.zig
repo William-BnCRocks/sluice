@@ -59,6 +59,7 @@ pub const ConnMode = enum(u8) {
     websocket = 1,
     sse = 2,
     http2 = 3,
+    tunnel = 4,
 };
 
 pub const CloseReason = enum(u8) {
