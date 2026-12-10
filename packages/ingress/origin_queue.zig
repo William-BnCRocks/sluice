@@ -10,6 +10,7 @@ const Admission = @import("request_metrics.zig").Admission;
 pub const request_timeout_ns: i64 = 5 * std.time.ns_per_s;
 pub const connect_timeout_ns: i64 = 1 * std.time.ns_per_s;
 const idle_timeout_ns: i64 = 5 * std.time.ns_per_s;
+pub const tunnel_idle_timeout_ns: i64 = 60 * std.time.ns_per_s;
 pub const lanes_max: usize = 8;
 pub const conns_per_lane: usize = 4;
 pub const queue_depth: usize = 16;
@@ -49,8 +50,15 @@ pub const Job = struct {
     sequence: u64,
     retry_safe: bool,
     deadline: i64,
+    ws_upgrade: bool = false,
+    ws_key: [64]u8 = @splat(0),
+    ws_key_len: u8 = 0,
     forwarded: [20480]u8,
     forwarded_len: usize,
+
+    pub fn wsKey(self: *const Job) []const u8 {
+        return self.ws_key[0..self.ws_key_len];
+    }
 };
 
 const SendOutcome = union(enum) {
@@ -70,7 +78,7 @@ const Frame = struct {
     start: usize = 0,
     pos: usize = 0,
     interim: u8 = 0,
-    mode: enum { head, fixed, chunked, eof } = .head,
+    mode: enum { head, fixed, chunked, eof, tunnel } = .head,
     remaining: u64 = 0,
     content_length: ?u64 = null,
     bodyless: bool = false,
@@ -78,7 +86,7 @@ const Frame = struct {
     reusable: bool = false,
     status: u16 = 0,
 
-    fn parseHead(self: *Frame, bytes: []const u8, method: wire.Method, eof: bool) !bool {
+    fn parseHead(self: *Frame, bytes: []const u8, method: wire.Method, allow_101: bool, eof: bool) !bool {
         while (self.mode == .head) {
             const rem = bytes[self.start..];
             const head = wire.parseHttp1ResponseHead(rem[0..@min(rem.len, wire.header_bytes_max)]) catch |err| {
@@ -86,8 +94,17 @@ const Frame = struct {
                 return error.InvalidResponse;
             };
             self.pos = self.start + head.body_offset;
+            if (head.status == 101) {
+                if (!allow_101) return error.InvalidResponse;
+                self.status = 101;
+                self.reusable = false;
+                self.content_length = null;
+                self.bodyless = false;
+                self.mode = .tunnel;
+                return true;
+            }
             if (head.status < 200) {
-                if (head.status == 101 or self.interim == 8) return error.InvalidResponse;
+                if (self.interim == 8) return error.InvalidResponse;
                 self.interim += 1;
                 self.start = self.pos;
                 continue;
@@ -250,7 +267,7 @@ pub fn http1Response(raw: []u8, method: wire.Method, allow_origin: ?[]const u8, 
 
 const UpstreamConn = struct {
     fd: ?core_io.poller.SocketHandle = null,
-    phase: enum { connecting, writing, writing_body, reading } = .connecting,
+    phase: enum { connecting, writing, writing_body, reading, tunneling } = .connecting,
     phase_since: i64 = 0,
     last_use: i64 = 0,
     active: ?usize = null,
@@ -258,6 +275,7 @@ const UpstreamConn = struct {
     stream_started: bool = false,
     req_eof: bool = false,
     req_aborted_early: bool = false,
+    client_eof: bool = false,
     eof_seen: bool = false,
     written: usize = 0,
     raw_off: usize = 0,
@@ -278,6 +296,7 @@ const UpstreamConn = struct {
         self.stream_started = false;
         self.req_eof = false;
         self.req_aborted_early = false;
+        self.client_eof = false;
         self.eof_seen = false;
         self.written = 0;
         self.raw_off = 0;
@@ -489,9 +508,13 @@ const UpstreamConn = struct {
             if (self.phase == .writing_body) return false;
         }
 
+        if (self.phase == .tunneling) {
+            return self.advanceTunnel(lane, job, now, tunnel_idle_timeout_ns, driver, handoff);
+        }
+
         if (self.frame.mode == .head) {
             var parsed = if (self.raw_len > 0)
-                try self.frame.parseHead(self.response[0..self.raw_len], job.method, self.eof_seen)
+                try self.frame.parseHead(self.response[0..self.raw_len], job.method, job.ws_upgrade, self.eof_seen)
             else
                 false;
             if (!parsed) {
@@ -508,7 +531,7 @@ const UpstreamConn = struct {
                     }
                 }
                 if (self.raw_len == 0 and got_would_block) return false;
-                parsed = try self.frame.parseHead(self.response[0..self.raw_len], job.method, self.eof_seen);
+                parsed = try self.frame.parseHead(self.response[0..self.raw_len], job.method, job.ws_upgrade, self.eof_seen);
             }
             if (!parsed) {
                 if (self.frame.start > 0) {
@@ -519,6 +542,30 @@ const UpstreamConn = struct {
                     self.frame.pos = 0;
                 }
                 return false;
+            }
+
+            if (self.frame.mode == .tunnel) {
+                const raw_head = self.response[self.frame.start..self.frame.pos];
+                if (!http.proxy.validateWebSocketUpgradeResponse(raw_head, job.wsKey())) {
+                    return error.InvalidResponse;
+                }
+                const HandoffT = if (@typeInfo(@TypeOf(handoff)) == .pointer) std.meta.Child(@TypeOf(handoff)) else @TypeOf(handoff);
+                if (!@hasDecl(HandoffT, "beginTunnel")) return error.InvalidResponse;
+                try handoff.beginTunnel(job, raw_head);
+                job.response_status = 101;
+                self.stream_started = true;
+                self.phase = .tunneling;
+                if (self.frame.pos < self.raw_len) {
+                    self.raw_off = self.frame.pos;
+                } else {
+                    self.raw_off = 0;
+                    self.raw_len = 0;
+                }
+                self.dec_off = 0;
+                self.dec_len = 0;
+                self.client_eof = false;
+                job.deadline = now + tunnel_idle_timeout_ns;
+                return self.advanceTunnel(lane, job, now, tunnel_idle_timeout_ns, driver, handoff);
             }
 
             if (self.frame.bodyless and self.raw_len > self.frame.pos) {
@@ -551,7 +598,7 @@ const UpstreamConn = struct {
             }
 
             switch (self.frame.mode) {
-                .head => unreachable,
+                .head, .tunnel => unreachable,
                 .fixed => {
                     const avail = self.raw_len - self.raw_off;
                     if (avail > self.frame.remaining) return error.InvalidResponse;
@@ -623,6 +670,96 @@ const UpstreamConn = struct {
         }
         return false;
     }
+
+    fn advanceTunnel(
+        self: *UpstreamConn,
+        lane: *Lane,
+        job: *Job,
+        now: i64,
+        idle_ns: i64,
+        driver: anytype,
+        handoff: anytype,
+    ) !bool {
+        const HandoffT = if (@typeInfo(@TypeOf(handoff)) == .pointer) std.meta.Child(@TypeOf(handoff)) else @TypeOf(handoff);
+        if (!@hasDecl(HandoffT, "readTunnelBytes") or !@hasDecl(HandoffT, "writeTunnelBytes") or !@hasDecl(HandoffT, "canWriteTunnel")) {
+            return error.InvalidResponse;
+        }
+
+        for (0..8) |_| {
+            var progressed = false;
+
+            if (self.raw_off < self.raw_len) {
+                const pushed = try handoff.writeTunnelBytes(job, self.response[self.raw_off..self.raw_len]);
+                if (pushed > 0) {
+                    self.raw_off += pushed;
+                    job.deadline = now + idle_ns;
+                    progressed = true;
+                }
+                if (self.raw_off == self.raw_len) {
+                    self.raw_off = 0;
+                    self.raw_len = 0;
+                }
+            }
+            if (self.raw_off == self.raw_len and !self.eof_seen and !self.client_eof and handoff.canWriteTunnel(job)) {
+                self.raw_off = 0;
+                self.raw_len = 0;
+                switch (driver.recv(lane, self, &self.response)) {
+                    .bytes => |n| {
+                        if (n > 0) {
+                            self.raw_len = n;
+                            job.deadline = now + idle_ns;
+                            progressed = true;
+                        }
+                    },
+                    .eof => {
+                        self.eof_seen = true;
+                        progressed = true;
+                    },
+                    .would_block => {},
+                    .err => return error.ReadFailed,
+                }
+            }
+
+            if (self.dec_off < self.dec_len) {
+                switch (driver.send(lane, self, self.decoded[self.dec_off..self.dec_len])) {
+                    .bytes => |n| {
+                        if (n > 0) {
+                            self.dec_off += n;
+                            job.deadline = now + idle_ns;
+                            progressed = true;
+                            if (self.dec_off == self.dec_len) {
+                                self.dec_off = 0;
+                                self.dec_len = 0;
+                            }
+                        }
+                    },
+                    .would_block => {},
+                    .err => return error.WriteFailed,
+                }
+            }
+            if (self.dec_off == self.dec_len and !self.client_eof and !self.eof_seen) {
+                switch (handoff.readTunnelBytes(job, &self.decoded)) {
+                    .bytes => |n| {
+                        if (n > 0) {
+                            self.dec_len = n;
+                            job.deadline = now + idle_ns;
+                            progressed = true;
+                        }
+                    },
+                    .eof => {
+                        self.client_eof = true;
+                        progressed = true;
+                    },
+                    .would_block => {},
+                    .err => return error.ReadFailed,
+                }
+            }
+
+            if ((self.eof_seen or self.client_eof) and self.raw_off == self.raw_len and self.dec_off == self.dec_len) return true;
+            if (!progressed) break;
+        }
+        return false;
+    }
 };
 
 const Lane = struct {
@@ -682,15 +819,24 @@ const Lane = struct {
 
     fn abandon(self: *Lane, index: usize, handoff: anytype, result: Result) void {
         var was_streaming = false;
+        var was_tunnel = false;
         for (&self.conns) |*conn| {
             if (conn.active == index) {
                 was_streaming = conn.stream_started;
+                was_tunnel = conn.phase == .tunneling;
                 conn.close();
                 conn.active = null;
                 conn.stream_started = false;
             }
         }
-        if (was_streaming) {
+        if (was_tunnel) {
+            const HandoffT = if (@typeInfo(@TypeOf(handoff)) == .pointer) std.meta.Child(@TypeOf(handoff)) else @TypeOf(handoff);
+            if (@hasDecl(HandoffT, "abortTunnel")) {
+                handoff.abortTunnel(&self.pending[index].?);
+            } else {
+                handoff.abortStream(&self.pending[index].?);
+            }
+        } else if (was_streaming) {
             handoff.abortStream(&self.pending[index].?);
         } else {
             handoff.complete(&self.pending[index].?, result);
@@ -776,7 +922,11 @@ pub const Scheduler = struct {
         var deadline = now;
         for (&self.lanes) |*lane| {
             for (&lane.pending) |*slot| if (slot.*) |*job| {
-                deadline = @max(deadline, job.deadline);
+                const job_deadline: i96 = if (job.ws_upgrade and job.response_status == 101)
+                    @min(@as(i96, job.deadline), now + self.timeout_ns)
+                else
+                    job.deadline;
+                deadline = @max(deadline, job_deadline);
             };
         }
         return deadline;
@@ -818,7 +968,24 @@ pub const Scheduler = struct {
             job.req_body_chunked = ev.body_streaming and ev.content_length == null;
             job.response_status = 0;
             const head = try wire.parseHttp1Head(raw[0..@min(raw.len, wire.header_bytes_max)]);
-            job.retry_safe = !ev.body_streaming and (method == .GET or method == .HEAD) and
+            job.ws_upgrade = false;
+            job.ws_key_len = 0;
+            const ws_key_opt: ?[]const u8 = if (route.allow_websocket and job.downstream_http11) http.proxy.isWebSocketUpgradeRequest(raw) else null;
+            if (ws_key_opt) |ws_key| {
+                if (ev.stream_id > 0) return error.InvalidRequest;
+                var ws_jobs: usize = 0;
+                for (&lane.pending) |*other| {
+                    if (other == entry) continue;
+                    if (other.*) |*oj| {
+                        if (oj.ws_upgrade) ws_jobs += 1;
+                    }
+                }
+                if (ws_jobs >= conns_per_lane - 1) return error.QueueFull;
+                job.ws_upgrade = true;
+                @memcpy(job.ws_key[0..ws_key.len], ws_key);
+                job.ws_key_len = @intCast(ws_key.len);
+            }
+            job.retry_safe = !job.ws_upgrade and !ev.body_streaming and (method == .GET or method == .HEAD) and
                 !head.chunked and (head.content_length orelse 0) == 0 and head.body_offset == raw.len;
             const admitted_ns: i64 = if (admission.started.nanoseconds > 0)
                 @intCast(admission.started.nanoseconds)
@@ -830,7 +997,9 @@ pub const Scheduler = struct {
             var ip: [16]u8 = undefined;
             const bytes = ev.peer_addr.ip_v4;
             const peer = try std.fmt.bufPrint(&ip, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
-            if (ev.body_streaming) {
+            if (job.ws_upgrade) {
+                job.forwarded_len = (try http.proxy.formatUpstreamWebSocketRequest(raw, route, peer, &job.forwarded)).len;
+            } else if (ev.body_streaming) {
                 job.forwarded_len = (try http.proxy.formatUpstreamRequestHead(raw, route, peer, &job.forwarded, true, ev.content_length, job.req_body_chunked)).len;
             } else {
                 job.forwarded_len = (try http.proxy.formatUpstreamRequestWithPersistence(raw, route, peer, &job.forwarded, true)).len;
@@ -873,6 +1042,7 @@ pub const Scheduler = struct {
                     lane.closeIdle();
                     lane.generation = next_generation;
                 }
+                if (lane.pending[index].?.ws_upgrade and conn.fd != null) conn.close();
                 driver.start(lane, conn, index, now) catch {
                     lane.abandon(index, handoff, .{ .failed = 502 });
                     continue;
@@ -899,8 +1069,18 @@ pub const Scheduler = struct {
                     continue;
                 };
                 if (done) {
-                    handoff.finishStream(job);
-                    if (!conn.frame.reusable or conn.req_aborted_early) conn.close();
+                    if (conn.frame.mode == .tunnel) {
+                        const HandoffT = if (@typeInfo(@TypeOf(handoff)) == .pointer) std.meta.Child(@TypeOf(handoff)) else @TypeOf(handoff);
+                        if (@hasDecl(HandoffT, "finishTunnel")) {
+                            handoff.finishTunnel(job);
+                        } else {
+                            handoff.finishStream(job);
+                        }
+                        conn.close();
+                    } else {
+                        handoff.finishStream(job);
+                        if (!conn.frame.reusable or conn.req_aborted_early) conn.close();
+                    }
                     lane.clearJob(i);
                     conn.active = null;
                     conn.stream_started = false;
@@ -1157,7 +1337,7 @@ test "Frame.parseHead handles persistent, chunked, bodyless, interim, and large 
         .{ .bytes = "HTTP/1.0 200 OK\r\n\r\nok", .reusable = false },
     }) |case| {
         var frame: Frame = .{};
-        try std.testing.expect(try frame.parseHead(case.bytes, case.method, false));
+        try std.testing.expect(try frame.parseHead(case.bytes, case.method, false, false));
         try std.testing.expectEqual(case.reusable, frame.reusable);
         try std.testing.expectEqual(case.bodyless, frame.bodyless);
         try std.testing.expectEqual(case.chunked, frame.mode == .chunked);
@@ -1622,6 +1802,8 @@ test "UpstreamConn compacts consumed 1xx interim heads so combined interim+final
     job.method = .GET;
     job.downstream_http11 = true;
     job.response_status = 0;
+    job.ws_upgrade = false;
+    job.ws_key_len = 0;
 
     var done = false;
     for (0..10) |_| {
@@ -2330,5 +2512,433 @@ test "origin_queue relays 100 Continue during writing_body and handles early 413
         try std.testing.expect(h2.done);
         try std.testing.expectEqual(@as(u16, 200), h2.status);
         try std.testing.expectEqual(@as(u32, 2), accepts.load(.acquire));
+    }
+}
+
+test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirectional tunnel with coalesced bytes, and rejects bad 101 or h2" {
+    const Pair = @import("core_io").SimStreamPair;
+
+    const Driver = struct {
+        pair: *Pair,
+        captured_req: [1024]u8 = @splat(0),
+        captured_len: usize = 0,
+
+        fn start(_: *@This(), _: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
+            conn.resetTransfer(index, now);
+            conn.phase = .writing;
+        }
+
+        fn prepareRead(self: *@This(), _: *Lane, conn: *UpstreamConn, job: *const Job, _: i64, _: i64) !bool {
+            const n = @min(job.forwarded_len, self.captured_req.len);
+            @memcpy(self.captured_req[0..n], job.forwarded[0..n]);
+            self.captured_len = n;
+            conn.written = job.forwarded_len;
+            return true;
+        }
+
+        fn send(self: *@This(), _: *Lane, _: *UpstreamConn, data: []const u8) SendOutcome {
+            const n = self.pair.endpoint(.a).write(data) catch return .would_block;
+            return .{ .bytes = n };
+        }
+
+        fn recv(self: *@This(), _: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
+            const n = self.pair.endpoint(.a).read(dst) catch return .would_block;
+            if (n == 0) return .eof;
+            return .{ .bytes = n };
+        }
+    };
+
+    const TunnelHandoff = struct {
+        live_flag: bool = true,
+        tunnel_started: bool = false,
+        tunnel_finished: bool = false,
+        tunnel_aborted: bool = false,
+        failed_status: u16 = 0,
+        http_status: u16 = 0,
+        down_head: [512]u8 = @splat(0),
+        down_head_len: usize = 0,
+        down_bytes: [512]u8 = @splat(0),
+        down_len: usize = 0,
+        client_in: [256]u8 = @splat(0),
+        client_in_off: usize = 0,
+        client_in_len: usize = 0,
+        client_eof: bool = false,
+
+        pub fn live(self: *@This(), _: Event) bool {
+            return self.live_flag;
+        }
+        pub fn beginStream(self: *@This(), _: *const Job, head: ResponseHead) !void {
+            self.http_status = head.status;
+        }
+        pub fn canPush(_: *@This(), _: *const Job) bool {
+            return true;
+        }
+        pub fn pushBody(_: *@This(), _: *const Job, data: []const u8) !usize {
+            return data.len;
+        }
+        pub fn finishStream(_: *@This(), _: *const Job) void {}
+        pub fn abortStream(_: *@This(), _: *const Job) void {}
+        pub fn complete(self: *@This(), _: *const Job, res: Result) void {
+            if (res == .failed) self.failed_status = res.failed;
+        }
+        pub fn readRequestBody(_: *@This(), _: *const Job, _: []u8) http.stream_pump.RequestBodyRead {
+            return .eof;
+        }
+        pub fn beginTunnel(self: *@This(), _: *const Job, raw_head: []const u8) !void {
+            const n = @min(raw_head.len, self.down_head.len);
+            @memcpy(self.down_head[0..n], raw_head[0..n]);
+            self.down_head_len = n;
+            self.tunnel_started = true;
+        }
+        pub fn canWriteTunnel(_: *@This(), _: *const Job) bool {
+            return true;
+        }
+        pub fn writeTunnelBytes(self: *@This(), _: *const Job, data: []const u8) !usize {
+            const avail = self.down_bytes.len - self.down_len;
+            const n = @min(avail, data.len);
+            @memcpy(self.down_bytes[self.down_len .. self.down_len + n], data[0..n]);
+            self.down_len += n;
+            return n;
+        }
+        pub fn readTunnelBytes(self: *@This(), _: *const Job, dst: []u8) http.stream_pump.RequestBodyRead {
+            if (self.client_in_off < self.client_in_len) {
+                const n = @min(self.client_in_len - self.client_in_off, dst.len);
+                @memcpy(dst[0..n], self.client_in[self.client_in_off .. self.client_in_off + n]);
+                self.client_in_off += n;
+                return .{ .bytes = n };
+            }
+            return if (self.client_eof) .eof else .would_block;
+        }
+        pub fn finishTunnel(self: *@This(), _: *const Job) void {
+            self.tunnel_finished = true;
+        }
+        pub fn abortTunnel(self: *@This(), _: *const Job) void {
+            self.tunnel_aborted = true;
+        }
+    };
+
+    const ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const accept: [28]u8 = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".*;
+    const req =
+        "GET /ws HTTP/1.1\r\nHost: ws.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Key: " ++ ws_key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+    var route = http.proxy.ProxyRoute{ .upstream_port = 9010, .allow_websocket = true };
+    try route.upstream_host.set("127.0.0.1");
+    try route.path_prefix.set("/");
+
+    const gen: [34]u8 = @splat('a');
+
+    // 1. HTTP/2 stream_id > 0 cannot perform HTTP/1.1 WebSocket upgrade.
+    {
+        var sched = Scheduler{};
+        const h2_ev = Event{ .conn_id = 1, .slot_idx = 0, .stream_id = 1, .raw_len = @intCast(req.len), .now_ns = 1_000 };
+        try std.testing.expectError(error.InvalidRequest, sched.submit(&route, gen, h2_ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 }));
+    }
+
+    // 2. Valid 101 + coalesced upstream payload + client-to-upstream payload + clean EOF close.
+    {
+        var pair_mem: [4096]u8 = undefined;
+        var pair = try Pair.init(&pair_mem);
+        var driver = Driver{ .pair = &pair };
+        var handoff = TunnelHandoff{};
+        var sched = Scheduler{};
+        const ev = Event{ .conn_id = 2, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
+        try sched.submit(&route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
+
+        var up_resp: [256]u8 = undefined;
+        const up_101 = try std.fmt.bufPrint(
+            &up_resp,
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\nCOALESCED-UP",
+            .{accept},
+        );
+        _ = try pair.endpoint(.b).write(up_101);
+        @memcpy(handoff.client_in[0..10], "FROM-CLI-1");
+        handoff.client_in_len = 10;
+
+        sched.tickWith(2_000, gen, &driver, &handoff);
+        try std.testing.expect(std.mem.indexOf(u8, driver.captured_req[0..driver.captured_len], "Upgrade: websocket\r\n") != null);
+        try std.testing.expect(handoff.tunnel_started);
+        try std.testing.expectEqualStrings("COALESCED-UP", handoff.down_bytes[0..handoff.down_len]);
+
+        var from_cli: [64]u8 = undefined;
+        const cli_n = try pair.endpoint(.b).read(&from_cli);
+        try std.testing.expectEqualStrings("FROM-CLI-1", from_cli[0..cli_n]);
+
+        // Upstream sends more bytes then closes cleanly.
+        _ = try pair.endpoint(.b).write("-MORE");
+        pair.endpoint(.b).shutdownWrite();
+        sched.tickWith(3_000, gen, &driver, &handoff);
+        try std.testing.expect(handoff.tunnel_finished);
+        try std.testing.expectEqualStrings("COALESCED-UP-MORE", handoff.down_bytes[0..handoff.down_len]);
+        try std.testing.expect(!sched.busy());
+    }
+
+    // 3. Invalid Sec-WebSocket-Accept on 101 -> 502 Bad Gateway.
+    {
+        var pair_mem: [4096]u8 = undefined;
+        var pair = try Pair.init(&pair_mem);
+        var driver = Driver{ .pair = &pair };
+        var handoff = TunnelHandoff{};
+        var sched = Scheduler{};
+        const ev = Event{ .conn_id = 3, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
+        try sched.submit(&route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
+        _ = try pair.endpoint(.b).write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: invalid-accept-0000000000000\r\n\r\n");
+        sched.tickWith(2_000, gen, &driver, &handoff);
+        try std.testing.expect(!handoff.tunnel_started);
+        try std.testing.expectEqual(@as(u16, 502), handoff.failed_status);
+    }
+
+    // 4. Upstream 403 Forbidden on WS upgrade -> normal HTTP response, not tunneled.
+    {
+        var pair_mem: [4096]u8 = undefined;
+        var pair = try Pair.init(&pair_mem);
+        var driver = Driver{ .pair = &pair };
+        var handoff = TunnelHandoff{};
+        var sched = Scheduler{};
+        const ev = Event{ .conn_id = 4, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
+        try sched.submit(&route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
+        _ = try pair.endpoint(.b).write("HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\ndenied");
+        sched.tickWith(2_000, gen, &driver, &handoff);
+        try std.testing.expect(!handoff.tunnel_started);
+        try std.testing.expectEqual(@as(u16, 403), handoff.http_status);
+    }
+
+    // 5. allow_websocket=false strips Upgrade and rejects unexpected 101 with 502.
+    {
+        var no_ws_route = route;
+        no_ws_route.allow_websocket = false;
+        var pair_mem: [4096]u8 = undefined;
+        var pair = try Pair.init(&pair_mem);
+        var driver = Driver{ .pair = &pair };
+        var handoff = TunnelHandoff{};
+        var sched = Scheduler{};
+        const ev = Event{ .conn_id = 5, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
+        try sched.submit(&no_ws_route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
+        _ = try pair.endpoint(.b).write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+        sched.tickWith(2_000, gen, &driver, &handoff);
+        try std.testing.expect(std.mem.indexOf(u8, driver.captured_req[0..driver.captured_len], "Upgrade:") == null);
+        try std.testing.expect(!handoff.tunnel_started);
+        try std.testing.expectEqual(@as(u16, 502), handoff.failed_status);
+    }
+}
+
+test "Scheduler WebSocket tunnel drains staged bytes on half-close, reserves HTTP capacity, and caps shutdown drain deadline" {
+    const gen: [34]u8 = @splat('B');
+    const cfg = try http.proxy.ProxyConfig.parseJson(
+        \\{"routes":[{"host":"ws.example.com","path_prefix":"/","upstream_host":"127.0.0.1","upstream_port":9091,"allow_websocket":true}]}
+    );
+    const route = cfg.matchRoute("ws.example.com", "/chat").?.*;
+    const ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const req =
+        "GET /chat HTTP/1.1\r\nHost: ws.example.com\r\nUpgrade: websocket\r\n" ++
+        "Connection: Upgrade\r\nSec-WebSocket-Key: " ++ ws_key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+    // 1. Client EOF does not drop staged origin bytes while downstream write is backpressured.
+    {
+        const BackpressureDriver = struct {
+            sent_101: bool = false,
+            fn start(_: *@This(), _: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
+                conn.resetTransfer(index, now);
+                conn.phase = .reading;
+            }
+            fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+                return true;
+            }
+            fn recv(self: *@This(), _: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
+                if (!self.sent_101) {
+                    self.sent_101 = true;
+                    const msg = std.fmt.bufPrint(
+                        dst,
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\nORIGIN-STAGED",
+                        .{},
+                    ) catch return .err;
+                    return .{ .bytes = msg.len };
+                }
+                return .would_block;
+            }
+            fn send(_: *@This(), _: *Lane, _: *UpstreamConn, data: []const u8) SendOutcome {
+                return .{ .bytes = data.len };
+            }
+        };
+        const BackpressureHandoff = struct {
+            allow_down_write: bool = false,
+            client_eof: bool = true,
+            down_buf: [64]u8 = @splat(0),
+            down_len: usize = 0,
+            finished: bool = false,
+            pub fn live(_: *@This(), _: Event) bool {
+                return true;
+            }
+            pub fn beginStream(_: *@This(), _: *const Job, _: ResponseHead) !void {}
+            pub fn canPush(_: *@This(), _: *const Job) bool {
+                return true;
+            }
+            pub fn pushBody(_: *@This(), _: *const Job, data: []const u8) !usize {
+                return data.len;
+            }
+            pub fn finishStream(_: *@This(), _: *const Job) void {}
+            pub fn abortStream(_: *@This(), _: *const Job) void {}
+            pub fn complete(_: *@This(), _: *const Job, _: Result) void {}
+            pub fn readRequestBody(_: *@This(), _: *const Job, _: []u8) http.stream_pump.RequestBodyRead {
+                return .eof;
+            }
+            pub fn beginTunnel(_: *@This(), _: *const Job, _: []const u8) !void {}
+            pub fn readTunnelBytes(self: *@This(), _: *const Job, _: []u8) http.stream_pump.RequestBodyRead {
+                return if (self.client_eof) .eof else .would_block;
+            }
+            pub fn canWriteTunnel(self: *@This(), _: *const Job) bool {
+                return self.allow_down_write;
+            }
+            pub fn writeTunnelBytes(self: *@This(), _: *const Job, data: []const u8) !usize {
+                if (!self.allow_down_write) return 0;
+                @memcpy(self.down_buf[self.down_len .. self.down_len + data.len], data);
+                self.down_len += data.len;
+                return data.len;
+            }
+            pub fn finishTunnel(self: *@This(), _: *const Job) void {
+                self.finished = true;
+            }
+            pub fn abortTunnel(_: *@This(), _: *const Job) void {}
+        };
+
+        var driver = BackpressureDriver{};
+        var handoff = BackpressureHandoff{};
+        var sched = Scheduler{};
+        const ev = Event{ .conn_id = 10, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
+        try sched.submit(&route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
+
+        // Tick 1: 101 arrives with coalesced "ORIGIN-STAGED", client reports EOF, downstream write returns 0.
+        sched.tickWith(2_000, gen, &driver, &handoff);
+        try std.testing.expect(!handoff.finished);
+        try std.testing.expect(sched.busy());
+        try std.testing.expectEqual(@as(usize, 0), handoff.down_len);
+
+        // Shutdown deadline must be capped by timeout_ns (not 60s tunnel idle timeout).
+        try std.testing.expect(sched.latestDeadline(2_000) <= 2_000 + sched.timeout_ns);
+
+        // Tick 2: downstream resumes writing -> staged bytes are delivered and tunnel finishes cleanly.
+        handoff.allow_down_write = true;
+        sched.tickWith(3_000, gen, &driver, &handoff);
+        try std.testing.expect(handoff.finished);
+        try std.testing.expectEqualStrings("ORIGIN-STAGED", handoff.down_buf[0..handoff.down_len]);
+        try std.testing.expect(!sched.busy());
+    }
+
+    // 2. Origin EOF does not drop staged client bytes while upstream send returns would_block.
+    {
+        const UpstreamBackpressureDriver = struct {
+            phase_step: u8 = 0,
+            allow_up_write: bool = false,
+            up_buf: [64]u8 = @splat(0),
+            up_len: usize = 0,
+            fn start(_: *@This(), _: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
+                conn.resetTransfer(index, now);
+                conn.phase = .reading;
+            }
+            fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+                return true;
+            }
+            fn recv(self: *@This(), _: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
+                if (self.phase_step == 0) {
+                    self.phase_step = 1;
+                    const msg = std.fmt.bufPrint(
+                        dst,
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+                        .{},
+                    ) catch return .err;
+                    return .{ .bytes = msg.len };
+                }
+                if (self.phase_step == 1) return .would_block;
+                return .eof;
+            }
+            fn send(self: *@This(), _: *Lane, _: *UpstreamConn, data: []const u8) SendOutcome {
+                if (!self.allow_up_write) return .would_block;
+                @memcpy(self.up_buf[self.up_len .. self.up_len + data.len], data);
+                self.up_len += data.len;
+                return .{ .bytes = data.len };
+            }
+        };
+        const ClientStagedHandoff = struct {
+            sent_client: bool = false,
+            finished: bool = false,
+            pub fn live(_: *@This(), _: Event) bool {
+                return true;
+            }
+            pub fn beginStream(_: *@This(), _: *const Job, _: ResponseHead) !void {}
+            pub fn canPush(_: *@This(), _: *const Job) bool {
+                return true;
+            }
+            pub fn pushBody(_: *@This(), _: *const Job, data: []const u8) !usize {
+                return data.len;
+            }
+            pub fn finishStream(_: *@This(), _: *const Job) void {}
+            pub fn abortStream(_: *@This(), _: *const Job) void {}
+            pub fn complete(_: *@This(), _: *const Job, _: Result) void {}
+            pub fn readRequestBody(_: *@This(), _: *const Job, _: []u8) http.stream_pump.RequestBodyRead {
+                return .eof;
+            }
+            pub fn beginTunnel(_: *@This(), _: *const Job, _: []const u8) !void {}
+            pub fn readTunnelBytes(self: *@This(), _: *const Job, dst: []u8) http.stream_pump.RequestBodyRead {
+                if (!self.sent_client) {
+                    self.sent_client = true;
+                    @memcpy(dst[0..13], "CLIENT-STAGED");
+                    return .{ .bytes = 13 };
+                }
+                return .would_block;
+            }
+            pub fn canWriteTunnel(_: *@This(), _: *const Job) bool {
+                return true;
+            }
+            pub fn writeTunnelBytes(_: *@This(), _: *const Job, data: []const u8) !usize {
+                return data.len;
+            }
+            pub fn finishTunnel(self: *@This(), _: *const Job) void {
+                self.finished = true;
+            }
+            pub fn abortTunnel(_: *@This(), _: *const Job) void {}
+        };
+
+        var driver = UpstreamBackpressureDriver{};
+        var handoff = ClientStagedHandoff{};
+        var sched = Scheduler{};
+        const ev = Event{ .conn_id = 11, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
+        try sched.submit(&route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
+
+        // Tick 1: 101 arrives and client stages "CLIENT-STAGED" while upstream send returns would_block.
+        sched.tickWith(2_000, gen, &driver, &handoff);
+        try std.testing.expect(!handoff.finished);
+        try std.testing.expectEqual(@as(usize, 0), driver.up_len);
+
+        // Tick 2: origin closes its write half (EOF), but staged client bytes remain -> tunnel must stay open.
+        driver.phase_step = 2;
+        sched.tickWith(2_500, gen, &driver, &handoff);
+        try std.testing.expect(!handoff.finished);
+        try std.testing.expect(sched.busy());
+        try std.testing.expectEqual(@as(usize, 0), driver.up_len);
+
+        // Tick 3: upstream write becomes writable -> staged client bytes drain and tunnel finishes cleanly.
+        driver.allow_up_write = true;
+        sched.tickWith(3_000, gen, &driver, &handoff);
+        try std.testing.expect(handoff.finished);
+        try std.testing.expectEqualStrings("CLIENT-STAGED", driver.up_buf[0..driver.up_len]);
+        try std.testing.expect(!sched.busy());
+    }
+
+    // 3. Tunnel admission reserves at least 1 connection slot per origin lane for ordinary HTTP requests.
+    {
+        var sched = Scheduler{};
+        for (0..conns_per_lane - 1) |i| {
+            const ev = Event{ .conn_id = @intCast(20 + i), .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
+            try sched.submit(&route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
+        }
+        const extra_ws_ev = Event{ .conn_id = 30, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
+        try std.testing.expectError(
+            error.QueueFull,
+            sched.submit(&route, gen, extra_ws_ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 }),
+        );
+        const http_req = "GET /health HTTP/1.1\r\nHost: ws.example.com\r\n\r\n";
+        const http_ev = Event{ .conn_id = 31, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(http_req.len), .now_ns = 1_000 };
+        try sched.submit(&route, gen, http_ev, .GET, http_req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
     }
 }

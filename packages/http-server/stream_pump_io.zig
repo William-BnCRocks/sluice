@@ -571,6 +571,129 @@ pub fn Ops(comptime Self: type) type {
             slot.close_after_flush = true;
         }
 
+        pub fn beginRawTunnel(self: *Self, conn_id: ConnId, response_head: []const u8) !void {
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done) return error.HandshakeIncomplete;
+            if (slot.mode != .http1) return error.InvalidConnMode;
+            if (response_head.len == 0 or response_head.len > http_wire.header_bytes_max) return error.BufferTooSmall;
+
+            drainFilterIntoTx(self, slot);
+            const pending_tx: usize = (slot.tx_len - slot.tx_off) + slot.filter.pendingRawBytes();
+            if (pending_tx + response_head.len + 512 > tx_buf_bytes) return error.BufferTooSmall;
+
+            var off: usize = 0;
+            var iters: u32 = 0;
+            while (off < response_head.len and iters < 32) : (iters += 1) {
+                const wrote = try slot.filter.writePlainPartial(response_head[off..]);
+                drainFilterIntoTx(self, slot);
+                if (wrote == 0) return error.BufferTooSmall;
+                off += wrote;
+            }
+            if (off != response_head.len) return error.BufferTooSmall;
+
+            var trailing_len: u32 = 0;
+            if (slot.expected_req_len) |exp| {
+                if (slot.req_len > exp) {
+                    const rem: usize = slot.req_len - exp;
+                    std.mem.copyForwards(u8, slot.req_buf[0..rem], slot.req_buf[exp..slot.req_len]);
+                    trailing_len = @intCast(rem);
+                }
+            }
+            if (trailing_len < slot.req_buf.len) {
+                std.crypto.secureZero(u8, slot.req_buf[trailing_len..]);
+            }
+
+            slot.body_stream.clear();
+            slot.clearReqBodyStream();
+            slot.req_len = trailing_len;
+            slot.req_body_off = 0;
+            slot.expected_req_len = null;
+            slot.head_scanner.reset();
+            slot.req_chunked = false;
+            slot.request_ready = false;
+            slot.ready_raw_len = 0;
+            slot.request_dispatched = false;
+            slot.request_started_ns = null;
+            slot.retained_for_drain = false;
+            slot.close_after_flush = false;
+            slot.mode = .tunnel;
+        }
+
+        pub fn readTunnelBytes(self: *Self, conn_id: ConnId, dst: []u8) RequestBodyRead {
+            const idx = self.findSlotIndex(conn_id) orelse return .err;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done or slot.mode != .tunnel) return .err;
+            if (dst.len == 0) return .would_block;
+
+            if (slot.req_body_off < slot.req_len) {
+                const avail: usize = slot.req_len - slot.req_body_off;
+                const n = @min(avail, dst.len);
+                @memcpy(dst[0..n], slot.req_buf[slot.req_body_off .. slot.req_body_off + n]);
+                slot.req_body_off += @intCast(n);
+                if (slot.req_body_off == slot.req_len) {
+                    slot.req_body_off = 0;
+                    slot.req_len = 0;
+                }
+                return .{ .bytes = n };
+            }
+
+            switch (slot.filter.readPlain(dst)) {
+                .bytes => |n| {
+                    if (n > 0) return .{ .bytes = n };
+                    return if (slot.peer_read_eof) .eof else .would_block;
+                },
+                .want_io => return if (slot.peer_read_eof) .eof else .would_block,
+                .eof => {
+                    slot.peer_read_eof = true;
+                    return .eof;
+                },
+                .err => {
+                    slot.peer_read_eof = true;
+                    return .err;
+                },
+            }
+        }
+
+        pub fn canWriteTunnel(self: *const Self, conn_id: ConnId) bool {
+            const idx = self.findSlotIndex(conn_id) orelse return false;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done or slot.mode != .tunnel or slot.close_after_flush) return false;
+            const pending_tx: usize = (slot.tx_len - slot.tx_off) + slot.filter.pendingRawBytes();
+            return pending_tx <= (tx_buf_bytes / 2);
+        }
+
+        pub fn writeTunnelBytes(self: *Self, conn_id: ConnId, data: []const u8) !usize {
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (!slot.handshake_done) return error.HandshakeIncomplete;
+            if (slot.mode != .tunnel) return error.InvalidConnMode;
+            if (slot.close_after_flush) return error.ConnectionClosing;
+            if (data.len == 0) return 0;
+
+            drainFilterIntoTx(self, slot);
+            const pending_tx: usize = (slot.tx_len - slot.tx_off) + slot.filter.pendingRawBytes();
+            if (pending_tx > (tx_buf_bytes / 2)) return 0;
+
+            const chunk = data[0..@min(data.len, 8192)];
+            const written = try slot.filter.writePlainPartial(chunk);
+            drainFilterIntoTx(self, slot);
+            return written;
+        }
+
+        pub fn closeTunnel(self: *Self, conn_id: ConnId) void {
+            const idx = self.findSlotIndex(conn_id) orelse return;
+            const slot = &self.slots[idx];
+            if (slot.mode != .tunnel) return;
+            slot.close_after_flush = true;
+            slot.close_reason = .ws_closed;
+            slot.filter.shutdown();
+            drainFilterIntoTx(self, slot);
+            if (!slot.hasPendingTx()) {
+                self.releaseSlot(slot, true, .ws_closed);
+            }
+        }
+
         pub fn finishBodyStream(slot: *ConnSlot) void {
             var bs = slot.body_stream;
             slot.body_stream = .none;
@@ -1127,7 +1250,7 @@ pub fn Ops(comptime Self: type) type {
                 pumpBodyStream(self, slot);
                 if (!slot.active) continue;
                 drainFilterIntoTx(self, slot);
-                if ((slot.close_after_flush or slot.peer_read_eof) and !slot.retained_for_drain and !slot.hasPendingH1Request() and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
+                if ((slot.close_after_flush or (slot.peer_read_eof and slot.mode != .tunnel)) and !slot.retained_for_drain and !slot.hasPendingH1Request() and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
                     const reason: CloseReason = if (slot.close_after_flush) slot.close_reason else .peer_eof;
                     self.releaseSlot(slot, true, reason);
                     continue;
@@ -1210,7 +1333,7 @@ pub fn Ops(comptime Self: type) type {
                                         self.rr_cursor = @intCast((ev.token + 1) % max_conns);
                                         continue;
                                     }
-                                    if (!slot.hasPendingTx() and !slot.hasPendingH1Request() and !slot.hasDispatchedH2Stream()) {
+                                    if (slot.mode != .tunnel and !slot.hasPendingTx() and !slot.hasPendingH1Request() and !slot.hasDispatchedH2Stream()) {
                                         const reason: CloseReason = if (slot.close_after_flush) slot.close_reason else .peer_eof;
                                         self.releaseSlot(slot, true, reason);
                                         self.rr_cursor = @intCast((ev.token + 1) % max_conns);
@@ -1259,7 +1382,7 @@ pub fn Ops(comptime Self: type) type {
                                     },
                                 }
                             }
-                            if ((slot.close_after_flush or slot.peer_read_eof) and !slot.retained_for_drain and !slot.hasPendingH1Request() and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
+                            if ((slot.close_after_flush or (slot.peer_read_eof and slot.mode != .tunnel)) and !slot.retained_for_drain and !slot.hasPendingH1Request() and !slot.hasDispatchedH2Stream() and !slot.hasPendingTx()) {
                                 made_progress = true;
                                 const reason: CloseReason = if (slot.close_after_flush) slot.close_reason else .peer_eof;
                                 self.releaseSlot(slot, true, reason);

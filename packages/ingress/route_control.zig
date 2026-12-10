@@ -135,6 +135,7 @@ pub const Control = struct {
             .upstream_port = route.upstream_port,
             .strip_prefix = route.strip_prefix,
             .preserve_host = route.preserve_host,
+            .allow_websocket = route.allow_websocket,
         };
         result.upstream_host.set(route.upstream_host.slice()) catch unreachable;
         result.path_prefix.set(route.path_prefix.slice()) catch unreachable;
