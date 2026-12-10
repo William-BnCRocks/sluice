@@ -373,6 +373,10 @@ pub fn Ops(comptime Self: type) type {
         }
 
         pub fn finishPushResponseHttp1(self: *Self, conn_id: ConnId) !void {
+            return finishPushResponseWithTrailersHttp1(self, conn_id, "");
+        }
+
+        pub fn finishPushResponseWithTrailersHttp1(self: *Self, conn_id: ConnId, raw_trailers: []const u8) !void {
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
             if (!slot.handshake_done) return error.HandshakeIncomplete;
@@ -381,7 +385,24 @@ pub fn Ops(comptime Self: type) type {
             if (slot.body_stream != .push) return error.InvalidStreamState;
 
             if (slot.body_stream.push.chunked) {
-                slot.filter.writePlain("0\r\n\r\n");
+                slot.filter.writePlain("0\r\n");
+                if (raw_trailers.len > 0) {
+                    var it = std.mem.splitSequence(u8, raw_trailers, "\r\n");
+                    while (it.next()) |line| {
+                        if (line.len == 0) continue;
+                        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                        const raw_name = std.mem.trim(u8, line[0..colon], " \t");
+                        const raw_val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                        if (raw_name.len == 0 or raw_name[0] == ':') continue;
+                        if (!http_server.isCleanHeaderToken(raw_name) or !http_server.isCleanHeaderValue(raw_val)) continue;
+                        if (wire.isForbiddenTrailer(raw_name)) continue;
+                        slot.filter.writePlain(raw_name);
+                        slot.filter.writePlain(": ");
+                        slot.filter.writePlain(raw_val);
+                        slot.filter.writePlain("\r\n");
+                    }
+                }
+                slot.filter.writePlain("\r\n");
             }
             finishBodyStream(slot);
             drainFilterIntoTx(self, slot);
