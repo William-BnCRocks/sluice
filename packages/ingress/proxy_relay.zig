@@ -518,7 +518,7 @@ pub const QueuedProxyHandoff = struct {
     }
 
     pub fn abortTunnel(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
-        var observation: state.Observation = .{ .admission = job.admission, .method = job.method, .status = job.response_status };
+        var observation: state.Observation = .{ .admission = job.admission, .method = job.method };
         defer observation.finish(self.io);
         self.pump.closeTunnel(job.ev.conn_id);
     }
