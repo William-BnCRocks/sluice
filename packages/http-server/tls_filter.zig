@@ -698,6 +698,11 @@ pub const Tls13BioFilter = struct {
             self.pipe.deinit();
         }
 
+        pub fn availableFeedBytes(self: *const ConnState) usize {
+            if (comptime !build_options.enable_tls) return 0;
+            return self.pipe.netWriteGuarantee();
+        }
+
         pub fn feedRaw(self: *ConnState, raw: []const u8) usize {
             if (comptime !build_options.enable_tls) return 0;
             return self.pipe.feedCiphertext(raw) catch 0;
@@ -1680,4 +1685,32 @@ test "setSniPem preserves mTLS verification and sniSelectCallback rejects malfor
             try std.testing.expect(!runMemoryBioHandshake(&srv, cli_ssl, cli_net.?));
         }
     }
+}
+
+test "Tls13BioFilter.ConnState.availableFeedBytes tracks BioPipe write guarantee under backpressure" {
+    if (comptime !build_options.enable_tls) return;
+    var pair = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 3600);
+    defer pair.deinit();
+    const srv_ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(srv_ssl_ctx);
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(srv_ssl_ctx, @ptrCast(pair.cert)));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_PrivateKey(srv_ssl_ctx, @ptrCast(pair.pkey)));
+
+    var ctx = Tls13BioFilter.Context{ .ssl_ctx = srv_ssl_ctx, .enable_h2 = false };
+    var srv = try Tls13BioFilter.ConnState.init(&ctx);
+    defer srv.deinit();
+
+    const initial_room = srv.availableFeedBytes();
+    try std.testing.expectEqual(bio_buf_bytes, initial_room);
+
+    var chunk: [4096]u8 = @splat(0xAA);
+    var fed_total: usize = 0;
+    while (srv.availableFeedBytes() > 0) {
+        const to_feed = @min(chunk.len, srv.availableFeedBytes());
+        const consumed = srv.feedRaw(chunk[0..to_feed]);
+        try std.testing.expectEqual(to_feed, consumed);
+        fed_total += consumed;
+    }
+    try std.testing.expectEqual(bio_buf_bytes, fed_total);
+    try std.testing.expectEqual(@as(usize, 0), srv.availableFeedBytes());
 }
