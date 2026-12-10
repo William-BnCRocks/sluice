@@ -153,8 +153,48 @@ pub const AdminListener = struct {
         };
     }
 
-    pub fn deinit(self: *AdminListener, io: std.Io) void {
-        self.storage.closeAll();
+    /// Adopts an inherited admin listener descriptor (from systemd `LISTEN_FDS`
+    /// / `LISTEN_FDNAMES`). Supports `AF_UNIX` stream sockets and loopback-only
+    /// TCP sockets; rejects non-loopback TCP sockets with
+    /// `error.AdminListenMustBeLoopback` (fail-closed).
+    pub fn adoptInheritedFd(fd: i32) !AdminListener {
+        if (comptime builtin.os.tag == .windows) return error.UnixSocketUnsupported;
+        const kind = core_io.listen_fds.classifySocketPosix(fd);
+        switch (kind) {
+            .unix_stream => {
+                const listener = try core_io.unix_listener.UnixListener.fromInheritedFd(@intCast(fd));
+                default_storage.closeAll();
+                return .{
+                    .mode = .unix,
+                    .unix = listener,
+                    .storage = &default_storage,
+                };
+            },
+            .tcp_inet, .tcp_inet6 => {
+                if (!core_io.listen_fds.isLoopbackSocketPosix(fd)) {
+                    return error.AdminListenMustBeLoopback;
+                }
+                const port = core_io.listen_fds.queryBoundPortPosix(fd, 0);
+                var listener = core_io.os_driver.TcpListener.fromInheritedFd(
+                    @intCast(fd),
+                    .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port },
+                );
+                _ = listener.setListenerNonBlocking();
+                default_storage.closeAll();
+                return .{
+                    .mode = .loopback_tcp,
+                    .tcp = listener,
+                    .bound_port = port,
+                    .storage = &default_storage,
+                };
+            },
+            else => return error.InvalidAdminListenAddress,
+        }
+    }
+
+    /// Stops accepting new admin connections while allowing already-accepted
+    /// peers (such as an in-flight `POST /admin/drain` response) to finish.
+    pub fn stopAccepting(self: *AdminListener, io: std.Io) void {
         if (self.tcp) |*t| {
             t.close(io);
             self.tcp = null;
@@ -163,6 +203,11 @@ pub const AdminListener = struct {
             u.close(io);
             self.unix = null;
         }
+    }
+
+    pub fn deinit(self: *AdminListener, io: std.Io) void {
+        self.stopAccepting(io);
+        self.storage.closeAll();
     }
 
     pub fn hasActivePeers(self: *const AdminListener) bool {
@@ -189,29 +234,29 @@ pub const AdminListener = struct {
         admin_token: ?[]const u8,
     ) void {
         const lfd = self.listenHandle();
-        if (!core_io.poller.isValid(lfd)) return;
-
         const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
 
-        var accepted: usize = 0;
-        while (accepted < max_accepts_per_tick) : (accepted += 1) {
-            const peer = switch (core_io.poller.acceptPeerNonBlocking(lfd)) {
-                .accepted => |p| p.handle,
-                .would_block, .err => break,
-            };
-            const slot = self.allocSlot() orelse {
-                core_io.poller.closeSocket(peer);
-                break;
-            };
-            slot.active = true;
-            slot.phase = .reading;
-            slot.sock = peer;
-            slot.deadline_ns = now_ns + peer_io_timeout_ms * std.time.ns_per_ms;
-            slot.req_len = 0;
-            slot.header_end = null;
-            slot.expected_total = null;
-            slot.tx_len = 0;
-            slot.tx_off = 0;
+        if (core_io.poller.isValid(lfd)) {
+            var accepted: usize = 0;
+            while (accepted < max_accepts_per_tick) : (accepted += 1) {
+                const peer = switch (core_io.poller.acceptPeerNonBlocking(lfd)) {
+                    .accepted => |p| p.handle,
+                    .would_block, .err => break,
+                };
+                const slot = self.allocSlot() orelse {
+                    core_io.poller.closeSocket(peer);
+                    break;
+                };
+                slot.active = true;
+                slot.phase = .reading;
+                slot.sock = peer;
+                slot.deadline_ns = now_ns + peer_io_timeout_ms * std.time.ns_per_ms;
+                slot.req_len = 0;
+                slot.header_end = null;
+                slot.expected_total = null;
+                slot.tx_len = 0;
+                slot.tx_off = 0;
+            }
         }
 
         for (&self.storage.slots) |*slot| {
