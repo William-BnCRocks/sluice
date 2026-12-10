@@ -138,6 +138,8 @@ pub const TcpListener = struct {
         if (comptime is_windows) {
             core_io.poller.wsaEnsureInitialized() catch {};
             winsock_ok = core_io.poller.setNonBlocking(fd);
+        } else {
+            core_io.poller.setCloseOnExec(fd);
         }
         const Opts = @TypeOf(@as(net.Server, undefined).options);
         const default_opts: Opts = if (Opts == void) {} else .{ .mode = .stream, .protocol = .tcp };
@@ -539,6 +541,20 @@ pub const UdpSocket = struct {
         return .{
             .socket = sock,
             .bound_addr = fromIpAddress(sock.address),
+        };
+    }
+
+    /// Adopts an already-bound UDP socket FD (e.g. systemd `LISTEN_FDS` for QUIC/HTTP/3).
+    pub fn fromInheritedFd(fd: net.Socket.Handle, addr: core_io.Address) UdpSocket {
+        if (comptime !is_windows) {
+            core_io.poller.setCloseOnExec(fd);
+        }
+        return .{
+            .socket = .{
+                .handle = fd,
+                .address = toIpAddress(addr),
+            },
+            .bound_addr = addr,
         };
     }
 
