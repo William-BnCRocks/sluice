@@ -2383,3 +2383,64 @@ test "StreamPump H2 finishPushResponseWithTrailers delivers DATA followed by tra
     try std.testing.expect(cli.saw_grpc_status);
     try std.testing.expect(cli.saw_grpc_message);
 }
+
+test "StreamPump HTTP/1.1 finishPushResponseWithTrailers emits chunked trailers and strips forbidden names; H2 validates trailer bounds" {
+    const wire = @import("stream_pump_wire.zig");
+
+    // 1. HTTP/1.1 chunked response emits valid trailers between 0\r\n and final \r\n and strips forbidden names.
+    {
+        var pump = try HttpPump(4, 16).init(std.testing.io, .{});
+        defer pump.deinit();
+
+        const cid = try pump.openConn(10);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(cid, "GET /stream HTTP/1.1\r\nHost: local\r\n\r\n", 15);
+        _ = pump.pollEvent();
+
+        const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        try pump.beginPushResponseHead(cid, head, true, false);
+        _ = try pump.pushResponseBytes(cid, 0, "hello");
+        try pump.finishPushResponseWithTrailers(
+            cid,
+            0,
+            "grpc-status: 0\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nHost: evil\r\n:status: 200\r\nX-Custom: yes\r\n",
+        );
+
+        var out: [1024]u8 = undefined;
+        const n = pump.drainRaw(cid, &out);
+        const res = out[0..n];
+        try std.testing.expect(std.mem.indexOf(u8, res, "5\r\nhello\r\n0\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res, "grpc-status: 0\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res, "X-Custom: yes\r\n") != null);
+        try std.testing.expect(std.mem.endsWith(u8, res, "\r\n\r\n"));
+        // Forbidden trailers must not appear after the 0\r\n terminator.
+        const zero_pos = std.mem.indexOf(u8, res, "0\r\n").?;
+        const trailer_section = res[zero_pos + 3 ..];
+        try std.testing.expect(std.mem.indexOf(u8, trailer_section, "Transfer-Encoding") == null);
+        try std.testing.expect(std.mem.indexOf(u8, trailer_section, "Content-Length") == null);
+        try std.testing.expect(std.mem.indexOf(u8, trailer_section, "Host:") == null);
+        try std.testing.expect(std.mem.indexOf(u8, trailer_section, ":status") == null);
+    }
+
+    // 2. validateH2Trailers accepts up to 64 trailers and rejects >64 trailers or >64-byte names.
+    {
+        var many_ok: [40 * 10]u8 = undefined;
+        var pos: usize = 0;
+        for (0..40) |i| {
+            const line = std.fmt.bufPrint(many_ok[pos..], "x-{d:0>2}: ok\r\n", .{i}) catch unreachable;
+            pos += line.len;
+        }
+        try std.testing.expect(wire.validateH2Trailers(many_ok[0..pos]));
+
+        var too_many: [65 * 10]u8 = undefined;
+        pos = 0;
+        for (0..65) |i| {
+            const line = std.fmt.bufPrint(too_many[pos..], "x-{d:0>2}: ok\r\n", .{i}) catch unreachable;
+            pos += line.len;
+        }
+        try std.testing.expect(!wire.validateH2Trailers(too_many[0..pos]));
+
+        const long_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ ": v\r\n";
+        try std.testing.expect(!wire.validateH2Trailers(long_name));
+    }
+}
