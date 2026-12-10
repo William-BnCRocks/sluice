@@ -2173,3 +2173,59 @@ test "StreamPump HTTP/1 header scanning is linear under 1-byte drips and preserv
     }
     try std.testing.expect(timed_out);
 }
+
+test "StreamPump raw tunnel mode preserves pipelined client bytes, relays bidirectionally, and flushes on close" {
+    const io = std.testing.io;
+    var pump = try HttpPump(4, 16).init(io, .{
+        .idle_timeout_ns = 5 * std.time.ns_per_s,
+        .max_body_bytes = 4096,
+    });
+    defer pump.deinit();
+
+    const cid = try pump.openConn(1_000);
+    _ = pump.pollEvent();
+
+    // Client sends Upgrade request + pipelined raw WebSocket payload in the same segment.
+    const req =
+        "GET /ws HTTP/1.1\r\nHost: ws.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n" ++
+        "PIPELINED-FRAME";
+    _ = try pump.feedRaw(cid, req, 2_000);
+
+    const ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ev == .http_request);
+
+    const resp_101 =
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+    try pump.beginRawTunnel(cid, resp_101);
+
+    // Downstream receives the 101 head.
+    var out: [512]u8 = undefined;
+    const n1 = pump.drainRaw(cid, &out);
+    try std.testing.expectEqualStrings(resp_101, out[0..n1]);
+
+    // First tunnel read returns the pipelined client bytes.
+    var in_buf: [64]u8 = undefined;
+    switch (pump.readTunnelBytes(cid, &in_buf)) {
+        .bytes => |n| try std.testing.expectEqualStrings("PIPELINED-FRAME", in_buf[0..n]),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Subsequent client bytes arrive through the filter into readTunnelBytes.
+    _ = try pump.feedRaw(cid, "SECOND-CHUNK", 3_000);
+    switch (pump.readTunnelBytes(cid, &in_buf)) {
+        .bytes => |n| try std.testing.expectEqualStrings("SECOND-CHUNK", in_buf[0..n]),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Upstream writes flow downstream and closeTunnel flushes before releasing the slot.
+    try std.testing.expect(pump.canWriteTunnel(cid));
+    const wn = try pump.writeTunnelBytes(cid, "UPSTREAM-REPLY");
+    try std.testing.expectEqual(@as(usize, "UPSTREAM-REPLY".len), wn);
+    pump.closeTunnel(cid);
+
+    const n2 = pump.drainRaw(cid, &out);
+    try std.testing.expectEqualStrings("UPSTREAM-REPLY", out[0..n2]);
+    try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
+}
