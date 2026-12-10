@@ -807,15 +807,59 @@ test "live loopback TLS reverse proxy upgrades allow_websocket route and tunnels
         io: std.Io,
         listener: *core_io.os_driver.TcpListener,
         saw_upgrade: *std.atomic.Value(bool),
+        stop: *std.atomic.Value(bool),
+
+        fn readBounded(ctx: @This(), sock: core_io.poller.SocketHandle, dst: []u8, deadline_ns: i64) ?usize {
+            while (!ctx.stop.load(.acquire)) {
+                const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(ctx.io).nanoseconds));
+                if (now_ns >= deadline_ns) return null;
+                switch (core_io.poller.recvNonBlocking(sock, dst)) {
+                    .bytes => |n| return n,
+                    .eof => return 0,
+                    .would_block => ctx.io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {},
+                    .err => return null,
+                }
+            }
+            return null;
+        }
+
+        fn writeBounded(ctx: @This(), sock: core_io.poller.SocketHandle, data: []const u8, deadline_ns: i64) bool {
+            var off: usize = 0;
+            while (off < data.len and !ctx.stop.load(.acquire)) {
+                const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(ctx.io).nanoseconds));
+                if (now_ns >= deadline_ns) return false;
+                switch (core_io.poller.sendNonBlocking(sock, data[off..])) {
+                    .bytes => |n| off += n,
+                    .would_block => ctx.io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {},
+                    .err => return false,
+                }
+            }
+            return off == data.len;
+        }
 
         fn run(ctx: @This()) void {
-            var stream = ctx.listener.accept(ctx.io) catch return;
-            defer stream.close(ctx.io);
+            const deadline_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(ctx.io).nanoseconds) + 5 * std.time.ns_per_s);
+            const listen_fd = ctx.listener.handle();
+            var sock: core_io.poller.SocketHandle = core_io.poller.invalid_socket;
+            while (!ctx.stop.load(.acquire)) {
+                const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(ctx.io).nanoseconds));
+                if (now_ns >= deadline_ns) return;
+                switch (core_io.poller.acceptPeerNonBlocking(listen_fd)) {
+                    .accepted => |peer| {
+                        sock = peer.handle;
+                        break;
+                    },
+                    .would_block => ctx.io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {},
+                    .err => return,
+                }
+            }
+            if (!core_io.poller.isValid(sock)) return;
+            defer core_io.poller.closeSocket(sock);
 
             var req_buf: [4096]u8 = undefined;
             var req_len: usize = 0;
             while (req_len < req_buf.len) {
-                const n = stream.read(ctx.io, req_buf[req_len..]) catch return;
+                const n = readBounded(ctx, sock, req_buf[req_len..], deadline_ns) orelse return;
                 if (n == 0) return;
                 req_len += n;
                 if (std.mem.indexOf(u8, req_buf[0..req_len], "\r\n\r\n") != null) break;
@@ -834,13 +878,13 @@ test "live loopback TLS reverse proxy upgrades allow_websocket route and tunnels
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: chat\r\n\r\n",
                 .{accept_key},
             ) catch return;
-            stream.writeAll(ctx.io, resp) catch return;
+            if (!writeBounded(ctx, sock, resp, deadline_ns)) return;
 
             // Read one masked client WebSocket text frame and echo it back unmasked.
             var frame_buf: [512]u8 = undefined;
             var frame_len: usize = 0;
             while (frame_len < frame_buf.len) {
-                const n = stream.read(ctx.io, frame_buf[frame_len..]) catch return;
+                const n = readBounded(ctx, sock, frame_buf[frame_len..], deadline_ns) orelse return;
                 if (n == 0) return;
                 frame_len += n;
                 const fh = realtime.parseFrameHeader(frame_buf[0..frame_len], true) catch |err| switch (err) {
@@ -858,20 +902,25 @@ test "live loopback TLS reverse proxy upgrades allow_websocket route and tunnels
                 const reply_text = std.fmt.bufPrint(&reply_payload, "echo:{s}", .{payload[0..plen]}) catch return;
                 var enc_buf: [256]u8 = undefined;
                 const enc = realtime.encodeServerFrame(.text, true, reply_text, &enc_buf) catch return;
-                stream.writeAll(ctx.io, enc) catch return;
+                _ = writeBounded(ctx, sock, enc, deadline_ns);
                 return;
             }
         }
     };
 
     var saw_upgrade = std.atomic.Value(bool).init(false);
+    var up_stop = std.atomic.Value(bool).init(false);
     const up_thread = try std.Thread.spawn(.{}, UpCtx.run, .{UpCtx{
         .io = io,
         .listener = &up_listener,
         .saw_upgrade = &saw_upgrade,
+        .stop = &up_stop,
     }});
     var up_joined = false;
-    defer if (!up_joined) up_thread.join();
+    defer {
+        up_stop.store(true, .release);
+        if (!up_joined) up_thread.join();
+    }
 
     // 2. Configure managed routes with allow_websocket=true and start live TlsPump + origin_queue.
     var route_json_buf: [512]u8 = undefined;
@@ -965,13 +1014,15 @@ test "live loopback TLS reverse proxy upgrades allow_websocket route and tunnels
     defer conn.deinit();
 
     const TlsRw = struct {
-        fn flushTx(c: *client.TlsClientConnection, io_val: std.Io) !void {
+        fn flushTxUntil(c: *client.TlsClientConnection, io_val: std.Io, deadline_ns: i64) !void {
             var wire: [4096]u8 = undefined;
             while (c.pipe.pendingCiphertext() > 0) {
                 const n = c.pipe.drainCiphertext(&wire);
                 if (n == 0) break;
                 var off: usize = 0;
                 while (off < n) {
+                    const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io_val).nanoseconds));
+                    if (now_ns >= deadline_ns) return error.TlsWriteTimeout;
                     switch (c.stream.sendNonBlocking(wire[off..n])) {
                         .bytes => |w| off += w,
                         .would_block => io_val.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {},
@@ -981,15 +1032,23 @@ test "live loopback TLS reverse proxy upgrades allow_websocket route and tunnels
             }
         }
 
+        fn flushTx(c: *client.TlsClientConnection, io_val: std.Io) !void {
+            const deadline_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io_val).nanoseconds) + 3 * std.time.ns_per_s);
+            try flushTxUntil(c, io_val, deadline_ns);
+        }
+
         fn writeAll(c: *client.TlsClientConnection, io_val: std.Io, data: []const u8) !void {
+            const deadline_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io_val).nanoseconds) + 3 * std.time.ns_per_s);
             var off: usize = 0;
             while (off < data.len) {
+                const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io_val).nanoseconds));
+                if (now_ns >= deadline_ns) return error.TlsWriteTimeout;
                 switch (c.pipe.writePlain(data[off..])) {
                     .wrote => |w| {
                         off += w;
-                        try flushTx(c, io_val);
+                        try flushTxUntil(c, io_val, deadline_ns);
                     },
-                    .want_write => try flushTx(c, io_val),
+                    .want_write => try flushTxUntil(c, io_val, deadline_ns),
                     else => return error.TlsWriteFailed,
                 }
             }
