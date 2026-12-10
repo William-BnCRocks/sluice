@@ -311,7 +311,7 @@ pub fn Ops(comptime Self: type) type {
             const st = slot.findH2Stream(stream_id) orelse return error.UnknownStream;
             if (st.body_stream == .none and st.response_submitted) return;
             if (st.body_stream != .push) return error.InvalidStreamState;
-            if (raw_trailers.len > st.trailer_buf.len) return error.TrailersTooLarge;
+            if (raw_trailers.len > st.trailer_buf.len or !wire.validateH2Trailers(raw_trailers)) return error.TrailersTooLarge;
 
             if (raw_trailers.len > 0) {
                 @memcpy(st.trailer_buf[0..raw_trailers.len], raw_trailers);
