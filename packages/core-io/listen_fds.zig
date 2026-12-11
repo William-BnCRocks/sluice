@@ -122,24 +122,28 @@ pub const ActivationSet = struct {
         return set;
     }
 
+    fn validCount(self: *const ActivationSet) u32 {
+        return @min(self.count, listen_fds_max);
+    }
+
     pub fn slice(self: *const ActivationSet) []const NamedFd {
-        return self.entries[0..self.count];
+        return self.entries[0..self.validCount()];
     }
 
     pub fn isAdopted(self: *const ActivationSet, index: u32) bool {
-        if (index >= self.count) return false;
+        if (index >= self.validCount()) return false;
         return (self.adopted_mask & (@as(u64, 1) << @intCast(index))) != 0;
     }
 
     pub fn markAdopted(self: *ActivationSet, index: u32) void {
-        assert(index < self.count);
+        if (index >= self.validCount()) return;
         self.adopted_mask |= @as(u64, 1) << @intCast(index);
     }
 
     /// Adopts the first unadopted descriptor with an exact case-insensitive name match.
     pub fn takeByName(self: *ActivationSet, name: []const u8) ?NamedFd {
         if (name.len == 0) return null;
-        for (0..self.count) |i| {
+        for (0..self.validCount()) |i| {
             const idx: u32 = @intCast(i);
             if (self.isAdopted(idx)) continue;
             if (std.ascii.eqlIgnoreCase(self.entries[i].name, name)) {
@@ -153,7 +157,7 @@ pub const ActivationSet = struct {
     /// Adopts the first unadopted descriptor classified under `role`.
     pub fn takeByRole(self: *ActivationSet, role: FdRole) ?NamedFd {
         if (role == .unknown) return null;
-        for (0..self.count) |i| {
+        for (0..self.validCount()) |i| {
             const idx: u32 = @intCast(i);
             if (self.isAdopted(idx)) continue;
             if (self.entries[i].role == role) {
@@ -166,7 +170,7 @@ pub const ActivationSet = struct {
 
     /// Adopts the descriptor at `index` if it is unnamed and not yet adopted.
     pub fn takeUnnamed(self: *ActivationSet, index: u32) ?NamedFd {
-        if (index >= self.count) return null;
+        if (index >= self.validCount()) return null;
         if (self.isAdopted(index)) return null;
         if (self.entries[index].name.len != 0) return null;
         self.markAdopted(index);
@@ -177,10 +181,32 @@ pub const ActivationSet = struct {
     /// matches `want`. Used for backwards-compatible unnamed `LISTEN_FDS` sets
     /// (for example, one TCP socket plus one UDP/QUIC socket).
     pub fn takeUnnamedByTransport(self: *ActivationSet, want: enum { tcp, udp, unix }) ?NamedFd {
-        for (0..self.count) |i| {
+        for (0..self.validCount()) |i| {
             const idx: u32 = @intCast(i);
             if (self.isAdopted(idx)) continue;
             if (self.entries[i].name.len != 0) continue;
+            const kind = classifySocketPosix(self.entries[i].fd);
+            const matched = switch (want) {
+                .tcp => kind.isTcp(),
+                .udp => kind.isUdp(),
+                .unix => kind == .unix_stream,
+            };
+            if (matched) {
+                self.markAdopted(idx);
+                return self.entries[i];
+            }
+        }
+        return null;
+    }
+
+    /// Adopts the first unadopted descriptor whose classified role is `.unknown`
+    /// (including unnamed descriptors and legacy systemd unit names) and whose
+    /// live POSIX socket type matches `want`.
+    pub fn takeUnknownByTransport(self: *ActivationSet, want: enum { tcp, udp, unix }) ?NamedFd {
+        for (0..self.validCount()) |i| {
+            const idx: u32 = @intCast(i);
+            if (self.isAdopted(idx)) continue;
+            if (self.entries[i].role != .unknown) continue;
             const kind = classifySocketPosix(self.entries[i].fd);
             const matched = switch (want) {
                 .tcp => kind.isTcp(),
@@ -200,7 +226,7 @@ pub const ActivationSet = struct {
     pub fn closeUnusedPosix(self: *ActivationSet) u32 {
         if (comptime builtin.os.tag == .windows or builtin.os.tag == .freestanding) return 0;
         var closed: u32 = 0;
-        for (0..self.count) |i| {
+        for (0..self.validCount()) |i| {
             const idx: u32 = @intCast(i);
             if (self.isAdopted(idx)) continue;
             if (self.entries[i].fd >= 0) {
@@ -276,6 +302,8 @@ pub fn parseEnvWithNames(
     return set;
 }
 
+/// Sets `FD_CLOEXEC` on an inherited POSIX socket descriptor so child processes
+/// (such as helper resolvers) never inherit listening sockets.
 /// Duplicates an open POSIX descriptor (`dup(2)`), returning the new descriptor.
 pub fn dupFdPosix(fd: i32) error{DupFailed}!i32 {
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .freestanding) return error.DupFailed;
@@ -297,8 +325,6 @@ pub fn isFdOpenPosix(fd: i32) bool {
     return std.posix.errno(std.posix.system.fcntl(fd, std.posix.F.GETFD, @as(usize, 0))) == .SUCCESS;
 }
 
-/// Sets `FD_CLOEXEC` on an inherited POSIX socket descriptor so child processes
-/// (such as helper resolvers) never inherit listening sockets.
 pub fn setCloexecPosix(fd: i32) bool {
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .freestanding) return true;
     if (fd < 0) return false;
@@ -385,6 +411,62 @@ pub fn queryBoundPortPosix(fd: i32, fallback_port: u16) u16 {
         return std.mem.bigToNative(u16, sin6.port);
     }
     return fallback_port;
+}
+
+/// Returns true iff `fd` is a non-abstract, filesystem-bound `AF_UNIX` socket
+/// owned by the current effective UID with exact `0600` (owner-only) permissions.
+pub fn isOwnerOnlyUnixSocketPosix(fd: i32) bool {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .freestanding) return false;
+    if (fd < 0) return false;
+    var sun: std.posix.sockaddr.un = std.mem.zeroes(std.posix.sockaddr.un);
+    var sun_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.un);
+    if (std.posix.errno(std.posix.system.getsockname(fd, @ptrCast(&sun), &sun_len)) != .SUCCESS) {
+        return false;
+    }
+    if (sun.family != std.posix.AF.UNIX) return false;
+    const path_offset = @offsetOf(std.posix.sockaddr.un, "path");
+    if (sun_len <= path_offset) return false;
+    const max_len = @min(@as(usize, @intCast(sun_len)) - path_offset, sun.path.len);
+    if (max_len == 0 or sun.path[0] == 0) return false;
+
+    var path_len: usize = 0;
+    while (path_len < max_len and sun.path[path_len] != 0) : (path_len += 1) {}
+    if (path_len == 0) return false;
+
+    var path_buf: [sun.path.len + 1]u8 = @splat(0);
+    @memcpy(path_buf[0..path_len], sun.path[0..path_len]);
+    const path_z: [*:0]const u8 = @ptrCast(&path_buf);
+
+    if (comptime builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
+        const mask = std.os.linux.STATX{ .TYPE = true, .MODE = true, .UID = true };
+        if (std.posix.errno(std.os.linux.statx(
+            std.os.linux.AT.FDCWD,
+            path_z,
+            std.os.linux.AT.SYMLINK_NOFOLLOW,
+            mask,
+            &stx,
+        )) != .SUCCESS) {
+            return false;
+        }
+        if ((stx.mode & std.posix.S.IFMT) != std.posix.S.IFSOCK) return false;
+        if ((stx.mode & 0o777) != 0o600) return false;
+        if (stx.uid != std.posix.system.geteuid()) return false;
+    } else {
+        var st: std.posix.Stat = undefined;
+        if (std.posix.errno(std.posix.system.fstatat(
+            std.posix.AT.FDCWD,
+            path_z,
+            &st,
+            std.posix.AT.SYMLINK_NOFOLLOW,
+        )) != .SUCCESS) {
+            return false;
+        }
+        if ((st.mode & std.posix.S.IFMT) != std.posix.S.IFSOCK) return false;
+        if ((st.mode & 0o777) != 0o600) return false;
+        if (st.uid != std.posix.system.geteuid()) return false;
+    }
+    return true;
 }
 
 test "LISTEN_FDS parses matching PID, ignores mismatched PID, and enforces cap" {
@@ -479,4 +561,58 @@ test "POSIX socket classification, loopback verification, cloexec, and unused fd
     // Adopted TCP fd remains valid until explicitly closed.
     try std.testing.expectEqual(SocketKind.tcp_inet, classifySocketPosix(tcp_fd));
     _ = std.posix.system.close(tcp_fd);
+}
+
+test "ActivationSet enforces runtime bounds even with out-of-range count or index" {
+    var set = ActivationSet{ .count = listen_fds_max + 17 };
+    try std.testing.expectEqual(@as(usize, listen_fds_max), set.slice().len);
+    try std.testing.expect(!set.isAdopted(listen_fds_max));
+    try std.testing.expect(!set.isAdopted(listen_fds_max + 5));
+    // Must not trap or invoke UB in any build mode.
+    set.markAdopted(listen_fds_max);
+    set.markAdopted(listen_fds_max + 5);
+    try std.testing.expectEqual(@as(u64, 0), set.adopted_mask);
+}
+
+test "isOwnerOnlyUnixSocketPosix distinguishes 0600 and 0666 Unix sockets" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .freestanding) return;
+
+    const path_0600 = "/tmp/sluice-listen-fds-0600.sock";
+    const path_0666 = "/tmp/sluice-listen-fds-0666.sock";
+    _ = std.posix.system.unlink(path_0600);
+    _ = std.posix.system.unlink(path_0666);
+    defer _ = std.posix.system.unlink(path_0600);
+    defer _ = std.posix.system.unlink(path_0666);
+
+    const bindUnixAt = struct {
+        fn call(path: []const u8, mode: std.posix.mode_t) !i32 {
+            const rc = std.posix.system.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
+            try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+            const fd: i32 = @intCast(rc);
+            errdefer _ = std.posix.system.close(fd);
+            var sun: std.posix.sockaddr.un = std.mem.zeroes(std.posix.sockaddr.un);
+            sun.family = std.posix.AF.UNIX;
+            @memcpy(sun.path[0..path.len], path);
+            const addr_len: std.posix.socklen_t = @intCast(@offsetOf(std.posix.sockaddr.un, "path") + path.len + 1);
+            try std.testing.expectEqual(
+                std.posix.E.SUCCESS,
+                std.posix.errno(std.posix.system.bind(fd, @ptrCast(&sun), addr_len)),
+            );
+            var pz: [108]u8 = @splat(0);
+            @memcpy(pz[0..path.len], path);
+            try std.testing.expectEqual(
+                std.posix.E.SUCCESS,
+                std.posix.errno(std.posix.system.chmod(@ptrCast(&pz), mode)),
+            );
+            return fd;
+        }
+    }.call;
+
+    const fd_0600 = try bindUnixAt(path_0600, 0o600);
+    defer _ = std.posix.system.close(fd_0600);
+    try std.testing.expect(isOwnerOnlyUnixSocketPosix(fd_0600));
+
+    const fd_0666 = try bindUnixAt(path_0666, 0o666);
+    defer _ = std.posix.system.close(fd_0666);
+    try std.testing.expect(!isOwnerOnlyUnixSocketPosix(fd_0666));
 }

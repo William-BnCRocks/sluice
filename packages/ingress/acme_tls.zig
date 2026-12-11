@@ -249,9 +249,13 @@ pub const H3Job = struct {
     tls_slot: *http_wire.quic_h3.H3ContextSlot,
     auth: admin_handlers.H3Auth,
     h3_max: u32,
+    draining: ?*const std.atomic.Value(bool) = null,
+    active_peers: ?*std.atomic.Value(u32) = null,
+    done: ?*std.atomic.Value(bool) = null,
 };
 
 pub fn h3WorkerMain(job: H3Job) void {
+    defer if (job.done) |d| d.store(true, .release);
     if (job.h3_max == 0) return;
     var auth = job.auth;
     http_wire.quic_h3.serveH3WithSource(
@@ -260,7 +264,11 @@ pub fn h3WorkerMain(job: H3Job) void {
         .{ .reloadable = job.tls_slot },
         .{ .request = admin_handlers.h3AppDispatch },
         &auth,
-        .{ .max_exchanges = job.h3_max },
+        .{
+            .max_exchanges = job.h3_max,
+            .draining = job.draining,
+            .active_peers = job.active_peers,
+        },
     ) catch {};
 }
 

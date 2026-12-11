@@ -156,12 +156,17 @@ pub const AdminListener = struct {
     /// Adopts an inherited admin listener descriptor (from systemd `LISTEN_FDS`
     /// / `LISTEN_FDNAMES`). Supports `AF_UNIX` stream sockets and loopback-only
     /// TCP sockets; rejects non-loopback TCP sockets with
-    /// `error.AdminListenMustBeLoopback` (fail-closed).
-    pub fn adoptInheritedFd(fd: i32) !AdminListener {
+    /// `error.AdminListenMustBeLoopback` and rejects tokenless `AF_UNIX`
+    /// adoption unless the socket path is non-abstract, owner-only (`0600`),
+    /// and owned by the current effective UID (`error.InsecureAdminUnixSocket`).
+    pub fn adoptInheritedFd(fd: i32, has_admin_token: bool) !AdminListener {
         if (comptime builtin.os.tag == .windows) return error.UnixSocketUnsupported;
         const kind = core_io.listen_fds.classifySocketPosix(fd);
         switch (kind) {
             .unix_stream => {
+                if (!has_admin_token and !core_io.listen_fds.isOwnerOnlyUnixSocketPosix(fd)) {
+                    return error.InsecureAdminUnixSocket;
+                }
                 const listener = try core_io.unix_listener.UnixListener.fromInheritedFd(@intCast(fd));
                 default_storage.closeAll();
                 return .{
@@ -884,4 +889,47 @@ test "AdminListener handles Expect: 100-continue, health query strings, metrics 
         }
         try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
     }
+}
+
+test "AdminListener.adoptInheritedFd rejects world-accessible Unix socket without bearer token" {
+    if (comptime builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+
+    const path = "/tmp/sluice-admin-inherit-0666.sock";
+    _ = std.posix.system.unlink(path);
+    defer _ = std.posix.system.unlink(path);
+
+    const rc = std.posix.system.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+    const fd: i32 = @intCast(rc);
+    var fd_owned = true;
+    defer if (fd_owned) {
+        _ = std.posix.system.close(fd);
+    };
+
+    var sun: std.posix.sockaddr.un = std.mem.zeroes(std.posix.sockaddr.un);
+    sun.family = std.posix.AF.UNIX;
+    @memcpy(sun.path[0..path.len], path);
+    const addr_len: std.posix.socklen_t = @intCast(@offsetOf(std.posix.sockaddr.un, "path") + path.len + 1);
+    try std.testing.expectEqual(
+        std.posix.E.SUCCESS,
+        std.posix.errno(std.posix.system.bind(fd, @ptrCast(&sun), addr_len)),
+    );
+    try std.testing.expectEqual(
+        std.posix.E.SUCCESS,
+        std.posix.errno(std.posix.system.chmod(path, 0o666)),
+    );
+    try std.testing.expectEqual(
+        std.posix.E.SUCCESS,
+        std.posix.errno(std.posix.system.listen(fd, 8)),
+    );
+
+    try std.testing.expectError(
+        error.InsecureAdminUnixSocket,
+        AdminListener.adoptInheritedFd(fd, false),
+    );
+
+    var adopted_with_token = try AdminListener.adoptInheritedFd(fd, true);
+    fd_owned = false;
+    adopted_with_token.deinit(io);
 }
