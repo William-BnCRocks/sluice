@@ -319,7 +319,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
 
     if (routes_path) |path| {
         if (state.global_proxy_config.route_count != 0) return error.CompetingProxyTables;
-        if (config.admin_unix == null and (admin_token == null or admin_token.?.len == 0)) return error.ManagedRoutesRequireAdminToken;
         const raw = try state.routes.readDocument(allocator, io, path);
         defer allocator.free(raw);
         var why: ?http_server.route_preview.Diagnostic = null;
@@ -480,6 +479,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
 
     var activation: ?core_io.listen_fds.ActivationSet = config.inherited_fds orelse
         (if (config.use_inherited_listen_fd) try detectInheritedListenFds() else null);
+    if (activation) |*act| {
+        try act.validateUniqueFds();
+    }
     defer if (activation) |*act| {
         _ = act.closeUnusedPosix();
     };
@@ -534,6 +536,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     }
     defer if (isolated_admin) |*al| al.deinit(io);
 
+    if (routes_path != null and (admin_token == null or admin_token.?.len == 0)) {
+        const unix_admin_active = if (isolated_admin) |al| al.mode == .unix else false;
+        if (!unix_admin_active) return error.ManagedRoutesRequireAdminToken;
+    }
+
     var companion_http: ?http_companion.HttpCompanionListener = null;
     const inherited_http_fd: ?i32 = if (activation) |*act|
         if (act.takeByRole(.http)) |entry| entry.fd else null
@@ -571,12 +578,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         break :blk null;
     } else null) else null;
     if (inherited_quic_fd) |fd| {
-        if (!core_io.listen_fds.classifySocketPosix(fd).isUdp()) {
+        if (core_io.listen_fds.classifySocketPosix(fd) != .udp_inet) {
+            core_io.poller.closeSocket(@intCast(fd));
+            return error.InvalidInheritedSocket;
+        }
+        const quic_port = core_io.listen_fds.queryBoundPortPosix(fd, 0);
+        if (quic_port == 0) {
             core_io.poller.closeSocket(@intCast(fd));
             return error.InvalidInheritedSocket;
         }
         adopted_any_fd = true;
-        const quic_port = core_io.listen_fds.queryBoundPortPosix(fd, listener.bound_addr.port);
         h3_udp = core_io.os_driver.UdpSocket.fromInheritedFd(
             @intCast(fd),
             .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = quic_port },
@@ -592,6 +603,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         _ = act.closeUnusedPosix();
     }
 
+    var h3_draining = std.atomic.Value(bool).init(false);
     var h3_active_peers = std.atomic.Value(u32).init(0);
     var h3_worker_done = std.atomic.Value(bool).init(false);
     var h3_task: ?std.Io.Future(void) = null;
@@ -606,7 +618,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             .tls_slot = &h3_slot.?,
             .auth = .{ .io = io, .token = admin_token, .require_client_cert = require_client_cert, .cors_origin = cors_origin },
             .h3_max = h3_max,
-            .draining = &state.global_draining,
+            .draining = &h3_draining,
             .active_peers = &h3_active_peers,
             .done = &h3_worker_done,
         }});
@@ -666,7 +678,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         if (is_draining) app.beginDrain();
 
         if (is_draining or hit_max or listener_invalid_draining) {
-            state.global_draining.store(true, .release);
+            h3_draining.store(true, .release);
             pump.stopAccepting();
             if (!listener_closed) {
                 listener.close(io);
