@@ -18,6 +18,10 @@ pub const AcceptPeerOutcome = poller.AcceptPeerOutcome;
 pub const CancelToken = poller.CancelToken;
 pub const pump = @import("pump.zig");
 pub const SimStreamPair = @import("sim_stream.zig").SimStreamPair;
+pub const sim_stream_net = @import("sim_stream_net.zig");
+pub const SimStream = sim_stream_net.SimStream;
+pub const SimStreamConfig = sim_stream_net.Config;
+pub const SimStreamFaultKnobs = sim_stream_net.FaultKnobs;
 pub const tcp_pump = @import("tcp_pump.zig");
 pub const TcpPump = tcp_pump.TcpPump;
 const assert = std.debug.assert;
@@ -735,14 +739,32 @@ pub fn SimNet(comptime queue_max: u32) type {
             return purged;
         }
 
+        fn matchAny(_: void, _: Address, _: []const u8) bool {
+            return true;
+        }
+
         /// Delivers the due packet for `target` (`deliver_at_ns <= now_ns`) with the smallest
         /// `(deliver_at_ns, seq)` tuple so ties always resolve in send order.
         /// Any due packet whose link or endpoint node is currently partitioned is dropped in place.
         pub fn recvFor(self: *Self, target: Address, out_buf: []u8) ?RecvResult {
+            return self.recvForMatching(target, out_buf, {}, matchAny);
+        }
+
+        /// Like `recvFor`, but only considers due packets for `target` accepted by `match_fn`.
+        /// Non-matching packets (for example sibling connections multiplexed on the same address)
+        /// remain queued in `SimNet` untouched.
+        pub fn recvForMatching(
+            self: *Self,
+            target: Address,
+            out_buf: []u8,
+            ctx: anytype,
+            comptime match_fn: fn (@TypeOf(ctx), Address, []const u8) bool,
+        ) ?RecvResult {
             while (true) {
                 var best_slot: ?*Packet = null;
                 for (&self.queue) |*slot| {
                     if (!slot.occupied or slot.deliver_at_ns > self.now_ns or !slot.to.eql(target)) continue;
+                    if (!match_fn(ctx, slot.from, slot.payload[0..slot.len])) continue;
                     if (best_slot) |best| {
                         if (slot.deliver_at_ns < best.deliver_at_ns or
                             (slot.deliver_at_ns == best.deliver_at_ns and slot.seq < best.seq))
@@ -959,4 +981,5 @@ test {
     _ = pump;
     _ = tcp_pump;
     _ = SimStreamPair;
+    _ = sim_stream_net;
 }
