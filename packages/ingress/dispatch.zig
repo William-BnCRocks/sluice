@@ -282,25 +282,39 @@ pub fn dispatchPumpRequestWithOptions(
                 observation.respond(pump, ev, &.{ .status = 425 }) catch {};
                 return;
             }
-            const slot = state.acquireStaticBufSlot() orelse {
-                observation.respond(pump, ev, &.{ .status = 503 }) catch {};
-                return;
-            };
+            const inline_limit = endpoints.routeControlInlineLimit(ev.stream_id, allow_origin);
+            const is_readback = parsed_head.method == .GET and std.mem.eql(u8, request_path, "/admin/routes");
+            var diagnostic: [192]u8 = undefined;
+            const max_reply_bytes: usize = if (is_readback) control.active.raw.len else diagnostic.len;
+            const slot: ?*state.StaticBufSlot = if (max_reply_bytes > inline_limit)
+                state.acquireStaticBufSlot() orelse {
+                    var busy = http_server.Response{
+                        .status = 503,
+                        .content_type = "application/json",
+                        .body = .{ .slice = "{\"error\":\"response buffers busy\"}" },
+                    };
+                    if (allow_origin) |origin| {
+                        _ = busy.addHeader("Access-Control-Allow-Origin", origin);
+                        _ = busy.addHeader("Access-Control-Expose-Headers", "ETag, Idempotency-Key");
+                    }
+                    _ = busy.addHeader("Cache-Control", "no-store");
+                    observation.respond(pump, ev, &busy) catch {};
+                    return;
+                }
+            else
+                null;
             observation.admission.route = .{ .local = .routes };
             const prior_tag = control.tag;
-            var diagnostic: [192]u8 = undefined;
             const reply = control.handle(io, @tagName(parsed_head.method), request_path, req_slice[parsed_head.body_offset..], .{
                 .file_digest = endpoints.findHeaderValue(req_slice, "Sluice-Route-File-SHA256"),
                 .base = endpoints.findHeaderValue(req_slice, "If-Match"),
                 .operation_id = endpoints.findHeaderValue(req_slice, "Idempotency-Key"),
             }, &diagnostic);
             if (!std.mem.eql(u8, &prior_tag, &control.tag)) state.installRouteMeters();
-            @memcpy(slot.data[0..reply.body.len], reply.body);
-            slot.len = reply.body.len;
             var response = http_server.Response{
                 .status = reply.status,
                 .content_type = "application/json",
-                .body = .{ .stream = .{ .ctx = slot, .nextFn = state.StaticBufSlot.nextFn, .releaseFn = state.StaticBufSlot.releaseFn } },
+                .body = .{ .slice = reply.body },
             };
             if (allow_origin) |origin| {
                 _ = response.addHeader("Access-Control-Allow-Origin", origin);
@@ -309,9 +323,27 @@ pub fn dispatchPumpRequestWithOptions(
             _ = response.addHeader("ETag", &control.tag);
             _ = response.addHeader("Cache-Control", "no-store");
             if (control.operation_len != 0) _ = response.addHeader("Idempotency-Key", control.operation());
-            observation.respond(pump, ev, &response) catch {
-                state.StaticBufSlot.releaseFn(slot);
-            };
+            if (slot) |buf_slot| {
+                if (reply.body.len <= inline_limit) {
+                    observation.respond(pump, ev, &response) catch {};
+                    state.StaticBufSlot.releaseFn(buf_slot);
+                } else {
+                    std.debug.assert(reply.body.len <= buf_slot.data.len);
+                    @memcpy(buf_slot.data[0..reply.body.len], reply.body);
+                    buf_slot.len = reply.body.len;
+                    response.body = .{ .stream = .{
+                        .ctx = buf_slot,
+                        .nextFn = state.StaticBufSlot.nextFn,
+                        .releaseFn = state.StaticBufSlot.releaseFn,
+                    } };
+                    observation.respond(pump, ev, &response) catch |err| {
+                        if (err != error.H2SubmitFailed) state.StaticBufSlot.releaseFn(buf_slot);
+                    };
+                }
+            } else {
+                std.debug.assert(reply.body.len <= inline_limit);
+                observation.respond(pump, ev, &response) catch {};
+            }
             return;
         }
     }
@@ -547,4 +579,8 @@ pub fn dispatchPumpRequestWithOptions(
             if (resp.body.stream.releaseFn) |release| release(resp.body.stream.ctx);
         }
     };
+}
+
+test {
+    _ = @import("route_control_dispatch_test.zig");
 }

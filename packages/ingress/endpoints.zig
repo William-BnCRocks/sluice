@@ -191,6 +191,14 @@ pub fn inlineResponseLimit(stream_id: i32, allow_origin: ?[]const u8) usize {
     return 8192;
 }
 
+pub fn routeControlInlineLimit(stream_id: i32, allow_origin: ?[]const u8) usize {
+    if (stream_id > 0) return http_server.stream_pump.h2_resp_buf_bytes;
+    const origin_len: usize = if (allow_origin) |origin| origin.len else 0;
+    const reserved = 1024 + origin_len;
+    if (reserved >= http_server.stream_pump.h1_resp_head_bytes) return 0;
+    return @min(8192, http_server.stream_pump.h1_resp_head_bytes - reserved);
+}
+
 const JailedOpenError = error{
     NotFound,
     IsDir,
