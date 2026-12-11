@@ -162,7 +162,7 @@ const SavedShutdownSignals = struct {
     }
 };
 
-fn detectInheritedListenFds() ?core_io.listen_fds.ActivationSet {
+fn detectInheritedListenFds() core_io.listen_fds.ActivationError!?core_io.listen_fds.ActivationSet {
     if (builtin.os.tag == .windows) return null;
     if (inherited_listen_fd_consumed.load(.acquire)) return null;
     const raw_fds = std.c.getenv("LISTEN_FDS") orelse return null;
@@ -172,7 +172,7 @@ fn detectInheritedListenFds() ?core_io.listen_fds.ActivationSet {
     const pid_slice: ?[]const u8 = if (raw_pid) |p| std.mem.span(p) else null;
     const names_slice: ?[]const u8 = if (raw_names) |n| std.mem.span(n) else null;
     const self_pid: i32 = @intCast(std.c.getpid());
-    const set = (core_io.listen_fds.parseEnvWithNames(@intCast(self_pid), pid_slice, fds_slice, names_slice) catch return null) orelse return null;
+    const set = (try core_io.listen_fds.parseEnvWithNames(@intCast(self_pid), pid_slice, fds_slice, names_slice)) orelse return null;
     if (set.count == 0) return null;
     if (inherited_listen_fd_consumed.swap(true, .acq_rel)) return null;
     return set;
@@ -479,7 +479,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     }
 
     var activation: ?core_io.listen_fds.ActivationSet = config.inherited_fds orelse
-        (if (config.use_inherited_listen_fd) detectInheritedListenFds() else null);
+        (if (config.use_inherited_listen_fd) try detectInheritedListenFds() else null);
     defer if (activation) |*act| {
         _ = act.closeUnusedPosix();
     };
@@ -487,21 +487,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
 
     const inherited_https_fd: ?i32 = if (activation) |*act| blk: {
         if (act.takeByRole(.https)) |entry| break :blk entry.fd;
-        if (!act.has_names) {
-            if (act.takeUnnamedByTransport(.tcp)) |entry| break :blk entry.fd;
-            if (act.takeUnnamed(0)) |entry| break :blk entry.fd;
-        }
+        if (act.takeUnknownByTransport(.tcp)) |entry| break :blk entry.fd;
         break :blk null;
     } else null;
     if (inherited_https_fd != null) adopted_any_fd = true;
 
-    var listener = if (inherited_https_fd) |fd|
-        core_io.os_driver.TcpListener.fromInheritedFd(
+    var listener = if (inherited_https_fd) |fd| blk: {
+        if (!core_io.listen_fds.classifySocketPosix(fd).isTcp()) {
+            core_io.poller.closeSocket(@intCast(fd));
+            return error.InvalidInheritedSocket;
+        }
+        break :blk core_io.os_driver.TcpListener.fromInheritedFd(
             @intCast(fd),
             .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = core_io.listen_fds.queryBoundPortPosix(fd, port) },
-        )
-    else
-        try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port }, 128);
+        );
+    } else try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port }, 128);
     var listener_closed = false;
     defer if (!listener_closed) listener.close(io);
     const saved_signals = if (config.install_signal_handlers) SavedShutdownSignals.install() else SavedShutdownSignals{};
@@ -514,7 +514,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         null;
     if (inherited_admin_fd) |fd| {
         adopted_any_fd = true;
-        isolated_admin = admin_listener.AdminListener.adoptInheritedFd(fd) catch |err| {
+        isolated_admin = admin_listener.AdminListener.adoptInheritedFd(fd, admin_token != null) catch |err| {
             core_io.poller.closeSocket(@intCast(fd));
             return err;
         };
@@ -565,14 +565,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     var h3_slot: ?http_wire.quic_h3.H3ContextSlot = null;
     defer if (h3_slot) |slot| http_wire.quic_h3.deinitH3ServerContext(slot.current);
     var h3_udp: ?core_io.os_driver.UdpSocket = null;
-    const inherited_quic_fd: ?i32 = if (activation) |*act| blk: {
+    const inherited_quic_fd: ?i32 = if (h3_max > 0) (if (activation) |*act| blk: {
         if (act.takeByRole(.quic)) |entry| break :blk entry.fd;
-        if (!act.has_names) {
-            if (act.takeUnnamedByTransport(.udp)) |entry| break :blk entry.fd;
-        }
+        if (act.takeUnknownByTransport(.udp)) |entry| break :blk entry.fd;
         break :blk null;
-    } else null;
+    } else null) else null;
     if (inherited_quic_fd) |fd| {
+        if (!core_io.listen_fds.classifySocketPosix(fd).isUdp()) {
+            core_io.poller.closeSocket(@intCast(fd));
+            return error.InvalidInheritedSocket;
+        }
         adopted_any_fd = true;
         const quic_port = core_io.listen_fds.queryBoundPortPosix(fd, listener.bound_addr.port);
         h3_udp = core_io.os_driver.UdpSocket.fromInheritedFd(
@@ -590,6 +592,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         _ = act.closeUnusedPosix();
     }
 
+    var h3_active_peers = std.atomic.Value(u32).init(0);
+    var h3_worker_done = std.atomic.Value(bool).init(false);
     var h3_task: ?std.Io.Future(void) = null;
     defer if (h3_task) |*task| task.cancel(io);
     if (h3_max > 0 and h3_udp != null) {
@@ -602,6 +606,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             .tls_slot = &h3_slot.?,
             .auth = .{ .io = io, .token = admin_token, .require_client_cert = require_client_cert, .cors_origin = cors_origin },
             .h3_max = h3_max,
+            .draining = &state.global_draining,
+            .active_peers = &h3_active_peers,
+            .done = &h3_worker_done,
         }});
     }
 
@@ -659,6 +666,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         if (is_draining) app.beginDrain();
 
         if (is_draining or hit_max or listener_invalid_draining) {
+            state.global_draining.store(true, .release);
             pump.stopAccepting();
             if (!listener_closed) {
                 listener.close(io);
@@ -666,6 +674,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             }
             if (companion_http) |*ch| ch.stopAccepting(io);
             if (isolated_admin) |*al| al.stopAccepting(io);
+            const h3_idle = h3_task == null or h3_worker_done.load(.acquire) or h3_active_peers.load(.acquire) == 0;
+            if (h3_idle) {
+                if (h3_task) |*task| {
+                    task.cancel(io);
+                    h3_task = null;
+                }
+                if (h3_udp) |*u| {
+                    u.close(io);
+                    h3_udp = null;
+                }
+            }
             const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (drain_deadline_ns == null) {
                 const admitted = if (state.queued_origins) |scheduler| scheduler.latestDeadline(now_ns) else now_ns;
@@ -673,7 +692,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             }
             const admin_idle = isolated_admin == null or !isolated_admin.?.hasActivePeers();
             const http_idle = companion_http == null or !companion_http.?.hasActivePeers();
-            if ((pump.activeCount() == 0 and admin_idle and http_idle) or now_ns >= drain_deadline_ns.?) {
+            if ((pump.activeCount() == 0 and admin_idle and http_idle and h3_idle) or now_ns >= drain_deadline_ns.?) {
                 if (listener_invalid_draining and !is_draining and !hit_max) {
                     return error.AcceptFailed;
                 }
@@ -1469,6 +1488,108 @@ test "zero-downtime socket handover: old instance drains while new instance acce
         }
         try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 308 Permanent Redirect\r\n"));
         try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "/gen-b") != null);
+        beginDrain();
+    }
+}
+
+test "inherited activation rejects mismatched socket transport and closes unused quic fd when h3_max is zero" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return;
+    state.initGlobalDefaults();
+    defer state.initGlobalDefaults();
+    const io = std.testing.io;
+
+    // Passing a UDP socket labeled "https" must fail closed with InvalidInheritedSocket.
+    {
+        const udp_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
+        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(udp_rc));
+        const udp_fd: i32 = @intCast(udp_rc);
+        var sin = std.posix.sockaddr.in{
+            .family = std.posix.AF.INET,
+            .port = 0,
+            .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+        };
+        try std.testing.expectEqual(
+            std.posix.E.SUCCESS,
+            std.posix.errno(std.posix.system.bind(udp_fd, @ptrCast(&sin), @sizeOf(std.posix.sockaddr.in))),
+        );
+        const set = try core_io.listen_fds.ActivationSet.fromSlice(&.{
+            .{ .fd = udp_fd, .name = "https" },
+        });
+        try std.testing.expectError(error.InvalidInheritedSocket, run(std.testing.allocator, io, .{
+            .port = 0,
+            .install_signal_handlers = false,
+            .use_inherited_listen_fd = false,
+            .inherited_fds = set,
+        }));
+        try std.testing.expect(!core_io.listen_fds.isFdOpenPosix(udp_fd));
+    }
+
+    // Legacy unit name (role .unknown) falls back by transport for HTTPS, and an
+    // inherited QUIC fd is closed immediately when h3_max == 0.
+    {
+        const https_sock = try bindDetachedLoopbackTcpFd(io);
+        const udp_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
+        try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(udp_rc));
+        const quic_fd: i32 = @intCast(udp_rc);
+        var sin = std.posix.sockaddr.in{
+            .family = std.posix.AF.INET,
+            .port = 0,
+            .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+        };
+        try std.testing.expectEqual(
+            std.posix.E.SUCCESS,
+            std.posix.errno(std.posix.system.bind(quic_fd, @ptrCast(&sin), @sizeOf(std.posix.sockaddr.in))),
+        );
+        const set = try core_io.listen_fds.ActivationSet.fromSlice(&.{
+            .{ .fd = https_sock.fd, .name = "sluice.socket" },
+            .{ .fd = quic_fd, .name = "quic" },
+        });
+        var bound_port = std.atomic.Value(u16).init(0);
+        var err_seen = std.atomic.Value(bool).init(false);
+        var stop = std.atomic.Value(bool).init(false);
+
+        const Ctx = struct {
+            io: std.Io,
+            set: core_io.listen_fds.ActivationSet,
+            bound_port: *std.atomic.Value(u16),
+            err_seen: *std.atomic.Value(bool),
+            stop: *const std.atomic.Value(bool),
+            fn main(ctx: @This()) void {
+                run(std.testing.allocator, ctx.io, .{
+                    .port = 0,
+                    .h3_max = 0,
+                    .install_signal_handlers = false,
+                    .use_inherited_listen_fd = false,
+                    .inherited_fds = ctx.set,
+                    .bound_port = ctx.bound_port,
+                    .stop_requested = ctx.stop,
+                }) catch {
+                    ctx.err_seen.store(true, .release);
+                };
+            }
+        };
+
+        const th = try std.Thread.spawn(.{}, Ctx.main, .{Ctx{
+            .io = io,
+            .set = set,
+            .bound_port = &bound_port,
+            .err_seen = &err_seen,
+            .stop = &stop,
+        }});
+        defer th.join();
+        defer {
+            stop.store(true, .release);
+            beginDrain();
+        }
+
+        var spins: u32 = 0;
+        while (bound_port.load(.acquire) == 0 and !err_seen.load(.acquire) and spins < 400) : (spins += 1) {
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try std.testing.expect(!err_seen.load(.acquire));
+        try std.testing.expectEqual(https_sock.port, bound_port.load(.acquire));
+        // Unused QUIC fd must already be closed while the server is running.
+        try std.testing.expect(!core_io.listen_fds.isFdOpenPosix(quic_fd));
         beginDrain();
     }
 }
