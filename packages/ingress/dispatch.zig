@@ -327,8 +327,20 @@ pub fn dispatchPumpRequestWithOptions(
                 if (reply.body.len <= inline_limit) {
                     observation.respond(pump, ev, &response) catch {};
                     state.StaticBufSlot.releaseFn(buf_slot);
+                } else if (reply.body.len > buf_slot.data.len) {
+                    state.StaticBufSlot.releaseFn(buf_slot);
+                    var overflow = http_server.Response{
+                        .status = 500,
+                        .content_type = "application/json",
+                        .body = .{ .slice = "{\"error\":\"response buffer overflow\"}" },
+                    };
+                    if (allow_origin) |origin| {
+                        _ = overflow.addHeader("Access-Control-Allow-Origin", origin);
+                        _ = overflow.addHeader("Access-Control-Expose-Headers", "ETag, Idempotency-Key");
+                    }
+                    _ = overflow.addHeader("Cache-Control", "no-store");
+                    observation.respond(pump, ev, &overflow) catch {};
                 } else {
-                    std.debug.assert(reply.body.len <= buf_slot.data.len);
                     @memcpy(buf_slot.data[0..reply.body.len], reply.body);
                     buf_slot.len = reply.body.len;
                     response.body = .{ .stream = .{

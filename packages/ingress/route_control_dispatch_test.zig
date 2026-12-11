@@ -66,8 +66,14 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
         state.installRouteMeters();
     }
 
+    var release_slot_req = std.atomic.Value(bool).init(false);
+    var release_slot_ack = std.atomic.Value(bool).init(false);
     var held_slots: [state.global_static_buf_pool.len]?*state.StaticBufSlot = @splat(null);
-    defer for (&held_slots) |*slot_opt| {
+    defer for (&held_slots, 0..) |*slot_opt, idx| {
+        if (idx == 0 and release_slot_ack.load(.acquire)) {
+            slot_opt.* = null;
+            continue;
+        }
         if (slot_opt.*) |s| {
             state.StaticBufSlot.releaseFn(s);
             slot_opt.* = null;
@@ -104,11 +110,18 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
         done: *std.atomic.Value(bool),
         dispatched_count: *std.atomic.Value(u32),
         use_oversized_origin: *std.atomic.Value(bool),
+        release_slot_req: *std.atomic.Value(bool),
+        release_slot_ack: *std.atomic.Value(bool),
+        slot_to_release: *state.StaticBufSlot,
 
         fn run(ctx: @This()) void {
             var app: admin_handlers.AppServer = .{};
             var giant_origin: [11200]u8 = @splat('a');
             while (!ctx.done.load(.acquire)) {
+                if (ctx.release_slot_req.swap(false, .acq_rel)) {
+                    state.StaticBufSlot.releaseFn(ctx.slot_to_release);
+                    ctx.release_slot_ack.store(true, .release);
+                }
                 const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(ctx.io).nanoseconds));
                 ctx.pump.stepPoll(ctx.io, ctx.listener, 5, now_ns);
                 while (ctx.pump.pollEvent()) |ev| {
@@ -133,6 +146,9 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
         .done = &done,
         .dispatched_count = &dispatched_count,
         .use_oversized_origin = &use_oversized_origin,
+        .release_slot_req = &release_slot_req,
+        .release_slot_ack = &release_slot_ack,
+        .slot_to_release = held_slots[0].?,
     }});
     defer {
         done.store(true, .release);
@@ -325,8 +341,13 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
     try t.expect(std.mem.startsWith(u8, blocked_raw, "HTTP/1.1 503 "));
     try t.expectEqualSlices(u8, &tag_before_busy, &state.managed_routes.?.tag);
 
-    // 5. Release one slot: large GET /admin/routes now succeeds with the full large table.
-    state.StaticBufSlot.releaseFn(held_slots[0].?);
+    // 5. Release one slot on the pump thread: large GET /admin/routes now succeeds with the full large table.
+    release_slot_req.store(true, .release);
+    var ack_spins: usize = 0;
+    while (!release_slot_ack.load(.acquire) and ack_spins < 2000) : (ack_spins += 1) {
+        io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try t.expect(release_slot_ack.load(.acquire));
     held_slots[0] = null;
     const large_ok_raw = try H1Helper.exchange(io, addr, get_req, &resp_buf);
     try t.expect(std.mem.startsWith(u8, large_ok_raw, "HTTP/1.1 200 OK\r\n"));
@@ -335,15 +356,26 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
     var decoded_buf: [16384]u8 = undefined;
     var decoded_len: usize = 0;
     var pos: usize = 0;
+    var saw_end_chunk = false;
     while (pos < raw_body.len) {
         const line_end = std.mem.indexOfPos(u8, raw_body, pos, "\r\n") orelse return error.MalformedChunk;
         const sz = try std.fmt.parseInt(usize, raw_body[pos..line_end], 16);
         pos = line_end + 2;
-        if (sz == 0) break;
+        if (sz == 0) {
+            try t.expect(pos + 2 <= raw_body.len);
+            try t.expectEqualStrings("\r\n", raw_body[pos .. pos + 2]);
+            pos += 2;
+            saw_end_chunk = true;
+            break;
+        }
+        try t.expect(pos + sz + 2 <= raw_body.len);
         @memcpy(decoded_buf[decoded_len .. decoded_len + sz], raw_body[pos .. pos + sz]);
         decoded_len += sz;
+        try t.expectEqualStrings("\r\n", raw_body[pos + sz .. pos + sz + 2]);
         pos += sz + 2;
     }
+    try t.expect(saw_end_chunk);
+    try t.expectEqual(raw_body.len, pos);
     try t.expectEqualStrings(large, decoded_buf[0..decoded_len]);
 }
 
@@ -377,8 +409,14 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
             state.installRouteMeters();
         }
 
+        var release_slot_req = std.atomic.Value(bool).init(false);
+        var release_slot_ack = std.atomic.Value(bool).init(false);
         var held_slots: [state.global_static_buf_pool.len]?*state.StaticBufSlot = @splat(null);
-        defer for (&held_slots) |*slot_opt| {
+        defer for (&held_slots, 0..) |*slot_opt, idx| {
+            if (idx == 0 and release_slot_ack.load(.acquire)) {
+                slot_opt.* = null;
+                continue;
+            }
             if (slot_opt.*) |s| {
                 state.StaticBufSlot.releaseFn(s);
                 slot_opt.* = null;
@@ -410,10 +448,17 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
             pump: *state.ServerPump,
             listener: *core_io.os_driver.TcpListener,
             done: *std.atomic.Value(bool),
+            release_slot_req: *std.atomic.Value(bool),
+            release_slot_ack: *std.atomic.Value(bool),
+            slot_to_release: *state.StaticBufSlot,
 
             fn run(ctx: @This()) void {
                 var app: admin_handlers.AppServer = .{};
                 while (!ctx.done.load(.acquire)) {
+                    if (ctx.release_slot_req.swap(false, .acq_rel)) {
+                        state.StaticBufSlot.releaseFn(ctx.slot_to_release);
+                        ctx.release_slot_ack.store(true, .release);
+                    }
                     const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(ctx.io).nanoseconds));
                     ctx.pump.stepPoll(ctx.io, ctx.listener, 5, now_ns);
                     while (ctx.pump.pollEvent()) |ev| {
@@ -434,6 +479,9 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
             .pump = pump,
             .listener = &listener,
             .done = &done,
+            .release_slot_req = &release_slot_req,
+            .release_slot_ack = &release_slot_ack,
+            .slot_to_release = held_slots[0].?,
         }});
         defer {
             done.store(true, .release);
@@ -694,18 +742,21 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
             }
         };
 
+        var h2_owned = false;
         var tcp = try core_io.os_driver.TcpStream.connect(io, addr);
-        errdefer tcp.close(io);
+        errdefer if (!h2_owned) tcp.close(io);
         const ssl_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
-        errdefer c.SSL_CTX_free(ssl_ctx);
+        errdefer if (!h2_owned) c.SSL_CTX_free(ssl_ctx);
         const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
-        errdefer c.SSL_free(ssl);
+        errdefer if (!h2_owned) c.SSL_free(ssl);
         const h2_alpn = "\x02h2";
         try t.expectEqual(@as(c_int, 0), c.SSL_set_alpn_protos(ssl, h2_alpn.ptr, h2_alpn.len));
         var int_bio: ?*c.BIO = null;
         var net_bio: ?*c.BIO = null;
         try t.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&int_bio, 65536, &net_bio, 65536));
-        errdefer _ = c.BIO_free(net_bio);
+        errdefer if (!h2_owned) {
+            _ = c.BIO_free(net_bio);
+        };
         c.SSL_set_bio(ssl, int_bio, int_bio);
         c.SSL_set_connect_state(ssl);
 
@@ -727,6 +778,7 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
             .net_bio = net_bio.?,
             .sess = sess_ptr.?,
         };
+        h2_owned = true;
         defer {
             c.nghttp2_session_del(h2.sess);
             c.SSL_free(h2.ssl);
@@ -776,8 +828,13 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
         try t.expectEqualStrings(origin, r_busy.acao[0..r_busy.acao_len]);
         try t.expectEqualStrings("ETag, Idempotency-Key", r_busy.aceh[0..r_busy.aceh_len]);
 
-        // 5. Release one slot: large GET /admin/routes now succeeds with the full table.
-        state.StaticBufSlot.releaseFn(held_slots[0].?);
+        // 5. Release one slot on the pump thread: large GET /admin/routes now succeeds with the full table.
+        release_slot_req.store(true, .release);
+        var ack_spins: usize = 0;
+        while (!release_slot_ack.load(.acquire) and ack_spins < 2000) : (ack_spins += 1) {
+            io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        }
+        try t.expect(release_slot_ack.load(.acquire));
         held_slots[0] = null;
         const r_large_ok = try h2.submit(5, "GET", "/admin/routes", null, null, "");
         try h2.pumpUntil(io, r_large_ok);
