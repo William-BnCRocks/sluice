@@ -257,4 +257,22 @@ Control requests require the configured bearer token and a loopback connection. 
 
 On startup, `--cert-dir` reuses the active generation or an existing `fullchain.pem` and `privkey.pem` pair. An empty directory gets a self-signed localhost certificate when the filesystem supports file locking. Partial, unreadable or invalid certificate state stops startup so operators can repair it. On Linux Sluice creates its directories with mode 0700 and its keys with mode 0600. Existing directory and file permissions are preserved. An operator key may grant its service group read access. Executable keys, group-writable keys and keys accessible to other users are rejected. An interrupted first publication retries under the same lock using a fresh generation. Install legacy PEM files before starting the service, or hold its `.save.lock` during provisioning.
 
+### Zero-Downtime Restart & Socket Handover (`LISTEN_FDS` / `LISTEN_FDNAMES`)
+
+On POSIX targets, `sluice-server` (and `ingress.run`) adopts all pre-bound listening sockets passed by `systemd` or a custom process supervisor via `LISTEN_PID`, `LISTEN_FDS`, and `LISTEN_FDNAMES` (`sd_listen_fds_with_names` convention), sets `FD_CLOEXEC` on adopted descriptors, and closes any unadopted descriptors before entering the event loop.
+
+| `LISTEN_FDNAMES` token (case-insensitive) | Adopted listener | Notes |
+| --- | --- | --- |
+| `https`, `tls`, `public`, `sluice-https`, `sluice-tls` | Primary TLS 1.3 / H1 / H2 TCP listener | Falls back to the first unnamed TCP descriptor when `LISTEN_FDNAMES` is absent. |
+| `http`, `companion`, `redirect`, `sluice-http` | Companion plain-HTTP (`:80`) ACME HTTP-01 & `308` redirect listener | Uses the inherited bound port and redirects to the active HTTPS port (or `--http-redirect-port`). |
+| `admin`, `control`, `sluice-admin` | Isolated HTTP/1.1 admin listener (`AF_UNIX` stream or loopback TCP) | Non-loopback TCP descriptors are rejected fail-closed (`AdminListenMustBeLoopback`). |
+| `quic`, `h3`, `udp`, `sluice-quic`, `sluice-h3` | QUIC / HTTP/3 UDP listener | Falls back to the first unnamed UDP descriptor when `LISTEN_FDNAMES` is absent. |
+
+**Old-drains / new-accepts handover protocol:**
+
+1. The supervisor owns the listening sockets (for example via `systemd` `.socket` units with `FileDescriptorName=` or a parent process that `dup()`s its bound sockets across generations).
+2. To replace a running worker without dropping traffic, the supervisor signals the old process to drain (`SIGTERM` or `POST /admin/drain` on the isolated admin socket). The old process immediately closes its copies of the listening sockets (stopping `accept()` on HTTPS, companion HTTP, and isolated admin) while continuing to serve and flush in-flight requests until active peers finish or the drain deadline expires.
+3. Because the supervisor still holds the kernel listening sockets open, incoming TCP handshakes and queued requests remain in the kernel accept queue with zero `ECONNREFUSED` window.
+4. The supervisor starts the new `sluice-server` process with `LISTEN_PID`, `LISTEN_FDS`, and `LISTEN_FDNAMES` pointing to the same sockets; the new process adopts all roles and immediately drains the queued connections.
+
 Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project — see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, [`examples/core-https/`](examples/core-https/) for an HTTPS client on the zero-C-dependency `core` profile using the Zig standard-library TLS client, and [`examples/systemd/`](examples/systemd/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).

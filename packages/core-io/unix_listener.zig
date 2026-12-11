@@ -90,6 +90,22 @@ pub const UnixListener = struct {
         return self;
     }
 
+    /// Adopts an already-bound `AF_UNIX` `SOCK_STREAM` listener descriptor
+    /// (for example from systemd `LISTEN_FDS` / `LISTEN_FDNAMES`). Marks it
+    /// non-blocking and `FD_CLOEXEC` and intentionally leaves `path_len = 0`
+    /// so `close()` never unlinks a supervisor-managed socket path.
+    pub fn fromInheritedFd(fd: poller.SocketHandle) !UnixListener {
+        if (comptime builtin.os.tag == .windows) return error.UnixSocketUnsupported;
+        if (!poller.isValid(fd)) return error.InvalidFd;
+        if (!poller.setNonBlocking(fd)) return error.SocketConfigFailed;
+        poller.setCloseOnExec(fd);
+        return .{
+            .fd = fd,
+            .path_len = 0,
+            .has_bound_inode = false,
+        };
+    }
+
     pub fn handle(self: *const UnixListener) poller.SocketHandle {
         return self.fd;
     }
