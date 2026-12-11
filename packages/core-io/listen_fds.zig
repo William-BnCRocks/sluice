@@ -119,7 +119,20 @@ pub const ActivationSet = struct {
             if (item.name.len > 0) set.has_names = true;
         }
         set.count = @intCast(items.len);
+        try set.validateUniqueFds();
         return set;
+    }
+
+    pub fn validateUniqueFds(self: *const ActivationSet) ActivationError!void {
+        if (self.count > listen_fds_max) return error.TooManyFds;
+        const n: usize = @intCast(self.count);
+        for (0..n) |i| {
+            const fd = self.entries[i].fd;
+            if (fd < 0) return error.InvalidFd;
+            for (i + 1..n) |j| {
+                if (self.entries[j].fd == fd) return error.InvalidFd;
+            }
+        }
     }
 
     fn validCount(self: *const ActivationSet) u32 {

@@ -651,9 +651,12 @@ pub fn serveH3WithSource(
             error.Timeout => continue,
             else => return err,
         };
+        const draining_now = if (options.draining) |d| d.load(.acquire) else false;
+        const stop_now = quota_reached or draining_now;
 
         if (findMatchingSlot(slots, rx_buf[0..pkt.len], pkt.peer)) |idx| {
             const slot = &slots[idx];
+            if (stop_now and c.ngtcp2_conn_get_handshake_completed(slot.peer.conn) == 0) continue;
             const ts = quicTimestamp(io);
             const rrc = c.ngtcp2_conn_read_pkt(slot.peer.conn, &slot.srv_path, &pi, &rx_buf, pkt.len, ts);
             if (rrc == c.NGTCP2_ERR_CRYPTO) {
@@ -696,7 +699,7 @@ pub fn serveH3WithSource(
         }
 
         // Unmatched packet: admit only valid QUIC v1 Initials while accepting new peers.
-        if (stop_admitting) continue;
+        if (stop_now) continue;
         const hd = acceptCheckedQuicV1InitialHeader(rx_buf[0..pkt.len]) orelse continue;
         // Cap total active slots to at most one per source socket (unvalidated or
         // handshake-completed) so a single UDP socket cannot occupy multiple slots.
