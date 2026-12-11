@@ -18,6 +18,10 @@ pub const AcceptPeerOutcome = poller.AcceptPeerOutcome;
 pub const CancelToken = poller.CancelToken;
 pub const pump = @import("pump.zig");
 pub const SimStreamPair = @import("sim_stream.zig").SimStreamPair;
+pub const sim_stream_net = @import("sim_stream_net.zig");
+pub const SimStream = sim_stream_net.SimStream;
+pub const SimStreamConfig = sim_stream_net.Config;
+pub const SimStreamFaultKnobs = sim_stream_net.FaultKnobs;
 pub const tcp_pump = @import("tcp_pump.zig");
 pub const TcpPump = tcp_pump.TcpPump;
 const assert = std.debug.assert;
@@ -959,4 +963,5 @@ test {
     _ = pump;
     _ = tcp_pump;
     _ = SimStreamPair;
+    _ = sim_stream_net;
 }
