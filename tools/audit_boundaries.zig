@@ -201,7 +201,7 @@ fn testTargetFor(rel_path: []const u8) []const u8 {
     if (std.mem.startsWith(u8, rel_path, "packages/tls/")) return "zig build test-tls -Dprofile=tls";
     if (std.mem.startsWith(u8, rel_path, "packages/pki/")) return "zig build test-pki -Dprofile=tls";
     if (std.mem.eql(u8, rel_path, "packages/http-wire/h2_driver.zig")) return "zig build test-http-wire -Dprofile=h2";
-    if (std.mem.eql(u8, rel_path, "packages/http-wire/quic_h3.zig") or
+    if (std.mem.startsWith(u8, rel_path, "packages/http-wire/quic_h3") or
         std.mem.eql(u8, rel_path, "packages/http-wire/c_cores.zig")) return "zig build test-http-wire -Dprofile=full";
     if (std.mem.eql(u8, rel_path, "packages/http-wire/framing.zig") or
         std.mem.eql(u8, rel_path, "packages/http-wire/multipart.zig") or
