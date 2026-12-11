@@ -105,6 +105,11 @@ fn seqLe(a: u32, b: u32) bool {
     return seqDiff(a, b) <= 0;
 }
 
+fn saturatingRtoDeadline(now_ns: i64, rto_ns: i64) i64 {
+    assert(rto_ns > 0);
+    return now_ns +| rto_ns;
+}
+
 pub fn SimStream(comptime cfg: Config) type {
     cfg.validate();
 
@@ -211,11 +216,16 @@ pub fn SimStream(comptime cfg: Config) type {
                 assert(seqLe(self.recv_next, fseq));
             }
 
+            const recv_free = self.recvFree();
             for (&self.ooo) |*slot| {
                 if (!slot.occupied) continue;
                 assert(slot.len <= cfg.mss_bytes);
                 assert(slot.len > 0 or slot.fin);
-                assert(seqLt(self.recv_next, slot.seq));
+                if (recv_free == 0) {
+                    assert(seqLe(self.recv_next, slot.seq));
+                } else {
+                    assert(seqLt(self.recv_next, slot.seq));
+                }
             }
 
             assert(self.retransmit_count <= cfg.max_retransmits);
@@ -230,7 +240,7 @@ pub fn SimStream(comptime cfg: Config) type {
             self.state = .syn_sent;
             self.retransmit_count = 0;
             _ = self.sendControl(net, flag_syn, 0, 0);
-            self.rto_deadline_ns = net.now_ns + cfg.rto_ns;
+            self.rto_deadline_ns = saturatingRtoDeadline(net.now_ns, cfg.rto_ns);
             self.assertInvariants();
         }
 
@@ -395,12 +405,36 @@ pub fn SimStream(comptime cfg: Config) type {
             return true;
         }
 
+        fn matchesStream(self: *const Self, from: Address, data: []const u8) bool {
+            if (!from.eql(self.peer)) return false;
+            const cid = peekConnId(data) orelse return false;
+            return cid == self.conn_id;
+        }
+
         pub fn pollNet(self: *Self, net: anytype) u32 {
             var buf: [root.datagram_bytes_max]u8 = undefined;
             var processed: u32 = 0;
-            while (net.recvFor(self.local, &buf)) |pkt| {
+            while (net.recvForMatching(self.local, &buf, self, matchesStream)) |pkt| {
                 _ = self.onDatagram(pkt.from, buf[0..pkt.len]);
                 processed += 1;
+            }
+            return processed;
+        }
+
+        pub fn pollDemux(net: anytype, local: Address, streams: []const *Self) u32 {
+            var buf: [root.datagram_bytes_max]u8 = undefined;
+            var processed: u32 = 0;
+            while (net.recvFor(local, &buf)) |pkt| {
+                const payload = buf[0..pkt.len];
+                const cid = peekConnId(payload) orelse continue;
+                for (streams) |stream| {
+                    if (stream.conn_id == cid and stream.peer.eql(pkt.from)) {
+                        if (stream.onDatagram(pkt.from, payload)) {
+                            processed += 1;
+                        }
+                        break;
+                    }
+                }
             }
             return processed;
         }
@@ -442,7 +476,7 @@ pub fn SimStream(comptime cfg: Config) type {
                         self.retransmit_count += 1;
                         self.retransmits_total += 1;
                         _ = self.sendControl(net, flag_syn, 0, 0);
-                        self.rto_deadline_ns = net.now_ns + cfg.rto_ns;
+                        self.rto_deadline_ns = saturatingRtoDeadline(net.now_ns, cfg.rto_ns);
                     }
                 }
                 self.assertInvariants();
@@ -464,7 +498,7 @@ pub fn SimStream(comptime cfg: Config) type {
                 if (attach_fin) self.fin_sent = true;
                 self.ack_pending = false;
                 if (self.rto_deadline_ns == null) {
-                    self.rto_deadline_ns = net.now_ns + cfg.rto_ns;
+                    self.rto_deadline_ns = saturatingRtoDeadline(net.now_ns, cfg.rto_ns);
                 }
             }
 
@@ -473,7 +507,7 @@ pub fn SimStream(comptime cfg: Config) type {
                     self.fin_sent = true;
                     self.ack_pending = false;
                     if (self.rto_deadline_ns == null) {
-                        self.rto_deadline_ns = net.now_ns + cfg.rto_ns;
+                        self.rto_deadline_ns = saturatingRtoDeadline(net.now_ns, cfg.rto_ns);
                     }
                 }
             }
@@ -481,7 +515,7 @@ pub fn SimStream(comptime cfg: Config) type {
             if (self.rto_reset_pending) {
                 self.rto_reset_pending = false;
                 if (self.send_base != self.send_next or (self.fin_sent and !self.fin_acked)) {
-                    self.rto_deadline_ns = net.now_ns + cfg.rto_ns;
+                    self.rto_deadline_ns = saturatingRtoDeadline(net.now_ns, cfg.rto_ns);
                 } else {
                     self.rto_deadline_ns = null;
                 }
@@ -520,7 +554,7 @@ pub fn SimStream(comptime cfg: Config) type {
                                 self.ack_pending = false;
                             }
                         }
-                        self.rto_deadline_ns = net.now_ns + cfg.rto_ns;
+                        self.rto_deadline_ns = saturatingRtoDeadline(net.now_ns, cfg.rto_ns);
                     }
                 }
             }
@@ -666,7 +700,14 @@ pub fn SimStream(comptime cfg: Config) type {
                         const skip: usize = @intCast(self.recv_next -% slot.seq);
                         const rem = slot.data[skip..slot.len];
                         const free = self.recvFree();
-                        if (free == 0 and rem.len > 0) continue;
+                        if (free == 0 and rem.len > 0) {
+                            if (skip > 0) {
+                                std.mem.copyForwards(u8, slot.data[0..rem.len], rem);
+                                slot.seq = self.recv_next;
+                                slot.len = @intCast(rem.len);
+                            }
+                            continue;
+                        }
                         const take: usize = @min(rem.len, @as(usize, @intCast(free)));
                         var i: usize = 0;
                         while (i < take) : (i += 1) {
@@ -1071,4 +1112,145 @@ test "SimStream isolates concurrent connections multiplexed over one SimNet addr
     try std.testing.expectEqualStrings(msg1, out1[0..len1]);
     try std.testing.expectEqualStrings(msg2, out2[0..len2]);
     try std.testing.expect(net.checkAccountingInvariant());
+}
+
+test "SimStream handles full receive window with overlapping and head-of-line out-of-order segments" {
+    const TestStream = SimStream(.{
+        .send_buf_bytes = 256,
+        .recv_buf_bytes = 64,
+        .ooo_slots_max = 8,
+        .mss_bytes = 64,
+        .rto_ns = 10_000_000,
+    });
+    const addr_a = Address{ .ip_v4 = .{ 10, 0, 4, 1 }, .port = 8000 };
+    const addr_b = Address{ .ip_v4 = .{ 10, 0, 4, 2 }, .port = 8001 };
+
+    var b = TestStream.initEstablished(addr_b, addr_a, 55, .{});
+
+    var expected: [96]u8 = undefined;
+    for (&expected, 0..) |*byte, i| byte.* = @truncate(i + 1);
+
+    var pkt_ooo: [header_bytes + 36]u8 = undefined;
+    encodeHeader(pkt_ooo[0..header_bytes], .{
+        .flags = flag_ack | flag_fin,
+        .payload_len = 36,
+        .conn_id = 55,
+        .seq = 60,
+        .ack = 0,
+    });
+    @memcpy(pkt_ooo[header_bytes..], expected[60..96]);
+    try std.testing.expect(b.onDatagram(addr_a, &pkt_ooo));
+
+    var pkt_fill: [header_bytes + 64]u8 = undefined;
+    encodeHeader(pkt_fill[0..header_bytes], .{
+        .flags = flag_ack,
+        .payload_len = 64,
+        .conn_id = 55,
+        .seq = 0,
+        .ack = 0,
+    });
+    @memcpy(pkt_fill[header_bytes..], expected[0..64]);
+    try std.testing.expect(b.onDatagram(addr_a, &pkt_fill));
+    b.assertInvariants();
+
+    var got: [96]u8 = undefined;
+    var total: usize = 0;
+    var saw_eof = false;
+    while (!saw_eof) {
+        var tmp: [20]u8 = undefined;
+        const n = try b.read(0, &tmp);
+        if (n == 0) {
+            saw_eof = true;
+        } else {
+            @memcpy(got[total .. total + n], tmp[0..n]);
+            total += n;
+        }
+    }
+    try std.testing.expectEqual(expected.len, total);
+    try std.testing.expectEqualSlices(u8, &expected, &got);
+}
+
+test "SimStream pollNet and pollDemux preserve sibling connections on shared address" {
+    const TestStream = SimStream(.{
+        .send_buf_bytes = 256,
+        .recv_buf_bytes = 256,
+        .mss_bytes = 64,
+        .rto_ns = 10_000_000,
+    });
+    const addr_c = Address{ .ip_v4 = .{ 10, 0, 5, 1 }, .port = 9000 };
+    const addr_s = Address{ .ip_v4 = .{ 10, 0, 5, 2 }, .port = 443 };
+
+    var net = root.SimNet(32).init(0x555, .{ .drop_pct = 0, .min_delay_ns = 1_000_000, .max_jitter_ns = 0 });
+    var c1 = TestStream.initEstablished(addr_c, addr_s, 11, .{});
+    var s1 = TestStream.initEstablished(addr_s, addr_c, 11, .{});
+    var c2 = TestStream.initEstablished(addr_c, addr_s, 22, .{});
+    var s2 = TestStream.initEstablished(addr_s, addr_c, 22, .{});
+
+    try std.testing.expectEqual(@as(usize, 5), try c1.write(net.now_ns, "alpha"));
+    try std.testing.expectEqual(@as(usize, 5), try c2.write(net.now_ns, "bravo"));
+    c1.step(&net);
+    c2.step(&net);
+    net.advanceClock(1_000_000);
+
+    try std.testing.expectEqual(@as(u32, 1), s1.pollNet(&net));
+    try std.testing.expectEqual(@as(u32, 1), s2.pollNet(&net));
+
+    var out1: [16]u8 = undefined;
+    var out2: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 5), try s1.read(net.now_ns, &out1));
+    try std.testing.expectEqual(@as(usize, 5), try s2.read(net.now_ns, &out2));
+    try std.testing.expectEqualStrings("alpha", out1[0..5]);
+    try std.testing.expectEqualStrings("bravo", out2[0..5]);
+
+    try std.testing.expectEqual(@as(usize, 7), try c1.write(net.now_ns, "-second"));
+    try std.testing.expectEqual(@as(usize, 6), try c2.write(net.now_ns, "-other"));
+    c1.step(&net);
+    c2.step(&net);
+    net.advanceClock(1_000_000);
+
+    const dispatched = TestStream.pollDemux(&net, addr_s, &.{ &s1, &s2 });
+    try std.testing.expectEqual(@as(u32, 2), dispatched);
+    try std.testing.expectEqual(@as(usize, 7), try s1.read(net.now_ns, &out1));
+    try std.testing.expectEqual(@as(usize, 6), try s2.read(net.now_ns, &out2));
+    try std.testing.expectEqualStrings("-second", out1[0..7]);
+    try std.testing.expectEqualStrings("-other", out2[0..6]);
+    try std.testing.expect(net.checkAccountingInvariant());
+}
+
+test "SimStream saturates RTO deadlines cleanly at maxInt(i64) SimNet clock" {
+    const TestStream = SimStream(.{
+        .send_buf_bytes = 256,
+        .recv_buf_bytes = 256,
+        .mss_bytes = 64,
+        .rto_ns = 10_000_000,
+        .max_retransmits = 3,
+    });
+    const addr_a = Address{ .ip_v4 = .{ 10, 0, 6, 1 }, .port = 9100 };
+    const addr_b = Address{ .ip_v4 = .{ 10, 0, 6, 2 }, .port = 9101 };
+
+    var net = root.SimNet(16).init(0x777, .{ .drop_pct = 100, .min_delay_ns = 1_000_000, .max_jitter_ns = 0 });
+    net.advanceClock(std.math.maxInt(i64));
+    try std.testing.expectEqual(std.math.maxInt(i64), net.now_ns);
+
+    var c = TestStream.initClient(addr_a, addr_b, 99, .{});
+    c.connect(&net);
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), c.rto_deadline_ns);
+
+    var i: u32 = 0;
+    while (i < 10 and c.state == .syn_sent) : (i += 1) {
+        c.step(&net);
+    }
+    try std.testing.expectEqual(State.reset, c.state);
+    try std.testing.expectEqual(@as(u8, 3), c.retransmit_count);
+
+    var e = TestStream.initEstablished(addr_a, addr_b, 100, .{});
+    try std.testing.expectEqual(@as(usize, 4), try e.write(net.now_ns, "edge"));
+    e.step(&net);
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), e.rto_deadline_ns);
+    i = 0;
+    while (i < 10 and e.state == .established) : (i += 1) {
+        e.step(&net);
+    }
+    try std.testing.expectEqual(State.reset, e.state);
+    try std.testing.expectEqual(@as(u8, 3), e.retransmit_count);
 }
