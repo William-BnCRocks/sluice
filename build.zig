@@ -709,6 +709,16 @@ pub fn build(b: *std.Build) !void {
         .{ .step_name = "test-http-server", .desc = "Run http-server unit and pump tests", .mod = http_server_mod },
         .{ .step_name = "test-ingress", .desc = "Run embeddable ingress server package tests", .mod = ingress_test_mod },
         .{ .step_name = "test-sluice", .desc = "Run sluice umbrella package tests", .mod = sluice_mod },
+        .{
+            .step_name = "test-native-pumps",
+            .desc = "Drive the public HTTP and WebSocket pump over loopback TCP",
+            .mod = b.createModule(.{
+                .root_source_file = b.path("packages/sluice/native_pump_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "sluice", .module = sluice_mod }},
+            }),
+        },
         .{ .step_name = "test-server", .desc = "Run sluice-server CLI unit tests", .mod = server_cli_mod },
         .{ .step_name = "test-client-cli", .desc = "Run sluice-client CLI unit tests", .mod = client_cli_mod },
         .{ .step_name = "test-load-cli", .desc = "Run sluice-load CLI unit tests", .mod = load_cli_mod },

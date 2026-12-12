@@ -447,13 +447,46 @@ test "HttpPump aborts short file_region read without hanging" {
     try std.testing.expectEqual(CloseReason.body_stream_error, close_ev.closed.reason);
 }
 
-test "HttpPump stepPoll aborts failing stream over live socket and preserves response across peer write half-close" {
-    if (comptime builtin.os.tag == .windows) return;
+fn sendLiveRequest(addr: core_io.Address, request: []const u8) !core_io.os_driver.TcpStream {
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    var client = try core_io.os_driver.TcpStream.connectBounded(io, addr, deadline, null);
+    errdefer client.close(io);
+    // Winsock recv relies on the socket mode, unlike POSIX MSG_DONTWAIT.
+    try std.testing.expect(client.setNonBlocking());
+    var sent: usize = 0;
+    while (sent < request.len) {
+        switch (client.sendNonBlocking(request[sent..])) {
+            .bytes => |n| sent += n,
+            .would_block => try client.waitReady(io, false, true, deadline, null),
+            .err => return error.WriteFailed,
+        }
+    }
+    return client;
+}
 
+// These responses fit in a single socket buffer. Require a clean EOF after
+// the pump releases its slot, even if the last bytes arrive in a later packet.
+fn readClosedResponse(client: *const core_io.os_driver.TcpStream, buf: []u8) ![]const u8 {
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    var len: usize = 0;
+    while (len < buf.len) {
+        switch (client.recvNonBlocking(buf[len..])) {
+            .bytes => |n| len += n,
+            .would_block => try client.waitReady(io, true, false, deadline, null),
+            .eof => return buf[0..len],
+            .err => return error.ReadFailed,
+        }
+    }
+    return error.ResponseTooLarge;
+}
+
+test "HttpPump stepPoll aborts failing stream over live socket and preserves response across peer write half-close" {
     const io = std.testing.io;
     var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
     defer listener.close(io);
-    _ = listener.setListenerNonBlocking();
+    try std.testing.expect(listener.setListenerNonBlocking());
 
     const Pump = HttpPump(4, 32);
     var pump = try Pump.init(std.testing.io, .{});
@@ -478,15 +511,12 @@ test "HttpPump stepPoll aborts failing stream over live socket and preserves res
         }
     };
 
-    var client_a = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    var client_a = try sendLiveRequest(listener.bound_addr, "GET /fail HTTP/1.1\r\nHost: localhost\r\n\r\n");
     defer client_a.close(io);
-    try client_a.writeAll(io, "GET /fail HTTP/1.1\r\nHost: localhost\r\n\r\n");
 
     var producer_a = FailProducer{};
     var responded_a = false;
     var closed_a: ?CloseReason = null;
-    var client_buf_a: [2048]u8 = undefined;
-    var client_len_a: usize = 0;
 
     var step_i: u32 = 0;
     while (step_i < 200 and closed_a == null) : (step_i += 1) {
@@ -512,35 +542,23 @@ test "HttpPump stepPoll aborts failing stream over live socket and preserves res
                 else => {},
             }
         }
-        if (responded_a and client_len_a < client_buf_a.len) {
-            switch (core_io.poller.recvNonBlocking(client_a.handle(), client_buf_a[client_len_a..])) {
-                .bytes => |n| client_len_a += n,
-                else => {},
-            }
-        }
     }
-    while (client_len_a < client_buf_a.len) {
-        const n = client_a.read(io, client_buf_a[client_len_a..]) catch 0;
-        if (n == 0) break;
-        client_len_a += n;
-    }
-    const wire_a = client_buf_a[0..client_len_a];
     try std.testing.expectEqual(@as(?CloseReason, .body_stream_error), closed_a);
+    var client_buf_a: [2048]u8 = undefined;
+    const wire_a = try readClosedResponse(&client_a, &client_buf_a);
+    try std.testing.expectEqual(@as(u32, 2), producer_a.calls);
     try std.testing.expectEqual(@as(u32, 1), producer_a.released);
     try std.testing.expect(std.mem.indexOf(u8, wire_a, "4\r\nabcd\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, wire_a, "0\r\n\r\n") == null);
 
     // Part B: Peer sends a complete HTTP/1.1 request and immediately shuts down its write half (FIN).
     // Server must still flush the full queued response before closing.
-    var client_b = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    var client_b = try sendLiveRequest(listener.bound_addr, "GET /halfclose HTTP/1.1\r\nHost: localhost\r\n\r\n");
     defer client_b.close(io);
-    try client_b.writeAll(io, "GET /halfclose HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    _ = std.posix.system.shutdown(client_b.handle(), std.posix.SHUT.WR);
+    core_io.poller.shutdownWrite(client_b.handle());
 
     var responded_b = false;
     var closed_b: ?CloseReason = null;
-    var client_buf_b: [2048]u8 = undefined;
-    var client_len_b: usize = 0;
 
     step_i = 0;
     while (step_i < 200 and closed_b == null) : (step_i += 1) {
@@ -562,27 +580,20 @@ test "HttpPump stepPoll aborts failing stream over live socket and preserves res
                 else => {},
             }
         }
-        if (responded_b and client_len_b < client_buf_b.len) {
-            switch (core_io.poller.recvNonBlocking(client_b.handle(), client_buf_b[client_len_b..])) {
-                .bytes => |n| client_len_b += n,
-                else => {},
-            }
-        }
     }
-    while (client_len_b < client_buf_b.len) {
-        const n = client_b.read(io, client_buf_b[client_len_b..]) catch 0;
-        if (n == 0) break;
-        client_len_b += n;
-    }
-    const wire_b = client_buf_b[0..client_len_b];
     try std.testing.expect(responded_b);
     try std.testing.expectEqual(@as(?CloseReason, .response_sent), closed_b);
+    var client_buf_b: [2048]u8 = undefined;
+    const wire_b = try readClosedResponse(&client_b, &client_buf_b);
     try std.testing.expect(std.mem.indexOf(u8, wire_b, "200 OK") != null);
     try std.testing.expect(std.mem.endsWith(u8, wire_b, "\r\n\r\nhalf-close-ok"));
 
     // Part C: SSE client disconnects after beginSse; slot must release immediately on peer EOF.
-    var client_c = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
-    try client_c.writeAll(io, "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var client_c = try sendLiveRequest(listener.bound_addr, "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var disconnected = false;
+    defer if (!disconnected) client_c.close(io);
+    var sse_rx: [512]u8 = undefined;
+    var sse_len: usize = 0;
     var sse_started = false;
     var closed_c: ?CloseReason = null;
     step_i = 0;
@@ -598,13 +609,20 @@ test "HttpPump stepPoll aborts failing stream over live socket and preserves res
                 else => {},
             }
         }
-        if (sse_started) {
-            var sse_rx: [256]u8 = undefined;
-            _ = core_io.poller.recvNonBlocking(client_c.handle(), &sse_rx);
-            client_c.close(io);
-            sse_started = false;
+        if (sse_started and !disconnected) {
+            switch (client_c.recvNonBlocking(sse_rx[sse_len..])) {
+                .bytes => |n| sse_len += n,
+                .would_block => continue,
+                .eof, .err => return error.UnexpectedDisconnect,
+            }
+            if (std.mem.indexOf(u8, sse_rx[0..sse_len], "\r\n\r\n") != null) {
+                try std.testing.expect(std.mem.indexOf(u8, sse_rx[0..sse_len], "text/event-stream") != null);
+                client_c.close(io);
+                disconnected = true;
+            }
         }
     }
+    try std.testing.expect(disconnected);
     try std.testing.expectEqual(@as(?CloseReason, .peer_eof), closed_c);
     try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
 }
