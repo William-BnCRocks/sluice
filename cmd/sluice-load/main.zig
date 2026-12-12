@@ -12,6 +12,7 @@ const pki = @import("pki");
 const http_wire = @import("http_wire");
 const telemetry = @import("telemetry");
 
+const cli_http1 = @import("cli_http1");
 const c = http_wire.c_cores.c;
 
 const concurrency_max: u32 = 64;
@@ -61,50 +62,6 @@ fn parseIpv4(raw: []const u8) ![4]u8 {
     }
     if (idx != 4) return error.InvalidIpv4;
     return out;
-}
-
-fn parseH1Status(raw: []const u8) u16 {
-    const sp1 = std.mem.indexOfScalar(u8, raw, ' ') orelse return 0;
-    if (sp1 + 4 > raw.len) return 0;
-    return std.fmt.parseInt(u16, raw[sp1 + 1 .. sp1 + 4], 10) catch 0;
-}
-
-fn parseContentLength(head: []const u8) usize {
-    var lines = std.mem.splitSequence(u8, head, "\r\n");
-    _ = lines.next();
-    while (lines.next()) |line| {
-        if (line.len == 0) break;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const k = std.mem.trim(u8, line[0..colon], " \t");
-        if (std.ascii.eqlIgnoreCase(k, "Content-Length")) {
-            const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            return std.fmt.parseInt(usize, v, 10) catch 0;
-        }
-    }
-    return 0;
-}
-
-fn readOneH1Response(ssl: *c.SSL, resp_buf: []u8) u16 {
-    var total: usize = 0;
-    var header_end: ?usize = null;
-    var expected_total: usize = 0;
-
-    for (0..64) |_| {
-        if (total >= resp_buf.len) break;
-        const n = c.SSL_read(ssl, resp_buf[total..].ptr, @intCast(resp_buf.len - total));
-        if (n <= 0) break;
-        total += @intCast(n);
-        if (header_end == null) {
-            if (std.mem.indexOf(u8, resp_buf[0..total], "\r\n\r\n")) |pos| {
-                header_end = pos + 4;
-                const cl = parseContentLength(resp_buf[0..pos]);
-                expected_total = pos + 4 + cl;
-            }
-        }
-        if (header_end != null and total >= expected_total) break;
-    }
-    if (total == 0) return 0;
-    return parseH1Status(resp_buf[0..total]);
 }
 
 const H2ClientState = struct {
@@ -270,14 +227,7 @@ fn workerH3(ctx: WorkerCtx) void {
 }
 
 fn workerKeepAlive(ctx: WorkerCtx) void {
-    var req_buf: [1024]u8 = undefined;
-    const h1_req = std.fmt.bufPrint(
-        &req_buf,
-        "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: keep-alive\r\n\r\n",
-        .{ ctx.path, ctx.verify_name },
-    ) catch return;
-
-    var resp_buf: [4096]u8 = undefined;
+    var resp_buf: [http_wire.header_bytes_max]u8 = undefined;
 
     var stream = core_io.os_driver.TcpStream.connect(ctx.io, .{ .ip_v4 = ctx.ip, .port = ctx.port }) catch {
         while (g_next_req.fetchAdd(1, .acq_rel) < ctx.total_requests) {
@@ -286,6 +236,7 @@ fn workerKeepAlive(ctx: WorkerCtx) void {
         return;
     };
     defer stream.close(ctx.io);
+    if (ctx.proto == .h1) stream.setTimeouts(5_000, 5_000);
 
     const ssl = c.SSL_new(ctx.ssl_ctx orelse return) orelse return;
     defer c.SSL_free(ssl);
@@ -340,13 +291,11 @@ fn workerKeepAlive(ctx: WorkerCtx) void {
             if (idx >= ctx.total_requests) break;
 
             const t0 = std.Io.Clock.awake.now(ctx.io);
-            var status: u16 = 0;
-            if (c.SSL_write(ssl, h1_req.ptr, @intCast(h1_req.len)) > 0) {
-                status = readOneH1Response(ssl, &resp_buf);
-            }
+            const result = cli_http1.get(ssl, ctx.verify_name, ctx.path, true, null, &resp_buf, .discard) catch null;
             const t1 = std.Io.Clock.awake.now(ctx.io);
             const dur_ns: u64 = @intCast(@max(1, t0.durationTo(t1).nanoseconds));
-            recordSample(status, dur_ns);
+            recordSample(if (result) |r| r.status else 0, dur_ns);
+            if (result == null or !result.?.reusable) return;
         }
     }
 }
@@ -358,17 +307,12 @@ fn workerMain(ctx: WorkerCtx) void {
     }
     if (ctx.keep_alive) {
         workerKeepAlive(ctx);
-        return;
+        // A failed or server-closed HTTP/1 session cannot carry another request.
+        // Finish any unclaimed samples on fresh sessions without retrying a sample.
+        if (ctx.proto == .h2 or g_next_req.load(.acquire) >= ctx.total_requests) return;
     }
 
-    var req_buf: [1024]u8 = undefined;
-    const h1_req = std.fmt.bufPrint(
-        &req_buf,
-        "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n",
-        .{ ctx.path, ctx.verify_name },
-    ) catch return;
-
-    var resp_buf: [4096]u8 = undefined;
+    var resp_buf: [http_wire.header_bytes_max]u8 = undefined;
 
     while (true) {
         const idx = g_next_req.fetchAdd(1, .acq_rel);
@@ -380,6 +324,7 @@ fn workerMain(ctx: WorkerCtx) void {
             continue;
         };
         defer stream.close(ctx.io);
+        if (ctx.proto == .h1) stream.setTimeouts(5_000, 5_000);
 
         const ssl = c.SSL_new(ctx.ssl_ctx orelse {
             _ = g_errors.fetchAdd(1, .monotonic);
@@ -411,10 +356,9 @@ fn workerMain(ctx: WorkerCtx) void {
         if (build_options.enable_h2 and ctx.proto == .h2) {
             status = runOneH2(ssl, ctx.verify_name, ctx.path);
         } else {
-            if (c.SSL_write(ssl, h1_req.ptr, @intCast(h1_req.len)) > 0) {
-                const n = c.SSL_read(ssl, &resp_buf, resp_buf.len);
-                if (n > 0) status = parseH1Status(resp_buf[0..@intCast(n)]);
-            }
+            if (cli_http1.get(ssl, ctx.verify_name, ctx.path, false, null, &resp_buf, .discard)) |result| {
+                status = result.status;
+            } else |_| {}
         }
         _ = c.SSL_shutdown(ssl);
 

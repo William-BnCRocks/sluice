@@ -174,6 +174,8 @@ zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast
 
 The server runs one TCP pump. `--workers` sets the worker count for the routing simulation at `/admin/io/offload`.
 
+For HTTP/1, `sluice-client` prints the final status line and decoded body. The final response must fit in an 8 KiB buffer including headers. Earlier responses and `sluice-load` samples stream to a discard sink with a 64 MiB body limit. Both tools reject incomplete responses. Load timings include draining the body, and a failed exchange counts as an error even if a 200 status arrived first.
+
 ### Certificate issuance and rotation
 
 `--acme-server <host:port>` manages one `--acme-domain <name>` using HTTP-01. The issuer must serve `https://<host:port>/directory` and all order URLs on that same authority. The server accepts IPv4 addresses and `localhost`. Use `--acme-ca-file <pem>` for a private issuer. Forward HTTP-01 requests for the domain to `--http-listen` or an inherited HTTP socket. The account key and certificate generations persist in `--cert-dir` (default `.sluice-acme` when issuing).

@@ -8,6 +8,7 @@ const pki = @import("pki");
 const client = @import("client");
 const http_wire = @import("http_wire");
 
+const cli_http1 = @import("cli_http1");
 const c = http_wire.c_cores.c;
 
 fn parseIpv4(raw: []const u8) ![4]u8 {
@@ -21,42 +22,6 @@ fn parseIpv4(raw: []const u8) ![4]u8 {
     }
     if (idx != 4) return error.InvalidIpv4;
     return out;
-}
-
-fn parseContentLength(head: []const u8) usize {
-    var lines = std.mem.splitSequence(u8, head, "\r\n");
-    _ = lines.next();
-    while (lines.next()) |line| {
-        if (line.len == 0) break;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const k = std.mem.trim(u8, line[0..colon], " \t");
-        if (std.ascii.eqlIgnoreCase(k, "Content-Length")) {
-            const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            return std.fmt.parseInt(usize, v, 10) catch 0;
-        }
-    }
-    return 0;
-}
-
-fn readFramedHttp1Response(ssl: *c.SSL, resp_buf: []u8) usize {
-    var total: usize = 0;
-    var expected_total: ?usize = null;
-    for (0..64) |_| {
-        if (total >= resp_buf.len) break;
-        const n = c.SSL_read(ssl, resp_buf[total..].ptr, @intCast(resp_buf.len - total));
-        if (n <= 0) break;
-        total += @intCast(n);
-        if (expected_total == null) {
-            if (std.mem.indexOf(u8, resp_buf[0..total], "\r\n\r\n")) |pos| {
-                const cl = parseContentLength(resp_buf[0..pos]);
-                expected_total = pos + 4 + cl;
-            }
-        }
-        if (expected_total) |exp| {
-            if (total >= exp) break;
-        }
-    }
-    return total;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -237,9 +202,9 @@ pub fn main(init: std.process.Init) !void {
     var pool_hits: u32 = 0;
     var pool_misses: u32 = 0;
 
-    var req_buf: [1024]u8 = undefined;
+    stream.setTimeouts(5_000, 5_000);
     var resp_buf: [8192]u8 = undefined;
-    var last_len: usize = 0;
+    var last: cli_http1.Result = undefined;
 
     var req_idx: u32 = 0;
     while (req_idx < requests_count) : (req_idx += 1) {
@@ -251,30 +216,17 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const is_last = (req_idx + 1 == requests_count);
-        const conn_hdr: []const u8 = if (is_last) "close" else "keep-alive";
-        const req = if (traceparent) |tp|
-            try std.fmt.bufPrint(
-                &req_buf,
-                "GET {s} HTTP/1.1\r\nHost: {s}\r\ntraceparent: {s}\r\nConnection: {s}\r\n\r\n",
-                .{ path, verify_identity_name, tp, conn_hdr },
-            )
+        last = if (is_last)
+            try cli_http1.get(ssl, verify_identity_name, path, false, traceparent, &resp_buf, .capture)
         else
-            try std.fmt.bufPrint(
-                &req_buf,
-                "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: {s}\r\n\r\n",
-                .{ path, verify_identity_name, conn_hdr },
-            );
-        if (c.SSL_write(ssl, req.ptr, @intCast(req.len)) <= 0) return error.TlsWriteFailed;
-        last_len = readFramedHttp1Response(ssl, &resp_buf);
-        try pool.release(host_hash, 1, now_ns);
+            try cli_http1.get(ssl, verify_identity_name, path, true, traceparent, &resp_buf, .discard);
+        if (!is_last and !last.reusable) return error.ConnectionClosed;
+        if (last.reusable) try pool.release(host_hash, 1, now_ns);
     }
     _ = c.SSL_shutdown(ssl);
 
-    const raw = resp_buf[0..last_len];
-    const body_sep = std.mem.indexOf(u8, raw, "\r\n\r\n");
-    const status_end = std.mem.indexOf(u8, raw, "\r\n") orelse raw.len;
-    const status_line = raw[0..status_end];
-    const body = if (body_sep) |sep| raw[sep + 4 ..] else "";
+    const status_line = last.status_line;
+    const body = last.body;
     if (requests_count > 1) {
         std.debug.print("{s} | {s} (pool_hits={d} pool_misses={d})\n", .{ status_line, body, pool_hits, pool_misses });
     } else {
