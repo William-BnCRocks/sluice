@@ -20,6 +20,10 @@ fn testInlineHandler(_: ?*anyopaque, parsed: *const http_wire.ParsedRequest, is_
     return out_buf[0..len];
 }
 
+fn emptyInlineHandler(_: ?*anyopaque, _: *const http_wire.ParsedRequest, _: bool, out_buf: []u8) []const u8 {
+    return out_buf[0..0];
+}
+
 fn largeMetadataWorker(_: ?*anyopaque, req: *const bb.RequestView, out_wire_buf: []u8) usize {
     var checksum: u64 = 0;
     for (req.body) |b| checksum +%= b;
@@ -66,15 +70,16 @@ test "BlockingBridge collects 128 KiB chunked request incrementally and pins 160
         .max_resp_bytes = 192 * 1024,
     });
 
+    // Create bridge before pump so pump.deinit() runs while bridge is still alive.
+    const bridge = try std.heap.page_allocator.create(Bridge);
+    defer std.heap.page_allocator.destroy(bridge);
+    bridge.initInPlace(.{}, testClassify, testInlineHandler, largeMetadataWorker, null);
+
     const pump = try std.heap.page_allocator.create(Bridge.PumpType);
     defer std.heap.page_allocator.destroy(pump);
     try pump.initInPlace(io, .{ .idle_timeout_ns = 30 * std.time.ns_per_s });
     defer pump.deinit();
     pump.setStreamRequestBodies(true);
-
-    const bridge = try std.heap.page_allocator.create(Bridge);
-    defer std.heap.page_allocator.destroy(bridge);
-    bridge.initInPlace(.{}, testClassify, testInlineHandler, largeMetadataWorker, null);
 
     const cid = try pump.openConn(1000);
     const req_head = "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
@@ -99,7 +104,7 @@ test "BlockingBridge collects 128 KiB chunked request incrementally and pins 160
     bridge.stepReactor(io, pump, 500_000);
     try std.testing.expectEqual(bb.SlotState.queued, bridge.slotState(io, 0));
 
-    const ticket = bridge.tryPopJob(io) orelse return error.MissingJob;
+    const ticket = bridge.tryPopJob(io, 500_500) orelse return error.MissingJob;
     try std.testing.expectEqual(bb.SlotState.running, bridge.slotState(io, ticket.slot_idx));
     bridge.runJob(io, ticket);
 
@@ -124,9 +129,14 @@ test "BlockingBridge collects 128 KiB chunked request incrementally and pins 160
     }
 
     try std.testing.expect(saw_pinned_midway);
-    try std.testing.expect(total_read > 160 * 1024);
-    try std.testing.expect(std.mem.startsWith(u8, resp_buf[0..total_read], "HTTP/1.1 200 OK\r\n"));
-    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..256], "X-Body-Len: 131072\r\n") != null);
+    const wire = resp_buf[0..total_read];
+    const hdr_end = std.mem.indexOf(u8, wire, "\r\n\r\n") orelse return error.MissingHeaders;
+    const hdrs = wire[0 .. hdr_end + 4];
+    const body = wire[hdr_end + 4 ..];
+    try std.testing.expect(std.mem.startsWith(u8, hdrs, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, hdrs, "X-Body-Len: 131072\r\n") != null);
+    try std.testing.expectEqual(@as(usize, 160 * 1024), body.len);
+    for (body) |b| try std.testing.expectEqual(@as(u8, 'M'), b);
     try std.testing.expectEqual(bb.SlotState.free, bridge.slotState(io, ticket.slot_idx));
     try std.testing.expectEqual(@as(u32, 0), bridge.activeSlotCount(io));
     try std.testing.expectEqual(@as(u64, 1), bridge.stats.slots_released);
@@ -143,15 +153,15 @@ test "BlockingBridge collects 128 KiB fixed-length body with Expect 100-continue
         .max_resp_bytes = 4096,
     });
 
+    const bridge = try std.heap.page_allocator.create(Bridge);
+    defer std.heap.page_allocator.destroy(bridge);
+    bridge.initInPlace(.{}, testClassify, testInlineHandler, echoWorker, null);
+
     const pump = try std.heap.page_allocator.create(Bridge.PumpType);
     defer std.heap.page_allocator.destroy(pump);
     try pump.initInPlace(io, .{ .idle_timeout_ns = 30 * std.time.ns_per_s });
     defer pump.deinit();
     pump.setStreamRequestBodies(true);
-
-    const bridge = try std.heap.page_allocator.create(Bridge);
-    defer std.heap.page_allocator.destroy(bridge);
-    bridge.initInPlace(.{}, testClassify, testInlineHandler, echoWorker, null);
 
     // 1. Oversized Content-Length (128 KiB + 1) must be rejected immediately with 413 without allocating a slot.
     const c_over = try pump.openConn(1000);
@@ -178,7 +188,7 @@ test "BlockingBridge collects 128 KiB fixed-length body with Expect 100-continue
         bridge.stepReactor(io, pump, ts);
     }
     try std.testing.expectEqual(bb.SlotState.queued, bridge.slotState(io, 0));
-    const ticket = bridge.tryPopJob(io) orelse return error.MissingJob;
+    const ticket = bridge.tryPopJob(io, 7000) orelse return error.MissingJob;
     bridge.runJob(io, ticket);
     bridge.stepReactor(io, pump, 10_000);
 
@@ -189,7 +199,7 @@ test "BlockingBridge collects 128 KiB fixed-length body with Expect 100-continue
     try std.testing.expectEqual(@as(u32, 0), bridge.activeSlotCount(io));
 }
 
-test "BlockingBridge rejects 128 KiB + 1 byte chunked overflow with 413 and frees slot" {
+test "BlockingBridge rejects 128 KiB + 1 byte chunked overflow with 413 and expires slow body with 408" {
     const io = std.testing.io;
     const Bridge = bb.BlockingBridge(.{
         .max_conns = 4,
@@ -200,16 +210,17 @@ test "BlockingBridge rejects 128 KiB + 1 byte chunked overflow with 413 and free
         .max_resp_bytes = 4096,
     });
 
+    const bridge = try std.heap.page_allocator.create(Bridge);
+    defer std.heap.page_allocator.destroy(bridge);
+    bridge.initInPlace(.{ .request_timeout_ns = 100_000 }, testClassify, testInlineHandler, echoWorker, null);
+
     const pump = try std.heap.page_allocator.create(Bridge.PumpType);
     defer std.heap.page_allocator.destroy(pump);
     try pump.initInPlace(io, .{ .idle_timeout_ns = 30 * std.time.ns_per_s });
     defer pump.deinit();
     pump.setStreamRequestBodies(true);
 
-    const bridge = try std.heap.page_allocator.create(Bridge);
-    defer std.heap.page_allocator.destroy(bridge);
-    bridge.initInPlace(.{}, testClassify, testInlineHandler, echoWorker, null);
-
+    // 1. 128 KiB + 1 byte chunked overflow -> 413.
     const cid = try pump.openConn(1000);
     _ = try pump.feedRaw(cid, "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n", 1000);
     bridge.stepReactor(io, pump, 1000);
@@ -232,9 +243,27 @@ test "BlockingBridge rejects 128 KiB + 1 byte chunked overflow with 413 and free
     try std.testing.expect(std.mem.startsWith(u8, out[0..n], "HTTP/1.1 413 Payload Too Large\r\n"));
     try std.testing.expectEqual(@as(u32, 0), bridge.activeSlotCount(io));
     try std.testing.expectEqual(@as(u64, 1), bridge.stats.rejected_too_large);
+
+    // 2. Slow-trickle streamed body exceeding request_timeout_ns -> 408 and slot freed.
+    const c_slow = try pump.openConn(200_000);
+    _ = try pump.feedRaw(c_slow, "POST /slow-body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 131072\r\n\r\n", 200_000);
+    bridge.stepReactor(io, pump, 200_000);
+    try std.testing.expectEqual(bb.SlotState.collecting_body, bridge.slotState(io, 0));
+
+    _ = try pump.feedRaw(c_slow, "a", 250_000);
+    bridge.stepReactor(io, pump, 250_000);
+    try std.testing.expectEqual(bb.SlotState.collecting_body, bridge.slotState(io, 0));
+
+    // Past deadline (200_000 + 100_000 = 300_000).
+    bridge.stepReactor(io, pump, 305_000);
+    var out_slow: [512]u8 = undefined;
+    const n_slow = drainAllWire(pump, c_slow, &out_slow);
+    try std.testing.expect(std.mem.startsWith(u8, out_slow[0..n_slow], "HTTP/1.1 408 Request Timeout\r\n"));
+    try std.testing.expectEqual(@as(u32, 0), bridge.activeSlotCount(io));
+    try std.testing.expectEqual(@as(u64, 1), bridge.stats.expired_body);
 }
 
-test "BlockingBridge keeps /livez and /readyz instant while worker slab is saturated and sheds excess with 503" {
+test "BlockingBridge keeps /livez and /readyz instant, omits HEAD error bodies, and guards empty inline responses" {
     const io = std.testing.io;
     const Bridge = bb.BlockingBridge(.{
         .max_conns = 8,
@@ -245,15 +274,15 @@ test "BlockingBridge keeps /livez and /readyz instant while worker slab is satur
         .max_resp_bytes = 4096,
     });
 
+    const bridge = try std.heap.page_allocator.create(Bridge);
+    defer std.heap.page_allocator.destroy(bridge);
+    bridge.initInPlace(.{}, testClassify, testInlineHandler, echoWorker, null);
+
     const pump = try std.heap.page_allocator.create(Bridge.PumpType);
     defer std.heap.page_allocator.destroy(pump);
     try pump.initInPlace(io, .{ .idle_timeout_ns = 30 * std.time.ns_per_s });
     defer pump.deinit();
     pump.setStreamRequestBodies(true);
-
-    const bridge = try std.heap.page_allocator.create(Bridge);
-    defer std.heap.page_allocator.destroy(bridge);
-    bridge.initInPlace(.{}, testClassify, testInlineHandler, echoWorker, null);
 
     const c1 = try pump.openConn(1000);
     const c2 = try pump.openConn(1000);
@@ -262,13 +291,24 @@ test "BlockingBridge keeps /livez and /readyz instant while worker slab is satur
     bridge.stepReactor(io, pump, 1000);
     try std.testing.expectEqual(@as(u32, 2), bridge.activeSlotCount(io));
 
+    // Saturated GET sheds 503 with body.
     const c3 = try pump.openConn(1100);
     _ = try pump.feedRaw(c3, "GET /slow3 HTTP/1.1\r\nHost: localhost\r\n\r\n", 1100);
     bridge.stepReactor(io, pump, 1100);
     var out3: [512]u8 = undefined;
     const n3 = drainAllWire(pump, c3, &out3);
     try std.testing.expect(std.mem.startsWith(u8, out3[0..n3], "HTTP/1.1 503 Service Unavailable\r\n"));
-    try std.testing.expectEqual(@as(u64, 1), bridge.stats.rejected_overloaded);
+    try std.testing.expect(std.mem.endsWith(u8, out3[0..n3], "\r\n\r\noverloaded"));
+
+    // Saturated HEAD sheds 503 headers only (no body).
+    const c_head = try pump.openConn(1150);
+    _ = try pump.feedRaw(c_head, "HEAD /slow4 HTTP/1.1\r\nHost: localhost\r\n\r\n", 1150);
+    bridge.stepReactor(io, pump, 1150);
+    var out_head: [512]u8 = undefined;
+    const n_head = drainAllWire(pump, c_head, &out_head);
+    try std.testing.expect(std.mem.startsWith(u8, out_head[0..n_head], "HTTP/1.1 503 Service Unavailable\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, out_head[0..n_head], "\r\n\r\n"));
+    try std.testing.expectEqual(@as(u64, 2), bridge.stats.rejected_overloaded);
 
     const c_live = try pump.openConn(1200);
     _ = try pump.feedRaw(c_live, "GET /livez HTTP/1.1\r\nHost: localhost\r\n\r\n", 1200);
@@ -286,9 +326,19 @@ test "BlockingBridge keeps /livez and /readyz instant while worker slab is satur
     try std.testing.expect(std.mem.startsWith(u8, out_ready[0..n_ready], "HTTP/1.1 200 OK\r\n"));
     try std.testing.expect(std.mem.endsWith(u8, out_ready[0..n_ready], "ready"));
     try std.testing.expectEqual(@as(u64, 2), bridge.stats.inline_served);
+
+    // Empty inline handler return falls back to 500 without incrementing inline_served.
+    bridge.inline_handler_fn = emptyInlineHandler;
+    const c_empty = try pump.openConn(1300);
+    _ = try pump.feedRaw(c_empty, "GET /livez HTTP/1.1\r\nHost: localhost\r\n\r\n", 1300);
+    bridge.stepReactor(io, pump, 1300);
+    var out_empty: [512]u8 = undefined;
+    const n_empty = drainAllWire(pump, c_empty, &out_empty);
+    try std.testing.expect(std.mem.startsWith(u8, out_empty[0..n_empty], "HTTP/1.1 500 Internal Server Error\r\n"));
+    try std.testing.expectEqual(@as(u64, 2), bridge.stats.inline_served);
 }
 
-test "BlockingBridge expires queued jobs and compacts stale tickets across repeated expiry cycles" {
+test "BlockingBridge skips expired jobs on worker pop, returns 504, and compacts stale tickets" {
     const io = std.testing.io;
     const Bridge = bb.BlockingBridge(.{
         .max_conns = 8,
@@ -299,26 +349,31 @@ test "BlockingBridge expires queued jobs and compacts stale tickets across repea
         .max_resp_bytes = 4096,
     });
 
+    const bridge = try std.heap.page_allocator.create(Bridge);
+    defer std.heap.page_allocator.destroy(bridge);
+    bridge.initInPlace(.{ .queue_timeout_ns = 500_000 }, testClassify, testInlineHandler, echoWorker, null);
+
     const pump = try std.heap.page_allocator.create(Bridge.PumpType);
     defer std.heap.page_allocator.destroy(pump);
     try pump.initInPlace(io, .{ .idle_timeout_ns = 30 * std.time.ns_per_s });
     defer pump.deinit();
     pump.setStreamRequestBodies(true);
 
-    const bridge = try std.heap.page_allocator.create(Bridge);
-    defer std.heap.page_allocator.destroy(bridge);
-    bridge.initInPlace(.{ .queue_timeout_ns = 500_000 }, testClassify, testInlineHandler, echoWorker, null);
-
-    // Run 8 consecutive enqueue + expire cycles (> 2 * max_slots) with zero worker pops
-    // to verify stale ticket compaction prevents queue overflow.
+    // Run 8 consecutive enqueue + expire cycles (> 2 * max_slots).
+    // On the first cycle, attempt a worker pop after deadline_ns to confirm workers
+    // skip expired jobs and leave them for expireQueuedJobs to send 504.
     var clock_ns: i64 = 1_000_000;
-    for (0..8) |_| {
+    for (0..8) |i| {
         const cid = try pump.openConn(clock_ns);
         _ = try pump.feedRaw(cid, "GET /queued HTTP/1.1\r\nHost: localhost\r\n\r\n", clock_ns);
         bridge.stepReactor(io, pump, clock_ns);
         try std.testing.expectEqual(bb.SlotState.queued, bridge.slotState(io, 0));
 
         clock_ns += 600_000;
+        if (i == 0) {
+            try std.testing.expect(bridge.tryPopJob(io, clock_ns) == null);
+            try std.testing.expectEqual(bb.SlotState.queued, bridge.slotState(io, 0));
+        }
         bridge.stepReactor(io, pump, clock_ns);
         var out: [512]u8 = undefined;
         const n = drainAllWire(pump, cid, &out);
@@ -328,10 +383,10 @@ test "BlockingBridge expires queued jobs and compacts stale tickets across repea
     }
 
     try std.testing.expectEqual(@as(u64, 8), bridge.stats.expired_queued);
-    try std.testing.expect(bridge.tryPopJob(io) == null);
+    try std.testing.expect(bridge.tryPopJob(io, clock_ns) == null);
 }
 
-test "BlockingBridge generation fence prevents slot reuse and drops late completion after mid-flight disconnect" {
+test "BlockingBridge generation fence prevents slot reuse, zeroes orphaned output, and bounds completeJob" {
     const io = std.testing.io;
     const Bridge = bb.BlockingBridge(.{
         .max_conns = 4,
@@ -342,28 +397,35 @@ test "BlockingBridge generation fence prevents slot reuse and drops late complet
         .max_resp_bytes = 4096,
     });
 
+    const bridge = try std.heap.page_allocator.create(Bridge);
+    defer std.heap.page_allocator.destroy(bridge);
+    bridge.initInPlace(.{}, testClassify, testInlineHandler, echoWorker, null);
+
     const pump = try std.heap.page_allocator.create(Bridge.PumpType);
     defer std.heap.page_allocator.destroy(pump);
     try pump.initInPlace(io, .{ .idle_timeout_ns = 30 * std.time.ns_per_s });
     defer pump.deinit();
     pump.setStreamRequestBodies(true);
 
-    const bridge = try std.heap.page_allocator.create(Bridge);
-    defer std.heap.page_allocator.destroy(bridge);
-    bridge.initInPlace(.{}, testClassify, testInlineHandler, echoWorker, null);
+    // Invalid completeJob inputs must be ignored safely without UB.
+    bridge.completeJob(io, .{ .slot_idx = 99, .generation = 1 }, 999_999);
 
     const c1 = try pump.openConn(1000);
     _ = try pump.feedRaw(c1, "GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n", 1000);
     bridge.stepReactor(io, pump, 1000);
 
-    const ticket = bridge.tryPopJob(io) orelse return error.MissingJob;
+    const ticket = bridge.tryPopJob(io, 1500) orelse return error.MissingJob;
     const orig_gen = ticket.generation;
     try std.testing.expectEqual(bb.SlotState.running, bridge.slotState(io, 0));
 
     pump.closeConn(c1);
     bridge.stepReactor(io, pump, 2000);
     try std.testing.expectEqual(bb.SlotState.orphaned_running, bridge.slotState(io, 0));
-    try std.testing.expect(bridge.slotGeneration(io, 0) != orig_gen);
+
+    // A stale ticket for another generation cannot free the orphaned slot.
+    bridge.completeJob(io, .{ .slot_idx = 0, .generation = orig_gen + 99 }, 16);
+    bridge.stepReactor(io, pump, 2050);
+    try std.testing.expectEqual(bb.SlotState.orphaned_running, bridge.slotState(io, 0));
 
     const c2 = try pump.openConn(2100);
     _ = try pump.feedRaw(c2, "GET /during-orphan HTTP/1.1\r\nHost: localhost\r\n\r\n", 2100);
@@ -372,14 +434,17 @@ test "BlockingBridge generation fence prevents slot reuse and drops late complet
     const n2 = drainAllWire(pump, c2, &out2);
     try std.testing.expect(std.mem.startsWith(u8, out2[0..n2], "HTTP/1.1 503 Service Unavailable\r\n"));
 
+    // Worker finishes the orphaned job; reactor drops response, secureZeroes resp_buf, and bumps generation.
     bridge.runJob(io, ticket);
     bridge.stepReactor(io, pump, 3000);
     try std.testing.expectEqual(bb.SlotState.free, bridge.slotState(io, 0));
+    try std.testing.expect(bridge.slotGeneration(io, 0) != orig_gen);
     try std.testing.expectEqual(@as(u64, 1), bridge.stats.orphaned_dropped);
     try std.testing.expectEqual(@as(u64, 1), bridge.stats.slots_released);
+    for (bridge.slots[0].resp_buf[0..128]) |b| try std.testing.expectEqual(@as(u8, 0), b);
 }
 
-test "BlockingBridge serveListener handles concurrent blocking worker and inline /livez over loopback" {
+test "BlockingBridge serveListener serves /livez while a blocking worker is gated over loopback" {
     const io = std.testing.io;
     const Bridge = bb.BlockingBridge(.{
         .max_conns = 8,
@@ -389,6 +454,44 @@ test "BlockingBridge serveListener handles concurrent blocking worker and inline
         .max_req_body_bytes = 8192,
         .max_resp_bytes = 8192,
     });
+
+    const Gate = struct {
+        io: std.Io,
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        entered: bool = false,
+        released: bool = false,
+
+        fn worker(ctx_raw: ?*anyopaque, req: *const bb.RequestView, out_wire_buf: []u8) usize {
+            const g: *@This() = @ptrCast(@alignCast(ctx_raw.?));
+            g.mu.lockUncancelable(g.io);
+            g.entered = true;
+            g.cond.broadcast(g.io);
+            while (!g.released and !req.isStopping()) {
+                g.cond.waitUncancelable(g.io, &g.mu);
+            }
+            g.mu.unlock(g.io);
+            return echoWorker(null, req, out_wire_buf);
+        }
+
+        fn waitEntered(g: *@This()) void {
+            g.mu.lockUncancelable(g.io);
+            while (!g.entered) {
+                g.cond.waitUncancelable(g.io, &g.mu);
+            }
+            g.mu.unlock(g.io);
+        }
+
+        fn release(g: *@This()) void {
+            g.mu.lockUncancelable(g.io);
+            g.released = true;
+            g.cond.broadcast(g.io);
+            g.mu.unlock(g.io);
+        }
+    };
+
+    var gate = Gate{ .io = io };
+    defer gate.release();
 
     var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
     defer listener.close(io);
@@ -401,7 +504,7 @@ test "BlockingBridge serveListener handles concurrent blocking worker and inline
         .max_requests = 2,
         .poll_timeout_ms = 2,
         .drain_grace_ms = 2000,
-    }, testClassify, testInlineHandler, echoWorker, null);
+    }, testClassify, testInlineHandler, Gate.worker, &gate);
 
     const Srv = struct {
         fn run(b: *Bridge, srv_io: std.Io, l: *core_io.os_driver.TcpListener) void {
@@ -409,8 +512,20 @@ test "BlockingBridge serveListener handles concurrent blocking worker and inline
         }
     };
     const thr = try std.Thread.spawn(.{}, Srv.run, .{ bridge, io, &listener });
-    defer thr.join();
+    defer {
+        gate.release();
+        bridge.beginDrain();
+        thr.join();
+    }
 
+    // 1. Start the blocking worker request first and wait until the worker is actively blocked.
+    var s_block = try core_io.os_driver.TcpStream.connect(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port });
+    defer s_block.close(io);
+    s_block.setTimeouts(3000, 3000);
+    try s_block.writeAll(io, "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+    gate.waitEntered();
+
+    // 2. While the worker is blocked on the gate, /livez must respond immediately.
     {
         var s = try core_io.os_driver.TcpStream.connect(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port });
         defer s.close(io);
@@ -427,19 +542,15 @@ test "BlockingBridge serveListener handles concurrent blocking worker and inline
         try std.testing.expect(std.mem.endsWith(u8, resp[0..got], "ok"));
     }
 
-    {
-        var s = try core_io.os_driver.TcpStream.connect(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port });
-        defer s.close(io);
-        s.setTimeouts(3000, 3000);
-        try s.writeAll(io, "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
-        var resp: [512]u8 = undefined;
-        var got: usize = 0;
-        while (got < resp.len) {
-            const n = s.read(io, resp[got..]) catch break;
-            if (n == 0) break;
-            got += n;
-        }
-        try std.testing.expect(std.mem.startsWith(u8, resp[0..got], "HTTP/1.1 200 OK\r\n"));
-        try std.testing.expect(std.mem.indexOf(u8, resp[0..got], "path=/query body_len=5") != null);
+    // 3. Release the gate and confirm the blocked request completes cleanly.
+    gate.release();
+    var resp_block: [512]u8 = undefined;
+    var got_block: usize = 0;
+    while (got_block < resp_block.len) {
+        const n = s_block.read(io, resp_block[got_block..]) catch break;
+        if (n == 0) break;
+        got_block += n;
     }
+    try std.testing.expect(std.mem.startsWith(u8, resp_block[0..got_block], "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, resp_block[0..got_block], "path=/query body_len=5") != null);
 }
