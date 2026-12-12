@@ -302,6 +302,12 @@ fn workerKeepAlive(ctx: WorkerCtx) bool {
     return false;
 }
 
+// Check only after all workers have joined. A failed session allocation leaves
+// work available to other workers, and an exhausted worker can claim past the end.
+fn checkCompletion(total: u32, next: u32) !void {
+    if (next < total) return error.IncompleteLoadRun;
+}
+
 fn workerMain(ctx: WorkerCtx) void {
     if (ctx.proto == .h3) {
         workerH3(ctx);
@@ -486,6 +492,7 @@ pub fn main(init: std.process.Init) !void {
     for (0..concurrency) |i| {
         if (threads[i]) |t| t.join();
     }
+    try checkCompletion(total_requests, g_next_req.load(.acquire));
 
     const end_ts = std.Io.Clock.awake.now(io);
     const wall_ns: u64 = @intCast(@max(1, start_ts.durationTo(end_ts).nanoseconds));
@@ -522,6 +529,15 @@ pub fn main(init: std.process.Init) !void {
             p99_us,
         },
     );
+}
+
+test "sluice-load suppresses completion when replacement session setup leaves work unclaimed" {
+    // The first response closed the connection. No worker claimed either
+    // remaining request after replacement session allocation failed.
+    try std.testing.expectError(error.IncompleteLoadRun, checkCompletion(3, 1));
+    try std.testing.expectError(error.IncompleteLoadRun, checkCompletion(3, 0));
+    try checkCompletion(3, 3);
+    try checkCompletion(3, 4);
 }
 
 test "sluice-load resolveVerifyName uses requested host unless --sni is explicitly supplied" {
