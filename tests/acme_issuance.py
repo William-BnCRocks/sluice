@@ -3,6 +3,7 @@ import asyncio
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import fcntl
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -150,6 +151,10 @@ class Authority(BaseHTTPRequestHandler):
                 self.reply(dict(status="ready"))
         elif self.path == "/certificate":
             assert not payload and ca.finalized.is_set()
+            # The account-key read has completed. Block only the final publication.
+            if getattr(ca, "publication_lock", None) is not None:
+                fcntl.flock(ca.publication_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                ca.locked.set()
             self.reply(ca.issued.public_bytes(PEM) + ca.root.public_bytes(PEM))
         else:
             raise AssertionError(self.path)
@@ -231,6 +236,37 @@ def verify_h3(trust, port, name=DNS, *, expected_leaf=None):
     assert status == 200
 
 
+def renew_behind_lock(ca, base, tcp, request, current, restored):
+    """Observe a real blocked publisher before testing the TCP and QUIC listeners."""
+    installed = current.resolve()
+    old_leaf = ca.issued
+    with (current.parent / ".save.lock").open("r+b") as guard:
+        ca.locked = Event()
+        ca.publication_lock = guard
+        try:
+            assert request("renew", 202) == {"queued": True}
+            assert ca.locked.wait(8), "CA never reached publication"
+            # Linux exposes blocked lock requests as arrow-prefixed rows. Waiting
+            # for the row prevents a fast probe from beating the worker to fsync.
+            inode = str((current.parent / ".save.lock").stat().st_ino)
+            for _ in range(300):
+                rows = Path("/proc/locks").read_text().splitlines()
+                if any("->" in row and row.split()[-3].endswith(":" + inode) for row in rows):
+                    break
+                time.sleep(.01)
+            else:
+                raise AssertionError("publisher did not wait on .save.lock")
+            status = request()
+            assert status["state"] == "issuing" and status["active_cert"] == restored["active_cert"]
+            assert status["generation"] == restored["generation"] and current.resolve() == installed
+            request("renew", 409)
+            verify_h3(base / "ca.pem", tcp, expected_leaf=old_leaf)
+        finally:
+            ca.publication_lock = None
+            fcntl.flock(guard, fcntl.LOCK_UN)
+    return wait_for(request, "ready")
+
+
 def run(binary, base, ca):
     ca.key, transport = key(), key()
     ca.root = certificate("Issuer", ca.key.public_key(), ca.key)
@@ -304,8 +340,7 @@ def run(binary, base, ca):
             verify_h3(base / "ca.pem", tcp)
             assert current.resolve() == installed and ca.orders == orders
             ca.check_h3 = (tcp, base / "ca.pem")
-            assert request("renew", 202) == {"queued": True}
-            ready = wait_for(request, "ready")
+            ready = renew_behind_lock(ca, base, tcp, request, current, restored)
             assert ca.orders == orders + 1 and current.resolve() != installed
             assert ready["generation"] == restored["generation"] + 1
             assert ready["active_cert"] != restored["active_cert"]

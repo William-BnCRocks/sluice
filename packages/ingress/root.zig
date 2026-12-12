@@ -570,10 +570,14 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
             .client_ca_sha256 = identity.client_ca_sha256,
         };
     }
+    // Stop the HTTP/3 worker first, then join any pending publication
+    // while the two listener contexts are still available for installation.
+    var h3_slot: ?http_wire.quic_h3.H3ContextSlot = null;
+    defer if (h3_slot) |slot| http_wire.quic_h3.deinitH3ServerContext(slot.current);
     var issuer: ?*issuance.Issuer = null;
     defer {
         if (issuer) |owner| {
-            owner.deinit(io);
+            owner.deinit(io, &pump.filter_ctx, if (h3_slot) |*slot| slot else null);
             allocator.destroy(owner);
         }
         control.issuance = .{};
@@ -697,8 +701,6 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
 
     if (h3_max > 0 and !build_options.enable_quic) return error.CryptoDisabled;
 
-    var h3_slot: ?http_wire.quic_h3.H3ContextSlot = null;
-    defer if (h3_slot) |slot| http_wire.quic_h3.deinitH3ServerContext(slot.current);
     var h3_udp: ?core_io.os_driver.UdpSocket = null;
     const inherited_quic_fd: ?i32 = if (h3_max > 0) (if (activation) |*act| blk: {
         if (act.takeByRole(.quic)) |entry| break :blk entry.fd;
@@ -840,10 +842,13 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
                 break;
             }
         } else if (issuer) |owner| {
-            owner.tick(io, pump, h3_reload);
+            owner.tick(io, &pump.filter_ctx, h3_reload);
         }
 
-        if (control.takeRequestedRotation()) |requested| {
+        // Do not consume a manual reload between preparing and installing
+        // the default contexts. The pending flag survives until the next tick.
+        const rotation = if (issuer != null and issuer.?.publishing()) null else control.takeRequestedRotation();
+        if (rotation) |requested| {
             if (mtls_provisioned_dir) |pdir| {
                 // Each rotation reads a fresh checked snapshot; a refused one keeps the
                 // current certificate. Requests that arrive during the reload queue another.

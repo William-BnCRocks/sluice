@@ -285,7 +285,56 @@ def check_generation_change(origin, routes, request, publish):
         assert new.result()[:2] == (200, b"slow")
 
 
-def check_duplex(port, routes, publish):
+def check_early_upload(client, downstream, origin, upstream, requests, replies):
+    """Stall one origin, then spend the full initial window before acknowledging SETTINGS."""
+    from h2.events import DataReceived, RequestReceived, ResponseReceived, SettingsAcknowledged, StreamEnded
+    from h2.settings import SettingCodes
+
+    origin.update_settings({SettingCodes.INITIAL_WINDOW_SIZE: 0})
+    upstream.sendall(origin.data_to_send())
+    stream = None
+    acks = 0
+    while stream is None or acks < 2:
+        event = next(requests)
+        if isinstance(event, RequestReceived):
+            stream = event.stream_id
+        if isinstance(event, SettingsAcknowledged):
+            acks += 1
+
+    # No downstream reads until the sibling is queued behind all four DATA frames.
+    payload = (bytes(range(256)) * 256)[:-1]
+    assert len(payload) == client.local_flow_control_window(1) == 65535
+    size = client.max_outbound_frame_size
+    for offset in range(0, len(payload), size):
+        client.send_data(1, payload[offset:offset + size], end_stream=offset + size >= len(payload))
+    client.send_headers(3, [(":method", "GET"), (":scheme", "https"), (":authority", "fast.test"),
+                            (":path", "/")], end_stream=True)
+    downstream.sendall(client.data_to_send())
+    sibling = next(e for e in replies if isinstance(e, ResponseReceived))
+    assert sibling.stream_id == 3 and dict(sibling.headers)[":status"] == "200"
+    assert next(e for e in replies if isinstance(e, StreamEnded)).stream_id == 3
+
+    origin.increment_flow_control_window(len(payload), stream_id=stream)
+    upstream.sendall(origin.data_to_send())
+    received = bytearray()
+    for event in requests:
+        if isinstance(event, DataReceived):
+            received.extend(event.data)
+            origin.acknowledge_received_data(event.flow_controlled_length, stream)
+            upstream.sendall(origin.data_to_send())
+        if isinstance(event, StreamEnded):
+            assert event.stream_id == stream
+            break
+    assert received == payload, (len(received), len(payload))
+    origin.send_headers(stream, [(":status", "200"), ("content-type", "application/grpc")])
+    origin.send_headers(stream, [("grpc-status", "0")], end_stream=True)
+    upstream.sendall(origin.data_to_send())
+    response = next(e for e in replies if isinstance(e, ResponseReceived))
+    assert response.stream_id == 1 and dict(response.headers)[":status"] == "200"
+    assert next(e for e in replies if isinstance(e, StreamEnded)).stream_id == 1
+
+
+def check_duplex(port, routes, publish, *, early=False):
     from h2.config import H2Configuration
     from h2.connection import H2Connection
     from h2.events import DataReceived, RequestReceived, ResponseReceived, StreamEnded, TrailersReceived
@@ -310,7 +359,8 @@ def check_duplex(port, routes, publish):
         listener.listen()
         listener.settimeout(4)
         publish([*routes, dict(host="rpc.test", upstream_host="127.0.0.1",
-                               upstream_port=listener.getsockname()[1], upstream_h2c=True)], "add-rpc")
+                               upstream_port=listener.getsockname()[1], upstream_h2c=True)],
+                "early-rpc" if early else "add-rpc")
         tcp = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=4))
         downstream = stack.enter_context(tls.wrap_socket(tcp, server_hostname="localhost"))
         assert downstream.selected_alpn_protocol() == "h2"
@@ -326,6 +376,8 @@ def check_duplex(port, routes, publish):
         upstream.sendall(origin.data_to_send())
         requests = h2_events(upstream, origin)
         replies = h2_events(downstream, client)
+        if early:
+            return check_early_upload(client, downstream, origin, upstream, requests, replies)
         head = next(e for e in requests if isinstance(e, RequestReceived))
         assert dict(head.headers)[":path"] == "/Chat/Talk" and head.stream_ended is None
         first, second = b"\0\0\0\0\1a", b"\0\0\0\0\1b"
@@ -571,6 +623,7 @@ def run(binary, baseline, rounds, http2):
             check_generation_change(slow, routes, request, publish)
             if http2:
                 check_duplex(port, routes, publish)
+                check_duplex(port, routes, publish, early=True)
 
             fast.entered.clear()
             fast.release.clear()

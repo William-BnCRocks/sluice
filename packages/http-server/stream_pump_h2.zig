@@ -50,6 +50,56 @@ pub fn Ops(comptime Self: type) type {
     const max_events = Self.max_events_count;
 
     return struct {
+        pub fn claimEarly(self: *Self, slot: *ConnSlot, now_ns: i64) bool {
+            assert(slot.h2_cb_ctx.early_index == null);
+            for (&self.h2_early_windows, 0..) |*window, i| {
+                if (window.claimed) continue;
+                window.claimed = true;
+                slot.h2_cb_ctx.early_index = @intCast(i);
+                slot.h2_cb_ctx.settings_sent_ns = now_ns;
+                return true;
+            }
+            self.h2_early_rejections +|= 1;
+            return false;
+        }
+
+        fn earlyWindow(self: *Self, slot: *ConnSlot) ?*wire.H2EarlyWindow {
+            if (comptime !use_h2) return null;
+            const index = slot.h2_cb_ctx.early_index orelse return null;
+            const window = &self.h2_early_windows[index];
+            assert(window.claimed);
+            return window;
+        }
+
+        pub fn releaseEarly(self: *Self, slot: *ConnSlot) void {
+            const window = earlyWindow(self, slot) orelse return;
+            window.release();
+            slot.h2_cb_ctx.early_index = null;
+        }
+
+        fn releaseIfDrained(self: *Self, slot: *ConnSlot) void {
+            const window = earlyWindow(self, slot) orelse return;
+            if (slot.h2_cb_ctx.window_acknowledged and !window.pending()) releaseEarly(self, slot);
+        }
+
+        pub fn discardEarly(self: *Self, slot: *ConnSlot, stream_id: i32) void {
+            const window = earlyWindow(self, slot) orelse return;
+            window.discard(stream_id);
+            releaseIfDrained(self, slot);
+        }
+
+        fn appendBody(self: *Self, slot: *ConnSlot, st: *H2StreamSlot, data: []const u8) bool {
+            st.compactBodyBuf();
+            if (data.len > st.body_buf.len - st.body_len) {
+                if (slot.h2_cb_ctx.window_acknowledged) return false;
+                const window = earlyWindow(self, slot) orelse return false;
+                return window.spill(st, data);
+            }
+            @memcpy(st.body_buf[st.body_len..][0..data.len], data);
+            st.body_len += @intCast(data.len);
+            return true;
+        }
+
         pub fn submitH2Response(
             self: *Self,
             conn_id: ConnId,
@@ -381,15 +431,24 @@ pub fn Ops(comptime Self: type) type {
                 st = slot.findH2Stream(stream_id) orelse return .err;
                 if (!st.body_streaming or st.body_aborted or st.body_err) return .err;
             }
-            const avail: usize = st.body_len - st.body_off;
-            if (avail > 0) {
-                const n = @min(avail, dst.len);
+            const early = if (earlyWindow(self, slot)) |window| window.first(stream_id) else null;
+            const src = if (early) |page| page.bytes[page.off..] else st.body_buf[st.body_off..st.body_len];
+            if (src.len > 0) {
+                const n = @min(src.len, dst.len);
                 // Return stream credit only as the application frees storage.
                 if (slot.h2_cb_ctx.manual_credit and !st.body_eof) {
                     const hs = slot.h2_sess orelse return .err;
                     if (c.nghttp2_session_consume_stream(hs, stream_id, n) != 0) return .err;
                 }
-                @memcpy(dst[0..n], st.body_buf[st.body_off .. st.body_off + n]);
+                @memcpy(dst[0..n], src[0..n]);
+                if (early) |page| {
+                    page.off += @intCast(n);
+                    if (page.off == page.bytes.len) {
+                        page.clear();
+                        releaseIfDrained(self, slot);
+                    }
+                    return .{ .bytes = n };
+                }
                 st.body_off += @intCast(n);
                 if (st.body_off == st.body_len) {
                     st.body_off = 0;
@@ -407,6 +466,7 @@ pub fn Ops(comptime Self: type) type {
             const slot = &self.slots[idx];
             if (slot.mode != .http2) return;
             const st = slot.findH2Stream(stream_id) orelse return;
+            discardEarly(self, slot, stream_id);
             st.body_aborted = true;
             st.body_streaming = false;
             st.body_eof = true;
@@ -455,7 +515,7 @@ pub fn Ops(comptime Self: type) type {
             if (st.content_length_hdr) |cl| {
                 if (cl > limit) return error.PayloadTooLarge;
             }
-            if (st.body_len > limit) return error.PayloadTooLarge;
+            if (st.body_received > limit) return error.PayloadTooLarge;
 
             // A local handler buffers up to its limit and discards excess
             // through FIN, without subsequent readRequestBodyH2 calls.
@@ -531,6 +591,7 @@ pub fn Ops(comptime Self: type) type {
             if (self.draining) {
                 if (slot.findH2Stream(frame.*.hd.stream_id)) |existing| {
                     if (!existing.request_dispatched and !existing.request_ready) {
+                        discardEarly(self, slot, existing.stream_id);
                         existing.reset();
                         if (slot.h2_sess) |hs| {
                             _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
@@ -643,9 +704,18 @@ pub fn Ops(comptime Self: type) type {
             const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
-            // A stalled upload must never spend another stream's connection credit.
-            if (cb_ctx.manual_credit and c.nghttp2_session_consume_connection(session, len) != 0)
-                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+            // Count every DATA payload, even on rejected or local requests.
+            // nghttp2 accounts for padding itself. Until the SETTINGS ACK,
+            // returning payload credit could overrun the reserved window.
+            if (cb_ctx.manual_credit) {
+                if (!cb_ctx.window_acknowledged) {
+                    const window = earlyWindow(self, slot) orelse return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+                    if (len > wire.H2EarlyWindow.capacity - window.withheld) return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+                    window.withheld += @intCast(len);
+                } else if (c.nghttp2_session_consume_connection(session, len) != 0) {
+                    return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+                }
+            }
             const st = slot.findH2Stream(stream_id) orelse return 0;
             if (cb_ctx.manual_credit and st.local_buffered_only and c.nghttp2_session_consume_stream(session, stream_id, len) != 0)
                 return c.NGHTTP2_ERR_CALLBACK_FAILURE;
@@ -661,7 +731,6 @@ pub fn Ops(comptime Self: type) type {
             if (self.draining and !st.request_dispatched and !st.request_ready) return 0;
             if (st.body_streaming) {
                 if (st.body_eof or st.body_err) return 0;
-                st.compactBodyBuf();
                 st.body_received +|= len;
                 if (st.content_length_hdr) |cl| {
                     if (st.body_received > cl) {
@@ -669,28 +738,21 @@ pub fn Ops(comptime Self: type) type {
                         return 0;
                     }
                 }
-                if (len > st.body_buf.len - st.body_len) {
-                    st.body_err = true;
-                    return 0;
-                }
-                if (len > 0) {
-                    @memcpy(st.body_buf[st.body_len .. st.body_len + len], data[0..len]);
-                    st.body_len += @intCast(len);
-                }
+                if (len > 0 and !appendBody(self, slot, st, data[0..len])) st.body_err = true;
                 return 0;
             }
             const avail = st.body_buf.len - st.body_len;
             const limit: usize = @min(@as(usize, self.cfg.max_body_bytes), wire.h2_body_bytes);
             if (len > avail or @as(u64, st.body_len) + len > limit) {
-                if (!self.stream_request_bodies or st.local_buffered_only or len > avail) {
+                if (!self.stream_request_bodies or st.local_buffered_only) {
                     st.body_overflow = true;
                     return 0;
                 }
-                if (len > 0) {
-                    @memcpy(st.body_buf[st.body_len .. st.body_len + len], data[0..len]);
-                    st.body_len += @intCast(len);
+                st.body_received = @as(u64, st.body_len) + len;
+                if (!appendBody(self, slot, st, data[0..len])) {
+                    st.body_overflow = true;
+                    return 0;
                 }
-                st.body_received = st.body_len;
                 st.body_streaming = true;
                 if (st.target_too_long) {
                     const err_resp = http_server.Response{ .status = 414, .body = .{ .slice = "uri too long" } };
@@ -736,7 +798,7 @@ pub fn Ops(comptime Self: type) type {
         }
 
         pub fn h2OnFrameRecv(
-            _: ?*c.nghttp2_session,
+            session: ?*c.nghttp2_session,
             frame: [*c]const c.nghttp2_frame,
             user_data: ?*anyopaque,
         ) callconv(.c) c_int {
@@ -745,8 +807,16 @@ pub fn Ops(comptime Self: type) type {
                 const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(ud));
                 if (cb_ctx.pump) |self| {
                     const slot = &self.slots[cb_ctx.slot_idx];
-                    if (ftype == c.NGHTTP2_SETTINGS and (frame.*.hd.flags & c.NGHTTP2_FLAG_ACK) != 0)
-                        cb_ctx.window_acknowledged = cb_ctx.manual_credit;
+                    if (ftype == c.NGHTTP2_SETTINGS and (frame.*.hd.flags & c.NGHTTP2_FLAG_ACK) != 0 and
+                        cb_ctx.manual_credit and !cb_ctx.window_acknowledged)
+                    {
+                        const window = earlyWindow(self, slot) orelse return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+                        if (window.withheld != 0 and c.nghttp2_session_consume_connection(session, window.withheld) != 0)
+                            return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+                        window.withheld = 0;
+                        cb_ctx.window_acknowledged = true;
+                        releaseIfDrained(self, slot);
+                    }
                     if (ftype == c.NGHTTP2_HEADERS) {
                         if (slot.findH2Stream(frame.*.hd.stream_id)) |st_hdr| {
                             st_hdr.headers_done = true;
@@ -806,7 +876,10 @@ pub fn Ops(comptime Self: type) type {
                 const slot = &self.slots[cb_ctx.slot_idx];
                 if (self.draining) {
                     if (slot.findH2Stream(frame.*.hd.stream_id)) |st| {
-                        if (!st.request_dispatched and !st.request_ready) st.reset();
+                        if (!st.request_dispatched and !st.request_ready) {
+                            discardEarly(self, slot, st.stream_id);
+                            st.reset();
+                        }
                     }
                     if (slot.h2_sess) |hs| {
                         _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
@@ -905,6 +978,7 @@ pub fn Ops(comptime Self: type) type {
             const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
+            discardEarly(self, slot, stream_id);
             if (slot.findH2Stream(stream_id)) |st| {
                 if (!self.draining and !st.request_ready and !st.request_dispatched and !st.rst_submitted and !st.response_submitted) {
                     slot.h2_stream_timeouts +|= 1;
@@ -952,6 +1026,10 @@ pub fn Ops(comptime Self: type) type {
             const opts = self.h2_opts orelse return false;
             slot.h2_cb_ctx = .{ .pump = self, .slot_idx = @intCast(idx), .now_ns = now_ns };
             slot.h2_cb_ctx.manual_credit = self.stream_request_bodies;
+            if (self.stream_request_bodies and !claimEarly(self, slot, now_ns)) {
+                self.releaseSlot(slot, true, .app_closed);
+                return false;
+            }
             c.nghttp2_option_set_no_auto_window_update(opts, @intFromBool(self.stream_request_bodies));
             var sess: ?*c.nghttp2_session = null;
             if (c.nghttp2_session_server_new2(&sess, cbs, &slot.h2_cb_ctx, opts) != 0) return false;
@@ -976,15 +1054,14 @@ pub fn Ops(comptime Self: type) type {
             slot.h2_cb_ctx.slot_idx = @intCast(idx);
             slot.h2_cb_ctx.now_ns = now_ns;
 
-            var tmp: [8192]u8 = undefined;
+            var tmp: [h2_body_bytes]u8 = undefined;
             var reads: u32 = 0;
             while (reads < 16) : (reads += 1) {
-                const max_read = slot.h2MaxReadableBytes(self.stream_request_bodies);
-                if (self.ev_count >= max_events or slot.hasReadyH2Stream() or max_read == 0) {
+                if (self.ev_count >= max_events or slot.hasReadyH2Stream()) {
                     slot.backpressure_paused = true;
                     break;
                 }
-                switch (slot.filter.readPlain(tmp[0..@min(tmp.len, max_read)])) {
+                switch (slot.filter.readPlain(&tmp)) {
                     .bytes => |n| {
                         slot.last_activity_ns = now_ns;
                         if (n > 0 and !slot.hasAnyActiveH2Stream() and slot.request_started_ns == null) {

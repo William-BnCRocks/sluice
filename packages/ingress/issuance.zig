@@ -1,4 +1,5 @@
-//! One in-flight ACME order. Only the pump may publish its result.
+//! One in-flight ACME order. The worker publishes to disk after the pump
+//! prepares both listener contexts. Only the pump may change live listeners.
 const std = @import("std");
 const core_io = @import("core_io");
 const acme = @import("acme");
@@ -7,6 +8,7 @@ const http_server = @import("http_server");
 const h3 = @import("http_wire").quic_h3;
 const x509 = @import("pki").x509;
 const state = @import("server_state.zig");
+const TlsContext = http_server.tls_filter.Tls13BioFilter.Context;
 
 pub const Endpoint = struct {
     host: []const u8,
@@ -37,8 +39,12 @@ const Candidate = struct {
     chain_len: usize = 0,
     key: [acme.account_key.pem_bytes_max]u8 = undefined,
     key_len: usize = 0,
+    valid: acme.activation.ValidatedCert = undefined,
+    identity: ?x509.ServerIdentity = null,
 
     fn wipe(self: *Candidate) void {
+        if (self.identity) |*identity| identity.deinit();
+        self.identity = null;
         std.crypto.secureZero(u8, &self.key);
         self.key_len = 0;
         self.chain_len = 0;
@@ -56,27 +62,35 @@ const Candidate = struct {
         return cert;
     }
 
-    fn install(self: *const Candidate, control: *state.Control, io: std.Io, dir: std.Io.Dir, domain: []const u8, pump: *state.ServerPump, slot: ?*h3.H3ContextSlot) !void {
+    fn stage(self: *Candidate, io: std.Io, domain: []const u8) !void {
         const now = std.Io.Clock.real.now(io).toSeconds();
-        const chain = self.chain[0..self.chain_len];
-        const key = self.key[0..self.key_len];
-        const valid = try self.validate(domain, now);
-        var identity = try x509.initServerIdentity(chain, key, now);
-        defer identity.deinit();
-        if (!std.mem.eql(u8, &valid.leaf_sha256, &identity.leaf_sha256)) return error.IdentityMismatch;
+        self.valid = try self.validate(domain, now);
+        self.identity = try x509.initServerIdentity(self.chain[0..self.chain_len], self.key[0..self.key_len], now);
+        if (!std.mem.eql(u8, &self.valid.leaf_sha256, &self.identity.?.leaf_sha256)) return error.IdentityMismatch;
+    }
+};
 
-        const tcp = try pump.filter_ctx.prepareServerIdentity(&identity);
+const Prepared = struct {
+    tcp: TlsContext.PreparedServer,
+    quic: ?*anyopaque,
+
+    fn init(ctx: *TlsContext, identity: *const x509.ServerIdentity, enable_quic: bool) !Prepared {
+        const tcp = try ctx.prepareServerIdentity(identity);
         errdefer tcp.discard();
-        const quic = if (slot != null) try h3.initH3ServerContext() else null;
-        errdefer if (quic) |ctx| h3.deinitH3ServerContext(ctx);
-        if (quic) |ctx| try x509.copyServerCredentials(identity.ctx, ctx);
+        const quic = if (enable_quic) try h3.initH3ServerContext() else null;
+        errdefer if (quic) |next| h3.deinitH3ServerContext(next);
+        if (quic) |next| try x509.copyServerCredentials(identity.ctx, next);
+        return .{ .tcp = tcp, .quic = quic };
+    }
 
-        // A post-rename sync failure cannot undo visibility. Finish both swaps.
-        const published = try acme.storage.publishCertPairBefore(io, dir, chain, key, valid.not_after_epoch);
-        if (published.sync_error) |err|
-            std.debug.print("ACME generation published but directory sync failed: {t}\n", .{err});
-        const generation = tcp.install(&pump.filter_ctx);
-        if (quic) |ctx| slot.?.replace(io, ctx);
+    fn discard(self: Prepared) void {
+        self.tcp.discard();
+        if (self.quic) |next| h3.deinitH3ServerContext(next);
+    }
+
+    fn install(self: Prepared, control: *state.Control, io: std.Io, ctx: *TlsContext, slot: ?*h3.H3ContextSlot, valid: acme.activation.ValidatedCert) void {
+        const generation = self.tcp.install(ctx);
+        if (self.quic) |next| slot.?.replace(io, next);
         control.lockState();
         defer control.unlockState();
         control.issuance.generation = generation;
@@ -86,6 +100,8 @@ const Candidate = struct {
 };
 
 pub const Issuer = struct {
+    const Phase = enum(u8) { ordering, ready, done };
+
     control: *state.Control,
     endpoint: Endpoint,
     dir: std.Io.Dir,
@@ -93,7 +109,12 @@ pub const Issuer = struct {
     responder: acme.rfc8555.Http01Responder = .{},
     candidate: Candidate = .{},
     task: ?std.Io.Future(anyerror!void) = null,
-    done: std.atomic.Value(bool) = .init(false),
+    // Only the worker advances phase. The pump answers exactly once per
+    // candidate. Neither side mutates the candidate until the worker joins.
+    phase: std.atomic.Value(Phase) = .init(.ordering),
+    answered: std.Io.Event = .unset,
+    rejected: ?anyerror = null,
+    prepared: ?Prepared = null,
     driver: acme.driver.Driver = undefined,
 
     /// Called before listeners start. The pointer can change between loading
@@ -111,20 +132,32 @@ pub const Issuer = struct {
         if (std.mem.eql(u8, &cert.leaf_sha256, &status.leaf_sha256)) status.schedule(cert, now, .restored);
     }
 
-    pub fn deinit(self: *Issuer, io: std.Io) void {
-        if (self.task) |*task| task.cancel(io) catch {};
+    pub fn deinit(self: *Issuer, io: std.Io, ctx: *TlsContext, slot: ?*h3.H3ContextSlot) void {
+        // A canceled future can still return success if publication won
+        // the race. The listener owners must remain alive through this join.
+        if (self.task) |*task| self.finish(io, ctx, slot, task.cancel(io));
         self.candidate.wipe();
         self.dir.close(io);
     }
 
-    pub fn tick(self: *Issuer, io: std.Io, pump: *state.ServerPump, slot: ?*h3.H3ContextSlot) void {
+    pub fn publishing(self: *const Issuer) bool {
+        return self.prepared != null;
+    }
+
+    pub fn tick(self: *Issuer, io: std.Io, ctx: *TlsContext, slot: ?*h3.H3ContextSlot) void {
         if (self.task) |*task| {
-            if (!self.done.load(.acquire)) return;
-            defer self.candidate.wipe();
-            const result = task.await(io);
-            self.task = null;
-            result catch |err| return self.fail(io, err);
-            self.candidate.install(self.control, io, self.dir, self.endpoint.domain, pump, slot) catch |err| return self.fail(io, err);
+            switch (self.phase.load(.acquire)) {
+                .ordering => {},
+                .ready => {
+                    if (self.prepared != null or self.rejected != null) return;
+                    defer self.answered.set(io);
+                    self.prepared = Prepared.init(ctx, &self.candidate.identity.?, slot != null) catch |err| {
+                        self.rejected = err;
+                        return;
+                    };
+                },
+                .done => self.finish(io, ctx, slot, task.await(io)),
+            }
             return;
         }
         const now = std.Io.Clock.real.now(io).toSeconds();
@@ -132,8 +165,22 @@ pub const Issuer = struct {
         const start = self.control.issuance.beginIfDue(now);
         self.control.unlockState();
         if (!start) return;
-        self.done.store(false, .monotonic);
+        self.phase.store(.ordering, .monotonic);
+        self.answered = .unset;
         self.task = io.concurrent(issue, .{ self, io, self.control.issuance.responder.? }) catch |err| return self.fail(io, err);
+    }
+
+    fn finish(self: *Issuer, io: std.Io, ctx: *TlsContext, slot: ?*h3.H3ContextSlot, result: anyerror!void) void {
+        self.task = null;
+        defer self.candidate.wipe();
+        defer self.prepared = null;
+        defer self.rejected = null;
+        result catch |err| {
+            if (self.prepared) |prepared| prepared.discard();
+            if (err != error.Canceled) self.fail(io, err);
+            return;
+        };
+        self.prepared.?.install(self.control, io, ctx, slot, self.candidate.valid);
     }
 
     fn fail(self: *Issuer, io: std.Io, err: anyerror) void {
@@ -144,7 +191,31 @@ pub const Issuer = struct {
     }
 
     fn issue(self: *Issuer, io: std.Io, responder: *acme.rfc8555.Http01Responder) anyerror!void {
-        defer self.done.store(true, .release);
+        defer self.phase.store(.done, .release);
+        try self.order(io, responder);
+        try self.publish(io);
+    }
+
+    fn publish(self: *Issuer, io: std.Io) !void {
+        const candidate = &self.candidate;
+        try candidate.stage(io, self.endpoint.domain);
+        self.phase.store(.ready, .release);
+        try self.answered.wait(io);
+        if (self.rejected) |err| return err;
+        const published = try acme.storage.publishCertPairBefore(
+            io,
+            self.dir,
+            candidate.chain[0..candidate.chain_len],
+            candidate.key[0..candidate.key_len],
+            candidate.valid.not_after_epoch,
+        );
+        // Once the pointer moved, even cancellation during directory sync
+        // must report success so that the pump swaps both prepared contexts.
+        if (published.sync_error) |err|
+            std.debug.print("ACME generation published but directory sync failed: {t}\n", .{err});
+    }
+
+    fn order(self: *Issuer, io: std.Io, responder: *acme.rfc8555.Http01Responder) !void {
         var account = try acme.storage.loadOrCreateAccountKey(io, self.dir);
         defer std.crypto.secureZero(u8, std.mem.asBytes(&account));
         var domain_buf: [acme.rfc8555.domain_bytes_max + 1]u8 = undefined;
@@ -265,4 +336,82 @@ test "matching localhost bootstrap certificate still needs issuance" {
     candidate.key_len = (try x509.exportKeyPem(pair.pkey, &candidate.key)).len;
     const now = std.Io.Clock.real.now(std.testing.io).toSeconds();
     try std.testing.expectError(error.UntrustedIssuer, candidate.validate("localhost", now));
+}
+
+test "ACME shutdown cancels an unanswered candidate but installs a published one" {
+    if (!@import("build_options").enable_tls) return;
+    const t = std.testing;
+    const io = t.io;
+    const Worker = struct {
+        fn run(owner: *Issuer, worker_io: std.Io) anyerror!void {
+            defer owner.phase.store(.done, .release);
+            try owner.publish(worker_io);
+        }
+
+        fn wait(owner: *Issuer, phase: Issuer.Phase) !void {
+            for (0..5000) |_| {
+                const current = owner.phase.load(.acquire);
+                if (current == phase) return;
+                if (current == .done) return error.UnexpectedWorkerExit;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.WorkerTimeout;
+        }
+    };
+    var ca = try x509.generateCa("issuer", null, 1, 86400);
+    defer ca.deinit();
+    var leaf = try x509.issueLeaf(&ca, "example.test", "DNS:example.test", .server_auth, 2, 3600);
+    defer leaf.deinit();
+    const control = try t.allocator.create(state.Control);
+    defer t.allocator.destroy(control);
+    control.* = .{};
+    const owner = try t.allocator.create(Issuer);
+    defer t.allocator.destroy(owner);
+    var ctx = try TlsContext.init(io, .{ .enable_h2 = false });
+    defer ctx.deinit();
+    var quic: ?h3.H3ContextSlot = if (@import("build_options").enable_quic) .{ .current = try h3.initH3ServerContext() } else null;
+    defer if (quic) |slot| h3.deinitH3ServerContext(slot.current);
+    const slot: ?*h3.H3ContextSlot = if (quic) |*s| s else null;
+    const initial = ctx.cert_generation;
+    for ([_]bool{ false, true }) |publish| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try acme.storage.saveCertPairAtomic(io, tmp.dir, "old-cert", "old-key");
+        owner.* = .{
+            .control = control,
+            .endpoint = try Endpoint.init("127.0.0.1:443", "example.test"),
+            .ca_file = null,
+            .dir = try tmp.dir.openDir(io, ".", .{}),
+        };
+        const candidate = &owner.candidate;
+        {
+            defer owner.deinit(io, &ctx, slot);
+            candidate.chain_len = (try x509.exportCertPem(leaf.cert, &candidate.chain)).len;
+            candidate.key_len = (try x509.exportKeyPem(leaf.pkey, &candidate.key)).len;
+            owner.task = try io.concurrent(Worker.run, .{ owner, io });
+            try Worker.wait(owner, .ready);
+            if (publish) {
+                owner.tick(io, &ctx, slot);
+                try t.expect(owner.publishing());
+                try Worker.wait(owner, .done);
+            }
+            // Neither the worker nor the preparation step can swap a listener.
+            try t.expectEqual(initial, ctx.cert_generation);
+        }
+        try t.expect(owner.task == null and !owner.publishing());
+        try t.expect(candidate.identity == null and std.mem.allEqual(u8, &candidate.key, 0));
+        var pem: [4096]u8 = undefined;
+        var key: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key);
+        const pair = try acme.storage.loadCertPair(io, tmp.dir, &pem, &key);
+        if (publish) {
+            try t.expectEqual(initial + 1, ctx.cert_generation);
+            try t.expectEqualStrings(candidate.chain[0..pair.cert_len], pem[0..pair.cert_len]);
+            try t.expectEqual(candidate.valid.leaf_sha256, try x509.serverIdentityLeafSha256(ctx.ssl_ctx.?));
+            if (slot) |live| try t.expectEqual(candidate.valid.leaf_sha256, try x509.serverIdentityLeafSha256(live.current));
+        } else {
+            try t.expectEqual(initial, ctx.cert_generation);
+            try t.expectEqualStrings("old-cert", pem[0..pair.cert_len]);
+        }
+    }
 }

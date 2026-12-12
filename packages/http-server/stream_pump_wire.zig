@@ -35,6 +35,83 @@ pub const h2_extra_header_reserve_bytes = 768;
 pub const h2_auth_line_bytes = 512;
 pub const h2_body_bytes = 8 * 1024;
 pub const h2_body_lookahead_bytes = 1024;
+pub const h2_early_windows_max = 8;
+
+/// Until the peer acknowledges SETTINGS it may send the entire default
+/// connection window on any combination of streams. Keep each stream's tail
+/// in its normal buffer and spill only whole 8 KiB prefixes. With connection
+/// credit withheld, at most floor(65535 / 8192) pages can ever be appended.
+pub const H2EarlyWindow = struct {
+    pub const capacity = 65535;
+    const Page = struct {
+        stream_id: i32 = 0,
+        off: u16 = 0,
+        bytes: [h2_body_bytes]u8 = undefined,
+
+        pub fn clear(self: *Page) void {
+            std.crypto.secureZero(u8, &self.bytes);
+            self.stream_id = 0;
+            self.off = 0;
+        }
+    };
+
+    claimed: bool = false,
+    withheld: u16 = 0,
+    used: u8 = 0,
+    pages: [capacity / h2_body_bytes]Page = undefined,
+
+    pub fn first(self: *H2EarlyWindow, stream_id: i32) ?*Page {
+        assert(stream_id > 0);
+        for (self.pages[0..self.used]) |*page| {
+            if (page.stream_id == stream_id) return page;
+        }
+        return null;
+    }
+
+    pub fn pending(self: *const H2EarlyWindow) bool {
+        for (self.pages[0..self.used]) |*page| {
+            if (page.stream_id != 0) return true;
+        }
+        return false;
+    }
+
+    pub fn discard(self: *H2EarlyWindow, stream_id: i32) void {
+        for (self.pages[0..self.used]) |*page| {
+            if (page.stream_id == stream_id) page.clear();
+        }
+    }
+
+    pub fn release(self: *H2EarlyWindow) void {
+        assert(self.claimed);
+        for (self.pages[0..self.used]) |*page| {
+            if (page.stream_id != 0) page.clear();
+        }
+        self.used = 0;
+        self.withheld = 0;
+        self.claimed = false;
+    }
+
+    /// The read pump feeds nghttp2 at most one page per call. Move the
+    /// oldest complete page out of the stream, keeping its suffix in order.
+    pub fn spill(self: *H2EarlyWindow, st: *H2StreamSlot, data: []const u8) bool {
+        assert(st.body_off == 0 and st.body_len + data.len > st.body_buf.len);
+        if (data.len > h2_body_bytes or self.used == self.pages.len) return false;
+        const page = &self.pages[self.used];
+        self.used += 1;
+        page.stream_id = st.stream_id;
+        page.off = 0;
+        const prefix = @min(st.body_len, h2_body_bytes);
+        const take = h2_body_bytes - prefix;
+        @memcpy(page.bytes[0..prefix], st.body_buf[0..prefix]);
+        @memcpy(page.bytes[prefix..], data[0..take]);
+        st.body_off = prefix;
+        st.compactBodyBuf();
+        const tail = data[take..];
+        @memcpy(st.body_buf[st.body_len..][0..tail.len], tail);
+        st.body_len += @intCast(tail.len);
+        return true;
+    }
+};
 pub const h2_raw_req_bytes: u32 = h2_method_bytes + h2_path_bytes + h2_authority_bytes +
     h2_extra_header_bytes + h2_auth_line_bytes + h2_body_bytes + "  HTTP/1.1\r\nHost: \r\nContent-Length: 65535\r\n\r\n".len;
 pub const h2_resp_buf_bytes: u32 = 4096;
