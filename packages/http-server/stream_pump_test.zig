@@ -2056,7 +2056,7 @@ test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB uplo
     try std.testing.expect(upload_event == .http_request and upload_event.http_request.body_streaming);
     const slot = &pump.slots[upload_event.http_request.slot_idx];
     const window = &pump.h2_early_windows[slot.h2_cb_ctx.early_index.?];
-    try std.testing.expectEqual(65535, window.withheld);
+    try std.testing.expectEqual(65535, slot.h2_cb_ctx.early_withheld);
     try std.testing.expectEqual(window.pages.len, window.used);
     try std.testing.expectEqual(0, c.nghttp2_session_get_local_window_size(slot.h2_sess));
     const other = c.nghttp2_submit_request2(early_client, null, &nvs, nvs.len, null, null);
@@ -2069,7 +2069,7 @@ test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB uplo
     try pump.respondStream(early_cid, other, &r200);
     try bridge.step(pump, early_cid, early_client, 71);
     try std.testing.expect(slot.h2_cb_ctx.window_acknowledged and window.claimed);
-    try std.testing.expectEqual(0, window.withheld);
+    try std.testing.expectEqual(0, slot.h2_cb_ctx.early_withheld);
     var received: usize = 0;
     for (0..128) |_| {
         try bridge.step(pump, early_cid, early_client, 72);

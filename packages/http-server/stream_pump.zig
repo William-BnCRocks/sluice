@@ -60,8 +60,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         pub const use_h2 = _use_h2;
         pub const max_conns_count = max_conns;
         pub const max_events_count = max_events;
-        /// Streaming HTTP/2 handshakes reserve a complete early receive window.
-        /// At capacity only the newly negotiated connection is declined.
+        /// Only uploads started before the SETTINGS ACK need a reservation.
+        /// At capacity refuse the new upload before dispatch, never its connection.
         pub const h2_early_capacity = if (use_h2) @min(max_conns, wire.h2_early_windows_max) else 0;
         pub const h2_ops = stream_pump_h2.Ops(Self);
         pub const rt_ops = stream_pump_realtime.Ops(Self);
@@ -75,7 +75,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             manual_credit: bool = false,
             window_acknowledged: bool = false,
             early_index: ?u8 = null,
-            settings_sent_ns: i64 = 0,
+            early_reserved_ns: i64 = 0,
+            early_withheld: u16 = 0,
         };
 
         const H2SessionPtr = if (use_h2) ?*c.nghttp2_session else void;
@@ -475,6 +476,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.proxy_v2_mode = mode;
         }
 
+        /// HTTP/2 sessions capture this mode when negotiating their receive window.
         pub fn setStreamRequestBodies(self: *Self, enabled: bool) void {
             self.stream_request_bodies = enabled;
         }
@@ -991,7 +993,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (comptime use_h2) {
                     const ctx = &slot.h2_cb_ctx;
                     const budget = if (self.cfg.request_timeout_ns > 0) self.cfg.request_timeout_ns else self.cfg.idle_timeout_ns;
-                    if (ctx.early_index != null and !ctx.window_acknowledged and now_ns -| ctx.settings_sent_ns >= budget) {
+                    if (ctx.early_index != null and !ctx.window_acknowledged and now_ns -| ctx.early_reserved_ns >= budget) {
                         self.releaseSlot(slot, true, .request_timeout);
                         self.rr_cursor = @intCast((idx + 1) % max_conns);
                         evicted += 1;
@@ -1217,7 +1219,7 @@ test {
     _ = @import("stream_pump_test.zig");
 }
 
-test "HTTP/2 handshake pressure preserves owners and releases on abort, close and timeout" {
+test "HTTP/2 early upload pressure preserves GETs and releases on abort, close and timeout" {
     if (comptime !build_options.enable_h2) return;
     const Filter = struct {
         pub const Config = PassThroughFilter.Config;
@@ -1230,21 +1232,54 @@ test "HTTP/2 handshake pressure preserves owners and releases on abort, close an
     try pump.initInPlace(std.testing.io, .{ .enable_h2 = true, .idle_timeout_ns = 1000, .request_timeout_ns = 100 });
     defer pump.deinit();
     pump.setStreamRequestBodies(true);
-    for (0..Pump.h2_early_capacity + 1) |i| {
+    // Literal :authority x, static-table method, scheme and path. Withhold
+    // SETTINGS ACK on all nine connections, including the GET-only peer.
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    const get = "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x87\x84\x01\x01x";
+    const upload = "\x00\x00\x06\x01\x04\x00\x00\x00\x03\x83\x87\x84\x01\x01x";
+    const ack = "\x00\x00\x00\x04\x01\x00\x00\x00\x00";
+    for (0..Pump.h2_early_capacity + 1) |_| {
         const cid = try pump.openConn(0);
         _ = pump.pollEvent();
         const idx = pump.findSlotIndex(cid).?;
         pump.slots[idx].handshake_done = true;
-        const admitted = Pump.h2_ops.initSlotH2(pump, idx, 1);
-        try std.testing.expectEqual(i < Pump.h2_early_capacity, admitted);
-        pump.slots[idx].request_started_ns = null;
+        try std.testing.expect(Pump.h2_ops.initSlotH2(pump, idx, 1));
+        _ = try pump.feedRaw(cid, preface ++ get, 1);
+        const event = pump.pollEvent() orelse return error.GetNotDispatched;
+        try std.testing.expect(event == .http_request and event.http_request.conn_id == cid);
+        try std.testing.expect(pump.slots[idx].h2_cb_ctx.early_index == null);
     }
+    for (pump.slots[0..Pump.h2_early_capacity]) |*owner| {
+        _ = try pump.feedRaw(owner.conn_id, upload, 1);
+        try std.testing.expect(owner.h2_cb_ctx.early_index != null);
+    }
+    const peer = &pump.slots[Pump.h2_early_capacity];
+    const late_data = "\x00\x00\x01\x00\x01\x00\x00\x00\x03x";
+    const sibling = "\x00\x00\x06\x01\x05\x00\x00\x00\x05\x82\x87\x84\x01\x01x";
+    _ = try pump.feedRaw(peer.conn_id, upload ++ late_data ++ sibling, 1);
+    const next = pump.pollEvent() orelse return error.SiblingBlocked;
+    try std.testing.expect(next == .http_request and next.http_request.stream_id == 5);
+    try std.testing.expect(pump.pollEvent() == null);
+    var tx: [256]u8 = undefined;
+    const sent = pump.drainRaw(peer.conn_id, &tx);
+    const refused = "\x00\x00\x04\x03\x00\x00\x00\x00\x03\x00\x00\x00\x07";
+    try std.testing.expect(std.mem.indexOf(u8, tx[0..sent], refused) != null);
+    try std.testing.expect(peer.h2_cb_ctx.early_index == null);
+    // A retry on a new stream after SETTINGS ACK needs no pool entry.
+    const retry = "\x00\x00\x06\x01\x04\x00\x00\x00\x07\x83\x87\x84\x01\x01x" ++
+        "\x00\x00\x01\x00\x01\x00\x00\x00\x07x";
+    _ = try pump.feedRaw(peer.conn_id, ack ++ retry, 2);
+    const retried = pump.pollEvent() orelse return error.RetryBlocked;
+    try std.testing.expect(retried == .http_request and retried.http_request.stream_id == 7);
+    try std.testing.expectEqual(0, peer.h2_cb_ctx.early_withheld);
     try std.testing.expectEqual(1, pump.h2_early_rejections);
-    try std.testing.expectEqual(Pump.h2_early_capacity, pump.activeCount());
+    try std.testing.expectEqual(Pump.h2_early_capacity + 1, pump.activeCount());
+    pump.closeConn(peer.conn_id);
+    _ = pump.pollEvent();
     const slot = &pump.slots[0];
     const index = slot.h2_cb_ctx.early_index.?;
     const window = &pump.h2_early_windows[index];
-    for ([_]i32{ 1, 3 }) |id| {
+    for ([_]i32{ 3, 5 }) |id| {
         const st = slot.getOrAllocH2Stream(id, 0).?;
         st.body_streaming = true;
         st.request_dispatched = true;
@@ -1252,17 +1287,19 @@ test "HTTP/2 handshake pressure preserves owners and releases on abort, close an
         @memset(&st.body_buf, @intCast(id));
         try std.testing.expect(window.spill(st, "x"));
     }
-    slot.h2_cb_ctx.window_acknowledged = true;
-    pump.abortRequestBody(slot.conn_id, 1);
+    _ = try pump.feedRaw(slot.conn_id, ack, 3);
+    pump.abortRequestBody(slot.conn_id, 3);
     try std.testing.expect(window.claimed);
     try std.testing.expect(std.mem.allEqual(u8, &window.pages[0].bytes, 0));
-    try std.testing.expect(std.mem.allEqual(u8, &window.pages[1].bytes, 3));
-    pump.abortRequestBody(slot.conn_id, 3);
+    try std.testing.expect(std.mem.allEqual(u8, &window.pages[1].bytes, 5));
+    pump.abortRequestBody(slot.conn_id, 5);
     try std.testing.expect(!window.claimed);
     try std.testing.expect(std.mem.allEqual(u8, &window.pages[1].bytes, 0));
     const replacement = try pump.openConn(10);
     const idx = pump.findSlotIndex(replacement).?;
+    pump.slots[idx].handshake_done = true;
     try std.testing.expect(Pump.h2_ops.initSlotH2(pump, idx, 10));
+    _ = try pump.feedRaw(replacement, preface ++ upload, 10);
     try std.testing.expectEqual(index, pump.slots[idx].h2_cb_ctx.early_index.?);
     pump.closeConn(replacement);
     try std.testing.expect(!window.claimed);

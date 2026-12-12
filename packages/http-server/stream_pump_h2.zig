@@ -50,13 +50,13 @@ pub fn Ops(comptime Self: type) type {
     const max_events = Self.max_events_count;
 
     return struct {
-        pub fn claimEarly(self: *Self, slot: *ConnSlot, now_ns: i64) bool {
+        fn claimEarly(self: *Self, slot: *ConnSlot, now_ns: i64) bool {
             assert(slot.h2_cb_ctx.early_index == null);
             for (&self.h2_early_windows, 0..) |*window, i| {
                 if (window.claimed) continue;
                 window.claimed = true;
                 slot.h2_cb_ctx.early_index = @intCast(i);
-                slot.h2_cb_ctx.settings_sent_ns = now_ns;
+                slot.h2_cb_ctx.early_reserved_ns = now_ns;
                 return true;
             }
             self.h2_early_rejections +|= 1;
@@ -652,7 +652,7 @@ pub fn Ops(comptime Self: type) type {
                         st.content_length_hdr = parsed_cl;
                     }
                     if (parsed_cl > self.cfg.max_body_bytes or parsed_cl > wire.h2_body_bytes) {
-                        if (self.stream_request_bodies) {
+                        if (cb_ctx.manual_credit) {
                             st.body_streaming = true;
                         } else {
                             st.body_overflow = true;
@@ -707,11 +707,11 @@ pub fn Ops(comptime Self: type) type {
             // Count every DATA payload, even on rejected or local requests.
             // nghttp2 accounts for padding itself. Until the SETTINGS ACK,
             // returning payload credit could overrun the reserved window.
+            // Credit belongs to the connection even if an upload was refused.
             if (cb_ctx.manual_credit) {
                 if (!cb_ctx.window_acknowledged) {
-                    const window = earlyWindow(self, slot) orelse return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-                    if (len > wire.H2EarlyWindow.capacity - window.withheld) return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-                    window.withheld += @intCast(len);
+                    if (len > wire.H2EarlyWindow.capacity - cb_ctx.early_withheld) return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+                    cb_ctx.early_withheld += @intCast(len);
                 } else if (c.nghttp2_session_consume_connection(session, len) != 0) {
                     return c.NGHTTP2_ERR_CALLBACK_FAILURE;
                 }
@@ -744,7 +744,7 @@ pub fn Ops(comptime Self: type) type {
             const avail = st.body_buf.len - st.body_len;
             const limit: usize = @min(@as(usize, self.cfg.max_body_bytes), wire.h2_body_bytes);
             if (len > avail or @as(u64, st.body_len) + len > limit) {
-                if (!self.stream_request_bodies or st.local_buffered_only) {
+                if (!cb_ctx.manual_credit or st.local_buffered_only) {
                     st.body_overflow = true;
                     return 0;
                 }
@@ -810,10 +810,9 @@ pub fn Ops(comptime Self: type) type {
                     if (ftype == c.NGHTTP2_SETTINGS and (frame.*.hd.flags & c.NGHTTP2_FLAG_ACK) != 0 and
                         cb_ctx.manual_credit and !cb_ctx.window_acknowledged)
                     {
-                        const window = earlyWindow(self, slot) orelse return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-                        if (window.withheld != 0 and c.nghttp2_session_consume_connection(session, window.withheld) != 0)
+                        if (cb_ctx.early_withheld != 0 and c.nghttp2_session_consume_connection(session, cb_ctx.early_withheld) != 0)
                             return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-                        window.withheld = 0;
+                        cb_ctx.early_withheld = 0;
                         cb_ctx.window_acknowledged = true;
                         releaseIfDrained(self, slot);
                     }
@@ -821,9 +820,20 @@ pub fn Ops(comptime Self: type) type {
                         if (slot.findH2Stream(frame.*.hd.stream_id)) |st_hdr| {
                             st_hdr.headers_done = true;
                             slot.request_started_ns = null;
-                            if (self.stream_request_bodies and frame.*.headers.cat == c.NGHTTP2_HCAT_REQUEST and
+                            if (cb_ctx.manual_credit and frame.*.headers.cat == c.NGHTTP2_HCAT_REQUEST and
                                 (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0)
                             {
+                                // REFUSED_STREAM permits replay. Reserve before any
+                                // policy callback or dispatch, never on a later spill.
+                                if (!cb_ctx.window_acknowledged and cb_ctx.early_index == null and
+                                    !claimEarly(self, slot, cb_ctx.now_ns))
+                                {
+                                    assert(!st_hdr.request_dispatched and !st_hdr.request_ready);
+                                    if (c.nghttp2_submit_rst_stream(session, c.NGHTTP2_FLAG_NONE, st_hdr.stream_id, c.NGHTTP2_REFUSED_STREAM) != 0)
+                                        return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+                                    st_hdr.reset();
+                                    return 0;
+                                }
                                 if (st_hdr.expect_continue) st_hdr.body_streaming = true;
                                 if (self.stream_h2_at_headers) |policy| {
                                     const host = if (st_hdr.authority_len > 0) st_hdr.authority[0..st_hdr.authority_len] else "localhost";
@@ -1026,10 +1036,6 @@ pub fn Ops(comptime Self: type) type {
             const opts = self.h2_opts orelse return false;
             slot.h2_cb_ctx = .{ .pump = self, .slot_idx = @intCast(idx), .now_ns = now_ns };
             slot.h2_cb_ctx.manual_credit = self.stream_request_bodies;
-            if (self.stream_request_bodies and !claimEarly(self, slot, now_ns)) {
-                self.releaseSlot(slot, true, .app_closed);
-                return false;
-            }
             c.nghttp2_option_set_no_auto_window_update(opts, @intFromBool(self.stream_request_bodies));
             var sess: ?*c.nghttp2_session = null;
             if (c.nghttp2_session_server_new2(&sess, cbs, &slot.h2_cb_ctx, opts) != 0) return false;

@@ -1,13 +1,15 @@
 """Loopback ACME v2 lifecycle. Run on Linux with aioquic, cryptography and a full server binary."""
 import asyncio
 from base64 import urlsafe_b64decode, urlsafe_b64encode
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 import socket
 import ssl
@@ -160,26 +162,57 @@ class Authority(BaseHTTPRequestHandler):
             raise AssertionError(self.path)
 
 
-def port():
-    with socket.socket() as sock:
-        sock.bind((LOOPBACK, 0))
-        return sock.getsockname()[1]
+def activate(descriptors, cmd):
+    # Use a fresh interpreter instead of preexec_fn in the threaded CA process.
+    sources = [int(fd) for fd in descriptors.split(",")]
+    # Copy above the target range first so dup2 cannot clobber another source.
+    copies = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3 + len(sources)) for fd in sources]
+    for fd in sources:
+        os.close(fd)
+    for target, fd in enumerate(copies, 3):
+        os.dup2(fd, target, inheritable=True)
+    os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS=str(len(sources)),
+                      LISTEN_FDNAMES="https:quic:http" if len(sources) == 3 else "https:quic")
+    os.execv(cmd[0], cmd)
 
 
-@contextmanager
-def server(binary, base, ca, enabled=True):
-    with socket.socket() as reserved:
-        reserved.bind((LOOPBACK, 0))
-        tcp = reserved.getsockname()[1]
-        if enabled:
-            ca.http_port = port()
+def start_server(binary, base, ca, enabled, stack):
+    # Keep both transports bound across exec. TCP allocation cannot see UDP users.
+    quic = stack.enter_context(socket.socket(type=socket.SOCK_DGRAM))
+    for _ in range(16):
+        https = stack.enter_context(socket.socket())
+        https.bind((LOOPBACK, 0))
+        tcp = https.getsockname()[1]
+        try:
+            quic.bind((LOOPBACK, tcp))
+            break
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+    else:
+        raise AssertionError("could not reserve a shared HTTPS and QUIC port")
+    https.listen()
+    fds = [https.fileno(), quic.fileno()]
     cmd = [binary, "--port", str(tcp), "--admin-token-file", "token", "--h3-max", "8"]
     if enabled:
+        http = stack.enter_context(socket.socket())
+        http.bind((LOOPBACK, 0))
+        http.listen()
+        ca.http_port = http.getsockname()[1]
+        fds.append(http.fileno())
         cmd += ["--acme-server", ca.url[8:], "--acme-domain", DNS, "--acme-ca-file", "ca.pem",
                 "--http-listen", f"{LOOPBACK}:{ca.http_port}"]
     else:
         cmd += ["--cert-dir", ".sluice-acme"]
-    with subprocess.Popen(cmd, cwd=base) as proc:
+    launcher = [sys.executable, str(Path(__file__).resolve()), "--activate", ",".join(map(str, fds))]
+    return subprocess.Popen(launcher + cmd, cwd=base, pass_fds=fds), tcp
+
+
+@contextmanager
+def server(binary, base, ca, enabled=True):
+    with ExitStack() as stack:
+        proc, tcp = start_server(binary, base, ca, enabled, stack)
+    with proc:
         def request(action="status", expected=200, *, verify_leaf=True):
             conn = HTTPSConnection(LOOPBACK, tcp, timeout=3, context=ssl._create_unverified_context())
             try:
@@ -358,5 +391,7 @@ def run(binary, base, ca):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--activate":
+        activate(sys.argv[2], sys.argv[3:])
     with TemporaryDirectory() as temp, HTTPServer((LOOPBACK, 0), Authority) as fixture:
         run(Path(sys.argv[1]).resolve(), Path(temp), fixture)

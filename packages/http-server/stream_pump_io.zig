@@ -905,7 +905,7 @@ pub fn Ops(comptime Self: type) type {
                         if (comptime use_h2) {
                             if (self.cfg.enable_h2 and std.mem.eql(u8, slot.filter.selectedAlpn(), "h2")) {
                                 if (!Self.h2_ops.initSlotH2(self, idx, now_ns)) {
-                                    if (slot.active) self.releaseSlot(slot, true, .tls_error);
+                                    self.releaseSlot(slot, true, .tls_error);
                                     return;
                                 }
                             }

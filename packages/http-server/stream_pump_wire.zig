@@ -56,7 +56,6 @@ pub const H2EarlyWindow = struct {
     };
 
     claimed: bool = false,
-    withheld: u16 = 0,
     used: u8 = 0,
     pages: [capacity / h2_body_bytes]Page = undefined,
 
@@ -87,7 +86,6 @@ pub const H2EarlyWindow = struct {
             if (page.stream_id != 0) page.clear();
         }
         self.used = 0;
-        self.withheld = 0;
         self.claimed = false;
     }
 

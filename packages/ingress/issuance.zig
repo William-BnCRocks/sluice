@@ -41,10 +41,12 @@ const Candidate = struct {
     key_len: usize = 0,
     valid: acme.activation.ValidatedCert = undefined,
     identity: ?x509.ServerIdentity = null,
+    published: ?acme.storage.Rollback = null,
 
     fn wipe(self: *Candidate) void {
         if (self.identity) |*identity| identity.deinit();
         self.identity = null;
+        self.published = null;
         std.crypto.secureZero(u8, &self.key);
         self.key_len = 0;
         self.chain_len = 0;
@@ -58,7 +60,7 @@ const Candidate = struct {
             now,
             .{ .reject_self_issued = true },
         );
-        if (cert.not_after_epoch <= now) return error.CertificateExpired;
+        if (cert.publicationDeadline() <= now) return error.CertificateExpired;
         return cert;
     }
 
@@ -115,6 +117,8 @@ pub const Issuer = struct {
     answered: std.Io.Event = .unset,
     rejected: ?anyerror = null,
     prepared: ?Prepared = null,
+    rollback: ?acme.storage.Rollback = null,
+    retry_restore_ns: i96 = 0,
     driver: acme.driver.Driver = undefined,
 
     /// Called before listeners start. The pointer can change between loading
@@ -135,13 +139,19 @@ pub const Issuer = struct {
     pub fn deinit(self: *Issuer, io: std.Io, ctx: *TlsContext, slot: ?*h3.H3ContextSlot) void {
         // A canceled future can still return success if publication won
         // the race. The listener owners must remain alive through this join.
-        if (self.task) |*task| self.finish(io, ctx, slot, task.cancel(io));
+        if (self.task) |*task| {
+            const result = if (self.rollback != null) task.await(io) else task.cancel(io);
+            self.finish(io, ctx, slot, result);
+        }
+        // No pump is running now. A late join may itself require rollback,
+        // even when the worker pool is unavailable during shutdown.
+        if (self.rollback) |token| self.finishRollback(io, token.restore(io, self.dir));
         self.candidate.wipe();
         self.dir.close(io);
     }
 
     pub fn publishing(self: *const Issuer) bool {
-        return self.prepared != null;
+        return self.prepared != null or self.rollback != null;
     }
 
     pub fn tick(self: *Issuer, io: std.Io, ctx: *TlsContext, slot: ?*h3.H3ContextSlot) void {
@@ -160,6 +170,14 @@ pub const Issuer = struct {
             }
             return;
         }
+        // Reuse the single task slot. While it is unavailable, keep the
+        // rollback pending and defer both new orders and manual reloads.
+        if (self.rollback) |token| {
+            if (std.Io.Clock.awake.now(io).nanoseconds < self.retry_restore_ns) return;
+            self.phase.store(.ordering, .monotonic);
+            self.task = io.concurrent(restore, .{ self, io, token }) catch return self.retryRestore(io);
+            return;
+        }
         const now = std.Io.Clock.real.now(io).toSeconds();
         self.control.lockState();
         const start = self.control.issuance.beginIfDue(now);
@@ -172,6 +190,12 @@ pub const Issuer = struct {
 
     fn finish(self: *Issuer, io: std.Io, ctx: *TlsContext, slot: ?*h3.H3ContextSlot, result: anyerror!void) void {
         self.task = null;
+        if (self.rollback != null) {
+            result catch |err| {
+                if (err == error.WouldBlock) return self.retryRestore(io);
+            };
+            return self.finishRollback(io, result);
+        }
         defer self.candidate.wipe();
         defer self.prepared = null;
         defer self.rejected = null;
@@ -180,7 +204,30 @@ pub const Issuer = struct {
             if (err != error.Canceled) self.fail(io, err);
             return;
         };
+        // Directory sync and pump pickup both happen after the rename.
+        // Keep the old listeners if the verified path expired in between.
+        if (std.Io.Clock.real.now(io).toSeconds() >= self.candidate.valid.publicationDeadline()) {
+            self.prepared.?.discard();
+            self.rollback = self.candidate.published.?;
+            return;
+        }
         self.prepared.?.install(self.control, io, ctx, slot, self.candidate.valid);
+    }
+
+    fn restore(self: *Issuer, io: std.Io, token: acme.storage.Rollback) anyerror!void {
+        defer self.phase.store(.done, .release);
+        try token.restore(io, self.dir);
+    }
+
+    fn retryRestore(self: *Issuer, io: std.Io) void {
+        self.retry_restore_ns = std.Io.Clock.awake.now(io).nanoseconds +| 100 * std.time.ns_per_ms;
+    }
+
+    fn finishRollback(self: *Issuer, io: std.Io, result: anyerror!void) void {
+        self.rollback = null;
+        self.retry_restore_ns = 0;
+        result catch |err| return self.fail(io, err);
+        self.fail(io, error.CertificateExpired);
     }
 
     fn fail(self: *Issuer, io: std.Io, err: anyerror) void {
@@ -207,8 +254,9 @@ pub const Issuer = struct {
             self.dir,
             candidate.chain[0..candidate.chain_len],
             candidate.key[0..candidate.key_len],
-            candidate.valid.not_after_epoch,
+            candidate.valid.publicationDeadline(),
         );
+        candidate.published = published.rollback;
         // Once the pointer moved, even cancellation during directory sync
         // must report success so that the pump swaps both prepared contexts.
         if (published.sync_error) |err|
@@ -274,6 +322,7 @@ test "ACME clock uses leaf jitter, restores overdue orders and throttles late re
     var cert = acme.activation.ValidatedCert{
         .not_before_epoch = 1000,
         .not_after_epoch = 4000,
+        .chain_not_after_epoch = 3500,
         .chain_len = 1,
         .leaf_sha256 = @splat(0),
     };
@@ -338,7 +387,7 @@ test "matching localhost bootstrap certificate still needs issuance" {
     try std.testing.expectError(error.UntrustedIssuer, candidate.validate("localhost", now));
 }
 
-test "ACME shutdown cancels an unanswered candidate but installs a published one" {
+test "ACME preserves the live pair on cancellation or expiry and installs a valid publication" {
     if (!@import("build_options").enable_tls) return;
     const t = std.testing;
     const io = t.io;
@@ -373,7 +422,11 @@ test "ACME shutdown cancels an unanswered candidate but installs a published one
     defer if (quic) |slot| h3.deinitH3ServerContext(slot.current);
     const slot: ?*h3.H3ContextSlot = if (quic) |*s| s else null;
     const initial = ctx.cert_generation;
-    for ([_]bool{ false, true }) |publish| {
+    const Scenario = enum { cancel, expired_chain, expired_at_shutdown, install };
+    for ([_]Scenario{ .cancel, .expired_chain, .expired_at_shutdown, .install }) |scenario| {
+        control.issuance = .{ .phase = .issuing };
+        const prior_quic = if (slot) |live| live.current else null;
+        const prior_tcp = ctx.ssl_ctx;
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
         try acme.storage.saveCertPairAtomic(io, tmp.dir, "old-cert", "old-key");
@@ -390,10 +443,30 @@ test "ACME shutdown cancels an unanswered candidate but installs a published one
             candidate.key_len = (try x509.exportKeyPem(leaf.pkey, &candidate.key)).len;
             owner.task = try io.concurrent(Worker.run, .{ owner, io });
             try Worker.wait(owner, .ready);
-            if (publish) {
+            if (scenario != .cancel) {
                 owner.tick(io, &ctx, slot);
                 try t.expect(owner.publishing());
                 try Worker.wait(owner, .done);
+                // Simulate expiry after the rename without sleeping until
+                // a real certificate expires. The worker has finished writing.
+                if (scenario == .expired_chain) {
+                    candidate.valid.chain_not_after_epoch = 0;
+                    owner.tick(io, &ctx, slot);
+                    try t.expect(owner.rollback != null and owner.publishing());
+                    // Contention must retain the same rollback and keep
+                    // manual reloads deferred until the next attempt.
+                    const token = owner.rollback.?;
+                    owner.finish(io, &ctx, slot, error.WouldBlock);
+                    try t.expectEqual(token, owner.rollback.?);
+                    try t.expect(owner.retry_restore_ns != 0 and owner.publishing());
+                    owner.retry_restore_ns = 0;
+                    owner.tick(io, &ctx, slot);
+                    try Worker.wait(owner, .done);
+                    owner.tick(io, &ctx, slot);
+                    try t.expect(!owner.publishing());
+                } else if (scenario == .expired_at_shutdown) {
+                    candidate.valid.not_after_epoch = 0;
+                }
             }
             // Neither the worker nor the preparation step can swap a listener.
             try t.expectEqual(initial, ctx.cert_generation);
@@ -404,14 +477,22 @@ test "ACME shutdown cancels an unanswered candidate but installs a published one
         var key: [4096]u8 = undefined;
         defer std.crypto.secureZero(u8, &key);
         const pair = try acme.storage.loadCertPair(io, tmp.dir, &pem, &key);
-        if (publish) {
+        if (scenario == .install) {
             try t.expectEqual(initial + 1, ctx.cert_generation);
             try t.expectEqualStrings(candidate.chain[0..pair.cert_len], pem[0..pair.cert_len]);
             try t.expectEqual(candidate.valid.leaf_sha256, try x509.serverIdentityLeafSha256(ctx.ssl_ctx.?));
             if (slot) |live| try t.expectEqual(candidate.valid.leaf_sha256, try x509.serverIdentityLeafSha256(live.current));
         } else {
             try t.expectEqual(initial, ctx.cert_generation);
+            try t.expect(ctx.ssl_ctx == prior_tcp);
+            if (slot) |live| try t.expect(live.current == prior_quic.?);
             try t.expectEqualStrings("old-cert", pem[0..pair.cert_len]);
+            try t.expectEqualStrings("old-key", key[0..pair.key_len]);
+            if (scenario != .cancel) {
+                try t.expectEqual(.failed, control.issuance.phase);
+                try t.expect(control.issuance.failure == error.CertificateExpired);
+                try t.expect(control.issuance.next_attempt_epoch != null);
+            }
         }
     }
 }
