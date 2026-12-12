@@ -110,39 +110,119 @@ const LiveEndpoint = struct {
     }
 };
 
-fn expectThroughEof(endpoint: anytype, expected: []const u8, scratch: []u8) !void {
+const NetworkPair = struct {
+    const core = @import("root.zig");
+    const Stream = core.SimStream(.{
+        .send_buf_bytes = 64,
+        .recv_buf_bytes = 64,
+        .ooo_slots_max = 2,
+        .mss_bytes = 16,
+    });
+    const addr_a = core.Address{ .ip_v4 = .{ 10, 0, 0, 1 }, .port = 5000 };
+    const addr_b = core.Address{ .ip_v4 = .{ 10, 0, 0, 2 }, .port = 5001 };
+    const tick_ns = std.time.ns_per_ms;
+
+    net: core.SimNet(4) = .init(0x5101CE, .{ .min_delay_ns = tick_ns, .max_jitter_ns = 0 }),
+    a: Stream = .initEstablished(addr_a, addr_b, 1, .{}),
+    b: Stream = .initEstablished(addr_b, addr_a, 1, .{ .stall_read_until_ns = 5 * tick_ns }),
+
+    fn tick(self: *NetworkPair) !void {
+        if (self.net.now_ns >= 128 * tick_ns) return error.SimulationTimeout;
+        self.a.step(&self.net);
+        self.b.step(&self.net);
+        self.net.advanceClock(tick_ns);
+        _ = self.a.pollNet(&self.net);
+        _ = self.b.pollNet(&self.net);
+    }
+
+    fn endpoint(self: *NetworkPair, side: SimStreamPair.Side) Endpoint {
+        return .{ .pair = self, .stream = if (side == .a) &self.a else &self.b };
+    }
+
+    const Endpoint = struct {
+        pair: *NetworkPair,
+        stream: *Stream,
+
+        fn write(self: Endpoint, data: []const u8) !usize {
+            // Let earlier writes travel before the final write is queued with FIN.
+            try self.pair.tick();
+            return self.stream.write(self.pair.net.now_ns, data);
+        }
+
+        fn read(self: Endpoint, out: []u8) !usize {
+            while (true) : (try self.pair.tick()) {
+                return self.stream.read(self.pair.net.now_ns, out) catch |err| switch (err) {
+                    error.WouldBlock => continue,
+                    else => return err,
+                };
+            }
+        }
+
+        fn shutdownWrite(self: Endpoint) !void {
+            try self.stream.shutdownWrite();
+        }
+    };
+};
+
+const ChunkSizes = struct {
+    writes: []const usize,
+    reads: []const usize,
+};
+
+fn writeChunks(endpoint: anytype, data: []const u8, sizes: []const usize) !void {
     var offset: usize = 0;
-    while (true) {
-        const n = try endpoint.read(scratch);
-        if (n == 0) break;
+    var i: usize = 0;
+    while (offset < data.len) : (i += 1) {
+        const size = @min(sizes[i % sizes.len], data.len - offset);
+        const n = try endpoint.write(data[offset..][0..size]);
+        try std.testing.expect(n > 0 and n <= size);
+        offset += n;
+    }
+}
+
+fn expectBytes(endpoint: anytype, expected: []const u8, sizes: []const usize) !void {
+    var scratch: [64]u8 = undefined;
+    var offset: usize = 0;
+    var i: usize = 0;
+    while (offset < expected.len) : (i += 1) {
+        const n = try endpoint.read(scratch[0..sizes[i % sizes.len]]);
+        try std.testing.expect(n > 0);
         try std.testing.expect(n <= expected.len - offset);
         try std.testing.expectEqualSlices(u8, expected[offset..][0..n], scratch[0..n]);
         offset += n;
     }
-    try std.testing.expectEqual(expected.len, offset);
 }
 
-fn halfCloseScenario(a: anytype, b: anytype, scratch: []u8) !void {
-    try std.testing.expectEqual(3, try a.write("one"));
-    try std.testing.expectEqual(3, try a.write("two"));
-    try @as(anyerror!void, a.shutdownWrite());
-    try expectThroughEof(b, "onetwo", scratch);
-    try std.testing.expectEqual(3, try b.write("ack"));
-    try @as(anyerror!void, b.shutdownWrite());
-    try expectThroughEof(a, "ack", scratch);
+fn sendThroughEof(sender: anytype, receiver: anytype, data: []const u8, sizes: ChunkSizes) !void {
+    try writeChunks(sender, data, sizes.writes);
+    try @as(anyerror!void, sender.shutdownWrite());
+    try expectBytes(receiver, data, sizes.reads);
+    var extra: [1]u8 = undefined;
+    try std.testing.expectEqual(0, try receiver.read(&extra));
 }
 
-test "duplex half-close scenario agrees with TCP loopback across read sizes" {
+fn halfCloseScenario(a: anytype, b: anytype, sizes: ChunkSizes) !void {
+    try sendThroughEof(a, b, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\x00\xff", sizes);
+    try sendThroughEof(b, a, "ack: received all bytes", sizes);
+}
+
+test "SimStreamPair and SimStream agree with TCP loopback on duplex half-close" {
     const driver = @import("os_driver.zig");
     const io = std.testing.io;
     var listener = try driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 1);
     defer listener.close(io);
 
-    var scratch: [16]u8 = undefined;
-    for ([_]usize{ 1, 4, 16 }) |read_size| {
-        var storage: [12]u8 = undefined;
+    for ([_]ChunkSizes{
+        .{ .writes = &.{64}, .reads = &.{64} },
+        .{ .writes = &.{1}, .reads = &.{1} },
+        .{ .writes = &.{ 3, 19, 1, 8 }, .reads = &.{ 7, 1, 13 } },
+    }) |sizes| {
+        var storage: [128]u8 = undefined;
         var pair = try SimStreamPair.init(&storage);
-        try halfCloseScenario(pair.endpoint(.a), pair.endpoint(.b), scratch[0..read_size]);
+        try halfCloseScenario(pair.endpoint(.a), pair.endpoint(.b), sizes);
+
+        var sim = NetworkPair{};
+        try halfCloseScenario(sim.endpoint(.a), sim.endpoint(.b), sizes);
 
         var client = try driver.TcpStream.connect(io, listener.bound_addr);
         defer client.close(io);
@@ -150,6 +230,21 @@ test "duplex half-close scenario agrees with TCP loopback across read sizes" {
         defer server.close(io);
         client.setTimeouts(2000, 2000);
         server.setTimeouts(2000, 2000);
-        try halfCloseScenario(LiveEndpoint{ .socket = &client, .io = io }, LiveEndpoint{ .socket = &server, .io = io }, scratch[0..read_size]);
+        try halfCloseScenario(LiveEndpoint{ .socket = &client, .io = io }, LiveEndpoint{ .socket = &server, .io = io }, sizes);
     }
+}
+
+test "SimStream reports a mid-frame reset instead of clean EOF" {
+    var sim = NetworkPair{};
+    const a = sim.endpoint(.a);
+    const b = sim.endpoint(.b);
+    const frame = "\x00\x0bhello world";
+    const prefix = frame[0..7];
+    try writeChunks(a, prefix, &.{3});
+    try expectBytes(b, prefix, &.{2});
+
+    sim.a.reset(&sim.net);
+    var extra: [1]u8 = undefined;
+    try std.testing.expectError(error.ConnectionReset, b.read(&extra));
+    try std.testing.expectError(error.ConnectionReset, b.write("ack"));
 }
