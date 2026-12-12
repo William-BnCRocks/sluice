@@ -490,7 +490,8 @@ test "ACME preserves the live pair on cancellation or expiry and installs a vali
             try t.expectEqualStrings("old-key", key[0..pair.key_len]);
             if (scenario != .cancel) {
                 try t.expectEqual(.failed, control.issuance.phase);
-                try t.expect(control.issuance.failure == error.CertificateExpired);
+                const failure = control.issuance.failure orelse return error.MissingIssuanceFailure;
+                try t.expect(failure == error.CertificateExpired);
                 try t.expect(control.issuance.next_attempt_epoch != null);
             }
         }
