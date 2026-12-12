@@ -149,6 +149,24 @@ pub const Registry = struct {
     current: [max_routes]u16 = undefined,
     generation: u64 = 0,
 
+    /// Clear the previous run's counters. Standalone requests still own their
+    /// slot indices until finish, even if the next run installs different keys.
+    pub fn reset(self: *Registry) void {
+        self.locals = @splat(.{});
+        self.current = undefined;
+        self.generation = 0;
+        for (&self.slots) |*slot| {
+            if (slot.users == 0) {
+                slot.* = .{};
+                continue;
+            }
+            std.debug.assert(slot.occupied);
+            slot.active = false;
+            slot.counts = .{};
+            slot.generation = 0;
+        }
+    }
+
     pub fn install(self: *Registry, keys: []const Key) void {
         std.debug.assert(keys.len <= max_routes);
         self.generation += 1;

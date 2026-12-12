@@ -507,7 +507,23 @@ pub fn handleStaticRoute(
     return serveOpenedStaticFile(io, file, method, req_slice, contentTypeForPath(served_path), file_buf, etag_buf, range_buf);
 }
 
+/// Standalone entry point for callers with a raw HTTP/1 request.
 pub fn handleStaticFile(
+    io: std.Io,
+    static_dir_path: []const u8,
+    req_slice: []const u8,
+    file_buf: []u8,
+    etag_buf: *[64]u8,
+    range_buf: *[64]u8,
+) http_server.Response {
+    const head = http_wire.parseHttp1Head(req_slice) catch
+        return .{ .status = 400, .body = .{ .slice = "bad request" } };
+    const path = http_server.route_preview.pathWithoutQuery(head.path);
+    return handleStaticFileParsed(io, static_dir_path, head.method, path, req_slice, file_buf, etag_buf, range_buf);
+}
+
+/// Dispatch already parsed the request and removed the query from the path.
+pub fn handleStaticFileParsed(
     io: std.Io,
     static_dir_path: []const u8,
     method: http_wire.Method,
@@ -535,6 +551,27 @@ pub fn handleStaticFile(
     defer file.close(io);
 
     return serveOpenedStaticFile(io, file, method, req_slice, null, file_buf, etag_buf, range_buf);
+}
+
+test "handleStaticFile accepts the six-argument raw request API and shares dispatch semantics" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "asset.txt", .data = "asset" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buf);
+    const root = root_buf[0..root_len];
+    var file: [64]u8 = undefined;
+    var etag: [64]u8 = undefined;
+    var range: [64]u8 = undefined;
+
+    const get = "GET /static/asset.txt?v=2 HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    const response = handleStaticFile(io, root, get, &file, &etag, &range);
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    try std.testing.expectEqualStrings("asset", response.body.slice);
+    const post = "POST /static/asset.txt HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    try std.testing.expectEqual(@as(u16, 405), handleStaticFile(io, root, post, &file, &etag, &range).status);
+    try std.testing.expectEqual(@as(u16, 400), handleStaticFile(io, root, "GET /static/", &file, &etag, &range).status);
 }
 
 test "handleStaticRoute serves prefix-stripped files, index.html, SPA fallback, ETag, Range, HEAD, and rejects symlinks" {

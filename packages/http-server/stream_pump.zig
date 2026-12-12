@@ -449,6 +449,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         pub fn deinit(self: *Self) void {
+            self.stream_h2_at_headers = null;
             for (&self.slots) |*slot| {
                 if (slot.active) {
                     self.releaseSlot(slot, false, .app_closed);
@@ -1224,6 +1225,24 @@ test "HTTP/2 duplex response keeps upload backpressure until EOF or abort" {
     st.body_eof = false;
     st.body_aborted = true;
     try std.testing.expectEqual(8192, slot.h2MaxReadableBytes(true));
+}
+
+test "StreamPump deinit releases the borrowed H2 body policy" {
+    const Pump = HttpPump(1, 16);
+    var pump = try Pump.init(std.testing.io, .{
+        .idle_timeout_ns = std.time.ns_per_s,
+        .max_body_bytes = 4096,
+    });
+    const Owner = struct {
+        fn select(_: *const @This(), _: []const u8, _: []const u8) bool {
+            return true;
+        }
+    };
+    const owner = Owner{};
+    const policy = Pump.H2BodyPolicy.bind(Owner, &owner, Owner.select);
+    pump.stream_h2_at_headers = &policy;
+    pump.deinit();
+    try std.testing.expect(pump.stream_h2_at_headers == null);
 }
 
 test "StreamPump stepPoll clears listener_invalid when given a valid replacement listener" {

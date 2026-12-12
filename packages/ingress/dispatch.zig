@@ -518,7 +518,7 @@ pub fn dispatchPumpRequestWithOptions(
             };
             var etag_buf: [64]u8 = undefined;
             var range_buf: [64]u8 = undefined;
-            var resp = endpoints.handleStaticFile(io, sdir, parsed_head.method, request_path, req_slice, &slot.data, &etag_buf, &range_buf);
+            var resp = endpoints.handleStaticFileParsed(io, sdir, parsed_head.method, request_path, req_slice, &slot.data, &etag_buf, &range_buf);
             endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
             respondWithStaticBufSlot(&observation, pump, ev, slot, &resp, allow_origin);
         } else {

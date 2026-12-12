@@ -29,7 +29,7 @@ pub const Traffic = struct {
         self.state_lock.store(0, .release);
     }
 
-    /// Between runs, after all borrowed routes have been returned.
+    /// Between runs. Standalone handlers can still hold routes and scrapes.
     pub fn reset(self: *Traffic) void {
         self.lock();
         defer self.unlock();
@@ -37,7 +37,7 @@ pub const Traffic = struct {
         self.inflight_conns.store(0, .release);
         self.proxy_forwarded.store(0, .release);
         self.hist = .{};
-        self.meters = .{};
+        self.meters.reset();
         self.spans = .{};
     }
 
@@ -198,6 +198,35 @@ test "Traffic reset clears counters and preserves a held scrape" {
     try std.testing.expect(std.mem.indexOf(u8, held.bytes.written(), "/readyz") != null);
     try std.testing.expect(std.mem.indexOf(u8, held.bytes.written(), "sluice_tcp_connections_active 2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, held.bytes.written(), "sluice_spans_dropped_total 4\n") != null);
+}
+
+test "Traffic reset pins borrowed meters until the last standalone completion" {
+    const traffic = try testTraffic();
+    defer std.testing.allocator.destroy(traffic);
+    traffic.install(&.{meters.Key.init("app.example", "/api", "old", 80)});
+    const held = traffic.borrow(0);
+    const other = traffic.borrow(0);
+    traffic.finish(std.Io.failing, .{ .started = .zero, .epoch_ns = 1, .route = traffic.borrow(0) }, .GET, 200);
+
+    traffic.reset();
+    const retired = &traffic.meters.slots[held.proxy];
+    try std.testing.expectEqual(2, retired.users);
+    try std.testing.expect(!retired.active);
+    try std.testing.expectEqual(0, retired.counts.hist.total_count);
+    traffic.finish(std.Io.failing, .{ .started = .zero, .epoch_ns = 2, .route = other }, .GET, null);
+    traffic.install(&.{meters.Key.init("app.example", "/api", "new", 80)});
+    const current = traffic.borrow(0);
+    try std.testing.expect(held.proxy != current.proxy);
+    traffic.finish(std.Io.failing, .{ .started = .zero, .epoch_ns = 3, .route = held }, .GET, 200);
+    try std.testing.expectEqualStrings("old", retired.key.upstream.slice());
+    try std.testing.expectEqual(0, retired.users);
+    try std.testing.expectEqual(1, retired.counts.hist.total_count);
+    try std.testing.expectEqual(1, retired.counts.canceled);
+    try std.testing.expectEqual(0, traffic.meters.slots[current.proxy].counts.hist.total_count);
+    traffic.finish(std.Io.failing, .{ .started = .zero, .epoch_ns = 4, .route = current }, .GET, 200);
+    traffic.reset();
+    try std.testing.expect(!retired.occupied);
+    try std.testing.expect(!traffic.meters.slots[current.proxy].occupied);
 }
 
 test "Traffic credits delayed completion to the route borrowed before reload" {

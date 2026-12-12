@@ -79,6 +79,8 @@ pub const H3ClientOptions = struct {
     ctx: ?*anyopaque = null,
 };
 
+/// As with h3GetOverUdp, a completed stream without a status returns error.H3NoResponse.
+/// The former 32-packet cutoff is gone. Exhausting timeout_ms returns error.Timeout.
 pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOptions) !H3Response {
     var body: [256]u8 = @splat(0);
     const response = try h3GetInto(io, server_port, path, options, &body);
@@ -307,11 +309,31 @@ fn exchange(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOpt
     var close_packet: [1452]u8 = undefined;
     const len = c.ngtcp2_conn_write_connection_close(cli_peer.conn, null, null, &close_packet, close_packet.len, &reason, quicTimestamp(io));
     if (len > 0) _ = cli_sock.sendBatch(io, &.{.{ .peer = srv_addr, .data = close_packet[0..@intCast(len)] }}) catch {};
-    if (cli_peer.resp_body_overflow) return error.H3ResponseTooLarge;
-    if (!cli_peer.resp_done) return error.Timeout;
+    return finishResponse(&cli_peer);
+}
+
+fn finishResponse(peer: *const PeerCtx) error{ H3ResponseTooLarge, H3NoResponse, Timeout }!H3ResponseView {
+    if (peer.resp_body_overflow) return error.H3ResponseTooLarge;
+    if (!peer.resp_done) return error.Timeout;
+    if (peer.resp_status_len == 0) return error.H3NoResponse;
     return .{
-        .status_len = cli_peer.resp_status_len,
-        .status = cli_peer.resp_status,
-        .body = cli_peer.resp_body[0..cli_peer.resp_body_len],
+        .status_len = peer.resp_status_len,
+        .status = peer.resp_status,
+        .body = peer.resp_body[0..peer.resp_body_len],
     };
+}
+
+test "HTTP/3 distinguishes deadline, missing response, and empty content" {
+    if (!build_options.enable_quic) return error.SkipZigTest;
+    var peer = PeerCtx{ .is_server = false };
+    try std.testing.expectError(error.Timeout, finishResponse(&peer));
+    peer.resp_done = true;
+    try std.testing.expectError(error.H3NoResponse, finishResponse(&peer));
+    @memcpy(peer.resp_status[0..3], "204");
+    peer.resp_status_len = 3;
+    const response = try finishResponse(&peer);
+    try std.testing.expectEqualStrings("204", response.status[0..response.status_len]);
+    try std.testing.expectEqual(0, response.body.len);
+    peer.resp_body_overflow = true;
+    try std.testing.expectError(error.H3ResponseTooLarge, finishResponse(&peer));
 }
