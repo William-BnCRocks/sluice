@@ -9,17 +9,28 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 STREAM = "sim_stream_net.zig"
 FIN = "if (self.peer_fin_delivered) return 0;"
+DROP = "fn dropSend(self: *Self) void {"
+READ = "self.bytes_read += n;"
 # A compiler failure, crash or unrelated assertion must never count as detection.
 MUTATIONS = (
-    ("corrupt byte", 101, STREAM, "self.bytes_read += n;", "self.bytes_read += n; out[0] ^= 1;", "ByteMismatch"),
-    ("premature EOF", 101, STREAM, "self.bytes_read += n;", "self.bytes_read += n; if (n > 0) return 0;", "EarlyEof"),
-    ("missing EOF", 101, STREAM, FIN, "if (self.peer_fin_delivered) return error.WouldBlock;", "StepLimit"),
-    ("empty before FIN", 23, STREAM, FIN, "if (now_ns == 8) return 0; " + FIN, "EofBeforeFin"),
+    ("corrupt byte", 101, STREAM, "ByteMismatch", {READ: READ + " out[0] ^= 1;"}),
+    ("premature EOF", 101, STREAM, "EarlyEof", {READ: READ + " if (n > 0) return 0;"}),
+    ("missing EOF", 101, STREAM, "StepLimit", {FIN: "if (self.peer_fin_delivered) return error.WouldBlock;"}),
+    ("empty before FIN", 23, STREAM, "EofBeforeFin", {FIN: "if (now_ns == 8) return 0; " + FIN}),
     (
-        "balanced overcount", 101, "root.zig",
-        "fn dropSend(self: *Self) void {",
-        "fn dropSend(self: *Self) void { self.packets_sent += 1; self.packets_dropped += 1;",
-        "PacketAccounting",
+        "balanced overcount", 101, "root.zig", "PacketAccounting",
+        {DROP: DROP + " self.packets_sent += 1; self.packets_dropped += 1;"},
+    ),
+    (
+        "phantom copy", 101, "root.zig", "PacketAccounting",
+        {DROP: DROP + " self.packets_duplicated += 1; self.packets_dropped += 1;"},
+    ),
+    (
+        "truncated lifetime counts", 0, STREAM, "ByteAccounting",
+        {
+            "self.bytes_written += n;": "self.bytes_written = @as(u32, @truncate(self.bytes_written + n));",
+            READ: "self.bytes_read = @as(u32, @truncate(self.bytes_read + n));",
+        },
     ),
 )
 
@@ -51,12 +62,15 @@ def main():
         copytree(ROOT / "packages/core-io", directory / "core-io")
         for seed in sorted({case[1] for case in MUTATIONS}):
             check(directory, f"control {seed}", seed)
-        for name, seed, path, before, after, expected in MUTATIONS:
+        for name, seed, path, expected, replacements in MUTATIONS:
             source = directory / "core-io" / path
             original = source.read_text()
-            if original.count(before) != 1:
-                raise RuntimeError(f"{name}: update the mutation site, expected exactly one match")
-            source.write_text(original.replace(before, after))
+            mutated = original
+            for before, after in replacements.items():
+                if mutated.count(before) != 1:
+                    raise RuntimeError(f"{name}: update the mutation site, expected exactly one match")
+                mutated = mutated.replace(before, after)
+            source.write_text(mutated)
             check(directory, name, seed, expected)
             source.write_text(original)
 

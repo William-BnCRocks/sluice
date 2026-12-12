@@ -16,6 +16,38 @@ const Net = core_io.SimNet(24);
 const Hash = std.hash.Fnv1a_64;
 const blocked = 0xff;
 
+// Only these two streams own this queue. During a send there is no delivery,
+// purge or partition change, so slot growth tells us the actual outcome.
+const SendLog = struct {
+    net: *Net,
+    now_ns: i64 = 0,
+    lost: u64 = 0,
+    copies: u64 = 0,
+    rejected: u64 = 0,
+
+    pub fn send(self: *SendLog, from: core_io.Address, to: core_io.Address, data: []const u8) !void {
+        const before = self.net.queued_count;
+        self.net.send(from, to, data) catch |err| {
+            if (err == error.QueueFull) self.rejected += 1;
+            return err;
+        };
+        switch (self.net.queued_count - before) {
+            0 => self.lost += 1,
+            1 => {},
+            2 => self.copies += 1,
+            else => unreachable,
+        }
+    }
+
+    fn check(self: *const SendLog, a: *const Stream, b: *const Stream) !void {
+        const net = self.net;
+        if (!net.checkAccountingInvariant() or a.packets_tx + b.packets_tx != net.packets_sent or
+            a.packets_rx + b.packets_rx != net.packets_delivered or self.lost != net.packets_dropped or
+            self.copies != net.packets_duplicated or self.rejected != net.packets_rejected)
+            return error.PacketAccounting;
+    }
+};
+
 const Direction = struct {
     expected: []const u8,
     accepted: usize = 0,
@@ -135,6 +167,8 @@ fn runSchedule(seed: u64, extended: bool) !u64 {
             a.bytes_read = seq;
         }
     }
+    const reply_base = b.bytes_written;
+    var sends = SendLog{ .net = &net };
     var hash = Hash.init();
     for (0..1024) |tick| {
         if (extended) switch (tick) {
@@ -156,18 +190,20 @@ fn runSchedule(seed: u64, extended: bool) !u64 {
         try reverse.send(&b, net.now_ns, limit, offer, &hash);
         try reverse.receive(&a, now_a, choose(&random, &sizes), &hash);
 
-        a.step(&net);
-        b.step(&net);
+        if (a.bytes_written != forward.accepted or b.bytes_read != forward.received or
+            b.bytes_written != reply_base + reverse.accepted or a.bytes_read != reply_base + reverse.received)
+            return error.ByteAccounting;
+        sends.now_ns = net.now_ns;
+        a.step(&sends);
+        b.step(&sends);
         a.assertInvariants();
         b.assertInvariants();
-        if (!net.checkAccountingInvariant() or a.packets_tx + b.packets_tx != net.packets_sent or
-            a.packets_rx + b.packets_rx != net.packets_delivered) return error.PacketAccounting;
+        try sends.check(&a, &b);
         net.assertInvariants();
         hash.update(&.{@intCast(net.queued_count)});
         if (forward.eof and reverse.eof and a.isClosedCleanly() and b.isClosedCleanly() and
             !a.hasPendingWork() and !b.hasPendingWork() and net.queued_count == 0)
         {
-            if (a.bytes_written != b.bytes_read or b.bytes_written != a.bytes_read) return error.ByteAccounting;
             for ([_]u64{
                 net.packets_sent,       net.packets_delivered,     net.packets_dropped,
                 net.packets_duplicated, net.duplicates_suppressed, net.packets_rejected,
