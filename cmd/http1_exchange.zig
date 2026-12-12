@@ -1,26 +1,58 @@
-//! HTTP/1 GET over a blocking TLS session already established by a CLI.
+//! HTTP/1 GET over a TLS session already established by a CLI.
 const std = @import("std");
+const TcpStream = @import("core_io").os_driver.TcpStream;
 const client = @import("client");
 const http_wire = @import("http_wire");
 const c = http_wire.c_cores.c;
 
+const Exchange = struct {
+    io: std.Io,
+    stream: *const TcpStream,
+    ssl: *c.SSL,
+    deadline: i96,
+
+    fn stepDeadline(self: *const Exchange) !i96 {
+        const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+        if (now >= self.deadline) return error.ReadTimeout;
+        return @min(self.deadline, now + 5 * std.time.ns_per_s);
+    }
+
+    fn wait(self: *const Exchange, reason: c_int, deadline: i96) !void {
+        const read_ready = reason == c.SSL_ERROR_WANT_READ;
+        const write_ready = reason == c.SSL_ERROR_WANT_WRITE;
+        if (!read_ready and !write_ready) return error.TlsIoFailed;
+        try self.stream.waitReady(self.io, read_ready, write_ready, deadline, null);
+        if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline) return error.ReadTimeout;
+    }
+};
+
 fn writeAll(ctx: *anyopaque, bytes: []const u8) !void {
-    const ssl: *c.SSL = @ptrCast(@alignCast(ctx));
+    const exchange: *Exchange = @ptrCast(@alignCast(ctx));
     var offset: usize = 0;
     while (offset < bytes.len) {
-        const n = c.SSL_write(ssl, bytes[offset..].ptr, @intCast(bytes.len - offset));
-        if (n <= 0) return error.TlsWriteFailed;
-        offset += @intCast(n);
+        const deadline = try exchange.stepDeadline();
+        while (true) {
+            const n = c.SSL_write(exchange.ssl, bytes[offset..].ptr, @intCast(bytes.len - offset));
+            if (n > 0) {
+                offset += @intCast(n);
+                break;
+            }
+            try exchange.wait(c.SSL_get_error(exchange.ssl, n), deadline);
+        }
     }
 }
 
 fn read(ctx: *anyopaque, buf: []u8) !usize {
-    const ssl: *c.SSL = @ptrCast(@alignCast(ctx));
-    const n = c.SSL_read(ssl, buf.ptr, @intCast(buf.len));
-    if (n > 0) return @intCast(n);
-    // Only close_notify terminates a close-delimited response successfully.
-    if (c.SSL_get_error(ssl, n) == c.SSL_ERROR_ZERO_RETURN) return 0;
-    return error.TlsReadFailed;
+    const exchange: *Exchange = @ptrCast(@alignCast(ctx));
+    const deadline = try exchange.stepDeadline();
+    while (true) {
+        const n = c.SSL_read(exchange.ssl, buf.ptr, @intCast(buf.len));
+        if (n > 0) return @intCast(n);
+        const reason = c.SSL_get_error(exchange.ssl, n);
+        // Only close_notify terminates a close-delimited response successfully.
+        if (reason == c.SSL_ERROR_ZERO_RETURN) return 0;
+        try exchange.wait(reason, deadline);
+    }
 }
 
 fn discardWriter(ctx: *anyopaque, _: *const client.ResponseHead) !*std.Io.Writer {
@@ -36,6 +68,8 @@ pub const Result = struct {
 
 /// Result slices borrow response_buf. Close the session on any error.
 pub fn get(
+    io: std.Io,
+    stream: *const TcpStream,
     ssl: *c.SSL,
     host: []const u8,
     path: []const u8,
@@ -54,10 +88,15 @@ pub fn get(
         .headers = if (traceparent) |tp| &.{.{ .name = "traceparent", .value = tp }} else &.{},
         .response_sink = if (output == .discard) .{ .ctx = &discard.writer, .selectWriter = discardWriter } else null,
         .max_body_bytes = if (output == .discard) 64 * 1024 * 1024 else response_buf.len,
-        .max_read_calls = 64 * 1024,
+    };
+    var exchange = Exchange{
+        .io = io,
+        .stream = stream,
+        .ssl = ssl,
+        .deadline = std.Io.Clock.awake.now(io).nanoseconds + @as(i96, opts.total_timeout_ms) * std.time.ns_per_ms,
     };
     const response = try client.executeOnTransport(.{
-        .ctx = ssl,
+        .ctx = &exchange,
         .writeAllFn = writeAll,
         .readFn = read,
     }, opts, &scratch, response_buf);

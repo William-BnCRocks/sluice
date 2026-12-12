@@ -427,6 +427,7 @@ pub fn build(b: *std.Build) !void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
             .{ .name = "client", .module = client_mod },
             .{ .name = "http_wire", .module = http_wire_mod },
         },

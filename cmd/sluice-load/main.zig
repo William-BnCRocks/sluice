@@ -262,6 +262,7 @@ fn workerKeepAlive(ctx: WorkerCtx) bool {
         return false;
     }
     defer _ = c.SSL_shutdown(ssl);
+    if (ctx.proto == .h1 and !stream.setNonBlocking()) return false;
 
     if (build_options.enable_h2 and ctx.proto == .h2) {
         var st = H2ClientState{};
@@ -292,7 +293,7 @@ fn workerKeepAlive(ctx: WorkerCtx) bool {
             if (idx >= ctx.total_requests) break;
 
             const t0 = std.Io.Clock.awake.now(ctx.io);
-            const result = cli_http1.get(ssl, ctx.verify_name, ctx.path, true, null, &resp_buf, .discard) catch null;
+            const result = cli_http1.get(ctx.io, &stream, ssl, ctx.verify_name, ctx.path, true, null, &resp_buf, .discard) catch null;
             const t1 = std.Io.Clock.awake.now(ctx.io);
             const dur_ns: u64 = @intCast(@max(1, t0.durationTo(t1).nanoseconds));
             recordSample(if (result) |r| r.status else 0, dur_ns);
@@ -363,8 +364,8 @@ fn workerMain(ctx: WorkerCtx) void {
         var status: u16 = 0;
         if (build_options.enable_h2 and ctx.proto == .h2) {
             status = runOneH2(ssl, ctx.verify_name, ctx.path);
-        } else {
-            if (cli_http1.get(ssl, ctx.verify_name, ctx.path, false, null, &resp_buf, .discard)) |result| {
+        } else if (stream.setNonBlocking()) {
+            if (cli_http1.get(ctx.io, &stream, ssl, ctx.verify_name, ctx.path, false, null, &resp_buf, .discard)) |result| {
                 status = result.status;
             } else |_| {}
         }

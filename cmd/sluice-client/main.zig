@@ -173,8 +173,8 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var stream = connected_stream orelse return error.ConnectFailed;
-    defer stream.close(io);
+    if (connected_stream == null) return error.ConnectFailed;
+    defer if (connected_stream) |*pending| pending.close(io);
 
     var connected_host_buf: [16]u8 = undefined;
     const connected_host = try std.fmt.bufPrint(
@@ -189,41 +189,42 @@ pub fn main(init: std.process.Init) !void {
     defer tls.ctx.freeCtx(ssl_ctx_raw);
     const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
 
-    const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
-    defer c.SSL_free(ssl);
-
-    try tls.ctx.bindPeerIdentity(ssl, verify_identity_name, verify_peer);
-
-    if (c.SSL_set_fd(ssl, stream.handle()) != 1) return error.SslFdFailed;
-    if (c.SSL_connect(ssl) != 1) return error.TlsHandshakeFailed;
-
-    var pool = client.ConnectionPool(16).init(60_000_000_000);
-    const host_hash: u64 = (@as(u64, std.mem.readInt(u32, &connected_ip, .big)) << 16) | @as(u64, connected_port);
     var pool_hits: u32 = 0;
     var pool_misses: u32 = 0;
-
-    stream.setTimeouts(5_000, 5_000);
     var resp_buf: [8192]u8 = undefined;
     var last: cli_http1.Result = undefined;
-
     var req_idx: u32 = 0;
-    while (req_idx < requests_count) : (req_idx += 1) {
-        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-        if (pool.acquire(host_hash, now_ns) != null) {
-            pool_hits += 1;
-        } else {
-            pool_misses += 1;
-        }
+    while (req_idx < requests_count) {
+        // Reconnect to the same selected endpoint, including after fallback.
+        var stream = connected_stream orelse try core_io.os_driver.TcpStream.connectBounded(
+            io,
+            .{ .ip_v4 = connected_ip, .port = connected_port },
+            std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s,
+            null,
+        );
+        connected_stream = null;
+        defer stream.close(io);
+        stream.setTimeouts(5_000, 5_000);
+        const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(ssl);
+        try tls.ctx.bindPeerIdentity(ssl, verify_identity_name, verify_peer);
+        if (c.SSL_set_fd(ssl, stream.handle()) != 1) return error.SslFdFailed;
+        if (c.SSL_connect(ssl) != 1) return error.TlsHandshakeFailed;
+        if (!stream.setNonBlocking()) return error.SocketModeFailed;
 
-        const is_last = (req_idx + 1 == requests_count);
-        last = if (is_last)
-            try cli_http1.get(ssl, verify_identity_name, path, false, traceparent, &resp_buf, .capture)
-        else
-            try cli_http1.get(ssl, verify_identity_name, path, true, traceparent, &resp_buf, .discard);
-        if (!is_last and !last.reusable) return error.ConnectionClosed;
-        if (last.reusable) try pool.release(host_hash, 1, now_ns);
+        pool_misses += 1;
+        while (req_idx < requests_count) {
+            const is_last = req_idx + 1 == requests_count;
+            last = if (is_last)
+                try cli_http1.get(io, &stream, ssl, verify_identity_name, path, false, traceparent, &resp_buf, .capture)
+            else
+                try cli_http1.get(io, &stream, ssl, verify_identity_name, path, true, traceparent, &resp_buf, .discard);
+            req_idx += 1;
+            if (is_last or !last.reusable) break;
+            pool_hits += 1;
+        }
+        _ = c.SSL_shutdown(ssl);
     }
-    _ = c.SSL_shutdown(ssl);
 
     const status_line = last.status_line;
     const body = last.body;

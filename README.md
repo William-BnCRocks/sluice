@@ -176,6 +176,8 @@ The server runs one TCP pump. `--workers` sets the worker count for the routing 
 
 For HTTP/1, `sluice-client` prints the final status line and decoded body. The final response must fit in an 8 KiB buffer including headers. Earlier responses and `sluice-load` samples stream to a discard sink with a 64 MiB body limit. Both tools reject incomplete responses. Load timings include draining the body, and a failed exchange counts as an error even if a 200 status arrived first.
 
+After the TLS handshake, each HTTP/1 exchange has a 30-second deadline and a five-second limit on waiting for progress. The number of TLS records is unrestricted. If a complete response ends the session, `sluice-client -n` reconnects to the selected endpoint for the next request. It never replays an incomplete exchange.
+
 ### Certificate issuance and rotation
 
 `--acme-server <host:port>` manages one `--acme-domain <name>` using HTTP-01. The issuer must serve `https://<host:port>/directory` and all order URLs on that same authority. The server accepts IPv4 addresses and `localhost`. Use `--acme-ca-file <pem>` for a private issuer. Forward HTTP-01 requests for the domain to `--http-listen` or an inherited HTTP socket. The account key and certificate generations persist in `--cert-dir` (default `.sluice-acme` when issuing).
