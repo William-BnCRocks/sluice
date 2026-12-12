@@ -120,6 +120,20 @@ std.debug.assert(replied == 3);
 
 A write may accept only a prefix. When a direction fills, the next nonempty write returns `error.WouldBlock` until its peer reads. A nonempty read from an empty, open direction also returns `error.WouldBlock`. After `shutdownWrite()`, previously accepted bytes drain before EOF. Keep the pair at a stable address while endpoint handles exist.
 
+For packet-level tests, use `SimStream` over `SimNet`. Run the same half-close scenario against both simulators and loopback TCP, or replay a range of deterministic schedules with no sockets.
+
+```sh
+zig build test-core-io test-sim -Dprofile=core
+zig build sim-check -Dprofile=core -- --seed 101
+zig build sim-check -Dprofile=core -- --seed 0 --count 10000
+```
+
+Each seed starts two fresh runs. They transfer independent byte sequences in both directions through 64-byte rings, exercise short reads and writes, and check every delivered byte, ordered EOF, and packet accounting. A run must finish with both streams closed and the queue empty within 1,024 virtual ticks. The command prints a digest on success and a single-seed replay command on failure. It defaults to 64 seeds, or one when only `--seed` is given. Disjoint ranges can run on separate machines.
+
+Use `dropNext(from, to, count)` for a burst of loss and `setLinkFaults` with `mtu_bytes` or `dup_pct` for directional size limits or packet copies. The original packet always gets the last available slot. Use `setNodeClockOffset` and `nodeNowNs` to change an application's view of time while delivery stays on the global clock. The new faults default to off and preserve the original seeded draw order.
+
+Scheduled CI uses `--trace` to compare individual digests for 10,000 seeds across Debug and ReleaseSafe. Run `python3 tests/sim_mutations.py` on Linux to check that replay catches byte corruption, premature or missing EOF, EOF before FIN on an empty stream, and incorrect packet counters in disposable source copies. The replay driver is test-only and adds no installed binary.
+
 ## Binaries & Quick Start (Zig 0.17.1+)
 
 ```bash

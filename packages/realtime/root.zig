@@ -123,16 +123,30 @@ pub fn applyMask(payload: []u8, mask_key: [4]u8) void {
 
 /// Encodes an unmasked server-to-client WebSocket frame into `out`.
 pub fn encodeServerFrame(opcode: WsOpcode, fin: bool, payload: []const u8, out: []u8) WsError![]const u8 {
-    var hdr_len: usize = 2;
-    if (payload.len >= 126 and payload.len <= 65_535) {
-        hdr_len = 4;
-    } else if (payload.len > 65_535) {
-        hdr_len = 10;
+    return encodeFrame(opcode, fin, payload, null, out);
+}
+
+/// The caller supplies a fresh, unpredictable mask key per frame. Payload and
+/// output must be disjoint. Errors leave the entire output buffer unchanged.
+pub fn encodeClientFrame(opcode: WsOpcode, fin: bool, payload: []const u8, mask_key: [4]u8, out: []u8) (WsError || error{InvalidOpcode})![]const u8 {
+    switch (opcode) {
+        .binary, .text, .continuation => {},
+        .ping, .pong, .close => {
+            if (!fin) return error.FragmentedControlFrame;
+            if (payload.len > 125) return error.ControlFrameTooLarge;
+        },
+        _ => return error.InvalidOpcode,
     }
+    if (payload.len > ws_frame_payload_bytes_max) return error.PayloadTooLarge;
+    return encodeFrame(opcode, fin, payload, mask_key, out);
+}
 
-    if (out.len < hdr_len + payload.len) return error.BufferTooSmall;
+fn encodeFrame(opcode: WsOpcode, fin: bool, payload: []const u8, mask: ?[4]u8, out: []u8) WsError![]const u8 {
+    const prefix_len: usize = if (payload.len < 126) 2 else if (payload.len <= 65_535) 4 else 10;
+    const hdr_len = if (mask == null) prefix_len else prefix_len + 4;
+    if (out.len < hdr_len or out.len - hdr_len < payload.len) return error.BufferTooSmall;
+
     out[0] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, @backingInt(opcode));
-
     if (payload.len < 126) {
         out[1] = @intCast(payload.len);
     } else if (payload.len <= 65_535) {
@@ -143,7 +157,13 @@ pub fn encodeServerFrame(opcode: WsOpcode, fin: bool, payload: []const u8, out: 
         std.mem.writeInt(u64, out[2..10], @intCast(payload.len), .big);
     }
 
-    @memcpy(out[hdr_len .. hdr_len + payload.len], payload);
+    const body = out[hdr_len..][0..payload.len];
+    @memcpy(body, payload);
+    if (mask) |key| {
+        out[1] |= 0x80;
+        @memcpy(out[prefix_len..hdr_len], &key);
+        applyMask(body, key);
+    }
     return out[0 .. hdr_len + payload.len];
 }
 
@@ -331,6 +351,73 @@ test "RFC 6455 Sec-WebSocket-Accept vector and masked frame round-trip" {
     const enc = try encodeServerFrame(.text, true, "pong", &enc_buf);
     const dec = try parseFrameHeader(enc, false);
     try std.testing.expectEqualStrings("pong", enc[dec.header_len..]);
+}
+
+test "client frame matches RFC 6455 section 5.7 and does not modify its source" {
+    const key = [4]u8{ 0x37, 0xfa, 0x21, 0x3d };
+    const expected = [_]u8{ 0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58 };
+    var out: [12]u8 = @splat(0xad);
+    var input = "Hello".*;
+    const frame = try encodeClientFrame(.text, true, &input, key, &out);
+    try std.testing.expectEqualSlices(u8, &expected, frame);
+    try std.testing.expectEqualStrings("Hello", &input);
+    try std.testing.expectEqual(@as(u8, 0xad), out[frame.len]);
+}
+
+test "client and server agree on each length transition, including an empty frame" {
+    const key = [4]u8{ 0, 2, 128, 255 };
+    var out: [65536 + 14]u8 = undefined;
+    var input: [65536]u8 = undefined;
+    for (&input, 0..) |*b, i| b.* = @truncate(i * 5);
+    for ([_]usize{ 0, 1, 125, 126, 127, 65535, 65536 }) |n| {
+        const prefix: usize = if (n < 126) 2 else if (n < 65536) 4 else 10;
+        const end = prefix + 4 + n;
+        @memset(&out, 0xa7);
+        try std.testing.expectError(error.BufferTooSmall, encodeClientFrame(.binary, false, input[0..n], key, out[0 .. end - 1]));
+        try std.testing.expect(std.mem.allEqual(u8, &out, 0xa7));
+
+        const frame = try encodeClientFrame(.binary, false, input[0..n], key, out[0..end]);
+        const h = try parseFrameHeader(frame, true);
+        try std.testing.expect(!h.fin and h.masked and h.opcode == .binary);
+        try std.testing.expectEqual(key, h.mask_key);
+        try std.testing.expectEqual(n, h.payload_len);
+        try std.testing.expectEqual(prefix + 4, h.header_len);
+        try std.testing.expectEqual(end, frame.len);
+        for (frame[h.header_len..], 0..) |byte, i| {
+            try std.testing.expectEqual(input[i] ^ key[i % 4], byte);
+        }
+        const server = try encodeServerFrame(.binary, false, input[0..n], &out);
+        const plain = try parseFrameHeader(server, false);
+        try std.testing.expect(!plain.fin and !plain.masked);
+        try std.testing.expectEqual(prefix, plain.header_len);
+        try std.testing.expectEqualSlices(u8, input[0..n], server[plain.header_len..]);
+    }
+}
+
+test "client controls and continuation use their own mask and reject invalid shapes atomically" {
+    const key = [4]u8{ 9, 2, 23, 128 };
+    var out: [142]u8 = undefined;
+    const input: [126]u8 = @splat('x');
+    for ([_]WsOpcode{ .ping, .pong, .close, .continuation }) |op| {
+        const frame = try encodeClientFrame(op, true, "", key, &out);
+        const h = try parseFrameHeader(frame, true);
+        try std.testing.expect(h.fin and h.masked and h.opcode == op and h.header_len == 6);
+        try std.testing.expectEqual(key, h.mask_key);
+        if (op == .continuation) continue;
+        _ = try encodeClientFrame(op, true, input[0..125], key, &out);
+        @memset(&out, 0xab);
+        try std.testing.expectError(error.FragmentedControlFrame, encodeClientFrame(op, false, "", key, &out));
+        try std.testing.expectError(error.ControlFrameTooLarge, encodeClientFrame(op, true, &input, key, &out));
+        try std.testing.expect(std.mem.allEqual(u8, &out, 0xab));
+    }
+    @memset(&out, 0xb3);
+    for ([_]u4{ 3, 4, 5, 6, 7, 11, 12, 13, 14, 15 }) |value| {
+        try std.testing.expectError(error.InvalidOpcode, encodeClientFrame(@fromBackingInt(value), true, "", key, &out));
+    }
+    const oversized = try std.testing.allocator.alloc(u8, ws_frame_payload_bytes_max + 1);
+    defer std.testing.allocator.free(oversized);
+    try std.testing.expectError(error.PayloadTooLarge, encodeClientFrame(.binary, true, oversized, key, &out));
+    try std.testing.expect(std.mem.allEqual(u8, &out, 0xb3));
 }
 
 test "SSE data splits on CR, LF and CRLF without dropping lines" {

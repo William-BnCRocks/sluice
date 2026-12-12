@@ -38,8 +38,9 @@ pub const Config = struct {
 pub const FaultKnobs = struct {
     refuse_connect: bool = false,
     reset_after_bytes: ?u64 = null,
-    stall_read_until_ns: i64 = 0,
-    stall_write_until_ns: i64 = 0,
+    // Local clocks may be negative. An explicit zero still means "until zero".
+    stall_read_until_ns: i64 = std.math.minInt(i64),
+    stall_write_until_ns: i64 = std.math.minInt(i64),
 };
 
 pub const State = enum {

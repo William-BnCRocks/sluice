@@ -610,6 +610,19 @@ pub fn build(b: *std.Build) !void {
     const run_step = b.step("run", "Run the deterministic SimNet + comptime server demo");
     run_step.dependOn(&run_cmd.step);
 
+    // Test-only driver. Keep it out of installed artifacts and independent of TLS.
+    const replay_mod = b.createModule(.{
+        .root_source_file = b.path("tools/sim_replay.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "core_io", .module = core_io_mod }},
+    });
+    const replay = b.addRunArtifact(b.addExecutable(.{ .name = "sim-replay", .root_module = replay_mod }));
+    replay.addPassthruArgs();
+    replay.has_side_effects = true;
+    const replay_step = b.step("sim-check", "Replay deterministic duplex streams (-- --seed N --count N)");
+    replay_step.dependOn(&replay.step);
+
     // Unified test step covering all 13 packages.
     const test_step = b.step("test", "Run all package unit and deterministic simulation tests");
     // OTLP exporter tests launch this resolver helper instead of the test binary.
@@ -655,6 +668,7 @@ pub fn build(b: *std.Build) !void {
         mod: *std.Build.Module,
     };
     const named_tests = [_]NamedTest{
+        .{ .step_name = "test-sim", .desc = "Check stream replay and its failure detection", .mod = replay_mod },
         .{
             .step_name = "test-origin-queue",
             .desc = "Run reverse-proxy origin queue unit tests",
