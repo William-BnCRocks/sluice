@@ -15,6 +15,8 @@ pub const route_preview = @import("route_preview.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const conn_pipeline = @import("conn_pipeline.zig");
 pub const l4_frontdoor = @import("l4_frontdoor.zig");
+pub const blocking_bridge = @import("blocking_bridge.zig");
+pub const BlockingBridge = blocking_bridge.BlockingBridge;
 pub const serve = @import("serve.zig");
 pub const static_dev_server = @import("static_dev_server.zig");
 pub const ServeConfig = serve.ServeConfig;
@@ -781,4 +783,8 @@ test "Server unions Allow across overlapping patterns and respects method_token 
         if (std.ascii.eqlIgnoreCase(h.name, "Allow")) long_allow = h.value;
     }
     try std.testing.expectEqualStrings(t1 ++ ", " ++ t2 ++ ", " ++ t3 ++ ", " ++ t4, long_allow.?);
+}
+
+test {
+    _ = blocking_bridge;
 }
