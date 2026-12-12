@@ -316,8 +316,11 @@ server after `run` returns, with fresh readiness and stop flags. Calling
 
 Only the default server installs process signal handlers and reads
 `LISTEN_FDS`. Explicit servers ignore `install_signal_handlers` and
-`use_inherited_listen_fd`. Pass each one a distinct `inherited_fds` set
-to adopt sockets. Give each server its own mutable files, such as its
+`use_inherited_listen_fd`. On POSIX, pass each server a distinct
+`inherited_fds` set to adopt sockets. An overlapping run or an invalid
+descriptor set leaves the descriptors with the caller. A valid set
+transfers to the server as soon as the run is admitted, including when
+later configuration checks fail. Give each server its own mutable files, such as its
 managed routes and certificate directory. See the
 [two-server test](packages/ingress/instance_test.zig) for a complete example.
 

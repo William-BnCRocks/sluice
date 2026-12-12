@@ -59,9 +59,7 @@ fn respondWithStaticBufSlot(
         break :blk false;
     };
     if (retained) {
-        observation.respond(pump, ev, resp) catch |err| {
-            if (err != error.H2SubmitFailed) state.StaticBufSlot.releaseFn(slot);
-        };
+        observation.respondOwned(pump, ev, resp);
     } else {
         observation.respond(pump, ev, resp) catch {};
         state.StaticBufSlot.releaseFn(slot);
@@ -370,9 +368,7 @@ pub fn dispatchPumpRequestWithOptions(
                         .nextFn = state.StaticBufSlot.nextFn,
                         .releaseFn = state.StaticBufSlot.releaseFn,
                     } };
-                    observation.respond(pump, ev, &response) catch |err| {
-                        if (err != error.H2SubmitFailed) state.StaticBufSlot.releaseFn(buf_slot);
-                    };
+                    observation.respondOwned(pump, ev, &response);
                 }
             } else {
                 std.debug.assert(reply.body.len <= inline_limit);
@@ -602,17 +598,8 @@ pub fn dispatchPumpRequestWithOptions(
             .nextFn = state.StaticBufSlot.nextFn,
             .releaseFn = state.StaticBufSlot.releaseFn,
         } };
-        observation.respond(pump, ev, &resp) catch {
-            state.StaticBufSlot.releaseFn(slot);
-        };
-        return;
     }
-    observation.respond(pump, ev, &resp) catch |err| {
-        // H2 clears an adopted stream itself if submission fails.
-        if (err != error.H2SubmitFailed and resp.body == .stream) {
-            if (resp.body.stream.releaseFn) |release| release(resp.body.stream.ctx);
-        }
-    };
+    observation.respondOwned(pump, ev, &resp);
 }
 
 test {

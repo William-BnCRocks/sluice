@@ -257,6 +257,11 @@ pub const H3Auth = struct {
     // Each worker dispatches and submits one response synchronously.
     pending: ?state.Observation = null,
 
+    pub fn drainRequested(ctx: ?*anyopaque) bool {
+        const policy: *const H3Auth = @ptrCast(@alignCast(ctx.?));
+        return policy.control.isDraining();
+    }
+
     fn finishHandoff(ctx: ?*anyopaque, submitted: bool) void {
         const self: *H3Auth = @ptrCast(@alignCast(ctx.?));
         var observation = self.pending.?;

@@ -111,7 +111,9 @@ pub const Config = struct {
     /// Optional pre-parsed inherited listener set (`LISTEN_FDS` / `LISTEN_FDNAMES`).
     /// When non-null, `run()` adopts matching roles (`https`, `http`, `admin`, `quic`)
     /// from this set instead of reading process environment variables and closes any
-    /// unadopted descriptors before entering the event loop.
+    /// unadopted descriptors before entering the event loop. A rejected overlap
+    /// or invalid descriptor set leaves the descriptors with the caller. After
+    /// validation the server owns them, including on subsequent startup errors.
     inherited_fds: ?core_io.listen_fds.ActivationSet = null,
     /// Resolver command invoked for named OTLP collector hosts. Leave empty
     /// for numeric IP collectors; named collectors require a valid command.
@@ -126,14 +128,11 @@ pub const Config = struct {
     stop_requested: ?*const std.atomic.Value(bool) = null,
 };
 
-const Lifecycle = state.Lifecycle;
-var default_lifecycle: Lifecycle = .{};
 var default_pump: state.ServerPump = undefined;
 
 /// Only startup borrows the entire set. Workers and callbacks get the specific
 /// resources they need, and must finish before the lifecycle guard is released.
 const RunStorage = struct {
-    lifecycle: *Lifecycle = &default_lifecycle,
     pump: *state.ServerPump = &default_pump,
     control: *state.Control = &state.default_control,
     traffic: *state.Traffic = &state.default_traffic,
@@ -148,7 +147,7 @@ var inherited_listen_fd_consumed: std.atomic.Value(bool) = std.atomic.Value(bool
 /// drain in-flight requests. The listening socket remains owned and closed
 /// exclusively by the `run()` loop thread.
 pub fn beginDrain() void {
-    default_lifecycle.requestDrain();
+    state.default_control.lifecycle.requestDrain();
 }
 
 fn handleShutdownSignal(_: std.posix.SIG) callconv(.c) void {
@@ -243,7 +242,6 @@ pub const CancelationSignalMask = struct {
 /// Each Server contains a full pump and fixed listener buffers. Never copy
 /// a live Server or release its storage before run returns.
 pub const Server = struct {
-    lifecycle: Lifecycle,
     pump: state.ServerPump,
     control: state.Control,
     traffic: state.Traffic,
@@ -255,7 +253,7 @@ pub const Server = struct {
     /// Initialize in place. Run initializes the pump, routes and control
     /// state before first use. No allocation or matching deinit is needed.
     pub fn init(self: *Server) void {
-        self.lifecycle = .{};
+        self.control = .{};
         self.traffic = .{};
         self.responses = .{};
         self.admin = .{};
@@ -271,7 +269,6 @@ pub const Server = struct {
         local.install_signal_handlers = false;
         local.use_inherited_listen_fd = false;
         return runOwned(allocator, io, local, .{
-            .lifecycle = &self.lifecycle,
             .pump = &self.pump,
             .control = &self.control,
             .traffic = &self.traffic,
@@ -285,7 +282,7 @@ pub const Server = struct {
     /// May be called from another thread. Idle servers ignore drain
     /// requests. Use config.stop_requested to cancel before run starts.
     pub fn beginDrain(self: *Server) void {
-        self.lifecycle.requestDrain();
+        self.control.lifecycle.requestDrain();
     }
 };
 
@@ -297,17 +294,25 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
 }
 
 fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: RunStorage) !void {
-    try storage.lifecycle.enter();
-    defer storage.lifecycle.leave();
+    const control = storage.control;
+    try control.lifecycle.enter();
+    defer control.lifecycle.leave();
+
+    // Accept ownership before any other startup work can fail. Invalid sets
+    // and overlapping calls have not transferred ownership to this run.
+    var activation = config.inherited_fds;
+    if (activation) |*act| try act.validateUniqueFds();
+    defer if (activation) |*act| {
+        _ = act.closeUnusedPosix();
+    };
 
     const pump = storage.pump;
-    const control = storage.control;
     const traffic = storage.traffic;
     const routing = storage.routing;
     const responses = storage.responses;
     // Standalone handlers can retain a default response across run calls.
     // Explicit server storage is exclusive through the last release callback.
-    defer if (storage.lifecycle != &default_lifecycle) {
+    defer if (control != &state.default_control) {
         std.debug.assert(responses.inUse() == 0);
         std.debug.assert(traffic.live_scrapes.load(.acquire) == 0);
     };
@@ -315,7 +320,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     // Restore the calling thread's mask after both UDP workers have stopped.
     const cancelation_mask = CancelationSignalMask.unblock();
     defer cancelation_mask.restore();
-    control.reset(storage.lifecycle);
+    control.reset();
     routing.* = .{};
     traffic.reset();
 
@@ -590,14 +595,9 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         try pump.allowTrustedProxyIpv4(.{ 127, 0, 0, 1 }, 8);
     }
 
-    var activation: ?core_io.listen_fds.ActivationSet = config.inherited_fds orelse
-        (if (config.use_inherited_listen_fd) try detectInheritedListenFds() else null);
-    if (activation) |*act| {
-        try act.validateUniqueFds();
+    if (activation == null and config.use_inherited_listen_fd) {
+        activation = try detectInheritedListenFds();
     }
-    defer if (activation) |*act| {
-        _ = act.closeUnusedPosix();
-    };
     var adopted_any_fd = false;
 
     const inherited_https_fd: ?i32 = if (activation) |*act| blk: {
@@ -930,18 +930,18 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
 }
 
 test "drain during startup survives reset and expires on shutdown" {
-    var lifetime: Lifecycle = .{};
+    var control: state.Control = .{};
+    const lifetime = &control.lifecycle;
     lifetime.requestDrain();
     try lifetime.enter();
     lifetime.requestDrain();
     try std.testing.expectError(error.AlreadyRunning, lifetime.enter());
-    var control: state.Control = undefined;
-    control.reset(&lifetime);
+    control.reset();
     try std.testing.expect(control.isDraining());
     lifetime.leave();
     try lifetime.enter();
     defer lifetime.leave();
-    control.reset(&lifetime);
+    control.reset();
     try std.testing.expect(!control.isDraining());
 }
 
@@ -956,7 +956,7 @@ test "default startup failure preserves standalone responses and their release c
     const stream = response.body.stream;
     defer stream.releaseFn.?(stream.ctx);
     try std.testing.expectError(error.EmptyCorsOrigin, run(std.testing.allocator, std.testing.io, .{ .cors_origin = "" }));
-    try std.testing.expect(slot.in_use);
+    try std.testing.expect(slot.in_use.load(.acquire));
     try std.testing.expectEqual(1, state.default_traffic.live_scrapes.load(.acquire));
     try std.testing.expect((try stream.nextFn(stream.ctx, &buf)).? > 0);
 }
@@ -1416,6 +1416,34 @@ fn bindDetachedLoopbackTcpFd(io: std.Io) !struct { fd: i32, port: u16 } {
     const port = listener.bound_addr.port;
     const dup_fd = try core_io.listen_fds.dupFdPosix(@intCast(listener.handle()));
     return .{ .fd = dup_fd, .port = port };
+}
+
+test "explicit sockets transfer only after admission and validation, even on early startup failure" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const server = try t.allocator.create(Server);
+    defer t.allocator.destroy(server);
+    server.init();
+    const socket = try bindDetachedLoopbackTcpFd(t.io);
+    const set = try core_io.listen_fds.ActivationSet.fromSlice(&.{
+        .{ .fd = socket.fd, .name = "https" },
+    });
+    var invalid = set;
+    invalid.entries[1] = invalid.entries[0];
+    invalid.count = 2;
+    try t.expectError(error.InvalidFd, server.run(t.allocator, t.io, .{ .inherited_fds = invalid }));
+    try t.expect(core_io.listen_fds.isFdOpenPosix(socket.fd));
+    {
+        try server.control.lifecycle.enter();
+        defer server.control.lifecycle.leave();
+        try t.expectError(error.AlreadyRunning, server.run(t.allocator, t.io, .{ .inherited_fds = set }));
+        try t.expect(core_io.listen_fds.isFdOpenPosix(socket.fd));
+    }
+    try t.expectError(error.EmptyCorsOrigin, server.run(t.allocator, t.io, .{
+        .inherited_fds = set,
+        .cors_origin = "",
+    }));
+    try t.expect(!core_io.listen_fds.isFdOpenPosix(socket.fd));
 }
 
 test "caller-owned server recovers from failed startup and adopts only explicit listeners" {

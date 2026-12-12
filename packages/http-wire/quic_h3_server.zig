@@ -121,9 +121,17 @@ pub const H3ServerOptions = struct {
     /// handshakes, drops unvalidated handshakes, drains handshake-completed
     /// peers, and exits once active peers reach zero.
     draining: ?*const std.atomic.Value(bool) = null,
+    /// Optional admission check on the dispatch context. This lets the UDP
+    /// worker observe shutdown even while the caller's event loop is busy.
+    drain_requested: ?*const fn (?*anyopaque) bool = null,
     /// Optional atomic counter updated with the number of active QUIC peers
     /// (reset to `0` on exit) for graceful-drain idle checks.
     active_peers: ?*std.atomic.Value(u32) = null,
+
+    pub fn isDraining(self: H3ServerOptions, ctx: ?*anyopaque) bool {
+        if (self.draining) |flag| if (flag.load(.acquire)) return true;
+        return if (self.drain_requested) |requested| requested(ctx) else false;
+    }
 };
 
 pub const h3_server_scid_len: usize = 8;
@@ -607,8 +615,7 @@ pub fn serveH3WithSource(
         // Drop incomplete handshakes immediately so a stalled Initial cannot hold
         // the loop open, while still draining handshake-completed healthy peers.
         const quota_reached = options.max_exchanges > 0 and served >= options.max_exchanges;
-        const is_draining = if (options.draining) |d| d.load(.acquire) else false;
-        const stop_admitting = quota_reached or is_draining;
+        const stop_admitting = quota_reached or options.isDraining(dispatch_ctx);
         if (stop_admitting) {
             var validated_active: usize = 0;
             for (slots) |*slot| {
@@ -627,8 +634,9 @@ pub fn serveH3WithSource(
         }
 
         const drain_poll_ns: u64 = 25 * std.time.ns_per_ms;
+        const poll_drain = options.draining != null or options.drain_requested != null;
         const timeout: std.Io.Timeout = if (active_count == 0) blk: {
-            if (options.draining != null) {
+            if (poll_drain) {
                 const poll_deadline = quicTimestamp(io) +| drain_poll_ns;
                 break :blk .{ .deadline = .{
                     .clock = .awake,
@@ -637,7 +645,7 @@ pub fn serveH3WithSource(
             }
             break :blk .none;
         } else blk: {
-            const wakeup_ns = if (options.draining != null)
+            const wakeup_ns = if (poll_drain)
                 @min(next_wakeup_ns, quicTimestamp(io) +| drain_poll_ns)
             else
                 next_wakeup_ns;
@@ -651,8 +659,7 @@ pub fn serveH3WithSource(
             error.Timeout => continue,
             else => return err,
         };
-        const draining_now = if (options.draining) |d| d.load(.acquire) else false;
-        const stop_now = quota_reached or draining_now;
+        const stop_now = quota_reached or options.isDraining(dispatch_ctx);
 
         if (findMatchingSlot(slots, rx_buf[0..pkt.len], pkt.peer)) |idx| {
             const slot = &slots[idx];

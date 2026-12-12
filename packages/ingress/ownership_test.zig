@@ -92,10 +92,10 @@ test "a cross-thread drain reaches the next HTTP/3 dispatch without a TCP poll" 
     const handlers = @import("admin_handlers.zig");
     const owner = try Owner.create();
     defer testing.allocator.destroy(owner);
-    var guard: state.Lifecycle = .{};
+    const guard = &owner.control.lifecycle;
     try guard.enter();
     defer guard.leave();
-    owner.control.reset(&guard);
+    owner.control.reset();
     var auth: handlers.H3Auth = .{
         .io = testing.io,
         .token = null,
@@ -104,6 +104,12 @@ test "a cross-thread drain reaches the next HTTP/3 dispatch without a TCP poll" 
         .control = &owner.control,
         .traffic = &owner.traffic,
     };
+    const tcp_drain = std.atomic.Value(bool).init(false);
+    const options: @import("http_wire").quic_h3.H3ServerOptions = .{
+        .draining = &tcp_drain,
+        .drain_requested = handlers.H3Auth.drainRequested,
+    };
+    try testing.expect(!options.isDraining(&auth));
     var placeholder: u8 = 0;
     var status: [8]u8 = undefined;
     var body: [128]u8 = undefined;
@@ -122,5 +128,7 @@ test "a cross-thread drain reaches the next HTTP/3 dispatch without a TCP poll" 
         response.on_handoff.?(&auth, true);
         try testing.expectEqualStrings(expected, status[0..response.status_len]);
         guard.requestDrain();
+        try testing.expect(options.isDraining(&auth));
+        try testing.expect(!tcp_drain.load(.acquire));
     }
 }

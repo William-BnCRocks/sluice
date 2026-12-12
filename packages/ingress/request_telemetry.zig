@@ -31,6 +31,8 @@ pub const Traffic = struct {
 
     /// Between runs, after all borrowed routes have been returned.
     pub fn reset(self: *Traffic) void {
+        self.lock();
+        defer self.unlock();
         self.requests_total.store(0, .release);
         self.inflight_conns.store(0, .release);
         self.proxy_forwarded.store(0, .release);

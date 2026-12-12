@@ -99,6 +99,7 @@ pub fn h3WorkerMain(job: H3Job) void {
         .{
             .max_exchanges = job.h3_max,
             .draining = job.draining,
+            .drain_requested = admin_handlers.H3Auth.drainRequested,
             .active_peers = job.active_peers,
         },
     ) catch {};

@@ -40,7 +40,7 @@ pub var default_responses: Responses = .{};
 
 /// Standalone helpers and tests use the same initialization as the default run.
 pub fn initGlobalDefaults() void {
-    default_control.reset(null);
+    default_control.reset();
     default_routing = .{};
     default_traffic.reset();
 }
@@ -104,7 +104,7 @@ pub const Lifecycle = struct {
 /// Shared between the event loop and the server's companion workers.
 /// Shutdown joins the workers before this storage can be initialized again.
 pub const Control = struct {
-    lifecycle: ?*const Lifecycle = null,
+    lifecycle: Lifecycle = .{},
     ephemeral_rotate_pending: std.atomic.Value(bool) = .init(false),
     rate_limiter: ?http_middleware.TokenBucketTable(64) = null,
     state_lock: std.atomic.Value(u32) = .init(0),
@@ -121,8 +121,25 @@ pub const Control = struct {
     issuance: Issuance = .{},
     provisioned: ?ProvisionedIdentity = null,
 
-    pub fn reset(self: *Control, lifecycle: ?*const Lifecycle) void {
-        self.* = .{ .lifecycle = lifecycle };
+    /// The default adapter also serves standalone handlers. Never overwrite
+    /// a held lock, or the lifecycle that a concurrent drain just signaled.
+    pub fn reset(self: *Control) void {
+        self.lockState();
+        defer self.unlockState();
+        self.ephemeral_rotate_pending.store(false, .release);
+        self.rate_limiter = null;
+        self.draining.store(false, .release);
+        self.admin_isolated.store(false, .release);
+        self.revocations = .{};
+        self.cluster_leases = .{};
+        self.stek_ring = .{};
+        self.stek_epoch = 1;
+        self.revocation_sync = .{};
+        self.whip_sessions = 0;
+        self.webrtc_session = webrtc.WebRtcSession.init(0);
+        self.workers_configured = 2;
+        self.issuance = .{};
+        self.provisioned = null;
         self.stek_ring.rotate(1, @splat(0xA1));
         _ = self.cluster_leases.tryAcquire(0x51C3_AC4E, 1, 1_700_000_000, 3600) catch false;
     }
@@ -130,8 +147,7 @@ pub const Control = struct {
     /// Admin requests set the local flag. A cross-thread drain can arrive
     /// during startup or mid-poll, so every admission also checks the guard.
     pub fn isDraining(self: *const Control) bool {
-        if (self.draining.load(.acquire)) return true;
-        return if (self.lifecycle) |guard| guard.isDraining() else false;
+        return self.draining.load(.acquire) or self.lifecycle.isDraining();
     }
 
     pub fn lockState(self: *Control) void {
@@ -325,8 +341,37 @@ pub const Observation = struct {
         self.status = try pump.respondStreamWithStatus(ev.conn_id, ev.stream_id, resp);
     }
 
+    /// Failed HTTP/2 submission clears a stream it already adopted. All
+    /// earlier rejections leave ownership with the caller.
+    pub fn respondOwned(self: *Observation, pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, resp: *const http_server.Response) void {
+        self.respond(pump, ev, resp) catch |err| releaseRejected(resp, err);
+    }
+
+    fn releaseRejected(resp: *const http_server.Response, err: anyerror) void {
+        if (err == error.H2SubmitFailed or resp.body != .stream) return;
+        if (resp.body.stream.releaseFn) |release| release(resp.body.stream.ctx);
+    }
+
     pub fn respondRaw(self: *Observation, pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, wire: []const u8, status: u16) !void {
         try pump.respondRaw(ev.conn_id, wire);
         self.status = status;
     }
 };
+
+test "failed submission cannot release a reissued slot" {
+    var pool: @import("response_pool.zig").ResponsePool(struct {}, 1) = .{};
+    const slot = pool.acquire().?;
+    const Slot = @TypeOf(slot.*);
+    const response: http_server.Response = .{ .status = 200, .body = .{ .stream = .{
+        .ctx = slot,
+        .nextFn = Slot.nextFn,
+        .releaseFn = Slot.releaseFn,
+    } } };
+    Slot.releaseFn(slot);
+    const next = pool.acquire().?;
+    Observation.releaseRejected(&response, error.H2SubmitFailed);
+    try std.testing.expectEqual(1, pool.inUse());
+    try std.testing.expect(next == slot);
+    Observation.releaseRejected(&response, error.UnknownConn);
+    try std.testing.expectEqual(0, pool.inUse());
+}

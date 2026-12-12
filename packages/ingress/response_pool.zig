@@ -9,7 +9,7 @@ pub fn ResponsePool(comptime Tag: type, comptime capacity: usize) type {
         slots: [capacity]Slot = @splat(.{}),
 
         pub const Slot = struct {
-            in_use: bool = false,
+            in_use: std.atomic.Value(bool) = .init(false),
             data: [65536]u8 = undefined,
             start: usize = 0,
             len: usize = 0,
@@ -32,17 +32,17 @@ pub fn ResponsePool(comptime Tag: type, comptime capacity: usize) type {
 
             pub fn releaseFn(ctx: *anyopaque) void {
                 const self: *Slot = @ptrCast(@alignCast(ctx));
+                assert(self.in_use.load(.monotonic));
                 self.start = 0;
                 self.len = 0;
                 self.off = 0;
-                self.in_use = false;
+                self.in_use.store(false, .release);
             }
         };
 
         pub fn acquire(self: *Self) ?*Slot {
             for (&self.slots) |*slot| {
-                if (slot.in_use) continue;
-                slot.in_use = true;
+                if (slot.in_use.cmpxchgStrong(false, true, .acquire, .monotonic) != null) continue;
                 slot.start = 0;
                 slot.len = 0;
                 slot.off = 0;
@@ -53,16 +53,17 @@ pub fn ResponsePool(comptime Tag: type, comptime capacity: usize) type {
 
         pub fn inUse(self: *const Self) usize {
             var count: usize = 0;
-            for (&self.slots) |*slot| count += @intFromBool(slot.in_use);
+            for (&self.slots) |*slot| count += @intFromBool(slot.in_use.load(.acquire));
             return count;
         }
 
+        /// Requires quiescent slots. Only a slot's owner may inspect its cursors.
         pub fn assertInvariants(self: *const Self) void {
             for (&self.slots) |*slot| {
                 assert(slot.start <= slot.data.len);
                 assert(slot.len <= slot.data.len - slot.start);
                 assert(slot.off <= slot.len);
-                if (!slot.in_use) assert(slot.start == 0 and slot.len == 0 and slot.off == 0);
+                if (!slot.in_use.load(.acquire)) assert(slot.start == 0 and slot.len == 0 and slot.off == 0);
             }
         }
     };
@@ -103,11 +104,9 @@ test "delayed release after a partial read frees only the originating slot" {
     other.len = 3;
     try t.expect(first.acquire() == null);
     release(ctx);
-    // Failed HTTP/2 submission can clear the stream before the caller's cleanup.
-    release(ctx);
     first.assertInvariants();
     try t.expectEqual(1, first.inUse());
-    try t.expect(held.in_use);
+    try t.expect(held.in_use.load(.acquire));
     try t.expectEqual(1, second.inUse());
 
     const reused = first.acquire().?;
@@ -148,4 +147,30 @@ test "range stream resumes after prefetch and stays held through EOF" {
     Pool.Slot.releaseFn(slot);
     try t.expectEqual(0, pool.inUse());
     pool.assertInvariants();
+}
+
+test "concurrent producers cannot share a response slot" {
+    const Pool = ResponsePool(struct {}, 1);
+    const Fixture = struct {
+        pool: Pool = .{},
+        writers: std.atomic.Value(u32) = .init(0),
+        overlap: std.atomic.Value(bool) = .init(false),
+
+        fn exercise(self: *@This()) void {
+            for (0..8192) |_| {
+                const slot = self.pool.acquire() orelse continue;
+                if (self.writers.fetchAdd(1, .acq_rel) != 0) self.overlap.store(true, .release);
+                std.atomic.spinLoopHint();
+                _ = self.writers.fetchSub(1, .acq_rel);
+                Pool.Slot.releaseFn(slot);
+            }
+        }
+    };
+    var fixture: Fixture = .{};
+    const other = try std.Thread.spawn(.{}, Fixture.exercise, .{&fixture});
+    fixture.exercise();
+    other.join();
+    try std.testing.expect(!fixture.overlap.load(.acquire));
+    try std.testing.expectEqual(0, fixture.pool.inUse());
+    fixture.pool.assertInvariants();
 }

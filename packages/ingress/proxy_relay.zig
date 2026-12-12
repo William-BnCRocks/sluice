@@ -147,9 +147,7 @@ pub fn relayProxyResult(
                 .nextFn = state.StaticBufSlot.nextFn,
                 .releaseFn = state.StaticBufSlot.releaseFn,
             } };
-            observation.respond(pump, ev, &resp) catch |err| {
-                if (err != error.H2SubmitFailed) state.StaticBufSlot.releaseFn(slot);
-            };
+            observation.respondOwned(pump, ev, &resp);
         } else {
             observation.respond(pump, ev, &resp) catch {};
             state.StaticBufSlot.releaseFn(slot);
