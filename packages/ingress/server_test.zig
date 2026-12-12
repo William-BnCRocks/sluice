@@ -182,11 +182,11 @@ test "admin replies retain their own formatted response until consumed" {
 
 test "provisioned renewals are queued and report the installed identity" {
     var app = admin_handlers.AppServer{};
-    state.global_provisioned = .{ .generation = 3, .leaf_sha256 = @splat(0xab), .client_ca_sha256 = @splat(0xcd) };
-    defer state.global_provisioned = null;
-    defer state.global_ephemeral_rotate_pending.store(false, .release);
-    const issuer_generation = state.global_issuance.generation;
-    const issuer_state = state.global_issuance.phase;
+    state.default_control.provisioned = .{ .generation = 3, .leaf_sha256 = @splat(0xab), .client_ca_sha256 = @splat(0xcd) };
+    defer state.default_control.provisioned = null;
+    defer state.default_control.ephemeral_rotate_pending.store(false, .release);
+    const issuer_generation = state.default_control.issuance.generation;
+    const issuer_state = state.default_control.issuance.phase;
     const installed = "\"generation\":3,\"active_cert\":\"sha256:abababababababababababababababababababababababababababababababab\"," ++
         "\"client_ca\":\"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}";
 
@@ -194,24 +194,24 @@ test "provisioned renewals are queued and report the installed identity" {
     const queued = app.dispatchRawWithContext("POST /admin/acme/renew HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
     try std.testing.expectEqual(@as(u16, 202), queued.status);
     try std.testing.expectEqualStrings("{\"queued\":true,\"source\":\"provisioned\",\"rotations_requested\":1,\"rotations_completed\":0," ++ installed, queued.body.slice);
-    try std.testing.expect(state.global_ephemeral_rotate_pending.load(.acquire));
+    try std.testing.expect(state.default_control.ephemeral_rotate_pending.load(.acquire));
     const status = app.dispatchRawWithContext("GET /admin/acme/status HTTP/1.1\r\nHost: localhost\r\n\r\n", null, 0, null, &buf);
     try std.testing.expectEqual(@as(u16, 200), status.status);
     try std.testing.expectEqualStrings("{\"source\":\"provisioned\",\"rotations_requested\":1,\"rotations_completed\":0," ++ installed, status.body.slice);
-    try std.testing.expectEqual(issuer_generation, state.global_issuance.generation);
-    try std.testing.expectEqual(issuer_state, state.global_issuance.phase);
+    try std.testing.expectEqual(issuer_generation, state.default_control.issuance.generation);
+    try std.testing.expectEqual(issuer_state, state.default_control.issuance.phase);
 
     const renew = "POST /admin/acme/renew HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
     _ = app.dispatchRawWithContext(renew, null, 0, null, &buf);
-    try std.testing.expectEqual(@as(?u64, 2), state.takeRequestedRotation());
-    try std.testing.expectEqual(@as(?u64, null), state.takeRequestedRotation());
+    try std.testing.expectEqual(@as(?u64, 2), state.default_control.takeRequestedRotation());
+    try std.testing.expectEqual(@as(?u64, null), state.default_control.takeRequestedRotation());
     _ = app.dispatchRawWithContext(renew, null, 0, null, &buf);
-    try std.testing.expectEqual(@as(?u64, 3), state.takeRequestedRotation());
+    try std.testing.expectEqual(@as(?u64, 3), state.default_control.takeRequestedRotation());
 }
 
 test "admin revocations reach the per-request peer check" {
-    defer state.global_revocations = .{};
-    defer state.global_revocation_sync = .{};
+    defer state.default_control.revocations = .{};
+    defer state.default_control.revocation_sync = .{};
     var app = admin_handlers.AppServer{};
     var buf: [512]u8 = undefined;
     const long_serial = [_]u8{ 0x7f, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
@@ -227,24 +227,24 @@ test "admin revocations reach the per-request peer check" {
     @memcpy(long_peer.serial_bytes[0..long_serial.len], &long_serial);
     const synced_peer: tls.PeerCert = .{ .subject_cn = "synced", .san_uri = "", .serial = 701, .issuer_sha256 = @splat(0x22), .sha256 = @splat(0), .not_after_epoch = 0 };
     const valid_peer: tls.PeerCert = .{ .subject_cn = "valid", .san_uri = "", .serial = 702, .issuer_sha256 = @splat(0x22), .sha256 = @splat(0), .not_after_epoch = 0 };
-    try std.testing.expect(!state.isRevokedPeer(&long_peer));
+    try std.testing.expect(!state.default_control.isRevokedPeer(&long_peer));
 
     // Leading zero octets in the admin text match the canonical certificate serial.
     const add = app.dispatchRawWithContext("POST /admin/revocations/add?serial=0x00007f0102030405060708090a0b0c0d0e0f HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
     try std.testing.expectEqual(@as(u16, 200), add.status);
-    try std.testing.expect(state.isRevokedPeer(&long_peer));
-    try std.testing.expect(!state.isRevokedPeer(&synced_peer));
+    try std.testing.expect(state.default_control.isRevokedPeer(&long_peer));
+    try std.testing.expect(!state.default_control.isRevokedPeer(&synced_peer));
 
     const sync = app.dispatchRawWithContext("POST /admin/cluster/revoke-sync/1/701 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
     try std.testing.expectEqual(@as(u16, 200), sync.status);
-    try std.testing.expect(state.isRevokedPeer(&synced_peer));
-    try std.testing.expect(!state.isRevokedPeer(&valid_peer));
-    try std.testing.expectEqual(@as(u32, 2), state.global_revocations.count);
+    try std.testing.expect(state.default_control.isRevokedPeer(&synced_peer));
+    try std.testing.expect(!state.default_control.isRevokedPeer(&valid_peer));
+    try std.testing.expectEqual(@as(u32, 2), state.default_control.revocations.count);
 }
 
 test "revocation sync takes the operator serial forms and refuses invalid serials before any change" {
-    defer state.global_revocations = .{};
-    defer state.global_revocation_sync = .{};
+    defer state.default_control.revocations = .{};
+    defer state.default_control.revocation_sync = .{};
     var app = admin_handlers.AppServer{};
     var buf: [512]u8 = undefined;
     const Case = struct { target: []const u8, status: u16, body: []const u8 };
@@ -270,9 +270,9 @@ test "revocation sync takes the operator serial forms and refuses invalid serial
         try std.testing.expectEqualStrings(case.body, res.body.slice);
     }
     const s20: [tls.serial_bytes_max]u8 = @splat(0x7f);
-    try std.testing.expect(state.global_revocations.isRevokedBytesWildcard(&s20));
-    try std.testing.expect(state.global_revocations.isRevokedWildcard(701));
-    try std.testing.expect(!state.global_revocations.isRevoked(702));
+    try std.testing.expect(state.default_control.revocations.isRevokedBytesWildcard(&s20));
+    try std.testing.expect(state.default_control.revocations.isRevokedWildcard(701));
+    try std.testing.expect(!state.default_control.revocations.isRevoked(702));
 }
 
 test "option values never consume the identity-source option" {
@@ -332,21 +332,21 @@ test "HTTP/3 admission refuses guarded state changes before invoking the handler
     preflight.on_handoff.?(&auth, true);
     const origin = admin_handlers.h3AppDispatch(&auth, request, &status, &body);
     try std.testing.expectEqualStrings("403", status[0..origin.status_len]);
-    const canceled_before = state.global_meters.locals[@backingInt(state.meters.Local.rejected)].canceled;
+    const canceled_before = state.default_traffic.meters.locals[@backingInt(state.meters.Local.rejected)].canceled;
     origin.on_handoff.?(&auth, false);
-    try std.testing.expectEqual(canceled_before + 1, state.global_meters.locals[@backingInt(state.meters.Local.rejected)].canceled);
-    try std.testing.expect(!state.global_draining.load(.acquire));
+    try std.testing.expectEqual(canceled_before + 1, state.default_traffic.meters.locals[@backingInt(state.meters.Local.rejected)].canceled);
+    try std.testing.expect(!state.default_control.draining.load(.acquire));
 
-    state.global_rate_limiter = http_middleware.TokenBucketTable(64).init(1, 1);
-    defer state.global_rate_limiter = null;
+    state.default_control.rate_limiter = http_middleware.TokenBucketTable(64).init(1, 1);
+    defer state.default_control.rate_limiter = null;
     // Exhaust this bucket at a future test timestamp so machine speed cannot refill it.
-    try std.testing.expect(state.global_rate_limiter.?.allow(1, std.math.maxInt(i64)));
+    try std.testing.expect(state.default_control.rate_limiter.?.allow(1, std.math.maxInt(i64)));
     request.origin = "https://ops.example";
     const limited = admin_handlers.h3AppDispatch(&auth, request, &status, &body);
     try std.testing.expectEqualStrings("429", status[0..limited.status_len]);
     try std.testing.expect(limited.retry_after_one_second);
     limited.on_handoff.?(&auth, true);
-    try std.testing.expect(!state.global_draining.load(.acquire));
+    try std.testing.expect(!state.default_control.draining.load(.acquire));
 }
 
 test "startup CORS origin bound admits ordinary and maximal origins only" {
@@ -366,9 +366,9 @@ test "completed HTTP/3 responses reach both the push queue and the pull ring" {
     const exporter = try std.testing.allocator.create(state.SpanExporter);
     defer std.testing.allocator.destroy(exporter);
     try exporter.configure(std.testing.allocator, try telemetry.otlp_export.Endpoint.parse("http://127.0.0.1:9/v1/traces"), .{});
-    state.global_span_exporter = exporter;
-    defer state.global_span_exporter = null;
-    while (state.global_spans.pop()) |_| {}
+    state.default_traffic.span_exporter = exporter;
+    defer state.default_traffic.span_exporter = null;
+    while (state.default_traffic.spans.pop()) |_| {}
 
     var auth: admin_handlers.H3Auth = .{ .io = io, .token = "fixture-token", .require_client_cert = false, .cors_origin = null };
     var placeholder: u8 = 0;
@@ -432,9 +432,9 @@ test "a stalled collector lookup leaves requests, metrics and pulls responsive a
     var worker = try io.concurrent(state.SpanExporter.run, .{ exporter, io });
     var worker_live = true;
     defer if (worker_live) exporter.shutdown(io, &worker);
-    state.global_span_exporter = exporter;
-    defer state.global_span_exporter = null;
-    while (state.global_spans.pop()) |_| {}
+    state.default_traffic.span_exporter = exporter;
+    defer state.default_traffic.span_exporter = null;
+    while (state.default_traffic.spans.pop()) |_| {}
 
     var auth: admin_handlers.H3Auth = .{ .io = io, .token = "fixture-token", .require_client_cert = false, .cors_origin = null };
     var placeholder: u8 = 0;
@@ -614,7 +614,7 @@ test "ACME rejects invalid issuer hosts, wildcard HTTP-01, and renewal without a
     var buf: [512]u8 = undefined;
     const reply = app.dispatchRawWithContext("POST /admin/acme/renew HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
     try std.testing.expectEqual(@as(u16, 501), reply.status);
-    try std.testing.expectEqual(@as(?u64, null), state.takeRequestedRotation());
+    try std.testing.expectEqual(@as(?u64, null), state.default_control.takeRequestedRotation());
 }
 
 test "dispatch /admin/sni live push, SNI selection, unknown-SNI rejection, and delete over loopback TLS" {
@@ -954,20 +954,20 @@ test "live loopback TLS reverse proxy upgrades allow_websocket route and tunnels
     var control = try state.routes.Control.init(t.allocator, io, "test-routes.json", route_json, &diag);
     defer control.deinit();
 
-    const prev_routes = state.managed_routes;
-    const prev_sched = state.queued_origins;
-    state.managed_routes = control;
-    state.installRouteMeters();
+    const prev_routes = state.default_routing.managed_routes;
+    const prev_sched = state.default_routing.queued_origins;
+    state.default_routing.managed_routes = control;
+    state.default_routing.installRouteMeters(&state.default_traffic);
     defer {
-        state.managed_routes = prev_routes;
-        state.installRouteMeters();
-        state.queued_origins = prev_sched;
+        state.default_routing.managed_routes = prev_routes;
+        state.default_routing.installRouteMeters(&state.default_traffic);
+        state.default_routing.queued_origins = prev_sched;
     }
 
     const sched = try t.allocator.create(state.origin_queue.Scheduler);
     defer t.allocator.destroy(sched);
     sched.* = .{};
-    state.queued_origins = sched;
+    state.default_routing.queued_origins = sched;
 
     const pump = try t.allocator.create(state.ServerPump);
     defer t.allocator.destroy(pump);
@@ -1006,7 +1006,7 @@ test "live loopback TLS reverse proxy upgrades allow_websocket route and tunnels
                         else => {},
                     }
                 }
-                const gen: [34]u8 = if (state.managed_routes) |*c| c.tag else @splat(0);
+                const gen: [34]u8 = if (state.default_routing.managed_routes) |*c| c.tag else @splat(0);
                 ctx.sched.tick(now_ns, gen, handoff);
                 _ = ctx.pump.tick(now_ns);
             }

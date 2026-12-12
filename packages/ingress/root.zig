@@ -126,14 +126,45 @@ pub const Config = struct {
     stop_requested: ?*const std.atomic.Value(bool) = null,
 };
 
-var active_run: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+const Lifecycle = struct {
+    const Phase = enum(u8) { idle, running, draining };
+    phase: std.atomic.Value(Phase) = .init(.idle),
+
+    fn enter(self: *Lifecycle) error{AlreadyRunning}!void {
+        if (self.phase.cmpxchgStrong(.idle, .running, .acq_rel, .acquire) != null) return error.AlreadyRunning;
+    }
+
+    fn requestDrain(self: *Lifecycle) void {
+        _ = self.phase.cmpxchgStrong(.running, .draining, .acq_rel, .acquire);
+    }
+
+    fn leave(self: *Lifecycle) void {
+        self.phase.store(.idle, .release);
+    }
+};
+
+var default_lifecycle: Lifecycle = .{};
+var default_pump: state.ServerPump = undefined;
+
+/// Only startup borrows the entire set. Workers and callbacks get the specific
+/// resources they need, and must finish before the lifecycle guard is released.
+const RunStorage = struct {
+    lifecycle: *Lifecycle = &default_lifecycle,
+    pump: *state.ServerPump = &default_pump,
+    control: *state.Control = &state.default_control,
+    traffic: *state.Traffic = &state.default_traffic,
+    routing: *state.Routing = &state.default_routing,
+    responses: *state.Responses = &state.default_responses,
+    admin: ?*admin_listener.Storage = null,
+    companion: ?*http_companion.Storage = null,
+};
 var inherited_listen_fd_consumed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
 /// Signals the running ingress server to stop accepting new connections and
 /// drain in-flight requests. The listening socket remains owned and closed
 /// exclusively by the `run()` loop thread.
 pub fn beginDrain() void {
-    state.global_draining.store(true, .release);
+    default_lifecycle.requestDrain();
 }
 
 fn handleShutdownSignal(_: std.posix.SIG) callconv(.c) void {
@@ -228,16 +259,29 @@ pub const CancelationSignalMask = struct {
 /// shutdown signal arrives (when `install_signal_handlers` is true), or
 /// `max_requests` is reached.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
-    if (active_run.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
-        return error.AlreadyRunning;
-    }
-    defer active_run.store(false, .release);
+    return runOwned(allocator, io, config, .{});
+}
+
+fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: RunStorage) !void {
+    try storage.lifecycle.enter();
+    defer storage.lifecycle.leave();
+
+    const pump = storage.pump;
+    const control = storage.control;
+    const traffic = storage.traffic;
+    const routing = storage.routing;
+    const responses = storage.responses;
+    std.debug.assert(responses.inUse() == 0);
+    defer std.debug.assert(responses.inUse() == 0);
+    defer std.debug.assert(traffic.live_scrapes.load(.acquire) == 0);
 
     // Deferred first so it runs last: after the UDP worker cancel defers below,
     // and before the runtime restores signal dispositions when run returns.
     const cancelation_mask = CancelationSignalMask.unblock();
     defer cancelation_mask.restore();
-    state.initGlobalDefaults();
+    control.reset();
+    routing.* = .{};
+    traffic.reset();
 
     if (config.cors_origin) |origin| try endpoints.checkConfiguredCorsOrigin(origin);
     try state.sni.validateUnknownSniStartup(config.unknown_sni, config.h3_max);
@@ -293,13 +337,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     if (config_path) |cpath| {
         var cfg_buf: [16384]u8 = undefined;
         const raw_cfg = try std.Io.Dir.cwd().readFile(io, cpath, &cfg_buf);
-        state.global_proxy_config = try http_server.proxy.ProxyConfig.parseJson(raw_cfg);
-        if (state.global_proxy_config.listen_port) |p| port = p;
-        if (state.global_proxy_config.workers) |w| workers = std.math.clamp(w, 1, state.workers_max);
-        if (cert_dir == null and state.global_proxy_config.cert_dir.len > 0) cert_dir = state.global_proxy_config.cert_dir.slice();
-        if (static_dir == null and state.global_proxy_config.static_dir.len > 0) static_dir = state.global_proxy_config.static_dir.slice();
-        if (cors_origin == null and state.global_proxy_config.cors_origin.len > 0) {
-            const origin = state.global_proxy_config.cors_origin.slice();
+        routing.proxy_config = try http_server.proxy.ProxyConfig.parseJson(raw_cfg);
+        if (routing.proxy_config.listen_port) |p| port = p;
+        if (routing.proxy_config.workers) |w| workers = std.math.clamp(w, 1, state.workers_max);
+        if (cert_dir == null and routing.proxy_config.cert_dir.len > 0) cert_dir = routing.proxy_config.cert_dir.slice();
+        if (static_dir == null and routing.proxy_config.static_dir.len > 0) static_dir = routing.proxy_config.static_dir.slice();
+        if (cors_origin == null and routing.proxy_config.cors_origin.len > 0) {
+            const origin = routing.proxy_config.cors_origin.slice();
             try endpoints.checkConfiguredCorsOrigin(origin);
             cors_origin = origin;
         }
@@ -315,7 +359,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     } else null;
     if (cli_upstream) |up_spec| {
         const hp = try http_server.proxy.parseHostPort(up_spec);
-        try state.global_proxy_config.addRoute("*", "/", hp.host, hp.port, false);
+        try routing.proxy_config.addRoute("*", "/", hp.host, hp.port, false);
     }
 
     if (config.admin_listen != null and config.admin_unix != null) {
@@ -327,29 +371,29 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     }
 
     if (routes_path) |path| {
-        if (state.global_proxy_config.route_count != 0) return error.CompetingProxyTables;
+        if (routing.proxy_config.route_count != 0) return error.CompetingProxyTables;
         const raw = try state.routes.readDocument(allocator, io, path);
         defer allocator.free(raw);
         var why: ?http_server.route_preview.Diagnostic = null;
-        state.managed_routes = state.routes.Control.initWithOptions(allocator, io, path, raw, &why, .{
+        routing.managed_routes = state.routes.Control.initWithOptions(allocator, io, path, raw, &why, .{
             .allow_static_routes = static_root != null,
         }) catch |err| {
             if (why) |v| std.debug.print("route {d}: {s}\n", .{ v.route_index, v.reason });
             return err;
         };
     }
-    defer if (state.managed_routes) |*control| {
-        control.deinit();
-        state.managed_routes = null;
+    defer if (routing.managed_routes) |*routes_owner| {
+        routes_owner.deinit();
+        routing.managed_routes = null;
     };
-    state.installRouteMeters();
+    routing.installRouteMeters(traffic);
 
     // Declared before the listeners so its shutdown runs after every request path stops.
     var otlp_worker: ?std.Io.Future(void) = null;
     defer if (otlp_worker) |*worker| {
-        const exporter = state.global_span_exporter.?;
+        const exporter = traffic.span_exporter.?;
         exporter.shutdown(io, worker);
-        state.global_span_exporter = null;
+        traffic.span_exporter = null;
         allocator.destroy(exporter);
     };
     if (otlp_endpoint) |text| {
@@ -363,30 +407,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             .resolver_environ = config.resolver_environ,
         });
         otlp_worker = try io.concurrent(state.SpanExporter.run, .{ exporter, io });
-        state.global_span_exporter = exporter;
+        traffic.span_exporter = exporter;
         std.debug.print("sluice-server exporting spans to {s} (OTLP/HTTP JSON)\n", .{text});
     }
 
-    const handoff = proxy_relay.QueuedProxyHandoff{ .io = io, .pump = &state.global_pump };
-    if (!disable_origin_queue and (origin_queue_prototype or state.managed_routes != null or state.global_proxy_config.route_count > 0)) {
-        const scheduler = try allocator.create(state.origin_queue.Scheduler);
-        scheduler.* = .{
-            .timeout_ns = @as(i64, io_timeout_ms) * std.time.ns_per_ms,
-            .connect_timeout_ns = @as(i64, @min(io_timeout_ms, proxy_relay.default_connect_timeout_ms)) * std.time.ns_per_ms,
-        };
-        state.queued_origins = scheduler;
-    }
-    defer if (state.queued_origins) |scheduler| {
-        scheduler.deinit(handoff);
-        allocator.destroy(scheduler);
-        state.queued_origins = null;
-    };
-
-    state.global_webrtc_session.local_port = stun_port;
-    state.global_workers_configured = @intCast(workers);
+    control.webrtc_session.local_port = stun_port;
+    control.workers_configured = @intCast(workers);
 
     if (rate_limit_burst > 0) {
-        state.global_rate_limiter = http_middleware.TokenBucketTable(64).init(rate_limit_burst, 1);
+        control.rate_limiter = http_middleware.TokenBucketTable(64).init(rate_limit_burst, 1);
     }
 
     var ca_path_buf: [512]u8 = undefined;
@@ -455,7 +484,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         if (max_body_bytes == 0) 12_288 else max_body_bytes,
         @as(u32, @intCast(http_server.stream_pump.req_buf_bytes)),
     );
-    const pump = &state.global_pump;
     try pump.initInPlace(io, .{
         .cacert_pem_path = cacert_pem_path,
         .cert_pem_path = cert_pem_path,
@@ -466,12 +494,28 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         .unknown_sni = unknown_sni,
     });
     defer pump.deinit();
+
+    const handoff = proxy_relay.QueuedProxyHandoff{ .io = io, .pump = pump, .traffic = traffic };
+    if (!disable_origin_queue and (origin_queue_prototype or routing.managed_routes != null or routing.proxy_config.route_count > 0)) {
+        const scheduler = try allocator.create(state.origin_queue.Scheduler);
+        scheduler.* = .{
+            .timeout_ns = @as(i64, io_timeout_ms) * std.time.ns_per_ms,
+            .connect_timeout_ns = @as(i64, @min(io_timeout_ms, proxy_relay.default_connect_timeout_ms)) * std.time.ns_per_ms,
+        };
+        routing.queued_origins = scheduler;
+    }
+    defer if (routing.queued_origins) |scheduler| {
+        scheduler.deinit(handoff);
+        allocator.destroy(scheduler);
+        routing.queued_origins = null;
+    };
+
     if (provisioned_identity) |*identity| {
         defer {
             identity.deinit();
             provisioned_identity = null;
         }
-        state.global_provisioned = .{
+        control.provisioned = .{
             .generation = try pump.filter_ctx.reloadServerCredentials(identity.ctx),
             .leaf_sha256 = identity.leaf_sha256,
             .client_ca_sha256 = identity.client_ca_sha256,
@@ -483,25 +527,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             owner.deinit(io);
             allocator.destroy(owner);
         }
-        state.global_issuance = .{};
+        control.issuance = .{};
     }
-    if (mtls_provisioned_dir == null) try issuance.recordInstalled(pump, pump.filter_ctx.cert_generation);
+    if (mtls_provisioned_dir == null) try issuance.recordInstalled(control, pump, pump.filter_ctx.cert_generation);
     if (issuer_endpoint) |endpoint| {
         const owner = try allocator.create(issuance.Issuer);
         errdefer allocator.destroy(owner);
         owner.* = .{
+            .control = control,
             .endpoint = endpoint,
             .dir = try acme_tls.openSecureKeyDir(io, cert_dir.?),
             .ca_file = config.acme_ca_file,
         };
         issuer = owner;
-        state.global_issuance.domain = endpoint.domain;
-        state.global_issuance.responder = config.http01_responder orelse &owner.responder;
+        control.issuance.domain = endpoint.domain;
+        control.issuance.responder = config.http01_responder orelse &owner.responder;
         owner.restoreSchedule(io);
     }
     const require_client_cert = cacert_pem_path != null or mtls_provisioned_dir != null;
-    pump.setStreamRequestBodies(state.queued_origins != null);
-    if (state.queued_origins != null) pump.stream_h2_at_headers = dispatch.streamH2AtHeaders;
+    const body_policy = state.ServerPump.H2BodyPolicy.bind(state.Routing, routing, dispatch.streamH2AtHeaders);
+    pump.setStreamRequestBodies(routing.queued_origins != null);
+    if (routing.queued_origins != null) pump.stream_h2_at_headers = &body_policy;
     if (proxy_v2) {
         pump.setProxyV2Mode(.required);
         // Trust loopback proxy peers (127.0.0.0/8) on the local listener by default.
@@ -547,19 +593,33 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         null;
     if (inherited_admin_fd) |fd| {
         adopted_any_fd = true;
-        isolated_admin = admin_listener.AdminListener.adoptInheritedFd(fd, admin_token != null) catch |err| {
+        isolated_admin = (if (storage.admin) |slots|
+            admin_listener.AdminListener.adoptInheritedFdWithStorage(fd, admin_token != null, slots)
+        else
+            admin_listener.AdminListener.adoptInheritedFd(fd, admin_token != null)) catch |err| {
             core_io.poller.closeSocket(@intCast(fd));
             return err;
         };
-        state.global_admin_isolated.store(true, .release);
+        control.admin_isolated.store(true, .release);
     } else if (config.admin_listen) |spec| {
-        isolated_admin = try admin_listener.AdminListener.bindLoopback(io, spec);
-        state.global_admin_isolated.store(true, .release);
+        isolated_admin = try (if (storage.admin) |slots|
+            admin_listener.AdminListener.bindLoopbackWithStorage(io, spec, slots)
+        else
+            admin_listener.AdminListener.bindLoopback(io, spec));
+        control.admin_isolated.store(true, .release);
     } else if (config.admin_unix) |upath| {
-        isolated_admin = try admin_listener.AdminListener.bindUnix(io, upath);
-        state.global_admin_isolated.store(true, .release);
+        isolated_admin = try (if (storage.admin) |slots|
+            admin_listener.AdminListener.bindUnixWithStorage(io, upath, slots)
+        else
+            admin_listener.AdminListener.bindUnix(io, upath));
+        control.admin_isolated.store(true, .release);
     }
     defer if (isolated_admin) |*al| al.deinit(io);
+    if (isolated_admin) |*al| {
+        al.control = control;
+        al.traffic = traffic;
+        al.table = routing;
+    }
 
     if (routes_path != null and (admin_token == null or admin_token.?.len == 0)) {
         const unix_admin_active = if (isolated_admin) |al| al.mode == .unix else false;
@@ -574,15 +634,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     if (inherited_http_fd) |fd| {
         adopted_any_fd = true;
         const redirect_port = config.http_redirect_port orelse listener.bound_addr.port;
-        companion_http = http_companion.HttpCompanionListener.adoptInheritedFd(fd, 80, redirect_port) catch |err| {
+        companion_http = (if (storage.companion) |slots|
+            http_companion.HttpCompanionListener.adoptInheritedFdWithStorage(fd, 80, redirect_port, slots)
+        else
+            http_companion.HttpCompanionListener.adoptInheritedFd(fd, 80, redirect_port)) catch |err| {
             core_io.poller.closeSocket(@intCast(fd));
             return err;
         };
     } else if (config.http_listen) |hspec| {
         const redirect_port = config.http_redirect_port orelse listener.bound_addr.port;
-        companion_http = try http_companion.HttpCompanionListener.bind(io, hspec, redirect_port);
+        companion_http = try (if (storage.companion) |slots|
+            http_companion.HttpCompanionListener.bindWithStorage(io, hspec, redirect_port, slots)
+        else
+            http_companion.HttpCompanionListener.bind(io, hspec, redirect_port));
     }
     defer if (companion_http) |*ch| ch.deinit(io);
+    if (companion_http) |*ch| ch.requests_total = &traffic.requests_total;
 
     if (h3_max > 0 and !build_options.enable_quic) return error.CryptoDisabled;
 
@@ -626,8 +693,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     defer if (stun_task) |*task| task.cancel(io);
     if (stun_max > 0) {
         stun_udp = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = stun_port });
-        state.global_webrtc_session.local_port = stun_udp.?.bound_addr.port;
+        control.webrtc_session.local_port = stun_udp.?.bound_addr.port;
         stun_task = try io.concurrent(acme_tls.stunWorkerMain, .{acme_tls.StunJob{
+            .control = control,
             .io = io,
             .sock = &stun_udp.?,
             .stun_max = stun_max,
@@ -646,7 +714,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             .io = io,
             .sock = udp,
             .tls_slot = &h3_slot.?,
-            .auth = .{ .io = io, .token = admin_token, .require_client_cert = require_client_cert, .cors_origin = cors_origin },
+            .auth = .{ .control = control, .traffic = traffic, .io = io, .token = admin_token, .require_client_cert = require_client_cert, .cors_origin = cors_origin },
             .h3_max = h3_max,
             .draining = &h3_draining,
             .active_peers = &h3_active_peers,
@@ -678,11 +746,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     var drain_deadline_ns: ?i96 = null;
     var listener_invalid_draining = false;
     while (true) {
+        if (storage.lifecycle.phase.load(.acquire) == .draining) control.draining.store(true, .release);
         if (config.stop_requested) |stop| {
-            if (stop.load(.acquire)) state.global_draining.store(true, .release);
+            if (stop.load(.acquire)) control.draining.store(true, .release);
         }
-        const is_draining = state.global_draining.load(.acquire);
-        const hit_max = (max_requests > 0 and state.global_requests_total.load(.acquire) >= max_requests);
+        const is_draining = control.draining.load(.acquire);
+        const hit_max = (max_requests > 0 and traffic.requests_total.load(.acquire) >= max_requests);
         if (is_draining) app.beginDrain();
 
         if (is_draining or hit_max or listener_invalid_draining) {
@@ -707,7 +776,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             }
             const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (drain_deadline_ns == null) {
-                const admitted = if (state.queued_origins) |scheduler| scheduler.latestDeadline(now_ns) else now_ns;
+                const admitted = if (routing.queued_origins) |scheduler| scheduler.latestDeadline(now_ns) else now_ns;
                 drain_deadline_ns = admitted + 500 * std.time.ns_per_ms;
             }
             const admin_idle = isolated_admin == null or !isolated_admin.?.hasActivePeers();
@@ -722,20 +791,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             owner.tick(io, pump, h3_reload);
         }
 
-        if (state.takeRequestedRotation()) |requested| {
+        if (control.takeRequestedRotation()) |requested| {
             if (mtls_provisioned_dir) |pdir| {
                 // Each rotation reads a fresh checked snapshot; a refused one keeps the
                 // current certificate. Requests that arrive during the reload queue another.
                 const installed = acme_tls.rotateProvisionedIdentity(io, pump, h3_reload, pdir);
-                state.lockState();
-                const prov = &state.global_provisioned.?;
+                control.lockState();
+                const prov = &control.provisioned.?;
                 if (installed) |next| {
                     prov.generation = next.generation;
                     prov.leaf_sha256 = next.leaf_sha256;
                     prov.client_ca_sha256 = next.client_ca_sha256;
                 } else |_| {}
                 prov.rotations_completed = requested;
-                state.unlockState();
+                control.unlockState();
             } else if (mtls_dir == null and cert_dir != null) {
                 const cdir = cert_dir.?;
                 if (acme_tls.openSecureKeyDir(io, cdir)) |opened| {
@@ -745,17 +814,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
                         cert_pem_path = paths.cert_path;
                         key_pem_path = paths.key_path;
                         if (acme_tls.reloadListenerTls(io, pump, h3_reload, cacert_pem_path, paths.cert_path, paths.key_path, rotate_serial)) |gen| {
-                            try issuance.recordInstalled(pump, gen);
+                            try issuance.recordInstalled(control, pump, gen);
                         } else |_| {}
                     } else |_| {}
                 } else |_| {}
             } else if (cert_pem_path != null and key_pem_path != null) {
                 if (acme_tls.reloadListenerTls(io, pump, h3_reload, cacert_pem_path, cert_pem_path, key_pem_path, rotate_serial)) |gen| {
-                    try issuance.recordInstalled(pump, gen);
+                    try issuance.recordInstalled(control, pump, gen);
                 } else |_| {}
             } else if (acme_tls.reloadListenerTls(io, pump, h3_reload, null, null, null, rotate_serial)) |gen| {
                 rotate_serial += 1;
-                try issuance.recordInstalled(pump, gen);
+                try issuance.recordInstalled(control, pump, gen);
             } else |_| {}
         }
 
@@ -763,20 +832,24 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             al.tick(io, pump, &app, admin_token);
         }
         if (companion_http) |*ch| {
-            ch.tick(io, config.http01_responder orelse state.global_issuance.responder);
+            ch.tick(io, config.http01_responder orelse control.issuance.responder);
         }
 
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-        const poll_ms: i32 = if ((state.queued_origins != null and state.queued_origins.?.busy()) or (isolated_admin != null and isolated_admin.?.hasActivePeers()) or (companion_http != null and companion_http.?.hasActivePeers())) 2 else 20;
+        const poll_ms: i32 = if ((routing.queued_origins != null and routing.queued_origins.?.busy()) or (isolated_admin != null and isolated_admin.?.hasActivePeers()) or (companion_http != null and companion_http.?.hasActivePeers())) 2 else 20;
         pump.stepPoll(io, &listener, poll_ms, now_ns);
-        state.global_inflight_conns.store(pump.activeCount(), .release);
+        traffic.inflight_conns.store(pump.activeCount(), .release);
 
         while (pump.pollEvent()) |ev| {
             switch (ev) {
                 .http_request => |req_ev| {
-                    const draining_now = state.global_draining.load(.acquire) or listener_invalid_draining;
-                    if (!draining_now and (max_requests == 0 or state.global_requests_total.load(.acquire) < max_requests)) {
+                    const draining_now = control.draining.load(.acquire) or listener_invalid_draining;
+                    if (!draining_now and (max_requests == 0 or traffic.requests_total.load(.acquire) < max_requests)) {
                         dispatch.dispatchPumpRequestWithOptions(io, pump, &app, req_ev, .{
+                            .control = control,
+                            .traffic = traffic,
+                            .table = routing,
+                            .responses = responses,
                             .static_dir = static_dir,
                             .static_root = static_root,
                             .cors_origin = cors_origin,
@@ -785,7 +858,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
                             .io_timeout_ms = io_timeout_ms,
                         });
                     } else {
-                        var observation = state.Observation.begin(io);
+                        var observation = state.Observation.start(io, traffic, control);
                         if (req_ev.stream_id > 0) {
                             const busy = http_server.Response{ .status = 503, .body = .{ .slice = "draining" } };
                             observation.respond(pump, req_ev, &busy) catch {};
@@ -798,23 +871,23 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
                 .ws_frame => |ws_ev| {
                     pump.sendWsFrame(ws_ev.conn_id, ws_ev.opcode, ws_ev.slice()) catch {};
                 },
-                .closed => |closed| if (state.queued_origins) |scheduler| scheduler.cancel(closed.conn_id, handoff),
+                .closed => |closed| if (routing.queued_origins) |scheduler| scheduler.cancel(closed.conn_id, handoff),
                 else => {},
             }
         }
-        if (state.queued_origins) |scheduler| {
-            const gen_tag: [34]u8 = if (state.managed_routes) |*ctrl| ctrl.tag else @splat(0);
+        if (routing.queued_origins) |scheduler| {
+            const gen_tag: [34]u8 = if (routing.managed_routes) |*ctrl| ctrl.tag else @splat(0);
             scheduler.tick(@intCast(std.Io.Clock.awake.now(io).nanoseconds), gen_tag, handoff);
         }
         _ = pump.tick(now_ns);
-        const now_draining = state.global_draining.load(.acquire);
-        const now_hit_max = (max_requests > 0 and state.global_requests_total.load(.acquire) >= max_requests);
+        const now_draining = control.draining.load(.acquire);
+        const now_hit_max = (max_requests > 0 and traffic.requests_total.load(.acquire) >= max_requests);
         if (!now_draining and !now_hit_max and !listener_invalid_draining and pump.isListenerInvalid()) {
             listener_invalid_draining = true;
             pump.stopAccepting();
             const fail_now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (drain_deadline_ns == null) {
-                const admitted = if (state.queued_origins) |scheduler| scheduler.latestDeadline(fail_now_ns) else fail_now_ns;
+                const admitted = if (routing.queued_origins) |scheduler| scheduler.latestDeadline(fail_now_ns) else fail_now_ns;
                 drain_deadline_ns = admitted + 500 * std.time.ns_per_ms;
             }
         }
@@ -913,12 +986,12 @@ test "embeddable ingress.run binds ephemeral port, rejects overlap, and restarts
         beginDrain();
     }
 
-    state.global_hist.record(42);
-    state.global_meters.finish(.{ .local = .health }, 42, false);
-    state.global_spans.dropped = 3;
-    _ = state.global_spans.push(.{ .trace_id = @splat(1), .span_id = @splat(2), .start_ns = 0, .duration_ns = 42, .status_code = 200 });
-    state.global_proxy_forwarded.store(7, .release);
-    state.global_whip_sessions = 2;
+    state.default_traffic.hist.record(42);
+    state.default_traffic.meters.finish(.{ .local = .health }, 42, false);
+    state.default_traffic.spans.dropped = 3;
+    _ = state.default_traffic.spans.push(.{ .trace_id = @splat(1), .span_id = @splat(2), .start_ns = 0, .duration_ns = 42, .status_code = 200 });
+    state.default_traffic.proxy_forwarded.store(7, .release);
+    state.default_control.whip_sessions = 2;
     bound_port.store(0, .release);
     stop.store(false, .release);
     {
@@ -942,12 +1015,12 @@ test "embeddable ingress.run binds ephemeral port, rejects overlap, and restarts
         try std.testing.expect(bound_port.load(.acquire) != 0);
         beginDrain();
     }
-    try std.testing.expectEqual(0, state.global_hist.total_count);
-    try std.testing.expectEqual(0, state.global_meters.locals[@backingInt(state.meters.Local.health)].hist.total_count);
-    try std.testing.expectEqual(0, state.global_spans.dropped);
-    try std.testing.expectEqual(0, state.global_spans.len());
-    try std.testing.expectEqual(0, state.global_proxy_forwarded.load(.acquire));
-    try std.testing.expectEqual(0, state.global_whip_sessions);
+    try std.testing.expectEqual(0, state.default_traffic.hist.total_count);
+    try std.testing.expectEqual(0, state.default_traffic.meters.locals[@backingInt(state.meters.Local.health)].hist.total_count);
+    try std.testing.expectEqual(0, state.default_traffic.spans.dropped);
+    try std.testing.expectEqual(0, state.default_traffic.spans.len());
+    try std.testing.expectEqual(0, state.default_traffic.proxy_forwarded.load(.acquire));
+    try std.testing.expectEqual(0, state.default_control.whip_sessions);
 }
 
 test "embeddable ingress.run isolates admin listener and drains via POST /admin/drain" {
@@ -1002,7 +1075,7 @@ test "embeddable ingress.run isolates admin listener and drains via POST /admin/
     try std.testing.expect(!err_seen.load(.acquire));
     try std.testing.expect(bound_port.load(.acquire) != 0);
     try std.testing.expect(admin_port.load(.acquire) != 0);
-    try std.testing.expect(state.global_admin_isolated.load(.acquire));
+    try std.testing.expect(state.default_control.admin_isolated.load(.acquire));
 
     // Query GET /admin/health on the isolated admin listener with valid bearer token.
     const admin_addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = admin_port.load(.acquire) } };

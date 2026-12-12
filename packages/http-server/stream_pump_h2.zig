@@ -737,10 +737,10 @@ pub fn Ops(comptime Self: type) type {
                                 (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0)
                             {
                                 if (st_hdr.expect_continue) st_hdr.body_streaming = true;
-                                if (self.stream_h2_at_headers) |shouldStream| {
+                                if (self.stream_h2_at_headers) |policy| {
                                     const host = if (st_hdr.authority_len > 0) st_hdr.authority[0..st_hdr.authority_len] else "localhost";
                                     const path = if (st_hdr.path_len > 0) st_hdr.path[0..st_hdr.path_len] else "/";
-                                    if (shouldStream(host, path)) st_hdr.body_streaming = true;
+                                    if (policy.select(policy.ctx, host, path)) st_hdr.body_streaming = true;
                                 }
                             }
                             if (st_hdr.body_streaming and (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0 and !st_hdr.request_ready and !st_hdr.request_dispatched) {

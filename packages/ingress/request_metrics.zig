@@ -81,17 +81,17 @@ pub const Key = struct {
 pub const Scrape = struct {
     bytes: std.Io.Writer.Allocating,
     off: usize = 0,
-    var live: std.atomic.Value(u32) = .init(0);
+    live: *std.atomic.Value(u32),
     const allocator = std.heap.page_allocator;
 
-    pub fn create() !*Scrape {
+    pub fn create(live: *std.atomic.Value(u32)) !*Scrape {
         if (live.fetchAdd(1, .acq_rel) >= 2) {
             _ = live.fetchSub(1, .acq_rel);
             return error.ScrapesBusy;
         }
         errdefer _ = live.fetchSub(1, .acq_rel);
         const ptr = try allocator.create(Scrape);
-        ptr.* = .{ .bytes = .init(allocator) };
+        ptr.* = .{ .bytes = .init(allocator), .live = live };
         return ptr;
     }
 
@@ -107,6 +107,7 @@ pub const Scrape = struct {
 
     pub fn release(ctx: *anyopaque) void {
         const self: *Scrape = @ptrCast(@alignCast(ctx));
+        const live = self.live;
         self.bytes.deinit();
         allocator.destroy(self);
         _ = live.fetchSub(1, .acq_rel);

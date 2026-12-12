@@ -142,15 +142,25 @@ pub fn handleWhipEndpoint(
     etag_buf: *[32]u8,
     sdp_buf: *[512]u8,
 ) http_server.Response {
+    return handleWhipFor(&state.default_control, req_slice, loc_buf, etag_buf, sdp_buf);
+}
+
+pub fn handleWhipFor(
+    control: *state.Control,
+    req_slice: []const u8,
+    loc_buf: *[64]u8,
+    etag_buf: *[32]u8,
+    sdp_buf: *[512]u8,
+) http_server.Response {
     const ct = findHeaderValue(req_slice, "Content-Type");
     if (!realtime.isSdpContentType(ct)) {
         return .{ .status = 415, .content_type = "text/plain", .body = .{ .slice = "expected sdp offer\n" } };
     }
-    state.lockState();
-    state.global_whip_sessions += 1;
-    const sess_id = state.global_whip_sessions;
-    const media_port = state.global_webrtc_session.local_port;
-    state.unlockState();
+    control.lockState();
+    control.whip_sessions += 1;
+    const sess_id = control.whip_sessions;
+    const media_port = control.webrtc_session.local_port;
+    control.unlockState();
 
     const loc = std.fmt.bufPrint(loc_buf, "/whip/session-{d}", .{sess_id}) catch "/whip/session-1";
     const etag = std.fmt.bufPrint(etag_buf, "\"whip-{d}\"", .{sess_id}) catch "\"whip-1\"";

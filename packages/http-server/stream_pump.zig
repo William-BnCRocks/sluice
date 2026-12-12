@@ -267,7 +267,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         accept_enabled: bool = true,
         draining: bool = false,
         stream_request_bodies: bool = false,
-        stream_h2_at_headers: ?*const fn (host: []const u8, path: []const u8) bool = null,
+        stream_h2_at_headers: ?*const H2BodyPolicy = null,
         next_conn_id: ConnId = 1,
         rr_cursor: u32 = 0,
         in_flush: bool = false,
@@ -281,6 +281,21 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         last_accept_error: ?core_io.poller.AcceptError = null,
         invalid_listener_fd: core_io.poller.SocketHandle = core_io.poller.invalid_socket,
         invalid_listener_generation: u64 = 0,
+
+        /// Borrowed for the pump lifetime. Bind the route owner and selector
+        /// together so a callback cannot accidentally use a different table.
+        pub const H2BodyPolicy = struct {
+            ctx: *const anyopaque,
+            select: *const fn (*const anyopaque, []const u8, []const u8) bool,
+
+            pub fn bind(comptime T: type, owner: *const T, comptime decide: fn (*const T, []const u8, []const u8) bool) H2BodyPolicy {
+                return .{ .ctx = owner, .select = struct {
+                    fn call(ctx: *const anyopaque, host: []const u8, path: []const u8) bool {
+                        return decide(@ptrCast(@alignCast(ctx)), host, path);
+                    }
+                }.call };
+            }
+        };
 
         pub const accept_resource_backoff_ns: i64 = 10 * std.time.ns_per_ms;
 

@@ -15,6 +15,8 @@ pub const Traffic = struct {
     requests_total: std.atomic.Value(u32) = .init(0),
     inflight_conns: std.atomic.Value(u32) = .init(0),
     proxy_forwarded: std.atomic.Value(u64) = .init(0),
+    // A retained scrape releases its own server's reservation, even across a counter reset.
+    live_scrapes: std.atomic.Value(u32) = .init(0),
     state_lock: std.atomic.Value(u32) = .init(0),
 
     pub fn lock(self: *Traffic) void {
@@ -50,7 +52,7 @@ pub const Traffic = struct {
     }
 
     pub fn buildMetricsScrape(self: *Traffic) !*meters.Scrape {
-        const result = try meters.Scrape.create();
+        const result = try meters.Scrape.create(&self.live_scrapes);
         errdefer meters.Scrape.release(result);
         const snapshot = try std.heap.page_allocator.create(meters.Registry);
         defer std.heap.page_allocator.destroy(snapshot);

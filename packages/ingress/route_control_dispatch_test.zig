@@ -55,20 +55,20 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
     const routes_path = routes_path_buf[0..routes_path_len];
 
     var why: ?http_server.route_preview.Diagnostic = null;
-    const prev_managed = state.managed_routes;
-    const prev_isolated = state.global_admin_isolated.swap(false, .acq_rel);
-    state.managed_routes = try state.routes.Control.init(t.allocator, io, routes_path, initial, &why);
-    state.installRouteMeters();
+    const prev_managed = state.default_routing.managed_routes;
+    const prev_isolated = state.default_control.admin_isolated.swap(false, .acq_rel);
+    state.default_routing.managed_routes = try state.routes.Control.init(t.allocator, io, routes_path, initial, &why);
+    state.default_routing.installRouteMeters(&state.default_traffic);
     defer {
-        if (state.managed_routes) |*ctrl| ctrl.deinit();
-        state.managed_routes = prev_managed;
-        state.global_admin_isolated.store(prev_isolated, .release);
-        state.installRouteMeters();
+        if (state.default_routing.managed_routes) |*ctrl| ctrl.deinit();
+        state.default_routing.managed_routes = prev_managed;
+        state.default_control.admin_isolated.store(prev_isolated, .release);
+        state.default_routing.installRouteMeters(&state.default_traffic);
     }
 
     var release_slot_req = std.atomic.Value(bool).init(false);
     var release_slot_ack = std.atomic.Value(bool).init(false);
-    var held_slots: [state.global_static_buf_pool.len]?*state.StaticBufSlot = @splat(null);
+    var held_slots: [state.default_responses.slots.len]?*state.StaticBufSlot = @splat(null);
     defer for (&held_slots, 0..) |*slot_opt, idx| {
         if (idx == 0 and release_slot_ack.load(.acquire)) {
             slot_opt.* = null;
@@ -80,9 +80,9 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
         }
     };
     for (&held_slots) |*slot_opt| {
-        slot_opt.* = state.acquireStaticBufSlot() orelse return error.ExpectedSlot;
+        slot_opt.* = state.default_responses.acquire() orelse return error.ExpectedSlot;
     }
-    try t.expect(state.acquireStaticBufSlot() == null);
+    try t.expect(state.default_responses.acquire() == null);
 
     const pump = try t.allocator.create(state.ServerPump);
     defer t.allocator.destroy(pump);
@@ -328,7 +328,7 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
 
     // 4. Reservation-before-publication invariant: when inline_limit < diagnostic.len and pool is full,
     //    POST /admin/routes/apply returns 503 without mutating control.tag.
-    const tag_before_busy = state.managed_routes.?.tag;
+    const tag_before_busy = state.default_routing.managed_routes.?.tag;
     var synthetic_origin: [11200]u8 = @splat('a');
     use_oversized_origin.store(true, .release);
     const apply_blocked_req = try std.fmt.bufPrint(
@@ -339,7 +339,7 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
     const blocked_raw = try H1Helper.exchange(io, addr, apply_blocked_req, &resp_buf);
     use_oversized_origin.store(false, .release);
     try t.expect(std.mem.startsWith(u8, blocked_raw, "HTTP/1.1 503 "));
-    try t.expectEqualSlices(u8, &tag_before_busy, &state.managed_routes.?.tag);
+    try t.expectEqualSlices(u8, &tag_before_busy, &state.default_routing.managed_routes.?.tag);
 
     // 5. Release one slot on the pump thread: large GET /admin/routes now succeeds with the full large table.
     release_slot_req.store(true, .release);
@@ -398,20 +398,20 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
         const routes_path = routes_path_buf[0..routes_path_len];
 
         var why: ?http_server.route_preview.Diagnostic = null;
-        const prev_managed = state.managed_routes;
-        const prev_isolated = state.global_admin_isolated.swap(false, .acq_rel);
-        state.managed_routes = try state.routes.Control.init(t.allocator, io, routes_path, initial, &why);
-        state.installRouteMeters();
+        const prev_managed = state.default_routing.managed_routes;
+        const prev_isolated = state.default_control.admin_isolated.swap(false, .acq_rel);
+        state.default_routing.managed_routes = try state.routes.Control.init(t.allocator, io, routes_path, initial, &why);
+        state.default_routing.installRouteMeters(&state.default_traffic);
         defer {
-            if (state.managed_routes) |*ctrl| ctrl.deinit();
-            state.managed_routes = prev_managed;
-            state.global_admin_isolated.store(prev_isolated, .release);
-            state.installRouteMeters();
+            if (state.default_routing.managed_routes) |*ctrl| ctrl.deinit();
+            state.default_routing.managed_routes = prev_managed;
+            state.default_control.admin_isolated.store(prev_isolated, .release);
+            state.default_routing.installRouteMeters(&state.default_traffic);
         }
 
         var release_slot_req = std.atomic.Value(bool).init(false);
         var release_slot_ack = std.atomic.Value(bool).init(false);
-        var held_slots: [state.global_static_buf_pool.len]?*state.StaticBufSlot = @splat(null);
+        var held_slots: [state.default_responses.slots.len]?*state.StaticBufSlot = @splat(null);
         defer for (&held_slots, 0..) |*slot_opt, idx| {
             if (idx == 0 and release_slot_ack.load(.acquire)) {
                 slot_opt.* = null;
@@ -423,7 +423,7 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
             }
         };
         for (&held_slots) |*slot_opt| {
-            slot_opt.* = state.acquireStaticBufSlot() orelse return error.ExpectedSlot;
+            slot_opt.* = state.default_responses.acquire() orelse return error.ExpectedSlot;
         }
 
         const pump = try t.allocator.create(state.ServerPump);

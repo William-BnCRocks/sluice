@@ -182,6 +182,7 @@ pub const HttpCompanionListener = struct {
     bound_port: u16 = 0,
     https_port: u16 = 443,
     storage: *Storage = &default_storage,
+    requests_total: *std.atomic.Value(u32) = &state.default_traffic.requests_total,
     owns_default_storage: bool = false,
 
     /// Binds a companion plain-HTTP listener backed by the process-wide static
@@ -392,7 +393,7 @@ pub const HttpCompanionListener = struct {
         http01_responder: ?*acme.rfc8555.Http01Responder,
         now_ns: i96,
     ) void {
-        _ = state.global_requests_total.fetchAdd(1, .acq_rel);
+        _ = self.requests_total.fetchAdd(1, .acq_rel);
 
         const parsed = http_wire.parseHttp1Head(head_bytes) catch {
             queueSimpleResponse(slot, 400, "Bad Request", "text/plain", "bad request", &.{}, false);

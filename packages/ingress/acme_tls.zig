@@ -105,6 +105,7 @@ pub fn h3WorkerMain(job: H3Job) void {
 }
 
 pub const StunJob = struct {
+    control: *state.Control = &state.default_control,
     io: std.Io,
     sock: *const core_io.os_driver.UdpSocket,
     stun_max: u32,
@@ -118,9 +119,9 @@ pub fn stunWorkerMain(job: StunJob) void {
         // Per-datagram receive errors are skipped inside and do not spend the budget;
         // cancelation and descriptor or resource errors end the worker.
         const pkt = job.sock.receiveListener(job.io, &rx_buf, .none) catch break;
-        state.lockState();
-        const maybe_resp = state.global_webrtc_session.onDatagram(pkt.peer, rx_buf[0..pkt.len], &tx_buf);
-        state.unlockState();
+        job.control.lockState();
+        const maybe_resp = job.control.webrtc_session.onDatagram(pkt.peer, rx_buf[0..pkt.len], &tx_buf);
+        job.control.unlockState();
         if (maybe_resp) |resp| {
             const dgram = core_io.Datagram{ .peer = pkt.peer, .data = resp };
             _ = job.sock.sendBatch(job.io, &.{dgram}) catch |err| switch (err) {
@@ -166,9 +167,7 @@ pub const ScriptedStun = struct {
     }
 
     pub fn run(self: *ScriptedStun, stun_max: u32) void {
-        const saved_session = state.global_webrtc_session;
-        defer state.global_webrtc_session = saved_session;
-        state.global_webrtc_session = webrtc.WebRtcSession.init(0);
+        var control = state.Control{};
 
         var vtable = std.Io.failing.vtable.*;
         vtable.operate = operate;
@@ -177,7 +176,7 @@ pub const ScriptedStun = struct {
             .socket = .{ .handle = undefined, .address = .{ .ip4 = .loopback(3478) } },
             .bound_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 3478 },
         };
-        stunWorkerMain(.{ .io = scripted_io, .sock = &sock, .stun_max = stun_max });
+        stunWorkerMain(.{ .control = &control, .io = scripted_io, .sock = &sock, .stun_max = stun_max });
     }
 };
 

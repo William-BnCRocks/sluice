@@ -56,7 +56,7 @@ const Candidate = struct {
         return cert;
     }
 
-    fn install(self: *const Candidate, io: std.Io, dir: std.Io.Dir, domain: []const u8, pump: *state.ServerPump, slot: ?*h3.H3ContextSlot) !void {
+    fn install(self: *const Candidate, control: *state.Control, io: std.Io, dir: std.Io.Dir, domain: []const u8, pump: *state.ServerPump, slot: ?*h3.H3ContextSlot) !void {
         const now = std.Io.Clock.real.now(io).toSeconds();
         const chain = self.chain[0..self.chain_len];
         const key = self.key[0..self.key_len];
@@ -77,15 +77,16 @@ const Candidate = struct {
             std.debug.print("ACME generation published but directory sync failed: {t}\n", .{err});
         const generation = tcp.install(&pump.filter_ctx);
         if (quic) |ctx| slot.?.replace(io, ctx);
-        state.lockState();
-        defer state.unlockState();
-        state.global_issuance.generation = generation;
-        state.global_issuance.leaf_sha256 = valid.leaf_sha256;
-        state.global_issuance.schedule(valid, now, .installed);
+        control.lockState();
+        defer control.unlockState();
+        control.issuance.generation = generation;
+        control.issuance.leaf_sha256 = valid.leaf_sha256;
+        control.issuance.schedule(valid, now, .installed);
     }
 };
 
 pub const Issuer = struct {
+    control: *state.Control,
     endpoint: Endpoint,
     dir: std.Io.Dir,
     ca_file: ?[]const u8,
@@ -98,7 +99,7 @@ pub const Issuer = struct {
     /// Called before listeners start. The pointer can change between loading
     /// the listener and reading the pair, so compare the installed leaf too.
     pub fn restoreSchedule(self: *Issuer, io: std.Io) void {
-        const status = &state.global_issuance;
+        const status = &self.control.issuance;
         status.phase = .queued;
         const candidate = &self.candidate;
         defer candidate.wipe();
@@ -122,24 +123,24 @@ pub const Issuer = struct {
             defer self.candidate.wipe();
             const result = task.await(io);
             self.task = null;
-            result catch |err| return fail(io, err);
-            self.candidate.install(io, self.dir, self.endpoint.domain, pump, slot) catch |err| return fail(io, err);
+            result catch |err| return self.fail(io, err);
+            self.candidate.install(self.control, io, self.dir, self.endpoint.domain, pump, slot) catch |err| return self.fail(io, err);
             return;
         }
         const now = std.Io.Clock.real.now(io).toSeconds();
-        state.lockState();
-        const start = state.global_issuance.beginIfDue(now);
-        state.unlockState();
+        self.control.lockState();
+        const start = self.control.issuance.beginIfDue(now);
+        self.control.unlockState();
         if (!start) return;
         self.done.store(false, .monotonic);
-        self.task = io.concurrent(issue, .{ self, io, state.global_issuance.responder.? }) catch |err| return fail(io, err);
+        self.task = io.concurrent(issue, .{ self, io, self.control.issuance.responder.? }) catch |err| return self.fail(io, err);
     }
 
-    fn fail(io: std.Io, err: anyerror) void {
+    fn fail(self: *Issuer, io: std.Io, err: anyerror) void {
         std.debug.print("ACME issuance failed: {t}\n", .{err});
-        state.lockState();
-        defer state.unlockState();
-        state.global_issuance.failed(err, std.Io.Clock.real.now(io).toSeconds());
+        self.control.lockState();
+        defer self.control.unlockState();
+        self.control.issuance.failed(err, std.Io.Clock.real.now(io).toSeconds());
     }
 
     fn issue(self: *Issuer, io: std.Io, responder: *acme.rfc8555.Http01Responder) anyerror!void {
@@ -189,12 +190,12 @@ pub const Issuer = struct {
     }
 };
 
-pub fn recordInstalled(pump: *state.ServerPump, generation: u64) !void {
+pub fn recordInstalled(control: *state.Control, pump: *state.ServerPump, generation: u64) !void {
     const hash = try x509.serverIdentityLeafSha256(pump.filter_ctx.ssl_ctx.?);
-    state.lockState();
-    defer state.unlockState();
-    state.global_issuance.generation = generation;
-    state.global_issuance.leaf_sha256 = hash;
+    control.lockState();
+    defer control.unlockState();
+    control.issuance.generation = generation;
+    control.issuance.leaf_sha256 = hash;
 }
 
 test "ACME clock uses leaf jitter, restores overdue orders and throttles late replacements" {

@@ -160,6 +160,9 @@ pub const AdminListener = struct {
     unix: ?core_io.unix_listener.UnixListener = null,
     bound_port: u16 = 0,
     storage: *Storage = &default_storage,
+    control: *state.Control = &state.default_control,
+    traffic: *state.Traffic = &state.default_traffic,
+    table: *state.Routing = &state.default_routing,
     owns_default_storage: bool = false,
 
     pub fn bindLoopback(io: std.Io, spec: []const u8) !AdminListener {
@@ -450,9 +453,9 @@ pub const AdminListener = struct {
         app: *admin_handlers.AppServer,
         admin_token: ?[]const u8,
     ) void {
-        var observation = state.Observation.begin(io);
+        var observation = state.Observation.start(io, self.traffic, self.control);
         defer observation.finish(io);
-        _ = state.global_requests_total.fetchAdd(1, .acq_rel);
+        _ = self.traffic.requests_total.fetchAdd(1, .acq_rel);
 
         const head_end = std.mem.indexOf(u8, req_slice, "\r\n\r\n") orelse {
             observation.status = 400;
@@ -536,7 +539,7 @@ pub const AdminListener = struct {
         }
 
         if (operation == .route_control) {
-            if (state.managed_routes) |*control| {
+            if (self.table.managed_routes) |*control| {
                 const prior_tag = control.tag;
                 var diagnostic: [192]u8 = undefined;
                 const reply = control.handle(io, @tagName(parsed.method), request_path, body_slice, .{
@@ -544,7 +547,7 @@ pub const AdminListener = struct {
                     .base = endpoints.findHeaderValue(req_slice, "If-Match"),
                     .operation_id = endpoints.findHeaderValue(req_slice, "Idempotency-Key"),
                 }, &diagnostic);
-                if (!std.mem.eql(u8, &prior_tag, &control.tag)) state.installRouteMeters();
+                if (!std.mem.eql(u8, &prior_tag, &control.tag)) self.table.installRouteMeters(self.traffic);
                 var hdrs: [3]HeaderKV = undefined;
                 var hdr_len: usize = 0;
                 hdrs[hdr_len] = .{ .name = "ETag", .value = &control.tag };
@@ -565,7 +568,7 @@ pub const AdminListener = struct {
         }
 
         if (operation == .metrics) {
-            const scrape = state.buildMetricsScrape() catch {
+            const scrape = self.traffic.buildMetricsScrape() catch {
                 observation.status = 503;
                 queueSimpleResponse(slot, 503, "text/plain", "metrics scrape unavailable", &.{});
                 return;
@@ -669,7 +672,8 @@ fn queueSimpleResponse(
 
 test "admin metrics retain the snapshot across short writes and release on completion, disconnect and timeout" {
     const Scrape = state.meters.Scrape;
-    const reserve = try Scrape.create();
+    var live = std.atomic.Value(u32).init(0);
+    const reserve = try Scrape.create(&live);
     defer Scrape.release(reserve);
 
     var storage: Storage = .{};
@@ -677,13 +681,13 @@ test "admin metrics retain the snapshot across short writes and release on compl
     var listener = AdminListener{ .mode = .loopback_tcp, .storage = &storage };
     const slot = &storage.slots[0];
     slot.active = true;
-    const scrape = try Scrape.create();
+    const scrape = try Scrape.create(&live);
     scrape.bytes.writer.writeAll("first\nsecond\n") catch |err| {
         Scrape.release(scrape);
         return err;
     };
     slot.queueMetrics(scrape);
-    try std.testing.expectError(error.ScrapesBusy, Scrape.create());
+    try std.testing.expectError(error.ScrapesBusy, Scrape.create(&live));
     slot.tx_off = slot.tx_len - 2;
     try std.testing.expectEqualStrings("\r\n", slot.pendingWrite());
     slot.tx_off += 2;
@@ -695,18 +699,18 @@ test "admin metrics retain the snapshot across short writes and release on compl
     try std.testing.expect(!slot.active and slot.scrape == null);
 
     slot.active = true;
-    slot.queueMetrics(try Scrape.create());
+    slot.queueMetrics(try Scrape.create(&live));
     advanceWrite(slot); // Invalid socket exercises the send error.
     try std.testing.expect(!slot.active and slot.scrape == null);
 
     slot.active = true;
-    slot.queueMetrics(try Scrape.create());
+    slot.queueMetrics(try Scrape.create(&live));
     slot.deadline_ns = std.math.minInt(i96);
     var app = admin_handlers.AppServer{};
     var pump: state.ServerPump = undefined;
     listener.tick(std.testing.io, &pump, &app, null);
     try std.testing.expect(!slot.active and slot.scrape == null);
-    Scrape.release(try Scrape.create());
+    Scrape.release(try Scrape.create(&live));
 }
 
 test "parseLoopbackListen enforces loopback-only addresses and preserves IPv6 family" {
@@ -877,7 +881,7 @@ test "AdminListener serves GET /admin/health over loopback TCP and respects drai
     try std.testing.expect(std.mem.startsWith(u8, r5, "HTTP/1.1 404 Not Found\r\n"));
 
     // 5. Draining flips GET /admin/health to 503 Service Unavailable.
-    state.global_draining.store(true, .release);
+    state.default_control.draining.store(true, .release);
     const r6 = try exchange(io, &listener, &dummy_pump, &app, null, "GET /admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, r6, "HTTP/1.1 503 Service Unavailable\r\n"));
     try std.testing.expect(std.mem.endsWith(u8, r6, "{\"status\":\"draining\"}"));
@@ -1024,7 +1028,7 @@ test "AdminListener handles Expect: 100-continue, health query strings, metrics 
         }
         try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
         try std.testing.expect(std.mem.endsWith(u8, buf[0..n], "{\"status\":\"ok\"}"));
-        try std.testing.expectEqual(@as(u64, 1), state.global_requests_total.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 1), state.default_traffic.requests_total.load(.acquire));
     }
 
     // 2. GET /admin/metrics returns text/plain; version=0.0.4 (not application/json).

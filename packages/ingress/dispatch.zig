@@ -12,19 +12,19 @@ const admin_handlers = @import("admin_handlers.zig");
 const endpoints = @import("endpoints.zig");
 const proxy_relay = @import("proxy_relay.zig");
 
-fn routing() state.admin_policy.Routing {
-    if (state.managed_routes != null) return .managed_proxy;
-    if (state.global_proxy_config.route_count != 0) return .legacy_proxy;
+fn routing(table: *const state.Routing) state.admin_policy.Routing {
+    if (table.managed_routes != null) return .managed_proxy;
+    if (table.proxy_config.route_count != 0) return .legacy_proxy;
     return .application;
 }
 
-pub fn streamH2AtHeaders(host: []const u8, path: []const u8) bool {
-    if (state.admin_policy.resolve(path, routing()) != .upstream) return false;
-    if (state.managed_routes) |*control| {
+pub fn streamH2AtHeaders(table: *const state.Routing, host: []const u8, path: []const u8) bool {
+    if (state.admin_policy.resolve(path, routing(table)) != .upstream) return false;
+    if (table.managed_routes) |*control| {
         const route = control.match(host, path) orelse return false;
         return route.upstream_h2c;
     }
-    const route = state.global_proxy_config.matchRoute(host, path) orelse return false;
+    const route = table.proxy_config.matchRoute(host, path) orelse return false;
     return route.upstream_h2c;
 }
 
@@ -69,6 +69,10 @@ fn respondWithStaticBufSlot(
 }
 
 pub const DispatchOptions = struct {
+    control: *state.Control = &state.default_control,
+    traffic: *state.Traffic = &state.default_traffic,
+    table: *state.Routing = &state.default_routing,
+    responses: *state.Responses = &state.default_responses,
     static_dir: ?[]const u8 = null,
     static_root: ?[]const u8 = null,
     cors_origin: ?[]const u8 = null,
@@ -104,6 +108,8 @@ pub fn dispatchPumpRequestWithOptions(
     ev: http_server.stream_pump.HttpRequestEvent,
     opts: DispatchOptions,
 ) void {
+    const table = opts.table;
+    const traffic = opts.traffic;
     const static_dir = opts.static_dir;
     const static_root = opts.static_root;
     const cors_origin = opts.cors_origin;
@@ -111,10 +117,10 @@ pub fn dispatchPumpRequestWithOptions(
     const require_client_cert = opts.require_client_cert;
     const io_timeout_ms = opts.io_timeout_ms;
     const req_slice = pump.requestBytes(ev) orelse return;
-    var observation = state.Observation.begin(io);
+    var observation = state.Observation.start(io, traffic, opts.control);
     var queued = false;
     defer if (!queued) observation.finish(io);
-    _ = state.global_requests_total.fetchAdd(1, .acq_rel);
+    _ = traffic.requests_total.fetchAdd(1, .acq_rel);
 
     // Read the verified peer once; the same certificate is used for routing.
     // Its full serial and issuer decide revocation even when a name is too
@@ -124,7 +130,7 @@ pub fn dispatchPumpRequestWithOptions(
     const maybe_peer = pump.extractVerifiedPeer(ev.conn_id, &peer_cn_buf, &peer_san_buf);
     const peer_cert_ptr: ?*const tls.PeerCert = if (maybe_peer) |*peer| peer.forApplication() else null;
     const missing_peer = require_client_cert and maybe_peer == null;
-    const revoked_peer = if (maybe_peer) |*peer| state.isRevokedPeer(&peer.cert) else false;
+    const revoked_peer = if (maybe_peer) |*peer| opts.control.isRevokedPeer(&peer.cert) else false;
     if (missing_peer or revoked_peer) {
         if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         // Recover tracing where possible without letting route resolution,
@@ -158,8 +164,8 @@ pub fn dispatchPumpRequestWithOptions(
 
     observation.method = parsed_head.method;
     const request_path = http_server.route_preview.pathWithoutQuery(parsed_head.path);
-    const operation = state.admin_policy.resolve(parsed_head.path, routing());
-    if (state.global_admin_isolated.load(.acquire) and (operation == .admin or operation == .route_control or operation == .sni_control)) {
+    const operation = state.admin_policy.resolve(parsed_head.path, routing(table));
+    if (opts.control.admin_isolated.load(.acquire) and (operation == .admin or operation == .route_control or operation == .sni_control)) {
         if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         observation.respond(pump, ev, &.{ .status = 404, .body = .{ .slice = "not found" } }) catch {};
         return;
@@ -225,7 +231,7 @@ pub fn dispatchPumpRequestWithOptions(
         return;
     }
 
-    if (!state.checkRateLimit(io)) {
+    if (!opts.control.checkRateLimit(io)) {
         if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         var resp = http_server.Response{ .status = 429, .retry_after_sec = 1, .body = .{ .slice = "rate limited" } };
         endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
@@ -240,7 +246,7 @@ pub fn dispatchPumpRequestWithOptions(
             false;
         if (expect_continue) {
             if (pump.continueAndBufferRequest(ev.conn_id, ev.stream_id)) {
-                _ = state.global_requests_total.fetchSub(1, .acq_rel);
+                _ = traffic.requests_total.fetchSub(1, .acq_rel);
                 queued = true;
                 return;
             } else |_| {}
@@ -286,7 +292,7 @@ pub fn dispatchPumpRequestWithOptions(
         return;
     }
 
-    if (state.managed_routes) |*control| {
+    if (table.managed_routes) |*control| {
         if (operation == .route_control) {
             if (!pump.isLocalControlPeer(ev.conn_id) or
                 !http_middleware.checkCsrf(parsed_head.method, endpoints.findHeaderValue(req_slice, "Sec-Fetch-Site")))
@@ -303,7 +309,7 @@ pub fn dispatchPumpRequestWithOptions(
             var diagnostic: [192]u8 = undefined;
             const max_reply_bytes: usize = if (is_readback) control.active.raw.len else diagnostic.len;
             const slot: ?*state.StaticBufSlot = if (max_reply_bytes > inline_limit)
-                state.acquireStaticBufSlot() orelse {
+                opts.responses.acquire() orelse {
                     var busy = http_server.Response{
                         .status = 503,
                         .content_type = "application/json",
@@ -326,7 +332,7 @@ pub fn dispatchPumpRequestWithOptions(
                 .base = endpoints.findHeaderValue(req_slice, "If-Match"),
                 .operation_id = endpoints.findHeaderValue(req_slice, "Idempotency-Key"),
             }, &diagnostic);
-            if (!std.mem.eql(u8, &prior_tag, &control.tag)) state.installRouteMeters();
+            if (!std.mem.eql(u8, &prior_tag, &control.tag)) table.installRouteMeters(traffic);
             var response = http_server.Response{
                 .status = reply.status,
                 .content_type = "application/json",
@@ -382,15 +388,13 @@ pub fn dispatchPumpRequestWithOptions(
         var route_index: usize = undefined;
         const selected: ?state.routes.MatchedRoute = blk: {
             const host = parsed_head.getHeader("Host");
-            if (state.managed_routes) |*control| break :blk control.matchTargetWithIndex(host, parsed_head.path, &route_index);
-            const route = state.global_proxy_config.matchRoute(host, parsed_head.path) orelse break :blk null;
-            route_index = (@intFromPtr(route) - @intFromPtr(&state.global_proxy_config.routes[0])) / @sizeOf(http_server.proxy.ProxyRoute);
+            if (table.managed_routes) |*control| break :blk control.matchTargetWithIndex(host, parsed_head.path, &route_index);
+            const route = table.proxy_config.matchRoute(host, parsed_head.path) orelse break :blk null;
+            route_index = (@intFromPtr(route) - @intFromPtr(&table.proxy_config.routes[0])) / @sizeOf(http_server.proxy.ProxyRoute);
             break :blk .{ .proxy = route.* };
         };
         if (selected != null) {
-            state.lockState();
-            observation.admission.route = state.global_meters.borrow(route_index);
-            state.unlockState();
+            observation.admission.route = traffic.borrow(route_index);
         } else observation.admission.route = .{ .local = .unmatched };
         if (selected) |*matched| {
             const vary_proxy_origin = cors_origin != null;
@@ -403,7 +407,7 @@ pub fn dispatchPumpRequestWithOptions(
                         observation.respond(pump, ev, &nf) catch {};
                         return;
                     };
-                    const slot = state.acquireStaticBufSlot() orelse {
+                    const slot = opts.responses.acquire() orelse {
                         var busy = http_server.Response{ .status = 503, .body = .{ .slice = "static buffers busy" } };
                         endpoints.addCorsResponseHeaders(&busy, allow_origin, vary_proxy_origin);
                         observation.respond(pump, ev, &busy) catch {};
@@ -429,13 +433,13 @@ pub fn dispatchPumpRequestWithOptions(
                     return;
                 },
                 .proxy => |*proxy_route| {
-                    if (state.queued_origins) |scheduler| {
-                        if (state.global_draining.load(.acquire)) {
+                    if (table.queued_origins) |scheduler| {
+                        if (opts.control.draining.load(.acquire)) {
                             if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
                             proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
                             return;
                         }
-                        const gen_tag: [34]u8 = if (state.managed_routes) |*ctrl| ctrl.tag else @splat(0);
+                        const gen_tag: [34]u8 = if (table.managed_routes) |*ctrl| ctrl.tag else @splat(0);
                         // A successful CORS match is either the configured origin or the configured wildcard.
                         scheduler.submit(proxy_route, gen_tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null, vary_proxy_origin, observation.admission) catch |err| {
                             if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
@@ -452,13 +456,14 @@ pub fn dispatchPumpRequestWithOptions(
                         proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 413, "payload too large");
                         return;
                     }
-                    const slot = state.acquireStaticBufSlot() orelse {
+                    const slot = opts.responses.acquire() orelse {
                         const busy = http_server.Response{ .status = 503, .body = .{ .slice = "proxy buffers busy" } };
                         observation.respond(pump, ev, &busy) catch {};
                         return;
                     };
                     var up_wire_buf: [32768]u8 = undefined;
                     const res = proxy_relay.handleReverseProxyAdmitted(
+                        traffic,
                         io,
                         proxy_route,
                         req_slice,
@@ -501,7 +506,7 @@ pub fn dispatchPumpRequestWithOptions(
         var loc_buf: [64]u8 = undefined;
         var etag_buf: [32]u8 = undefined;
         var sdp_buf: [512]u8 = undefined;
-        const resp = endpoints.handleWhipEndpoint(req_slice, &loc_buf, &etag_buf, &sdp_buf);
+        const resp = endpoints.handleWhipFor(opts.control, req_slice, &loc_buf, &etag_buf, &sdp_buf);
         observation.respond(pump, ev, &resp) catch {};
         return;
     }
@@ -509,7 +514,7 @@ pub fn dispatchPumpRequestWithOptions(
     if (std.mem.startsWith(u8, parsed_head.path, "/static/")) {
         observation.admission.route = .{ .local = .static };
         if (static_dir) |sdir| {
-            const slot = state.acquireStaticBufSlot() orelse {
+            const slot = opts.responses.acquire() orelse {
                 var busy = http_server.Response{ .status = 503, .body = .{ .slice = "static buffers busy" } };
                 endpoints.addCorsResponseHeaders(&busy, allow_origin, vary_static_origin);
                 observation.respond(pump, ev, &busy) catch {};
@@ -577,7 +582,7 @@ pub fn dispatchPumpRequestWithOptions(
     const app_inline_limit = endpoints.inlineResponseLimit(ev.stream_id, allow_origin);
     if (resp.body == .slice and resp.body.slice.len > app_inline_limit) {
         const sl = resp.body.slice;
-        const slot = state.acquireStaticBufSlot() orelse {
+        const slot = opts.responses.acquire() orelse {
             const busy = http_server.Response{ .status = 503, .body = .{ .slice = "response buffers busy" } };
             observation.respond(pump, ev, &busy) catch {};
             return;

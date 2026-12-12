@@ -199,10 +199,11 @@ pub fn handleReverseProxyWithTimeouts(
     connect_timeout_ms: u32,
     io_timeout_ms: u32,
 ) ProxyResult {
-    return handleReverseProxyAdmitted(io, route, req_slice, req_method, client_ip_v4, raw_out, connect_timeout_ms, io_timeout_ms, @intCast(std.Io.Clock.awake.now(io).nanoseconds));
+    return handleReverseProxyAdmitted(&state.default_traffic, io, route, req_slice, req_method, client_ip_v4, raw_out, connect_timeout_ms, io_timeout_ms, @intCast(std.Io.Clock.awake.now(io).nanoseconds));
 }
 
 pub fn handleReverseProxyAdmitted(
+    traffic: *state.Traffic,
     io: std.Io,
     route: *const http_server.proxy.ProxyRoute,
     req_slice: []const u8,
@@ -309,7 +310,7 @@ pub fn handleReverseProxyAdmitted(
         if (done) break;
     }
 
-    _ = state.global_proxy_forwarded.fetchAdd(1, .monotonic);
+    _ = traffic.proxy_forwarded.fetchAdd(1, .monotonic);
     return .{ .wire = raw_out[frame.start..total], .status = frame.status, .valid_upstream = true };
 }
 
@@ -326,6 +327,7 @@ pub fn proxyFailure(observation: *state.Observation, pump: *state.ServerPump, ev
 }
 
 pub const QueuedProxyHandoff = struct {
+    traffic: *state.Traffic = &state.default_traffic,
     io: std.Io,
     pump: *state.ServerPump,
 
@@ -390,7 +392,7 @@ pub const QueuedProxyHandoff = struct {
     }
 
     pub fn finishStreamWithTrailers(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, raw_trailers: []const u8) void {
-        var observation: state.Observation = .{ .admission = job.admission, .method = job.method, .status = job.response_status };
+        var observation: state.Observation = .{ .traffic = self.traffic, .admission = job.admission, .method = job.method, .status = job.response_status };
         defer observation.finish(self.io);
         const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
         self.pump.touchConn(job.ev.conn_id, touch_ns);
@@ -398,11 +400,11 @@ pub const QueuedProxyHandoff = struct {
             self.pump.abortPushResponse(job.ev.conn_id, job.ev.stream_id);
             return;
         };
-        _ = state.global_proxy_forwarded.fetchAdd(1, .monotonic);
+        _ = self.traffic.proxy_forwarded.fetchAdd(1, .monotonic);
     }
 
     pub fn abortStream(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
-        var observation: state.Observation = .{ .admission = job.admission, .method = job.method };
+        var observation: state.Observation = .{ .traffic = self.traffic, .admission = job.admission, .method = job.method };
         defer observation.finish(self.io);
         self.pump.abortPushResponse(job.ev.conn_id, job.ev.stream_id);
     }
@@ -432,22 +434,22 @@ pub const QueuedProxyHandoff = struct {
     }
 
     pub fn finishTunnel(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
-        var observation: state.Observation = .{ .admission = job.admission, .method = job.method, .status = job.response_status };
+        var observation: state.Observation = .{ .traffic = self.traffic, .admission = job.admission, .method = job.method, .status = job.response_status };
         defer observation.finish(self.io);
         const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
         self.pump.touchConn(job.ev.conn_id, touch_ns);
         self.pump.closeTunnel(job.ev.conn_id);
-        _ = state.global_proxy_forwarded.fetchAdd(1, .monotonic);
+        _ = self.traffic.proxy_forwarded.fetchAdd(1, .monotonic);
     }
 
     pub fn abortTunnel(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) void {
-        var observation: state.Observation = .{ .admission = job.admission, .method = job.method };
+        var observation: state.Observation = .{ .traffic = self.traffic, .admission = job.admission, .method = job.method };
         defer observation.finish(self.io);
         self.pump.closeTunnel(job.ev.conn_id);
     }
 
     pub fn complete(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, result: state.origin_queue.Result) void {
-        var observation: state.Observation = .{ .admission = job.admission, .method = job.method };
+        var observation: state.Observation = .{ .traffic = self.traffic, .admission = job.admission, .method = job.method };
         defer observation.finish(self.io);
         const touch_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
         if (job.req_body_streaming) self.pump.abortRequestBody(job.ev.conn_id, job.ev.stream_id);

@@ -13,9 +13,17 @@ const telemetry = @import("telemetry");
 const state = @import("server_state.zig");
 const endpoints = @import("endpoints.zig");
 
+fn trafficFor(ctx: *const http_server.RequestContext) *state.Traffic {
+    return if (ctx.appState(state.Observation)) |obs| obs.traffic else &state.default_traffic;
+}
+
+fn controlFor(ctx: *const http_server.RequestContext) *state.Control {
+    return if (ctx.appState(state.Observation)) |obs| obs.control else &state.default_control;
+}
+
 pub fn metricsHandler(ctx: *const http_server.RequestContext) http_server.Response {
     state.Observation.selected(ctx, .metrics);
-    const result = state.buildMetricsScrape() catch return .{ .status = 503, .body = .{ .slice = "metrics scrape unavailable" } };
+    const result = trafficFor(ctx).buildMetricsScrape() catch return .{ .status = 503, .body = .{ .slice = "metrics scrape unavailable" } };
     return .{ .status = 200, .content_type = "text/plain; version=0.0.4", .body = .{ .stream = .{
         .ctx = result,
         .nextFn = state.meters.Scrape.next,
@@ -25,15 +33,16 @@ pub fn metricsHandler(ctx: *const http_server.RequestContext) http_server.Respon
 
 pub fn spansHandler(ctx: *const http_server.RequestContext) http_server.Response {
     state.Observation.selected(ctx, .spans);
-    state.lockState();
-    defer state.unlockState();
+    const traffic = trafficFor(ctx);
+    traffic.lock();
     var batch: [16]telemetry.SpanRecord = undefined;
     var count: usize = 0;
     while (count < batch.len) {
-        const rec = state.global_spans.pop() orelse break;
+        const rec = traffic.spans.pop() orelse break;
         batch[count] = rec;
         count += 1;
     }
+    traffic.unlock();
     const body = telemetry.formatOtlpJsonBatch("sluice-server", batch[0..count], ctx.scratch) catch
         return .{ .status = 500, .body = .{ .slice = "otlp buffer full" } };
     return .{ .status = 200, .body = .{ .slice = body } };
@@ -53,9 +62,10 @@ pub fn turnCredsHandler(ctx: *const http_server.RequestContext) http_server.Resp
     const ttl = 3600;
     const creds = webrtc.generateTurnCredentials("sluice-turn-shared-secret", "sluice-peer", now, ttl) catch
         return .{ .status = 500, .body = .{ .slice = "turn error" } };
-    state.lockState();
-    const media_port = state.global_webrtc_session.local_port;
-    state.unlockState();
+    const control = observation.control;
+    control.lockState();
+    const media_port = control.webrtc_session.local_port;
+    control.unlockState();
     const body = std.fmt.bufPrint(
         ctx.scratch,
         "{{\"fixture\":true,\"username\":\"{s}\",\"password\":\"{s}\",\"ttl\":{d},\"media_udp_port\":{d},\"uris\":[\"turn:127.0.0.1:3478?transport=udp\"]}}",
@@ -66,7 +76,8 @@ pub fn turnCredsHandler(ctx: *const http_server.RequestContext) http_server.Resp
 
 pub fn acmeChallengeHandler(ctx: *const http_server.RequestContext) http_server.Response {
     state.Observation.selected(ctx, .acme);
-    if (state.global_issuance.responder) |responder| {
+    const control = controlFor(ctx);
+    if (control.issuance.responder) |responder| {
         const reply = responder.serveInto(.GET, ctx.clean_path, ctx.header("Host"), ctx.now_ns, ctx.scratch);
         return .{ .status = reply.status, .body = .{ .slice = reply.body } };
     }
@@ -75,21 +86,22 @@ pub fn acmeChallengeHandler(ctx: *const http_server.RequestContext) http_server.
 
 pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response {
     state.Observation.selected(ctx, .admin);
-    state.lockState();
-    defer state.unlockState();
+    const control = controlFor(ctx);
+    control.lockState();
+    defer control.unlockState();
 
     const path = ctx.parsed.path;
     const clean_path = http_server.route_preview.pathWithoutQuery(path);
     if (ctx.parsed.method == .GET and std.mem.eql(u8, clean_path, "/admin/health")) {
-        const draining = state.global_draining.load(.acquire);
+        const draining = control.draining.load(.acquire);
         const body = if (draining) "{\"status\":\"draining\"}" else "{\"status\":\"ok\"}";
         return .{ .status = if (draining) 503 else 200, .content_type = "application/json", .body = .{ .slice = body } };
     }
 
     if (ctx.parsed.method == .GET and std.mem.eql(u8, path, "/admin/cluster/status")) {
-        const cur_epoch = if (state.global_stek_ring.currentEncryptKey()) |k| k.epoch else 0;
+        const cur_epoch = if (control.stek_ring.currentEncryptKey()) |k| k.epoch else 0;
         var active_leases: u32 = 0;
-        for (state.global_cluster_leases.leases) |l| {
+        for (control.cluster_leases.leases) |l| {
             if (l.occupied) active_leases += 1;
         }
         const body = std.fmt.bufPrint(
@@ -98,19 +110,19 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
             .{
                 cur_epoch,
                 active_leases,
-                state.global_revocation_sync.applied_version,
-                state.global_revocations.count,
-                state.global_whip_sessions,
-                state.global_webrtc_session.stun_checks_passed,
-                @tagName(state.global_webrtc_session.state),
-                state.global_webrtc_session.datachannel_rx_count,
+                control.revocation_sync.applied_version,
+                control.revocations.count,
+                control.whip_sessions,
+                control.webrtc_session.stun_checks_passed,
+                @tagName(control.webrtc_session.state),
+                control.webrtc_session.datachannel_rx_count,
             },
         ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
         return .{ .status = 200, .body = .{ .slice = body } };
     }
 
     if (ctx.parsed.method == .GET and std.mem.eql(u8, path, "/admin/io/offload")) {
-        const wc: u16 = @max(1, state.global_workers_configured);
+        const wc: u16 = @max(1, control.workers_configured);
         const mask = [2]u8{ 0x5A, 0xC3 };
         const router = core_io.udp_offload.QuicCidRouter.init(wc, mask);
         const target_worker: u16 = wc - 1;
@@ -140,35 +152,35 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
     }
 
     if (ctx.parsed.method == .GET and std.mem.eql(u8, path, "/admin/acme/status")) {
-        if (state.global_provisioned) |prov| return prov.respond(ctx, 200, "");
-        return state.global_issuance.respond(ctx);
+        if (control.provisioned) |prov| return prov.respond(ctx, 200, "");
+        return control.issuance.respond(ctx);
     }
 
     if (ctx.parsed.method == .POST and std.mem.eql(u8, path, "/admin/acme/renew")) {
-        if (state.global_provisioned) |*prov| {
+        if (control.provisioned) |*prov| {
             // The server loop rereads the directory; status reports the outcome.
             prov.rotations_requested += 1;
-            state.global_ephemeral_rotate_pending.store(true, .release);
+            control.ephemeral_rotate_pending.store(true, .release);
             return prov.respond(ctx, 202, "\"queued\":true,");
         }
-        return state.global_issuance.request();
+        return control.issuance.request();
     }
 
     if (ctx.parsed.method == .POST and std.mem.eql(u8, path, "/admin/cluster/stek-rotate")) {
-        state.global_stek_epoch += 1;
+        control.stek_epoch += 1;
         var next_key: [cluster.stek_key_bytes]u8 = undefined;
-        @memset(&next_key, @truncate(state.global_stek_epoch & 0xFF));
-        state.global_stek_ring.rotate(state.global_stek_epoch, next_key);
+        @memset(&next_key, @truncate(control.stek_epoch & 0xFF));
+        control.stek_ring.rotate(control.stek_epoch, next_key);
         const body = std.fmt.bufPrint(
             ctx.scratch,
             "{{\"rotated\":true,\"stek_epoch\":{d}}}",
-            .{state.global_stek_epoch},
+            .{control.stek_epoch},
         ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
         return .{ .status = 200, .body = .{ .slice = body } };
     }
 
     if (ctx.parsed.method == .POST and std.mem.startsWith(u8, path, "/admin/cluster/lease")) {
-        const acquired = state.global_cluster_leases.tryAcquire(0x51C3_AC4E, 1, 1_700_000_100, 3600) catch false;
+        const acquired = control.cluster_leases.tryAcquire(0x51C3_AC4E, 1, 1_700_000_100, 3600) catch false;
         const body = std.fmt.bufPrint(
             ctx.scratch,
             "{{\"lease_acquired\":{any},\"owner_node_id\":1}}",
@@ -187,9 +199,9 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
         var serial_buf: [tls.serial_bytes_max]u8 = undefined;
         const serial = tls.RevocationList.parseSerialText(rest[slash + 1 ..], &serial_buf) catch
             return .{ .status = 400, .body = .{ .slice = "invalid serial" } };
-        const added = state.global_revocation_sync.applyCheckedDelta(
+        const added = control.revocation_sync.applyCheckedDelta(
             .{ .version = ver, .serial_bytes = &.{serial} },
-            &state.global_revocations,
+            &control.revocations,
         ) catch |err| switch (err) {
             error.InvalidSerial => return .{ .status = 400, .body = .{ .slice = "invalid serial" } },
             error.RevocationListFull => return .{ .status = 500, .body = .{ .slice = "revocation list full" } },
@@ -197,15 +209,18 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
         const body = std.fmt.bufPrint(
             ctx.scratch,
             "{{\"applied_version\":{d},\"added\":{d},\"revoked_count\":{d}}}",
-            .{ state.global_revocation_sync.applied_version, added, state.global_revocations.count },
+            .{ control.revocation_sync.applied_version, added, control.revocations.count },
         ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
         return .{ .status = 200, .body = .{ .slice = body } };
     }
 
+    const traffic = trafficFor(ctx);
+    traffic.lock();
+    defer traffic.unlock();
     var admin_state = http_server.admin_api.AdminState{
-        .draining = &state.global_draining,
-        .revocations = &state.global_revocations,
-        .histogram = &state.global_hist,
+        .draining = &control.draining,
+        .revocations = &control.revocations,
+        .histogram = &traffic.hist,
     };
     const method_str: []const u8 = switch (ctx.parsed.method) {
         .GET => "GET",
@@ -233,6 +248,8 @@ pub const AppServer = http_server.Server(.{
 });
 
 pub const H3Auth = struct {
+    control: *state.Control = &state.default_control,
+    traffic: *state.Traffic = &state.default_traffic,
     io: std.Io,
     token: ?[]const u8,
     require_client_cert: bool,
@@ -257,10 +274,10 @@ pub fn h3AppDispatch(
 ) http_wire.quic_h3.H3DispatchResult {
     const policy: *H3Auth = @ptrCast(@alignCast(ctx.?));
     std.debug.assert(policy.pending == null);
-    var observation = state.Observation.begin(policy.io);
+    var observation = state.Observation.start(policy.io, policy.traffic, policy.control);
     if (request.traceparent) |tp| observation.admission.parent = telemetry.TraceContext.parseTraceparent(tp);
     var app = AppServer{};
-    if (state.global_draining.load(.acquire)) app.beginDrain();
+    if (policy.control.draining.load(.acquire)) app.beginDrain();
     var synth_req: [512]u8 = undefined;
     var cors: http_middleware.CorsDecision = .{ .allowed = true };
     var cn: [state.peer_cn_bytes_max]u8 = undefined;
@@ -281,10 +298,10 @@ pub fn h3AppDispatch(
             const is_head = std.mem.eql(u8, request.method, "HEAD");
             peer = http_server.tls_filter.extractVerifiedPeerFromSsl(@ptrCast(@alignCast(request.ssl)), &cn, &san) orelse
                 break :dispatch .{ .status = 403, .body = if (is_head) .empty else .{ .slice = "client certificate unavailable" } };
-            if (state.isRevokedPeer(&peer.?.cert)) break :dispatch .{ .status = 403, .body = if (is_head) .empty else .{ .slice = "client certificate revoked" } };
+            if (policy.control.isRevokedPeer(&peer.?.cert)) break :dispatch .{ .status = 403, .body = if (is_head) .empty else .{ .slice = "client certificate revoked" } };
         }
         const operation = state.admin_policy.resolve(request.path, .application);
-        if (state.global_admin_isolated.load(.acquire) and (operation == .admin or operation == .route_control or operation == .sni_control)) {
+        if (policy.control.admin_isolated.load(.acquire) and (operation == .admin or operation == .route_control or operation == .sni_control)) {
             break :dispatch .{ .status = 404 };
         }
         decision = state.admin_policy.authorize(operation, policy.token, request.authorization);
@@ -300,7 +317,7 @@ pub fn h3AppDispatch(
             .challenge => break :dispatch .{ .status = 401 },
             .allow => {},
         }
-        if (!state.checkRateLimit(policy.io)) break :dispatch .{ .status = 429 };
+        if (!policy.control.checkRateLimit(policy.io)) break :dispatch .{ .status = 429 };
         // Managed publication stays on its single TCP dispatcher.
         if (operation == .route_control or operation == .sni_control) break :dispatch .{ .status = 404 };
         if (request.early_data and !method.isIdempotent()) break :dispatch .{ .status = 425 };
