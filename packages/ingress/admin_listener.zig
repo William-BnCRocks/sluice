@@ -154,6 +154,7 @@ fn acquireDefaultStorage() error{DefaultStorageInUse}!void {
 
 /// Constructors without explicit storage share one pool and return
 /// `error.DefaultStorageInUse` until its owner calls `deinit`.
+/// Prebound literals retry acquisition on each tick until the pool is free.
 pub const AdminListener = struct {
     mode: Mode,
     tcp: ?core_io.os_driver.TcpListener = null,
@@ -270,9 +271,13 @@ pub const AdminListener = struct {
         }
     }
 
+    fn hasStorageAccess(self: *const AdminListener) bool {
+        return self.storage != &default_storage or self.owns_default_storage;
+    }
+
     pub fn deinit(self: *AdminListener, io: std.Io) void {
         self.stopAccepting(io);
-        if (self.storage == &default_storage and !self.owns_default_storage) return;
+        if (!self.hasStorageAccess()) return;
         self.storage.closeAll();
         if (self.owns_default_storage) {
             self.owns_default_storage = false;
@@ -281,6 +286,7 @@ pub const AdminListener = struct {
     }
 
     pub fn hasActivePeers(self: *const AdminListener) bool {
+        if (!self.hasStorageAccess()) return false;
         for (&self.storage.slots) |*slot| {
             if (slot.active) return true;
         }
@@ -304,6 +310,14 @@ pub const AdminListener = struct {
         admin_token: ?[]const u8,
     ) void {
         const lfd = self.listenHandle();
+        if (!self.hasStorageAccess()) {
+            if (!core_io.poller.isValid(lfd)) return;
+            if (self.tcp) |*tcp| {
+                if (!tcp.non_blocking and !tcp.setListenerNonBlocking()) return;
+            }
+            acquireDefaultStorage() catch return;
+            self.owns_default_storage = true;
+        }
         const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
 
         if (core_io.poller.isValid(lfd)) {
@@ -773,6 +787,52 @@ test "AdminListener default storage survives contention and drain, and releases 
     first.deinit(io);
     try t.expect(next.hasActivePeers());
     try t.expectError(error.DefaultStorageInUse, AdminListener.bindLoopback(io, spec));
+}
+
+test "prebound admin literals lease storage on tick and isolate peers through drain and reuse" {
+    if (comptime builtin.os.tag == .windows) return;
+    const t = std.testing;
+    const io = t.io;
+    const spec = "127.0.0.1:0";
+    const ip = (try parseLoopbackListen(spec)).ip;
+    var app = admin_handlers.AppServer{};
+    var pump: state.ServerPump = undefined;
+
+    var first = AdminListener{
+        .mode = .loopback_tcp,
+        .tcp = try core_io.os_driver.TcpListener.bindIp(io, ip, 8),
+    };
+    defer first.deinit(io);
+    var silent = try core_io.os_driver.TcpStream.connectIp(io, first.tcp.?.boundIp());
+    defer silent.close(io);
+    first.tick(io, &pump, &app, null);
+    try t.expect(first.tcp.?.non_blocking and first.hasActivePeers());
+    const peer = &first.storage.slots[0];
+    const fd = peer.sock;
+    try t.expect(core_io.listen_fds.isLoopbackSocketPosix(fd));
+    first.stopAccepting(io);
+    try t.expectError(error.DefaultStorageInUse, AdminListener.bindLoopback(io, spec));
+
+    var next = AdminListener{
+        .mode = .loopback_tcp,
+        .tcp = try core_io.os_driver.TcpListener.bindIp(io, ip, 8),
+    };
+    defer next.deinit(io);
+    var queued = try core_io.os_driver.TcpStream.connectIp(io, next.tcp.?.boundIp());
+    defer queued.close(io);
+    peer.deadline_ns = std.math.minInt(i96);
+    next.tick(io, &pump, &app, null);
+    try t.expect(!next.hasActivePeers() and peer.active and peer.sock == fd);
+    first.deinit(io);
+    try t.expect(!peer.active and !core_io.listen_fds.isLoopbackSocketPosix(fd));
+
+    first.tick(io, &pump, &app, null);
+    next.tick(io, &pump, &app, null);
+    try t.expect(next.hasActivePeers() and !first.hasActivePeers());
+    next.storage.slots[0].deadline_ns = std.math.minInt(i96);
+    first.tick(io, &pump, &app, null);
+    first.deinit(io);
+    try t.expect(next.hasActivePeers());
 }
 
 test "AdminListener caller storage isolates simultaneous loopback, Unix and inherited listeners" {
