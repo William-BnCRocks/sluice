@@ -281,6 +281,45 @@ Control requests require the configured bearer token and a loopback connection. 
 
 On startup, `--cert-dir` reuses the active generation or an existing `fullchain.pem` and `privkey.pem` pair. An empty directory gets a self-signed localhost certificate when the filesystem supports file locking. Partial, unreadable or invalid certificate state stops startup so operators can repair it. On Linux Sluice creates its directories with mode 0700 and its keys with mode 0600. Existing directory and file permissions are preserved. An operator key may grant its service group read access. Executable keys, group-writable keys and keys accessible to other users are rejected. An interrupted first publication retries under the same lock using a fresh generation. Install legacy PEM files before starting the service, or hold its `.save.lock` during provisioning.
 
+### Embedding one or more servers
+
+`sluice.ingress.run(allocator, io, config)` runs the default server. Call
+`sluice.ingress.beginDrain()` to shut it down. An overlapping default run
+returns `error.AlreadyRunning`. The CLI uses this same single pump.
+
+For independently managed listeners in one process, allocate one
+`sluice.ingress.Server` per server. Each owns its pump, route table, response
+buffers, metrics, admin and HTTP companion peers. Keep the address stable
+until `run` returns. A full Linux x86-64 Debug build uses about 20.55 MiB
+of fixed storage per server. Check `@sizeOf(sluice.ingress.Server)` for
+your target. Optional origin queues and exporters allocate separately.
+
+```zig
+const server = try allocator.create(sluice.ingress.Server);
+defer allocator.destroy(server);
+server.init();
+try server.run(allocator, io, .{
+    .port = 0,
+    .bound_port = &bound_port,
+    .stop_requested = &stop,
+});
+```
+
+Run each server on its own thread. Give each one a separate
+`std.atomic.Value(u16)` initialized to zero for `bound_port` and a
+`std.atomic.Value(bool)` initialized to false for `stop`. The port is
+published after startup. From another thread, call `server.beginDrain()`
+or store true in `stop` to request shutdown even before startup. Reuse the
+server after `run` returns, with fresh readiness and stop flags. Calling
+`run` twice concurrently on the same server returns `error.AlreadyRunning`.
+
+Only the default server installs process signal handlers and reads
+`LISTEN_FDS`. Explicit servers ignore `install_signal_handlers` and
+`use_inherited_listen_fd`. Pass each one a distinct `inherited_fds` set
+to adopt sockets. Give each server its own mutable files, such as its
+managed routes and certificate directory. See the
+[two-server test](packages/ingress/instance_test.zig) for a complete example.
+
 ### Zero-Downtime Restart & Socket Handover (`LISTEN_FDS` / `LISTEN_FDNAMES`)
 
 On POSIX targets, `sluice-server` (and `ingress.run`) adopts all pre-bound listening sockets passed by `systemd` or a custom process supervisor via `LISTEN_PID`, `LISTEN_FDS`, and `LISTEN_FDNAMES` (`sd_listen_fds_with_names` convention), sets `FD_CLOEXEC` on adopted descriptors, and closes any unadopted descriptors before entering the event loop.
