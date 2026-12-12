@@ -171,6 +171,8 @@ pub const H3PeerSlot = struct {
         if (self.peer.conn) |conn| c.ngtcp2_conn_del(conn);
         if (self.peer.ssl) |ssl| c.SSL_free(ssl);
         if (self.peer.external_body) |body| body.release(body.ctx);
+        self.peer.authority.deinit();
+        self.peer.host.deinit();
         self.peer.authorization.deinit();
         self.peer.fetch_site.deinit();
         self.peer.origin.deinit();

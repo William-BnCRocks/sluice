@@ -36,6 +36,8 @@ pub const H3DispatchFn = *const fn (
 pub const H3Request = struct {
     method: []const u8,
     path: []const u8,
+    /// Synthetic requests historically used localhost. The wire decoder always supplies the received value.
+    authority: ?[]const u8 = "localhost",
     authorization: ?[]const u8,
     traceparent: ?[]const u8 = null,
     fetch_site: ?[]const u8,
@@ -86,6 +88,8 @@ pub const PeerCtx = struct {
     dispatch_ctx: ?*anyopaque = null,
     request_stream: ?i64 = null,
     invalid_target: bool = false,
+    authority: RequestField = .{},
+    host: RequestField = .{},
     authorization: RequestField = .{},
     traceparent: RequestField = .{},
     external_body: ?OwnedBody = null,
@@ -237,6 +241,8 @@ pub fn h3SrvRecvHeader(
             peer.req_path_len = val.len;
         }
     } else if (peer.request_fn != null) {
+        if (std.mem.eql(u8, key, ":authority")) peer.authority.set(value.?);
+        if (std.mem.eql(u8, key, "host")) peer.host.set(value.?);
         if (std.mem.eql(u8, key, "authorization")) peer.authorization.set(value.?);
         if (std.mem.eql(u8, key, "traceparent")) peer.traceparent.set(value.?);
         if (std.mem.eql(u8, key, "sec-fetch-site")) peer.fetch_site.set(value.?);
@@ -301,7 +307,7 @@ pub fn h3SrvEndStream(
     const path = peer.req_path[0..peer.req_path_len];
     var status_slice: []const u8 = "200";
     var metadata: H3DispatchResult = .{ .status_len = 0, .body_len = 0 };
-    if (peer.invalid_target or method.len == 0 or path.len == 0 or peer.origin.duplicate) {
+    if (peer.invalid_target or method.len == 0 or path.len == 0 or peer.origin.duplicate or peer.authority.duplicate or peer.host.duplicate) {
         peer.invalid_target = true;
         status_slice = "400";
     } else if (peer.request_fn) |request_fn| {
@@ -312,6 +318,7 @@ pub fn h3SrvEndStream(
             const out = request_fn(peer.dispatch_ctx, .{
                 .method = method,
                 .path = path,
+                .authority = peer.authority.value() orelse peer.host.value(),
                 .authorization = peer.authorization.value(),
                 .traceparent = peer.traceparent.value(),
                 .fetch_site = if (peer.fetch_site.duplicate) "invalid" else peer.fetch_site.value(),

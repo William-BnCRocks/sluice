@@ -48,13 +48,13 @@ async def get(config, port, path, duplicate_parent=False, authorized=True, origi
 
 
 async def request(config, port, path, method=b"GET", duplicate_parent=False, authorized=True, origin=None,
-                  fields=(), expected_leaf=None):
+                  fields=(), expected_leaf=None, authority=b"localhost"):
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as client:
         if expected_leaf is not None:
             assert client._quic.tls._peer_certificate == expected_leaf, "unexpected HTTP/3 leaf after renewal"
         stream = client._quic.get_next_available_stream_id()
         client.http.send_headers(stream, [
-            (b":method", method), (b":scheme", b"https"), (b":authority", b"localhost"),
+            (b":method", method), (b":scheme", b"https"), (b":authority", authority),
             (b":path", path.encode()),
             *([(b"origin", origin)] if origin is not None else []),
             *fields,

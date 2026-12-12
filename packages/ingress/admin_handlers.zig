@@ -316,7 +316,10 @@ pub fn h3AppDispatch(
         decision = state.admin_policy.authorize(operation, policy.token, request.authorization);
         const method = observation.method orelse break :dispatch .{ .status = 400 };
         for (request.path) |ch| if (ch <= 0x20 or ch == 0x7f) break :dispatch .{ .status = 400 };
-        const req_line = std.fmt.bufPrint(&synth_req, "{s} {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{ request.method, request.path }) catch
+        const authority = request.authority orelse break :dispatch .{ .status = 400 };
+        if (authority.len == 0) break :dispatch .{ .status = 400 };
+        for (authority) |ch| if (ch <= 0x20 or ch == 0x7f) break :dispatch .{ .status = 400 };
+        const req_line = std.fmt.bufPrint(&synth_req, "{s} {s} HTTP/1.1\r\nHost: {s}\r\n\r\n", .{ request.method, request.path, authority }) catch
             break :dispatch .{ .status = 414 };
         cors = endpoints.requestCors(policy.cors_origin, method, request.origin, request.preflight);
         if (!cors.allowed) break :dispatch .{ .status = 403 };

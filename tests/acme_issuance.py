@@ -121,7 +121,18 @@ class Authority(BaseHTTPRequestHandler):
                 dict(type="http-01", token=TOKEN, url=ca.url + "/ack")]))
         elif self.path == "/ack":
             thumb = sha256(json.dumps(ca.account, sort_keys=True, separators=(",", ":")).encode()).digest()
-            assert challenge(ca.http_port) == (200, TOKEN.encode() + b"." + urlsafe_b64encode(thumb).rstrip(b"="))
+            expected = TOKEN.encode() + b"." + urlsafe_b64encode(thumb).rstrip(b"=")
+            assert challenge(ca.http_port) == (200, expected)
+            if getattr(ca, "check_h3", None):
+                port, trust = ca.check_h3
+                cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name=DNS)
+                cfg.load_verify_locations(cafile=str(trust))
+                for host in (DNS, "localhost"):
+                    status, body, _ = asyncio.run(h3_request(cfg, port, CHALLENGE, authorized=False,
+                                                             authority=host.encode()))
+                    assert status == (200 if host == DNS else 404), (host, status)
+                    if host == DNS:
+                        assert body == expected
             self.reply({})
         elif self.path == "/finish":
             csr = x509.load_der_x509_csr(decode(json.loads(payload)["csr"]))
@@ -292,6 +303,7 @@ def run(binary, base, ca):
             assert restored["next_attempt_epoch"] == ready["next_attempt_epoch"]
             verify_h3(base / "ca.pem", tcp)
             assert current.resolve() == installed and ca.orders == orders
+            ca.check_h3 = (tcp, base / "ca.pem")
             assert request("renew", 202) == {"queued": True}
             ready = wait_for(request, "ready")
             assert ca.orders == orders + 1 and current.resolve() != installed
