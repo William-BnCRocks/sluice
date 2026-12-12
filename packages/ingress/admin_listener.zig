@@ -131,6 +131,8 @@ const PeerSlot = struct {
     }
 };
 
+/// Initialize with `.{}` and keep at a stable address, exclusive to one
+/// listener until deinit, including while draining.
 pub const Storage = struct {
     slots: [max_peers]PeerSlot = @splat(.{}),
 
@@ -142,35 +144,61 @@ pub const Storage = struct {
 };
 
 var default_storage: Storage = .{};
+var default_storage_in_use: std.atomic.Value(bool) = .init(false);
 
+fn acquireDefaultStorage() error{DefaultStorageInUse}!void {
+    if (default_storage_in_use.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
+        return error.DefaultStorageInUse;
+    }
+}
+
+/// Constructors without explicit storage share one pool and return
+/// `error.DefaultStorageInUse` until its owner calls `deinit`.
 pub const AdminListener = struct {
     mode: Mode,
     tcp: ?core_io.os_driver.TcpListener = null,
     unix: ?core_io.unix_listener.UnixListener = null,
     bound_port: u16 = 0,
     storage: *Storage = &default_storage,
+    owns_default_storage: bool = false,
 
     pub fn bindLoopback(io: std.Io, spec: []const u8) !AdminListener {
+        try acquireDefaultStorage();
+        errdefer default_storage_in_use.store(false, .release);
+        var listener = try bindLoopbackWithStorage(io, spec, &default_storage);
+        listener.owns_default_storage = true;
+        return listener;
+    }
+
+    pub fn bindLoopbackWithStorage(io: std.Io, spec: []const u8, storage: *Storage) !AdminListener {
         const parsed = try parseLoopbackListen(spec);
         var listener = try core_io.os_driver.TcpListener.bindIp(io, parsed.ip, 32);
         errdefer listener.close(io);
         _ = listener.setListenerNonBlocking();
-        default_storage.closeAll();
+        storage.closeAll();
         return .{
             .mode = .loopback_tcp,
             .tcp = listener,
             .bound_port = listener.bound_addr.port,
-            .storage = &default_storage,
+            .storage = storage,
         };
     }
 
     pub fn bindUnix(io: std.Io, path: []const u8) !AdminListener {
+        try acquireDefaultStorage();
+        errdefer default_storage_in_use.store(false, .release);
+        var listener = try bindUnixWithStorage(io, path, &default_storage);
+        listener.owns_default_storage = true;
+        return listener;
+    }
+
+    pub fn bindUnixWithStorage(io: std.Io, path: []const u8, storage: *Storage) !AdminListener {
         const listener = try core_io.unix_listener.UnixListener.bind(io, path, 32);
-        default_storage.closeAll();
+        storage.closeAll();
         return .{
             .mode = .unix,
             .unix = listener,
-            .storage = &default_storage,
+            .storage = storage,
         };
     }
 
@@ -181,6 +209,14 @@ pub const AdminListener = struct {
     /// adoption unless the socket path is non-abstract, owner-only (`0600`),
     /// and owned by the current effective UID (`error.InsecureAdminUnixSocket`).
     pub fn adoptInheritedFd(fd: i32, has_admin_token: bool) !AdminListener {
+        try acquireDefaultStorage();
+        errdefer default_storage_in_use.store(false, .release);
+        var listener = try adoptInheritedFdWithStorage(fd, has_admin_token, &default_storage);
+        listener.owns_default_storage = true;
+        return listener;
+    }
+
+    pub fn adoptInheritedFdWithStorage(fd: i32, has_admin_token: bool, storage: *Storage) !AdminListener {
         if (comptime builtin.os.tag == .windows) return error.UnixSocketUnsupported;
         const kind = core_io.listen_fds.classifySocketPosix(fd);
         switch (kind) {
@@ -189,11 +225,11 @@ pub const AdminListener = struct {
                     return error.InsecureAdminUnixSocket;
                 }
                 const listener = try core_io.unix_listener.UnixListener.fromInheritedFd(@intCast(fd));
-                default_storage.closeAll();
+                storage.closeAll();
                 return .{
                     .mode = .unix,
                     .unix = listener,
-                    .storage = &default_storage,
+                    .storage = storage,
                 };
             },
             .tcp_inet, .tcp_inet6 => {
@@ -206,12 +242,12 @@ pub const AdminListener = struct {
                     .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port },
                 );
                 _ = listener.setListenerNonBlocking();
-                default_storage.closeAll();
+                storage.closeAll();
                 return .{
                     .mode = .loopback_tcp,
                     .tcp = listener,
                     .bound_port = port,
-                    .storage = &default_storage,
+                    .storage = storage,
                 };
             },
             else => return error.InvalidAdminListenAddress,
@@ -233,7 +269,12 @@ pub const AdminListener = struct {
 
     pub fn deinit(self: *AdminListener, io: std.Io) void {
         self.stopAccepting(io);
+        if (self.storage == &default_storage and !self.owns_default_storage) return;
         self.storage.closeAll();
+        if (self.owns_default_storage) {
+            self.owns_default_storage = false;
+            default_storage_in_use.store(false, .release);
+        }
     }
 
     pub fn hasActivePeers(self: *const AdminListener) bool {
@@ -691,6 +732,92 @@ test "parseLoopbackListen enforces loopback-only addresses and preserves IPv6 fa
     try t.expectError(error.AdminListenMustBeLoopback, parseLoopbackListen("[::]:9090"));
     try t.expectError(error.InvalidAdminListenAddress, parseLoopbackListen("127.0.0.1"));
     try t.expectError(error.InvalidAdminListenAddress, parseLoopbackListen(""));
+}
+
+test "AdminListener default storage survives contention and drain, and releases on failure and deinit" {
+    if (comptime builtin.os.tag == .windows) return;
+    const t = std.testing;
+    const io = t.io;
+    const spec = "127.0.0.1:0";
+    try t.expectError(error.AdminListenMustBeLoopback, AdminListener.bindLoopback(io, "0.0.0.0:0"));
+    try t.expectError(error.InvalidUnixSocketPath, AdminListener.bindUnix(io, ""));
+    try t.expectError(error.InvalidAdminListenAddress, AdminListener.adoptInheritedFd(-1, false));
+
+    var first = try AdminListener.bindLoopback(io, spec);
+    errdefer first.deinit(io);
+    var client = try core_io.os_driver.TcpStream.connectIp(io, first.tcp.?.boundIp());
+    defer client.close(io);
+    const peer = first.allocSlot().?;
+    peer.sock = switch (core_io.poller.acceptNonBlocking(first.listenHandle())) {
+        .accepted => |fd| fd,
+        else => return error.AcceptFailed,
+    };
+    peer.active = true;
+
+    try t.expectError(error.DefaultStorageInUse, AdminListener.bindLoopback(io, spec));
+    first.stopAccepting(io);
+    try t.expectError(error.DefaultStorageInUse, AdminListener.bindUnix(io, ""));
+    try t.expectError(error.DefaultStorageInUse, AdminListener.adoptInheritedFd(-1, false));
+    try t.expect(first.hasActivePeers());
+    try t.expect(core_io.listen_fds.isLoopbackSocketPosix(peer.sock));
+
+    first.deinit(io);
+    try t.expect(!peer.active and !core_io.poller.isValid(peer.sock));
+    var next = try AdminListener.bindLoopback(io, spec);
+    defer next.deinit(io);
+    try t.expect(!next.hasActivePeers());
+    next.allocSlot().?.active = true;
+    first.deinit(io);
+    try t.expect(next.hasActivePeers());
+    try t.expectError(error.DefaultStorageInUse, AdminListener.bindLoopback(io, spec));
+}
+
+test "AdminListener caller storage isolates simultaneous loopback, Unix and inherited listeners" {
+    if (comptime builtin.os.tag == .windows) return;
+    const t = std.testing;
+    const io = t.io;
+    const spec = "127.0.0.1:0";
+    var tcp_storage: Storage = .{};
+    var other_storage: Storage = .{};
+    var tcp = try AdminListener.bindLoopbackWithStorage(io, spec, &tcp_storage);
+    defer tcp.deinit(io);
+    try t.expect(tcp.storage == &tcp_storage);
+    const peer = tcp.allocSlot().?;
+    peer.active = true;
+    peer.req_len = 3;
+    @memcpy(peer.req_buf[0..3], "GET");
+
+    var shared = try AdminListener.bindLoopback(io, spec);
+    defer shared.deinit(io);
+    try t.expect(!shared.hasActivePeers());
+    shared.allocSlot().?.active = true;
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [96]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/admin.sock", .{tmp.sub_path});
+        var unix = try AdminListener.bindUnixWithStorage(io, path, &other_storage);
+        defer unix.deinit(io);
+        try t.expect(unix.storage == &other_storage);
+        try t.expect(!unix.hasActivePeers());
+        unix.allocSlot().?.active = true;
+    }
+    try t.expect(!other_storage.slots[0].active);
+    {
+        var source = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        var adopted = AdminListener.adoptInheritedFdWithStorage(source.handle(), false, &other_storage) catch |err| {
+            source.close(io);
+            return err;
+        };
+        defer adopted.deinit(io);
+        try t.expect(adopted.storage == &other_storage);
+        try t.expectEqual(source.bound_addr.port, adopted.bound_port);
+        try t.expect(!adopted.hasActivePeers());
+    }
+    try t.expectError(error.DefaultStorageInUse, AdminListener.bindLoopback(io, spec));
+    try t.expect(shared.hasActivePeers());
+    try t.expect(tcp.hasActivePeers());
+    try t.expectEqualStrings("GET", peer.req_buf[0..peer.req_len]);
 }
 
 test "AdminListener serves GET /admin/health over loopback TCP and respects drain and auth" {
