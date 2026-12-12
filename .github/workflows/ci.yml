@@ -72,7 +72,7 @@ jobs:
           version: 0.17.1
 
       - name: Check formatting
-        run: zig fmt --check packages cmd build.zig examples/hello-server/main.zig examples/hello-server/build.zig examples/sim-demo/main.zig examples/core-https/main.zig examples/core-https/build.zig examples/core-https/build.zig.zon
+        run: zig build fmt-check
 
       - name: Run all package tests (Debug)
         run: zig build test --summary all
@@ -105,10 +105,10 @@ jobs:
       - name: Verify OTLP export to a loopback HTTPS collector with a private test CA
         run: zig build otlp-tls-test
 
-      - name: Verify downstream consumer package build
+      - name: Build standalone HTTP server examples
         run: |
-          cd examples/hello-server
-          zig build
+          (cd examples/hello-server && zig build)
+          (cd examples/blocking-handler && zig build)
 
       - name: Verify core-profile HTTPS consumer against loopback fixture
         run: |
@@ -116,6 +116,9 @@ jobs:
           zig build test --summary all
           zig build
           python3 fixture_test.py zig-out/bin/core-https
+
+      - name: Recheck source formatting with standalone build outputs present
+        run: zig build fmt-check
 
       - name: Live TLS 1.3 H1, H2 and admin smoke test
         run: |

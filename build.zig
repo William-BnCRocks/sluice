@@ -1,6 +1,40 @@
 const std = @import("std");
 
-pub fn build(b: *std.Build) void {
+// Standalone examples fetch dependencies next to their own source. Keep the
+// format check independent of which consumers have already been built.
+fn exampleOutputs(b: *std.Build) ![]const std.Build.LazyPath {
+    if (!b.isRoot()) return &.{};
+    const io = b.graph.io;
+    var examples = b.root.openDir(io, "examples", .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => {
+            b.dependOnDirectoryContents(b.path("."));
+            return &.{};
+        },
+        else => return err,
+    };
+    defer examples.close(io);
+    // An example can fetch dependencies after the root build has been cached.
+    b.dependOnDirectoryContents(b.path("examples"));
+    var outputs: std.ArrayList(std.Build.LazyPath) = .empty;
+    var walker = try examples.walkSelectively(b.allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        const path = b.path(b.pathJoin(&.{ "examples", entry.path }));
+        if (std.mem.eql(u8, entry.basename, ".zig-cache") or
+            std.mem.eql(u8, entry.basename, "zig-out") or
+            std.mem.eql(u8, entry.basename, "zig-pkg"))
+        {
+            try outputs.append(b.allocator, path);
+        } else {
+            b.dependOnDirectoryContents(path);
+            try walker.enter(io, entry);
+        }
+    }
+    return outputs.items;
+}
+
+pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
@@ -681,18 +715,12 @@ pub fn build(b: *std.Build) void {
     const audit_step = b.step("audit", "Check formatting, boundary invariants, package tests, and cross-compile Windows and mobile PIC client targets");
     const fmt_check = b.addFmt(.{
         .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("packages"), b.path("cmd"), b.path("examples"), b.path("tools") },
-        // Standalone consumers fetch their own dependencies alongside their source.
-        .exclude_paths = &.{
-            b.path("examples/hello-server/.zig-cache"),
-            b.path("examples/hello-server/zig-out"),
-            b.path("examples/hello-server/zig-pkg"),
-            b.path("examples/core-https/.zig-cache"),
-            b.path("examples/core-https/zig-out"),
-            b.path("examples/core-https/zig-pkg"),
-        },
+        .exclude_paths = try exampleOutputs(b),
         .check = true,
     });
-    audit_step.dependOn(&fmt_check.step);
+    const fmt_step = b.step("fmt-check", "Check Zig source formatting, including standalone examples");
+    fmt_step.dependOn(&fmt_check.step);
+    audit_step.dependOn(fmt_step);
     const boundary_audit_mod = b.createModule(.{
         .root_source_file = b.path("tools/audit_boundaries.zig"),
         .target = target,
