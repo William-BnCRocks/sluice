@@ -102,11 +102,11 @@ pub const Config = struct {
     otlp_endpoint: ?[]const u8 = null,
     otlp_timeout_ms: u32 = 2_000,
     unknown_sni: http_server.tls_filter.UnknownSniPolicy = .default_certificate,
-    /// Install process-wide SIGTERM/SIGINT handlers that invoke `beginDrain`.
+    /// Default run only. Install process-wide SIGTERM/SIGINT handlers that invoke `beginDrain`.
     /// Embedders managing their own signal loop can set this to `false` and
     /// call `beginDrain()` directly.
     install_signal_handlers: bool = true,
-    /// Adopt systemd `LISTEN_FDS` / `LISTEN_FDNAMES` sockets when present in the environment.
+    /// Default run only. Adopt systemd `LISTEN_FDS` / `LISTEN_FDNAMES` sockets when present in the environment.
     use_inherited_listen_fd: bool = true,
     /// Optional pre-parsed inherited listener set (`LISTEN_FDS` / `LISTEN_FDNAMES`).
     /// When non-null, `run()` adopts matching roles (`https`, `http`, `admin`, `quic`)
@@ -160,7 +160,7 @@ const RunStorage = struct {
 };
 var inherited_listen_fd_consumed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
-/// Signals the running ingress server to stop accepting new connections and
+/// Signals the default ingress server to stop accepting new connections and
 /// drain in-flight requests. The listening socket remains owned and closed
 /// exclusively by the `run()` loop thread.
 pub fn beginDrain() void {
@@ -255,7 +255,57 @@ pub const CancelationSignalMask = struct {
     }
 };
 
-/// Starts and runs the ingress server until `beginDrain()` is called, a
+/// Allocate at a stable address (normally on the heap) and call init once.
+/// Each Server contains a full pump and fixed listener buffers. Never copy
+/// a live Server or release its storage before run returns.
+pub const Server = struct {
+    lifecycle: Lifecycle,
+    pump: state.ServerPump,
+    control: state.Control,
+    traffic: state.Traffic,
+    routing: state.Routing,
+    responses: state.Responses,
+    admin: admin_listener.Storage,
+    companion: http_companion.Storage,
+
+    /// Initialize in place. Run initializes the pump, routes and control
+    /// state before first use. No allocation or matching deinit is needed.
+    pub fn init(self: *Server) void {
+        self.lifecycle = .{};
+        self.traffic = .{};
+        self.responses = .{};
+        self.admin = .{};
+        self.companion = .{};
+    }
+
+    /// Joins all workers and releases listeners before returning. Overlapping
+    /// calls on this server return error.AlreadyRunning. Only the default run
+    /// installs signal handlers or consumes LISTEN_FDS. Supply a distinct
+    /// config.inherited_fds set explicitly to adopt sockets here.
+    pub fn run(self: *Server, allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
+        var local = config;
+        local.install_signal_handlers = false;
+        local.use_inherited_listen_fd = false;
+        return runOwned(allocator, io, local, .{
+            .lifecycle = &self.lifecycle,
+            .pump = &self.pump,
+            .control = &self.control,
+            .traffic = &self.traffic,
+            .routing = &self.routing,
+            .responses = &self.responses,
+            .admin = &self.admin,
+            .companion = &self.companion,
+        });
+    }
+
+    /// May be called from another thread. Idle servers ignore drain
+    /// requests. Use config.stop_requested to cancel before run starts.
+    pub fn beginDrain(self: *Server) void {
+        self.lifecycle.requestDrain();
+    }
+};
+
+/// Starts and runs the default ingress server until `beginDrain()` is called, a
 /// shutdown signal arrives (when `install_signal_handlers` is true), or
 /// `max_requests` is reached.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
@@ -275,8 +325,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     defer std.debug.assert(responses.inUse() == 0);
     defer std.debug.assert(traffic.live_scrapes.load(.acquire) == 0);
 
-    // Deferred first so it runs last: after the UDP worker cancel defers below,
-    // and before the runtime restores signal dispositions when run returns.
+    // Restore the calling thread's mask after both UDP workers have stopped.
     const cancelation_mask = CancelationSignalMask.unblock();
     defer cancelation_mask.restore();
     control.reset();
@@ -894,6 +943,19 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     }
 }
 
+test "drain during startup survives reset and expires on shutdown" {
+    var lifetime: Lifecycle = .{};
+    lifetime.requestDrain();
+    try lifetime.enter();
+    lifetime.requestDrain();
+    try std.testing.expectError(error.AlreadyRunning, lifetime.enter());
+    try std.testing.expectEqual(.draining, lifetime.phase.load(.acquire));
+    lifetime.leave();
+    try lifetime.enter();
+    defer lifetime.leave();
+    try std.testing.expectEqual(.running, lifetime.phase.load(.acquire));
+}
+
 test "required HTTP/3 startup failure leaves all readiness ports unpublished" {
     if (!build_options.enable_tls or builtin.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
@@ -1204,6 +1266,7 @@ test "ingress.run serves ACME HTTP-01 and HTTPS redirects on companion http_list
 }
 
 test {
+    _ = @import("ownership_test.zig");
     _ = @import("admin_listener.zig");
     _ = @import("http_companion.zig");
     _ = @import("server_test.zig");
@@ -1347,6 +1410,39 @@ fn bindDetachedLoopbackTcpFd(io: std.Io) !struct { fd: i32, port: u16 } {
     const port = listener.bound_addr.port;
     const dup_fd = try core_io.listen_fds.dupFdPosix(@intCast(listener.handle()));
     return .{ .fd = dup_fd, .port = port };
+}
+
+test "caller-owned server recovers from failed startup and adopts only explicit listeners" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const server = try std.testing.allocator.create(Server);
+    defer std.testing.allocator.destroy(server);
+    server.init();
+    const stop = std.atomic.Value(bool).init(true);
+    var port = std.atomic.Value(u16).init(0);
+    const consumed = inherited_listen_fd_consumed.load(.acquire);
+    try std.testing.expectError(error.InvalidHttpListenAddress, server.run(std.testing.allocator, io, .{
+        .port = 0,
+        .bound_port = &port,
+        .admin_listen = "127.0.0.1:0",
+        .http_listen = "bad-address",
+        .stop_requested = &stop,
+    }));
+    try std.testing.expectEqual(0, port.load(.acquire));
+    const socket = try bindDetachedLoopbackTcpFd(io);
+    const set = try core_io.listen_fds.ActivationSet.fromSlice(&.{
+        .{ .fd = socket.fd, .name = "https" },
+    });
+    try server.run(std.testing.allocator, io, .{
+        .port = 0,
+        .bound_port = &port,
+        .admin_listen = "127.0.0.1:0",
+        .http_listen = "127.0.0.1:0",
+        .inherited_fds = set,
+        .stop_requested = &stop,
+    });
+    try std.testing.expectEqual(socket.port, port.load(.acquire));
+    try std.testing.expectEqual(consumed, inherited_listen_fd_consumed.load(.acquire));
 }
 
 test "ingress.run adopts named LISTEN_FDS (https, http, admin) and closes unused fds" {
