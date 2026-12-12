@@ -85,6 +85,10 @@ fn choose(random: *std.Random.SplitMix64, sizes: []const usize) usize {
 /// Any byte or EOF discrepancy fails immediately. StepLimit means the streams
 /// did not both reach EOF and drain all pending work in time.
 pub fn run(seed: u64) !u64 {
+    return runSchedule(seed, true);
+}
+
+fn runSchedule(seed: u64, extended: bool) !u64 {
     var random = std.Random.SplitMix64.init(seed);
     const sizes = [_]usize{ 1, mss - 1, mss, mss + 1, ring - 1, ring, ring + 1 };
     const request_sizes = [_]usize{0} ++ sizes ++ [_]usize{ 127, 128, 129, 191, 192, 193 };
@@ -105,35 +109,72 @@ pub fn run(seed: u64) !u64 {
         .stall_read_until_ns = 11,
     });
     var b = Stream.initEstablished(addr_b, addr_a, 1, .{ .stall_read_until_ns = 8 });
-    var net = Net.init(seed, .{ .drop_pct = 15, .min_delay_ns = 1, .max_jitter_ns = 5 });
+    var net = Net.init(seed, .{
+        .drop_pct = 15,
+        .min_delay_ns = 1,
+        .max_jitter_ns = 5,
+        .dup_pct = if (extended) 15 else 0,
+    });
+    if (extended) {
+        try net.dropNext(addr_a, addr_b, @intCast(1 + seed % 3));
+        // Only control packets fit in the return direction until the path recovers.
+        var narrow = net.faults;
+        narrow.mtu_bytes = core_io.sim_stream_net.header_bytes;
+        try net.setLinkFaults(addr_b, addr_a, narrow);
+        if (seed % 2 == 0) {
+            // Start an empty, synchronized return stream just before sequence wrap.
+            const seq = @as(u32, std.math.maxInt(u32)) - @as(u32, @intCast(seed % ring));
+            b.send_base = seq;
+            b.send_sent = seq;
+            b.send_next = seq;
+            b.bytes_written = seq;
+            a.recv_read = seq;
+            a.recv_next = seq;
+            a.bytes_read = seq;
+        }
+    }
     var hash = Hash.init();
     for (0..1024) |tick| {
+        if (extended) switch (tick) {
+            3 => try net.setNodeClockOffset(addr_a, -3),
+            7 => if (!net.clearLinkFaults(addr_b, addr_a)) return error.MissingOverride,
+            12 => try net.setNodeClockOffset(addr_a, 0),
+            else => {},
+        };
+        const now_a = net.nodeNowNs(addr_a);
         const at_a = a.pollNet(&net);
         const at_b = b.pollNet(&net);
         hash.update(&.{ @intCast(at_a), @intCast(at_b) });
 
-        try forward.send(&a, net.now_ns, request_len, choose(&random, &sizes), &hash);
+        try forward.send(&a, now_a, request_len, choose(&random, &sizes), &hash);
         try forward.receive(&b, net.now_ns, choose(&random, &sizes), &hash);
         // Force a partial write, then reserve the reply tail until the request EOF.
         const limit = if (forward.eof) reply_len else reply_len - ring;
         const offer = if (tick == 0) ring + 1 else choose(&random, &sizes);
         try reverse.send(&b, net.now_ns, limit, offer, &hash);
-        try reverse.receive(&a, net.now_ns, choose(&random, &sizes), &hash);
+        try reverse.receive(&a, now_a, choose(&random, &sizes), &hash);
 
         a.step(&net);
         b.step(&net);
         a.assertInvariants();
         b.assertInvariants();
         if (!net.checkAccountingInvariant()) return error.PacketAccounting;
+        net.assertInvariants();
         hash.update(&.{@intCast(net.queued_count)});
         if (forward.eof and reverse.eof and a.isClosedCleanly() and b.isClosedCleanly() and
             !a.hasPendingWork() and !b.hasPendingWork() and net.queued_count == 0)
         {
+            if (a.bytes_written != b.bytes_read or b.bytes_written != a.bytes_read) return error.ByteAccounting;
             return hash.final();
         }
         net.advanceClock(1);
     }
     return error.StepLimit;
+}
+
+test "replay pins wrap and ordinary sequences with all network faults active" {
+    try std.testing.expectEqual(0x50ae24b37ce6386a, try run(0));
+    try std.testing.expectEqual(0xfa4cfb72fbffe923, try run(101));
 }
 
 test "duplex replay is stable across MSS, ring and empty request boundaries" {
@@ -144,9 +185,9 @@ test "duplex replay is stable across MSS, ring and empty request boundaries" {
         .{ .seed = std.math.maxInt(u64), .hash = 0x975a659f86cba659 },
     };
     for (cases) |case| {
-        const hash = try run(case.seed);
+        const hash = try runSchedule(case.seed, false);
         try std.testing.expectEqual(case.hash, hash);
-        try std.testing.expectEqual(hash, try run(case.seed));
+        try std.testing.expectEqual(hash, try runSchedule(case.seed, false));
     }
 }
 

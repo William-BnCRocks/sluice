@@ -28,6 +28,9 @@ jobs:
           python fixture_test.py zig-out/bin/core-https.exe --windows-runner-root
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Compare deterministic streams with Windows loopback
+        run: zig build test-core-io test-sim -Dprofile=core -j2 --summary all
+
   profile-matrix:
     runs-on: ubuntu-latest
     strategy:
@@ -42,6 +45,24 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+
+      - name: Check deterministic stream replay
+        if: matrix.profile == 'core'
+        run: |
+          count=64
+          if [ "${{ github.event_name }}" = schedule ]; then count=10000; fi
+          set -o pipefail
+          zig build sim-check -Dprofile=core -- --count "$count" 2>&1 | tee "$RUNNER_TEMP/debug.log"
+          if [ "$count" = 10000 ]; then
+            zig build sim-check -Dprofile=core -Doptimize=ReleaseSafe -- --count "$count" 2>&1 | tee "$RUNNER_TEMP/safe.log"
+            grep '^SimStream ' "$RUNNER_TEMP/debug.log" > "$RUNNER_TEMP/debug.digest"
+            grep '^SimStream ' "$RUNNER_TEMP/safe.log" > "$RUNNER_TEMP/safe.digest"
+            diff -u "$RUNNER_TEMP/debug.digest" "$RUNNER_TEMP/safe.digest"
+          fi
+
+      - name: Verify that replay catches planted stream errors
+        if: matrix.profile == 'core' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: python3 tests/sim_mutations.py
 
       - name: Run tests (-Dprofile=${{ matrix.profile }})
         run: zig build test -Dprofile=${{ matrix.profile }} --summary all
