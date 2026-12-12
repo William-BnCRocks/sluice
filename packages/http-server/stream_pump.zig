@@ -1151,6 +1151,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return io_ops.continueAndBufferRequestHttp1(self, conn_id);
         }
 
+        /// Copies a complete wire response before returning. Above tx_buf_bytes,
+        /// returns BufferTooSmall without consuming the request. Use respondRawOwned
+        /// to stream larger responses. A filter failure closes the connection.
         pub fn respondRaw(self: *Self, conn_id: ConnId, wire_bytes: []const u8) !void {
             return io_ops.respondRaw(self, conn_id, wire_bytes);
         }

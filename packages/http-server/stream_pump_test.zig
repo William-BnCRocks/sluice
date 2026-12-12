@@ -25,6 +25,54 @@ const c = stream_pump.c;
 const h2DataReadCb = stream_pump.h2DataReadCb;
 const normalizeDechunkedRequest = stream_pump.normalizeDechunkedRequest;
 
+test "respondRaw rejects oversized replies before consuming the request and copies exactly the limit" {
+    var pump = try HttpPump(1, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+    const conn = try pump.openConn(0);
+    _ = pump.pollEvent();
+    const request = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
+    _ = try pump.feedRaw(conn, request, 1);
+    const ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ev == .http_request);
+    var reply: [40_042]u8 = undefined;
+    for (&reply, 0..) |*byte, i| byte.* = @truncate(i);
+    var scratch: [513]u8 = undefined;
+    for ([_]usize{ tx_buf_bytes + 1, reply.len }) |len| {
+        try std.testing.expectError(error.BufferTooSmall, pump.respondRaw(conn, reply[0..len]));
+        try std.testing.expectEqual(@as(usize, 0), pump.drainRaw(conn, &scratch));
+        try std.testing.expectEqualStrings(request, pump.requestBytes(ev.http_request) orelse return error.TestUnexpectedResult);
+    }
+    try pump.respondRaw(conn, reply[0..tx_buf_bytes]);
+    var offset: usize = 0;
+    while (offset < tx_buf_bytes) {
+        const n = pump.drainRaw(conn, &scratch);
+        try std.testing.expect(n > 0 and offset + n <= tx_buf_bytes);
+        try std.testing.expectEqualSlices(u8, reply[offset..][0..n], scratch[0..n]);
+        offset += n;
+    }
+    const closed = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(closed == .closed and closed.closed.reason == .response_sent);
+}
+
+test "respondRaw closes a stalled filter without publishing the accepted prefix" {
+    var pump = try HttpPump(1, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+    const conn = try pump.openConn(0);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(conn, "GET / HTTP/1.1\r\nHost: local\r\n\r\n", 1);
+    const req = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(req == .http_request);
+    // Leave exactly one byte of capacity across the pump and filter.
+    const slot = &pump.slots[0];
+    slot.tx_len = tx_buf_bytes;
+    slot.filter.tx_len = tx_buf_bytes - 1;
+    try std.testing.expectError(error.WriteStalled, pump.respondRaw(conn, "ab"));
+    const closed = pump.pollEvent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(closed == .closed and closed.closed.reason == .body_stream_error);
+    var out: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), pump.drainRaw(conn, &out));
+}
+
 test "HTTP/1 response handoff reports its formatted status and releases the replaced stream" {
     var pump = try HttpPump(2, 8).init(std.testing.io, .{});
     defer pump.deinit();

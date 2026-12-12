@@ -422,6 +422,16 @@ pub fn build(b: *std.Build) !void {
     b.installArtifact(server_exe);
 
     // Runnable hardened outbound TLS 1.3 HTTP/1.1 client with SSRF IP guard & mTLS.
+    const cli_http1_mod = b.createModule(.{
+        .root_source_file = b.path("cmd/http1_exchange.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core_io", .module = core_io_mod },
+            .{ .name = "client", .module = client_mod },
+            .{ .name = "http_wire", .module = http_wire_mod },
+        },
+    });
     const client_cli_mod = b.createModule(.{
         .root_source_file = b.path("cmd/sluice-client/main.zig"),
         .target = target,
@@ -435,6 +445,7 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "build_options", .module = build_options_mod },
         },
     });
+    client_cli_mod.addImport("cli_http1", cli_http1_mod);
     const client_exe = b.addExecutable(.{
         .name = "sluice-client",
         .root_module = client_cli_mod,
@@ -455,6 +466,7 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "build_options", .module = build_options_mod },
         },
     });
+    load_cli_mod.addImport("cli_http1", cli_http1_mod);
     const load_exe = b.addExecutable(.{
         .name = "sluice-load",
         .root_module = load_cli_mod,

@@ -8,6 +8,7 @@ const pki = @import("pki");
 const client = @import("client");
 const http_wire = @import("http_wire");
 
+const cli_http1 = @import("cli_http1");
 const c = http_wire.c_cores.c;
 
 fn parseIpv4(raw: []const u8) ![4]u8 {
@@ -21,42 +22,6 @@ fn parseIpv4(raw: []const u8) ![4]u8 {
     }
     if (idx != 4) return error.InvalidIpv4;
     return out;
-}
-
-fn parseContentLength(head: []const u8) usize {
-    var lines = std.mem.splitSequence(u8, head, "\r\n");
-    _ = lines.next();
-    while (lines.next()) |line| {
-        if (line.len == 0) break;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const k = std.mem.trim(u8, line[0..colon], " \t");
-        if (std.ascii.eqlIgnoreCase(k, "Content-Length")) {
-            const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            return std.fmt.parseInt(usize, v, 10) catch 0;
-        }
-    }
-    return 0;
-}
-
-fn readFramedHttp1Response(ssl: *c.SSL, resp_buf: []u8) usize {
-    var total: usize = 0;
-    var expected_total: ?usize = null;
-    for (0..64) |_| {
-        if (total >= resp_buf.len) break;
-        const n = c.SSL_read(ssl, resp_buf[total..].ptr, @intCast(resp_buf.len - total));
-        if (n <= 0) break;
-        total += @intCast(n);
-        if (expected_total == null) {
-            if (std.mem.indexOf(u8, resp_buf[0..total], "\r\n\r\n")) |pos| {
-                const cl = parseContentLength(resp_buf[0..pos]);
-                expected_total = pos + 4 + cl;
-            }
-        }
-        if (expected_total) |exp| {
-            if (total >= exp) break;
-        }
-    }
-    return total;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -208,8 +173,8 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var stream = connected_stream orelse return error.ConnectFailed;
-    defer stream.close(io);
+    if (connected_stream == null) return error.ConnectFailed;
+    defer if (connected_stream) |*pending| pending.close(io);
 
     var connected_host_buf: [16]u8 = undefined;
     const connected_host = try std.fmt.bufPrint(
@@ -224,57 +189,45 @@ pub fn main(init: std.process.Init) !void {
     defer tls.ctx.freeCtx(ssl_ctx_raw);
     const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(ssl_ctx_raw));
 
-    const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
-    defer c.SSL_free(ssl);
-
-    try tls.ctx.bindPeerIdentity(ssl, verify_identity_name, verify_peer);
-
-    if (c.SSL_set_fd(ssl, stream.handle()) != 1) return error.SslFdFailed;
-    if (c.SSL_connect(ssl) != 1) return error.TlsHandshakeFailed;
-
-    var pool = client.ConnectionPool(16).init(60_000_000_000);
-    const host_hash: u64 = (@as(u64, std.mem.readInt(u32, &connected_ip, .big)) << 16) | @as(u64, connected_port);
     var pool_hits: u32 = 0;
     var pool_misses: u32 = 0;
-
-    var req_buf: [1024]u8 = undefined;
     var resp_buf: [8192]u8 = undefined;
-    var last_len: usize = 0;
-
+    var last: cli_http1.Result = undefined;
     var req_idx: u32 = 0;
-    while (req_idx < requests_count) : (req_idx += 1) {
-        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-        if (pool.acquire(host_hash, now_ns) != null) {
+    while (req_idx < requests_count) {
+        // Reconnect to the same selected endpoint, including after fallback.
+        var stream = connected_stream orelse try core_io.os_driver.TcpStream.connectBounded(
+            io,
+            .{ .ip_v4 = connected_ip, .port = connected_port },
+            std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s,
+            null,
+        );
+        connected_stream = null;
+        defer stream.close(io);
+        stream.setTimeouts(5_000, 5_000);
+        const ssl = c.SSL_new(ssl_ctx) orelse return error.SslInitFailed;
+        defer c.SSL_free(ssl);
+        try tls.ctx.bindPeerIdentity(ssl, verify_identity_name, verify_peer);
+        if (c.SSL_set_fd(ssl, stream.handle()) != 1) return error.SslFdFailed;
+        if (c.SSL_connect(ssl) != 1) return error.TlsHandshakeFailed;
+        if (!stream.setNonBlocking()) return error.SocketModeFailed;
+
+        pool_misses += 1;
+        while (req_idx < requests_count) {
+            const is_last = req_idx + 1 == requests_count;
+            last = if (is_last)
+                try cli_http1.get(io, &stream, ssl, verify_identity_name, path, false, traceparent, &resp_buf, .capture)
+            else
+                try cli_http1.get(io, &stream, ssl, verify_identity_name, path, true, traceparent, &resp_buf, .discard);
+            req_idx += 1;
+            if (is_last or !last.reusable) break;
             pool_hits += 1;
-        } else {
-            pool_misses += 1;
         }
-
-        const is_last = (req_idx + 1 == requests_count);
-        const conn_hdr: []const u8 = if (is_last) "close" else "keep-alive";
-        const req = if (traceparent) |tp|
-            try std.fmt.bufPrint(
-                &req_buf,
-                "GET {s} HTTP/1.1\r\nHost: {s}\r\ntraceparent: {s}\r\nConnection: {s}\r\n\r\n",
-                .{ path, verify_identity_name, tp, conn_hdr },
-            )
-        else
-            try std.fmt.bufPrint(
-                &req_buf,
-                "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: {s}\r\n\r\n",
-                .{ path, verify_identity_name, conn_hdr },
-            );
-        if (c.SSL_write(ssl, req.ptr, @intCast(req.len)) <= 0) return error.TlsWriteFailed;
-        last_len = readFramedHttp1Response(ssl, &resp_buf);
-        try pool.release(host_hash, 1, now_ns);
+        _ = c.SSL_shutdown(ssl);
     }
-    _ = c.SSL_shutdown(ssl);
 
-    const raw = resp_buf[0..last_len];
-    const body_sep = std.mem.indexOf(u8, raw, "\r\n\r\n");
-    const status_end = std.mem.indexOf(u8, raw, "\r\n") orelse raw.len;
-    const status_line = raw[0..status_end];
-    const body = if (body_sep) |sep| raw[sep + 4 ..] else "";
+    const status_line = last.status_line;
+    const body = last.body;
     if (requests_count > 1) {
         std.debug.print("{s} | {s} (pool_hits={d} pool_misses={d})\n", .{ status_line, body, pool_hits, pool_misses });
     } else {
