@@ -488,7 +488,7 @@ test "a stalled collector lookup leaves requests, metrics and pulls responsive a
     worker_live = false;
     exporter.shutdown(io, &worker);
     try std.testing.expect(stopping.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 2_000);
-    try std.testing.expect(telemetry.otlp_resolve.helperReleased(exporter.resolver.last_helper.load(.acquire)));
+    try std.testing.expect(exporter.resolver.observedRelease(exporter.resolver.last_helper.load(.acquire)));
     try std.testing.expect(!telemetry.otlp_resolve.unreapedChildExists());
     const s = exporter.stats();
     try std.testing.expectEqual(s.accepted, s.dropped_export_failed);

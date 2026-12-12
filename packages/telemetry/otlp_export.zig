@@ -1520,7 +1520,7 @@ fn expectHeader(collector: *Collector, io: std.Io, line: []const u8) !void {
 fn expectReaped(exporter: anytype) !void {
     const id = exporter.resolver.last_helper.load(.acquire);
     if (id == 0) return error.NoHelperStarted;
-    try std.testing.expect(otlp_resolve.helperReleased(id));
+    try std.testing.expect(exporter.resolver.observedRelease(id));
     try std.testing.expect(!otlp_resolve.unreapedChildExists());
 }
 
