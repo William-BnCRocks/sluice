@@ -226,25 +226,26 @@ fn workerH3(ctx: WorkerCtx) void {
     }
 }
 
-fn workerKeepAlive(ctx: WorkerCtx) void {
+// Only request a replacement session after claiming and recording a sample.
+fn workerKeepAlive(ctx: WorkerCtx) bool {
     var resp_buf: [http_wire.header_bytes_max]u8 = undefined;
 
     var stream = core_io.os_driver.TcpStream.connect(ctx.io, .{ .ip_v4 = ctx.ip, .port = ctx.port }) catch {
         while (g_next_req.fetchAdd(1, .acq_rel) < ctx.total_requests) {
             _ = g_errors.fetchAdd(1, .monotonic);
         }
-        return;
+        return false;
     };
     defer stream.close(ctx.io);
     if (ctx.proto == .h1) stream.setTimeouts(5_000, 5_000);
 
-    const ssl = c.SSL_new(ctx.ssl_ctx orelse return) orelse return;
+    const ssl = c.SSL_new(ctx.ssl_ctx orelse return false) orelse return false;
     defer c.SSL_free(ssl);
     tls.ctx.bindPeerIdentity(ssl, ctx.verify_name, ctx.verify_peer) catch {
         while (g_next_req.fetchAdd(1, .acq_rel) < ctx.total_requests) {
             _ = g_errors.fetchAdd(1, .monotonic);
         }
-        return;
+        return false;
     };
     if (build_options.enable_h2 and ctx.proto == .h2) {
         const alpn = "\x02h2";
@@ -258,20 +259,20 @@ fn workerKeepAlive(ctx: WorkerCtx) void {
         while (g_next_req.fetchAdd(1, .acq_rel) < ctx.total_requests) {
             _ = g_errors.fetchAdd(1, .monotonic);
         }
-        return;
+        return false;
     }
     defer _ = c.SSL_shutdown(ssl);
 
     if (build_options.enable_h2 and ctx.proto == .h2) {
         var st = H2ClientState{};
         var cbs: ?*c.nghttp2_session_callbacks = null;
-        if (c.nghttp2_session_callbacks_new(&cbs) != 0) return;
+        if (c.nghttp2_session_callbacks_new(&cbs) != 0) return false;
         defer c.nghttp2_session_callbacks_del(cbs);
         c.nghttp2_session_callbacks_set_on_header_callback(cbs, h2CliOnHeader);
         c.nghttp2_session_callbacks_set_on_stream_close_callback(cbs, h2CliOnStreamClose);
 
         var sess: ?*c.nghttp2_session = null;
-        if (c.nghttp2_session_client_new(&sess, cbs, &st) != 0) return;
+        if (c.nghttp2_session_client_new(&sess, cbs, &st) != 0) return false;
         defer c.nghttp2_session_del(sess);
         _ = c.nghttp2_submit_settings(sess, c.NGHTTP2_FLAG_NONE, null, 0);
 
@@ -295,9 +296,10 @@ fn workerKeepAlive(ctx: WorkerCtx) void {
             const t1 = std.Io.Clock.awake.now(ctx.io);
             const dur_ns: u64 = @intCast(@max(1, t0.durationTo(t1).nanoseconds));
             recordSample(if (result) |r| r.status else 0, dur_ns);
-            if (result == null or !result.?.reusable) return;
+            if (result == null or !result.?.reusable) return true;
         }
     }
+    return false;
 }
 
 fn workerMain(ctx: WorkerCtx) void {
@@ -306,10 +308,10 @@ fn workerMain(ctx: WorkerCtx) void {
         return;
     }
     if (ctx.keep_alive) {
-        workerKeepAlive(ctx);
-        // A failed or server-closed HTTP/1 session cannot carry another request.
-        // Finish any unclaimed samples on fresh sessions without retrying a sample.
-        if (ctx.proto == .h2 or g_next_req.load(.acquire) >= ctx.total_requests) return;
+        while (g_next_req.load(.acquire) < ctx.total_requests) {
+            if (!workerKeepAlive(ctx)) break;
+        }
+        return;
     }
 
     var resp_buf: [http_wire.header_bytes_max]u8 = undefined;

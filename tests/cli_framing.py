@@ -19,10 +19,37 @@ SHORT = (b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n", b"short")
 # Larger than the load generator's original 4 KiB read buffer. The next
 # response must begin at a status line, even when several reads were needed.
 FIRST = (b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n", b"x" * 5000)
+CLOSE = (b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",)
 
 
-def exercise(context, ca, binary, load, reuse, truncated):
-    count = 2 if reuse else 1
+def serve_connection(context, listener, responses, require_keep_alive):
+    raw, _ = listener.accept()
+    with raw:
+        raw.settimeout(5)
+        with context.wrap_socket(raw, server_side=True) as conn:
+            for pieces in responses:
+                request = bytearray()
+                while b"\r\n\r\n" not in request:
+                    data = conn.recv(4096)
+                    assert data and len(request) < 8192, request
+                    request.extend(data)
+                assert request.startswith(b"GET "), request
+                if require_keep_alive:
+                    assert b"connection: keep-alive" in request.lower().split(b"\r\n"), request
+                for piece in pieces:
+                    conn.sendall(piece)
+            # Send TLS close_notify even for the incomplete HTTP body.
+            # A client reporting an error may close without replying.
+            try:
+                conn.unwrap().close()
+            except (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError):
+                pass
+
+
+def exercise(context, ca, binary, load, reuse, truncated, replace=False):
+    final = SHORT if truncated else CHUNKED
+    responses = (FIRST, final) if reuse else (final,)
+    count = len(responses) + int(replace)
     with socket.create_server(("127.0.0.1", 0)) as listener:
         listener.settimeout(5)
         args = [binary, "--port", str(listener.getsockname()[1]), "--cacert", ca, "-n", str(count)]
@@ -34,26 +61,9 @@ def exercise(context, ca, binary, load, reuse, truncated):
             args.append("--allow-loopback")
         with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
             try:
-                raw, _ = listener.accept()
-                with raw:
-                    raw.settimeout(5)
-                    with context.wrap_socket(raw, server_side=True) as conn:
-                        for index in range(count):
-                            request = bytearray()
-                            while b"\r\n\r\n" not in request:
-                                data = conn.recv(4096)
-                                assert data and len(request) < 8192, (args, index, request)
-                                request.extend(data)
-                            assert request.startswith(b"GET "), request
-                            pieces = FIRST if index + 1 < count else (SHORT if truncated else CHUNKED)
-                            for piece in pieces:
-                                conn.sendall(piece)
-                        # Send TLS close_notify even for the incomplete HTTP body.
-                        # A client reporting an error may close without replying.
-                        try:
-                            conn.unwrap().close()
-                        except (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError):
-                            pass
+                if replace:
+                    serve_connection(context, listener, (CLOSE,), require_keep_alive=True)
+                serve_connection(context, listener, responses, require_keep_alive=load and reuse)
                 output = proc.communicate(timeout=5)[0].decode()
             finally:
                 if proc.poll() is None:
@@ -79,7 +89,10 @@ def main(client, load):
             for reuse in (False, True):
                 for truncated in (False, True):
                     exercise(context, ca, binary, is_load, reuse, truncated)
-        print("Both TLS CLIs passed all eight HTTP/1 framing cases.")
+        # After a server-requested close, keep pooling on the replacement
+        # connection. Both remaining requests must use that same socket.
+        exercise(context, ca, load, load=True, reuse=True, truncated=False, replace=True)
+        print("Both TLS CLIs passed all nine HTTP/1 framing cases.")
 
 
 if __name__ == "__main__":
