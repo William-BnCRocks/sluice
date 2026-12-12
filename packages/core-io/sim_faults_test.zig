@@ -225,6 +225,27 @@ test "SimNet local clocks saturate and move backward independently of global del
     try testing.expectEqual(15, sim.nodeNowNs(b));
 }
 
+test "SimStream disabled stalls allow negative node clocks, including the minimum tick" {
+    var sim = io.SimNet(4).init(42, .{ .min_delay_ns = 0, .max_jitter_ns = 0 });
+    try sim.setNodeClockOffset(a, std.math.minInt(i64));
+    try sim.setNodeClockOffset(b, -1);
+    const Stream = io.SimStream(.{});
+    var sender = Stream.initEstablished(a, b, 1, .{});
+    var receiver = Stream.initEstablished(b, a, 1, .{});
+    try testing.expectEqual(1, try sender.write(sim.nodeNowNs(a), "X"));
+    sender.step(&sim);
+    try testing.expectEqual(1, receiver.pollNet(&sim));
+    var out: [1]u8 = undefined;
+    receiver.faults.stall_read_until_ns = 0;
+    try testing.expectError(error.WouldBlock, receiver.read(sim.nodeNowNs(b), &out));
+    receiver.faults = .{};
+    try testing.expectEqual(1, try receiver.read(sim.nodeNowNs(b), &out));
+    try testing.expectEqualSlices(u8, "X", &out);
+    sender.faults.stall_write_until_ns = 0;
+    try testing.expectError(error.WouldBlock, sender.write(-1, "Y"));
+    try testing.expectEqual(1, try sender.write(0, "Y"));
+}
+
 test "SimNet delivery saturates at the last global tick for both copies" {
     const max = std.math.maxInt(i64);
     var sim = io.SimNet(2).init(13, .{ .min_delay_ns = max, .max_jitter_ns = max, .dup_pct = 100 });

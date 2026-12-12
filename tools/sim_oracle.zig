@@ -71,6 +71,7 @@ const Direction = struct {
         if (n > out.len) return error.InvalidReadCount;
         if (now < dst.faults.stall_read_until_ns) return error.ReadDuringStall;
         try self.observe(out[0..n]);
+        if (n == 0 and !dst.peer_fin_delivered) return error.EofBeforeFin;
         hash.update(&.{ @intCast(out.len), @intCast(n) });
         hash.update(out[0..n]);
     }
@@ -81,7 +82,8 @@ fn choose(random: *std.Random.SplitMix64, sizes: []const usize) usize {
 }
 
 /// Replay one bounded duplex schedule. Returns the FNV-1a hash of the ordered
-/// poll counts, write and read outcomes, observed bytes and queue depths.
+/// poll counts, write and read outcomes, observed bytes, queue depths and
+/// final packet counters.
 /// Any byte or EOF discrepancy fails immediately. StepLimit means the streams
 /// did not both reach EOF and drain all pending work in time.
 pub fn run(seed: u64) !u64 {
@@ -136,7 +138,7 @@ fn runSchedule(seed: u64, extended: bool) !u64 {
     var hash = Hash.init();
     for (0..1024) |tick| {
         if (extended) switch (tick) {
-            3 => try net.setNodeClockOffset(addr_a, -3),
+            3 => try net.setNodeClockOffset(addr_a, -4),
             7 => if (!net.clearLinkFaults(addr_b, addr_a)) return error.MissingOverride,
             12 => try net.setNodeClockOffset(addr_a, 0),
             else => {},
@@ -158,13 +160,22 @@ fn runSchedule(seed: u64, extended: bool) !u64 {
         b.step(&net);
         a.assertInvariants();
         b.assertInvariants();
-        if (!net.checkAccountingInvariant()) return error.PacketAccounting;
+        if (!net.checkAccountingInvariant() or a.packets_tx + b.packets_tx != net.packets_sent or
+            a.packets_rx + b.packets_rx != net.packets_delivered) return error.PacketAccounting;
         net.assertInvariants();
         hash.update(&.{@intCast(net.queued_count)});
         if (forward.eof and reverse.eof and a.isClosedCleanly() and b.isClosedCleanly() and
             !a.hasPendingWork() and !b.hasPendingWork() and net.queued_count == 0)
         {
             if (a.bytes_written != b.bytes_read or b.bytes_written != a.bytes_read) return error.ByteAccounting;
+            for ([_]u64{
+                net.packets_sent,       net.packets_delivered,     net.packets_dropped,
+                net.packets_duplicated, net.duplicates_suppressed, net.packets_rejected,
+            }) |count| {
+                var bytes: [8]u8 = undefined;
+                std.mem.writeInt(u64, &bytes, count, .little);
+                hash.update(&bytes);
+            }
             return hash.final();
         }
         net.advanceClock(1);
@@ -173,16 +184,18 @@ fn runSchedule(seed: u64, extended: bool) !u64 {
 }
 
 test "replay pins wrap and ordinary sequences with all network faults active" {
-    try std.testing.expectEqual(0x50ae24b37ce6386a, try run(0));
-    try std.testing.expectEqual(0xfa4cfb72fbffe923, try run(101));
+    try std.testing.expectEqual(0x438b5e3be564e044, try run(0));
+    // Seed 23 sends an empty request and loses the first three forward packets.
+    try std.testing.expectEqual(0xdc8ebcb98830b560, try run(23));
+    try std.testing.expectEqual(0xa56596840900a877, try run(101));
 }
 
 test "duplex replay is stable across MSS, ring and empty request boundaries" {
     const cases = [_]struct { seed: u64, hash: u64 }{
-        .{ .seed = 0, .hash = 0x712e29407c422346 },
-        .{ .seed = 2, .hash = 0xf49081418e62c884 },
-        .{ .seed = 6, .hash = 0x2d55654f37630532 },
-        .{ .seed = std.math.maxInt(u64), .hash = 0x975a659f86cba659 },
+        .{ .seed = 0, .hash = 0x82cb31a3b6fd496a },
+        .{ .seed = 2, .hash = 0x07871a31f4e9301a },
+        .{ .seed = 6, .hash = 0x57d3c814cb457eb2 },
+        .{ .seed = std.math.maxInt(u64), .hash = 0x9a80a29641a2fe59 },
     };
     for (cases) |case| {
         const hash = try runSchedule(case.seed, false);

@@ -130,7 +130,7 @@ Each seed starts two fresh runs. They transfer independent byte sequences in bot
 
 Use `dropNext(from, to, count)` for a burst of loss and `setLinkFaults` with `mtu_bytes` or `dup_pct` for directional size limits or packet copies. The original packet always gets the last available slot. Use `setNodeClockOffset` and `nodeNowNs` to change an application's view of time while delivery stays on the global clock. The new faults default to off and preserve the original seeded draw order.
 
-Scheduled CI compares 10,000 seeds across Debug and ReleaseSafe. Run `python3 tests/sim_mutations.py` on Linux to check that replay catches byte corruption, premature EOF, and missing EOF in disposable source copies. The replay driver is test-only and adds no installed binary.
+Scheduled CI uses `--trace` to compare individual digests for 10,000 seeds across Debug and ReleaseSafe. Run `python3 tests/sim_mutations.py` on Linux to check that replay catches byte corruption, premature or missing EOF, EOF before FIN on an empty stream, and incorrect packet counters in disposable source copies. The replay driver is test-only and adds no installed binary.
 
 ## Binaries & Quick Start (Zig 0.17.1+)
 

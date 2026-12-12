@@ -49,16 +49,20 @@ jobs:
       - name: Check deterministic stream replay
         if: matrix.profile == 'core'
         run: |
-          count=64
-          if [ "${{ github.event_name }}" = schedule ]; then count=10000; fi
-          set -o pipefail
-          zig build sim-check -Dprofile=core -- --count "$count" 2>&1 | tee "$RUNNER_TEMP/debug.log"
-          if [ "$count" = 10000 ]; then
-            zig build sim-check -Dprofile=core -Doptimize=ReleaseSafe -- --count "$count" 2>&1 | tee "$RUNNER_TEMP/safe.log"
-            grep '^SimStream ' "$RUNNER_TEMP/debug.log" > "$RUNNER_TEMP/debug.digest"
-            grep '^SimStream ' "$RUNNER_TEMP/safe.log" > "$RUNNER_TEMP/safe.digest"
-            diff -u "$RUNNER_TEMP/debug.digest" "$RUNNER_TEMP/safe.digest"
+          zig fmt --check tools
+          if [ "${{ github.event_name }}" != schedule ]; then
+            zig build sim-check -Dprofile=core -- --count 64
+            exit 0
           fi
+          set -o pipefail
+          for mode in Debug ReleaseSafe; do
+            log="$RUNNER_TEMP/replay-$mode"
+            zig build sim-check -Dprofile=core -Doptimize="$mode" -- --count 10000 --trace 2>&1 |
+              tee "$log" | grep -v '^trace '
+            test "$(grep -c '^trace ' "$log")" = 10000
+            grep -E '^(trace |SimStream )' "$log" > "$log.digest"
+          done
+          diff -U0 "$RUNNER_TEMP/replay-Debug.digest" "$RUNNER_TEMP/replay-ReleaseSafe.digest" | head -20
 
       - name: Verify that replay catches planted stream errors
         if: matrix.profile == 'core' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
