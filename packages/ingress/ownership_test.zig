@@ -105,10 +105,14 @@ test "a cross-thread drain reaches the next HTTP/3 dispatch without a TCP poll" 
         .traffic = &owner.traffic,
     };
     const tcp_drain = std.atomic.Value(bool).init(false);
+    var stop = std.atomic.Value(bool).init(true);
+    auth.stop_requested = &stop;
     const options: @import("http_wire").quic_h3.H3ServerOptions = .{
         .draining = &tcp_drain,
         .drain_requested = handlers.H3Auth.drainRequested,
     };
+    try testing.expect(options.isDraining(&auth));
+    stop.store(false, .release);
     try testing.expect(!options.isDraining(&auth));
     var placeholder: u8 = 0;
     var status: [8]u8 = undefined;

@@ -250,6 +250,7 @@ pub const AppServer = http_server.Server(.{
 pub const H3Auth = struct {
     control: *state.Control = &state.default_control,
     traffic: *state.Traffic = &state.default_traffic,
+    stop_requested: ?*const std.atomic.Value(bool) = null,
     io: std.Io,
     token: ?[]const u8,
     require_client_cert: bool,
@@ -259,6 +260,7 @@ pub const H3Auth = struct {
 
     pub fn drainRequested(ctx: ?*anyopaque) bool {
         const policy: *const H3Auth = @ptrCast(@alignCast(ctx.?));
+        if (policy.stop_requested) |stop| if (stop.load(.acquire)) return true;
         return policy.control.isDraining();
     }
 
@@ -282,7 +284,7 @@ pub fn h3AppDispatch(
     var observation = state.Observation.start(policy.io, policy.traffic, policy.control);
     if (request.traceparent) |tp| observation.admission.parent = telemetry.TraceContext.parseTraceparent(tp);
     var app = AppServer{};
-    if (policy.control.isDraining()) app.beginDrain();
+    if (H3Auth.drainRequested(ctx)) app.beginDrain();
     var synth_req: [512]u8 = undefined;
     var cors: http_middleware.CorsDecision = .{ .allowed = true };
     var cn: [state.peer_cn_bytes_max]u8 = undefined;

@@ -112,8 +112,10 @@ pub const Config = struct {
     /// When non-null, `run()` adopts matching roles (`https`, `http`, `admin`, `quic`)
     /// from this set instead of reading process environment variables and closes any
     /// unadopted descriptors before entering the event loop. A rejected overlap
-    /// or invalid descriptor set leaves the descriptors with the caller. After
-    /// validation the server owns them, including on subsequent startup errors.
+    /// or invalid descriptor set leaves the descriptors with the caller. Pass
+    /// distinct, open POSIX descriptors and never race handoff with close.
+    /// Once validated, the server owns all previously unadopted descriptors,
+    /// including on subsequent startup errors.
     inherited_fds: ?core_io.listen_fds.ActivationSet = null,
     /// Resolver command invoked for named OTLP collector hosts. Leave empty
     /// for numeric IP collectors; named collectors require a valid command.
@@ -301,7 +303,13 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     // Accept ownership before any other startup work can fail. Invalid sets
     // and overlapping calls have not transferred ownership to this run.
     var activation = config.inherited_fds;
-    if (activation) |*act| try act.validateUniqueFds();
+    if (activation) |*act| {
+        try act.validateUniqueFds();
+        for (act.slice(), 0..) |entry, i| {
+            if (act.isAdopted(@intCast(i))) continue;
+            if (!core_io.listen_fds.isFdOpenPosix(entry.fd)) return error.InvalidFd;
+        }
+    }
     defer if (activation) |*act| {
         _ = act.closeUnusedPosix();
     };
@@ -750,7 +758,15 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
             .io = io,
             .sock = udp,
             .tls_slot = &h3_slot.?,
-            .auth = .{ .control = control, .traffic = traffic, .io = io, .token = admin_token, .require_client_cert = require_client_cert, .cors_origin = cors_origin },
+            .auth = .{
+                .control = control,
+                .traffic = traffic,
+                .io = io,
+                .token = admin_token,
+                .require_client_cert = require_client_cert,
+                .cors_origin = cors_origin,
+                .stop_requested = config.stop_requested,
+            },
             .h3_max = h3_max,
             .draining = &h3_draining,
             .active_peers = &h3_active_peers,
@@ -1432,6 +1448,10 @@ test "explicit sockets transfer only after admission and validation, even on ear
     invalid.entries[1] = invalid.entries[0];
     invalid.count = 2;
     try t.expectError(error.InvalidFd, server.run(t.allocator, t.io, .{ .inherited_fds = invalid }));
+    try t.expect(core_io.listen_fds.isFdOpenPosix(socket.fd));
+    invalid.entries[1].fd = try core_io.listen_fds.dupFdPosix(socket.fd);
+    core_io.listen_fds.closeFdPosix(invalid.entries[1].fd);
+    try t.expectError(error.InvalidFd, server.run(t.allocator, t.io, .{ .inherited_fds = invalid, .cors_origin = "" }));
     try t.expect(core_io.listen_fds.isFdOpenPosix(socket.fd));
     {
         try server.control.lifecycle.enter();
