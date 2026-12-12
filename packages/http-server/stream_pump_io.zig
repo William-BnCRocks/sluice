@@ -283,6 +283,23 @@ pub fn Ops(comptime Self: type) type {
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
             if (!slot.handshake_done) return error.HandshakeIncomplete;
+            if (wire_bytes.len > tx_buf_bytes) return error.BufferTooSmall;
+
+            // The caller may lend us bytes from the request itself. Copy them
+            // before clearing it, and never publish a partially accepted reply.
+            var offset: usize = 0;
+            while (offset < wire_bytes.len) {
+                drainFilterIntoTx(self, slot);
+                const n = slot.filter.writePlainPartial(wire_bytes[offset..]) catch |err| {
+                    self.releaseSlot(slot, true, .tls_error);
+                    return err;
+                };
+                if (n == 0) {
+                    self.releaseSlot(slot, true, .body_stream_error);
+                    return error.WriteStalled;
+                }
+                offset += n;
+            }
 
             slot.body_stream.clear();
             std.crypto.secureZero(u8, &slot.req_buf);
@@ -296,7 +313,6 @@ pub fn Ops(comptime Self: type) type {
             slot.request_dispatched = false;
             slot.request_started_ns = null;
             slot.retained_for_drain = false;
-            slot.filter.writePlain(wire_bytes);
             slot.filter.shutdown();
             slot.close_after_flush = true;
             slot.close_reason = .response_sent;
