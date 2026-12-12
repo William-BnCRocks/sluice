@@ -182,6 +182,7 @@ pub const HttpCompanionListener = struct {
     bound_port: u16 = 0,
     https_port: u16 = 443,
     storage: *Storage = &default_storage,
+    requests_total: *std.atomic.Value(u32) = &state.default_traffic.requests_total,
     owns_default_storage: bool = false,
 
     /// Binds a companion plain-HTTP listener backed by the process-wide static
@@ -392,7 +393,7 @@ pub const HttpCompanionListener = struct {
         http01_responder: ?*acme.rfc8555.Http01Responder,
         now_ns: i96,
     ) void {
-        _ = state.global_requests_total.fetchAdd(1, .acq_rel);
+        _ = self.requests_total.fetchAdd(1, .acq_rel);
 
         const parsed = http_wire.parseHttp1Head(head_bytes) catch {
             queueSimpleResponse(slot, 400, "Bad Request", "text/plain", "bad request", &.{}, false);
@@ -423,26 +424,6 @@ pub const HttpCompanionListener = struct {
                 if (reply.status == 200) {
                     queueAcmeOk(slot, reply.body, is_head);
                     return;
-                }
-            } else {
-                // Fallback to the ingress process's built-in ACME challenge slot
-                // only when no explicit Http01Responder is wired.
-                const token = clean_path[acme.rfc8555.http01_prefix.len..];
-                if (token.len > 0 and std.mem.indexOfScalar(u8, token, '/') == null) {
-                    var key_auth_len: usize = 0;
-                    var matched = false;
-                    state.lockState();
-                    const expected = state.global_acme_token_buf[0..state.global_acme_token_len];
-                    if (expected.len > 0 and std.mem.eql(u8, token, expected) and state.global_acme_keyauth_len <= key_auth_copy.len) {
-                        key_auth_len = state.global_acme_keyauth_len;
-                        @memcpy(key_auth_copy[0..key_auth_len], state.global_acme_keyauth_buf[0..key_auth_len]);
-                        matched = true;
-                    }
-                    state.unlockState();
-                    if (matched) {
-                        queueAcmeOk(slot, key_auth_copy[0..key_auth_len], is_head);
-                        return;
-                    }
                 }
             }
 

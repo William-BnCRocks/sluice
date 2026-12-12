@@ -45,7 +45,8 @@ pub const WsFrameEvent = tls_pump.WsFrameEvent;
 pub const ConnMode = tls_pump.ConnMode;
 
 pub const route_params_max: u32 = 8;
-pub const response_headers_max: u32 = 16;
+/// Room for sixteen relayed fields plus generated Allow-Origin and Vary.
+pub const response_headers_max: u32 = 16 + 2;
 
 pub const RouteParam = struct {
     name: []const u8,
@@ -128,6 +129,8 @@ fn isCleanCookiePart(s: []const u8) bool {
 pub const Response = struct {
     status: u16,
     body: BodySource = .empty,
+    /// Upstream representation size for HTTP/2 HEAD and 304 responses without a body.
+    representation_length: ?u64 = null,
     content_type: ?[]const u8 = null,
     retry_after_sec: ?u32 = null,
     headers: [response_headers_max]ResponseHeader = undefined,

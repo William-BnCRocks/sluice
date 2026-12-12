@@ -24,6 +24,8 @@ pub const Config = struct {
         comptime {
             assert(self.send_buf_bytes >= 64);
             assert(self.recv_buf_bytes >= 64);
+            assert(self.send_buf_bytes <= std.math.maxInt(i32));
+            assert(self.recv_buf_bytes <= std.math.maxInt(i32));
             assert(self.ooo_slots_max >= 2);
             assert(self.mss_bytes >= 1);
             assert(header_bytes + self.mss_bytes <= root.datagram_bytes_max);
@@ -109,6 +111,23 @@ fn seqLe(a: u32, b: u32) bool {
 fn saturatingRtoDeadline(now_ns: i64, rto_ns: i64) i64 {
     assert(rto_ns > 0);
     return now_ns +| rto_ns;
+}
+
+// A wrapped wire sequence is not a ring offset unless the capacity divides 2^32.
+fn writeRing(buf: []u8, offset: u64, src: []const u8) void {
+    assert(src.len <= buf.len);
+    const start: usize = @intCast(offset % buf.len);
+    const first = @min(src.len, buf.len - start);
+    @memcpy(buf[start..][0..first], src[0..first]);
+    @memcpy(buf[0 .. src.len - first], src[first..]);
+}
+
+fn readRing(buf: []const u8, offset: u64, dst: []u8) void {
+    assert(dst.len <= buf.len);
+    const start: usize = @intCast(offset % buf.len);
+    const first = @min(dst.len, buf.len - start);
+    @memcpy(dst[0..first], buf[start..][0..first]);
+    @memcpy(dst[first..], buf[0 .. dst.len - first]);
 }
 
 pub fn SimStream(comptime cfg: Config) type {
@@ -259,11 +278,7 @@ pub fn SimStream(comptime cfg: Config) type {
             if (avail == 0) return error.WouldBlock;
 
             const n = @min(data.len, avail);
-            var i: usize = 0;
-            while (i < n) : (i += 1) {
-                const idx: usize = @intCast((self.send_next +% @as(u32, @intCast(i))) % cfg.send_buf_bytes);
-                self.send_buf[idx] = data[i];
-            }
+            writeRing(&self.send_buf, self.bytes_written, data[0..n]);
             self.send_next +%= @intCast(n);
             self.bytes_written += n;
             self.assertInvariants();
@@ -284,11 +299,7 @@ pub fn SimStream(comptime cfg: Config) type {
             }
 
             const n = @min(out.len, @as(usize, @intCast(unread)));
-            var i: usize = 0;
-            while (i < n) : (i += 1) {
-                const idx: usize = @intCast((self.recv_read +% @as(u32, @intCast(i))) % cfg.recv_buf_bytes);
-                out[i] = self.recv_buf[idx];
-            }
+            readRing(&self.recv_buf, self.bytes_read, out[0..n]);
             self.recv_read +%= @intCast(n);
             self.bytes_read += n;
             self.promoteOoo();
@@ -602,6 +613,13 @@ pub fn SimStream(comptime cfg: Config) type {
             return cfg.recv_buf_bytes - unread;
         }
 
+        fn appendReceived(self: *Self, data: []const u8) void {
+            assert(data.len <= self.recvFree());
+            const unread = self.recv_next -% self.recv_read;
+            writeRing(&self.recv_buf, self.bytes_read + unread, data);
+            self.recv_next +%= @intCast(data.len);
+        }
+
         fn ingestData(self: *Self, seq: u32, payload: []const u8, has_fin: bool) void {
             if (self.peer_fin_delivered) return;
 
@@ -637,12 +655,7 @@ pub fn SimStream(comptime cfg: Config) type {
             if (eff_seq == self.recv_next) {
                 const free = self.recvFree();
                 const take: usize = @min(eff_data.len, @as(usize, @intCast(free)));
-                var i: usize = 0;
-                while (i < take) : (i += 1) {
-                    const idx: usize = @intCast((self.recv_next +% @as(u32, @intCast(i))) % cfg.recv_buf_bytes);
-                    self.recv_buf[idx] = eff_data[i];
-                }
-                self.recv_next +%= @intCast(take);
+                self.appendReceived(eff_data[0..take]);
                 if (eff_fin and take == eff_data.len) {
                     self.peer_fin_seq = self.recv_next;
                     self.peer_fin_delivered = true;
@@ -710,12 +723,7 @@ pub fn SimStream(comptime cfg: Config) type {
                             continue;
                         }
                         const take: usize = @min(rem.len, @as(usize, @intCast(free)));
-                        var i: usize = 0;
-                        while (i < take) : (i += 1) {
-                            const idx: usize = @intCast((self.recv_next +% @as(u32, @intCast(i))) % cfg.recv_buf_bytes);
-                            self.recv_buf[idx] = rem[i];
-                        }
-                        self.recv_next +%= @intCast(take);
+                        self.appendReceived(rem[0..take]);
                         if (take == rem.len) {
                             const was_fin = slot.fin;
                             slot.occupied = false;
@@ -767,11 +775,9 @@ pub fn SimStream(comptime cfg: Config) type {
                 .seq = seq,
                 .ack = self.ackNumber(),
             });
-            var i: usize = 0;
-            while (i < len) : (i += 1) {
-                const idx: usize = @intCast((seq +% @as(u32, @intCast(i))) % cfg.send_buf_bytes);
-                pkt[header_bytes + i] = self.send_buf[idx];
-            }
+            const distance = self.send_next -% seq;
+            assert(distance >= len and distance <= self.send_next -% self.send_base);
+            readRing(&self.send_buf, self.bytes_written - distance, pkt[header_bytes..][0..len]);
             net.send(self.local, self.peer, pkt[0 .. header_bytes + @as(usize, len)]) catch return false;
             self.packets_tx += 1;
             return true;
@@ -1254,4 +1260,45 @@ test "SimStream saturates RTO deadlines cleanly at maxInt(i64) SimNet clock" {
     }
     try std.testing.expectEqual(State.reset, e.state);
     try std.testing.expectEqual(@as(u8, 3), e.retransmit_count);
+}
+
+test "SimStream non-power-of-two rings preserve bytes over sequence wrap and reordered delivery" {
+    const S = SimStream(.{ .send_buf_bytes = 96, .recv_buf_bytes = 96, .mss_bytes = 48 });
+    const a = Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 4111 };
+    const b = Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 4222 };
+    var payload: [96]u8 = undefined;
+    for (&payload, 0..) |*byte, i| byte.* = @intCast(i);
+    const start: u32 = std.math.maxInt(u32) - 63;
+    var tx = S.initEstablished(a, b, 1, .{});
+    tx.send_base = start;
+    tx.send_sent = start;
+    tx.send_next = start;
+    tx.bytes_written = start;
+    var rx = S.initEstablished(b, a, 1, .{});
+    rx.recv_read = start;
+    rx.recv_next = start;
+    rx.bytes_read = start;
+    var net = root.SimNet(8).init(123, .{});
+    try std.testing.expectEqual(payload.len, try tx.write(0, &payload));
+    try std.testing.expectError(error.WouldBlock, tx.write(0, "x"));
+    tx.step(&net);
+    net.advanceClock(10_000_000);
+    _ = rx.pollNet(&net);
+    var result: [96]u8 = undefined;
+    try std.testing.expectEqual(result.len, try rx.read(net.now_ns, &result));
+    try std.testing.expectEqualSlices(u8, &payload, &result);
+
+    var reordered = S.initEstablished(b, a, 1, .{});
+    reordered.recv_read = start;
+    reordered.recv_next = start;
+    reordered.bytes_read = start;
+    reordered.ingestData(start +% 48, payload[48..], true);
+    reordered.assertInvariants();
+    try std.testing.expectError(error.WouldBlock, reordered.read(0, &result));
+    reordered.ingestData(start, payload[0..48], false);
+    reordered.assertInvariants();
+    try std.testing.expectEqual(37, try reordered.read(0, result[0..37]));
+    try std.testing.expectEqual(59, try reordered.read(0, result[37..]));
+    try std.testing.expectEqual(0, try reordered.read(0, &result));
+    try std.testing.expectEqualSlices(u8, &payload, &result);
 }

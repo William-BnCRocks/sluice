@@ -28,6 +28,7 @@ const IpAddress = std.Io.net.IpAddress;
 const HostName = std.Io.net.HostName;
 const Child = std.process.Child;
 const native_os = builtin.os.tag;
+const observe_windows_exit = builtin.is_test and native_os == .windows;
 
 pub const addresses_max = 8;
 /// Longest address line: 39 bytes of IPv6 text plus the newline.
@@ -268,9 +269,18 @@ pub const Resolver = struct {
     /// cannot be executed starts none.
     launches: std.atomic.Value(u32) = .init(0),
     /// The most recent such helper, 0 before the first. It is reaped before
-    /// `lookup` returns; see `helperReleased`.
+    /// `lookup` returns; see `observedRelease`.
     last_helper: std.atomic.Value(HelperId) = .init(0),
+    exited_helper: if (observe_windows_exit) std.atomic.Value(HelperId) else void = if (observe_windows_exit) .init(0) else {},
     argv: Argv = .{},
+
+    /// A Windows PID can already belong to another process by the time the
+    /// exporter shuts down. Use the observation made on the owned process.
+    pub fn observedRelease(self: *const Resolver, id: HelperId) bool {
+        std.debug.assert(id != 0);
+        if (observe_windows_exit) return self.exited_helper.load(.acquire) == id;
+        return helperReleased(id);
+    }
 
     /// Returns the cached addresses, or runs one helper bounded by `deadline`.
     pub fn lookup(self: *Resolver, io: std.Io, host: []const u8, deadline: std.Io.Clock.Timestamp) !Addresses {
@@ -299,8 +309,21 @@ pub const Resolver = struct {
 
         // From here the helper exists and is owned: every return reaps it.
         var child = try spawnHelper(io, &self.argv, self.environ);
-        defer terminate(io, &child);
-        self.last_helper.store(helperId(&child), .release);
+        const id = helperId(&child);
+        if (observe_windows_exit) self.exited_helper.store(0, .release);
+        defer {
+            // Keep the original process object identifiable through kill,
+            // then drop the test handle before handle-count checks run.
+            const witness = if (observe_windows_exit) win.duplicateForWait(child.id.?) else null;
+            terminate(io, &child);
+            if (observe_windows_exit) {
+                if (witness) |handle| {
+                    defer std.os.windows.CloseHandle(handle);
+                    if (win.exited(handle)) self.exited_helper.store(id, .release);
+                }
+            }
+        }
+        self.last_helper.store(id, .release);
         _ = self.launches.fetchAdd(1, .release);
 
         // One byte of slack detects output beyond the bound.
@@ -567,8 +590,20 @@ const win = struct {
     const process_query_limited_information = 0x1000;
 
     extern "kernel32" fn GetProcessId(process: windows.HANDLE) callconv(.winapi) windows.DWORD;
+    extern "kernel32" fn DuplicateHandle(source_process: windows.HANDLE, source: windows.HANDLE, target_process: windows.HANDLE, target: *windows.HANDLE, access: windows.DWORD, inherit: windows.BOOL, options: windows.DWORD) callconv(.winapi) windows.BOOL;
     extern "kernel32" fn OpenProcess(access: windows.DWORD, inherit: windows.BOOL, id: windows.DWORD) callconv(.winapi) ?windows.HANDLE;
     extern "kernel32" fn GetProcessHandleCount(process: windows.HANDLE, count: *windows.DWORD) callconv(.winapi) windows.BOOL;
+
+    fn duplicateForWait(process: windows.HANDLE) ?windows.HANDLE {
+        var copy: windows.HANDLE = undefined;
+        if (!DuplicateHandle(windows.current_process, process, windows.current_process, &copy, synchronize, .FALSE, 0).toBool()) return null;
+        return copy;
+    }
+
+    fn exited(handle: windows.HANDLE) bool {
+        const now: windows.LARGE_INTEGER = 0;
+        return windows.ntdll.NtWaitForSingleObject(handle, .FALSE, &now) == windows.NTSTATUS.WAIT_0;
+    }
 };
 
 const darwin_wait = struct {
@@ -598,8 +633,7 @@ pub fn helperReleased(id: HelperId) bool {
             const handle = win.OpenProcess(win.synchronize | win.process_query_limited_information, .FALSE, id) orelse
                 return windows.GetLastError() == .INVALID_PARAMETER;
             defer windows.CloseHandle(handle);
-            const now: windows.LARGE_INTEGER = 0;
-            return windows.ntdll.NtWaitForSingleObject(handle, .FALSE, &now) == windows.NTSTATUS.WAIT_0;
+            return win.exited(handle);
         },
         else => {
             var info = std.mem.zeroes(std.c.siginfo_t);
@@ -824,7 +858,7 @@ test "helpers that cannot be executed leave no child, zombie or descriptor behin
         resolver.invalidate();
         const found = try resolver.lookup(io, "collector.test", testDeadline(io, 2_000));
         try std.testing.expectEqual(@as(u8, 1), found.len);
-        try std.testing.expect(helperReleased(resolver.last_helper.load(.acquire)));
+        try std.testing.expect(resolver.observedRelease(resolver.last_helper.load(.acquire)));
         try std.testing.expect(!unreapedChildExists());
         try checkHandleCount(io, &working_handles);
     }
@@ -851,10 +885,10 @@ test "a canceled lookup kills and reaps its running helper" {
         }
         // While the lookup waits for output, the helper is a live child.
         const id = resolver.last_helper.load(.acquire);
-        const live = started and !helperReleased(id);
+        const live = started and !helperReleased(id) and (!observe_windows_exit or !resolver.observedRelease(id));
         try std.testing.expectError(error.Canceled, task.cancel(io));
         try std.testing.expect(live);
-        try std.testing.expect(helperReleased(id));
+        try std.testing.expect(resolver.observedRelease(id));
         try std.testing.expect(!unreapedChildExists());
         try checkHandleCount(io, &handles);
     }

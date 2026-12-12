@@ -72,7 +72,8 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--h3-once")) {
             cfg.h3_max = 1;
         } else if (std.mem.eql(u8, arg, "--h3-max")) {
-            if (try nextOperand(&args)) |h_str| cfg.h3_max = std.fmt.parseInt(u32, h_str, 10) catch 0;
+            const value = try nextOperand(&args) orelse return error.MissingH3Max;
+            cfg.h3_max = std.fmt.parseInt(u32, value, 10) catch return error.InvalidH3Max;
         } else if (std.mem.eql(u8, arg, "--stun-max")) {
             if (try nextOperand(&args)) |s_str| cfg.stun_max = std.fmt.parseInt(u32, s_str, 10) catch 0;
         } else if (std.mem.eql(u8, arg, "--stun-port")) {
@@ -118,12 +119,17 @@ pub fn main(init: std.process.Init) !void {
             const value = args.next() orelse return error.MissingAcmeServer;
             if (value.len == 0 or value[0] == '-') return error.MissingAcmeServer;
             cfg.acme_server = value;
+        } else if (std.mem.eql(u8, arg, "--acme-ca-file")) {
+            const value = try nextOperand(&args) orelse return error.MissingAcmeCaFile;
+            if (value.len == 0 or value[0] == '-') return error.MissingAcmeCaFile;
+            cfg.acme_ca_file = value;
         } else if (std.mem.eql(u8, arg, "--acme-domain")) {
-            if (try nextOperand(&args)) |d| cfg.acme_domain = d;
+            const value = try nextOperand(&args) orelse return error.MissingAcmeDomain;
+            if (value.len == 0 or value[0] == '-') return error.MissingAcmeDomain;
+            cfg.acme_domain = value;
         } else if (std.mem.eql(u8, arg, "--io-timeout-ms")) {
-            if (try nextOperand(&args)) |t_str| {
-                cfg.io_timeout_ms = std.fmt.parseInt(u32, t_str, 10) catch 5_000;
-            }
+            const value = try nextOperand(&args) orelse return error.MissingIoTimeout;
+            cfg.io_timeout_ms = std.fmt.parseInt(u32, value, 10) catch return error.InvalidIoTimeout;
         } else if (std.mem.eql(u8, arg, "--max-body-bytes")) {
             if (try nextOperand(&args)) |b_str| cfg.max_body_bytes = std.fmt.parseInt(u32, b_str, 10) catch 12_288;
         } else if (std.mem.eql(u8, arg, "--admin-token-file")) {
@@ -147,7 +153,9 @@ pub fn main(init: std.process.Init) !void {
             cfg.http_redirect_port = std.fmt.parseInt(u16, value, 10) catch return error.InvalidHttpRedirectPort;
             if (cfg.http_redirect_port.? == 0) return error.InvalidHttpRedirectPort;
         } else if (std.mem.eql(u8, arg, "--h3-probe")) {
-            if ((try nextOperand(&args))) |p_str| h3_probe_port = std.fmt.parseInt(u16, p_str, 10) catch null;
+            const value = try nextOperand(&args) orelse return error.MissingH3ProbePort;
+            h3_probe_port = std.fmt.parseInt(u16, value, 10) catch return error.InvalidH3ProbePort;
+            if (h3_probe_port.? == 0) return error.InvalidH3ProbePort;
             if ((try nextOperand(&args))) |path_str| h3_probe_path = path_str;
         } else if (std.mem.eql(u8, arg, "--otlp-endpoint")) {
             cfg.otlp_endpoint = (try nextOperand(&args)) orelse return error.MissingOtlpEndpoint;
@@ -167,17 +175,22 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(
             "sluice-server — TlsPump-powered single-binary direct-TLS 1.3 (TCP h2+h1+ws+sse, UDP h3+stun, ACME hot-swap, mTLS, Proxy, Static, Admin) server\n" ++
                 "Usage: sluice-server routes diff OLD.json NEW.json\n" ++
-                "       sluice-server [--routes-file TABLE.json --admin-token-file <file>] [--origin-queue-prototype]\n" ++
+                "       sluice-server [--routes-file TABLE.json --admin-token-file <file>] [--disable-origin-queue]\n" ++
                 "       sluice-server [--port <port>] [--workers <1..16>] [--max-requests <n>] [--h3-max <n>]\n" ++
                 "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--static-root <dir>] [--rate-limit <burst>]\n" ++
                 "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>]\n" ++
                 "                     [--mtls-dir <dir> | --mtls-provisioned-dir <dir>]\n" ++
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
-                "                     [--acme-domain <host>] [--admin-token-file <file>]\n" ++
+                "                     [--acme-domain <host>] [--acme-ca-file <pem>] [--admin-token-file <file>]\n" ++
                 "                     [--admin-listen <loopback:port> | --admin-unix <path>] [--http-listen <addr:port>]\n" ++
                 "                     [--http-redirect-port <port>] [--h3-probe <port> <path>]\n" ++
                 "                     [--otlp-endpoint http[s]://<host>[:port][/path]] [--otlp-timeout-ms <n>]\n" ++
                 "                     [--unknown-sni <default|reject-uncovered>]\n" ++
+                "  --workers          worker count for the /admin/io/offload simulation (one TCP pump)\n" ++
+                "  --h3-max           HTTP/3 request limit (0 disables UDP for HTTP/3, --h3-once sets 1)\n" ++
+                "  --io-timeout-ms    proxy I/O timeout in ms (default 5000, connect capped at 1000)\n" ++
+                "  --acme-server      HTTPS issuer at localhost or IPv4 host:port, directory path /directory\n" ++
+                "  --acme-ca-file     PEM trust roots for the issuer connection\n" ++
                 "  --unknown-sni      TCP TLS unknown-SNI policy (cannot combine non-default with --h3-max > 0)\n" ++
                 "  --cors-origin      one exact origin or *, printable ASCII without spaces, at most {d} bytes\n" ++
                 "  --mtls-dir              generate a loopback test CA, server identity and client identity into <dir>\n" ++
@@ -196,11 +209,11 @@ pub fn main(init: std.process.Init) !void {
     try ingress.validateAdminTokenConflict(cfg.admin_token, cfg.admin_token_path);
 
     if (h3_probe_port) |target_port| {
-        const res = try http_wire.quic_h3.h3GetWithOptions(io, target_port, h3_probe_path, .{
+        const status = try http_wire.quic_h3.h3GetStatus(io, target_port, h3_probe_path, .{
             .verify_peer = false,
             .insecure_skip_verify = true,
         });
-        std.debug.print("HTTP/3 {s} {s}\n", .{ res.status[0..res.status_len], res.body[0..res.body_len] });
+        std.debug.print("HTTP/3 {d}\n", .{status});
         return;
     }
 

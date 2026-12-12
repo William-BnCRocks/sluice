@@ -57,8 +57,130 @@ const deinitH3ClientContext = client.deinitH3ClientContext;
 const h3GetOverUdp = client.h3GetOverUdp;
 const h3GetWithOptions = client.h3GetWithOptions;
 
+test "HTTP/3 response callbacks enforce the cumulative body limit" {
+    if (!build_options.enable_quic) return error.SkipZigTest;
+    var data: [257]u8 = undefined;
+    for (&data, 0..) |*byte, i| byte.* = @truncate(i);
+    for ([_]usize{ 255, 256, 257 }) |len| {
+        for ([_]usize{ 0, 129, 255 }) |split| {
+            var body: [256]u8 = undefined;
+            var peer = PeerCtx{ .is_server = false, .resp_body = &body };
+            if (split != 0) try std.testing.expectEqual(0, h3CliRecvData(null, 0, &data, split, &peer, null));
+            const rc = h3CliRecvData(null, 0, data[split..].ptr, len - split, &peer, null);
+            if (len > body.len) {
+                try std.testing.expectEqual(c.NGHTTP3_ERR_CALLBACK_FAILURE, rc);
+                try std.testing.expect(peer.resp_body_overflow);
+                try std.testing.expectEqual(split, peer.resp_body_len);
+            } else {
+                try std.testing.expectEqual(0, rc);
+                try std.testing.expectEqual(0, h3CliEndStream(null, 0, &peer, null));
+                try std.testing.expect(peer.resp_done and !peer.resp_body_overflow);
+                try std.testing.expectEqualSlices(u8, data[0..len], body[0..peer.resp_body_len]);
+            }
+        }
+    }
+}
+
+test "HTTP/3 one-shot client rejects oversized responses and accepts caller storage" {
+    if (!build_options.enable_quic) return error.SkipZigTest;
+    const io = std.testing.io;
+    const Fixture = struct {
+        const payload: [257]u8 = @splat('x');
+
+        fn dispatch(_: ?*anyopaque, _: []const u8, _: []const u8, status: *[8]u8, body: []u8) H3DispatchResult {
+            @memcpy(status[0..3], "200");
+            @memcpy(body[0..payload.len], &payload);
+            return .{ .status_len = 3, .body_len = payload.len };
+        }
+    };
+    const identity = try generateSelfSignedP256();
+    defer c.X509_free(identity.cert);
+    defer c.EVP_PKEY_free(identity.pkey);
+    const options = H3ClientOptions{ .verify_peer = false, .insecure_skip_verify = true };
+    for ([_]bool{ false, true }) |use_storage| {
+        var sock = try @import("core_io").os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+        defer sock.close(io);
+        var task = try io.concurrent(serveOneH3Routed, .{ io, &sock, identity.cert, identity.pkey, Fixture.dispatch, null });
+        defer task.cancel(io) catch {};
+        if (use_storage) {
+            var storage: [257]u8 = undefined;
+            const result = try client.h3GetInto(io, sock.bound_addr.port, "/", options, &storage);
+            try std.testing.expectEqualStrings("200", result.status[0..result.status_len]);
+            try std.testing.expectEqualSlices(u8, &Fixture.payload, result.body);
+        } else {
+            try std.testing.expectError(error.H3ResponseTooLarge, h3GetWithOptions(io, sock.bound_addr.port, "/", options));
+        }
+        try task.await(io);
+    }
+}
+
+test "HTTP/3 body and status clients consume beyond the initial stream and connection windows" {
+    if (!build_options.enable_quic) return error.SkipZigTest;
+    const io = std.testing.io;
+    const Fixture = struct {
+        payload: []const u8,
+        released: bool = false,
+
+        fn release(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.released = true;
+        }
+
+        fn dispatch(ctx: ?*anyopaque, _: []const u8, _: []const u8, status: *[8]u8, _: []u8) H3DispatchResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(status[0..3], "503");
+            return .{
+                .status_len = 3,
+                .body_len = 0,
+                .external_body = .{ .bytes = self.payload, .ctx = self, .release = release },
+            };
+        }
+    };
+    const payload = try std.testing.allocator.alloc(u8, 1024 * 1024 + 1);
+    defer std.testing.allocator.free(payload);
+    for (payload, 0..) |*byte, i| byte.* = @truncate(i ^ (i >> 8));
+    const storage = try std.testing.allocator.alloc(u8, payload.len);
+    defer std.testing.allocator.free(storage);
+    const identity = try generateSelfSignedP256();
+    defer c.X509_free(identity.cert);
+    defer c.EVP_PKEY_free(identity.pkey);
+    const options = H3ClientOptions{ .verify_peer = false, .insecure_skip_verify = true };
+    for ([_]struct { len: usize, status_only: bool = false }{
+        .{ .len = 64 * 1024 },
+        .{ .len = payload.len },
+        .{ .len = payload.len, .status_only = true },
+    }) |case| {
+        var fixture = Fixture{ .payload = payload[0..case.len] };
+        var sock = try @import("core_io").os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+        defer sock.close(io);
+        var task = try io.concurrent(serveOneH3Routed, .{ io, &sock, identity.cert, identity.pkey, Fixture.dispatch, &fixture });
+        defer task.cancel(io) catch {};
+        if (case.status_only) {
+            try std.testing.expectEqual(503, try client.h3GetStatus(io, sock.bound_addr.port, "/", options));
+        } else {
+            const response = try client.h3GetInto(io, sock.bound_addr.port, "/", options, storage[0..case.len]);
+            try std.testing.expectEqualStrings("503", response.status[0..response.status_len]);
+            try std.testing.expectEqualSlices(u8, fixture.payload, response.body);
+        }
+        try task.await(io);
+        try std.testing.expect(fixture.released);
+    }
+}
+
+test "HTTP/3 status client times out without a complete exchange" {
+    if (!build_options.enable_quic) return error.SkipZigTest;
+    const io = std.testing.io;
+    var silent = try @import("core_io").os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer silent.close(io);
+    try std.testing.expectError(error.Timeout, client.h3GetStatus(io, silent.bound_addr.port, "/", .{
+        .verify_peer = false,
+        .insecure_skip_verify = true,
+        .timeout_ms = 30,
+    }));
+}
+
 test "QUIC write outcomes retire only the matching HTTP/3 response" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
     var peer = PeerCtx{ .request_stream = 4 };
     var settings: c.nghttp3_settings = undefined;
     c.nghttp3_settings_default(&settings);
@@ -120,7 +242,7 @@ fn pumpQuic(src: *PeerCtx, dst: *PeerCtx, path_to_dst: *const c.ngtcp2_path, ts:
 }
 
 test "M8 full QUIC v1 client-server handshake + HTTP/3 GET /healthz -> 200 ok-h3" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
 
     const id = try generateSelfSignedP256();
     defer c.EVP_PKEY_free(id.pkey);
@@ -140,7 +262,8 @@ test "M8 full QUIC v1 client-server handshake + HTTP/3 GET /healthz -> 200 ok-h3
     c.SSL_CTX_set_verify(cli_ctx, c.SSL_VERIFY_NONE, null);
 
     var srv_peer = PeerCtx{ .is_server = true };
-    var cli_peer = PeerCtx{ .is_server = false };
+    var response_body: [256]u8 = undefined;
+    var cli_peer = PeerCtx{ .is_server = false, .resp_body = &response_body };
 
     srv_peer.ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
     defer c.SSL_free(srv_peer.ssl);
@@ -390,7 +513,7 @@ fn pumpQuicOverUdp(
 test "M11 live kernel UDP loopback: QUIC v1 handshake + HTTP/3 GET /healthz -> 200 ok-h3" {
     const builtin = @import("builtin");
     const core_io = @import("core_io");
-    if (!build_options.enable_c_cores or builtin.os.tag == .windows) return;
+    if (!build_options.enable_quic or builtin.os.tag == .windows) return;
     const io = std.testing.io;
 
     var cli_sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
@@ -415,7 +538,8 @@ test "M11 live kernel UDP loopback: QUIC v1 handshake + HTTP/3 GET /healthz -> 2
     c.SSL_CTX_set_verify(cli_ctx, c.SSL_VERIFY_NONE, null);
 
     var srv_peer = PeerCtx{ .is_server = true };
-    var cli_peer = PeerCtx{ .is_server = false };
+    var response_body: [256]u8 = undefined;
+    var cli_peer = PeerCtx{ .is_server = false, .resp_body = &response_body };
 
     srv_peer.ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
     defer c.SSL_free(srv_peer.ssl);
@@ -597,7 +721,7 @@ test "M11 live kernel UDP loopback: QUIC v1 handshake + HTTP/3 GET /healthz -> 2
 }
 
 test "an HTTP/3 listener waiting for an Initial skips per-datagram receive errors and returns cancelation" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
     // Two per-datagram errors, a short datagram that is not an Initial, then cancelation.
     const Script = struct {
         receives: usize = 0,
@@ -636,7 +760,7 @@ test "an HTTP/3 listener waiting for an Initial skips per-datagram receive error
 }
 
 test "decodeCheckedQuicV1Cids and acceptCheckedQuicV1Initial reject oversized CIDs, version 0, and short Initial datagrams" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
 
     // 1. Version 0 (Version Negotiation / 0x00000000) packets pass ngtcp2_pkt_decode_version_cid
     // even with CIDs > 20 bytes, directly exercising our dcidlen/scidlen upper-bound checks
@@ -718,7 +842,7 @@ test "decodeCheckedQuicV1Cids and acceptCheckedQuicV1Initial reject oversized CI
 }
 
 test "QUIC v1 server negotiates X25519MLKEM768 by default and supports classical-only fallback" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
 
     const id = try generateSelfSignedP256();
     defer c.EVP_PKEY_free(id.pkey);
@@ -745,7 +869,8 @@ test "QUIC v1 server negotiates X25519MLKEM768 by default and supports classical
         c.SSL_CTX_set_verify(cli_ctx, c.SSL_VERIFY_NONE, null);
 
         var srv_peer = PeerCtx{ .is_server = true };
-        var cli_peer = PeerCtx{ .is_server = false };
+        var response_body: [256]u8 = undefined;
+        var cli_peer = PeerCtx{ .is_server = false, .resp_body = &response_body };
 
         srv_peer.ssl = c.SSL_new(srv_ctx) orelse return error.SslInitFailed;
         defer c.SSL_free(srv_peer.ssl);
@@ -908,7 +1033,7 @@ test "h3GetWithOptions enforces fail-closed verification flags, non-loopback bin
         h3GetWithOptions(io, 4433, "/healthz", .{ .verify_peer = true, .insecure_skip_verify = true }),
     );
 
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
 
     // Non-loopback IPv4 target must bind 0.0.0.0:0 rather than 127.0.0.1:0 so sending
     // does not abort with EINVAL; an unreachable TEST-NET target returns an error cleanly.

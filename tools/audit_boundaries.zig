@@ -424,10 +424,18 @@ fn scanDir(io: std.Io, allocator: std.mem.Allocator, root_rel: []const u8, viola
     };
     defer dir.close(io);
 
-    var walker = try dir.walk(allocator);
+    var walker = try dir.walkSelectively(allocator);
     defer walker.deinit();
 
     while (try walker.next(io)) |entry| {
+        if (entry.kind == .directory) {
+            if (std.mem.eql(u8, root_rel, "examples") and
+                (std.mem.eql(u8, entry.basename, ".zig-cache") or
+                    std.mem.eql(u8, entry.basename, "zig-out") or
+                    std.mem.eql(u8, entry.basename, "zig-pkg"))) continue;
+            try walker.enter(io, entry);
+            continue;
+        }
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
         const full_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root_rel, entry.path });

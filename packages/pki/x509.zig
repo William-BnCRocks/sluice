@@ -1163,10 +1163,25 @@ pub fn generateCsrDer(
     defer c.X509_REQ_free(req);
 
     if (c.X509_REQ_set_version(req, 0) != 1) return error.CsrBuildFailed;
-    const subj = c.X509_REQ_get_subject_name(req) orelse return error.CsrBuildFailed;
-    if (c.X509_NAME_add_entry_by_txt(subj, "CN", c.MBSTRING_ASC, cn, -1, -1, 0) != 1) {
-        return error.CsrBuildFailed;
+    const dns = std.mem.span(cn);
+    if (dns.len == 0 or dns.len > 253) return error.InvalidHost;
+    for (dns) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '.') return error.InvalidHost;
     }
+    // Common names are limited to 64 bytes. ACME uses the DNS SAN.
+    if (dns.len <= 64) {
+        const subj = c.X509_REQ_get_subject_name(req) orelse return error.CsrBuildFailed;
+        if (c.X509_NAME_add_entry_by_txt(subj, "CN", c.MBSTRING_ASC, cn, -1, -1, 0) != 1)
+            return error.CsrBuildFailed;
+    }
+    var buf: [258]u8 = undefined;
+    const san = try std.fmt.bufPrintSentinel(&buf, "DNS:{s}", .{dns}, 0);
+    const ext = c.X509V3_EXT_conf_nid(null, null, c.NID_subject_alt_name, san.ptr) orelse return error.CsrBuildFailed;
+    defer c.X509_EXTENSION_free(ext);
+    const extensions = c.sk_X509_EXTENSION_new_null() orelse return error.CsrBuildFailed;
+    defer c.sk_X509_EXTENSION_free(extensions);
+    if (c.sk_X509_EXTENSION_push(extensions, ext) == 0 or c.X509_REQ_add_extensions(req, extensions) != 1)
+        return error.CsrBuildFailed;
     if (c.X509_REQ_set_pubkey(req, pkey) != 1) return error.CsrBuildFailed;
     if (c.X509_REQ_sign(req, pkey, c.EVP_sha256()) <= 0) return error.CsrSignFailed;
 

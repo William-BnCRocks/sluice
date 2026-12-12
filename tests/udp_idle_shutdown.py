@@ -118,10 +118,11 @@ def start(binary, mask_sigio):
             line = read_first_line(proc, time.monotonic() + STARTUP)
             reader = threading.Thread(target=discard, args=(proc.stderr,), daemon=True)
             reader.start()
-            match = re.search(r"listening on https://127\.0\.0\.1:(\d+) .*h3_max=(\d+) stun_max=(\d+)@(\d+)", line)
+            match = re.search(r"listening on https://127\.0\.0\.1:(\d+) .*h3_port=(\d+) h3_max=(\d+) stun_max=(\d+)@(\d+)", line)
             assert match, line
-            assert match.group(2) == match.group(3) == str(BUDGET), line
-            return proc, reader, int(match.group(1)), int(match.group(4))
+            assert match.group(1) == match.group(2), line
+            assert match.group(3) == match.group(4) == str(BUDGET), line
+            return proc, reader, int(match.group(1)), int(match.group(5))
         except BaseException:
             finish(proc, reader)
             raise
@@ -227,6 +228,17 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
     check_inherited_mask()
+    for options, reason in [
+        (["--h3-max"], "MissingH3Max"),
+        (["--h3-max", "-1"], "InvalidH3Max"),
+        (["--h3-probe", "65536"], "InvalidH3ProbePort"),
+        (["--io-timeout-ms", "1s"], "InvalidIoTimeout"),
+        (["--acme-domain"], "MissingAcmeDomain"),
+        (["--acme-ca-file", "--http-listen"], "MissingAcmeCaFile"),
+    ]:
+        result = subprocess.run([args.binary, "--port", "0", *options], capture_output=True, timeout=STARTUP)
+        assert result.returncode and reason.encode() in result.stderr, (options, result)
+        assert b"listening on" not in result.stderr
     for _ in range(args.rounds):
         for mask_sigio in (False, True):
             run(args.binary, "drain", mask_sigio)

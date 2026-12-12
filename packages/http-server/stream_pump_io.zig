@@ -1293,7 +1293,7 @@ pub fn Ops(comptime Self: type) type {
                 }
                 const h1_streaming_need_read = slot.mode == .http1 and slot.req_body_streaming and !slot.req_body_eof and !slot.req_body_err and slot.req_len < slot.req_buf.len;
                 const h1_busy = slot.mode == .http1 and slot.hasPendingH1Request() and !h1_streaming_need_read;
-                const h2_busy = if (comptime use_h2) (slot.mode == .http2 and (slot.hasReadyH2Stream() or slot.h2MaxReadableBytes(self.stream_request_bodies) == 0)) else false;
+                const h2_busy = if (comptime use_h2) (slot.mode == .http2 and slot.hasReadyH2Stream()) else false;
                 const filter_has_rx_room = if (@hasDecl(@TypeOf(slot.filter), "availableFeedBytes")) slot.filter.availableFeedBytes() > 0 else true;
                 const want_read = want_read_all and filter_has_rx_room and !slot.peer_read_eof and (!slot.close_after_flush or slot.retained_for_drain) and !h1_busy and !h2_busy;
                 const want_write = slot.wantsSocketWrite();

@@ -36,6 +36,8 @@ pub const H3DispatchFn = *const fn (
 pub const H3Request = struct {
     method: []const u8,
     path: []const u8,
+    /// Synthetic requests historically used localhost. The wire decoder always supplies the received value.
+    authority: ?[]const u8 = "localhost",
     authorization: ?[]const u8,
     traceparent: ?[]const u8 = null,
     fetch_site: ?[]const u8,
@@ -86,6 +88,8 @@ pub const PeerCtx = struct {
     dispatch_ctx: ?*anyopaque = null,
     request_stream: ?i64 = null,
     invalid_target: bool = false,
+    authority: RequestField = .{},
+    host: RequestField = .{},
     authorization: RequestField = .{},
     traceparent: RequestField = .{},
     external_body: ?OwnedBody = null,
@@ -106,9 +110,11 @@ pub const PeerCtx = struct {
 
     resp_status: [16]u8 = @splat(0),
     resp_status_len: usize = 0,
-    resp_body: [256]u8 = @splat(0),
+    resp_body: []u8 = &.{},
     resp_body_len: usize = 0,
     resp_done: bool = false,
+    resp_body_overflow: bool = false,
+    discard_body: bool = false,
 };
 
 pub fn getConnRef(conn_ref: [*c]c.ngtcp2_crypto_conn_ref) callconv(.c) ?*c.ngtcp2_conn {
@@ -235,6 +241,8 @@ pub fn h3SrvRecvHeader(
             peer.req_path_len = val.len;
         }
     } else if (peer.request_fn != null) {
+        if (std.mem.eql(u8, key, ":authority")) peer.authority.set(value.?);
+        if (std.mem.eql(u8, key, "host")) peer.host.set(value.?);
         if (std.mem.eql(u8, key, "authorization")) peer.authorization.set(value.?);
         if (std.mem.eql(u8, key, "traceparent")) peer.traceparent.set(value.?);
         if (std.mem.eql(u8, key, "sec-fetch-site")) peer.fetch_site.set(value.?);
@@ -299,7 +307,7 @@ pub fn h3SrvEndStream(
     const path = peer.req_path[0..peer.req_path_len];
     var status_slice: []const u8 = "200";
     var metadata: H3DispatchResult = .{ .status_len = 0, .body_len = 0 };
-    if (peer.invalid_target or method.len == 0 or path.len == 0 or peer.origin.duplicate) {
+    if (peer.invalid_target or method.len == 0 or path.len == 0 or peer.origin.duplicate or peer.authority.duplicate or peer.host.duplicate) {
         peer.invalid_target = true;
         status_slice = "400";
     } else if (peer.request_fn) |request_fn| {
@@ -310,6 +318,7 @@ pub fn h3SrvEndStream(
             const out = request_fn(peer.dispatch_ctx, .{
                 .method = method,
                 .path = path,
+                .authority = peer.authority.value() orelse peer.host.value(),
                 .authorization = peer.authorization.value(),
                 .traceparent = peer.traceparent.value(),
                 .fetch_site = if (peer.fetch_site.duplicate) "invalid" else peer.fetch_site.value(),
@@ -381,20 +390,39 @@ pub fn h3CliRecvHeader(
     return 0;
 }
 
-pub fn h3CliRecvData(
+// nghttp3_conn_read_stream excludes DATA and bytes held for QPACK synchronization.
+pub fn h3CliConsumed(
     _: ?*c.nghttp3_conn,
-    _: i64,
-    data: [*c]const u8,
-    datalen: usize,
+    stream_id: i64,
+    len: usize,
     conn_user_data: ?*anyopaque,
     _: ?*anyopaque,
 ) callconv(.c) c_int {
     const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
-    const avail = peer.resp_body.len - peer.resp_body_len;
-    const n = @min(datalen, avail);
-    @memcpy(peer.resp_body[peer.resp_body_len .. peer.resp_body_len + n], data[0..n]);
-    peer.resp_body_len += n;
+    const conn = peer.conn orelse return 0;
+    if (c.ngtcp2_conn_extend_max_stream_offset(conn, stream_id, len) != 0) return c.NGHTTP3_ERR_CALLBACK_FAILURE;
+    c.ngtcp2_conn_extend_max_offset(conn, len);
     return 0;
+}
+
+pub fn h3CliRecvData(
+    h3: ?*c.nghttp3_conn,
+    stream_id: i64,
+    data: [*c]const u8,
+    datalen: usize,
+    conn_user_data: ?*anyopaque,
+    stream_user_data: ?*anyopaque,
+) callconv(.c) c_int {
+    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
+    if (!peer.discard_body) {
+        if (datalen > peer.resp_body.len - peer.resp_body_len) {
+            peer.resp_body_overflow = true;
+            return c.NGHTTP3_ERR_CALLBACK_FAILURE;
+        }
+        @memcpy(peer.resp_body[peer.resp_body_len..][0..datalen], data[0..datalen]);
+        peer.resp_body_len += datalen;
+    }
+    return h3CliConsumed(h3, stream_id, datalen, conn_user_data, stream_user_data);
 }
 
 pub fn h3CliEndStream(
@@ -534,7 +562,7 @@ pub fn flushPeerToUdp(
 
 pub const quic_min_initial_datagram_bytes: usize = 1200;
 
-pub const DecodedQuicV1Cids = if (build_options.enable_c_cores) struct {
+pub const DecodedQuicV1Cids = if (build_options.enable_quic) struct {
     dcid: c.ngtcp2_cid,
     scid: c.ngtcp2_cid,
 } else struct {};
@@ -545,7 +573,7 @@ pub const DecodedQuicV1Cids = if (build_options.enable_c_cores) struct {
 /// malformed, non-Initial, or non-v1 headers with >20-byte CIDs cannot overrun
 /// `ngtcp2_cid.data`.
 pub fn decodeCheckedQuicV1Cids(pkt: []const u8) ?DecodedQuicV1Cids {
-    if (comptime !build_options.enable_c_cores) return null;
+    if (comptime !build_options.enable_quic) return null;
     // Require Long Header (0x80), Fixed Bit (0x40), and Initial Type (0x00).
     if (pkt.len == 0 or (pkt[0] & 0xF0) != 0xC0) return null;
 
@@ -577,7 +605,7 @@ pub fn acceptCheckedQuicV1Initial(pkt: []const u8) ?DecodedQuicV1Cids {
 }
 
 pub fn acceptCheckedQuicV1InitialHeader(pkt: []const u8) ?c.ngtcp2_pkt_hd {
-    if (comptime !build_options.enable_c_cores) return null;
+    if (comptime !build_options.enable_quic) return null;
     if (pkt.len < quic_min_initial_datagram_bytes) return null;
     _ = decodeCheckedQuicV1Cids(pkt) orelse return null;
     var hd: c.ngtcp2_pkt_hd = undefined;
@@ -605,6 +633,9 @@ pub const serveOneH3WithSource = server.serveOneH3WithSource;
 pub const serveH3WithSource = server.serveH3WithSource;
 
 pub const H3Response = client.H3Response;
+pub const H3ResponseView = client.H3ResponseView;
+pub const h3GetInto = client.h3GetInto;
+pub const h3GetStatus = client.h3GetStatus;
 pub const h3GetOverUdp = client.h3GetOverUdp;
 pub const H3ClientContext = client.H3ClientContext;
 pub const initH3ClientContext = client.initH3ClientContext;

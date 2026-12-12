@@ -142,15 +142,25 @@ pub fn handleWhipEndpoint(
     etag_buf: *[32]u8,
     sdp_buf: *[512]u8,
 ) http_server.Response {
+    return handleWhipFor(&state.default_control, req_slice, loc_buf, etag_buf, sdp_buf);
+}
+
+pub fn handleWhipFor(
+    control: *state.Control,
+    req_slice: []const u8,
+    loc_buf: *[64]u8,
+    etag_buf: *[32]u8,
+    sdp_buf: *[512]u8,
+) http_server.Response {
     const ct = findHeaderValue(req_slice, "Content-Type");
     if (!realtime.isSdpContentType(ct)) {
         return .{ .status = 415, .content_type = "text/plain", .body = .{ .slice = "expected sdp offer\n" } };
     }
-    state.lockState();
-    state.global_whip_sessions += 1;
-    const sess_id = state.global_whip_sessions;
-    const media_port = state.global_webrtc_session.local_port;
-    state.unlockState();
+    control.lockState();
+    control.whip_sessions += 1;
+    const sess_id = control.whip_sessions;
+    const media_port = control.webrtc_session.local_port;
+    control.unlockState();
 
     const loc = std.fmt.bufPrint(loc_buf, "/whip/session-{d}", .{sess_id}) catch "/whip/session-1";
     const etag = std.fmt.bufPrint(etag_buf, "\"whip-{d}\"", .{sess_id}) catch "\"whip-1\"";
@@ -366,7 +376,8 @@ fn serveOpenedStaticFile(
         }
     }
 
-    if (method == .GET) {
+    // This handler only emits weak ETags. If-Range requires a strong validator.
+    if (method == .GET and findHeaderValue(req_slice, "If-Range") == null) {
         if (findHeaderValue(req_slice, "Range")) |rng_hdr| {
             if (http_middleware.parseByteRange(rng_hdr, data.len)) |br| {
                 const part = data[@intCast(br.start)..@intCast(br.end_inclusive + 1)];
@@ -496,6 +507,7 @@ pub fn handleStaticRoute(
     return serveOpenedStaticFile(io, file, method, req_slice, contentTypeForPath(served_path), file_buf, etag_buf, range_buf);
 }
 
+/// Standalone entry point for callers with a raw HTTP/1 request.
 pub fn handleStaticFile(
     io: std.Io,
     static_dir_path: []const u8,
@@ -504,15 +516,31 @@ pub fn handleStaticFile(
     etag_buf: *[64]u8,
     range_buf: *[64]u8,
 ) http_server.Response {
-    const line_end = std.mem.indexOf(u8, req_slice, "\r\n") orelse
+    const head = http_wire.parseHttp1Head(req_slice) catch
         return .{ .status = 400, .body = .{ .slice = "bad request" } };
-    const req_line = req_slice[0..line_end];
-    if (!std.mem.startsWith(u8, req_line, "GET /static/"))
+    const path = http_server.route_preview.pathWithoutQuery(head.path);
+    return handleStaticFileParsed(io, static_dir_path, head.method, path, req_slice, file_buf, etag_buf, range_buf);
+}
+
+/// Dispatch already parsed the request and removed the query from the path.
+pub fn handleStaticFileParsed(
+    io: std.Io,
+    static_dir_path: []const u8,
+    method: http_wire.Method,
+    path: []const u8,
+    req_slice: []const u8,
+    file_buf: []u8,
+    etag_buf: *[64]u8,
+    range_buf: *[64]u8,
+) http_server.Response {
+    if (!std.mem.startsWith(u8, path, "/static/"))
         return .{ .status = 404, .body = .{ .slice = "not found" } };
-    const after_prefix = req_line["GET /static/".len..];
-    const sp = std.mem.indexOfScalar(u8, after_prefix, ' ') orelse
-        return .{ .status = 400, .body = .{ .slice = "bad request" } };
-    const raw_sub = after_prefix[0..sp];
+    if (method != .GET and method != .HEAD) {
+        var resp = http_server.Response{ .status = 405, .body = .{ .slice = "method not allowed" } };
+        _ = resp.addHeader("Allow", "GET, HEAD");
+        return resp;
+    }
+    const raw_sub = path["/static/".len..];
 
     var clean_buf: [512]u8 = undefined;
     const rel_path = http_middleware.sanitizeStaticPath(raw_sub, &clean_buf) catch
@@ -522,7 +550,28 @@ pub fn handleStaticFile(
         return .{ .status = 404, .body = .{ .slice = "not found" } };
     defer file.close(io);
 
-    return serveOpenedStaticFile(io, file, .GET, req_slice, null, file_buf, etag_buf, range_buf);
+    return serveOpenedStaticFile(io, file, method, req_slice, null, file_buf, etag_buf, range_buf);
+}
+
+test "handleStaticFile accepts the six-argument raw request API and shares dispatch semantics" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "asset.txt", .data = "asset" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buf);
+    const root = root_buf[0..root_len];
+    var file: [64]u8 = undefined;
+    var etag: [64]u8 = undefined;
+    var range: [64]u8 = undefined;
+
+    const get = "GET /static/asset.txt?v=2 HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    const response = handleStaticFile(io, root, get, &file, &etag, &range);
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    try std.testing.expectEqualStrings("asset", response.body.slice);
+    const post = "POST /static/asset.txt HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    try std.testing.expectEqual(@as(u16, 405), handleStaticFile(io, root, post, &file, &etag, &range).status);
+    try std.testing.expectEqual(@as(u16, 400), handleStaticFile(io, root, "GET /static/", &file, &etag, &range).status);
 }
 
 test "handleStaticRoute serves prefix-stripped files, index.html, SPA fallback, ETag, Range, HEAD, and rejects symlinks" {
@@ -605,6 +654,11 @@ test "handleStaticRoute serves prefix-stripped files, index.html, SPA fallback, 
     const r_206 = handleStaticRoute(io, static_root, "sites/app", "/docs", false, .GET, "/docs/app.js", rng_req, &file_buf, &etag_buf, &range_buf);
     try std.testing.expectEqual(@as(u16, 206), r_206.status);
     try std.testing.expectEqualStrings("console", r_206.body.slice);
+
+    const resume_req = "GET /docs/app.js HTTP/1.1\r\nHost: docs.test\r\nRange: bytes=0-6\r\nIf-Range: \"previous\"\r\n\r\n";
+    const resumed = handleStaticRoute(io, static_root, "sites/app", "/docs", false, .GET, "/docs/app.js", resume_req, &file_buf, &etag_buf, &range_buf);
+    try std.testing.expectEqual(@as(u16, 200), resumed.status);
+    try std.testing.expectEqualStrings("console.log('hi');", resumed.body.slice);
 
     const bad_rng_req = "GET /docs/app.js HTTP/1.1\r\nHost: docs.test\r\nRange: bytes=999-1000\r\n\r\n";
     const r_416 = handleStaticRoute(io, static_root, "sites/app", "/docs", false, .GET, "/docs/app.js", bad_rng_req, &file_buf, &etag_buf, &range_buf);

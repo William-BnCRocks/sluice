@@ -30,13 +30,22 @@ pub const ValidateOptions = struct {
     /// presented certificate chain must verify against one of these anchors
     /// at `now_epoch`.
     trust_anchors_pem: ?[]const u8 = null,
+    /// A self-issued bootstrap leaf is never an ACME renewal.
+    reject_self_issued: bool = false,
 };
 
 pub const ValidatedCert = struct {
     not_before_epoch: i64,
     not_after_epoch: i64,
+    /// Earliest expiry on the verified peer path. Renewal jitter and the
+    /// advertised leaf lifetime still use the leaf's own not_after_epoch.
+    chain_not_after_epoch: i64 = std.math.maxInt(i64),
     chain_len: u8,
     leaf_sha256: [32]u8,
+
+    pub fn publicationDeadline(self: ValidatedCert) i64 {
+        return @min(self.not_after_epoch, self.chain_not_after_epoch);
+    }
 };
 
 pub const Error = error{
@@ -217,6 +226,7 @@ pub fn validateCertPair(
         return error.InvalidCertificate;
     }
 
+    if (opts.reject_self_issued and std.mem.eql(u8, leaf.subject(), leaf.issuer())) return error.UntrustedIssuer;
     const leaf_pub = leaf.pubKey();
     if (leaf_pub.len != expected_pub.len or !std.crypto.timing_safe.eql([65]u8, leaf_pub[0..65].*, expected_pub)) {
         return error.KeyMismatch;
@@ -230,6 +240,7 @@ pub fn validateCertPair(
     Sha256.hash(leaf_der, &leaf_sha256, .{});
     const leaf_not_before: i64 = @intCast(leaf.validity.not_before);
     const leaf_not_after: i64 = @intCast(leaf.validity.not_after);
+    var path_not_after = leaf.validity.not_after;
 
     var anchored = false;
     if (opts.trust_anchors_pem) |anchors_pem| {
@@ -249,6 +260,7 @@ pub fn validateCertPair(
         if (@as(u64, @intCast(now_epoch)) < issuer.validity.not_before) return error.CertificateNotYetValid;
         if (@as(u64, @intCast(now_epoch)) > issuer.validity.not_after) return error.CertificateExpired;
         prev.verify(issuer, now_epoch) catch return error.ChainVerificationFailed;
+        path_not_after = @min(path_not_after, issuer.validity.not_after);
         prev = issuer;
         active_slot = 1 - active_slot;
         chain_count += 1;
@@ -265,6 +277,7 @@ pub fn validateCertPair(
     return .{
         .not_before_epoch = leaf_not_before,
         .not_after_epoch = leaf_not_after,
+        .chain_not_after_epoch = @intCast(path_not_after),
         .chain_len = @intCast(chain_count),
         .leaf_sha256 = leaf_sha256,
     };
@@ -481,7 +494,7 @@ test "publishValidatedCertPair verifies cert, key, SANs, chain, and anchor and p
         .subject_cn = "Test Intermediate CA",
         .issuer_cn = "Test Root CA",
         .not_before_utc = "260101000000Z",
-        .not_after_utc = "280101000000Z",
+        .not_after_utc = "270102000000Z",
         .is_ca = true,
         .path_len = 0,
     }, inter_key.kp, ca_key.kp, &inter_pem_buf);
@@ -516,6 +529,11 @@ test "publishValidatedCertPair verifies cert, key, SANs, chain, and anchor and p
         .{ .trust_anchors_pem = ca_pem },
     );
     try std.testing.expectEqual(@as(u8, 2), v1.chain_len);
+    // The intermediate expires one day after now_valid, well before the leaf.
+    try std.testing.expectEqual(now_valid + 86400, v1.publicationDeadline());
+    try std.testing.expectEqual(@as(i64, 1_830_297_600), v1.not_after_epoch);
+    const unpinned = try validateCertPair(fullchain_v1, key_v1_pem, &.{"api.example.test"}, now_valid, .{});
+    try std.testing.expectEqual(v1.publicationDeadline(), unpinned.publicationDeadline());
 
     // 1b. Pinned non-self-signed intermediate CA (pathLen=0) included in both chain and trust anchors succeeds.
     _ = try validateCertPair(

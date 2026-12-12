@@ -60,6 +60,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         pub const use_h2 = _use_h2;
         pub const max_conns_count = max_conns;
         pub const max_events_count = max_events;
+        /// Only uploads started before the SETTINGS ACK need a reservation.
+        /// At capacity refuse the new upload before dispatch, never its connection.
+        pub const h2_early_capacity = if (use_h2) @min(max_conns, wire.h2_early_windows_max) else 0;
         pub const h2_ops = stream_pump_h2.Ops(Self);
         pub const rt_ops = stream_pump_realtime.Ops(Self);
         pub const io_ops = stream_pump_io.Ops(Self);
@@ -69,6 +72,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot_idx: u16 = 0,
             now_ns: i64 = 0,
             last_refused_stream_id: i32 = 0,
+            manual_credit: bool = false,
+            window_acknowledged: bool = false,
+            early_index: ?u8 = null,
+            early_reserved_ns: i64 = 0,
+            early_withheld: u16 = 0,
         };
 
         const H2SessionPtr = if (use_h2) ?*c.nghttp2_session else void;
@@ -213,20 +221,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 return false;
             }
 
-            pub fn h2MaxReadableBytes(self: *const ConnSlot, stream_request_bodies: bool) usize {
-                if (comptime !use_h2) return 0;
-                if (!stream_request_bodies) return 8192;
-                var limit: usize = 8192;
-                for (&self.h2_streams) |*st| {
-                    if (!st.active or st.rst_submitted or st.response_submitted or st.body_aborted) continue;
-                    const needs_body_space = (st.body_streaming and !st.body_eof and !st.body_err) or
-                        (!st.body_streaming and !st.request_ready and !st.request_dispatched);
-                    if (!needs_body_space) continue;
-                    const buffered: usize = st.body_len - st.body_off;
-                    const avail: usize = st.body_buf.len - buffered;
-                    if (avail < limit) limit = avail;
-                }
-                return limit;
+            pub fn h2MaxReadableBytes(_: *const ConnSlot, _: bool) usize {
+                // A full upload must never gate SETTINGS, WINDOW_UPDATE or siblings.
+                return if (use_h2) h2_body_bytes else 0;
             }
 
             pub fn hasPendingTx(self: *const ConnSlot) bool {
@@ -263,10 +260,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         trusted_proxies: http_server.conn_pipeline.TrustedProxyList = .{},
 
         slots: [max_conns]ConnSlot = @splat(.{}),
+        h2_early_windows: [h2_early_capacity]wire.H2EarlyWindow = @splat(.{}),
+        h2_early_rejections: u64 = 0,
         active_conns: u32 = 0,
         accept_enabled: bool = true,
         draining: bool = false,
         stream_request_bodies: bool = false,
+        stream_h2_at_headers: ?*const H2BodyPolicy = null,
         next_conn_id: ConnId = 1,
         rr_cursor: u32 = 0,
         in_flush: bool = false,
@@ -280,6 +280,21 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         last_accept_error: ?core_io.poller.AcceptError = null,
         invalid_listener_fd: core_io.poller.SocketHandle = core_io.poller.invalid_socket,
         invalid_listener_generation: u64 = 0,
+
+        /// Borrowed for the pump lifetime. Bind the route owner and selector
+        /// together so a callback cannot accidentally use a different table.
+        pub const H2BodyPolicy = struct {
+            ctx: *const anyopaque,
+            select: *const fn (*const anyopaque, []const u8, []const u8) bool,
+
+            pub fn bind(comptime T: type, owner: *const T, comptime decide: fn (*const T, []const u8, []const u8) bool) H2BodyPolicy {
+                return .{ .ctx = owner, .select = struct {
+                    fn call(ctx: *const anyopaque, host: []const u8, path: []const u8) bool {
+                        return decide(@ptrCast(@alignCast(ctx)), host, path);
+                    }
+                }.call };
+            }
+        };
 
         pub const accept_resource_backoff_ns: i64 = 10 * std.time.ns_per_ms;
 
@@ -318,6 +333,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.h2_cbs = h2_cbs;
             self.proxy_v2_mode = .off;
             self.stream_request_bodies = false;
+            self.stream_h2_at_headers = null;
+            self.h2_early_rejections = 0;
+            for (&self.h2_early_windows) |*window| window.* = .{};
             self.trusted_proxies.clear();
             for (&self.slots) |*slot| {
                 slot.active = false;
@@ -432,6 +450,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         pub fn deinit(self: *Self) void {
+            self.stream_h2_at_headers = null;
             for (&self.slots) |*slot| {
                 if (slot.active) {
                     self.releaseSlot(slot, false, .app_closed);
@@ -457,6 +476,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.proxy_v2_mode = mode;
         }
 
+        /// HTTP/2 sessions capture this mode when negotiating their receive window.
         pub fn setStreamRequestBodies(self: *Self, enabled: bool) void {
             self.stream_request_bodies = enabled;
         }
@@ -510,6 +530,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                                     _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, st.stream_id, c.NGHTTP2_REFUSED_STREAM);
                                     reset_any = true;
                                 }
+                                h2_ops.discardEarly(self, slot, st.stream_id);
                                 st.reset();
                             }
                         }
@@ -738,7 +759,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         if (!slot.active or !slot.proxy_v2_done or !slot.backpressure_paused) continue;
                         if (slot.mode == .http1 and slot.hasPendingH1Request() and !(slot.req_body_streaming and !slot.req_body_eof and !slot.req_body_err and slot.req_len < slot.req_buf.len)) continue;
                         if (comptime use_h2) {
-                            if (slot.mode == .http2 and (slot.hasReadyH2Stream() or slot.h2MaxReadableBytes(self.stream_request_bodies) == 0)) continue;
+                            if (slot.mode == .http2 and slot.hasReadyH2Stream()) continue;
                         }
                         slot.backpressure_paused = false;
                         const slot_before_ev = self.ev_count;
@@ -779,6 +800,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 for (&slot.h2_streams) |*st| {
                     if (st.active) st.reset();
                 }
+                h2_ops.releaseEarly(self, slot);
                 slot.h2_stream_timeouts = 0;
             }
             slot.filter.deinit();
@@ -966,6 +988,17 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     self.rr_cursor = @intCast((idx + 1) % max_conns);
                     evicted += 1;
                     continue;
+                }
+                // Control traffic must not keep a handshake reservation forever.
+                if (comptime use_h2) {
+                    const ctx = &slot.h2_cb_ctx;
+                    const budget = if (self.cfg.request_timeout_ns > 0) self.cfg.request_timeout_ns else self.cfg.idle_timeout_ns;
+                    if (ctx.early_index != null and !ctx.window_acknowledged and now_ns -| ctx.early_reserved_ns >= budget) {
+                        self.releaseSlot(slot, true, .request_timeout);
+                        self.rr_cursor = @intCast((idx + 1) % max_conns);
+                        evicted += 1;
+                        continue;
+                    }
                 }
                 if (self.cfg.request_timeout_ns > 0) {
                     if (!slot.handshake_done) {
@@ -1184,6 +1217,115 @@ pub fn HttpPump(comptime max_conns: u32, comptime max_events: u32) type {
 test {
     _ = wire;
     _ = @import("stream_pump_test.zig");
+}
+
+test "HTTP/2 early upload pressure preserves GETs and releases on abort, close and timeout" {
+    if (comptime !build_options.enable_h2) return;
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    const Pump = StreamPump(Filter, wire.h2_early_windows_max + 1, 32);
+    const pump = try std.testing.allocator.create(Pump);
+    defer std.testing.allocator.destroy(pump);
+    try pump.initInPlace(std.testing.io, .{ .enable_h2 = true, .idle_timeout_ns = 1000, .request_timeout_ns = 100 });
+    defer pump.deinit();
+    pump.setStreamRequestBodies(true);
+    // Literal :authority x, static-table method, scheme and path. Withhold
+    // SETTINGS ACK on all nine connections, including the GET-only peer.
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    const get = "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x87\x84\x01\x01x";
+    const upload = "\x00\x00\x06\x01\x04\x00\x00\x00\x03\x83\x87\x84\x01\x01x";
+    const ack = "\x00\x00\x00\x04\x01\x00\x00\x00\x00";
+    for (0..Pump.h2_early_capacity + 1) |_| {
+        const cid = try pump.openConn(0);
+        _ = pump.pollEvent();
+        const idx = pump.findSlotIndex(cid).?;
+        pump.slots[idx].handshake_done = true;
+        try std.testing.expect(Pump.h2_ops.initSlotH2(pump, idx, 1));
+        _ = try pump.feedRaw(cid, preface ++ get, 1);
+        const event = pump.pollEvent() orelse return error.GetNotDispatched;
+        try std.testing.expect(event == .http_request and event.http_request.conn_id == cid);
+        try std.testing.expect(pump.slots[idx].h2_cb_ctx.early_index == null);
+    }
+    for (pump.slots[0..Pump.h2_early_capacity]) |*owner| {
+        _ = try pump.feedRaw(owner.conn_id, upload, 1);
+        try std.testing.expect(owner.h2_cb_ctx.early_index != null);
+    }
+    const peer = &pump.slots[Pump.h2_early_capacity];
+    const late_data = "\x00\x00\x01\x00\x01\x00\x00\x00\x03x";
+    const sibling = "\x00\x00\x06\x01\x05\x00\x00\x00\x05\x82\x87\x84\x01\x01x";
+    _ = try pump.feedRaw(peer.conn_id, upload ++ late_data ++ sibling, 1);
+    const next = pump.pollEvent() orelse return error.SiblingBlocked;
+    try std.testing.expect(next == .http_request and next.http_request.stream_id == 5);
+    try std.testing.expect(pump.pollEvent() == null);
+    var tx: [256]u8 = undefined;
+    const sent = pump.drainRaw(peer.conn_id, &tx);
+    const refused = "\x00\x00\x04\x03\x00\x00\x00\x00\x03\x00\x00\x00\x07";
+    try std.testing.expect(std.mem.indexOf(u8, tx[0..sent], refused) != null);
+    try std.testing.expect(peer.h2_cb_ctx.early_index == null);
+    // A retry on a new stream after SETTINGS ACK needs no pool entry.
+    const retry = "\x00\x00\x06\x01\x04\x00\x00\x00\x07\x83\x87\x84\x01\x01x" ++
+        "\x00\x00\x01\x00\x01\x00\x00\x00\x07x";
+    _ = try pump.feedRaw(peer.conn_id, ack ++ retry, 2);
+    const retried = pump.pollEvent() orelse return error.RetryBlocked;
+    try std.testing.expect(retried == .http_request and retried.http_request.stream_id == 7);
+    try std.testing.expectEqual(0, peer.h2_cb_ctx.early_withheld);
+    try std.testing.expectEqual(1, pump.h2_early_rejections);
+    try std.testing.expectEqual(Pump.h2_early_capacity + 1, pump.activeCount());
+    pump.closeConn(peer.conn_id);
+    _ = pump.pollEvent();
+    const slot = &pump.slots[0];
+    const index = slot.h2_cb_ctx.early_index.?;
+    const window = &pump.h2_early_windows[index];
+    for ([_]i32{ 3, 5 }) |id| {
+        const st = slot.getOrAllocH2Stream(id, 0).?;
+        st.body_streaming = true;
+        st.request_dispatched = true;
+        st.body_len = st.body_buf.len;
+        @memset(&st.body_buf, @intCast(id));
+        try std.testing.expect(window.spill(st, "x"));
+    }
+    _ = try pump.feedRaw(slot.conn_id, ack, 3);
+    pump.abortRequestBody(slot.conn_id, 3);
+    try std.testing.expect(window.claimed);
+    try std.testing.expect(std.mem.allEqual(u8, &window.pages[0].bytes, 0));
+    try std.testing.expect(std.mem.allEqual(u8, &window.pages[1].bytes, 5));
+    pump.abortRequestBody(slot.conn_id, 5);
+    try std.testing.expect(!window.claimed);
+    try std.testing.expect(std.mem.allEqual(u8, &window.pages[1].bytes, 0));
+    const replacement = try pump.openConn(10);
+    const idx = pump.findSlotIndex(replacement).?;
+    pump.slots[idx].handshake_done = true;
+    try std.testing.expect(Pump.h2_ops.initSlotH2(pump, idx, 10));
+    _ = try pump.feedRaw(replacement, preface ++ upload, 10);
+    try std.testing.expectEqual(index, pump.slots[idx].h2_cb_ctx.early_index.?);
+    pump.closeConn(replacement);
+    try std.testing.expect(!window.claimed);
+    // Even active connections cannot reserve a window indefinitely without ACK.
+    for (&pump.slots) |*s| s.last_activity_ns = 100;
+    _ = pump.tick(101);
+    for (&pump.h2_early_windows) |*w| try std.testing.expect(!w.claimed);
+    try std.testing.expect(slot.active);
+}
+
+test "StreamPump deinit releases the borrowed H2 body policy" {
+    const Pump = HttpPump(1, 16);
+    var pump = try Pump.init(std.testing.io, .{
+        .idle_timeout_ns = std.time.ns_per_s,
+        .max_body_bytes = 4096,
+    });
+    const Owner = struct {
+        fn select(_: *const @This(), _: []const u8, _: []const u8) bool {
+            return true;
+        }
+    };
+    const owner = Owner{};
+    const policy = Pump.H2BodyPolicy.bind(Owner, &owner, Owner.select);
+    pump.stream_h2_at_headers = &policy;
+    pump.deinit();
+    try std.testing.expect(pump.stream_h2_at_headers == null);
 }
 
 test "StreamPump stepPoll clears listener_invalid when given a valid replacement listener" {

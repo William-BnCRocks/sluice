@@ -1,5 +1,6 @@
-"""Verify complete HTTP/3 metrics scrapes with aioquic and a generated mutual-TLS chain."""
+"""Verify full route metrics over HTTP/3 and the isolated admin listener."""
 import asyncio
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -47,11 +48,13 @@ async def get(config, port, path, duplicate_parent=False, authorized=True, origi
 
 
 async def request(config, port, path, method=b"GET", duplicate_parent=False, authorized=True, origin=None,
-                  fields=()):
+                  fields=(), expected_leaf=None, authority=b"localhost"):
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as client:
+        if expected_leaf is not None:
+            assert client._quic.tls._peer_certificate == expected_leaf, "unexpected HTTP/3 leaf after renewal"
         stream = client._quic.get_next_available_stream_id()
         client.http.send_headers(stream, [
-            (b":method", method), (b":scheme", b"https"), (b":authority", b"localhost"),
+            (b":method", method), (b":scheme", b"https"), (b":authority", authority),
             (b":path", path.encode()),
             *([(b"origin", origin)] if origin is not None else []),
             *fields,
@@ -70,6 +73,50 @@ async def request(config, port, path, method=b"GET", duplicate_parent=False, aut
 def origin_limit(binary):
     help_text = subprocess.run([binary, "--help"], capture_output=True, timeout=10).stderr.decode()
     return int(re.search(r"--cors-origin .* at most (\d+) bytes", help_text).group(1))
+
+
+def check_isolated_admin(binary, table, token_file):
+    with socket.socket() as public, socket.socket() as admin:
+        for sock in (public, admin):
+            sock.bind(("127.0.0.1", 0))
+        public_port, admin_port = public.getsockname()[1], admin.getsockname()[1]
+    proc = subprocess.Popen([binary, "--port", str(public_port), "--routes-file", str(table),
+                             "--admin-token-file", str(token_file), "--admin-listen", f"127.0.0.1:{admin_port}"])
+    try:
+        for _ in range(300):
+            if proc.poll() is not None:
+                raise RuntimeError(f"server exited with {proc.returncode}")
+            try:
+                with socket.create_connection(("127.0.0.1", admin_port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise RuntimeError("isolated admin listener did not start")
+
+        # More than two scrapes also verifies that completed peers release their snapshots.
+        for _ in range(3):
+            conn = HTTPConnection("127.0.0.1", admin_port, timeout=5)
+            try:
+                conn.request("GET", "/metrics", headers={"Authorization": "Bearer fixture-token"})
+                reply = conn.getresponse()
+                assert reply.status == 200, reply.status
+                assert reply.getheader("Content-Type") == "text/plain; version=0.0.4"
+                data = reply.read()
+                assert len(data) == int(reply.getheader("Content-Length")) > 65536
+                hosts = re.findall(rb'^sluice_route_request_duration_seconds_count\{route="/api",host="(app\d+\.test)"',
+                                   data, re.MULTILINE)
+                assert sorted(hosts) == [f"app{i:03}.test".encode() for i in range(256)]
+            finally:
+                conn.close()
+        print(f"Verified three complete 256-route isolated admin scrapes ({len(data)} bytes on final scrape).")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 def run(binary, directory, count):
@@ -150,6 +197,9 @@ def run(binary, directory, count):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+
+    if count == 256:
+        check_isolated_admin(binary, table, token_file)
 
 
 if __name__ == "__main__":

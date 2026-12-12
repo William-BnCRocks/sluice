@@ -81,17 +81,24 @@ pub const Key = struct {
 pub const Scrape = struct {
     bytes: std.Io.Writer.Allocating,
     off: usize = 0,
-    var live: std.atomic.Value(u32) = .init(0);
+    live: *std.atomic.Value(u32),
     const allocator = std.heap.page_allocator;
 
+    var standalone_live: std.atomic.Value(u32) = .init(0);
+
     pub fn create() !*Scrape {
+        return createFor(&standalone_live);
+    }
+
+    /// The reservation counter must outlive the transport's release callback.
+    pub fn createFor(live: *std.atomic.Value(u32)) !*Scrape {
         if (live.fetchAdd(1, .acq_rel) >= 2) {
             _ = live.fetchSub(1, .acq_rel);
             return error.ScrapesBusy;
         }
         errdefer _ = live.fetchSub(1, .acq_rel);
         const ptr = try allocator.create(Scrape);
-        ptr.* = .{ .bytes = .init(allocator) };
+        ptr.* = .{ .bytes = .init(allocator), .live = live };
         return ptr;
     }
 
@@ -107,6 +114,7 @@ pub const Scrape = struct {
 
     pub fn release(ctx: *anyopaque) void {
         const self: *Scrape = @ptrCast(@alignCast(ctx));
+        const live = self.live;
         self.bytes.deinit();
         allocator.destroy(self);
         _ = live.fetchSub(1, .acq_rel);
@@ -128,6 +136,7 @@ pub const Route = union(enum) { local: Local, proxy: u16 };
 pub const Admission = struct {
     started: std.Io.Timestamp,
     epoch_ns: i64,
+    run_epoch: u64 = 0,
     route: Route = .{ .local = .rejected },
     parent: ?telemetry.TraceContext = null,
 };
@@ -140,6 +149,25 @@ pub const Registry = struct {
     locals: [local_count]Counts = @splat(.{}),
     current: [max_routes]u16 = undefined,
     generation: u64 = 0,
+
+    /// Erase all series, retaining only outstanding reservations. A slot with
+    /// users but no key is invisible to both install's key lookup and scrapes.
+    pub fn reset(self: *Registry) void {
+        self.locals = @splat(.{});
+        self.current = undefined;
+        self.generation = 0;
+        for (&self.slots) |*slot| {
+            const users = slot.users;
+            slot.* = .{ .users = users };
+        }
+    }
+
+    pub fn releaseRetired(self: *Registry, route: Route) void {
+        if (route != .proxy) return;
+        const slot = &self.slots[route.proxy];
+        std.debug.assert(!slot.occupied and slot.users > 0);
+        slot.users -= 1;
+    }
 
     pub fn install(self: *Registry, keys: []const Key) void {
         std.debug.assert(keys.len <= max_routes);
@@ -170,11 +198,12 @@ pub const Registry = struct {
             if (self.current[i] != std.math.maxInt(u16)) continue;
             var oldest: ?usize = null;
             for (&self.slots, 0..) |*slot, idx| {
+                if (slot.users != 0) continue;
                 if (!slot.occupied) {
                     oldest = idx;
                     break;
                 }
-                if (!slot.active and slot.users == 0 and (oldest == null or slot.generation < self.slots[oldest.?].generation)) oldest = idx;
+                if (!slot.active and (oldest == null or slot.generation < self.slots[oldest.?].generation)) oldest = idx;
             }
             const idx = oldest.?;
             self.slots[idx] = .{ .occupied = true, .active = true, .generation = self.generation, .key = key };

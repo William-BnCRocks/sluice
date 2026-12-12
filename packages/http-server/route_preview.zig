@@ -13,6 +13,18 @@ pub const CompileOptions = struct {
     allow_static_routes: bool = false,
 };
 
+// A missing budget is distinct from an explicit null. Only accept integer
+// JSON tokens, since the default integer decoder also accepts quoted numbers.
+const Timeout = struct {
+    ms: ?u32 = null,
+
+    pub fn jsonParse(_: Allocator, source: anytype, _: std.json.ParseOptions) !Timeout {
+        const token = try source.next();
+        if (token != .number) return error.UnexpectedToken;
+        return .{ .ms = try std.fmt.parseInt(u32, token.number, 10) };
+    }
+};
+
 const Binding = struct {
     host: []const u8,
     path_prefix: []const u8 = "/",
@@ -24,6 +36,9 @@ const Binding = struct {
     preserve_host: bool = true,
     allow_websocket: bool = false,
     upstream_h2c: bool = false,
+    timeout_ms: Timeout = .{},
+    connect_timeout_ms: Timeout = .{},
+    idle_timeout_ms: Timeout = .{},
 };
 
 /// Only accepts bindings the managed HTTP dispatcher can actually serve.
@@ -106,6 +121,18 @@ pub fn compileWithOptions(
                 .allow_websocket = r.allow_websocket,
                 .upstream_h2c = r.upstream_h2c,
             };
+        }
+        if (r.timeout_ms.ms) |ms| {
+            spec.route_timeout_ms = ms;
+            spec.enforce_route_timeout = true;
+        }
+        if (r.connect_timeout_ms.ms) |ms| {
+            spec.connect_timeout_ms = ms;
+            spec.override_connect_timeout = true;
+        }
+        if (r.idle_timeout_ms.ms) |ms| {
+            spec.idle_timeout_ms = ms;
+            spec.override_idle_timeout = true;
         }
     }
     switch (table.buildFromSpecs(0, specs, .off, .overwrite_and_strip)) {
@@ -389,5 +416,48 @@ test "route_preview compiles upstream_h2c on upstream routes and rejects it on s
         &diag,
         .{ .allow_static_routes = true },
     ));
+    try std.testing.expectEqualStrings("conflicting_route_target", diag.?.reason);
+}
+
+test "managed timeouts are bounded integer budgets for upstream routes only" {
+    const gpa = std.testing.allocator;
+    var table = Table{};
+    var diag: ?Diagnostic = null;
+    const prefix =
+        \\{"routes":[{"host":"api.test","upstream_host":"localhost","upstream_port":9001,"timeout_ms":
+    ;
+    const Case = struct { total: u32, connect: u32, idle: u32, valid: bool = false };
+    for ([_]Case{
+        .{ .total = 1000, .connect = 50, .idle = 3600000, .valid = true },
+        .{ .total = 300000, .connect = 60000, .idle = 1000, .valid = true },
+        .{ .total = 0, .connect = 50, .idle = 1000 },
+        .{ .total = 999, .connect = 50, .idle = 1000 },
+        .{ .total = 300001, .connect = 50, .idle = 1000 },
+        .{ .total = 1000, .connect = 49, .idle = 1000 },
+        .{ .total = 1000, .connect = 60001, .idle = 1000 },
+        .{ .total = 1000, .connect = 50, .idle = 999 },
+        .{ .total = 1000, .connect = 50, .idle = 3600001 },
+    }) |case| {
+        var buf: [256]u8 = undefined;
+        const doc = try std.fmt.bufPrint(&buf, "{s}{d},\"connect_timeout_ms\":{d},\"idle_timeout_ms\":{d}}}]}}", .{ prefix, case.total, case.connect, case.idle });
+        if (!case.valid) {
+            try std.testing.expectError(error.InvalidRoute, compile(gpa, doc, &table, &diag));
+            try std.testing.expectEqualStrings("invalid_timeout", diag.?.reason);
+            continue;
+        }
+        try compile(gpa, doc, &table, &diag);
+        const route = table.matchHttp("api.test", "/").?;
+        try std.testing.expect(route.enforce_route_timeout and route.override_connect_timeout and route.override_idle_timeout);
+        try std.testing.expectEqual(case.total, route.route_timeout_ms);
+        try std.testing.expectEqual(case.connect, route.connect_timeout_ms);
+        try std.testing.expectEqual(case.idle, route.idle_timeout_ms);
+    }
+    inline for (.{ "null", "\"1000\"" }) |value| {
+        try std.testing.expectError(error.UnexpectedToken, compile(gpa, prefix ++ value ++ "}]}", &table, &diag));
+    }
+    const static_doc =
+        \\{"routes":[{"host":"docs.test","static_dir":"site","timeout_ms":1000}]}
+    ;
+    try std.testing.expectError(error.InvalidRoute, compileWithOptions(gpa, static_doc, &table, &diag, .{ .allow_static_routes = true }));
     try std.testing.expectEqualStrings("conflicting_route_target", diag.?.reason);
 }

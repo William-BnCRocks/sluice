@@ -42,6 +42,31 @@ pub const ProxyRoute = struct {
     allow_websocket: bool = false,
     /// Forwards HTTP requests to the upstream origin using cleartext HTTP/2 prior knowledge (h2c / gRPC).
     upstream_h2c: bool = false,
+    /// Managed HTTP budget from admission through origin response completion.
+    timeout_ms: ?u32 = null,
+    connect_timeout_ms: ?u32 = null,
+    idle_timeout_ms: ?u32 = null,
+
+    pub const IoTimeouts = struct {
+        connect_ns: i64,
+        idle_ns: i64,
+        explicit_idle: bool,
+    };
+
+    pub fn ioTimeouts(self: *const ProxyRoute, default_connect_ns: i64, default_idle_ns: i64) IoTimeouts {
+        const connect = if (self.connect_timeout_ms) |ms| @as(i64, ms) * std.time.ns_per_ms else default_connect_ns;
+        const idle = if (self.idle_timeout_ms) |ms| @as(i64, ms) * std.time.ns_per_ms else default_idle_ns;
+        return .{
+            .connect_ns = if (self.idle_timeout_ms != null) @min(connect, idle) else connect,
+            .idle_ns = idle,
+            .explicit_idle = self.idle_timeout_ms != null,
+        };
+    }
+
+    pub fn deadlineNs(self: *const ProxyRoute, admitted_ns: i64) i64 {
+        const ms = self.timeout_ms orelse return std.math.maxInt(i64);
+        return admitted_ns +| @as(i64, ms) * std.time.ns_per_ms;
+    }
 };
 
 pub const ProxyConfig = struct {

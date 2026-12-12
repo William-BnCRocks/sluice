@@ -48,7 +48,7 @@ pub fn serveOneH3Routed(
     dispatch_fn: ?H3DispatchFn,
     dispatch_ctx: ?*anyopaque,
 ) !void {
-    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    if (!build_options.enable_quic) return error.CryptoDisabled;
     const srv_ctx = try initH3ServerContext();
     defer deinitH3ServerContext(srv_ctx);
     const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(srv_ctx));
@@ -59,7 +59,7 @@ pub fn serveOneH3Routed(
 
 /// The caller configures the certificate chain and client verification before serving.
 pub fn initH3ServerContext() !*anyopaque {
-    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    if (!build_options.enable_quic) return error.CryptoDisabled;
     const raw_ctx = tls.ctx.createServerCtx(.{}) catch return error.SslCtxInitFailed;
     errdefer tls.ctx.freeCtx(raw_ctx);
     const ctx: *c.SSL_CTX = @ptrCast(@alignCast(raw_ctx));
@@ -69,7 +69,7 @@ pub fn initH3ServerContext() !*anyopaque {
 }
 
 pub fn deinitH3ServerContext(ctx: *anyopaque) void {
-    if (build_options.enable_c_cores) c.SSL_CTX_free(@ptrCast(@alignCast(ctx)));
+    if (build_options.enable_quic) c.SSL_CTX_free(@ptrCast(@alignCast(ctx)));
 }
 
 pub const H3Handler = union(enum) { health, legacy: H3DispatchFn, request: H3RequestFn };
@@ -121,10 +121,35 @@ pub const H3ServerOptions = struct {
     /// handshakes, drops unvalidated handshakes, drains handshake-completed
     /// peers, and exits once active peers reach zero.
     draining: ?*const std.atomic.Value(bool) = null,
+    /// Optional admission check on the dispatch context. This lets the UDP
+    /// worker observe shutdown even while the caller's event loop is busy.
+    drain_requested: ?*const fn (?*anyopaque) bool = null,
     /// Optional atomic counter updated with the number of active QUIC peers
     /// (reset to `0` on exit) for graceful-drain idle checks.
     active_peers: ?*std.atomic.Value(u32) = null,
+
+    pub fn isDraining(self: H3ServerOptions, ctx: ?*anyopaque) bool {
+        if (self.draining) |flag| if (flag.load(.acquire)) return true;
+        return if (self.drain_requested) |requested| requested(ctx) else false;
+    }
+
+    fn latchDrain(self: H3ServerOptions, ctx: ?*anyopaque, draining: *bool) void {
+        draining.* = draining.* or self.isDraining(ctx);
+    }
 };
+
+test "HTTP/3 admission stays closed when a drain signal clears during receive" {
+    var flag = std.atomic.Value(bool).init(false);
+    const options = H3ServerOptions{ .draining = &flag };
+    var draining = false;
+    options.latchDrain(null, &draining);
+    try std.testing.expect(!draining);
+    flag.store(true, .release);
+    options.latchDrain(null, &draining);
+    flag.store(false, .release);
+    options.latchDrain(null, &draining);
+    try std.testing.expect(draining);
+}
 
 pub const h3_server_scid_len: usize = 8;
 pub const h3_retry_token_ttl_ns: u64 = 10 * std.time.ns_per_s;
@@ -146,6 +171,8 @@ pub const H3PeerSlot = struct {
         if (self.peer.conn) |conn| c.ngtcp2_conn_del(conn);
         if (self.peer.ssl) |ssl| c.SSL_free(ssl);
         if (self.peer.external_body) |body| body.release(body.ctx);
+        self.peer.authority.deinit();
+        self.peer.host.deinit();
         self.peer.authorization.deinit();
         self.peer.fetch_site.deinit();
         self.peer.origin.deinit();
@@ -518,7 +545,7 @@ pub fn serveH3WithSource(
     dispatch_ctx: ?*anyopaque,
     options: H3ServerOptions,
 ) !void {
-    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    if (!build_options.enable_quic) return error.CryptoDisabled;
     const peer_cap = std.math.clamp(options.max_peers, 1, h3_server_max_peers_cap);
 
     var rx_buf: [2048]u8 = undefined;
@@ -558,6 +585,7 @@ pub fn serveH3WithSource(
     io.random(&retry_secret);
 
     var served: u32 = 0;
+    var draining = false;
     var scan_cursor: usize = 0;
     var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
 
@@ -607,8 +635,8 @@ pub fn serveH3WithSource(
         // Drop incomplete handshakes immediately so a stalled Initial cannot hold
         // the loop open, while still draining handshake-completed healthy peers.
         const quota_reached = options.max_exchanges > 0 and served >= options.max_exchanges;
-        const is_draining = if (options.draining) |d| d.load(.acquire) else false;
-        const stop_admitting = quota_reached or is_draining;
+        options.latchDrain(dispatch_ctx, &draining);
+        const stop_admitting = quota_reached or draining;
         if (stop_admitting) {
             var validated_active: usize = 0;
             for (slots) |*slot| {
@@ -627,8 +655,9 @@ pub fn serveH3WithSource(
         }
 
         const drain_poll_ns: u64 = 25 * std.time.ns_per_ms;
+        const poll_drain = options.draining != null or options.drain_requested != null;
         const timeout: std.Io.Timeout = if (active_count == 0) blk: {
-            if (options.draining != null) {
+            if (poll_drain) {
                 const poll_deadline = quicTimestamp(io) +| drain_poll_ns;
                 break :blk .{ .deadline = .{
                     .clock = .awake,
@@ -637,7 +666,7 @@ pub fn serveH3WithSource(
             }
             break :blk .none;
         } else blk: {
-            const wakeup_ns = if (options.draining != null)
+            const wakeup_ns = if (poll_drain)
                 @min(next_wakeup_ns, quicTimestamp(io) +| drain_poll_ns)
             else
                 next_wakeup_ns;
@@ -651,8 +680,8 @@ pub fn serveH3WithSource(
             error.Timeout => continue,
             else => return err,
         };
-        const draining_now = if (options.draining) |d| d.load(.acquire) else false;
-        const stop_now = quota_reached or draining_now;
+        options.latchDrain(dispatch_ctx, &draining);
+        const stop_now = quota_reached or draining;
 
         if (findMatchingSlot(slots, rx_buf[0..pkt.len], pkt.peer)) |idx| {
             const slot = &slots[idx];

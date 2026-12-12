@@ -20,17 +20,9 @@ const gen_prefix = "gen-";
 const gen_name_len: usize = gen_prefix.len + 16;
 
 var atomic_tmp_seq = std.atomic.Value(u32).init(1);
-var save_mutex_state = std.atomic.Value(u32).init(0);
-
-fn lockInProcessSave() void {
-    while (save_mutex_state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
-        std.atomic.spinLoopHint();
-    }
-}
-
-fn unlockInProcessSave() void {
-    save_mutex_state.store(0, .release);
-}
+// Only filesystems without advisory locks need this process-local fallback.
+// Never hold it across an OS lock attempt on another directory.
+var fallback_save_mutex: Io.Mutex = .init;
 
 pub const StorageError = error{
     PayloadTooLarge,
@@ -196,13 +188,24 @@ fn scanMaxExistingGenSeq(io: Io, dir: Dir, publication: Publication) u64 {
     var iter_dir = dir.openDir(io, ".", .{ .iterate = true }) catch return 0;
     defer iter_dir.close(io);
     var it = iter_dir.iterateAssumeFirstIteration();
+    // A failed swap can leave only its temporary pointer. Skip that sequence,
+    // but let unexpected entries such as directories fail publication.
+    const marker = publication == .bootstrap or builtin.os.tag == .windows;
+    const tmp_prefix: []const u8 = if (marker) current_marker_tmp_prefix else current_tmp_prefix;
+    const tmp_kind: Io.File.Kind = if (marker) .file else .sym_link;
     var max_seq: u64 = 0;
     while (it.next(io) catch null) |entry| {
-        const name = if (publication == .bootstrap and std.mem.startsWith(u8, entry.name, current_marker_tmp_prefix))
-            entry.name[current_marker_tmp_prefix.len..]
+        if (parseGenSeq(entry.name)) |seq| {
+            max_seq = @max(max_seq, seq);
+            continue;
+        }
+        if (publication == .repair or !std.mem.startsWith(u8, entry.name, tmp_prefix)) continue;
+        const seq = parseGenSeq(entry.name[tmp_prefix.len..]) orelse continue;
+        const kind = if (entry.kind == .unknown)
+            (iter_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind
         else
-            entry.name;
-        if (parseGenSeq(name)) |seq| max_seq = @max(max_seq, seq);
+            entry.kind;
+        if (kind == tmp_kind) max_seq = @max(max_seq, seq);
     }
     return max_seq;
 }
@@ -284,9 +287,30 @@ pub fn writeKeyFileAtomic(io: Io, dir: Dir, filename: []const u8, data: []const 
     return writeFileAtomicWithPermissions(io, dir, filename, data, perms);
 }
 
+/// Serialize first-use account creation with other publishers in this directory.
+pub fn loadOrCreateAccountKey(io: Io, dir: Dir) !@import("jws.zig").AccountKey {
+    const account = @import("account_key.zig");
+    const name = "account.pem";
+    const guard = try SaveLock.acquire(io, dir);
+    defer guard.release(io);
+    var loaded = account.loadFile(io, dir, name) catch |err| {
+        if (err != error.FileNotFound) return err;
+        var key = @import("jws.zig").AccountKey.generate(io);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+        var buf: [account.sec1_pem_bytes_max]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buf);
+        try writeKeyFileAtomic(io, dir, name, try account.encodeSec1Pem(&key, &buf));
+        return key;
+    };
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&loaded));
+    // A previous attempt may have renamed the key but failed its directory sync.
+    try syncDir(io, dir);
+    return loaded;
+}
+
 /// Atomically and durably persists a certificate chain and private key PEM pair
-/// into `dir`. Serializes writers via an in-process lock and an exclusive file lock
-/// on `.save.lock` across generation allocation, pointer swap, and pruning; writes
+/// into `dir`. Serializes writers via an exclusive lock on that directory's
+/// `.save.lock` across generation allocation, pointer swap, and pruning; writes
 /// both files into a fresh generation directory; fsyncs both files, the generation
 /// directory, and the parent directory; then publishes the pair via a single atomic
 /// pointer swap (`current` symlink on POSIX, `current.gen` marker on Windows)
@@ -299,28 +323,100 @@ pub fn saveCertPairAtomic(
     cert_pem: []const u8,
     key_pem: []const u8,
 ) !void {
+    const pair = try savePair(io, dir, cert_pem, key_pem, .repair, null);
+    if (pair.sync_error) |err| return err;
+}
+
+pub const PublishedPair = struct {
+    /// The pointer moved, but crash durability could not be confirmed.
+    sync_error: ?(Dir.OpenError || Io.File.SyncError) = null,
+    rollback: ?Rollback = null,
+};
+
+/// A renewal may expire while its pointer is being synced. Retain the previous
+/// generation and restore it only if this publication still owns the pointer.
+pub const Rollback = struct {
+    published: u64,
+    inode: Io.File.INode,
+    previous: ?u64,
+
+    /// A busy publisher returns WouldBlock so shutdown need not wait for it.
+    /// A superseded publication is a successful no-op, even on a later retry.
+    pub fn restore(self: Rollback, io: Io, dir: Dir) !void {
+        const guard = try SaveLock.acquireMode(io, dir, .try_once);
+        defer guard.release(io);
+        var name_buf: [64]u8 = undefined;
+        const active = try readActiveGenName(io, dir, &name_buf) orelse return;
+        if (parseGenSeq(active).? != self.published) return;
+        const current = try dir.statFile(io, active, .{ .follow_symlinks = false });
+        if (current.kind != .directory or current.inode != self.inode) return;
+        if (self.previous) |seq| {
+            var prev_buf: [gen_name_len]u8 = undefined;
+            const previous = formatGenName(seq, &prev_buf);
+            const prior = try dir.statFile(io, previous, .{ .follow_symlinks = false });
+            if (prior.kind != .directory) return error.InvalidPath;
+            try swapPointer(io, dir, previous, .renew, null);
+        } else {
+            // A legacy root pair had no pointer. Never delete either pair.
+            try dir.deleteFile(io, if (builtin.os.tag == .windows) current_marker_name else current_link_name);
+        }
+        try syncDir(io, dir);
+    }
+};
+
+/// Refuse a malformed active pointer. After publication a sync error is
+/// reported in the result so the caller can complete the in-memory swap.
+pub fn publishCertPair(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8) !PublishedPair {
+    return savePair(io, dir, cert_pem, key_pem, .renew, null);
+}
+
+/// Check validity after waiting for the lock and syncing the staged generation.
+pub fn publishCertPairBefore(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8, expires: i64) !PublishedPair {
+    return savePair(io, dir, cert_pem, key_pem, .renew, expires);
+}
+
+fn savePair(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8, mode: Publication, expires: ?i64) !PublishedPair {
     if (cert_pem.len > pem_bytes_max or key_pem.len > pem_bytes_max) {
         return error.PayloadTooLarge;
     }
 
     const guard = try SaveLock.acquire(io, dir);
     defer guard.release(io);
-    try publishGeneration(io, dir, cert_pem, key_pem, .renew);
+    return publishGeneration(io, dir, cert_pem, key_pem, mode, expires);
 }
 
 const SaveLock = struct {
     file: Io.File,
     locked: bool,
 
+    const Mode = enum { wait, try_once };
+
     fn acquire(io: Io, dir: Dir) !SaveLock {
-        lockInProcessSave();
-        errdefer unlockInProcessSave();
-        var file = try dir.createFile(io, save_lock_name, .{ .read = true, .truncate = false, .permissions = .default_file });
+        return acquireMode(io, dir, .wait);
+    }
+
+    fn lockFile(file: Io.File, io: Io, mode: Mode) !bool {
+        if (mode == .try_once) return file.tryLock(io, .exclusive);
+        try file.lock(io, .exclusive);
+        return true;
+    }
+
+    fn acquireMode(io: Io, dir: Dir, mode: Mode) !SaveLock {
+        // Each publisher opens its own handle. flock and NtLockFile exclude
+        // competing opens, including aliases and writers in the same process.
+        const file = try dir.createFile(io, save_lock_name, .{ .read = true, .truncate = false, .permissions = .default_file });
         errdefer file.close(io);
-        file.lock(io, .exclusive) catch |err| switch (err) {
-            error.FileLocksUnsupported => return .{ .file = file, .locked = false },
+        const acquired = lockFile(file, io, mode) catch |err| switch (err) {
+            error.FileLocksUnsupported => {
+                switch (mode) {
+                    .wait => try fallback_save_mutex.lock(io),
+                    .try_once => if (!fallback_save_mutex.tryLock()) return error.WouldBlock,
+                }
+                return .{ .file = file, .locked = false };
+            },
             else => return err,
         };
+        if (!acquired) return error.WouldBlock;
         return .{ .file = file, .locked = true };
     }
 
@@ -341,7 +437,7 @@ const SaveLock = struct {
     fn release(self: SaveLock, io: Io) void {
         if (self.locked) self.file.unlock(io);
         self.file.close(io);
-        unlockInProcessSave();
+        if (!self.locked) fallback_save_mutex.unlock(io);
     }
 };
 
@@ -458,24 +554,31 @@ pub fn loadOrCreateCertPair(
     if (!pending) try guard.file.writePositionalAll(io, bootstrap_intent, 0);
     try guard.file.sync(io);
     try syncDir(io, dir);
-    try publishGeneration(io, dir, cert[0..pair.cert_len], key[0..pair.key_len], .bootstrap);
+    const published = try publishGeneration(io, dir, cert[0..pair.cert_len], key[0..pair.key_len], .bootstrap, null);
+    if (published.sync_error) |err| return err;
     try guard.finishBootstrap(io);
     return false;
 }
 
-const Publication = enum { bootstrap, renew };
+const Publication = enum { bootstrap, renew, repair };
 
-fn publishGeneration(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8, publication: Publication) !void {
+fn checkExpiry(io: Io, expires: ?i64) !void {
+    if (expires) |limit| {
+        if (Io.Clock.real.now(io).toSeconds() >= limit) return error.CertificateExpired;
+    }
+}
+
+fn publishGeneration(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8, publication: Publication, expires: ?i64) !PublishedPair {
     var prev_buf: [64]u8 = undefined;
     const prev_gen: ?[]const u8 = if (publication == .bootstrap) null else readActiveGenName(io, dir, &prev_buf) catch |err| blk: {
-        if (err == error.InvalidPath) {
+        if (err == error.InvalidPath and publication == .repair) {
             // If `current` was corrupted into a non-symlink or invalid target (e.g. `cp -rL`),
             // remove the broken entry so saveCertPairAtomic can self-heal.
             if (comptime builtin.os.tag == .windows) {
                 dir.deleteFile(io, current_marker_name) catch {};
             } else {
                 dir.deleteFile(io, current_link_name) catch {
-                    dir.deleteTree(io, current_link_name) catch {};
+                    dir.deleteDir(io, current_link_name) catch return error.InvalidPath;
                 };
             }
             break :blk null;
@@ -519,10 +622,16 @@ fn publishGeneration(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8
     else
         .fromMode(0o600);
 
+    var result: PublishedPair = .{};
     {
         var gen_dir = try dir.openDir(io, gen_name, .{});
         defer gen_dir.close(io);
 
+        if (publication == .renew) result.rollback = .{
+            .published = parseGenSeq(gen_name).?,
+            .inode = (try gen_dir.stat(io)).inode,
+            .previous = if (prev_gen != null) prev_seq else null,
+        };
         try writeFileDurableWithPermissions(io, gen_dir, "fullchain.pem", cert_pem, null, true);
         try writeFileDurableWithPermissions(io, gen_dir, "privkey.pem", key_pem, key_perms, true);
         try syncDir(io, gen_dir);
@@ -530,37 +639,44 @@ fn publishGeneration(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8
 
     // Ensure the new generation directory entry is durable in `dir` before swapping `current`.
     try syncDir(io, dir);
+    try swapPointer(io, dir, gen_name, publication, expires);
+    committed = true;
+    // After the rename, even a sync failure must retain the rollback token.
+    syncDir(io, dir) catch |err| {
+        result.sync_error = err;
+        return result;
+    };
+    if (publication != .bootstrap) pruneStaleGenerations(io, dir, gen_name, prev_gen);
+    return result;
+}
 
+/// The pointer swap must be the last fallible operation. The caller owns
+/// post-commit directory sync and decides how to report durability failures.
+fn swapPointer(io: Io, dir: Dir, gen_name: []const u8, publication: Publication, expires: ?i64) !void {
     if (comptime builtin.os.tag == .windows) {
         var tmp_marker_buf: [current_marker_tmp_prefix.len + gen_name_len]u8 = undefined;
         const tmp_marker = std.fmt.bufPrint(&tmp_marker_buf, "{s}{s}", .{ current_marker_tmp_prefix, gen_name }) catch unreachable;
-        if (publication == .renew) dir.deleteFile(io, tmp_marker) catch {};
+        if (publication == .repair) dir.deleteFile(io, tmp_marker) catch {};
         try writeFileDurableWithPermissions(io, dir, tmp_marker, gen_name, null, true);
-        errdefer if (!committed) dir.deleteFile(io, tmp_marker) catch {};
+        errdefer dir.deleteFile(io, tmp_marker) catch {};
+        try checkExpiry(io, expires);
         if (publication == .bootstrap) {
             try dir.renamePreserve(tmp_marker, dir, current_marker_name, io);
         } else {
             try dir.rename(tmp_marker, dir, current_marker_name, io);
         }
-        committed = true;
     } else if (publication == .bootstrap) {
         // The first publisher must never replace an operator's current entry.
         try dir.symLink(io, gen_name, current_link_name, .{ .is_directory = true });
-        committed = true;
-        try syncDir(io, dir);
     } else {
         var tmp_link_buf: [current_tmp_prefix.len + gen_name_len]u8 = undefined;
         const tmp_link_name = std.fmt.bufPrint(&tmp_link_buf, "{s}{s}", .{ current_tmp_prefix, gen_name }) catch unreachable;
-        dir.deleteFile(io, tmp_link_name) catch {};
+        if (publication == .repair) dir.deleteFile(io, tmp_link_name) catch {};
         try dir.symLink(io, gen_name, tmp_link_name, .{ .is_directory = true });
-        errdefer if (!committed) dir.deleteFile(io, tmp_link_name) catch {};
+        errdefer dir.deleteFile(io, tmp_link_name) catch {};
+        try checkExpiry(io, expires);
         try dir.rename(tmp_link_name, dir, current_link_name, io);
-        // Pointer swap is now live; never delete `gen_name` if the post-rename parent sync fails.
-        committed = true;
-        try syncDir(io, dir);
     }
-
-    if (publication == .renew) pruneStaleGenerations(io, dir, gen_name, prev_gen);
 }
 
 fn openPemFile(io: Io, dir: Dir, filename: [:0]const u8) !Io.File {
@@ -930,9 +1046,115 @@ test "interrupted marker publication reserves its sequence even without its gene
     const name = current_marker_tmp_prefix ++ "gen-0000000000000001";
     try writeFileAtomic(io, tmp.dir, name, "gen-0000000000000001");
     try std.testing.expectEqual(@as(u64, 1), scanMaxExistingGenSeq(io, tmp.dir, .bootstrap));
-    try publishGeneration(io, tmp.dir, "cert", "key", .bootstrap);
+    const published = try publishGeneration(io, tmp.dir, "cert", "key", .bootstrap, null);
+    try std.testing.expect(published.sync_error == null);
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("gen-0000000000000002", (try readActiveGenName(io, tmp.dir, &buf)).?);
+}
+
+test "save locks exclude directory aliases without blocking independent publishers" {
+    const io = std.testing.io;
+    var a = std.testing.tmpDir(.{});
+    defer a.cleanup();
+    var b = std.testing.tmpDir(.{});
+    defer b.cleanup();
+    var alias = try a.dir.openDir(io, ".", .{});
+    defer alias.close(io);
+    const held = try SaveLock.acquire(io, a.dir);
+    defer held.release(io);
+    try std.testing.expectError(error.WouldBlock, SaveLock.acquireMode(io, alias, .try_once));
+    if (!held.locked) return; // Unsupported filesystems serialize through the fallback.
+    const independent = try SaveLock.acquireMode(io, b.dir, .try_once);
+    defer independent.release(io);
+    try std.testing.expect(independent.locked);
+}
+
+test "rollback restores the previous generation only while the renewal owns current" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try saveCertPairAtomic(io, tmp.dir, "previous", "previous-key");
+    const first = try publishCertPairBefore(io, tmp.dir, "expired", "expired-key", std.math.maxInt(i64));
+    const rollback = first.rollback.?;
+    {
+        const held = try SaveLock.acquire(io, tmp.dir);
+        defer held.release(io);
+        try std.testing.expectError(error.WouldBlock, rollback.restore(io, tmp.dir));
+    }
+    try rollback.restore(io, tmp.dir);
+    try rollback.restore(io, tmp.dir);
+    var cert: [64]u8 = undefined;
+    var key: [64]u8 = undefined;
+    const restored = try loadCertPair(io, tmp.dir, &cert, &key);
+    try std.testing.expectEqualStrings("previous", cert[0..restored.cert_len]);
+    try std.testing.expectEqualStrings("previous-key", key[0..restored.key_len]);
+    const second = try publishCertPair(io, tmp.dir, "another", "another-key");
+    try saveCertPairAtomic(io, tmp.dir, "operator", "operator-key");
+    try second.rollback.?.restore(io, tmp.dir);
+    const current = try loadCertPair(io, tmp.dir, &cert, &key);
+    try std.testing.expectEqualStrings("operator", cert[0..current.cert_len]);
+    try std.testing.expectEqualStrings("operator-key", key[0..current.key_len]);
+}
+
+test "rollback without a prior pointer exposes the legacy pair again" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFileAtomic(io, tmp.dir, "fullchain.pem", "legacy");
+    try writeKeyFileAtomic(io, tmp.dir, "privkey.pem", "legacy-key");
+    const published = try publishCertPair(io, tmp.dir, "expired", "expired-key");
+    try published.rollback.?.restore(io, tmp.dir);
+    var cert: [64]u8 = undefined;
+    var key: [64]u8 = undefined;
+    const restored = try loadCertPair(io, tmp.dir, &cert, &key);
+    try std.testing.expectEqualStrings("legacy", cert[0..restored.cert_len]);
+    try std.testing.expectEqualStrings("legacy-key", key[0..restored.key_len]);
+}
+
+test "expired staged renewal leaves the active pair unchanged and permits retry" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try saveCertPairAtomic(io, tmp.dir, "old-cert", "old-key");
+    try std.testing.expectError(error.CertificateExpired, publishCertPairBefore(io, tmp.dir, "expired", "key", 0));
+    var cert: [64]u8 = undefined;
+    var key: [64]u8 = undefined;
+    const active = try loadCertPair(io, tmp.dir, &cert, &key);
+    try std.testing.expectEqualStrings("old-cert", cert[0..active.cert_len]);
+    try std.testing.expectEqualStrings("old-key", key[0..active.key_len]);
+    const published = try publishCertPairBefore(io, tmp.dir, "new-cert", "new-key", std.math.maxInt(i64));
+    try std.testing.expect(published.sync_error == null);
+}
+
+test "renewal skips a stale temporary pointer without its generation and retains the previous pair" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try saveCertPairAtomic(io, tmp.dir, "old-cert", "old-key");
+
+    const missing = "gen-0000000000000002";
+    if (comptime builtin.os.tag == .windows) {
+        try writeFileAtomic(io, tmp.dir, current_marker_tmp_prefix ++ missing, missing);
+    } else {
+        try tmp.dir.symLink(io, missing, current_tmp_prefix ++ missing, .{ .is_directory = true });
+    }
+
+    const published = try publishCertPair(io, tmp.dir, "new-cert", "new-key");
+    try std.testing.expect(published.sync_error == null);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("gen-0000000000000003", (try readActiveGenName(io, tmp.dir, &buf)).?);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, missing, .{}));
+
+    var cert: [64]u8 = undefined;
+    var key: [64]u8 = undefined;
+    const active = try loadCertPair(io, tmp.dir, &cert, &key);
+    try std.testing.expectEqualStrings("new-cert", cert[0..active.cert_len]);
+    try std.testing.expectEqualStrings("new-key", key[0..active.key_len]);
+    var previous = try tmp.dir.openDir(io, "gen-0000000000000001", .{});
+    defer previous.close(io);
+    const retained = try loadCertPairFromDir(io, previous, &cert, &key);
+    try std.testing.expectEqualStrings("old-cert", cert[0..retained.cert_len]);
+    try std.testing.expectEqualStrings("old-key", key[0..retained.key_len]);
 }
 
 test "first publication preserves an existing generation pointer" {
@@ -940,7 +1162,7 @@ test "first publication preserves an existing generation pointer" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try saveCertPairAtomic(io, tmp.dir, "operator-cert", "operator-key");
-    try std.testing.expectError(error.PathAlreadyExists, publishGeneration(io, tmp.dir, "new-cert", "new-key", .bootstrap));
+    try std.testing.expectError(error.PathAlreadyExists, publishGeneration(io, tmp.dir, "new-cert", "new-key", .bootstrap, null));
     var cert: [64]u8 = undefined;
     var key: [64]u8 = undefined;
     const pair = try loadCertPair(io, tmp.dir, &cert, &key);
@@ -1059,6 +1281,10 @@ test "loadCertPair and writeFileAtomic reject path traversal, invalid pointers, 
         // and self-healed by saveCertPairAtomic.
         try tmp.dir.createDir(io, current_link_name, .default_dir);
         try std.testing.expectError(error.InvalidPath, loadCertPair(io, tmp.dir, &cert_buf, &key_buf));
+        try tmp.dir.writeFile(io, .{ .sub_path = "current/keep", .data = "operator" });
+        try std.testing.expectError(error.InvalidPath, publishCertPair(io, tmp.dir, "new-cert", "new-key"));
+        try std.testing.expectError(error.InvalidPath, saveCertPairAtomic(io, tmp.dir, "new-cert", "new-key"));
+        try tmp.dir.deleteFile(io, "current/keep");
         try saveCertPairAtomic(io, tmp.dir, "HEALED_CERT", "HEALED_KEY");
         const healed = try loadCertPair(io, tmp.dir, &cert_buf, &key_buf);
         try std.testing.expectEqualStrings("HEALED_CERT", cert_buf[0..healed.cert_len]);

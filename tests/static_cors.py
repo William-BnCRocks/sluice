@@ -30,7 +30,7 @@ def stop(proc):
 
 
 @contextmanager
-def service(binary, directory, origin):
+def service(binary, directory, origin, *, routes=None):
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
@@ -39,7 +39,9 @@ def service(binary, directory, origin):
     token_file.write_text("fixture\n")
     os.chmod(token_file, 0o600)
     args = [binary, "--port", str(port), "--admin-token-file", str(token_file)]
-    if directory is not None:
+    if routes is not None:
+        args.extend(["--static-root", str(directory), "--routes-file", str(routes)])
+    elif directory is not None:
         args.extend(["--static-dir", str(directory)])
     if origin is not None:
         args.extend(["--cors-origin", origin])
@@ -113,7 +115,8 @@ def wire(port, version, directory, path="/static/file", method="GET", headers=()
     body = directory / "body"
     body.write_bytes(b"")  # curl can leave its output file untouched for a 304.
     args = ["curl", "--http" + version, "-ksS", "--max-time", "8", "-D", str(dump),
-            "-o", str(body), "-w", "%{http_version} %{http_code}", "-X", method]
+            "-o", str(body), "-w", "%{http_version} %{http_code}"]
+    args.extend(["--head"] if method == "HEAD" else ["-X", method])
     for header in headers:
         args.extend(["-H", header])
     negotiated, status = subprocess.check_output([*args, f"https://127.0.0.1:{port}{path}"]).decode().split()
@@ -145,7 +148,14 @@ def check_wire(binary, directory, http1_only):
             check_headers(fields, None, True)
             etag = fields["ETag"]
             assert etag
+            status, fields, _ = get(method="HEAD", path="/static/file?rev=2", headers=(origin, "Range: bytes=2-5"))
+            assert status == 200 and fields["ETag"] == etag
+            assert fields.get_all("Content-Length") == [str(len(PAYLOAD))], fields
+            assert "Content-Range" not in fields
+            check_headers(fields, allowed, True)
             cases = [
+                ("/static/file", ("Range: bytes=2-5", 'If-Range: "stale"'), 200, PAYLOAD),
+                ("/static/file", ("Range: bytes=2-5", "If-Range: " + etag), 200, PAYLOAD),
                 ("/static/file", (), 200, PAYLOAD),
                 ("/static/file", ("Range: bytes=2-5",), 206, PAYLOAD[2:6]),
                 ("/static/file", ("If-None-Match: " + etag,), 304, b""),
@@ -177,9 +187,34 @@ def check_wire(binary, directory, http1_only):
             status, _, metrics = get(path="/metrics", headers=("Authorization: Bearer fixture",))
             assert status == 200
             passes = 1 if version == "1.1" else 2
-            for label, count in (("static", 9), ("rejected", 3)):
+            for label, count in (("static", 12), ("rejected", 3)):
                 series = f'sluice_route_request_duration_seconds_count{{route="{label}",host="",upstream=""}}'
                 assert f"{series} {passes * count}\n".encode() in metrics
+
+    assets = directory / "assets"
+    assets.mkdir()
+    (assets / "large").write_bytes(limit_data)
+    routes = directory / "routes.json"
+    routes.write_text(json.dumps({"routes": [
+        {"host": "app.test", "path_prefix": "/docs", "static_dir": "assets"},
+    ]}))
+    with service(binary, directory, allowed, routes=routes) as port:
+        for version in versions:
+            def asset(method, *extra):
+                return wire(port, version, directory, path="/docs/large?v=1", method=method,
+                            headers=("Host: app.test", origin, "Range: bytes=2-5", *extra))
+
+            # More consecutive HEAD requests than static slots exposes a retained body.
+            for _ in range(17):
+                status, fields, _ = asset("HEAD")
+                assert status == 200 and fields.get_all("Content-Length") == [str(len(limit_data))], fields
+                assert "Content-Range" not in fields
+                check_headers(fields, allowed, True)
+            status, fields, body = asset("GET", "If-Range: " + fields["ETag"])
+            assert status == 200 and body == limit_data and "Content-Range" not in fields
+            status, fields, body = asset("GET")
+            assert status == 206 and body == limit_data[2:6]
+            assert fields["Content-Range"] == f"bytes 2-5/{len(limit_data)}"
 
     small = b"static" * 1024
     (directory / "small").write_bytes(small)

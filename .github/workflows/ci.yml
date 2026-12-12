@@ -18,6 +18,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Run native core tests
+        run: zig build test -Dprofile=core -j2 --summary all
       - name: Verify exclusive HTTPS roots with a Windows-trusted fixture issuer
         working-directory: examples/core-https
         run: |
@@ -77,6 +79,12 @@ jobs:
           zig build -Dprofile=tls
           python3 tests/static_cors.py zig-out/bin/sluice-server --http1-only
 
+      - name: Exercise QUIC with an explicit protocol override
+        if: matrix.profile == 'tls' || matrix.profile == 'h2'
+        run: |
+          zig build -Dprofile=${{ matrix.profile }} -Dquic=true
+          python3 tests/udp_idle_shutdown.py zig-out/bin/sluice-server --rounds 1
+
   test-audit-and-cross-compile:
     runs-on: ubuntu-latest
     steps:
@@ -89,7 +97,7 @@ jobs:
           version: 0.17.1
 
       - name: Check formatting
-        run: zig fmt --check packages cmd build.zig examples/hello-server/main.zig examples/hello-server/build.zig examples/sim-demo/main.zig examples/core-https/main.zig examples/core-https/build.zig examples/core-https/build.zig.zon
+        run: zig build fmt-check
 
       - name: Run all package tests (Debug)
         run: zig build test --summary all
@@ -112,6 +120,8 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/route-tests"
           "$RUNNER_TEMP/route-tests/bin/pip" install h2==4.3.0 aioquic==1.9.2
+          "$RUNNER_TEMP/route-tests/bin/python" tests/acme_issuance.py zig-out/bin/sluice-server
+          "$RUNNER_TEMP/route-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --baseline --rounds 1 --http2
           "$RUNNER_TEMP/route-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --rounds 3 --http2
           "$RUNNER_TEMP/route-tests/bin/python" tests/route_metrics_h3.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/otlp_push.py zig-out/bin/sluice-server --http3
@@ -120,10 +130,10 @@ jobs:
       - name: Verify OTLP export to a loopback HTTPS collector with a private test CA
         run: zig build otlp-tls-test
 
-      - name: Verify downstream consumer package build
+      - name: Build standalone HTTP server examples
         run: |
-          cd examples/hello-server
-          zig build
+          (cd examples/hello-server && zig build)
+          (cd examples/blocking-handler && zig build)
 
       - name: Verify core-profile HTTPS consumer against loopback fixture
         run: |
@@ -132,12 +142,15 @@ jobs:
           zig build
           python3 fixture_test.py zig-out/bin/core-https
 
-      - name: Live multi-worker TLS 1.3 H1 + H2 + Admin smoke test
+      - name: Recheck source formatting with standalone build outputs present
+        run: zig build fmt-check
+
+      - name: Live TLS 1.3 H1, H2 and admin smoke test
         run: |
           SMOKE_TOKEN_FILE="$RUNNER_TEMP/ci-smoke-token"
           printf '%s' 'ci-smoke' > "$SMOKE_TOKEN_FILE"
           chmod 600 "$SMOKE_TOKEN_FILE"
-          ./zig-out/bin/sluice-server --port 18443 --workers 4 --max-requests 4 --admin-token-file "$SMOKE_TOKEN_FILE" &
+          ./zig-out/bin/sluice-server --port 18443 --max-requests 4 --admin-token-file "$SMOKE_TOKEN_FILE" &
           SRV_PID=$!
           sleep 0.5
           test "$(curl -sk --http1.1 https://127.0.0.1:18443/healthz)" = "ok"

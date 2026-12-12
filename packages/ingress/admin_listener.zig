@@ -93,8 +93,29 @@ const PeerSlot = struct {
     tx_buf: [tx_buf_bytes]u8 = undefined,
     tx_len: usize = 0,
     tx_off: usize = 0,
+    scrape: ?*state.meters.Scrape = null,
+
+    fn queueMetrics(self: *PeerSlot, scrape: *state.meters.Scrape) void {
+        const head = std.fmt.bufPrint(&self.tx_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{scrape.bytes.written().len}) catch unreachable;
+        self.tx_len = head.len;
+        self.tx_off = 0;
+        self.scrape = scrape;
+        self.phase = .writing;
+    }
+
+    // One cursor spans the inline response and any retained metrics body.
+    fn pendingWrite(self: *PeerSlot) []const u8 {
+        if (self.tx_off < self.tx_len) return self.tx_buf[self.tx_off..self.tx_len];
+        const scrape = self.scrape orelse return "";
+        const remaining = scrape.bytes.written()[self.tx_off - self.tx_len ..];
+        return remaining[0..@min(remaining.len, tx_buf_bytes)];
+    }
 
     fn reset(self: *PeerSlot) void {
+        if (self.scrape) |scrape| {
+            state.meters.Scrape.release(scrape);
+            self.scrape = null;
+        }
         if (core_io.poller.isValid(self.sock)) {
             core_io.poller.closeSocket(self.sock);
         }
@@ -110,6 +131,8 @@ const PeerSlot = struct {
     }
 };
 
+/// Initialize with `.{}` and keep at a stable address, exclusive to one
+/// listener until deinit, including while draining.
 pub const Storage = struct {
     slots: [max_peers]PeerSlot = @splat(.{}),
 
@@ -121,35 +144,65 @@ pub const Storage = struct {
 };
 
 var default_storage: Storage = .{};
+var default_storage_in_use: std.atomic.Value(bool) = .init(false);
 
+fn acquireDefaultStorage() error{DefaultStorageInUse}!void {
+    if (default_storage_in_use.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
+        return error.DefaultStorageInUse;
+    }
+}
+
+/// Constructors without explicit storage share one pool and return
+/// `error.DefaultStorageInUse` until its owner calls `deinit`.
+/// Prebound literals retry acquisition on each tick until the pool is free.
 pub const AdminListener = struct {
     mode: Mode,
     tcp: ?core_io.os_driver.TcpListener = null,
     unix: ?core_io.unix_listener.UnixListener = null,
     bound_port: u16 = 0,
     storage: *Storage = &default_storage,
+    control: *state.Control = &state.default_control,
+    traffic: *state.Traffic = &state.default_traffic,
+    table: *state.Routing = &state.default_routing,
+    owns_default_storage: bool = false,
 
     pub fn bindLoopback(io: std.Io, spec: []const u8) !AdminListener {
+        try acquireDefaultStorage();
+        errdefer default_storage_in_use.store(false, .release);
+        var listener = try bindLoopbackWithStorage(io, spec, &default_storage);
+        listener.owns_default_storage = true;
+        return listener;
+    }
+
+    pub fn bindLoopbackWithStorage(io: std.Io, spec: []const u8, storage: *Storage) !AdminListener {
         const parsed = try parseLoopbackListen(spec);
         var listener = try core_io.os_driver.TcpListener.bindIp(io, parsed.ip, 32);
         errdefer listener.close(io);
         _ = listener.setListenerNonBlocking();
-        default_storage.closeAll();
+        storage.closeAll();
         return .{
             .mode = .loopback_tcp,
             .tcp = listener,
             .bound_port = listener.bound_addr.port,
-            .storage = &default_storage,
+            .storage = storage,
         };
     }
 
     pub fn bindUnix(io: std.Io, path: []const u8) !AdminListener {
+        try acquireDefaultStorage();
+        errdefer default_storage_in_use.store(false, .release);
+        var listener = try bindUnixWithStorage(io, path, &default_storage);
+        listener.owns_default_storage = true;
+        return listener;
+    }
+
+    pub fn bindUnixWithStorage(io: std.Io, path: []const u8, storage: *Storage) !AdminListener {
         const listener = try core_io.unix_listener.UnixListener.bind(io, path, 32);
-        default_storage.closeAll();
+        storage.closeAll();
         return .{
             .mode = .unix,
             .unix = listener,
-            .storage = &default_storage,
+            .storage = storage,
         };
     }
 
@@ -160,6 +213,14 @@ pub const AdminListener = struct {
     /// adoption unless the socket path is non-abstract, owner-only (`0600`),
     /// and owned by the current effective UID (`error.InsecureAdminUnixSocket`).
     pub fn adoptInheritedFd(fd: i32, has_admin_token: bool) !AdminListener {
+        try acquireDefaultStorage();
+        errdefer default_storage_in_use.store(false, .release);
+        var listener = try adoptInheritedFdWithStorage(fd, has_admin_token, &default_storage);
+        listener.owns_default_storage = true;
+        return listener;
+    }
+
+    pub fn adoptInheritedFdWithStorage(fd: i32, has_admin_token: bool, storage: *Storage) !AdminListener {
         if (comptime builtin.os.tag == .windows) return error.UnixSocketUnsupported;
         const kind = core_io.listen_fds.classifySocketPosix(fd);
         switch (kind) {
@@ -168,11 +229,11 @@ pub const AdminListener = struct {
                     return error.InsecureAdminUnixSocket;
                 }
                 const listener = try core_io.unix_listener.UnixListener.fromInheritedFd(@intCast(fd));
-                default_storage.closeAll();
+                storage.closeAll();
                 return .{
                     .mode = .unix,
                     .unix = listener,
-                    .storage = &default_storage,
+                    .storage = storage,
                 };
             },
             .tcp_inet, .tcp_inet6 => {
@@ -185,12 +246,12 @@ pub const AdminListener = struct {
                     .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port },
                 );
                 _ = listener.setListenerNonBlocking();
-                default_storage.closeAll();
+                storage.closeAll();
                 return .{
                     .mode = .loopback_tcp,
                     .tcp = listener,
                     .bound_port = port,
-                    .storage = &default_storage,
+                    .storage = storage,
                 };
             },
             else => return error.InvalidAdminListenAddress,
@@ -210,12 +271,22 @@ pub const AdminListener = struct {
         }
     }
 
+    fn hasStorageAccess(self: *const AdminListener) bool {
+        return self.storage != &default_storage or self.owns_default_storage;
+    }
+
     pub fn deinit(self: *AdminListener, io: std.Io) void {
         self.stopAccepting(io);
+        if (!self.hasStorageAccess()) return;
         self.storage.closeAll();
+        if (self.owns_default_storage) {
+            self.owns_default_storage = false;
+            default_storage_in_use.store(false, .release);
+        }
     }
 
     pub fn hasActivePeers(self: *const AdminListener) bool {
+        if (!self.hasStorageAccess()) return false;
         for (&self.storage.slots) |*slot| {
             if (slot.active) return true;
         }
@@ -239,6 +310,14 @@ pub const AdminListener = struct {
         admin_token: ?[]const u8,
     ) void {
         const lfd = self.listenHandle();
+        if (!self.hasStorageAccess()) {
+            if (!core_io.poller.isValid(lfd)) return;
+            if (self.tcp) |*tcp| {
+                if (!tcp.non_blocking and !tcp.setListenerNonBlocking()) return;
+            }
+            acquireDefaultStorage() catch return;
+            self.owns_default_storage = true;
+        }
         const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
 
         if (core_io.poller.isValid(lfd)) {
@@ -388,9 +467,9 @@ pub const AdminListener = struct {
         app: *admin_handlers.AppServer,
         admin_token: ?[]const u8,
     ) void {
-        var observation = state.Observation.begin(io);
+        var observation = state.Observation.start(io, self.traffic, self.control);
         defer observation.finish(io);
-        _ = state.global_requests_total.fetchAdd(1, .acq_rel);
+        _ = self.traffic.requests_total.fetchAdd(1, .acq_rel);
 
         const head_end = std.mem.indexOf(u8, req_slice, "\r\n\r\n") orelse {
             observation.status = 400;
@@ -474,7 +553,7 @@ pub const AdminListener = struct {
         }
 
         if (operation == .route_control) {
-            if (state.managed_routes) |*control| {
+            if (self.table.managed_routes) |*control| {
                 const prior_tag = control.tag;
                 var diagnostic: [192]u8 = undefined;
                 const reply = control.handle(io, @tagName(parsed.method), request_path, body_slice, .{
@@ -482,7 +561,7 @@ pub const AdminListener = struct {
                     .base = endpoints.findHeaderValue(req_slice, "If-Match"),
                     .operation_id = endpoints.findHeaderValue(req_slice, "Idempotency-Key"),
                 }, &diagnostic);
-                if (!std.mem.eql(u8, &prior_tag, &control.tag)) state.installRouteMeters();
+                if (!std.mem.eql(u8, &prior_tag, &control.tag)) self.table.installRouteMeters(self.traffic);
                 var hdrs: [3]HeaderKV = undefined;
                 var hdr_len: usize = 0;
                 hdrs[hdr_len] = .{ .name = "ETag", .value = &control.tag };
@@ -503,14 +582,13 @@ pub const AdminListener = struct {
         }
 
         if (operation == .metrics) {
-            const scrape = state.buildMetricsScrape() catch {
+            const scrape = self.traffic.buildMetricsScrape() catch {
                 observation.status = 503;
                 queueSimpleResponse(slot, 503, "text/plain", "metrics scrape unavailable", &.{});
                 return;
             };
-            defer state.meters.Scrape.release(scrape);
             observation.status = 200;
-            queueSimpleResponse(slot, 200, "text/plain; version=0.0.4", scrape.bytes.written(), &.{});
+            slot.queueMetrics(scrape);
             return;
         }
 
@@ -529,8 +607,10 @@ pub const AdminListener = struct {
 
 fn advanceWrite(slot: *PeerSlot) void {
     var iters: usize = 0;
-    while (iters < max_io_iters_per_tick and slot.tx_off < slot.tx_len) : (iters += 1) {
-        switch (core_io.poller.sendNonBlocking(slot.sock, slot.tx_buf[slot.tx_off..slot.tx_len])) {
+    while (iters < max_io_iters_per_tick) : (iters += 1) {
+        const pending = slot.pendingWrite();
+        if (pending.len == 0) break;
+        switch (core_io.poller.sendNonBlocking(slot.sock, pending)) {
             .bytes => |n| slot.tx_off += n,
             .would_block => return,
             .err => {
@@ -539,9 +619,7 @@ fn advanceWrite(slot: *PeerSlot) void {
             },
         }
     }
-    if (slot.tx_off >= slot.tx_len) {
-        slot.reset();
-    }
+    if (slot.pendingWrite().len == 0) slot.reset();
 }
 
 const HeaderKV = struct {
@@ -567,6 +645,7 @@ fn reasonPhrase(status: u16) []const u8 {
         417 => "Expectation Failed",
         422 => "Unprocessable Content",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         else => "OK",
     };
@@ -605,6 +684,48 @@ fn queueSimpleResponse(
     slot.phase = .writing;
 }
 
+test "admin metrics retain the snapshot across short writes and release on completion, disconnect and timeout" {
+    const Scrape = state.meters.Scrape;
+    const reserve = try Scrape.create();
+    defer Scrape.release(reserve);
+
+    var storage: Storage = .{};
+    defer storage.closeAll();
+    var listener = AdminListener{ .mode = .loopback_tcp, .storage = &storage };
+    const slot = &storage.slots[0];
+    slot.active = true;
+    const scrape = try Scrape.create();
+    scrape.bytes.writer.writeAll("first\nsecond\n") catch |err| {
+        Scrape.release(scrape);
+        return err;
+    };
+    slot.queueMetrics(scrape);
+    try std.testing.expectError(error.ScrapesBusy, Scrape.create());
+    slot.tx_off = slot.tx_len - 2;
+    try std.testing.expectEqualStrings("\r\n", slot.pendingWrite());
+    slot.tx_off += 2;
+    try std.testing.expectEqualStrings("first\nsecond\n", slot.pendingWrite());
+    slot.tx_off += 6;
+    try std.testing.expectEqualStrings("second\n", slot.pendingWrite());
+    slot.tx_off += 7;
+    advanceWrite(slot);
+    try std.testing.expect(!slot.active and slot.scrape == null);
+
+    slot.active = true;
+    slot.queueMetrics(try Scrape.create());
+    advanceWrite(slot); // Invalid socket exercises the send error.
+    try std.testing.expect(!slot.active and slot.scrape == null);
+
+    slot.active = true;
+    slot.queueMetrics(try Scrape.create());
+    slot.deadline_ns = std.math.minInt(i96);
+    var app = admin_handlers.AppServer{};
+    var pump: state.ServerPump = undefined;
+    listener.tick(std.testing.io, &pump, &app, null);
+    try std.testing.expect(!slot.active and slot.scrape == null);
+    Scrape.release(try Scrape.create());
+}
+
 test "parseLoopbackListen enforces loopback-only addresses and preserves IPv6 family" {
     const t = std.testing;
     const ok1 = try parseLoopbackListen("127.0.0.1:9090");
@@ -628,6 +749,138 @@ test "parseLoopbackListen enforces loopback-only addresses and preserves IPv6 fa
     try t.expectError(error.AdminListenMustBeLoopback, parseLoopbackListen("[::]:9090"));
     try t.expectError(error.InvalidAdminListenAddress, parseLoopbackListen("127.0.0.1"));
     try t.expectError(error.InvalidAdminListenAddress, parseLoopbackListen(""));
+}
+
+test "AdminListener default storage survives contention and drain, and releases on failure and deinit" {
+    if (comptime builtin.os.tag == .windows) return;
+    const t = std.testing;
+    const io = t.io;
+    const spec = "127.0.0.1:0";
+    try t.expectError(error.AdminListenMustBeLoopback, AdminListener.bindLoopback(io, "0.0.0.0:0"));
+    try t.expectError(error.InvalidUnixSocketPath, AdminListener.bindUnix(io, ""));
+    try t.expectError(error.InvalidAdminListenAddress, AdminListener.adoptInheritedFd(-1, false));
+
+    var first = try AdminListener.bindLoopback(io, spec);
+    errdefer first.deinit(io);
+    var client = try core_io.os_driver.TcpStream.connectIp(io, first.tcp.?.boundIp());
+    defer client.close(io);
+    const peer = first.allocSlot().?;
+    peer.sock = switch (core_io.poller.acceptNonBlocking(first.listenHandle())) {
+        .accepted => |fd| fd,
+        else => return error.AcceptFailed,
+    };
+    peer.active = true;
+
+    try t.expectError(error.DefaultStorageInUse, AdminListener.bindLoopback(io, spec));
+    first.stopAccepting(io);
+    try t.expectError(error.DefaultStorageInUse, AdminListener.bindUnix(io, ""));
+    try t.expectError(error.DefaultStorageInUse, AdminListener.adoptInheritedFd(-1, false));
+    try t.expect(first.hasActivePeers());
+    try t.expect(core_io.listen_fds.isLoopbackSocketPosix(peer.sock));
+
+    first.deinit(io);
+    try t.expect(!peer.active and !core_io.poller.isValid(peer.sock));
+    var next = try AdminListener.bindLoopback(io, spec);
+    defer next.deinit(io);
+    try t.expect(!next.hasActivePeers());
+    next.allocSlot().?.active = true;
+    first.deinit(io);
+    try t.expect(next.hasActivePeers());
+    try t.expectError(error.DefaultStorageInUse, AdminListener.bindLoopback(io, spec));
+}
+
+test "prebound admin literals lease storage on tick and isolate peers through drain and reuse" {
+    if (comptime builtin.os.tag == .windows) return;
+    const t = std.testing;
+    const io = t.io;
+    const spec = "127.0.0.1:0";
+    const ip = (try parseLoopbackListen(spec)).ip;
+    var app = admin_handlers.AppServer{};
+    var pump: state.ServerPump = undefined;
+
+    var first = AdminListener{
+        .mode = .loopback_tcp,
+        .tcp = try core_io.os_driver.TcpListener.bindIp(io, ip, 8),
+    };
+    defer first.deinit(io);
+    var silent = try core_io.os_driver.TcpStream.connectIp(io, first.tcp.?.boundIp());
+    defer silent.close(io);
+    first.tick(io, &pump, &app, null);
+    try t.expect(first.tcp.?.non_blocking and first.hasActivePeers());
+    const peer = &first.storage.slots[0];
+    const fd = peer.sock;
+    try t.expect(core_io.listen_fds.isLoopbackSocketPosix(fd));
+    first.stopAccepting(io);
+    try t.expectError(error.DefaultStorageInUse, AdminListener.bindLoopback(io, spec));
+
+    var next = AdminListener{
+        .mode = .loopback_tcp,
+        .tcp = try core_io.os_driver.TcpListener.bindIp(io, ip, 8),
+    };
+    defer next.deinit(io);
+    var queued = try core_io.os_driver.TcpStream.connectIp(io, next.tcp.?.boundIp());
+    defer queued.close(io);
+    peer.deadline_ns = std.math.minInt(i96);
+    next.tick(io, &pump, &app, null);
+    try t.expect(!next.hasActivePeers() and peer.active and peer.sock == fd);
+    first.deinit(io);
+    try t.expect(!peer.active and !core_io.listen_fds.isLoopbackSocketPosix(fd));
+
+    first.tick(io, &pump, &app, null);
+    next.tick(io, &pump, &app, null);
+    try t.expect(next.hasActivePeers() and !first.hasActivePeers());
+    next.storage.slots[0].deadline_ns = std.math.minInt(i96);
+    first.tick(io, &pump, &app, null);
+    first.deinit(io);
+    try t.expect(next.hasActivePeers());
+}
+
+test "AdminListener caller storage isolates simultaneous loopback, Unix and inherited listeners" {
+    if (comptime builtin.os.tag == .windows) return;
+    const t = std.testing;
+    const io = t.io;
+    const spec = "127.0.0.1:0";
+    var tcp_storage: Storage = .{};
+    var other_storage: Storage = .{};
+    var tcp = try AdminListener.bindLoopbackWithStorage(io, spec, &tcp_storage);
+    defer tcp.deinit(io);
+    try t.expect(tcp.storage == &tcp_storage);
+    const peer = tcp.allocSlot().?;
+    peer.active = true;
+    peer.req_len = 3;
+    @memcpy(peer.req_buf[0..3], "GET");
+
+    var shared = try AdminListener.bindLoopback(io, spec);
+    defer shared.deinit(io);
+    try t.expect(!shared.hasActivePeers());
+    shared.allocSlot().?.active = true;
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [96]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/admin.sock", .{tmp.sub_path});
+        var unix = try AdminListener.bindUnixWithStorage(io, path, &other_storage);
+        defer unix.deinit(io);
+        try t.expect(unix.storage == &other_storage);
+        try t.expect(!unix.hasActivePeers());
+        unix.allocSlot().?.active = true;
+    }
+    try t.expect(!other_storage.slots[0].active);
+    {
+        var source = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        var adopted = AdminListener.adoptInheritedFdWithStorage(source.handle(), false, &other_storage) catch |err| {
+            source.close(io);
+            return err;
+        };
+        defer adopted.deinit(io);
+        try t.expect(adopted.storage == &other_storage);
+        try t.expectEqual(source.bound_addr.port, adopted.bound_port);
+        try t.expect(!adopted.hasActivePeers());
+    }
+    try t.expectError(error.DefaultStorageInUse, AdminListener.bindLoopback(io, spec));
+    try t.expect(shared.hasActivePeers());
+    try t.expect(tcp.hasActivePeers());
+    try t.expectEqualStrings("GET", peer.req_buf[0..peer.req_len]);
 }
 
 test "AdminListener serves GET /admin/health over loopback TCP and respects drain and auth" {
@@ -687,7 +940,7 @@ test "AdminListener serves GET /admin/health over loopback TCP and respects drai
     try std.testing.expect(std.mem.startsWith(u8, r5, "HTTP/1.1 404 Not Found\r\n"));
 
     // 5. Draining flips GET /admin/health to 503 Service Unavailable.
-    state.global_draining.store(true, .release);
+    state.default_control.draining.store(true, .release);
     const r6 = try exchange(io, &listener, &dummy_pump, &app, null, "GET /admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, r6, "HTTP/1.1 503 Service Unavailable\r\n"));
     try std.testing.expect(std.mem.endsWith(u8, r6, "{\"status\":\"draining\"}"));
@@ -814,7 +1067,7 @@ test "AdminListener handles Expect: 100-continue, health query strings, metrics 
     var dummy_pump: state.ServerPump = undefined;
     const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = listener.bound_port } };
 
-    // 1. GET /admin/health?probe=1 succeeds with 200 OK and increments global_requests_total.
+    // 1. GET /admin/health?probe=1 succeeds and increments the request count.
     {
         var conn = try core_io.os_driver.TcpStream.connectIp(io, addr);
         defer conn.close(io);
@@ -834,7 +1087,7 @@ test "AdminListener handles Expect: 100-continue, health query strings, metrics 
         }
         try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
         try std.testing.expect(std.mem.endsWith(u8, buf[0..n], "{\"status\":\"ok\"}"));
-        try std.testing.expectEqual(@as(u64, 1), state.global_requests_total.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 1), state.default_traffic.requests_total.load(.acquire));
     }
 
     // 2. GET /admin/metrics returns text/plain; version=0.0.4 (not application/json).
