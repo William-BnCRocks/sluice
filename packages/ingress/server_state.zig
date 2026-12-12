@@ -7,7 +7,6 @@ const core_io = @import("core_io");
 const tls = @import("tls");
 const pki = @import("pki");
 const acme = @import("acme");
-const client = @import("client");
 const realtime = @import("realtime");
 const webrtc = @import("webrtc");
 const cluster = @import("cluster");
@@ -91,7 +90,6 @@ pub fn isHopByHopHeader(name: []const u8) bool {
     return false;
 }
 
-pub var global_acme_reload_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 pub var global_ephemeral_rotate_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
 pub var global_hist = telemetry.LatencyHistogram{};
@@ -119,32 +117,78 @@ pub var global_whip_sessions: u32 = 0;
 pub var global_webrtc_session = webrtc.WebRtcSession.init(0);
 pub var global_workers_configured: u16 = 2;
 pub var global_proxy_config: http_server.proxy.ProxyConfig = .{};
-pub var global_proxy_pool = client.ConnectionPool(32).init(30_000_000_000);
 pub var global_proxy_forwarded: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
-pub var global_acme_client: acme.AcmeClient = .{};
-pub var global_acme_generation: u32 = 1;
-pub var global_acme_not_before: i64 = 1_700_000_000;
-pub var global_acme_not_after: i64 = 1_700_000_000 + (90 * 24 * 3600);
-pub var global_tls_key_a: [32]u8 = @splat(0xA1);
-pub var global_tls_key_b: [32]u8 = @splat(0xB2);
-pub var global_tls_bundle_a = tls.CertBundle{
-    .leaf_der = "sluice-cert-gen-1",
-    .intermediates_der = &.{},
-    .private_key = .{ .der_bytes = &global_tls_key_a },
-    .not_after_epoch = 1_700_000_000 + (90 * 24 * 3600),
-};
-pub var global_tls_bundle_b = tls.CertBundle{
-    .leaf_der = "sluice-cert-gen-2",
-    .intermediates_der = &.{},
-    .private_key = .{ .der_bytes = &global_tls_key_b },
-    .not_after_epoch = 1_700_000_000 + (180 * 24 * 3600),
-};
-pub var global_host_policy: tls.HostTlsPolicy = undefined;
+/// Admin and the pump share status under global_state_lock. The worker
+/// only borrows the separately synchronized HTTP-01 responder.
+pub const Issuance = struct {
+    phase: enum { disabled, queued, issuing, ready, failed } = .disabled,
+    domain: []const u8 = "",
+    responder: ?*acme.rfc8555.Http01Responder = null,
+    generation: u64 = 0,
+    leaf_sha256: [32]u8 = @splat(0),
+    failure: ?anyerror = null,
+    next_attempt_epoch: ?i64 = null,
+    retry_seconds: u16 = retry_min,
 
-/// Identity installed from --mtls-provisioned-dir, guarded by
-/// `global_state_lock`. In that mode the ACME admin endpoints report and
-/// request this state and leave the demo ACME state untouched.
+    const retry_min = 60;
+    const retry_max = 3600;
+
+    pub fn schedule(self: *Issuance, cert: acme.activation.ValidatedCert, now: i64, source: enum { restored, installed }) void {
+        const seed = std.mem.readInt(u64, cert.leaf_sha256[0..8], .big);
+        const due = acme.nextRenewalEpoch(cert.not_before_epoch, cert.not_after_epoch, null, seed);
+        self.failure = null;
+        self.retry_seconds = retry_min;
+        // A CA returning an already-due replacement must not cause a tight loop.
+        const delay = std.math.clamp(@divTrunc(cert.not_after_epoch - now, 2), 1, retry_min);
+        self.next_attempt_epoch = if (source == .installed and due <= now) now +| delay else due;
+        self.phase = .ready;
+    }
+
+    pub fn failed(self: *Issuance, err: anyerror, now: i64) void {
+        self.phase = .failed;
+        self.failure = err;
+        self.next_attempt_epoch = now +| self.retry_seconds;
+        self.retry_seconds = @min(self.retry_seconds * 2, retry_max);
+    }
+
+    pub fn beginIfDue(self: *Issuance, now: i64) bool {
+        switch (self.phase) {
+            .disabled, .issuing => return false,
+            .queued => {},
+            .ready, .failed => if (now < self.next_attempt_epoch.?) return false,
+        }
+        self.phase = .issuing;
+        self.failure = null;
+        self.next_attempt_epoch = null;
+        return true;
+    }
+
+    pub fn respond(self: *const Issuance, ctx: *const http_server.RequestContext) http_server.Response {
+        const body = std.fmt.bufPrint(
+            ctx.scratch,
+            "{{\"domain\":\"{s}\",\"state\":\"{t}\",\"generation\":{d},\"active_cert\":\"sha256:{x}\",\"error\":\"{s}\",\"next_attempt_epoch\":{?d}}}",
+            .{ self.domain, self.phase, self.generation, &self.leaf_sha256, if (self.failure) |err| @errorName(err) else "", self.next_attempt_epoch },
+        ) catch return .{ .status = 500 };
+        return .{ .status = 200, .content_type = "application/json", .body = .{ .slice = body } };
+    }
+
+    pub fn request(self: *Issuance) http_server.Response {
+        switch (self.phase) {
+            .disabled => return .{ .status = 501, .content_type = "application/json", .body = .{ .slice = "{\"error\":\"issuer not configured\"}" } },
+            .queued, .issuing => return .{ .status = 409, .content_type = "application/json", .body = .{ .slice = "{\"error\":\"issuance in progress\"}" } },
+            .ready, .failed => {
+                self.phase = .queued;
+                self.failure = null;
+                self.next_attempt_epoch = null;
+                return .{ .status = 202, .content_type = "application/json", .body = .{ .slice = "{\"queued\":true}" } };
+            },
+        }
+    }
+};
+pub var global_issuance: Issuance = .{};
+
+/// Identity installed from --mtls-provisioned-dir, guarded by global_state_lock.
 pub const ProvisionedIdentity = struct {
     /// Rotations requested through POST /admin/acme/renew.
     rotations_requested: u64 = 0,
@@ -169,17 +213,17 @@ pub const ProvisionedIdentity = struct {
 };
 pub var global_provisioned: ?ProvisionedIdentity = null;
 
-pub var global_acme_token_buf: [128]u8 = @splat(0);
-pub var global_acme_token_len: usize = 0;
-pub var global_acme_keyauth_buf: [256]u8 = @splat(0);
-pub var global_acme_keyauth_len: usize = 0;
-
 pub fn initGlobalDefaults() void {
     global_draining.store(false, .release);
     global_admin_isolated.store(false, .release);
     global_requests_total.store(0, .release);
     global_inflight_conns.store(0, .release);
-    global_acme_reload_pending.store(false, .release);
+    global_hist = .{};
+    global_meters = .{};
+    global_spans = .{};
+    global_whip_sessions = 0;
+    global_proxy_forwarded.store(0, .release);
+    global_issuance = .{};
     global_ephemeral_rotate_pending.store(false, .release);
     managed_routes = null;
     global_rate_limiter = null;
@@ -187,16 +231,12 @@ pub fn initGlobalDefaults() void {
     global_provisioned = null;
     global_revocations = .{};
     global_revocation_sync = .{};
-    global_acme_token_len = 0;
-    global_acme_keyauth_len = 0;
     global_stek_ring = .{};
     global_stek_ring.rotate(1, @splat(0xA1));
     global_stek_epoch = 1;
     global_cluster_leases = .{};
     _ = global_cluster_leases.tryAcquire(0x51C3_AC4E, 1, 1_700_000_000, 3600) catch false;
     global_webrtc_session = webrtc.WebRtcSession.init(0);
-    global_acme_client = acme.AcmeClient.init("localhost", "/acme/directory", .http_01) catch .{};
-    global_host_policy = tls.HostTlsPolicy.init("localhost", &global_tls_bundle_a, .none);
 }
 
 pub fn lockState() void {

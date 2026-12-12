@@ -149,6 +149,23 @@ test "upload metadata one byte over the combined limit is 413" {
     try std.testing.expectEqual(@as(u16, 413), endpoints.handleMultipartUpload(single, &out).status);
 }
 
+test "TURN fixture expiry follows wall time at admission, independent of pump time" {
+    var app = admin_handlers.AppServer{};
+    var buf: [512]u8 = undefined;
+    const raw = "GET /webrtc/turn-credentials HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    var observation = state.Observation.begin(std.testing.io);
+    for ([_]i64{ 1_800_000_000, 1_900_000_000 }) |now| {
+        observation.admission.epoch_ns = now * std.time.ns_per_s + 123;
+        const resp = app.dispatchRawWithContext(raw, null, 42, &observation, &buf);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        var expected: [80]u8 = undefined;
+        const username = try std.fmt.bufPrint(&expected, "\"username\":\"{d}:sluice-peer\"", .{now + 3600});
+        try std.testing.expect(std.mem.indexOf(u8, resp.body.slice, username) != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body.slice, "\"fixture\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body.slice, "\"ttl\":3600") != null);
+    }
+}
+
 test "admin replies retain their own formatted response until consumed" {
     var app = admin_handlers.AppServer{};
     var first_buf: [512]u8 = undefined;
@@ -168,8 +185,8 @@ test "provisioned renewals are queued and report the installed identity" {
     state.global_provisioned = .{ .generation = 3, .leaf_sha256 = @splat(0xab), .client_ca_sha256 = @splat(0xcd) };
     defer state.global_provisioned = null;
     defer state.global_ephemeral_rotate_pending.store(false, .release);
-    const demo_generation = state.global_acme_generation;
-    const demo_state = state.global_acme_client.state;
+    const issuer_generation = state.global_issuance.generation;
+    const issuer_state = state.global_issuance.phase;
     const installed = "\"generation\":3,\"active_cert\":\"sha256:abababababababababababababababababababababababababababababababab\"," ++
         "\"client_ca\":\"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}";
 
@@ -181,8 +198,8 @@ test "provisioned renewals are queued and report the installed identity" {
     const status = app.dispatchRawWithContext("GET /admin/acme/status HTTP/1.1\r\nHost: localhost\r\n\r\n", null, 0, null, &buf);
     try std.testing.expectEqual(@as(u16, 200), status.status);
     try std.testing.expectEqualStrings("{\"source\":\"provisioned\",\"rotations_requested\":1,\"rotations_completed\":0," ++ installed, status.body.slice);
-    try std.testing.expectEqual(demo_generation, state.global_acme_generation);
-    try std.testing.expectEqual(demo_state, state.global_acme_client.state);
+    try std.testing.expectEqual(issuer_generation, state.global_issuance.generation);
+    try std.testing.expectEqual(issuer_state, state.global_issuance.phase);
 
     const renew = "POST /admin/acme/renew HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
     _ = app.dispatchRawWithContext(renew, null, 0, null, &buf);
@@ -277,13 +294,13 @@ test "option values never consume the identity-source option" {
 }
 
 test "authenticated HTTP/3 requests use the deployed trust and route policy" {
-    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    if (!build_options.enable_quic) return error.SkipZigTest;
     var auth: admin_handlers.H3Auth = .{ .io = std.testing.io, .token = "fixture-token", .require_client_cert = true, .cors_origin = "https://ops.example" };
     try @import("h3_auth_test.zig").run(acme_tls.initH3Tls, admin_handlers.h3AppDispatch, &auth);
 }
 
 test "HTTP/3 admission refuses guarded state changes before invoking the handler" {
-    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    if (!build_options.enable_quic) return error.SkipZigTest;
     const io = std.testing.io;
     var auth: admin_handlers.H3Auth = .{ .io = io, .token = "fixture-token", .require_client_cert = false, .cors_origin = "https://ops.example" };
     // No TLS fields are consulted by the handler in bearer-only mode.
@@ -344,7 +361,7 @@ test "startup CORS origin bound admits ordinary and maximal origins only" {
 }
 
 test "completed HTTP/3 responses reach both the push queue and the pull ring" {
-    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    if (!build_options.enable_quic) return error.SkipZigTest;
     const io = std.testing.io;
     const exporter = try std.testing.allocator.create(state.SpanExporter);
     defer std.testing.allocator.destroy(exporter);
@@ -399,7 +416,7 @@ test "completed HTTP/3 responses reach both the push queue and the pull ring" {
 }
 
 test "a stalled collector lookup leaves requests, metrics and pulls responsive and is reaped on shutdown" {
-    if (!build_options.enable_c_cores) return error.SkipZigTest;
+    if (!build_options.enable_quic) return error.SkipZigTest;
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     const exporter = try gpa.create(state.SpanExporter);
@@ -587,13 +604,17 @@ test "proxy_relay.handleReverseProxyWithTimeouts returns 504 on expired connect 
     }
 }
 
-test "acme_tls.acmeHttpExchange rejects unparsable ACME host fail-closed" {
-    const io = std.testing.io;
-    var out: [256]u8 = undefined;
-    try std.testing.expectError(
-        error.InvalidAcmeHost,
-        acme_tls.acmeHttpExchange(io, "not-an-ip.example.invalid", 14000, "GET", "/directory", "", &out),
-    );
+test "ACME rejects invalid issuer hosts, wildcard HTTP-01, and renewal without an issuer" {
+    const issuer = @import("issuance.zig");
+    try std.testing.expectError(error.InvalidAcmeHost, issuer.Endpoint.init("not-an-ip.example.invalid:14000", "localhost"));
+    try std.testing.expectError(error.InvalidHost, issuer.Endpoint.init("localhost:14000", "*.example.test"));
+
+    state.initGlobalDefaults();
+    var app = admin_handlers.AppServer{};
+    var buf: [512]u8 = undefined;
+    const reply = app.dispatchRawWithContext("POST /admin/acme/renew HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", null, 0, null, &buf);
+    try std.testing.expectEqual(@as(u16, 501), reply.status);
+    try std.testing.expectEqual(@as(?u64, null), state.takeRequestedRotation());
 }
 
 test "dispatch /admin/sni live push, SNI selection, unknown-SNI rejection, and delete over loopback TLS" {
@@ -936,8 +957,10 @@ test "live loopback TLS reverse proxy upgrades allow_websocket route and tunnels
     const prev_routes = state.managed_routes;
     const prev_sched = state.queued_origins;
     state.managed_routes = control;
+    state.installRouteMeters();
     defer {
         state.managed_routes = prev_routes;
+        state.installRouteMeters();
         state.queued_origins = prev_sched;
     }
 

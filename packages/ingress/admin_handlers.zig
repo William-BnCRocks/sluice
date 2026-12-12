@@ -4,7 +4,6 @@ const std = @import("std");
 const build_options = @import("build_options");
 const core_io = @import("core_io");
 const tls = @import("tls");
-const acme = @import("acme");
 const webrtc = @import("webrtc");
 const cluster = @import("cluster");
 const http_wire = @import("http_wire");
@@ -48,30 +47,28 @@ pub fn jobHandler(ctx: *const http_server.RequestContext) http_server.Response {
 
 pub fn turnCredsHandler(ctx: *const http_server.RequestContext) http_server.Response {
     state.Observation.selected(ctx, .turn);
-    state.lockState();
-    defer state.unlockState();
-    const creds = webrtc.generateTurnCredentials("sluice-turn-shared-secret", "sluice-peer", 1_700_000_000, 3600) catch
+    const observation = ctx.appState(state.Observation) orelse
+        return .{ .status = 503, .body = .{ .slice = "request time unavailable" } };
+    const now = @divFloor(observation.admission.epoch_ns, std.time.ns_per_s);
+    const ttl = 3600;
+    const creds = webrtc.generateTurnCredentials("sluice-turn-shared-secret", "sluice-peer", now, ttl) catch
         return .{ .status = 500, .body = .{ .slice = "turn error" } };
+    state.lockState();
     const media_port = state.global_webrtc_session.local_port;
+    state.unlockState();
     const body = std.fmt.bufPrint(
         ctx.scratch,
-        "{{\"username\":\"{s}\",\"password\":\"{s}\",\"ttl\":3600,\"media_udp_port\":{d},\"uris\":[\"turn:127.0.0.1:3478?transport=udp\"]}}",
-        .{ creds.username(), creds.password(), media_port },
+        "{{\"fixture\":true,\"username\":\"{s}\",\"password\":\"{s}\",\"ttl\":{d},\"media_udp_port\":{d},\"uris\":[\"turn:127.0.0.1:3478?transport=udp\"]}}",
+        .{ creds.username(), creds.password(), ttl, media_port },
     ) catch return .{ .status = 500, .body = .{ .slice = "turn buffer full" } };
-    return .{ .status = 200, .body = .{ .slice = body } };
+    return .{ .status = 200, .content_type = "application/json", .body = .{ .slice = body } };
 }
 
 pub fn acmeChallengeHandler(ctx: *const http_server.RequestContext) http_server.Response {
     state.Observation.selected(ctx, .acme);
-    state.lockState();
-    defer state.unlockState();
-    const tok = ctx.param("token") orelse return .{ .status = 400, .body = .{ .slice = "missing token" } };
-    const expected = state.global_acme_token_buf[0..state.global_acme_token_len];
-    if (expected.len > 0 and std.mem.eql(u8, tok, expected)) {
-        if (state.global_acme_keyauth_len > ctx.scratch.len) return .{ .status = 500 };
-        const reply = ctx.scratch[0..state.global_acme_keyauth_len];
-        @memcpy(reply, state.global_acme_keyauth_buf[0..state.global_acme_keyauth_len]);
-        return .{ .status = 200, .body = .{ .slice = reply } };
+    if (state.global_issuance.responder) |responder| {
+        const reply = responder.serveInto(.GET, ctx.clean_path, ctx.header("Host"), ctx.now_ns, ctx.scratch);
+        return .{ .status = reply.status, .body = .{ .slice = reply.body } };
     }
     return .{ .status = 404, .body = .{ .slice = "challenge not found" } };
 }
@@ -136,7 +133,7 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
 
         const body = std.fmt.bufPrint(
             ctx.scratch,
-            "{{\"workers\":{d},\"quic_lb_steered_worker\":{d},\"bpf_instructions\":{d},\"gso_coalesced_segments\":{d},\"gso_total_bytes\":{d}}}",
+            "{{\"simulation\":true,\"workers\":{d},\"quic_lb_steered_worker\":{d},\"bpf_instructions\":{d},\"gso_coalesced_segments\":{d},\"gso_total_bytes\":{d}}}",
             .{ wc, steered, bpf.len, gso.datagram_count, gso.total_bytes },
         ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
         return .{ .status = 200, .body = .{ .slice = body } };
@@ -144,27 +141,7 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
 
     if (ctx.parsed.method == .GET and std.mem.eql(u8, path, "/admin/acme/status")) {
         if (state.global_provisioned) |prov| return prov.respond(ctx, 200, "");
-        const renew_23 = acme.nextRenewalEpoch(state.global_acme_not_before, state.global_acme_not_after, null, 42);
-        const renew_ari = acme.nextRenewalEpoch(
-            state.global_acme_not_before,
-            state.global_acme_not_after,
-            .{ .start_epoch = state.global_acme_not_before + 3600, .end_epoch = state.global_acme_not_before + 7200 },
-            42,
-        );
-        const active_der = if (state.global_host_policy.activeCert()) |ac| ac.leaf_der else "none";
-        const body = std.fmt.bufPrint(
-            ctx.scratch,
-            "{{\"domain\":\"{s}\",\"state\":\"{s}\",\"generation\":{d},\"active_cert\":\"{s}\",\"renew_lifetime_epoch\":{d},\"renew_ari_epoch\":{d}}}",
-            .{
-                state.global_acme_client.domain(),
-                @tagName(state.global_acme_client.state),
-                state.global_acme_generation,
-                active_der,
-                renew_23,
-                renew_ari,
-            },
-        ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
-        return .{ .status = 200, .body = .{ .slice = body } };
+        return state.global_issuance.respond(ctx);
     }
 
     if (ctx.parsed.method == .POST and std.mem.eql(u8, path, "/admin/acme/renew")) {
@@ -174,50 +151,7 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
             state.global_ephemeral_rotate_pending.store(true, .release);
             return prov.respond(ctx, 202, "\"queued\":true,");
         }
-        state.global_acme_client = acme.AcmeClient.init("localhost", "/acme/directory", .http_01) catch
-            return .{ .status = 500, .body = .{ .slice = "acme init failed" } };
-        var steps: u32 = 0;
-        while (state.global_acme_client.pollRequest()) |req| : (steps += 1) {
-            if (steps >= 16) break;
-            const sim_body: []const u8 = if (std.mem.eql(u8, req.url, "/acme/new-order"))
-                "tok-123"
-            else if (std.mem.eql(u8, req.url, "/acme/order/1"))
-                "valid"
-            else if (std.mem.eql(u8, req.url, "/acme/cert/1"))
-                "sluice-cert-renewed"
-            else
-                "ok";
-            state.global_acme_client.onResponse(200, "nonce-live", sim_body, "sluice-thumbprint", 1_700_010_000);
-        }
-
-        const ka = state.global_acme_client.keyAuthorization();
-        if (ka.len > 0 and ka.len <= state.global_acme_keyauth_buf.len) {
-            @memcpy(state.global_acme_keyauth_buf[0..ka.len], ka);
-            state.global_acme_keyauth_len = ka.len;
-        }
-
-        state.global_acme_generation += 1;
-        state.global_ephemeral_rotate_pending.store(true, .release);
-        const use_b = (state.global_acme_generation % 2 == 0);
-        const next_bundle = if (use_b) &state.global_tls_bundle_b else &state.global_tls_bundle_a;
-        const retired_const = state.global_host_policy.rotateCert(next_bundle);
-        var wiped_retired = false;
-        if (retired_const) |rc_ptr| {
-            if (rc_ptr == &state.global_tls_bundle_a) {
-                state.global_tls_bundle_a.private_key.wipe();
-                wiped_retired = std.mem.allEqual(u8, &state.global_tls_key_a, 0);
-            } else if (rc_ptr == &state.global_tls_bundle_b) {
-                state.global_tls_bundle_b.private_key.wipe();
-                wiped_retired = std.mem.allEqual(u8, &state.global_tls_key_b, 0);
-            }
-        }
-        const active_der = if (state.global_host_policy.activeCert()) |ac| ac.leaf_der else "none";
-        const body = std.fmt.bufPrint(
-            ctx.scratch,
-            "{{\"state\":\"{s}\",\"steps\":{d},\"generation\":{d},\"active_cert\":\"{s}\",\"retired_key_wiped\":{any}}}",
-            .{ @tagName(state.global_acme_client.state), steps, state.global_acme_generation, active_der, wiped_retired },
-        ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
-        return .{ .status = 200, .body = .{ .slice = body } };
+        return state.global_issuance.request();
     }
 
     if (ctx.parsed.method == .POST and std.mem.eql(u8, path, "/admin/cluster/stek-rotate")) {

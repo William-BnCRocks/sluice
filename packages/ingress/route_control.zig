@@ -137,6 +137,9 @@ pub const Control = struct {
             .preserve_host = route.preserve_host,
             .allow_websocket = route.allow_websocket,
             .upstream_h2c = route.upstream_h2c,
+            .timeout_ms = if (route.enforce_route_timeout) route.route_timeout_ms else null,
+            .connect_timeout_ms = if (route.override_connect_timeout) route.connect_timeout_ms else null,
+            .idle_timeout_ms = if (route.override_idle_timeout) route.idle_timeout_ms else null,
         };
         result.upstream_host.set(route.upstream_host.slice()) catch unreachable;
         result.path_prefix.set(route.path_prefix.slice()) catch unreachable;

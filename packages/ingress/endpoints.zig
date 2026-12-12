@@ -366,7 +366,8 @@ fn serveOpenedStaticFile(
         }
     }
 
-    if (method == .GET) {
+    // This handler only emits weak ETags. If-Range requires a strong validator.
+    if (method == .GET and findHeaderValue(req_slice, "If-Range") == null) {
         if (findHeaderValue(req_slice, "Range")) |rng_hdr| {
             if (http_middleware.parseByteRange(rng_hdr, data.len)) |br| {
                 const part = data[@intCast(br.start)..@intCast(br.end_inclusive + 1)];
@@ -499,20 +500,21 @@ pub fn handleStaticRoute(
 pub fn handleStaticFile(
     io: std.Io,
     static_dir_path: []const u8,
+    method: http_wire.Method,
+    path: []const u8,
     req_slice: []const u8,
     file_buf: []u8,
     etag_buf: *[64]u8,
     range_buf: *[64]u8,
 ) http_server.Response {
-    const line_end = std.mem.indexOf(u8, req_slice, "\r\n") orelse
-        return .{ .status = 400, .body = .{ .slice = "bad request" } };
-    const req_line = req_slice[0..line_end];
-    if (!std.mem.startsWith(u8, req_line, "GET /static/"))
+    if (!std.mem.startsWith(u8, path, "/static/"))
         return .{ .status = 404, .body = .{ .slice = "not found" } };
-    const after_prefix = req_line["GET /static/".len..];
-    const sp = std.mem.indexOfScalar(u8, after_prefix, ' ') orelse
-        return .{ .status = 400, .body = .{ .slice = "bad request" } };
-    const raw_sub = after_prefix[0..sp];
+    if (method != .GET and method != .HEAD) {
+        var resp = http_server.Response{ .status = 405, .body = .{ .slice = "method not allowed" } };
+        _ = resp.addHeader("Allow", "GET, HEAD");
+        return resp;
+    }
+    const raw_sub = path["/static/".len..];
 
     var clean_buf: [512]u8 = undefined;
     const rel_path = http_middleware.sanitizeStaticPath(raw_sub, &clean_buf) catch
@@ -522,7 +524,7 @@ pub fn handleStaticFile(
         return .{ .status = 404, .body = .{ .slice = "not found" } };
     defer file.close(io);
 
-    return serveOpenedStaticFile(io, file, .GET, req_slice, null, file_buf, etag_buf, range_buf);
+    return serveOpenedStaticFile(io, file, method, req_slice, null, file_buf, etag_buf, range_buf);
 }
 
 test "handleStaticRoute serves prefix-stripped files, index.html, SPA fallback, ETag, Range, HEAD, and rejects symlinks" {
@@ -605,6 +607,11 @@ test "handleStaticRoute serves prefix-stripped files, index.html, SPA fallback, 
     const r_206 = handleStaticRoute(io, static_root, "sites/app", "/docs", false, .GET, "/docs/app.js", rng_req, &file_buf, &etag_buf, &range_buf);
     try std.testing.expectEqual(@as(u16, 206), r_206.status);
     try std.testing.expectEqualStrings("console", r_206.body.slice);
+
+    const resume_req = "GET /docs/app.js HTTP/1.1\r\nHost: docs.test\r\nRange: bytes=0-6\r\nIf-Range: \"previous\"\r\n\r\n";
+    const resumed = handleStaticRoute(io, static_root, "sites/app", "/docs", false, .GET, "/docs/app.js", resume_req, &file_buf, &etag_buf, &range_buf);
+    try std.testing.expectEqual(@as(u16, 200), resumed.status);
+    try std.testing.expectEqualStrings("console.log('hi');", resumed.body.slice);
 
     const bad_rng_req = "GET /docs/app.js HTTP/1.1\r\nHost: docs.test\r\nRange: bytes=999-1000\r\n\r\n";
     const r_416 = handleStaticRoute(io, static_root, "sites/app", "/docs", false, .GET, "/docs/app.js", bad_rng_req, &file_buf, &etag_buf, &range_buf);

@@ -616,6 +616,10 @@ test "requestHttp1 progressing transfer exceeds idle_timeout_ms when bytes keep 
     var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
     defer listener.close(io);
 
+    const gap_ms = 80;
+    const chunks = 12;
+    const idle_ms = 600;
+    comptime std.debug.assert(chunks * gap_ms > idle_ms);
     const Server = struct {
         fn run(srv_io: std.Io, l: *core_io.os_driver.TcpListener) void {
             var conn = l.accept(srv_io) catch return;
@@ -623,9 +627,9 @@ test "requestHttp1 progressing transfer exceeds idle_timeout_ms when bytes keep 
             var req_buf: [512]u8 = undefined;
             _ = conn.read(srv_io, &req_buf) catch return;
             conn.writeAll(srv_io, "HTTP/1.1 200 OK\r\nContent-Length: 24\r\nConnection: close\r\n\r\n") catch return;
-            for (0..6) |_| {
-                srv_io.sleep(std.Io.Duration.fromMilliseconds(40), .awake) catch return;
-                conn.writeAll(srv_io, "abcd") catch return;
+            for (0..chunks) |_| {
+                srv_io.sleep(std.Io.Duration.fromMilliseconds(gap_ms), .awake) catch return;
+                conn.writeAll(srv_io, "ab") catch return;
             }
         }
     };
@@ -634,6 +638,7 @@ test "requestHttp1 progressing transfer exceeds idle_timeout_ms when bytes keep 
 
     var wire: [512]u8 = undefined;
     var resp: [512]u8 = undefined;
+    const started = std.Io.Clock.awake.now(io);
     const r = try requestHttp1(io, listener.bound_addr, .{
         .method = .GET,
         .path = "/progress",
@@ -642,10 +647,12 @@ test "requestHttp1 progressing transfer exceeds idle_timeout_ms when bytes keep 
         .read_timeout_ms = 0,
         .write_timeout_ms = 0,
         .total_timeout_ms = 0,
-        .idle_timeout_ms = 140,
+        .idle_timeout_ms = idle_ms,
     }, &wire, &resp);
+    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() >= idle_ms);
     try std.testing.expectEqual(@as(u16, 200), r.status);
-    try std.testing.expectEqualStrings("abcdabcdabcdabcdabcdabcd", r.body);
+    try std.testing.expectEqual(2 * chunks, r.body.len);
+    for (0..chunks) |i| try std.testing.expectEqualStrings("ab", r.body[2 * i ..][0..2]);
 }
 
 test "requestHttp1 exits with IdleTimeout when peer never replies" {

@@ -48,7 +48,7 @@ pub fn serveOneH3Routed(
     dispatch_fn: ?H3DispatchFn,
     dispatch_ctx: ?*anyopaque,
 ) !void {
-    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    if (!build_options.enable_quic) return error.CryptoDisabled;
     const srv_ctx = try initH3ServerContext();
     defer deinitH3ServerContext(srv_ctx);
     const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(srv_ctx));
@@ -59,7 +59,7 @@ pub fn serveOneH3Routed(
 
 /// The caller configures the certificate chain and client verification before serving.
 pub fn initH3ServerContext() !*anyopaque {
-    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    if (!build_options.enable_quic) return error.CryptoDisabled;
     const raw_ctx = tls.ctx.createServerCtx(.{}) catch return error.SslCtxInitFailed;
     errdefer tls.ctx.freeCtx(raw_ctx);
     const ctx: *c.SSL_CTX = @ptrCast(@alignCast(raw_ctx));
@@ -69,7 +69,7 @@ pub fn initH3ServerContext() !*anyopaque {
 }
 
 pub fn deinitH3ServerContext(ctx: *anyopaque) void {
-    if (build_options.enable_c_cores) c.SSL_CTX_free(@ptrCast(@alignCast(ctx)));
+    if (build_options.enable_quic) c.SSL_CTX_free(@ptrCast(@alignCast(ctx)));
 }
 
 pub const H3Handler = union(enum) { health, legacy: H3DispatchFn, request: H3RequestFn };
@@ -518,7 +518,7 @@ pub fn serveH3WithSource(
     dispatch_ctx: ?*anyopaque,
     options: H3ServerOptions,
 ) !void {
-    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    if (!build_options.enable_quic) return error.CryptoDisabled;
     const peer_cap = std.math.clamp(options.max_peers, 1, h3_server_max_peers_cap);
 
     var rx_buf: [2048]u8 = undefined;

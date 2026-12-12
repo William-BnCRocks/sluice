@@ -253,7 +253,7 @@ fn workerH3(ctx: WorkerCtx) void {
         if (idx >= ctx.total_requests) break;
 
         const t0 = std.Io.Clock.awake.now(ctx.io);
-        const res = http_wire.quic_h3.h3GetWithOptions(ctx.io, ctx.port, ctx.path, .{
+        const status = http_wire.quic_h3.h3GetStatus(ctx.io, ctx.port, ctx.path, .{
             .server_ip = ctx.ip,
             .server_name = ctx.verify_name,
             .verify_peer = ctx.verify_peer,
@@ -265,7 +265,6 @@ fn workerH3(ctx: WorkerCtx) void {
         };
         const t1 = std.Io.Clock.awake.now(ctx.io);
         const dur_ns: u64 = @intCast(@max(1, t0.durationTo(t1).nanoseconds));
-        const status = std.fmt.parseInt(u16, res.status[0..res.status_len], 10) catch 0;
         recordSample(status, dur_ns);
     }
 }
@@ -296,7 +295,7 @@ fn workerKeepAlive(ctx: WorkerCtx) void {
         }
         return;
     };
-    if (ctx.proto == .h2) {
+    if (build_options.enable_h2 and ctx.proto == .h2) {
         const alpn = "\x02h2";
         _ = c.SSL_set_alpn_protos(ssl, alpn.ptr, alpn.len);
     } else {
@@ -312,7 +311,7 @@ fn workerKeepAlive(ctx: WorkerCtx) void {
     }
     defer _ = c.SSL_shutdown(ssl);
 
-    if (ctx.proto == .h2) {
+    if (build_options.enable_h2 and ctx.proto == .h2) {
         var st = H2ClientState{};
         var cbs: ?*c.nghttp2_session_callbacks = null;
         if (c.nghttp2_session_callbacks_new(&cbs) != 0) return;
@@ -395,7 +394,7 @@ fn workerMain(ctx: WorkerCtx) void {
             _ = g_errors.fetchAdd(1, .monotonic);
             continue;
         };
-        if (ctx.proto == .h2) {
+        if (build_options.enable_h2 and ctx.proto == .h2) {
             const alpn = "\x02h2";
             _ = c.SSL_set_alpn_protos(ssl, alpn.ptr, alpn.len);
         } else {
@@ -409,7 +408,7 @@ fn workerMain(ctx: WorkerCtx) void {
         }
 
         var status: u16 = 0;
-        if (ctx.proto == .h2) {
+        if (build_options.enable_h2 and ctx.proto == .h2) {
             status = runOneH2(ssl, ctx.verify_name, ctx.path);
         } else {
             if (c.SSL_write(ssl, h1_req.ptr, @intCast(h1_req.len)) > 0) {
@@ -501,10 +500,9 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (!build_options.enable_c_cores) {
-        std.debug.print("sluice-load requires -Dc_cores=true (AWS-LC TLS 1.3)\n", .{});
-        return;
-    }
+    if (!build_options.enable_tls) return error.TlsDisabled;
+    if (proto == .h2 and !build_options.enable_h2) return error.Http2Disabled;
+    if (proto == .h3 and !build_options.enable_quic) return error.QuicDisabled;
 
     const ip = try parseIpv4(host);
     const verify_peer = (cacert != null or !insecure);

@@ -61,7 +61,7 @@ const h3GetOverUdp = client.h3GetOverUdp;
 const h3GetWithOptions = client.h3GetWithOptions;
 
 test "serveH3WithSource isolates a stalled QUIC peer from a healthy peer and exits on quota" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
     const core_io = @import("core_io");
     const io = std.testing.io;
 
@@ -114,7 +114,7 @@ test "serveH3WithSource isolates a stalled QUIC peer from a healthy peer and exi
 }
 
 test "serveH3WithSource resists single-sender Initial flood and evicts stalled unvalidated slots" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
     const core_io = @import("core_io");
     const io = std.testing.io;
 
@@ -183,7 +183,7 @@ test "serveH3WithSource resists single-sender Initial flood and evicts stalled u
 }
 
 test "serveOneH3WithSource drains a concurrent healthy peer with 8 SCIDs after another exchange finishes" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
     const core_io = @import("core_io");
     const io = std.testing.io;
 
@@ -215,7 +215,8 @@ test "serveOneH3WithSource drains a concurrent healthy peer with 8 SCIDs after a
     const h3_ctx = try initH3ClientContext(.{ .verify_peer = false, .insecure_skip_verify = true });
     defer h3_ctx.deinit();
 
-    var peer_a = PeerCtx{ .io = io, .is_server = false };
+    var response_body: [256]u8 = undefined;
+    var peer_a = PeerCtx{ .io = io, .is_server = false, .resp_body = &response_body };
     peer_a.ssl = c.SSL_new(@ptrCast(@alignCast(h3_ctx.rawCtx()))) orelse return error.SslInitFailed;
     defer c.SSL_free(peer_a.ssl);
     const h3_alpn = "\x02h3";
@@ -376,7 +377,7 @@ test "serveOneH3WithSource drains a concurrent healthy peer with 8 SCIDs after a
 }
 
 test "H3PeerSlot.matchesDcid matches server-issued SCIDs beyond the initial 4-CID limit" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
     const core_io = @import("core_io");
     const io = std.testing.io;
 
@@ -535,7 +536,7 @@ test "H3PeerSlot.matchesDcid matches server-issued SCIDs beyond the initial 4-CI
 }
 
 test "serveH3WithSource reclaims an expired handshake-completed slot and serves a subsequent peer" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
     const core_io = @import("core_io");
     const io = std.testing.io;
 
@@ -574,7 +575,8 @@ test "serveH3WithSource reclaims an expired handshake-completed slot and serves 
     const h3_ctx = try initH3ClientContext(.{ .verify_peer = false, .insecure_skip_verify = true });
     defer h3_ctx.deinit();
 
-    var peer_a = PeerCtx{ .io = io, .is_server = false };
+    var response_body: [256]u8 = undefined;
+    var peer_a = PeerCtx{ .io = io, .is_server = false, .resp_body = &response_body };
     peer_a.ssl = c.SSL_new(@ptrCast(@alignCast(h3_ctx.rawCtx()))) orelse return error.SslInitFailed;
     defer c.SSL_free(peer_a.ssl);
     const h3_alpn = "\x02h3";
@@ -691,7 +693,7 @@ test "serveH3WithSource reclaims an expired handshake-completed slot and serves 
 }
 
 test "serveH3WithSource keeps an active handshake intact when a corrupted Initial arrives" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
     const core_io = @import("core_io");
     const io = std.testing.io;
 
@@ -728,7 +730,8 @@ test "serveH3WithSource keeps an active handshake intact when a corrupted Initia
     const h3_ctx = try initH3ClientContext(.{ .verify_peer = false, .insecure_skip_verify = true });
     defer h3_ctx.deinit();
 
-    var peer_a = PeerCtx{ .io = io, .is_server = false };
+    var response_body: [256]u8 = undefined;
+    var peer_a = PeerCtx{ .io = io, .is_server = false, .resp_body = &response_body };
     peer_a.ssl = c.SSL_new(@ptrCast(@alignCast(h3_ctx.rawCtx()))) orelse return error.SslInitFailed;
     defer c.SSL_free(peer_a.ssl);
     const h3_alpn = "\x02h3";
@@ -929,7 +932,7 @@ test "serveH3WithSource keeps an active handshake intact when a corrupted Initia
 }
 
 test "serveH3WithSource protects an active handshake under rotating-port Initial flood via Retry" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
     const core_io = @import("core_io");
     const io = std.testing.io;
 
@@ -966,7 +969,8 @@ test "serveH3WithSource protects an active handshake under rotating-port Initial
     const h3_ctx = try initH3ClientContext(.{ .verify_peer = false, .insecure_skip_verify = true });
     defer h3_ctx.deinit();
 
-    var peer_a = PeerCtx{ .io = io, .is_server = false };
+    var response_body: [256]u8 = undefined;
+    var peer_a = PeerCtx{ .io = io, .is_server = false, .resp_body = &response_body };
     peer_a.ssl = c.SSL_new(@ptrCast(@alignCast(h3_ctx.rawCtx()))) orelse return error.SslInitFailed;
     defer c.SSL_free(peer_a.ssl);
     const h3_alpn = "\x02h3";
@@ -1194,7 +1198,7 @@ fn completeIdleHandshakePeer(
 }
 
 test "serveH3WithSource prevents idle handshake-completed peers from locking out new clients" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
     const core_io = @import("core_io");
     const io = std.testing.io;
 
@@ -1270,7 +1274,7 @@ test "serveH3WithSource prevents idle handshake-completed peers from locking out
 }
 
 test "serveH3WithSource sends stateless CONNECTION_CLOSE INVALID_TOKEN on invalid Retry token" {
-    if (!build_options.enable_c_cores) return;
+    if (!build_options.enable_quic) return;
     const core_io = @import("core_io");
     const io = std.testing.io;
 

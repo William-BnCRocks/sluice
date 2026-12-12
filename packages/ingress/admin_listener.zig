@@ -93,8 +93,29 @@ const PeerSlot = struct {
     tx_buf: [tx_buf_bytes]u8 = undefined,
     tx_len: usize = 0,
     tx_off: usize = 0,
+    scrape: ?*state.meters.Scrape = null,
+
+    fn queueMetrics(self: *PeerSlot, scrape: *state.meters.Scrape) void {
+        const head = std.fmt.bufPrint(&self.tx_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{scrape.bytes.written().len}) catch unreachable;
+        self.tx_len = head.len;
+        self.tx_off = 0;
+        self.scrape = scrape;
+        self.phase = .writing;
+    }
+
+    // One cursor spans the inline response and any retained metrics body.
+    fn pendingWrite(self: *PeerSlot) []const u8 {
+        if (self.tx_off < self.tx_len) return self.tx_buf[self.tx_off..self.tx_len];
+        const scrape = self.scrape orelse return "";
+        const remaining = scrape.bytes.written()[self.tx_off - self.tx_len ..];
+        return remaining[0..@min(remaining.len, tx_buf_bytes)];
+    }
 
     fn reset(self: *PeerSlot) void {
+        if (self.scrape) |scrape| {
+            state.meters.Scrape.release(scrape);
+            self.scrape = null;
+        }
         if (core_io.poller.isValid(self.sock)) {
             core_io.poller.closeSocket(self.sock);
         }
@@ -508,9 +529,8 @@ pub const AdminListener = struct {
                 queueSimpleResponse(slot, 503, "text/plain", "metrics scrape unavailable", &.{});
                 return;
             };
-            defer state.meters.Scrape.release(scrape);
             observation.status = 200;
-            queueSimpleResponse(slot, 200, "text/plain; version=0.0.4", scrape.bytes.written(), &.{});
+            slot.queueMetrics(scrape);
             return;
         }
 
@@ -529,8 +549,10 @@ pub const AdminListener = struct {
 
 fn advanceWrite(slot: *PeerSlot) void {
     var iters: usize = 0;
-    while (iters < max_io_iters_per_tick and slot.tx_off < slot.tx_len) : (iters += 1) {
-        switch (core_io.poller.sendNonBlocking(slot.sock, slot.tx_buf[slot.tx_off..slot.tx_len])) {
+    while (iters < max_io_iters_per_tick) : (iters += 1) {
+        const pending = slot.pendingWrite();
+        if (pending.len == 0) break;
+        switch (core_io.poller.sendNonBlocking(slot.sock, pending)) {
             .bytes => |n| slot.tx_off += n,
             .would_block => return,
             .err => {
@@ -539,9 +561,7 @@ fn advanceWrite(slot: *PeerSlot) void {
             },
         }
     }
-    if (slot.tx_off >= slot.tx_len) {
-        slot.reset();
-    }
+    if (slot.pendingWrite().len == 0) slot.reset();
 }
 
 const HeaderKV = struct {
@@ -567,6 +587,7 @@ fn reasonPhrase(status: u16) []const u8 {
         417 => "Expectation Failed",
         422 => "Unprocessable Content",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         else => "OK",
     };
@@ -603,6 +624,48 @@ fn queueSimpleResponse(
     }
     slot.tx_off = 0;
     slot.phase = .writing;
+}
+
+test "admin metrics retain the snapshot across short writes and release on completion, disconnect and timeout" {
+    const Scrape = state.meters.Scrape;
+    const reserve = try Scrape.create();
+    defer Scrape.release(reserve);
+
+    var storage: Storage = .{};
+    defer storage.closeAll();
+    var listener = AdminListener{ .mode = .loopback_tcp, .storage = &storage };
+    const slot = &storage.slots[0];
+    slot.active = true;
+    const scrape = try Scrape.create();
+    scrape.bytes.writer.writeAll("first\nsecond\n") catch |err| {
+        Scrape.release(scrape);
+        return err;
+    };
+    slot.queueMetrics(scrape);
+    try std.testing.expectError(error.ScrapesBusy, Scrape.create());
+    slot.tx_off = slot.tx_len - 2;
+    try std.testing.expectEqualStrings("\r\n", slot.pendingWrite());
+    slot.tx_off += 2;
+    try std.testing.expectEqualStrings("first\nsecond\n", slot.pendingWrite());
+    slot.tx_off += 6;
+    try std.testing.expectEqualStrings("second\n", slot.pendingWrite());
+    slot.tx_off += 7;
+    advanceWrite(slot);
+    try std.testing.expect(!slot.active and slot.scrape == null);
+
+    slot.active = true;
+    slot.queueMetrics(try Scrape.create());
+    advanceWrite(slot); // Invalid socket exercises the send error.
+    try std.testing.expect(!slot.active and slot.scrape == null);
+
+    slot.active = true;
+    slot.queueMetrics(try Scrape.create());
+    slot.deadline_ns = std.math.minInt(i96);
+    var app = admin_handlers.AppServer{};
+    var pump: state.ServerPump = undefined;
+    listener.tick(std.testing.io, &pump, &app, null);
+    try std.testing.expect(!slot.active and slot.scrape == null);
+    Scrape.release(try Scrape.create());
 }
 
 test "parseLoopbackListen enforces loopback-only addresses and preserves IPv6 family" {

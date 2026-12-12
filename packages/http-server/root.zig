@@ -126,6 +126,8 @@ fn isCleanCookiePart(s: []const u8) bool {
 pub const Response = struct {
     status: u16,
     body: BodySource = .empty,
+    /// Upstream representation size for HTTP/2 HEAD and 304 responses without a body.
+    representation_length: ?u64 = null,
     content_type: ?[]const u8 = null,
     retry_after_sec: ?u32 = null,
     headers: [response_headers_max]ResponseHeader = undefined,

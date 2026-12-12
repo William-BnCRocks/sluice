@@ -52,12 +52,20 @@ pub const Job = struct {
     sequence: u64,
     retry_safe: bool,
     deadline: i64,
+    // Progress refreshes the inactivity timer only. The absolute admission
+    // deadline also covers pending jobs, nonblocking connects and reuse.
+    total_deadline: i64,
+    timeouts: http.proxy.ProxyRoute.IoTimeouts,
     ws_upgrade: bool = false,
     upstream_h2c: bool = false,
     ws_key: [64]u8 = @splat(0),
     ws_key_len: u8 = 0,
     forwarded: [20480]u8,
     forwarded_len: usize,
+
+    fn effectiveDeadline(self: *const Job) i64 {
+        return @min(self.deadline, self.total_deadline);
+    }
 
     pub fn wsKey(self: *const Job) []const u8 {
         return self.ws_key[0..self.ws_key_len];
@@ -269,6 +277,7 @@ pub fn http1Response(raw: []u8, method: wire.Method, allow_origin: ?[]const u8, 
 }
 
 const UpstreamConn = struct {
+    generation: [34]u8 = undefined,
     fd: ?core_io.poller.SocketHandle = null,
     phase: enum { connecting, writing, writing_body, reading, tunneling, h2c } = .connecting,
     phase_since: i64 = 0,
@@ -407,13 +416,18 @@ const UpstreamConn = struct {
         lane: *Lane,
         job: *Job,
         now: i64,
-        connect_budget_ns: i64,
-        io_timeout_ns: i64,
         driver: anytype,
         handoff: anytype,
     ) !bool {
+        const io_timeout_ns = job.timeouts.idle_ns;
         if (self.phase == .connecting or self.phase == .writing) {
-            const ready = try driver.prepareRead(lane, self, job, now, connect_budget_ns);
+            const connecting = self.phase == .connecting;
+            if (connecting and now - self.phase_since >= job.timeouts.connect_ns) return error.Deadline;
+            const written = self.written;
+            const ready = try driver.prepareRead(lane, self, job);
+            if (job.timeouts.explicit_idle and (self.written > written or (connecting and self.phase != .connecting))) {
+                job.deadline = now + io_timeout_ns;
+            }
             if (!ready) return false;
             if (job.upstream_h2c) {
                 self.phase = .h2c;
@@ -540,7 +554,10 @@ const UpstreamConn = struct {
                 var got_would_block = false;
                 if (self.raw_len < self.response.len and !self.eof_seen) {
                     switch (driver.recv(lane, self, self.response[self.raw_len..])) {
-                        .bytes => |n| self.raw_len += n,
+                        .bytes => |n| {
+                            self.raw_len += n;
+                            if (n > 0 and job.timeouts.explicit_idle) job.deadline = now + io_timeout_ns;
+                        },
                         .eof => {
                             if (self.raw_len == 0) return error.UpstreamClosed;
                             self.eof_seen = true;
@@ -572,6 +589,8 @@ const UpstreamConn = struct {
                 if (!@hasDecl(HandoffT, "beginTunnel")) return error.InvalidResponse;
                 try handoff.beginTunnel(job, raw_head);
                 job.response_status = 101;
+                // A successful upgrade ends the HTTP request budget.
+                job.total_deadline = std.math.maxInt(i64);
                 self.stream_started = true;
                 self.phase = .tunneling;
                 if (self.frame.pos < self.raw_len) {
@@ -932,7 +951,6 @@ const UpstreamConn = struct {
 const Lane = struct {
     assigned: bool = false,
     endpoint: Endpoint = undefined,
-    generation: [34]u8 = undefined,
     last_use: i64 = 0,
     conns: [conns_per_lane]UpstreamConn = @splat(.{}),
     pending: [queue_depth]?Job = @splat(null),
@@ -944,12 +962,6 @@ const Lane = struct {
 
     fn close(self: *Lane) void {
         for (&self.conns) |*conn| conn.close();
-    }
-
-    fn closeIdle(self: *Lane) void {
-        for (&self.conns) |*conn| {
-            if (conn.active == null) conn.close();
-        }
     }
 
     fn isAssigned(self: *const Lane, index: usize) bool {
@@ -1017,10 +1029,9 @@ const SocketDriver = struct {
         try conn.start(lane.endpoint, index, now, lane.pending[index].?.upstream_h2c);
     }
 
-    fn prepareRead(_: @This(), _: *Lane, conn: *UpstreamConn, job: *const Job, now: i64, connect_budget_ns: i64) !bool {
+    fn prepareRead(_: @This(), _: *Lane, conn: *UpstreamConn, job: *const Job) !bool {
         const sock = conn.fd.?;
         if (conn.phase == .connecting) {
-            if (now - conn.phase_since >= connect_budget_ns) return error.Deadline;
             switch (core_io.nb_connect.pollConnectNonBlocking(sock)) {
                 .connected => conn.phase = if (job.upstream_h2c) .h2c else .writing,
                 .in_progress => return false,
@@ -1093,7 +1104,7 @@ pub const Scheduler = struct {
                 const job_deadline: i96 = if (job.ws_upgrade and job.response_status == 101)
                     @min(@as(i96, job.deadline), now + self.timeout_ns)
                 else
-                    job.deadline;
+                    job.effectiveDeadline();
                 deadline = @max(deadline, job_deadline);
             };
         }
@@ -1113,7 +1124,6 @@ pub const Scheduler = struct {
             const l = idle orelse return error.QueueFull;
             l.close();
             l.endpoint = endpoint;
-            l.generation = generation;
             l.assigned = true;
             break :blk l;
         };
@@ -1164,7 +1174,9 @@ pub const Scheduler = struct {
                 @intCast(admission.started.nanoseconds)
             else
                 ev.now_ns;
-            job.deadline = admitted_ns + self.timeout_ns;
+            job.timeouts = route.ioTimeouts(self.connect_timeout_ns, self.timeout_ns);
+            job.deadline = admitted_ns + job.timeouts.idle_ns;
+            job.total_deadline = route.deadlineNs(admitted_ns);
             self.sequence += 1;
             job.sequence = self.sequence;
             var ip: [16]u8 = undefined;
@@ -1196,42 +1208,36 @@ pub const Scheduler = struct {
     }
 
     fn tickWith(self: *Scheduler, now: i64, generation: [34]u8, driver: anytype, handoff: anytype) void {
-        const connect_budget_ns = @min(self.timeout_ns, self.connect_timeout_ns);
         for (&self.lanes) |*lane| {
             for (&lane.pending, 0..) |*entry, i| {
                 if (entry.*) |*job| {
                     if (!handoff.live(job.ev)) {
                         lane.abandon(i, handoff, .canceled);
-                    } else if (now >= job.deadline) {
+                    } else if (now >= job.effectiveDeadline()) {
                         lane.abandon(i, handoff, .{ .failed = 504 });
                     }
                 }
             }
+            // A lane may still be serving several generations at one endpoint.
+            for (&lane.conns) |*conn| {
+                if (conn.active != null or conn.fd == null) continue;
+                if (now - conn.last_use >= idle_timeout_ns or !std.mem.eql(u8, &conn.generation, &generation)) conn.close();
+            }
             // Assign pending jobs to available upstream connection slots.
             while (lane.findIdleConn()) |conn| {
                 const index = lane.oldestUnassigned() orelse break;
-                const next_generation = lane.pending[index].?.generation;
-                if (!std.mem.eql(u8, &lane.generation, &next_generation)) {
-                    lane.closeIdle();
-                    lane.generation = next_generation;
-                }
-                if (lane.pending[index].?.ws_upgrade and conn.fd != null) conn.close();
+                const pending = &lane.pending[index].?;
+                if (conn.fd != null and (pending.ws_upgrade or !std.mem.eql(u8, &conn.generation, &pending.generation))) conn.close();
+                conn.generation = pending.generation;
                 driver.start(lane, conn, index, now) catch {
                     lane.abandon(index, handoff, .{ .failed = 502 });
                     continue;
                 };
             }
-            // Expire idle upstream sockets and advance active connections.
             for (&lane.conns) |*conn| {
-                if (conn.active == null) {
-                    if (conn.fd != null and (now - conn.last_use >= idle_timeout_ns or !std.mem.eql(u8, &generation, &lane.generation))) {
-                        conn.close();
-                    }
-                    continue;
-                }
-                const i = conn.active.?;
+                const i = conn.active orelse continue;
                 const job = &lane.pending[i].?;
-                const done = conn.advanceStreaming(lane, job, now, connect_budget_ns, self.timeout_ns, driver, handoff) catch |err| {
+                const done = conn.advanceStreaming(lane, job, now, driver, handoff) catch |err| {
                     if (conn.reused and job.retry_safe and !conn.stream_started and conn.raw_len == 0 and staleConnection(err)) {
                         job.retry_safe = false;
                         conn.close();
@@ -1261,6 +1267,7 @@ pub const Scheduler = struct {
                         handoff.finishStream(job);
                         if (!conn.frame.reusable or conn.req_aborted_early) conn.close();
                     }
+                    if (conn.fd != null and !std.mem.eql(u8, &conn.generation, &generation)) conn.close();
                     lane.clearJob(i);
                     conn.active = null;
                     conn.stream_started = false;
@@ -1285,7 +1292,7 @@ test "held origin leaves capacity for another origin, supports same-origin concu
             self.started_on[lane.pending[index].?.ev.conn_id] = lane.endpoint.port;
         }
 
-        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
             return true;
         }
 
@@ -1367,8 +1374,10 @@ test "held origin leaves capacity for another origin, supports same-origin concu
     for (1..queue_depth + 1) |id| {
         ev.conn_id = @intCast(id);
         ev.stream_id = if (id == 2) 11 else 0;
+        if (id == queue_depth) slow.timeout_ms = 1_000;
         try scheduler.submit(&slow, old, ev, .GET, raw, null, false, admission);
     }
+    slow.timeout_ms = null;
     const fast_id: u32 = queue_depth + 1;
     const fast2_id: u32 = queue_depth + 2;
     const late_slow_id: u32 = queue_depth + 3;
@@ -1400,6 +1409,11 @@ test "held origin leaves capacity for another origin, supports same-origin concu
     try std.testing.expectEqual(8002, driver.started_on[fast2_id]);
     try std.testing.expectEqual(8001, driver.started_on[1]);
     try std.testing.expectEqual(200, receipts.status[fast2_id]);
+    // The last queued request retains its original budget across publication.
+    scheduler.tickWith(std.time.ns_per_s, new, &driver, &receipts);
+    try std.testing.expectEqual(504, receipts.status[queue_depth]);
+    try std.testing.expectEqual(0, driver.started_on[queue_depth]);
+    try std.testing.expectEqual(0, receipts.count[1]);
     scheduler.tickWith(request_timeout_ns + 1, new, &driver, &receipts);
     scheduler.tickWith(request_timeout_ns + 2, new, &driver, &receipts);
     for (1..queue_depth + 1) |id| {
@@ -1435,13 +1449,14 @@ test "held origin leaves capacity for another origin, supports same-origin concu
 test "short explicit timeout uses fresh admission timestamp instead of stale pre-poll ev.now_ns" {
     const Driver = struct {
         started: bool = false,
+        connecting: bool = false,
         fn start(self: *@This(), _: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
             conn.resetTransfer(index, now);
-            conn.phase = .reading;
+            conn.phase = if (self.connecting) .connecting else .reading;
             self.started = true;
         }
-        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
-            return true;
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
+            return false;
         }
 
         fn send(_: *@This(), _: *Lane, _: *UpstreamConn, data: []const u8) SendOutcome {
@@ -1503,6 +1518,21 @@ test "short explicit timeout uses fresh admission timestamp instead of stale pre
     // At 131ms (11ms after admission), it expires cleanly with 504.
     scheduler.tickWith(131 * std.time.ns_per_ms, gen, &driver, &handoff);
     try std.testing.expectEqual(@as(u16, 504), handoff.failed_status);
+
+    // Route overrides replace both short defaults. Only time spent connecting
+    // counts against the 50ms connect limit, even after 100ms in the queue.
+    const ms = std.time.ns_per_ms;
+    driver.connecting = true;
+    handoff.failed_status = 0;
+    route.connect_timeout_ms = 50;
+    route.idle_timeout_ms = 1_000;
+    try scheduler.submit(&route, gen, .{ .conn_id = 2, .slot_idx = 0, .raw_len = raw.len, .now_ns = 200 * ms }, .GET, raw, null, false, .{ .started = .{ .nanoseconds = 200 * ms }, .epoch_ns = 0 });
+    scheduler.tickWith(300 * ms, gen, &driver, &handoff);
+    scheduler.tickWith(349 * ms, gen, &driver, &handoff);
+    try std.testing.expectEqual(0, handoff.failed_status);
+    scheduler.tickWith(350 * ms, gen, &driver, &handoff);
+    try std.testing.expectEqual(504, handoff.failed_status);
+    try std.testing.expect(!scheduler.busy());
 }
 
 test "Frame.parseHead handles persistent, chunked, bodyless, interim, and large 16 MiB Content-Length responses" {
@@ -1680,7 +1710,7 @@ test "Scheduler isolates hung upstream (504) from fast upstream (200) and reuses
     try fast_route.path_prefix.set("/fast");
 
     const gen: [34]u8 = @splat(0);
-    const start_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+    const start_ns: i64 = 0;
     const adm: Admission = .{ .started = .{ .nanoseconds = start_ns }, .epoch_ns = 0 };
 
     const hung_req = "GET /hung HTTP/1.1\r\nHost: test\r\n\r\n";
@@ -1694,10 +1724,9 @@ test "Scheduler isolates hung upstream (504) from fast upstream (200) and reuses
     var hung_accepted: ?core_io.os_driver.TcpStream = null;
     defer if (hung_accepted) |*s| s.close(io);
 
-    // Tick until fast request #1 finishes (must finish well before the 500ms hung deadline).
-    for (0..120) |_| {
-        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-        sched.tick(now_ns, gen, &handoff);
+    // Drive the scheduler clock explicitly so thread scheduling cannot consume the deadline.
+    for (0..500) |_| {
+        sched.tick(start_ns, gen, &handoff);
         if (hung_accepted == null) {
             if (hung_listener.acceptIfReady() catch null) |s| hung_accepted = s;
         }
@@ -1709,12 +1738,11 @@ test "Scheduler isolates hung upstream (504) from fast upstream (200) and reuses
     try std.testing.expect(!handoff.done[1]);
 
     // Submit a second fast request and verify it reuses the pooled keep-alive socket (accepts == 1).
-    const now2: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+    const now2: i64 = 100 * std.time.ns_per_ms;
     const adm2: Admission = .{ .started = .{ .nanoseconds = now2 }, .epoch_ns = 0 };
     try sched.submit(&fast_route, gen, .{ .conn_id = 3, .slot_idx = 2, .raw_len = fast_req.len, .now_ns = now2 }, .GET, fast_req, null, false, adm2);
-    for (0..120) |_| {
-        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-        sched.tick(now_ns, gen, &handoff);
+    for (0..500) |_| {
+        sched.tick(now2, gen, &handoff);
         if (handoff.done[3]) break;
         io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
     }
@@ -1722,13 +1750,9 @@ test "Scheduler isolates hung upstream (504) from fast upstream (200) and reuses
     try std.testing.expectEqual(@as(u16, 200), handoff.status[3]);
     try std.testing.expectEqual(@as(u32, 1), fast_accepts.load(.acquire));
 
-    // Wait for hung request to expire at its bounded 500ms deadline -> 504 + clean release.
-    for (0..400) |_| {
-        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-        sched.tick(now_ns, gen, &handoff);
-        if (handoff.done[1]) break;
-        io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch {};
-    }
+    sched.tick(sched.timeout_ns - 1, gen, &handoff);
+    try std.testing.expect(!handoff.done[1]);
+    sched.tick(sched.timeout_ns, gen, &handoff);
     try std.testing.expect(handoff.done[1]);
     try std.testing.expectEqual(@as(u16, 504), handoff.status[1]);
     try std.testing.expect(!sched.busy());
@@ -1925,7 +1949,7 @@ test "UpstreamConn compacts consumed 1xx interim heads so combined interim+final
         payload: []const u8,
         off: usize = 0,
 
-        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
             return true;
         }
 
@@ -1979,6 +2003,7 @@ test "UpstreamConn compacts consumed 1xx interim heads so combined interim+final
     conn.resetTransfer(0, 0);
     conn.phase = .reading;
     var job: Job = undefined;
+    job.timeouts = .{ .connect_ns = 1000, .idle_ns = 1000, .explicit_idle = false };
     job.method = .GET;
     job.downstream_http11 = true;
     job.response_status = 0;
@@ -1987,7 +2012,7 @@ test "UpstreamConn compacts consumed 1xx interim heads so combined interim+final
 
     var done = false;
     for (0..10) |_| {
-        done = try conn.advanceStreaming(lane, &job, 0, 1000, 1000, &driver, &handoff);
+        done = try conn.advanceStreaming(lane, &job, 0, &driver, &handoff);
         if (done) break;
     }
     try std.testing.expect(done);
@@ -2005,7 +2030,7 @@ test "Scheduler refreshes inactivity deadline during active streaming and aborts
             conn.resetTransfer(index, now);
             conn.phase = .reading;
         }
-        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
             return true;
         }
 
@@ -2096,6 +2121,44 @@ test "Scheduler refreshes inactivity deadline during active streaming and aborts
     sched.tickWith(450, gen, &driver2, &h2);
     try std.testing.expect(h2.aborted);
     try std.testing.expect(!h2.finished);
+
+    // Progress every 400ms stays within the 500ms idle timer, but the last
+    // chunk at exactly the admission deadline must never reach the client.
+    const ms = std.time.ns_per_ms;
+    sched.timeout_ns = 500 * ms;
+    route.timeout_ms = 1_000;
+    var driver3 = Driver{ .chunks = driver1.chunks };
+    var h3 = Handoff{};
+    try sched.submit(&route, gen, .{ .conn_id = 3, .slot_idx = 0, .raw_len = raw.len, .now_ns = 0 }, .GET, raw, null, false, .{ .started = .{ .nanoseconds = 100 * ms }, .epoch_ns = 0 });
+    for ([_]i64{ 100, 500, 900 }) |t| {
+        driver3.allow_next = true;
+        sched.tickWith(t * ms, gen, &driver3, &h3);
+    }
+    try std.testing.expectEqual(6, h3.bytes);
+    try std.testing.expectEqual(1_100 * ms, sched.latestDeadline(900 * ms));
+    driver3.allow_next = true;
+    sched.tickWith(1_100 * ms, gen, &driver3, &h3);
+    try std.testing.expect(h3.aborted and !h3.finished);
+    try std.testing.expectEqual(6, h3.bytes);
+    try std.testing.expect(!sched.busy());
+
+    // An explicit idle interval replaces the default, refreshes even on a
+    // partial response head, and aborts a stalled body at the exact boundary.
+    route.timeout_ms = null;
+    route.idle_timeout_ms = 1_000;
+    var driver4 = Driver{ .chunks = &.{ "HTTP/1.1 200 ", "OK\r\nContent-Length: 9\r\n\r\naaa", "bbb" } };
+    var h4 = Handoff{};
+    try sched.submit(&route, gen, .{ .conn_id = 4, .slot_idx = 0, .raw_len = raw.len, .now_ns = 2_000 * ms }, .GET, raw, null, false, .{ .started = .{ .nanoseconds = 2_000 * ms }, .epoch_ns = 0 });
+    for ([_]i64{ 2_800, 3_600, 4_400 }) |t| {
+        driver4.allow_next = true;
+        sched.tickWith(t * ms, gen, &driver4, &h4);
+    }
+    try std.testing.expectEqual(6, h4.bytes);
+    sched.tickWith(5_400 * ms - 1, gen, &driver4, &h4);
+    try std.testing.expect(!h4.aborted);
+    sched.tickWith(5_400 * ms, gen, &driver4, &h4);
+    try std.testing.expect(h4.aborted and !h4.finished);
+    try std.testing.expect(!sched.busy());
 }
 
 test "Scheduler streams 16 MiB fixed-length and 16 MiB chunked request uploads over live loopback with backpressure and keep-alive reuse" {
@@ -2391,7 +2454,7 @@ test "origin_queue relays 100 Continue during writing_body and handles early 413
                 conn.resetTransfer(index, now);
                 conn.phase = .writing;
             }
-            fn prepareRead(self: *@This(), _: *Lane, _: *UpstreamConn, job: *const Job, _: i64, _: i64) !bool {
+            fn prepareRead(self: *@This(), _: *Lane, _: *UpstreamConn, job: *const Job) !bool {
                 _ = self.pair.endpoint(.a).write(job.forwarded[0..job.forwarded_len]) catch return false;
                 return true;
             }
@@ -2497,7 +2560,7 @@ test "origin_queue relays 100 Continue during writing_body and handles early 413
                 conn.resetTransfer(index, now);
                 conn.phase = .writing;
             }
-            fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+            fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
                 return true;
             }
             fn send(self: *@This(), _: *Lane, _: *UpstreamConn, data: []const u8) SendOutcome {
@@ -2708,7 +2771,7 @@ test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirect
             conn.phase = .writing;
         }
 
-        fn prepareRead(self: *@This(), _: *Lane, conn: *UpstreamConn, job: *const Job, _: i64, _: i64) !bool {
+        fn prepareRead(self: *@This(), _: *Lane, conn: *UpstreamConn, job: *const Job) !bool {
             const n = @min(job.forwarded_len, self.captured_req.len);
             @memcpy(self.captured_req[0..n], job.forwarded[0..n]);
             self.captured_len = n;
@@ -2918,7 +2981,8 @@ test "Scheduler WebSocket tunnel drains staged bytes on half-close, reserves HTT
     const cfg = try http.proxy.ProxyConfig.parseJson(
         \\{"routes":[{"host":"ws.example.com","path_prefix":"/","upstream_host":"127.0.0.1","upstream_port":9091,"allow_websocket":true}]}
     );
-    const route = cfg.matchRoute("ws.example.com", "/chat").?.*;
+    var route = cfg.matchRoute("ws.example.com", "/chat").?.*;
+    route.timeout_ms = 1_000;
     const ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
     const req =
         "GET /chat HTTP/1.1\r\nHost: ws.example.com\r\nUpgrade: websocket\r\n" ++
@@ -2932,7 +2996,7 @@ test "Scheduler WebSocket tunnel drains staged bytes on half-close, reserves HTT
                 conn.resetTransfer(index, now);
                 conn.phase = .reading;
             }
-            fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+            fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
                 return true;
             }
             fn recv(self: *@This(), _: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
@@ -3009,9 +3073,9 @@ test "Scheduler WebSocket tunnel drains staged bytes on half-close, reserves HTT
         // Shutdown deadline must be capped by timeout_ns (not 60s tunnel idle timeout).
         try std.testing.expect(sched.latestDeadline(2_000) <= 2_000 + sched.timeout_ns);
 
-        // Tick 2: downstream resumes writing -> staged bytes are delivered and tunnel finishes cleanly.
+        // A successful 101 leaves the tunnel alive past the HTTP budget.
         handoff.allow_down_write = true;
-        sched.tickWith(3_000, gen, &driver, &handoff);
+        sched.tickWith(2 * std.time.ns_per_s, gen, &driver, &handoff);
         try std.testing.expect(handoff.finished);
         try std.testing.expectEqualStrings("ORIGIN-STAGED", handoff.down_buf[0..handoff.down_len]);
         try std.testing.expect(!sched.busy());
@@ -3028,7 +3092,7 @@ test "Scheduler WebSocket tunnel drains staged bytes on half-close, reserves HTT
                 conn.resetTransfer(index, now);
                 conn.phase = .reading;
             }
-            fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+            fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
                 return true;
             }
             fn recv(self: *@This(), _: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
@@ -3248,7 +3312,7 @@ test "origin_queue upstream_h2c relays 24 KiB body under backpressure with trail
             conn.phase = .h2c;
             if (!reuse) self.starts += 1;
         }
-        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
             return true;
         }
         fn send(self: *@This(), _: *Lane, _: *UpstreamConn, data: []const u8) SendOutcome {
@@ -3443,7 +3507,7 @@ test "origin_queue upstream_h2c handles early response during streaming body, EO
             conn.phase = .h2c;
             if (!reuse) self.starts += 1;
         }
-        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job, _: i64, _: i64) !bool {
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
             return true;
         }
         fn send(self: *@This(), _: *Lane, _: *UpstreamConn, data: []const u8) SendOutcome {

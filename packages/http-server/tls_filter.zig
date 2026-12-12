@@ -620,6 +620,32 @@ pub const Tls13BioFilter = struct {
             return try self.installDefaultContext(new_ctx);
         }
 
+        /// Default server-only identity. No SNI trust changes are needed, so
+        /// after preparation publication can no longer fail.
+        pub const PreparedServer = struct {
+            ctx: *c.SSL_CTX,
+
+            pub fn discard(self: PreparedServer) void {
+                c.SSL_CTX_free(self.ctx);
+            }
+
+            pub fn install(self: PreparedServer, owner: *Context) u64 {
+                return owner.replaceDefault(self.ctx);
+            }
+        };
+
+        pub fn prepareServerIdentity(self: *Context, source: *const pki.x509.ServerIdentity) !PreparedServer {
+            if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
+            const next = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
+            errdefer c.SSL_CTX_free(next);
+            const mode = c.SSL_CTX_get_verify_mode(next);
+            if (c.SSL_CTX_get_verify_mode(self.ssl_ctx.?) != mode or
+                c.SSL_CTX_get_verify_mode(@ptrCast(@alignCast(source.ctx))) != mode)
+                return error.ClientAuthEnabled;
+            try pki.x509.copyServerCredentials(source.ctx, next);
+            return .{ .ctx = next };
+        }
+
         fn installDefaultContext(self: *Context, new_ctx: *c.SSL_CTX) !u64 {
             // Propagate rotated default client-auth trust and verify mode to all occupied SNI entries
             // before swapping the default context so retired client CAs are never left active.
@@ -630,6 +656,10 @@ pub const Tls13BioFilter = struct {
                     }
                 }
             }
+            return self.replaceDefault(new_ctx);
+        }
+
+        fn replaceDefault(self: *Context, new_ctx: *c.SSL_CTX) u64 {
             if (self.ssl_ctx) |old_ctx| c.SSL_CTX_free(old_ctx);
             if (self.ephemeral_leaf) |*old_leaf| {
                 old_leaf.deinit();

@@ -82,6 +82,9 @@ pub const RouteSpec = struct {
     connect_timeout_ms: u32 = 1_000,
     route_timeout_ms: u32 = 15_000,
     idle_timeout_ms: u32 = 60_000,
+    enforce_route_timeout: bool = false,
+    override_connect_timeout: bool = false,
+    override_idle_timeout: bool = false,
     allow_websocket: bool = false,
     upstream_h2c: bool = false,
     /// L4 SNI passthrough mode (do not terminate TLS; forward ClientHello + raw stream).
@@ -131,6 +134,9 @@ pub const IngressRoute = struct {
     connect_timeout_ms: u32 = 1_000,
     route_timeout_ms: u32 = 15_000,
     idle_timeout_ms: u32 = 60_000,
+    enforce_route_timeout: bool = false,
+    override_connect_timeout: bool = false,
+    override_idle_timeout: bool = false,
     allow_websocket: bool = false,
     upstream_h2c: bool = false,
     l4_passthrough: bool = false,
@@ -332,7 +338,9 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
     const has_upstream = spec.upstream_host.len != 0 or spec.upstream_port != 0;
     if (has_static and has_upstream) return .conflicting_route_target;
     if (has_static) {
-        if (spec.l4_passthrough or spec.allow_websocket or spec.upstream_h2c or spec.proxy_v2_write or spec.strip_prefix) {
+        if (spec.enforce_route_timeout or spec.override_connect_timeout or spec.override_idle_timeout or
+            spec.l4_passthrough or spec.allow_websocket or spec.upstream_h2c or spec.proxy_v2_write or spec.strip_prefix)
+        {
             return .conflicting_route_target;
         }
         if (!isValidRelativeStaticDir(spec.static_dir.?)) return .invalid_static_dir;
@@ -439,6 +447,9 @@ pub const IngressSnapshot = struct {
                 .preserve_host = spec.preserve_host,
                 .connect_timeout_ms = spec.connect_timeout_ms,
                 .route_timeout_ms = spec.route_timeout_ms,
+                .enforce_route_timeout = spec.enforce_route_timeout,
+                .override_connect_timeout = spec.override_connect_timeout,
+                .override_idle_timeout = spec.override_idle_timeout,
                 .idle_timeout_ms = spec.idle_timeout_ms,
                 .allow_websocket = spec.allow_websocket,
                 .upstream_h2c = spec.upstream_h2c,

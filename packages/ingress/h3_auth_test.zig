@@ -69,7 +69,8 @@ pub fn run(comptime init_tls: anytype, dispatch: h3.H3RequestFn, auth: *anyopaqu
             try std.testing.expectError(error.QuicReadFailed, h3.h3GetWithOptions(io, sock.bound_addr.port, case.path, .{ .configure_tls = ClientIdentity.configure, .ctx = &identity }));
             identity.present = true;
         }
-        const reply = try h3.h3GetWithOptions(io, sock.bound_addr.port, case.path, .{ .configure_tls = ClientIdentity.configure, .ctx = &identity, .authorization = case.credential, .origin = case.origin });
+        var body: [64 * 1024]u8 = undefined;
+        const reply = try h3.h3GetInto(io, sock.bound_addr.port, case.path, .{ .configure_tls = ClientIdentity.configure, .ctx = &identity, .authorization = case.credential, .origin = case.origin }, &body);
         try std.testing.expectEqualStrings(case.status, reply.status[0..reply.status_len]);
         try server.await(io);
     }

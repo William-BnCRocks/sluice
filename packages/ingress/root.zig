@@ -22,6 +22,7 @@ pub const admin_policy = @import("admin_policy.zig");
 pub const dispatch = @import("dispatch.zig");
 pub const endpoints = @import("endpoints.zig");
 pub const http_companion = @import("http_companion.zig");
+const issuance = @import("issuance.zig");
 pub const acme_tls = @import("acme_tls.zig");
 pub const proxy_relay = @import("proxy_relay.zig");
 pub const origin_queue = @import("origin_queue.zig");
@@ -45,6 +46,7 @@ pub fn validateAdminTokenConflict(admin_token: ?[]const u8, admin_token_path: ?[
 pub const Config = struct {
     port: u16 = 8443,
     max_requests: u32 = 0,
+    /// Worker count modeled by /admin/io/offload. The TCP listener runs one pump.
     workers: u32 = 1,
     h3_max: u32 = 0,
     stun_max: u32 = 0,
@@ -67,7 +69,9 @@ pub const Config = struct {
     cli_upstream: ?[]const u8 = null,
     acme_server: ?[]const u8 = null,
     acme_domain: []const u8 = "localhost",
-    io_timeout_ms: u32 = 5_000,
+    acme_ca_file: ?[]const u8 = null,
+    /// Zero restores the same default for the TCP pump and both proxy paths.
+    io_timeout_ms: u32 = proxy_relay.default_io_timeout_ms,
     max_body_bytes: u32 = 12_288,
     admin_token: ?[]const u8 = null,
     admin_token_path: ?[]const u8 = null,
@@ -263,7 +267,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     const cli_upstream: ?[]const u8 = config.cli_upstream;
     const acme_server: ?[]const u8 = config.acme_server;
     const acme_domain: []const u8 = config.acme_domain;
-    const io_timeout_ms: u32 = config.io_timeout_ms;
+    const io_timeout_ms = if (config.io_timeout_ms == 0) proxy_relay.default_io_timeout_ms else config.io_timeout_ms;
     const max_body_bytes: u32 = config.max_body_bytes;
     var admin_token: ?[]const u8 = config.admin_token;
     const admin_token_path: ?[]const u8 = config.admin_token_path;
@@ -304,6 +308,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         if (mtls_dir != null) return error.ConflictingMtlsDirectories;
         if (cert_dir != null or acme_server != null) return error.ConflictingCertificateSources;
     }
+    const issuer_endpoint = if (acme_server) |spec| blk: {
+        if (mtls_dir != null) return error.ConflictingCertificateSources;
+        if (cert_dir == null) cert_dir = ".sluice-acme";
+        break :blk try issuance.Endpoint.init(spec, acme_domain);
+    } else null;
     if (cli_upstream) |up_spec| {
         const hp = try http_server.proxy.parseHostPort(up_spec);
         try state.global_proxy_config.addRoute("*", "/", hp.host, hp.port, false);
@@ -359,12 +368,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     }
 
     const handoff = proxy_relay.QueuedProxyHandoff{ .io = io, .pump = &state.global_pump };
-    const effective_io_timeout_ms: u32 = if (io_timeout_ms > 0) io_timeout_ms else proxy_relay.default_io_timeout_ms;
     if (!disable_origin_queue and (origin_queue_prototype or state.managed_routes != null or state.global_proxy_config.route_count > 0)) {
         const scheduler = try allocator.create(state.origin_queue.Scheduler);
         scheduler.* = .{
-            .timeout_ns = @as(i64, effective_io_timeout_ms) * std.time.ns_per_ms,
-            .connect_timeout_ns = @as(i64, @min(effective_io_timeout_ms, proxy_relay.default_connect_timeout_ms)) * std.time.ns_per_ms,
+            .timeout_ns = @as(i64, io_timeout_ms) * std.time.ns_per_ms,
+            .connect_timeout_ns = @as(i64, @min(io_timeout_ms, proxy_relay.default_connect_timeout_ms)) * std.time.ns_per_ms,
         };
         state.queued_origins = scheduler;
     }
@@ -452,7 +460,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         .cacert_pem_path = cacert_pem_path,
         .cert_pem_path = cert_pem_path,
         .key_pem_path = key_pem_path,
-        .idle_timeout_ns = @as(i64, io_timeout_ms) * 1_000_000,
+        .idle_timeout_ns = @as(i64, io_timeout_ms) * std.time.ns_per_ms,
         .max_body_bytes = effective_max_body_bytes,
         .enable_h2 = build_options.enable_h2,
         .unknown_sni = unknown_sni,
@@ -469,8 +477,31 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             .client_ca_sha256 = identity.client_ca_sha256,
         };
     }
+    var issuer: ?*issuance.Issuer = null;
+    defer {
+        if (issuer) |owner| {
+            owner.deinit(io);
+            allocator.destroy(owner);
+        }
+        state.global_issuance = .{};
+    }
+    if (mtls_provisioned_dir == null) try issuance.recordInstalled(pump, pump.filter_ctx.cert_generation);
+    if (issuer_endpoint) |endpoint| {
+        const owner = try allocator.create(issuance.Issuer);
+        errdefer allocator.destroy(owner);
+        owner.* = .{
+            .endpoint = endpoint,
+            .dir = try acme_tls.openSecureKeyDir(io, cert_dir.?),
+            .ca_file = config.acme_ca_file,
+        };
+        issuer = owner;
+        state.global_issuance.domain = endpoint.domain;
+        state.global_issuance.responder = config.http01_responder orelse &owner.responder;
+        owner.restoreSchedule(io);
+    }
     const require_client_cert = cacert_pem_path != null or mtls_provisioned_dir != null;
     pump.setStreamRequestBodies(state.queued_origins != null);
+    if (state.queued_origins != null) pump.stream_h2_at_headers = dispatch.streamH2AtHeaders;
     if (proxy_v2) {
         pump.setProxyV2Mode(.required);
         // Trust loopback proxy peers (127.0.0.0/8) on the local listener by default.
@@ -521,15 +552,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             return err;
         };
         state.global_admin_isolated.store(true, .release);
-        if (config.admin_bound_port) |abp| {
-            abp.store(isolated_admin.?.bound_port, .release);
-        }
     } else if (config.admin_listen) |spec| {
         isolated_admin = try admin_listener.AdminListener.bindLoopback(io, spec);
         state.global_admin_isolated.store(true, .release);
-        if (config.admin_bound_port) |abp| {
-            abp.store(isolated_admin.?.bound_port, .release);
-        }
     } else if (config.admin_unix) |upath| {
         isolated_admin = try admin_listener.AdminListener.bindUnix(io, upath);
         state.global_admin_isolated.store(true, .release);
@@ -553,21 +578,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             core_io.poller.closeSocket(@intCast(fd));
             return err;
         };
-        if (config.http_bound_port) |hbp| {
-            hbp.store(companion_http.?.bound_port, .release);
-        }
     } else if (config.http_listen) |hspec| {
         const redirect_port = config.http_redirect_port orelse listener.bound_addr.port;
         companion_http = try http_companion.HttpCompanionListener.bind(io, hspec, redirect_port);
-        if (config.http_bound_port) |hbp| {
-            hbp.store(companion_http.?.bound_port, .release);
-        }
     }
     defer if (companion_http) |*ch| ch.deinit(io);
 
-    if (config.bound_port) |bp| {
-        bp.store(listener.bound_addr.port, .release);
-    }
+    if (h3_max > 0 and !build_options.enable_quic) return error.CryptoDisabled;
 
     var h3_slot: ?http_wire.quic_h3.H3ContextSlot = null;
     defer if (h3_slot) |slot| http_wire.quic_h3.deinitH3ServerContext(slot.current);
@@ -592,8 +609,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             @intCast(fd),
             .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = quic_port },
         );
-    } else if (h3_max > 0 or inherited_https_fd == null) {
-        h3_udp = core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port }) catch null;
+    } else if (h3_max > 0) {
+        h3_udp = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port });
     }
     defer if (h3_udp) |*u| u.close(io);
 
@@ -601,27 +618,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     // before spawning background tasks or entering the event loop.
     if (activation) |*act| {
         _ = act.closeUnusedPosix();
-    }
-
-    var h3_draining = std.atomic.Value(bool).init(false);
-    var h3_active_peers = std.atomic.Value(u32).init(0);
-    var h3_worker_done = std.atomic.Value(bool).init(false);
-    var h3_task: ?std.Io.Future(void) = null;
-    defer if (h3_task) |*task| task.cancel(io);
-    if (h3_max > 0 and h3_udp != null) {
-        if (comptime !build_options.enable_c_cores) return error.CryptoDisabled;
-        h3_slot = .{ .current = try http_wire.quic_h3.initH3ServerContext() };
-        try pki.x509.copyServerCredentials(pump.filter_ctx.ssl_ctx.?, h3_slot.?.current);
-        h3_task = try io.concurrent(acme_tls.h3WorkerMain, .{acme_tls.H3Job{
-            .io = io,
-            .sock = &h3_udp.?,
-            .tls_slot = &h3_slot.?,
-            .auth = .{ .io = io, .token = admin_token, .require_client_cert = require_client_cert, .cors_origin = cors_origin },
-            .h3_max = h3_max,
-            .draining = &h3_draining,
-            .active_peers = &h3_active_peers,
-            .done = &h3_worker_done,
-        }});
     }
 
     var stun_udp: ?core_io.os_driver.UdpSocket = null;
@@ -638,29 +634,41 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
         }});
     }
 
-    var acme_cert_path_buf: [512]u8 = undefined;
-    var acme_key_path_buf: [512]u8 = undefined;
-    const effective_acme_dir = cert_dir orelse ".sluice-acme";
-
-    var acme_thread: ?std.Thread = null;
-    defer if (acme_thread) |t| t.join();
-    if (acme_server) |aspec| {
-        var check_dir = try acme_tls.openSecureKeyDir(io, effective_acme_dir);
-        check_dir.close(io);
-        const ahp = try http_server.proxy.parseHostPort(aspec);
-        acme_thread = try std.Thread.spawn(.{}, acme_tls.runLiveAcmeIssuance, .{acme_tls.AcmeJob{
+    var h3_draining = std.atomic.Value(bool).init(false);
+    var h3_active_peers = std.atomic.Value(u32).init(0);
+    var h3_worker_done = std.atomic.Value(bool).init(false);
+    var h3_task: ?std.Io.Future(void) = null;
+    defer if (h3_task) |*task| task.cancel(io);
+    if (h3_udp) |*udp| {
+        h3_slot = .{ .current = try http_wire.quic_h3.initH3ServerContext() };
+        try pki.x509.copyServerCredentials(pump.filter_ctx.ssl_ctx.?, h3_slot.?.current);
+        h3_task = try io.concurrent(acme_tls.h3WorkerMain, .{acme_tls.H3Job{
             .io = io,
-            .acme_host = ahp.host,
-            .acme_port = ahp.port,
-            .domain = acme_domain,
-            .cert_dir = effective_acme_dir,
+            .sock = udp,
+            .tls_slot = &h3_slot.?,
+            .auth = .{ .io = io, .token = admin_token, .require_client_cert = require_client_cert, .cors_origin = cors_origin },
+            .h3_max = h3_max,
+            .draining = &h3_draining,
+            .active_peers = &h3_active_peers,
+            .done = &h3_worker_done,
         }});
     }
 
+    // Publish readiness only after every requested listener and worker has started.
+    if (isolated_admin) |*al| {
+        if (al.mode != .unix) {
+            if (config.admin_bound_port) |bp| bp.store(al.bound_port, .release);
+        }
+    }
+    if (companion_http) |*ch| {
+        if (config.http_bound_port) |bp| bp.store(ch.bound_port, .release);
+    }
+    if (config.bound_port) |bp| bp.store(listener.bound_addr.port, .release);
+
     const sock_mode: []const u8 = if (adopted_any_fd) "listen_fds" else "bind";
     std.debug.print(
-        "sluice-server listening on https://127.0.0.1:{d} (pump=TlsPump, socket={s}, proxy_v2={any}, TCP h2+h1+ws+sse+whip+multipart, UDP h3_max={d} stun_max={d}@{d}, cert={s}, rate_limit={d})\n",
-        .{ listener.bound_addr.port, sock_mode, proxy_v2, h3_max, stun_max, state.global_webrtc_session.local_port, cert_status, rate_limit_burst },
+        "sluice-server listening on https://127.0.0.1:{d} (pump=TlsPump, socket={s}, proxy_v2={any}, TCP {s}h1+ws+sse+whip+multipart, UDP h3_port={?d} h3_max={d} stun_max={d}@{d}, cert={s}, rate_limit={d})\n",
+        .{ listener.bound_addr.port, sock_mode, proxy_v2, if (build_options.enable_h2) "h2+" else "", if (h3_udp) |u| u.bound_addr.port else null, h3_max, stun_max, if (stun_udp) |u| u.bound_addr.port else 0, cert_status, rate_limit_burst },
     );
 
     var app = admin_handlers.AppServer{};
@@ -710,22 +718,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
                 }
                 break;
             }
+        } else if (issuer) |owner| {
+            owner.tick(io, pump, h3_reload);
         }
 
-        // Race-free live ACME PEM hot-swap on the pump's own thread.
-        if (state.global_acme_reload_pending.swap(false, .acq_rel)) {
-            if (acme_tls.openSecureKeyDir(io, effective_acme_dir)) |opened| {
-                var adir = opened;
-                defer adir.close(io);
-                if (acme.storage.resolveActiveCertPaths(io, adir, effective_acme_dir, &acme_cert_path_buf, &acme_key_path_buf)) |paths| {
-                    if (acme_tls.reloadListenerTls(io, pump, h3_reload, cacert_pem_path, paths.cert_path, paths.key_path, rotate_serial)) |gen| {
-                        state.lockState();
-                        state.global_acme_generation = @intCast(gen);
-                        state.unlockState();
-                    } else |_| {}
-                } else |_| {}
-            } else |_| {}
-        }
         if (state.takeRequestedRotation()) |requested| {
             if (mtls_provisioned_dir) |pdir| {
                 // Each rotation reads a fresh checked snapshot; a refused one keeps the
@@ -749,23 +745,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
                         cert_pem_path = paths.cert_path;
                         key_pem_path = paths.key_path;
                         if (acme_tls.reloadListenerTls(io, pump, h3_reload, cacert_pem_path, paths.cert_path, paths.key_path, rotate_serial)) |gen| {
-                            state.lockState();
-                            state.global_acme_generation = @intCast(gen);
-                            state.unlockState();
+                            try issuance.recordInstalled(pump, gen);
                         } else |_| {}
                     } else |_| {}
                 } else |_| {}
             } else if (cert_pem_path != null and key_pem_path != null) {
                 if (acme_tls.reloadListenerTls(io, pump, h3_reload, cacert_pem_path, cert_pem_path, key_pem_path, rotate_serial)) |gen| {
-                    state.lockState();
-                    state.global_acme_generation = @intCast(gen);
-                    state.unlockState();
+                    try issuance.recordInstalled(pump, gen);
                 } else |_| {}
             } else if (acme_tls.reloadListenerTls(io, pump, h3_reload, null, null, null, rotate_serial)) |gen| {
                 rotate_serial += 1;
-                state.lockState();
-                state.global_acme_generation = @intCast(gen);
-                state.unlockState();
+                try issuance.recordInstalled(pump, gen);
             } else |_| {}
         }
 
@@ -773,7 +763,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
             al.tick(io, pump, &app, admin_token);
         }
         if (companion_http) |*ch| {
-            ch.tick(io, config.http01_responder);
+            ch.tick(io, config.http01_responder orelse state.global_issuance.responder);
         }
 
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
@@ -831,6 +821,34 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     }
 }
 
+test "required HTTP/3 startup failure leaves all readiness ports unpublished" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    defer state.initGlobalDefaults();
+    var reserved = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer reserved.close(io);
+    var https = std.atomic.Value(u16).init(0);
+    var http = std.atomic.Value(u16).init(0);
+    var admin = std.atomic.Value(u16).init(0);
+    const stop = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(if (build_options.enable_quic) error.AddressInUse else error.CryptoDisabled, run(std.testing.allocator, io, .{
+        .port = reserved.bound_addr.port,
+        .h3_max = 1,
+        .http_listen = "127.0.0.1:0",
+        .admin_listen = "127.0.0.1:0",
+        .admin_token = "fixture-token",
+        .install_signal_handlers = false,
+        .use_inherited_listen_fd = false,
+        .bound_port = &https,
+        .http_bound_port = &http,
+        .admin_bound_port = &admin,
+        .stop_requested = &stop,
+    }));
+    try std.testing.expectEqual(0, https.load(.acquire));
+    try std.testing.expectEqual(0, http.load(.acquire));
+    try std.testing.expectEqual(0, admin.load(.acquire));
+}
+
 test "embeddable ingress.run binds ephemeral port, rejects overlap, and restarts cleanly" {
     if (!build_options.enable_tls or builtin.os.tag == .windows) return;
     const io = std.testing.io;
@@ -847,6 +865,7 @@ test "embeddable ingress.run binds ephemeral port, rejects overlap, and restarts
         fn runThread(ctx: @This()) void {
             run(std.testing.allocator, ctx.io, .{
                 .port = 0,
+                .io_timeout_ms = 0,
                 .install_signal_handlers = false,
                 .use_inherited_listen_fd = false,
                 .bound_port = ctx.bound_port,
@@ -879,6 +898,10 @@ test "embeddable ingress.run binds ephemeral port, rejects overlap, and restarts
         try std.testing.expect(!err_seen.load(.acquire));
         try std.testing.expect(bound_port.load(.acquire) != 0);
 
+        // A TCP-only service leaves the matching UDP port available.
+        var udp = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = bound_port.load(.acquire) });
+        defer udp.close(io);
+
         // Overlapping run must be rejected before resetting shared state.
         try std.testing.expectError(error.AlreadyRunning, run(std.testing.allocator, io, .{
             .port = 0,
@@ -890,7 +913,12 @@ test "embeddable ingress.run binds ephemeral port, rejects overlap, and restarts
         beginDrain();
     }
 
-    // Sequential restart after clean drain succeeds and resets revocation state.
+    state.global_hist.record(42);
+    state.global_meters.finish(.{ .local = .health }, 42, false);
+    state.global_spans.dropped = 3;
+    _ = state.global_spans.push(.{ .trace_id = @splat(1), .span_id = @splat(2), .start_ns = 0, .duration_ns = 42, .status_code = 200 });
+    state.global_proxy_forwarded.store(7, .release);
+    state.global_whip_sessions = 2;
     bound_port.store(0, .release);
     stop.store(false, .release);
     {
@@ -914,6 +942,12 @@ test "embeddable ingress.run binds ephemeral port, rejects overlap, and restarts
         try std.testing.expect(bound_port.load(.acquire) != 0);
         beginDrain();
     }
+    try std.testing.expectEqual(0, state.global_hist.total_count);
+    try std.testing.expectEqual(0, state.global_meters.locals[@backingInt(state.meters.Local.health)].hist.total_count);
+    try std.testing.expectEqual(0, state.global_spans.dropped);
+    try std.testing.expectEqual(0, state.global_spans.len());
+    try std.testing.expectEqual(0, state.global_proxy_forwarded.load(.acquire));
+    try std.testing.expectEqual(0, state.global_whip_sessions);
 }
 
 test "embeddable ingress.run isolates admin listener and drains via POST /admin/drain" {

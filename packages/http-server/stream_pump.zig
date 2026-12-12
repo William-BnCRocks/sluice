@@ -218,7 +218,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (!stream_request_bodies) return 8192;
                 var limit: usize = 8192;
                 for (&self.h2_streams) |*st| {
-                    if (!st.active or st.rst_submitted or st.response_submitted or st.body_aborted) continue;
+                    if (!st.active or !st.acceptsRequestBody()) continue;
                     const needs_body_space = (st.body_streaming and !st.body_eof and !st.body_err) or
                         (!st.body_streaming and !st.request_ready and !st.request_dispatched);
                     if (!needs_body_space) continue;
@@ -267,6 +267,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         accept_enabled: bool = true,
         draining: bool = false,
         stream_request_bodies: bool = false,
+        stream_h2_at_headers: ?*const fn (host: []const u8, path: []const u8) bool = null,
         next_conn_id: ConnId = 1,
         rr_cursor: u32 = 0,
         in_flush: bool = false,
@@ -318,6 +319,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.h2_cbs = h2_cbs;
             self.proxy_v2_mode = .off;
             self.stream_request_bodies = false;
+            self.stream_h2_at_headers = null;
             self.trusted_proxies.clear();
             for (&self.slots) |*slot| {
                 slot.active = false;
@@ -1184,6 +1186,29 @@ pub fn HttpPump(comptime max_conns: u32, comptime max_events: u32) type {
 test {
     _ = wire;
     _ = @import("stream_pump_test.zig");
+}
+
+test "HTTP/2 duplex response keeps upload backpressure until EOF or abort" {
+    if (comptime !build_options.enable_h2) return;
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    var slot: StreamPump(Filter, 1, 4).ConnSlot = .{};
+    const st = slot.getOrAllocH2Stream(1, 0).?;
+    st.body_streaming = true;
+    st.request_dispatched = true;
+    st.response_submitted = true;
+    st.body_len = st.body_buf.len;
+    try std.testing.expectEqual(0, slot.h2MaxReadableBytes(true));
+    st.body_off = 137;
+    try std.testing.expectEqual(137, slot.h2MaxReadableBytes(true));
+    st.body_eof = true;
+    try std.testing.expectEqual(8192, slot.h2MaxReadableBytes(true));
+    st.body_eof = false;
+    st.body_aborted = true;
+    try std.testing.expectEqual(8192, slot.h2MaxReadableBytes(true));
 }
 
 test "StreamPump stepPoll clears listener_invalid when given a valid replacement listener" {

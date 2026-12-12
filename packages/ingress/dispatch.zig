@@ -12,6 +12,22 @@ const admin_handlers = @import("admin_handlers.zig");
 const endpoints = @import("endpoints.zig");
 const proxy_relay = @import("proxy_relay.zig");
 
+fn routing() state.admin_policy.Routing {
+    if (state.managed_routes != null) return .managed_proxy;
+    if (state.global_proxy_config.route_count != 0) return .legacy_proxy;
+    return .application;
+}
+
+pub fn streamH2AtHeaders(host: []const u8, path: []const u8) bool {
+    if (state.admin_policy.resolve(path, routing()) != .upstream) return false;
+    if (state.managed_routes) |*control| {
+        const route = control.match(host, path) orelse return false;
+        return route.upstream_h2c;
+    }
+    const route = state.global_proxy_config.matchRoute(host, path) orelse return false;
+    return route.upstream_h2c;
+}
+
 fn respondWithStaticBufSlot(
     observation: *state.Observation,
     pump: *state.ServerPump,
@@ -22,6 +38,7 @@ fn respondWithStaticBufSlot(
 ) void {
     const inline_limit = endpoints.inlineResponseLimit(ev.stream_id, allow_origin);
     const retained = blk: {
+        if (observation.method == .HEAD) break :blk false;
         if (resp.body == .slice) {
             const sl = resp.body.slice;
             const s_ptr = @intFromPtr(sl.ptr);
@@ -42,8 +59,8 @@ fn respondWithStaticBufSlot(
         break :blk false;
     };
     if (retained) {
-        observation.respond(pump, ev, resp) catch {
-            state.StaticBufSlot.releaseFn(slot);
+        observation.respond(pump, ev, resp) catch |err| {
+            if (err != error.H2SubmitFailed) state.StaticBufSlot.releaseFn(slot);
         };
     } else {
         observation.respond(pump, ev, resp) catch {};
@@ -141,8 +158,7 @@ pub fn dispatchPumpRequestWithOptions(
 
     observation.method = parsed_head.method;
     const request_path = http_server.route_preview.pathWithoutQuery(parsed_head.path);
-    const routing: state.admin_policy.Routing = if (state.managed_routes != null) .managed_proxy else if (state.global_proxy_config.route_count != 0) .legacy_proxy else .application;
-    const operation = state.admin_policy.resolve(parsed_head.path, routing);
+    const operation = state.admin_policy.resolve(parsed_head.path, routing());
     if (state.global_admin_isolated.load(.acquire) and (operation == .admin or operation == .route_control or operation == .sni_control)) {
         if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         observation.respond(pump, ev, &.{ .status = 404, .body = .{ .slice = "not found" } }) catch {};
@@ -442,7 +458,7 @@ pub fn dispatchPumpRequestWithOptions(
                         return;
                     };
                     var up_wire_buf: [32768]u8 = undefined;
-                    const res = proxy_relay.handleReverseProxyWithTimeouts(
+                    const res = proxy_relay.handleReverseProxyAdmitted(
                         io,
                         proxy_route,
                         req_slice,
@@ -451,6 +467,7 @@ pub fn dispatchPumpRequestWithOptions(
                         &up_wire_buf,
                         proxy_relay.default_connect_timeout_ms,
                         io_timeout_ms,
+                        @intCast(observation.admission.started.nanoseconds),
                     );
                     proxy_relay.relayProxyResult(&observation, pump, ev, parsed_head.method, slot, &up_wire_buf, res, allow_origin, vary_proxy_origin);
                     return;
@@ -500,7 +517,7 @@ pub fn dispatchPumpRequestWithOptions(
             };
             var etag_buf: [64]u8 = undefined;
             var range_buf: [64]u8 = undefined;
-            var resp = endpoints.handleStaticFile(io, sdir, req_slice, &slot.data, &etag_buf, &range_buf);
+            var resp = endpoints.handleStaticFile(io, sdir, parsed_head.method, request_path, req_slice, &slot.data, &etag_buf, &range_buf);
             endpoints.addCorsResponseHeaders(&resp, allow_origin, vary_static_origin);
             respondWithStaticBufSlot(&observation, pump, ev, slot, &resp, allow_origin);
         } else {

@@ -30,6 +30,8 @@ pub const ValidateOptions = struct {
     /// presented certificate chain must verify against one of these anchors
     /// at `now_epoch`.
     trust_anchors_pem: ?[]const u8 = null,
+    /// A self-issued bootstrap leaf is never an ACME renewal.
+    reject_self_issued: bool = false,
 };
 
 pub const ValidatedCert = struct {
@@ -217,6 +219,7 @@ pub fn validateCertPair(
         return error.InvalidCertificate;
     }
 
+    if (opts.reject_self_issued and std.mem.eql(u8, leaf.subject(), leaf.issuer())) return error.UntrustedIssuer;
     const leaf_pub = leaf.pubKey();
     if (leaf_pub.len != expected_pub.len or !std.crypto.timing_safe.eql([65]u8, leaf_pub[0..65].*, expected_pub)) {
         return error.KeyMismatch;

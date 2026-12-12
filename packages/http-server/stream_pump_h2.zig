@@ -32,6 +32,17 @@ const releaseResponseBodyIfStream = wire.releaseResponseBodyIfStream;
 const makeNv = wire.makeNv;
 const h2DataReadCb = wire.h2DataReadCb;
 
+fn representationLength(resp: *const http_server.Response, is_head: bool) ?u64 {
+    if ((!is_head and resp.status != 304) or forbidsContentLengthHeader(resp.status) or hasExplicitContentLength(resp)) return null;
+    if (resp.representation_length) |len| return len;
+    if (resp.status == 304) return null;
+    return switch (resp.body) {
+        .slice => |bytes| bytes.len,
+        .file_region => |region| region.len,
+        .stream, .empty => null,
+    };
+}
+
 pub fn Ops(comptime Self: type) type {
     const use_h2 = Self.use_h2;
     const ConnSlot = Self.ConnSlot;
@@ -84,6 +95,13 @@ pub fn Ops(comptime Self: type) type {
                     nvs[nv_count] = makeNv("retry-after", ra_str);
                     nv_count += 1;
                 } else |_| {}
+            }
+
+            var length_buf: [20]u8 = undefined;
+            if (representationLength(resp, is_head_req)) |len| {
+                const value = std.fmt.bufPrint(&length_buf, "{d}", .{len}) catch unreachable;
+                nvs[nv_count] = makeNv("content-length", value);
+                nv_count += 1;
             }
 
             var lower_names: [http_server.response_headers_max][64]u8 = undefined;
@@ -211,6 +229,13 @@ pub fn Ops(comptime Self: type) type {
                     nvs[nv_count] = makeNv("retry-after", ra_str);
                     nv_count += 1;
                 } else |_| {}
+            }
+
+            var length_buf: [20]u8 = undefined;
+            if (representationLength(resp, is_head_req)) |len| {
+                const value = std.fmt.bufPrint(&length_buf, "{d}", .{len}) catch unreachable;
+                nvs[nv_count] = makeNv("content-length", value);
+                nv_count += 1;
             }
 
             var lower_names: [http_server.response_headers_max][64]u8 = undefined;
@@ -608,7 +633,7 @@ pub fn Ops(comptime Self: type) type {
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
             const st = slot.findH2Stream(stream_id) orelse return 0;
-            if (st.body_aborted or st.response_submitted or st.rst_submitted) {
+            if (!st.acceptsRequestBody()) {
                 if (st.body_aborted and st.resp_end_stream_sent and !st.rst_submitted) {
                     if (slot.h2_sess) |hs| {
                         st.rst_submitted = true;
@@ -708,8 +733,15 @@ pub fn Ops(comptime Self: type) type {
                         if (slot.findH2Stream(frame.*.hd.stream_id)) |st_hdr| {
                             st_hdr.headers_done = true;
                             slot.request_started_ns = null;
-                            if (self.stream_request_bodies and st_hdr.expect_continue and (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0) {
-                                st_hdr.body_streaming = true;
+                            if (self.stream_request_bodies and frame.*.headers.cat == c.NGHTTP2_HCAT_REQUEST and
+                                (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0)
+                            {
+                                if (st_hdr.expect_continue) st_hdr.body_streaming = true;
+                                if (self.stream_h2_at_headers) |shouldStream| {
+                                    const host = if (st_hdr.authority_len > 0) st_hdr.authority[0..st_hdr.authority_len] else "localhost";
+                                    const path = if (st_hdr.path_len > 0) st_hdr.path[0..st_hdr.path_len] else "/";
+                                    if (shouldStream(host, path)) st_hdr.body_streaming = true;
+                                }
                             }
                             if (st_hdr.body_streaming and (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0 and !st_hdr.request_ready and !st_hdr.request_dispatched) {
                                 if (st_hdr.target_too_long) {
@@ -764,7 +796,7 @@ pub fn Ops(comptime Self: type) type {
                     return 0;
                 }
                 const st = slot.findH2Stream(frame.*.hd.stream_id) orelse return 0;
-                if (st.body_aborted or st.response_submitted or st.rst_submitted) return 0;
+                if (!st.acceptsRequestBody()) return 0;
                 if (st.body_streaming) {
                     // Note: nghttp2 itself enforces content-length on END_STREAM and may reset
                     // a short stream with PROTOCOL_ERROR before this callback fires, which clears

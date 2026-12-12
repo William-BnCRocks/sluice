@@ -424,26 +424,6 @@ pub const HttpCompanionListener = struct {
                     queueAcmeOk(slot, reply.body, is_head);
                     return;
                 }
-            } else {
-                // Fallback to the ingress process's built-in ACME challenge slot
-                // only when no explicit Http01Responder is wired.
-                const token = clean_path[acme.rfc8555.http01_prefix.len..];
-                if (token.len > 0 and std.mem.indexOfScalar(u8, token, '/') == null) {
-                    var key_auth_len: usize = 0;
-                    var matched = false;
-                    state.lockState();
-                    const expected = state.global_acme_token_buf[0..state.global_acme_token_len];
-                    if (expected.len > 0 and std.mem.eql(u8, token, expected) and state.global_acme_keyauth_len <= key_auth_copy.len) {
-                        key_auth_len = state.global_acme_keyauth_len;
-                        @memcpy(key_auth_copy[0..key_auth_len], state.global_acme_keyauth_buf[0..key_auth_len]);
-                        matched = true;
-                    }
-                    state.unlockState();
-                    if (matched) {
-                        queueAcmeOk(slot, key_auth_copy[0..key_auth_len], is_head);
-                        return;
-                    }
-                }
             }
 
             queueSimpleResponse(slot, 404, "Not Found", "text/plain", "challenge not found", &.{

@@ -2110,13 +2110,20 @@ test "a connected address keeps the rest of the attempt for TLS and HTTP" {
     const exporter = try gpa.create(Exporter);
     defer gpa.destroy(exporter);
     const command = [_][]const u8{ resolver_fixture, "file", path };
-    // Two addresses: the first one's connect share is 350 ms.
+    // The deadline here measures connect and exchange, independent of helper process startup.
+    const prime = struct {
+        fn resolve(e: *Exporter, test_io: std.Io) !void {
+            const addresses = try e.resolver.lookup(test_io, e.endpoint.host(), .fromNow(test_io, .{ .raw = .fromMilliseconds(5_000), .clock = .awake }));
+            try std.testing.expectEqual(2, addresses.slice().len);
+        }
+    }.resolve;
     const options: Options = .{ .flush_interval_ms = 10, .attempt_timeout_ms = 700, .retry_max = 0, .shutdown_timeout_ms = 300, .resolver_command = &command };
     var url_buf: [64]u8 = undefined;
 
     // The reply comes after the first address's share; the attempt still delivers it.
     first.mode.store(.slow_reply, .release);
     try exporter.configure(gpa, try Endpoint.parse(try std.fmt.bufPrint(&url_buf, "http://collector.test:{d}/v1/traces", .{port})), options);
+    try prime(exporter, io);
     {
         var worker = try io.concurrent(Exporter.run, .{ exporter, io });
         defer exporter.shutdown(io, &worker);
@@ -2129,6 +2136,7 @@ test "a connected address keeps the rest of the attempt for TLS and HTTP" {
     // not by the connect share, and never moves on to the second address.
     first.mode.store(.ok, .release);
     try exporter.configure(gpa, try Endpoint.parse(try std.fmt.bufPrint(&url_buf, "https://collector.test:{d}/v1/traces", .{port})), options);
+    try prime(exporter, io);
     exporter.trustOnly(.empty);
     {
         var worker = try io.concurrent(Exporter.run, .{ exporter, io });

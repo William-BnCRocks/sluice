@@ -280,7 +280,9 @@ pub fn statusReason(status: u16) []const u8 {
     return switch (status) {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
+        206 => "Partial Content",
         304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -291,11 +293,13 @@ pub fn statusReason(status: u16) []const u8 {
         412 => "Precondition Failed",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
         425 => "Too Early",
         428 => "Precondition Required",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         else => "OK",
     };
@@ -647,6 +651,12 @@ pub const H2StreamSlot = struct {
         }
         self.body_off = 0;
         self.body_len = rem;
+    }
+
+    pub fn acceptsRequestBody(self: *const H2StreamSlot) bool {
+        // A duplex response can start while the peer is still uploading.
+        return !self.body_aborted and !self.rst_submitted and !self.resp_end_stream_sent and
+            (!self.response_submitted or self.body_streaming);
     }
 
     pub fn buildRawHttp1Head(self: *H2StreamSlot) u16 {

@@ -2,7 +2,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from http.client import HTTPSConnection
+from http.client import HTTPSConnection, IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -23,6 +23,8 @@ class Origin(ThreadingHTTPServer):
         self.first_reuse = True
         self.entered = Event()
         self.release = Event()
+        self.next_entered = Event()
+        self.next_release = Event()
         super().__init__(("127.0.0.1", 0), Handler)
 
     def get_request(self):
@@ -41,10 +43,35 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
-        self.send_header("Content-Length", "25")
+        if self.path == "/full-head":
+            # Server, Date, Vary and 13 custom fields fill all 16 response slots.
+            self.send_header("Vary", "Origin")
+            for i in range(13):
+                self.send_header(f"X-Item-{i}", "ok")
+        if self.path != "/unknown-length":
+            self.send_header("Content-Length", "25")
         self.end_headers()
 
     def do_GET(self):
+        if self.path == "/slow-head":
+            # The complete head takes longer than the server's 1500ms default.
+            # Every fragment arrives well inside the route's 1000ms idle limit.
+            for fragment in (b"HTTP/1.1 ", b"200 OK\r\n", b"Content-Length: ", b"2\r\n"):
+                self.wfile.write(fragment)
+                time.sleep(.45)
+            self.wfile.write(b"\r\nok")
+            return
+        if self.path == "/trickle":
+            self.send_response(200)
+            self.send_header("Content-Length", "40")
+            self.end_headers()
+            try:
+                for _ in range(40):
+                    self.wfile.write(b"x")
+                    time.sleep(.05)
+            except (ConnectionResetError, BrokenPipeError):
+                self.close_connection = True
+            return
         if self.path in ("/unchanged", "/empty"):
             self.send_response(304 if self.path == "/unchanged" else 204)
             if self.path == "/unchanged":
@@ -54,6 +81,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/hold":
             self.server.entered.set()
             self.server.release.wait(4)
+        if self.path == "/hold-next":
+            self.server.next_entered.set()
+            self.server.next_release.wait(4)
         if self.path == "/near-cap":
             body = b"z" * 32720
             self.send_response_only(200)
@@ -95,6 +125,19 @@ def route_meter(request, host, port):
     return (int(samples["sluice_route_request_duration_seconds_count" + labels]),
             float(samples["sluice_route_request_duration_seconds_sum" + labels]),
             int(samples.get("sluice_route_requests_canceled_total" + labels, 0)))
+
+
+def check_head_lengths(port):
+    for path, expected in (("/", ["25"]), ("/unknown-length", []), ("/full-head", ["25"])):
+        lines = subprocess.check_output([
+            "curl", "--http2", "--head", "-ksS", "--max-time", "5",
+            "-H", "Host: fast.test", f"https://127.0.0.1:{port}{path}",
+        ], text=True).splitlines()
+        assert lines[0].startswith("HTTP/2 200"), lines
+        lengths = [line.split(":", 1)[1].strip() for line in lines if line.lower().startswith("content-length:")]
+        assert lengths == expected, lines
+        if path == "/full-head":
+            assert sum(line.lower().startswith("x-item-") for line in lines) == 13, lines
 
 
 def check_stream_cancellation(port, origin, request):
@@ -149,6 +192,106 @@ def check_stream_cancellation(port, origin, request):
     assert (after, cancellations) == (count + 1, canceled + 1)
 
 
+def check_generation_change(origin, routes, request, publish):
+    origin.entered.clear()
+    origin.release.clear()
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        old = workers.submit(request, "slow.test", "/hold")
+        try:
+            assert origin.entered.wait(3)
+            publish([dict(routes[0], preserve_host=False), routes[1]], "change-host")
+            new = workers.submit(request, "slow.test", "/hold-next")
+            assert origin.next_entered.wait(3)
+            origin.release.set()
+            assert old.result()[:2] == (200, b"slow")
+            # The old socket has finished and the only current socket is still busy.
+            accepts = origin.accepts
+            assert request("slow.test")[:2] == (200, b"slow")
+            assert origin.accepts == accepts + 1, "reused the retired route's connection"
+            assert request("slow.test")[:2] == (200, b"slow")
+            assert origin.accepts == accepts + 1, "lost keep-alive within one generation"
+        finally:
+            origin.release.set()
+            origin.next_release.set()
+        assert new.result()[:2] == (200, b"slow")
+
+
+def check_duplex(port, routes, publish):
+    from h2.config import H2Configuration
+    from h2.connection import H2Connection
+    from h2.events import DataReceived, RequestReceived, ResponseReceived, StreamEnded, StreamReset, TrailersReceived
+
+    def events(sock, peer):
+        while True:
+            data = sock.recv(8192)
+            assert data, "peer closed before completing the RPC"
+            batch = peer.receive_data(data)
+            sock.sendall(peer.data_to_send())
+            for event in batch:
+                assert not isinstance(event, StreamReset), event
+                yield event
+
+    def message(stream, expected):
+        body = bytearray()
+        for event in stream:
+            assert not isinstance(event, StreamEnded), "premature END_STREAM"
+            if isinstance(event, DataReceived):
+                body.extend(event.data)
+                if len(body) >= len(expected):
+                    assert body == expected
+                    return
+
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.check_hostname = False
+    tls.verify_mode = ssl.CERT_NONE
+    tls.set_alpn_protocols(["h2"])
+    with ExitStack() as stack:
+        listener = stack.enter_context(socket.socket())
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(4)
+        publish([*routes, dict(host="rpc.test", upstream_host="127.0.0.1",
+                               upstream_port=listener.getsockname()[1], upstream_h2c=True)], "add-rpc")
+        tcp = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=4))
+        downstream = stack.enter_context(tls.wrap_socket(tcp, server_hostname="localhost"))
+        assert downstream.selected_alpn_protocol() == "h2"
+        client = H2Connection(config=H2Configuration(header_encoding="utf-8"))
+        client.initiate_connection()
+        client.send_headers(1, [(":method", "POST"), (":scheme", "https"), (":authority", "rpc.test"),
+                                (":path", "/Chat/Talk"), ("content-type", "application/grpc"), ("te", "trailers")])
+        downstream.sendall(client.data_to_send())
+        upstream = stack.enter_context(listener.accept()[0])
+        upstream.settimeout(4)
+        origin = H2Connection(config=H2Configuration(client_side=False, header_encoding="utf-8"))
+        origin.initiate_connection()
+        upstream.sendall(origin.data_to_send())
+        requests = events(upstream, origin)
+        replies = events(downstream, client)
+        head = next(e for e in requests if isinstance(e, RequestReceived))
+        assert dict(head.headers)[":path"] == "/Chat/Talk" and head.stream_ended is None
+        first, second = b"\0\0\0\0\1a", b"\0\0\0\0\1b"
+        client.send_data(1, first)
+        downstream.sendall(client.data_to_send())
+        message(requests, first)
+        origin.send_headers(head.stream_id, [(":status", "200"), ("content-type", "application/grpc")])
+        origin.send_data(head.stream_id, first)
+        upstream.sendall(origin.data_to_send())
+        assert dict(next(e for e in replies if isinstance(e, ResponseReceived)).headers)[":status"] == "200"
+        message(replies, first)
+        # Only the first reply allows the client to finish uploading.
+        client.send_data(1, second, end_stream=True)
+        downstream.sendall(client.data_to_send())
+        message(requests, second)
+        assert next(e for e in requests if isinstance(e, StreamEnded)).stream_id == head.stream_id
+        origin.send_data(head.stream_id, second)
+        origin.send_headers(head.stream_id, [("grpc-status", "0")], end_stream=True)
+        upstream.sendall(origin.data_to_send())
+        message(replies, second)
+        trailers = next(e for e in replies if isinstance(e, TrailersReceived))
+        assert dict(trailers.headers)["grpc-status"] == "0"
+        assert next(e for e in replies if isinstance(e, StreamEnded)).stream_id == 1
+
+
 def run(binary, baseline, rounds, http2):
     with ExitStack() as stack:
         slow, fast = (stack.enter_context(Origin(label)) for label in ("slow", "fast"))
@@ -162,7 +305,8 @@ def run(binary, baseline, rounds, http2):
         routes = [dict(host=host, upstream_host="127.0.0.1", upstream_port=origin.server_port)
                   for host, origin in (("slow.test", slow), ("fast.test", fast))]
         table = directory / "routes.json"
-        table.write_text(json.dumps({"routes": routes}))
+        timed = dict(routes[0], host="idle.test", idle_timeout_ms=1000, connect_timeout_ms=500)
+        table.write_text(json.dumps({"routes": [*routes, timed]}))
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
@@ -238,6 +382,9 @@ def run(binary, baseline, rounds, http2):
         print(json.dumps(dict(rounds=rounds, hold_ms=450, health_median_ms=round(median(health_ms), 2),
                               fast_median_ms=round(median(fast_ms), 2),
                               fast_requests=2 * rounds, fast_accepts=fast.accepts, slow_accepts=slow.accepts)), flush=True)
+        assert request("idle.test", "/slow-head")[:2] == (200, b"ok")
+        if http2:
+            check_head_lengths(port)
         if not baseline:
             assert fast.accepts == slow.accepts == 1
             completed, elapsed, canceled = route_meter(request, "slow.test", slow.server_port)
@@ -259,17 +406,18 @@ def run(binary, baseline, rounds, http2):
             accepts = fast.accepts
             assert request("fast.test", "/stale-once")[:2] == (200, b"fast")
             assert fast.accepts == accepts + 1
-            slow.release.clear()
-            try:
-                # http.client deliberately hides a HEAD body. Read the TLS stream to EOF instead.
-                with socket.create_connection(("127.0.0.1", port), timeout=4) as tcp:
-                    with tls.wrap_socket(tcp, server_hostname="localhost") as conn:
-                        conn.sendall(b"HEAD /no-response HTTP/1.1\r\nHost: slow.test\r\nConnection: close\r\n\r\n")
-                        with conn.makefile("rb") as reply:
-                            head, body = reply.read().split(b"\r\n\r\n", 1)
-                        assert head.startswith(b"HTTP/1.1 504 ") and body == b""
-            finally:
-                slow.release.set()
+        slow.release.clear()
+        try:
+            # http.client deliberately hides a HEAD body. Read the TLS stream to EOF instead.
+            with socket.create_connection(("127.0.0.1", port), timeout=4) as tcp:
+                with tls.wrap_socket(tcp, server_hostname="localhost") as conn:
+                    conn.sendall(b"HEAD /no-response HTTP/1.1\r\nHost: slow.test\r\nConnection: close\r\n\r\n")
+                    with conn.makefile("rb") as reply:
+                        head, body = reply.read().split(b"\r\n\r\n", 1)
+                    assert head.startswith(b"HTTP/1.1 504 ") and body == b""
+        finally:
+            slow.release.set()
+        if not baseline:
             auth = {"Authorization": "Bearer fixture"}
 
             def publish(next_routes, key):
@@ -340,6 +488,23 @@ def run(binary, baseline, rounds, http2):
             count, _, canceled = route_meter(request, "slow.test", slow.server_port)
             assert (count, canceled) == (reinstated[0] + 1, reinstated[2])
 
+            # Keep making progress well inside the idle timer. The route budget
+            # must truncate the committed response without appending a 504.
+            publish([dict(routes[0], timeout_ms=1000), routes[1]], "limit-stream")
+            before = route_meter(request, "slow.test", slow.server_port)
+            try:
+                request("slow.test", "/trickle")
+            except IncompleteRead as exc:
+                assert 1 < len(exc.partial) < 40 and exc.partial == b"x" * len(exc.partial)
+            else:
+                raise AssertionError("trickle outlived the route deadline")
+            assert route_meter(request, "slow.test", slow.server_port) == (*before[:2], before[2] + 1)
+            assert request("slow.test")[:2] == (200, b"slow")
+
+            check_generation_change(slow, routes, request, publish)
+            if http2:
+                check_duplex(port, routes, publish)
+
             fast.entered.clear()
             fast.release.clear()
             with ThreadPoolExecutor(max_workers=1) as workers:
@@ -359,7 +524,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("binary")
     ap.add_argument("--baseline", action="store_true")
-    ap.add_argument("--http2", action="store_true", help="check stream cancellation with the Python h2 client")
+    ap.add_argument("--http2", action="store_true", help="check cancellation and duplex RPCs with Python h2")
     ap.add_argument("--rounds", type=int, default=5)
     opts = ap.parse_args()
     if opts.rounds < 1:

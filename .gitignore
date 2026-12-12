@@ -6,3 +6,5 @@ zig-pkg/
 *.so
 *.dylib
 .DS_Store
+__pycache__/
+.sluice-acme/

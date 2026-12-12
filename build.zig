@@ -52,7 +52,12 @@ pub fn build(b: *std.Build) void {
     const default_quic = allow_c_deps and ((profile_opt == .full) or enable_c_cores);
     const enable_tls = b.option(bool, "tls", "Compile and link AWS-LC (ztls) for TLS 1.3, TlsPump, and wss://") orelse default_tls;
     const enable_h2 = b.option(bool, "h2", "Compile and link nghttp2 for HTTP/2 ALPN multiplexing") orelse default_h2;
-    const enable_quic = b.option(bool, "quic", "Compile and link ngtcp2 + nghttp3 for QUIC / HTTP/3") orelse default_quic;
+    const enable_quic = b.option(bool, "quic", "Compile and link ngtcp2 + nghttp3 for QUIC / HTTP/3") orelse (default_quic and enable_tls);
+    if (enable_quic and !enable_tls) {
+        std.log.err("-Dquic=true requires TLS, enable it with -Dtls=true", .{});
+        b.invalid_user_input = true;
+        return;
+    }
     const default_aws_lc_no_getenv = (optimize != .debug) and target.result.abi.isMusl();
     const aws_lc_no_getenv = b.option(
         bool,
@@ -61,7 +66,7 @@ pub fn build(b: *std.Build) void {
     ) orelse default_aws_lc_no_getenv;
 
     const build_options = b.addOptions();
-    addProtocolOptions(build_options, enable_c_cores, enable_tls, enable_h2, enable_quic, aws_lc_no_getenv);
+    addProtocolOptions(build_options, enable_tls, enable_h2, enable_quic, aws_lc_no_getenv);
     const build_options_mod = build_options.createModule();
 
     // Opt-in AWS-LC + nghttp2 + ngtcp2 + nghttp3 static libraries (lazy fetched only when enabled).
@@ -676,6 +681,15 @@ pub fn build(b: *std.Build) void {
     const audit_step = b.step("audit", "Check formatting, boundary invariants, package tests, and cross-compile Windows and mobile PIC client targets");
     const fmt_check = b.addFmt(.{
         .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("packages"), b.path("cmd"), b.path("examples"), b.path("tools") },
+        // Standalone consumers fetch their own dependencies alongside their source.
+        .exclude_paths = &.{
+            b.path("examples/hello-server/.zig-cache"),
+            b.path("examples/hello-server/zig-out"),
+            b.path("examples/hello-server/zig-pkg"),
+            b.path("examples/core-https/.zig-cache"),
+            b.path("examples/core-https/zig-out"),
+            b.path("examples/core-https/zig-pkg"),
+        },
         .check = true,
     });
     audit_step.dependOn(&fmt_check.step);
@@ -709,7 +723,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(test_step);
     const windows = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows });
     const core_cross_options = b.addOptions();
-    addProtocolOptions(core_cross_options, false, false, false, false, false);
+    addProtocolOptions(core_cross_options, false, false, false, false);
     const core_cross_options_mod = core_cross_options.createModule();
     const win = client_modules.forCoreTarget(b, windows, optimize, core_cross_options_mod, null);
     for ([_]*std.Build.Module{ win.core_io, win.client }) |mod| {
@@ -798,7 +812,7 @@ fn makeSinebarAuditImports(
     optimize: std.builtin.OptimizeMode,
 ) []const std.Build.Module.Import {
     const core_opts = b.addOptions();
-    addProtocolOptions(core_opts, false, false, false, false, false);
+    addProtocolOptions(core_opts, false, false, false, false);
     const core_opts_mod = core_opts.createModule();
 
     const core_io = b.createModule(.{
@@ -870,8 +884,8 @@ fn configureSinebarAuditModule(
     mod.addAnonymousImport("std_tls_client", .{ .root_source_file = std_tls_client });
 }
 
-fn addProtocolOptions(options: *std.Build.Step.Options, c_cores: bool, tls: bool, h2: bool, quic: bool, aws_lc_no_getenv: bool) void {
-    options.addOption(bool, "enable_c_cores", c_cores and tls and h2 and quic);
+fn addProtocolOptions(options: *std.Build.Step.Options, tls: bool, h2: bool, quic: bool, aws_lc_no_getenv: bool) void {
+    options.addOption(bool, "enable_c_cores", tls and h2 and quic);
     options.addOption(bool, "enable_tls", tls);
     options.addOption(bool, "enable_h2", h2);
     options.addOption(bool, "enable_quic", quic);

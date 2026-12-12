@@ -19,6 +19,7 @@ const quicAckedStreamDataOffset = wire.quicAckedStreamDataOffset;
 const bindH3ControlStreams = wire.bindH3ControlStreams;
 const flushPeerToUdp = wire.flushPeerToUdp;
 
+/// The one-shot client returns error.H3ResponseTooLarge for bodies over 256 bytes.
 pub const H3Response = struct {
     status_len: usize,
     status: [16]u8,
@@ -48,7 +49,7 @@ pub const H3ClientContext = struct {
 /// Creates a validated HTTP/3 client TLS context with pinned hybrid PQ groups and
 /// `ngtcp2` QUIC callbacks configured.
 pub fn initH3ClientContext(cfg: tls.ctx.ClientCtxConfig) !H3ClientContext {
-    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    if (!build_options.enable_quic) return error.CryptoDisabled;
     const raw = try tls.ctx.createClientCtx(cfg);
     errdefer tls.ctx.freeCtx(raw);
     const created: *c.SSL_CTX = @ptrCast(@alignCast(raw));
@@ -72,18 +73,48 @@ pub const H3ClientOptions = struct {
     insecure_skip_verify: bool = false,
     use_default_verify_paths: ?bool = null,
     client_ctx: ?H3ClientContext = null,
+    /// Total exchange budget, including the handshake and response body.
     timeout_ms: u32 = 5_000,
     configure_tls: ?*const fn (ctx: ?*anyopaque, ssl_ctx: *anyopaque) anyerror!void = null,
     ctx: ?*anyopaque = null,
 };
 
 pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOptions) !H3Response {
+    var body: [256]u8 = @splat(0);
+    const response = try h3GetInto(io, server_port, path, options, &body);
+    return .{
+        .status_len = response.status_len,
+        .status = response.status,
+        .body_len = response.body.len,
+        .body = body,
+    };
+}
+
+pub const H3ResponseView = struct {
+    status_len: usize,
+    status: [16]u8,
+    body: []const u8,
+};
+
+/// The returned body borrows storage. On error, discard any bytes written to storage.
+pub fn h3GetInto(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOptions, storage: []u8) !H3ResponseView {
+    return exchange(io, server_port, path, options, storage);
+}
+
+/// Consume the complete response through FIN without retaining the body.
+pub fn h3GetStatus(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOptions) !u16 {
+    const response = try exchange(io, server_port, path, options, null);
+    return std.fmt.parseInt(u16, response.status[0..response.status_len], 10);
+}
+
+fn exchange(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOptions, storage: ?[]u8) !H3ResponseView {
     const core_io = @import("core_io");
     if (!options.verify_peer and !options.insecure_skip_verify) return error.InsecureOptInRequired;
     if (options.verify_peer and options.insecure_skip_verify) return error.InvalidVerifyConfig;
-    if (!build_options.enable_c_cores) return error.CryptoDisabled;
+    if (!build_options.enable_quic) return error.CryptoDisabled;
     if (options.authorization != null and !options.verify_peer) return error.ServerVerificationRequired;
 
+    const deadline = quicTimestamp(io) +| @as(u64, options.timeout_ms) * std.time.ns_per_ms;
     const bind_ip: [4]u8 = if (options.server_ip[0] == 127) .{ 127, 0, 0, 1 } else .{ 0, 0, 0, 0 };
     var cli_sock = try core_io.os_driver.UdpSocket.bind(io, .{ .ip_v4 = bind_ip, .port = 0 });
     defer cli_sock.close(io);
@@ -116,7 +147,7 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
     if (options.verify_peer and !verify_active) return error.ServerVerificationRequired;
     if (options.authorization != null and !verify_active)
         return error.ServerVerificationRequired;
-    var cli_peer = PeerCtx{ .is_server = false };
+    var cli_peer = PeerCtx{ .is_server = false, .resp_body = storage orelse &.{}, .discard_body = storage == null };
     cli_peer.ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
     defer c.SSL_free(cli_peer.ssl);
     // Re-pin hybrid PQ groups on the per-connection SSL handle so shared contexts
@@ -170,7 +201,7 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
 
     var settings = std.mem.zeroes(c.ngtcp2_settings);
     c.ngtcp2_settings_default(&settings);
-    settings.initial_ts = 1_000_000;
+    settings.initial_ts = quicTimestamp(io);
 
     var tparams = std.mem.zeroes(c.ngtcp2_transport_params);
     c.ngtcp2_transport_params_default(&tparams);
@@ -203,6 +234,7 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
     var h3_cbs = std.mem.zeroes(c.nghttp3_callbacks);
     h3_cbs.recv_header = h3CliRecvHeader;
     h3_cbs.recv_data = h3CliRecvData;
+    h3_cbs.deferred_consume = wire.h3CliConsumed;
     h3_cbs.end_stream = h3CliEndStream;
     if (c.nghttp3_conn_client_new(&cli_peer.h3, &h3_cbs, &h3_settings, null, &cli_peer) != 0) {
         return error.H3InitFailed;
@@ -211,17 +243,33 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
 
     var rx_buf: [2048]u8 = undefined;
     var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
-    var ts: u64 = 2_000_000;
     var req_sent = false;
 
-    try flushPeerToUdp(io, &cli_peer, &cli_sock, srv_addr, ts);
+    try flushPeerToUdp(io, &cli_peer, &cli_sock, srv_addr, quicTimestamp(io));
 
-    for (0..32) |_| {
-        const pkt = try cli_sock.socket.receiveTimeout(io, &rx_buf, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@max(@as(u32, 1), options.timeout_ms)) } });
-        ts += 1_000_000;
-        if (c.ngtcp2_conn_read_pkt(cli_peer.conn, &cli_path, &pi, &rx_buf, pkt.data.len, ts) != 0) {
-            return error.QuicReadFailed;
+    while (!cli_peer.resp_done) {
+        const now = quicTimestamp(io);
+        if (now >= deadline) break;
+        const expiry = c.ngtcp2_conn_get_expiry2(cli_peer.conn);
+        if (now >= expiry) {
+            const rc = c.ngtcp2_conn_handle_expiry(cli_peer.conn, now);
+            if (rc == c.NGTCP2_ERR_IDLE_CLOSE or rc == c.NGTCP2_ERR_HANDSHAKE_TIMEOUT) return error.Timeout;
+            if (rc != 0) return error.QuicReadFailed;
+            try flushPeerToUdp(io, &cli_peer, &cli_sock, srv_addr, now);
+            continue;
         }
+        const pkt = cli_sock.socket.receiveTimeout(io, &rx_buf, .{ .deadline = .{
+            .clock = .awake,
+            .raw = .{ .nanoseconds = @min(deadline, expiry) },
+        } }) catch |err| switch (err) {
+            error.Timeout => continue,
+            else => return err,
+        };
+        const ts = quicTimestamp(io);
+        if (ts >= deadline) break;
+        const rc = c.ngtcp2_conn_read_pkt(cli_peer.conn, &cli_path, &pi, &rx_buf, pkt.data.len, ts);
+        if (cli_peer.resp_body_overflow) break;
+        if (rc != 0) return error.QuicReadFailed;
         if (!req_sent and c.ngtcp2_conn_get_handshake_completed(cli_peer.conn) != 0) {
             try bindH3ControlStreams(&cli_peer);
             var req_stream_id: i64 = 0;
@@ -251,20 +299,19 @@ pub fn h3GetWithOptions(io: std.Io, server_port: u16, path: []const u8, options:
             req_sent = true;
         }
         try flushPeerToUdp(io, &cli_peer, &cli_sock, srv_addr, ts);
-        if (cli_peer.resp_done) break;
     }
 
-    if (!cli_peer.resp_done) return error.H3NoResponse;
-    // This one-shot client has consumed FIN and will close its UDP socket.
+    // Release the peer promptly even when the body exceeded our receive buffer.
     var reason: c.ngtcp2_ccerr = undefined;
     c.ngtcp2_ccerr_default(&reason);
     var close_packet: [1452]u8 = undefined;
     const len = c.ngtcp2_conn_write_connection_close(cli_peer.conn, null, null, &close_packet, close_packet.len, &reason, quicTimestamp(io));
     if (len > 0) _ = cli_sock.sendBatch(io, &.{.{ .peer = srv_addr, .data = close_packet[0..@intCast(len)] }}) catch {};
+    if (cli_peer.resp_body_overflow) return error.H3ResponseTooLarge;
+    if (!cli_peer.resp_done) return error.Timeout;
     return .{
         .status_len = cli_peer.resp_status_len,
         .status = cli_peer.resp_status,
-        .body_len = cli_peer.resp_body_len,
-        .body = cli_peer.resp_body,
+        .body = cli_peer.resp_body[0..cli_peer.resp_body_len],
     };
 }
