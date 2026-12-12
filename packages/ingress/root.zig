@@ -1267,6 +1267,7 @@ test "ingress.run serves ACME HTTP-01 and HTTPS redirects on companion http_list
 
 test {
     _ = @import("ownership_test.zig");
+    _ = @import("instance_test.zig");
     _ = @import("admin_listener.zig");
     _ = @import("http_companion.zig");
     _ = @import("server_test.zig");
