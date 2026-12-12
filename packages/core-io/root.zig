@@ -330,17 +330,23 @@ fn siftDownMaxTimer(heap: []TimerEntry, start: usize) void {
 ///      partitioned, increments `packets_sent` and `packets_dropped` immediately with **0 PRNG draws**.
 ///   3. Queue capacity check (`queued_count >= queue_max` -> increments `packets_rejected` and
 ///      returns `error.QueueFull` with **0 PRNG draws**; `packets_sent` is not incremented).
-///   4. **Draw 1 (Drop Roll):** Always draws `prng.random().uintLessThan(u8, 100)`. If the roll is
+///   4. Consume a pending directional burst drop if present. Otherwise drop payloads over the effective MTU.
+///      Either loss counts as a sent and dropped packet with **0 PRNG draws**.
+///   5. **Draw 1 (Drop Roll):** Always draws `prng.random().uintLessThan(u8, 100)`. If the roll is
 ///      strictly less than `effectiveFaults(from, to).drop_pct`, increments `packets_sent` and
 ///      `packets_dropped` and returns without performing a jitter draw.
-///   5. **Draw 2 (Jitter Roll):** If `effectiveFaults(from, to).max_jitter_ns > 0`, draws
+///   6. **Draw 2 (Jitter Roll):** If `effectiveFaults(from, to).max_jitter_ns > 0`, draws
 ///      `prng.random().uintLessThan(u64, @intCast(max_jitter_ns))`; when `max_jitter_ns == 0`,
 ///      performs **0 draws** (`jitter = 0`).
-/// - **Delivery Order:** `recvFor(target, out_buf)` delivers due packets (`deliver_at_ns <= now_ns`)
+///   7. If `dup_pct > 0`, a final `uintLessThan(u8, 100)` roll below `dup_pct` requests one copy
+///      with the same deadline and next sequence number. If only the original fits, increment
+///      `duplicates_suppressed` and keep the original.
+/// - **Delivery Order:** Deadlines saturate at `maxInt(i64)` on the global clock.
+///   `recvFor(target, out_buf)` delivers due packets (`deliver_at_ns <= now_ns`)
 ///   ordered by smallest `(deliver_at_ns, seq)`, breaking ties by monotonic send sequence `seq`.
 ///   If a link or endpoint node becomes partitioned while a packet is in flight, `recvFor` drops
 ///   that due packet on sight (incrementing `packets_dropped`) rather than delivering across an active partition.
-/// - **Packet Accounting Invariant:** `packets_sent == packets_dropped + packets_delivered + queued_count`
+/// - **Packet Accounting Invariant:** `packets_sent + packets_duplicated == packets_dropped + packets_delivered + queued_count`
 ///   holds across all sends, drops, full-queue rejections, deliveries, and node crash purges.
 pub fn SimNet(comptime queue_max: u32) type {
     comptime {
@@ -376,9 +382,13 @@ pub fn SimNet(comptime queue_max: u32) type {
             drop_pct: u8 = 0,
             min_delay_ns: i64 = 1_000_000,
             max_jitter_ns: i64 = 5_000_000,
+            dup_pct: u8 = 0,
+            /// Inclusive payload limit. The absolute datagram size check always applies first.
+            mtu_bytes: u16 = datagram_bytes_max,
 
             pub fn validate(self: FaultConfig) void {
                 assert(self.drop_pct <= 100);
+                assert(self.dup_pct <= 100);
                 assert(self.min_delay_ns >= 0);
                 assert(self.max_jitter_ns >= 0);
             }
@@ -390,14 +400,24 @@ pub fn SimNet(comptime queue_max: u32) type {
             faults: FaultConfig = .{},
             has_custom_faults: bool = false,
             partitioned: bool = false,
+            drops_remaining: u32 = 0,
             active: bool = false,
+
+            fn inUse(self: *const LinkFaultEntry) bool {
+                return self.has_custom_faults or self.partitioned or self.drops_remaining != 0;
+            }
         };
 
         pub const NodeFaultEntry = struct {
             addr: Address = .{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = 0 },
             faults: ?FaultConfig = null,
             partitioned: bool = false,
+            clock_offset_ns: i64 = 0,
             active: bool = false,
+
+            fn inUse(self: *const NodeFaultEntry) bool {
+                return self.faults != null or self.partitioned or self.clock_offset_ns != 0;
+            }
         };
 
         now_ns: i64 = 0,
@@ -409,6 +429,8 @@ pub fn SimNet(comptime queue_max: u32) type {
         queued_count: u32 = 0,
         next_seq: u64 = 0,
         packets_sent: u64 = 0,
+        packets_duplicated: u64 = 0,
+        duplicates_suppressed: u64 = 0,
         packets_dropped: u64 = 0,
         packets_delivered: u64 = 0,
         packets_rejected: u64 = 0,
@@ -434,9 +456,35 @@ pub fn SimNet(comptime queue_max: u32) type {
             self.now_ns +|= delta_ns;
         }
 
-        /// Verifies the conservation invariant `packets_sent == packets_dropped + packets_delivered + queued_count`.
         pub fn checkAccountingInvariant(self: *const Self) bool {
-            return self.packets_sent == self.packets_dropped + self.packets_delivered + self.queued_count;
+            return self.packets_sent + self.packets_duplicated ==
+                self.packets_dropped + self.packets_delivered + self.queued_count;
+        }
+
+        /// Linear scan for simulation tests. The send and receive paths only check accounting.
+        pub fn assertInvariants(self: *const Self) void {
+            assert(self.checkAccountingInvariant());
+            assert(self.packets_duplicated + self.duplicates_suppressed <= self.packets_sent);
+            assert(self.queued_count <= queue_max);
+            assert(self.next_seq >= self.packets_delivered + self.queued_count);
+            assert(self.next_seq <= self.packets_sent + self.packets_duplicated);
+            var occupied: u32 = 0;
+            for (&self.queue) |*slot| {
+                if (!slot.occupied) continue;
+                assert(slot.len <= datagram_bytes_max);
+                assert(slot.seq < self.next_seq);
+                occupied += 1;
+            }
+            assert(occupied == self.queued_count);
+            self.faults.validate();
+            for (&self.link_faults) |*entry| {
+                assert(entry.active == entry.inUse());
+                if (entry.has_custom_faults) entry.faults.validate();
+            }
+            for (&self.node_faults) |*entry| {
+                assert(entry.active == entry.inUse());
+                if (entry.faults) |faults| faults.validate();
+            }
         }
 
         fn findLinkEntryMut(self: *Self, from: Address, to: Address) ?*LinkFaultEntry {
@@ -499,27 +547,40 @@ pub fn SimNet(comptime queue_max: u32) type {
             return error.FaultTableFull;
         }
 
-        /// Clears directional custom fault overrides for `(from, to)`, reclaiming the slot if not partitioned.
+        /// Clears only the directional fault override, preserving any partition or burst.
         pub fn clearLinkFaults(self: *Self, from: Address, to: Address) bool {
             if (self.findLinkEntryMut(from, to)) |entry| {
                 const had = entry.has_custom_faults;
                 entry.has_custom_faults = false;
                 entry.faults = .{};
-                if (!entry.partitioned) {
-                    entry.active = false;
-                }
+                entry.active = entry.inUse();
                 return had;
             }
             return false;
+        }
+
+        /// Replaces the number of admitted, nonpartitioned sends to lose on this link. Zero cancels.
+        pub fn dropNext(self: *Self, from: Address, to: Address, count: u32) error{FaultTableFull}!void {
+            if (self.findLinkEntryMut(from, to)) |entry| {
+                entry.drops_remaining = count;
+                entry.active = entry.inUse();
+                return;
+            }
+            if (count == 0) return;
+            for (&self.link_faults) |*entry| {
+                if (!entry.active) {
+                    entry.* = .{ .from = from, .to = to, .drops_remaining = count, .active = true };
+                    return;
+                }
+            }
+            return error.FaultTableFull;
         }
 
         /// Sets or clears a directional partition on `from -> to`.
         pub fn setLinkPartition(self: *Self, from: Address, to: Address, on: bool) error{FaultTableFull}!void {
             if (self.findLinkEntryMut(from, to)) |entry| {
                 entry.partitioned = on;
-                if (!on and !entry.has_custom_faults) {
-                    entry.active = false;
-                }
+                entry.active = entry.inUse();
                 return;
             }
             if (!on) return;
@@ -566,9 +627,7 @@ pub fn SimNet(comptime queue_max: u32) type {
         pub fn partitionNode(self: *Self, addr: Address, on: bool) error{FaultTableFull}!void {
             if (self.findNodeEntryMut(addr)) |entry| {
                 entry.partitioned = on;
-                if (!on and entry.faults == null) {
-                    entry.active = false;
-                }
+                entry.active = entry.inUse();
                 return;
             }
             if (!on) return;
@@ -591,9 +650,7 @@ pub fn SimNet(comptime queue_max: u32) type {
             if (faults) |f| f.validate();
             if (self.findNodeEntryMut(addr)) |entry| {
                 entry.faults = faults;
-                if (faults == null and !entry.partitioned) {
-                    entry.active = false;
-                }
+                entry.active = entry.inUse();
                 return;
             }
             if (faults == null) return;
@@ -611,6 +668,29 @@ pub fn SimNet(comptime queue_max: u32) type {
             return error.FaultTableFull;
         }
 
+        /// Replaces the node's clock offset. Zero clears the offset without changing other faults.
+        pub fn setNodeClockOffset(self: *Self, addr: Address, offset_ns: i64) error{FaultTableFull}!void {
+            if (self.findNodeEntryMut(addr)) |entry| {
+                entry.clock_offset_ns = offset_ns;
+                entry.active = entry.inUse();
+                return;
+            }
+            if (offset_ns == 0) return;
+            for (&self.node_faults) |*entry| {
+                if (!entry.active) {
+                    entry.* = .{ .addr = addr, .clock_offset_ns = offset_ns, .active = true };
+                    return;
+                }
+            }
+            return error.FaultTableFull;
+        }
+
+        /// A local view that may move backward. Delivery always uses the global clock.
+        pub fn nodeNowNs(self: *const Self, addr: Address) i64 {
+            const entry = self.findNodeEntry(addr) orelse return self.now_ns;
+            return self.now_ns +| entry.clock_offset_ns;
+        }
+
         pub fn isPartitioned(self: *const Self, from: Address, to: Address) bool {
             if (self.findNodeEntry(from)) |nf| {
                 if (nf.partitioned) return true;
@@ -624,8 +704,13 @@ pub fn SimNet(comptime queue_max: u32) type {
             return false;
         }
 
+        /// Selects one complete configuration in link, sender, receiver, then default order.
         pub fn effectiveFaults(self: *const Self, from: Address, to: Address) FaultConfig {
-            if (self.findLinkEntry(from, to)) |le| {
+            return self.resolveFaults(from, to, self.findLinkEntry(from, to));
+        }
+
+        fn resolveFaults(self: *const Self, from: Address, to: Address, link: ?*const LinkFaultEntry) FaultConfig {
+            if (link) |le| {
                 if (le.has_custom_faults) return le.faults;
             }
             if (self.findNodeEntry(from)) |nf| {
@@ -637,15 +722,15 @@ pub fn SimNet(comptime queue_max: u32) type {
             return self.faults;
         }
 
+        fn dropSend(self: *Self) void {
+            self.packets_sent += 1;
+            self.packets_dropped += 1;
+            assert(self.checkAccountingInvariant());
+        }
+
         pub fn send(self: *Self, from: Address, to: Address, data: []const u8) error{ PayloadTooLarge, QueueFull }!void {
             if (data.len > datagram_bytes_max) return error.PayloadTooLarge;
-
-            if (self.isPartitioned(from, to)) {
-                self.packets_sent += 1;
-                self.packets_dropped += 1;
-                assert(self.checkAccountingInvariant());
-                return;
-            }
+            if (self.isPartitioned(from, to)) return self.dropSend();
 
             if (self.queued_count >= queue_max) {
                 self.packets_rejected += 1;
@@ -653,26 +738,34 @@ pub fn SimNet(comptime queue_max: u32) type {
                 return error.QueueFull;
             }
 
-            const eff = self.effectiveFaults(from, to);
-
-            // Draw 1: Drop roll in [0, 100).
-            const roll = self.prng.random().uintLessThan(u8, 100);
-            if (roll < eff.drop_pct) {
-                self.packets_sent += 1;
-                self.packets_dropped += 1;
-                assert(self.checkAccountingInvariant());
-                return;
+            const link = self.findLinkEntryMut(from, to);
+            if (link) |entry| {
+                if (entry.drops_remaining > 0) {
+                    entry.drops_remaining -= 1;
+                    entry.active = entry.inUse();
+                    return self.dropSend();
+                }
             }
+            const eff = self.resolveFaults(from, to, link);
+            if (data.len > eff.mtu_bytes) return self.dropSend();
+            if (self.prng.random().uintLessThan(u8, 100) < eff.drop_pct) return self.dropSend();
 
-            // Draw 2: Jitter roll in [0, max_jitter_ns) when max_jitter_ns > 0.
             const jitter: i64 = if (eff.max_jitter_ns > 0)
                 @intCast(self.prng.random().uintLessThan(u64, @intCast(eff.max_jitter_ns)))
             else
                 0;
+            const deliver_at = self.now_ns +| eff.min_delay_ns +| jitter;
 
-            const deliver_sum: i128 = @as(i128, self.now_ns) + @as(i128, eff.min_delay_ns) + @as(i128, jitter);
-            assert(deliver_sum <= std.math.maxInt(i64));
-            const deliver_at: i64 = @intCast(deliver_sum);
+            self.packets_sent += 1;
+            var remaining: u32 = 1;
+            if (eff.dup_pct > 0 and self.prng.random().uintLessThan(u8, 100) < eff.dup_pct) {
+                if (self.queued_count + 1 == queue_max) {
+                    self.duplicates_suppressed += 1;
+                } else {
+                    self.packets_duplicated += 1;
+                    remaining += 1;
+                }
+            }
 
             for (&self.queue) |*slot| {
                 if (!slot.occupied) {
@@ -685,7 +778,8 @@ pub fn SimNet(comptime queue_max: u32) type {
                     slot.len = @intCast(data.len);
                     @memcpy(slot.payload[0..data.len], data);
                     self.queued_count += 1;
-                    self.packets_sent += 1;
+                    remaining -= 1;
+                    if (remaining != 0) continue;
                     assert(self.checkAccountingInvariant());
                     return;
                 }
@@ -722,7 +816,7 @@ pub fn SimNet(comptime queue_max: u32) type {
         }
 
         /// Purges all queued in-flight packets sent from or addressed to `addr` (e.g. on simulated node crash/restart),
-        /// counting each purged packet in `packets_dropped` so `packets_sent == packets_dropped + packets_delivered + queued_count`.
+        /// counting each purged packet, including copies, in `packets_dropped`.
         pub fn purge(self: *Self, addr: Address) u32 {
             var purged: u32 = 0;
             for (&self.queue) |*slot| {
@@ -972,6 +1066,7 @@ test "SimNet enforces Xoshiro256++ draw order, (deliver_at_ns, seq) ordering, Qu
 }
 
 test {
+    _ = @import("sim_faults_test.zig");
     _ = proxy_v2;
     _ = listen_fds;
     _ = udp_offload;

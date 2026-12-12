@@ -468,6 +468,38 @@ test "serveHttp1Listener and serveTlsListener stream 160 KiB slice responses lar
     }
 }
 
+// A connected client only proves that the OS queued it. This pump accepts one
+// connection per turn. A reply on a later connection gives it a turn to read
+// the already queued partial request, even if the server thread started late.
+fn waitForPumpTurn(io: std.Io, addr: core_io.Address, tls_ctx: anytype) !void {
+    var probe = try core_io.os_driver.TcpStream.connect(io, addr);
+    defer probe.close(io);
+    probe.setTimeouts(2_000, 2_000);
+    const request = "GET /ping HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n";
+    const status = "HTTP/1.1 200";
+    var reply: [status.len]u8 = undefined;
+    var received: usize = 0;
+    if (comptime @TypeOf(tls_ctx) == @TypeOf(null)) {
+        try probe.writeAll(io, request);
+        while (received < reply.len) {
+            const n = try probe.read(io, reply[received..]);
+            if (n == 0) return error.UnexpectedEof;
+            received += n;
+        }
+    } else {
+        var client = try TestBioClient.init(io, &probe, tls_ctx);
+        defer client.deinit();
+        try std.testing.expect(client.connect());
+        try std.testing.expect(client.write(request));
+        while (received < reply.len) {
+            const n = client.read(reply[received..]);
+            if (n <= 0) return error.UnexpectedEof;
+            received += @intCast(n);
+        }
+    }
+    try std.testing.expectEqualStrings(status, &reply);
+}
+
 test "serveHttpPumpListener and serveTlsPumpListener bound drain past drain_grace_ms and return AcceptFailed when listener becomes invalid" {
     const io = std.testing.io;
     const App = http_server.Server(.{
@@ -531,7 +563,7 @@ test "serveHttpPumpListener and serveTlsPumpListener bound drain past drain_grac
         defer cli.close(io);
         cli.setTimeouts(2_000, 2_000);
         try cli.writeAll(io, "GET /ping HTTP/1.1\r\nHost: local");
-        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+        try waitForPumpTurn(io, listener.bound_addr, null);
 
         const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
         core_io.poller.closeSocket(listen_fd);
@@ -584,7 +616,7 @@ test "serveHttpPumpListener and serveTlsPumpListener bound drain past drain_grac
         try std.testing.expect(bio_cli.connect());
         const partial = "GET /ping HTTP/1.1\r\nHost: local";
         try std.testing.expect(bio_cli.write(partial));
-        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+        try waitForPumpTurn(io, listener.bound_addr, ctx);
 
         const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
         core_io.poller.closeSocket(listen_fd);
