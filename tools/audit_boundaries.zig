@@ -224,6 +224,7 @@ fn testTargetFor(rel_path: []const u8) []const u8 {
     if (std.mem.startsWith(u8, rel_path, "packages/realtime/")) return "zig build test-realtime";
     if (std.mem.startsWith(u8, rel_path, "packages/webrtc/")) return "zig build test-webrtc";
     if (std.mem.startsWith(u8, rel_path, "packages/cluster/")) return "zig build test-cluster";
+    if (std.mem.eql(u8, rel_path, "packages/sluice/native_pump_test.zig")) return "zig build test-native-pumps -Dprofile=core";
     if (std.mem.startsWith(u8, rel_path, "packages/sluice/")) return "zig build test-sluice";
     return "zig build test";
 }
@@ -636,6 +637,7 @@ test "countCodeAndTestLines unions same-line test blocks and testTargetFor route
     try std.testing.expectEqualStrings("zig build test-http-server -Dprofile=tls", testTargetFor("packages/http-server/serve_tls_test.zig"));
     try std.testing.expectEqualStrings("zig build test-http-server -Dprofile=tls", testTargetFor("packages/http-server/serve_test.zig"));
     try std.testing.expectEqualStrings("zig build test-origin-queue", testTargetFor("packages/ingress/origin_queue.zig"));
+    try std.testing.expectEqualStrings("zig build test-native-pumps -Dprofile=core", testTargetFor("packages/sluice/native_pump_test.zig"));
     try std.testing.expectEqualStrings("zig build test-ingress -Dprofile=full", testTargetFor("packages/ingress/root.zig"));
     try std.testing.expectEqualStrings("zig build test-server -Dprofile=full", testTargetFor("cmd/sluice-server/main.zig"));
 }

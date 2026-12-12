@@ -120,6 +120,8 @@ std.debug.assert(replied == 3);
 
 A write may accept only a prefix. When a direction fills, the next nonempty write returns `error.WouldBlock` until its peer reads. A nonempty read from an empty, open direction also returns `error.WouldBlock`. After `shutdownWrite()`, previously accepted bytes drain before EOF. Keep the pair at a stable address while endpoint handles exist.
 
+Run `zig build test-native-pumps -Dprofile=core` to exercise the public `HttpPump` over loopback TCP. The client upgrades to WebSocket, waits for a pong between two fragments, checks the reassembled echo, and verifies that the close frame arrives before EOF. The regular test suite includes this check on Windows and Linux.
+
 For packet-level tests, use `SimStream` over `SimNet`. Run the same half-close scenario against both simulators and loopback TCP, or replay a range of deterministic schedules with no sockets.
 
 ```sh
