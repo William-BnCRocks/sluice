@@ -93,7 +93,7 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
     const path = ctx.parsed.path;
     const clean_path = http_server.route_preview.pathWithoutQuery(path);
     if (ctx.parsed.method == .GET and std.mem.eql(u8, clean_path, "/admin/health")) {
-        const draining = control.draining.load(.acquire);
+        const draining = control.isDraining();
         const body = if (draining) "{\"status\":\"draining\"}" else "{\"status\":\"ok\"}";
         return .{ .status = if (draining) 503 else 200, .content_type = "application/json", .body = .{ .slice = body } };
     }
@@ -277,7 +277,7 @@ pub fn h3AppDispatch(
     var observation = state.Observation.start(policy.io, policy.traffic, policy.control);
     if (request.traceparent) |tp| observation.admission.parent = telemetry.TraceContext.parseTraceparent(tp);
     var app = AppServer{};
-    if (policy.control.draining.load(.acquire)) app.beginDrain();
+    if (policy.control.isDraining()) app.beginDrain();
     var synth_req: [512]u8 = undefined;
     var cors: http_middleware.CorsDecision = .{ .allowed = true };
     var cn: [state.peer_cn_bytes_max]u8 = undefined;

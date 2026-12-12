@@ -434,7 +434,7 @@ pub fn dispatchPumpRequestWithOptions(
                 },
                 .proxy => |*proxy_route| {
                     if (table.queued_origins) |scheduler| {
-                        if (opts.control.draining.load(.acquire)) {
+                        if (opts.control.isDraining()) {
                             if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
                             proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
                             return;

@@ -87,3 +87,40 @@ test "HTTP/2 body admission borrows the pump's own live route table" {
     try testing.expect(right.select(right.ctx, "site.test", "/upload"));
     try testing.expect(!right.select(right.ctx, "site.test", "/admin/health"));
 }
+
+test "a cross-thread drain reaches the next HTTP/3 dispatch without a TCP poll" {
+    const handlers = @import("admin_handlers.zig");
+    const owner = try Owner.create();
+    defer testing.allocator.destroy(owner);
+    var guard: state.Lifecycle = .{};
+    try guard.enter();
+    defer guard.leave();
+    owner.control.reset(&guard);
+    var auth: handlers.H3Auth = .{
+        .io = testing.io,
+        .token = null,
+        .require_client_cert = false,
+        .cors_origin = null,
+        .control = &owner.control,
+        .traffic = &owner.traffic,
+    };
+    var placeholder: u8 = 0;
+    var status: [8]u8 = undefined;
+    var body: [128]u8 = undefined;
+    for ([_][]const u8{ "200", "503" }) |expected| {
+        const response = handlers.h3AppDispatch(&auth, .{
+            .method = "GET",
+            .path = "/readyz",
+            .authorization = null,
+            .ssl = &placeholder,
+            .fetch_site = null,
+            .early_data = false,
+            .preflight = false,
+            .origin = null,
+            .traceparent = null,
+        }, &status, &body);
+        response.on_handoff.?(&auth, true);
+        try testing.expectEqualStrings(expected, status[0..response.status_len]);
+        guard.requestDrain();
+    }
+}

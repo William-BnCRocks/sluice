@@ -309,7 +309,8 @@ Run each server on its own thread. Give each one a separate
 `std.atomic.Value(u16)` initialized to zero for `bound_port` and a
 `std.atomic.Value(bool)` initialized to false for `stop`. The port is
 published after startup. From another thread, call `server.beginDrain()`
-or store true in `stop` to request shutdown even before startup. Reuse the
+while the server is running. Set `stop` to true if shutdown can be requested
+before the server enters `run`. Reuse the
 server after `run` returns, with fresh readiness and stop flags. Calling
 `run` twice concurrently on the same server returns `error.AlreadyRunning`.
 

@@ -40,7 +40,7 @@ pub var default_responses: Responses = .{};
 
 /// Standalone helpers and tests use the same initialization as the default run.
 pub fn initGlobalDefaults() void {
-    default_control.reset();
+    default_control.reset(null);
     default_routing = .{};
     default_traffic.reset();
 }
@@ -80,9 +80,31 @@ pub const Routing = struct {
     }
 };
 
+pub const Lifecycle = struct {
+    const Phase = enum(u8) { idle, running, draining };
+    phase: std.atomic.Value(Phase) = .init(.idle),
+
+    pub fn enter(self: *Lifecycle) error{AlreadyRunning}!void {
+        if (self.phase.cmpxchgStrong(.idle, .running, .acq_rel, .acquire) != null) return error.AlreadyRunning;
+    }
+
+    pub fn requestDrain(self: *Lifecycle) void {
+        _ = self.phase.cmpxchgStrong(.running, .draining, .acq_rel, .acquire);
+    }
+
+    pub fn leave(self: *Lifecycle) void {
+        self.phase.store(.idle, .release);
+    }
+
+    pub fn isDraining(self: *const Lifecycle) bool {
+        return self.phase.load(.acquire) == .draining;
+    }
+};
+
 /// Shared between the event loop and the server's companion workers.
 /// Shutdown joins the workers before this storage can be initialized again.
 pub const Control = struct {
+    lifecycle: ?*const Lifecycle = null,
     ephemeral_rotate_pending: std.atomic.Value(bool) = .init(false),
     rate_limiter: ?http_middleware.TokenBucketTable(64) = null,
     state_lock: std.atomic.Value(u32) = .init(0),
@@ -99,10 +121,17 @@ pub const Control = struct {
     issuance: Issuance = .{},
     provisioned: ?ProvisionedIdentity = null,
 
-    pub fn reset(self: *Control) void {
-        self.* = .{};
+    pub fn reset(self: *Control, lifecycle: ?*const Lifecycle) void {
+        self.* = .{ .lifecycle = lifecycle };
         self.stek_ring.rotate(1, @splat(0xA1));
         _ = self.cluster_leases.tryAcquire(0x51C3_AC4E, 1, 1_700_000_000, 3600) catch false;
+    }
+
+    /// Admin requests set the local flag. A cross-thread drain can arrive
+    /// during startup or mid-poll, so every admission also checks the guard.
+    pub fn isDraining(self: *const Control) bool {
+        if (self.draining.load(.acquire)) return true;
+        return if (self.lifecycle) |guard| guard.isDraining() else false;
     }
 
     pub fn lockState(self: *Control) void {

@@ -672,8 +672,7 @@ fn queueSimpleResponse(
 
 test "admin metrics retain the snapshot across short writes and release on completion, disconnect and timeout" {
     const Scrape = state.meters.Scrape;
-    var live = std.atomic.Value(u32).init(0);
-    const reserve = try Scrape.create(&live);
+    const reserve = try Scrape.create();
     defer Scrape.release(reserve);
 
     var storage: Storage = .{};
@@ -681,13 +680,13 @@ test "admin metrics retain the snapshot across short writes and release on compl
     var listener = AdminListener{ .mode = .loopback_tcp, .storage = &storage };
     const slot = &storage.slots[0];
     slot.active = true;
-    const scrape = try Scrape.create(&live);
+    const scrape = try Scrape.create();
     scrape.bytes.writer.writeAll("first\nsecond\n") catch |err| {
         Scrape.release(scrape);
         return err;
     };
     slot.queueMetrics(scrape);
-    try std.testing.expectError(error.ScrapesBusy, Scrape.create(&live));
+    try std.testing.expectError(error.ScrapesBusy, Scrape.create());
     slot.tx_off = slot.tx_len - 2;
     try std.testing.expectEqualStrings("\r\n", slot.pendingWrite());
     slot.tx_off += 2;
@@ -699,18 +698,18 @@ test "admin metrics retain the snapshot across short writes and release on compl
     try std.testing.expect(!slot.active and slot.scrape == null);
 
     slot.active = true;
-    slot.queueMetrics(try Scrape.create(&live));
+    slot.queueMetrics(try Scrape.create());
     advanceWrite(slot); // Invalid socket exercises the send error.
     try std.testing.expect(!slot.active and slot.scrape == null);
 
     slot.active = true;
-    slot.queueMetrics(try Scrape.create(&live));
+    slot.queueMetrics(try Scrape.create());
     slot.deadline_ns = std.math.minInt(i96);
     var app = admin_handlers.AppServer{};
     var pump: state.ServerPump = undefined;
     listener.tick(std.testing.io, &pump, &app, null);
     try std.testing.expect(!slot.active and slot.scrape == null);
-    Scrape.release(try Scrape.create(&live));
+    Scrape.release(try Scrape.create());
 }
 
 test "parseLoopbackListen enforces loopback-only addresses and preserves IPv6 family" {
@@ -1008,7 +1007,7 @@ test "AdminListener handles Expect: 100-continue, health query strings, metrics 
     var dummy_pump: state.ServerPump = undefined;
     const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = listener.bound_port } };
 
-    // 1. GET /admin/health?probe=1 succeeds with 200 OK and increments global_requests_total.
+    // 1. GET /admin/health?probe=1 succeeds and increments the request count.
     {
         var conn = try core_io.os_driver.TcpStream.connectIp(io, addr);
         defer conn.close(io);

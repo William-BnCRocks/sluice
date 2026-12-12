@@ -52,7 +52,7 @@ pub const Traffic = struct {
     }
 
     pub fn buildMetricsScrape(self: *Traffic) !*meters.Scrape {
-        const result = try meters.Scrape.create(&self.live_scrapes);
+        const result = try meters.Scrape.createFor(&self.live_scrapes);
         errdefer meters.Scrape.release(result);
         const snapshot = try std.heap.page_allocator.create(meters.Registry);
         defer std.heap.page_allocator.destroy(snapshot);

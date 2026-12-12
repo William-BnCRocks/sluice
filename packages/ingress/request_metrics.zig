@@ -84,7 +84,14 @@ pub const Scrape = struct {
     live: *std.atomic.Value(u32),
     const allocator = std.heap.page_allocator;
 
-    pub fn create(live: *std.atomic.Value(u32)) !*Scrape {
+    var standalone_live: std.atomic.Value(u32) = .init(0);
+
+    pub fn create() !*Scrape {
+        return createFor(&standalone_live);
+    }
+
+    /// The reservation counter must outlive the transport's release callback.
+    pub fn createFor(live: *std.atomic.Value(u32)) !*Scrape {
         if (live.fetchAdd(1, .acq_rel) >= 2) {
             _ = live.fetchSub(1, .acq_rel);
             return error.ScrapesBusy;

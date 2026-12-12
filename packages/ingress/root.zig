@@ -126,23 +126,7 @@ pub const Config = struct {
     stop_requested: ?*const std.atomic.Value(bool) = null,
 };
 
-const Lifecycle = struct {
-    const Phase = enum(u8) { idle, running, draining };
-    phase: std.atomic.Value(Phase) = .init(.idle),
-
-    fn enter(self: *Lifecycle) error{AlreadyRunning}!void {
-        if (self.phase.cmpxchgStrong(.idle, .running, .acq_rel, .acquire) != null) return error.AlreadyRunning;
-    }
-
-    fn requestDrain(self: *Lifecycle) void {
-        _ = self.phase.cmpxchgStrong(.running, .draining, .acq_rel, .acquire);
-    }
-
-    fn leave(self: *Lifecycle) void {
-        self.phase.store(.idle, .release);
-    }
-};
-
+const Lifecycle = state.Lifecycle;
 var default_lifecycle: Lifecycle = .{};
 var default_pump: state.ServerPump = undefined;
 
@@ -321,14 +305,17 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     const traffic = storage.traffic;
     const routing = storage.routing;
     const responses = storage.responses;
-    std.debug.assert(responses.inUse() == 0);
-    defer std.debug.assert(responses.inUse() == 0);
-    defer std.debug.assert(traffic.live_scrapes.load(.acquire) == 0);
+    // Standalone handlers can retain a default response across run calls.
+    // Explicit server storage is exclusive through the last release callback.
+    defer if (storage.lifecycle != &default_lifecycle) {
+        std.debug.assert(responses.inUse() == 0);
+        std.debug.assert(traffic.live_scrapes.load(.acquire) == 0);
+    };
 
     // Restore the calling thread's mask after both UDP workers have stopped.
     const cancelation_mask = CancelationSignalMask.unblock();
     defer cancelation_mask.restore();
-    control.reset();
+    control.reset(storage.lifecycle);
     routing.* = .{};
     traffic.reset();
 
@@ -795,11 +782,10 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     var drain_deadline_ns: ?i96 = null;
     var listener_invalid_draining = false;
     while (true) {
-        if (storage.lifecycle.phase.load(.acquire) == .draining) control.draining.store(true, .release);
         if (config.stop_requested) |stop| {
             if (stop.load(.acquire)) control.draining.store(true, .release);
         }
-        const is_draining = control.draining.load(.acquire);
+        const is_draining = control.isDraining();
         const hit_max = (max_requests > 0 and traffic.requests_total.load(.acquire) >= max_requests);
         if (is_draining) app.beginDrain();
 
@@ -892,7 +878,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         while (pump.pollEvent()) |ev| {
             switch (ev) {
                 .http_request => |req_ev| {
-                    const draining_now = control.draining.load(.acquire) or listener_invalid_draining;
+                    const draining_now = control.isDraining() or listener_invalid_draining;
                     if (!draining_now and (max_requests == 0 or traffic.requests_total.load(.acquire) < max_requests)) {
                         dispatch.dispatchPumpRequestWithOptions(io, pump, &app, req_ev, .{
                             .control = control,
@@ -929,7 +915,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
             scheduler.tick(@intCast(std.Io.Clock.awake.now(io).nanoseconds), gen_tag, handoff);
         }
         _ = pump.tick(now_ns);
-        const now_draining = control.draining.load(.acquire);
+        const now_draining = control.isDraining();
         const now_hit_max = (max_requests > 0 and traffic.requests_total.load(.acquire) >= max_requests);
         if (!now_draining and !now_hit_max and !listener_invalid_draining and pump.isListenerInvalid()) {
             listener_invalid_draining = true;
@@ -949,11 +935,30 @@ test "drain during startup survives reset and expires on shutdown" {
     try lifetime.enter();
     lifetime.requestDrain();
     try std.testing.expectError(error.AlreadyRunning, lifetime.enter());
-    try std.testing.expectEqual(.draining, lifetime.phase.load(.acquire));
+    var control: state.Control = undefined;
+    control.reset(&lifetime);
+    try std.testing.expect(control.isDraining());
     lifetime.leave();
     try lifetime.enter();
     defer lifetime.leave();
-    try std.testing.expectEqual(.running, lifetime.phase.load(.acquire));
+    control.reset(&lifetime);
+    try std.testing.expect(!control.isDraining());
+}
+
+test "default startup failure preserves standalone responses and their release callbacks" {
+    defer state.initGlobalDefaults();
+    const slot = state.default_responses.acquire().?;
+    defer state.StaticBufSlot.releaseFn(slot);
+    var app = admin_handlers.AppServer{};
+    var buf: [512]u8 = undefined;
+    const response = app.dispatchRawWithContext("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n", null, 0, null, &buf);
+    try std.testing.expectEqual(200, response.status);
+    const stream = response.body.stream;
+    defer stream.releaseFn.?(stream.ctx);
+    try std.testing.expectError(error.EmptyCorsOrigin, run(std.testing.allocator, std.testing.io, .{ .cors_origin = "" }));
+    try std.testing.expect(slot.in_use);
+    try std.testing.expectEqual(1, state.default_traffic.live_scrapes.load(.acquire));
+    try std.testing.expect((try stream.nextFn(stream.ctx, &buf)).? > 0);
 }
 
 test "required HTTP/3 startup failure leaves all readiness ports unpublished" {
