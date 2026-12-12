@@ -157,6 +157,8 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
     }
 
     if (ctx.parsed.method == .POST and std.mem.eql(u8, path, "/admin/acme/renew")) {
+        if (control.isDraining() or control.renewals_stopped.load(.acquire))
+            return .{ .status = 503, .body = .{ .slice = "draining" } };
         if (control.provisioned) |*prov| {
             // The server loop rereads the directory; status reports the outcome.
             prov.rotations_requested += 1;
@@ -330,7 +332,8 @@ pub fn h3AppDispatch(
         if (request.early_data and !method.isIdempotent()) break :dispatch .{ .status = 425 };
         if (!http_middleware.checkCsrf(method, request.fetch_site)) break :dispatch .{ .status = 403 };
         observation.enterApplication(method, http_server.route_preview.pathWithoutQuery(request.path));
-        break :dispatch app.dispatchRawWithContext(req_line, if (peer) |*verified| verified.forApplication() else null, 0, &observation, &reply_scratch);
+        const now_ns: i64 = @intCast(@max(0, observation.admission.started.nanoseconds));
+        break :dispatch app.dispatchRawWithContext(req_line, if (peer) |*verified| verified.forApplication() else null, now_ns, &observation, &reply_scratch);
     };
     observation.status = res.status;
     policy.pending = observation;

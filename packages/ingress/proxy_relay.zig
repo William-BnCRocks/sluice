@@ -10,6 +10,25 @@ const endpoints = @import("endpoints.zig");
 pub const default_connect_timeout_ms: u32 = 1_000;
 pub const default_io_timeout_ms: u32 = 5_000;
 
+fn bufferedDeadlineNs(route: *const http_server.proxy.ProxyRoute, admitted_ns: i64) i64 {
+    const deadline = route.deadlineNs(admitted_ns);
+    // Only an explicit idle timeout refreshes on progress. The inline pump must
+    // still get control back even if the upstream trickles bytes indefinitely.
+    if (route.idle_timeout_ms == null) return deadline;
+    return @min(deadline, admitted_ns +| 5 * std.time.ns_per_s);
+}
+
+test "buffered idle refresh cannot extend the admission cap or a shorter route deadline" {
+    const admitted = 3 * std.time.ns_per_s;
+    var route = http_server.proxy.ProxyRoute{ .idle_timeout_ms = 60_000 };
+    try std.testing.expectEqual(admitted + 5 * std.time.ns_per_s, bufferedDeadlineNs(&route, admitted));
+    route.timeout_ms = 1_000;
+    try std.testing.expectEqual(admitted + std.time.ns_per_s, bufferedDeadlineNs(&route, admitted));
+    route.idle_timeout_ms = null;
+    route.timeout_ms = 10_000;
+    try std.testing.expectEqual(admitted + 10 * std.time.ns_per_s, bufferedDeadlineNs(&route, admitted));
+}
+
 pub const ProxyResult = struct { wire: []const u8, status: u16, valid_upstream: bool };
 
 fn badGateway(message: []const u8) ProxyResult {
@@ -47,6 +66,8 @@ fn h2ResponseHead(up_head: []const u8, status: u16, method: http_wire.Method, al
             continue;
         }
         if (state.isHopByHopHeader(name)) continue;
+        // Upstream fields cannot consume the two slots reserved for CORS below.
+        if (resp.header_count >= http_server.response_headers_max - 2) return error.InvalidResponse;
         if (!resp.addHeader(name, value)) return error.InvalidResponse;
         if (std.ascii.eqlIgnoreCase(name, "Access-Control-Allow-Origin")) has_acao = true;
         if (std.ascii.eqlIgnoreCase(name, "Vary") and state.origin_queue.varyIncludesOriginOrStar(value)) has_vary_origin = true;
@@ -231,7 +252,7 @@ pub fn handleReverseProxyAdmitted(
     const up_ip = http_server.proxy.parseIpv4OrLocalhost(route.upstream_host.slice()) orelse {
         return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway");
     };
-    const route_deadline = route.deadlineNs(admitted_ns);
+    const route_deadline = bufferedDeadlineNs(route, admitted_ns);
     const now = std.Io.Clock.awake.now(io).nanoseconds;
     if (now >= route_deadline) return gatewayTimeout();
     const effective_io_ms = if (io_timeout_ms == 0) default_io_timeout_ms else io_timeout_ms;
@@ -308,6 +329,8 @@ pub fn handleReverseProxyAdmitted(
         if (done) break;
     }
 
+    // A final read can finish after the pre-read deadline check.
+    if (std.Io.Clock.awake.now(io).nanoseconds >= io_deadline) return gatewayTimeout();
     _ = traffic.proxy_forwarded.fetchAdd(1, .monotonic);
     return .{ .wire = raw_out[frame.start..total], .status = frame.status, .valid_upstream = true };
 }

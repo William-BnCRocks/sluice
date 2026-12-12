@@ -636,10 +636,11 @@ pub const Tls13BioFilter = struct {
 
         pub fn prepareServerIdentity(self: *Context, source: *const pki.x509.ServerIdentity) !PreparedServer {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
+            const active = self.ssl_ctx orelse return error.SslCtxNotInitialized;
             const next = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
             errdefer c.SSL_CTX_free(next);
             const mode = c.SSL_CTX_get_verify_mode(next);
-            if (c.SSL_CTX_get_verify_mode(self.ssl_ctx.?) != mode or
+            if (c.SSL_CTX_get_verify_mode(active) != mode or
                 c.SSL_CTX_get_verify_mode(@ptrCast(@alignCast(source.ctx))) != mode)
                 return error.ClientAuthEnabled;
             try pki.x509.copyServerCredentials(source.ctx, next);
@@ -858,6 +859,13 @@ fn runMemoryBioHandshake(
         if (srv_done and cli_done) return true;
     }
     return false;
+}
+
+test "preparing a server identity requires an initialized default context" {
+    if (!build_options.enable_tls) return error.SkipZigTest;
+    var owner = Tls13BioFilter.Context{};
+    const unused: pki.x509.ServerIdentity = undefined;
+    try std.testing.expectError(error.SslCtxNotInitialized, owner.prepareServerIdentity(&unused));
 }
 
 test "Tls13BioFilter selects per-name SNI cert, propagates per-SNI mTLS verify mode, rejects unknown SNI, and supports configurable TLS 1.2" {

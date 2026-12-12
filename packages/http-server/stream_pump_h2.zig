@@ -384,6 +384,11 @@ pub fn Ops(comptime Self: type) type {
             const avail: usize = st.body_len - st.body_off;
             if (avail > 0) {
                 const n = @min(avail, dst.len);
+                // Return stream credit only as the application frees storage.
+                if (slot.h2_cb_ctx.manual_credit and !st.body_eof) {
+                    const hs = slot.h2_sess orelse return .err;
+                    if (c.nghttp2_session_consume_stream(hs, stream_id, n) != 0) return .err;
+                }
                 @memcpy(dst[0..n], st.body_buf[st.body_off .. st.body_off + n]);
                 st.body_off += @intCast(n);
                 if (st.body_off == st.body_len) {
@@ -452,6 +457,12 @@ pub fn Ops(comptime Self: type) type {
             }
             if (st.body_len > limit) return error.PayloadTooLarge;
 
+            // A local handler buffers up to its limit and discards excess
+            // through FIN, without subsequent readRequestBodyH2 calls.
+            if (slot.h2_cb_ctx.manual_credit and st.body_len > 0 and !st.body_eof) {
+                const hs = slot.h2_sess orelse return error.InvalidConnMode;
+                if (c.nghttp2_session_consume_stream(hs, stream_id, st.body_len) != 0) return error.InvalidStreamState;
+            }
             sendH2Continue(self, conn_id, stream_id);
             st.body_streaming = false;
             st.expect_continue = false;
@@ -622,7 +633,7 @@ pub fn Ops(comptime Self: type) type {
         }
 
         pub fn h2OnDataChunk(
-            _: ?*c.nghttp2_session,
+            session: ?*c.nghttp2_session,
             _: u8,
             stream_id: i32,
             data: [*c]const u8,
@@ -632,7 +643,12 @@ pub fn Ops(comptime Self: type) type {
             const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
+            // A stalled upload must never spend another stream's connection credit.
+            if (cb_ctx.manual_credit and c.nghttp2_session_consume_connection(session, len) != 0)
+                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
             const st = slot.findH2Stream(stream_id) orelse return 0;
+            if (cb_ctx.manual_credit and st.local_buffered_only and c.nghttp2_session_consume_stream(session, stream_id, len) != 0)
+                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
             if (!st.acceptsRequestBody()) {
                 if (st.body_aborted and st.resp_end_stream_sent and !st.rst_submitted) {
                     if (slot.h2_sess) |hs| {
@@ -729,6 +745,8 @@ pub fn Ops(comptime Self: type) type {
                 const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(ud));
                 if (cb_ctx.pump) |self| {
                     const slot = &self.slots[cb_ctx.slot_idx];
+                    if (ftype == c.NGHTTP2_SETTINGS and (frame.*.hd.flags & c.NGHTTP2_FLAG_ACK) != 0)
+                        cb_ctx.window_acknowledged = cb_ctx.manual_credit;
                     if (ftype == c.NGHTTP2_HEADERS) {
                         if (slot.findH2Stream(frame.*.hd.stream_id)) |st_hdr| {
                             st_hdr.headers_done = true;
@@ -933,6 +951,8 @@ pub fn Ops(comptime Self: type) type {
             const cbs = self.h2_cbs orelse return false;
             const opts = self.h2_opts orelse return false;
             slot.h2_cb_ctx = .{ .pump = self, .slot_idx = @intCast(idx), .now_ns = now_ns };
+            slot.h2_cb_ctx.manual_credit = self.stream_request_bodies;
+            c.nghttp2_option_set_no_auto_window_update(opts, @intFromBool(self.stream_request_bodies));
             var sess: ?*c.nghttp2_session = null;
             if (c.nghttp2_session_server_new2(&sess, cbs, &slot.h2_cb_ctx, opts) != 0) return false;
             slot.h2_sess = sess;
@@ -940,8 +960,10 @@ pub fn Ops(comptime Self: type) type {
             slot.request_started_ns = now_ns;
             const iv = [_]c.nghttp2_settings_entry{
                 .{ .settings_id = c.NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, .value = h2_streams_max },
+                .{ .settings_id = c.NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, .value = wire.h2_body_bytes + wire.h2_body_lookahead_bytes },
             };
-            _ = c.nghttp2_submit_settings(sess, c.NGHTTP2_FLAG_NONE, &iv, iv.len);
+            const count: usize = if (self.stream_request_bodies) iv.len else 1;
+            if (c.nghttp2_submit_settings(sess, c.NGHTTP2_FLAG_NONE, &iv, count) != 0) return false;
             flushH2Tx(self, slot);
             return true;
         }

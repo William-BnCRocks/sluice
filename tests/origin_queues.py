@@ -52,10 +52,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
-        if self.path == "/full-head":
-            # Server, Date, Vary and 13 custom fields fill all 16 response slots.
-            self.send_header("Vary", "Origin")
-            for i in range(13):
+        if self.path in ("/full-head", "/full-cors"):
+            # Server and Date take two of the sixteen upstream slots.
+            if self.path == "/full-cors":
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Origin", "https://app.example")
+            for i in range(14 if self.path == "/full-head" else 12):
                 self.send_header(f"X-Item-{i}", "ok")
         if self.path != "/unknown-length":
             self.send_header("Content-Length", "25")
@@ -156,17 +158,55 @@ def check_buffered_completion(origin, request):
             release.set()
 
 
+def h2_events(sock, peer):
+    from h2.events import StreamReset
+
+    while True:
+        data = sock.recv(8192)
+        assert data, "peer closed before completing the stream"
+        batch = peer.receive_data(data)
+        sock.sendall(peer.data_to_send())
+        for event in batch:
+            assert not isinstance(event, StreamReset), event
+            yield event
+
+
 def check_head_lengths(port):
-    for path, expected in (("/", ["25"]), ("/unknown-length", []), ("/full-head", ["25"])):
-        lines = subprocess.check_output([
-            "curl", "--http2", "--head", "-ksS", "--max-time", "5",
-            "-H", "Host: fast.test", f"https://127.0.0.1:{port}{path}",
-        ], text=True).splitlines()
-        assert lines[0].startswith("HTTP/2 200"), lines
-        lengths = [line.split(":", 1)[1].strip() for line in lines if line.lower().startswith("content-length:")]
-        assert lengths == expected, lines
-        if path == "/full-head":
-            assert sum(line.lower().startswith("x-item-") for line in lines) == 13, lines
+    from h2.config import H2Configuration
+    from h2.connection import H2Connection
+    from h2.events import DataReceived, ResponseReceived, StreamEnded
+
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.check_hostname = False
+    tls.verify_mode = ssl.CERT_NONE
+    tls.set_alpn_protocols(["h2"])
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as tcp:
+        with tls.wrap_socket(tcp, server_hostname="localhost") as conn:
+            assert conn.selected_alpn_protocol() == "h2"
+            client = H2Connection(config=H2Configuration(header_encoding="utf-8"))
+            client.initiate_connection()
+            replies = h2_events(conn, client)
+            for path, lengths, items in (("/", ["25"], 0), ("/unknown-length", [], 0),
+                                         ("/full-head", ["25"], 14), ("/full-cors", ["25"], 12)):
+                stream = client.get_next_available_stream_id()
+                client.send_headers(stream, [(":method", "HEAD"), (":scheme", "https"), (":authority", "fast.test"),
+                                             (":path", path), ("origin", "https://app.example")], end_stream=True)
+                conn.sendall(client.data_to_send())
+                headers = []
+                for event in replies:
+                    if isinstance(event, ResponseReceived):
+                        assert event.stream_id == stream
+                        headers = event.headers
+                    if isinstance(event, DataReceived):
+                        assert not event.data, event
+                    if isinstance(event, StreamEnded):
+                        assert event.stream_id == stream
+                        break
+                assert dict(headers)[":status"] == "200", headers
+                assert [v for k, v in headers if k == "content-length"] == lengths, headers
+                assert [v for k, v in headers if k == "vary"] == ["Origin"], headers
+                assert [v for k, v in headers if k == "access-control-allow-origin"] == ["https://app.example"], headers
+                assert sum(k.startswith("x-item-") for k, _ in headers) == items, headers
 
 
 def check_stream_cancellation(port, origin, request):
@@ -248,17 +288,7 @@ def check_generation_change(origin, routes, request, publish):
 def check_duplex(port, routes, publish):
     from h2.config import H2Configuration
     from h2.connection import H2Connection
-    from h2.events import DataReceived, RequestReceived, ResponseReceived, StreamEnded, StreamReset, TrailersReceived
-
-    def events(sock, peer):
-        while True:
-            data = sock.recv(8192)
-            assert data, "peer closed before completing the RPC"
-            batch = peer.receive_data(data)
-            sock.sendall(peer.data_to_send())
-            for event in batch:
-                assert not isinstance(event, StreamReset), event
-                yield event
+    from h2.events import DataReceived, RequestReceived, ResponseReceived, StreamEnded, TrailersReceived
 
     def message(stream, expected):
         body = bytearray()
@@ -294,8 +324,8 @@ def check_duplex(port, routes, publish):
         origin = H2Connection(config=H2Configuration(client_side=False, header_encoding="utf-8"))
         origin.initiate_connection()
         upstream.sendall(origin.data_to_send())
-        requests = events(upstream, origin)
-        replies = events(downstream, client)
+        requests = h2_events(upstream, origin)
+        replies = h2_events(downstream, client)
         head = next(e for e in requests if isinstance(e, RequestReceived))
         assert dict(head.headers)[":path"] == "/Chat/Talk" and head.stream_ended is None
         first, second = b"\0\0\0\0\1a", b"\0\0\0\0\1b"
@@ -335,7 +365,10 @@ def run(binary, baseline, rounds, http2):
                   for host, origin in (("slow.test", slow), ("fast.test", fast))]
         table = directory / "routes.json"
         timed = dict(routes[0], host="idle.test", idle_timeout_ms=1000, connect_timeout_ms=500)
-        table.write_text(json.dumps({"routes": [*routes, timed]}))
+        initial_routes = [*routes, timed]
+        if baseline:
+            initial_routes.append(dict(timed, host="limited.test", timeout_ms=1000, idle_timeout_ms=60000))
+        table.write_text(json.dumps({"routes": initial_routes}))
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
@@ -413,6 +446,9 @@ def run(binary, baseline, rounds, http2):
                               fast_requests=2 * rounds, fast_accepts=fast.accepts, slow_accepts=slow.accepts)), flush=True)
         assert request("idle.test", "/slow-head")[:2] == (200, b"ok")
         if baseline:
+            # Each fragment refreshes the idle timer, but the complete response is late.
+            assert request("limited.test", "/trickle")[0] == 504
+            assert request("localhost", "/healthz")[:2] == (200, b"ok")
             check_buffered_completion(fast, request)
         if http2:
             check_head_lengths(port)

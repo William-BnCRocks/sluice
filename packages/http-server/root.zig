@@ -45,7 +45,8 @@ pub const WsFrameEvent = tls_pump.WsFrameEvent;
 pub const ConnMode = tls_pump.ConnMode;
 
 pub const route_params_max: u32 = 8;
-pub const response_headers_max: u32 = 16;
+/// Room for sixteen relayed fields plus generated Allow-Origin and Vary.
+pub const response_headers_max: u32 = 16 + 2;
 
 pub const RouteParam = struct {
     name: []const u8,

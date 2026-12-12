@@ -390,7 +390,7 @@ pub fn dispatchPumpRequestWithOptions(
             break :blk .{ .proxy = route.* };
         };
         if (selected != null) {
-            observation.admission.route = traffic.borrow(route_index);
+            observation.admission.route = traffic.borrow(route_index, observation.admission.run_epoch);
         } else observation.admission.route = .{ .local = .unmatched };
         if (selected) |*matched| {
             const vary_proxy_origin = cors_origin != null;

@@ -209,11 +209,11 @@ pub fn main(init: std.process.Init) !void {
     try ingress.validateAdminTokenConflict(cfg.admin_token, cfg.admin_token_path);
 
     if (h3_probe_port) |target_port| {
-        const res = try http_wire.quic_h3.h3GetWithOptions(io, target_port, h3_probe_path, .{
+        const status = try http_wire.quic_h3.h3GetStatus(io, target_port, h3_probe_path, .{
             .verify_peer = false,
             .insecure_skip_verify = true,
         });
-        std.debug.print("HTTP/3 {s} {s}\n", .{ res.status[0..res.status_len], res.body[0..res.body_len] });
+        std.debug.print("HTTP/3 {d}\n", .{status});
         return;
     }
 

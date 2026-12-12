@@ -17,6 +17,7 @@ pub const Traffic = struct {
     proxy_forwarded: std.atomic.Value(u64) = .init(0),
     // A retained scrape releases its own server's reservation, even across a counter reset.
     live_scrapes: std.atomic.Value(u32) = .init(0),
+    run_epoch: std.atomic.Value(u64) = .init(0),
     state_lock: std.atomic.Value(u32) = .init(0),
 
     pub fn lock(self: *Traffic) void {
@@ -39,6 +40,15 @@ pub const Traffic = struct {
         self.hist = .{};
         self.meters.reset();
         self.spans = .{};
+        _ = self.run_epoch.fetchAdd(1, .release);
+    }
+
+    pub fn admit(self: *const Traffic, io: std.Io) meters.Admission {
+        return .{
+            .run_epoch = self.run_epoch.load(.acquire),
+            .started = std.Io.Clock.awake.now(io),
+            .epoch_ns = @intCast(std.Io.Clock.real.now(io).nanoseconds),
+        };
     }
 
     pub fn install(self: *Traffic, keys: []const meters.Key) void {
@@ -47,9 +57,10 @@ pub const Traffic = struct {
         self.meters.install(keys);
     }
 
-    pub fn borrow(self: *Traffic, route_index: usize) meters.Route {
+    pub fn borrow(self: *Traffic, route_index: usize, run_epoch: u64) meters.Route {
         self.lock();
         defer self.unlock();
+        if (run_epoch != self.run_epoch.load(.monotonic)) return .{ .local = .unmatched };
         return self.meters.borrow(route_index);
     }
 
@@ -104,6 +115,10 @@ pub const Traffic = struct {
         const rec = blk: {
             self.lock();
             defer self.unlock();
+            if (admission.run_epoch != self.run_epoch.load(.monotonic)) {
+                self.meters.releaseRetired(admission.route);
+                return;
+            }
             self.meters.finish(admission.route, elapsed, status == null);
             const span = completed orelse return;
             self.hist.record(elapsed);
@@ -200,42 +215,71 @@ test "Traffic reset clears counters and preserves a held scrape" {
     try std.testing.expect(std.mem.indexOf(u8, held.bytes.written(), "sluice_spans_dropped_total 4\n") != null);
 }
 
-test "Traffic reset pins borrowed meters until the last standalone completion" {
+test "Traffic reset excludes stale local completions and cancellations" {
     const traffic = try testTraffic();
     defer std.testing.allocator.destroy(traffic);
-    traffic.install(&.{meters.Key.init("app.example", "/api", "old", 80)});
-    const held = traffic.borrow(0);
-    const other = traffic.borrow(0);
-    traffic.finish(std.Io.failing, .{ .started = .zero, .epoch_ns = 1, .route = traffic.borrow(0) }, .GET, 200);
+    var stale = traffic.admit(std.Io.failing);
+    stale.route = .{ .local = .health };
+    traffic.reset();
+    traffic.finish(std.Io.failing, stale, .GET, 200);
+    traffic.finish(std.Io.failing, stale, .GET, null);
+    try std.testing.expectEqual(0, traffic.hist.total_count);
+    try std.testing.expectEqual(0, traffic.spans.len());
+    const health = &traffic.meters.locals[@backingInt(meters.Local.health)];
+    try std.testing.expectEqual(0, health.hist.total_count);
+    try std.testing.expectEqual(0, health.canceled);
+    var fresh = traffic.admit(std.Io.failing);
+    fresh.route = .{ .local = .health };
+    traffic.finish(std.Io.failing, fresh, .GET, 200);
+    try std.testing.expectEqual(1, health.hist.total_count);
+    try std.testing.expectEqual(1, traffic.hist.total_count);
+    try std.testing.expectEqual(1, traffic.spans.len());
+}
+
+test "Traffic reset hides old borrows across identical route installs" {
+    const traffic = try testTraffic();
+    defer std.testing.allocator.destroy(traffic);
+    const key = meters.Key.init("app.example", "/api", "same", 80);
+    traffic.install(&.{key});
+    var held = traffic.admit(std.Io.failing);
+    held.route = traffic.borrow(0, held.run_epoch);
+    var other = traffic.admit(std.Io.failing);
+    other.route = traffic.borrow(0, other.run_epoch);
 
     traffic.reset();
-    const retired = &traffic.meters.slots[held.proxy];
+    const retired = &traffic.meters.slots[held.route.proxy];
     try std.testing.expectEqual(2, retired.users);
-    try std.testing.expect(!retired.active);
-    try std.testing.expectEqual(0, retired.counts.hist.total_count);
-    traffic.finish(std.Io.failing, .{ .started = .zero, .epoch_ns = 2, .route = other }, .GET, null);
-    traffic.install(&.{meters.Key.init("app.example", "/api", "new", 80)});
-    const current = traffic.borrow(0);
-    try std.testing.expect(held.proxy != current.proxy);
-    traffic.finish(std.Io.failing, .{ .started = .zero, .epoch_ns = 3, .route = held }, .GET, 200);
-    try std.testing.expectEqualStrings("old", retired.key.upstream.slice());
-    try std.testing.expectEqual(0, retired.users);
-    try std.testing.expectEqual(1, retired.counts.hist.total_count);
-    try std.testing.expectEqual(1, retired.counts.canceled);
-    try std.testing.expectEqual(0, traffic.meters.slots[current.proxy].counts.hist.total_count);
-    traffic.finish(std.Io.failing, .{ .started = .zero, .epoch_ns = 4, .route = current }, .GET, 200);
-    traffic.reset();
     try std.testing.expect(!retired.occupied);
-    try std.testing.expect(!traffic.meters.slots[current.proxy].occupied);
+    try std.testing.expect(traffic.borrow(0, held.run_epoch) == .local);
+    traffic.finish(std.Io.failing, other, .GET, null);
+    try std.testing.expectEqual(1, retired.users);
+    traffic.install(&.{key});
+    var current = traffic.admit(std.Io.failing);
+    current.route = traffic.borrow(0, current.run_epoch);
+    try std.testing.expect(held.route.proxy != current.route.proxy);
+    const scrape = try traffic.buildMetricsScrape();
+    defer meters.Scrape.release(scrape);
+    const series = "sluice_route_request_duration_seconds_count{route=\"/api\",host=\"app.example\",upstream=\"same:80\"}";
+    try std.testing.expectEqual(1, std.mem.count(u8, scrape.bytes.written(), series));
+    traffic.finish(std.Io.failing, held, .GET, 200);
+    try std.testing.expectEqual(0, retired.users);
+    try std.testing.expectEqual(0, retired.counts.hist.total_count);
+    try std.testing.expectEqual(0, retired.counts.canceled);
+    try std.testing.expectEqual(0, traffic.hist.total_count);
+    try std.testing.expectEqual(0, traffic.spans.len());
+    traffic.finish(std.Io.failing, current, .GET, 200);
+    try std.testing.expectEqual(1, traffic.meters.slots[current.route.proxy].counts.hist.total_count);
+    try std.testing.expectEqual(1, traffic.hist.total_count);
+    try std.testing.expectEqual(1, traffic.spans.len());
 }
 
 test "Traffic credits delayed completion to the route borrowed before reload" {
     const traffic = try testTraffic();
     defer std.testing.allocator.destroy(traffic);
     traffic.install(&.{meters.Key.init("app.example", "/api", "old", 80)});
-    const held = traffic.borrow(0);
+    const held = traffic.borrow(0, 0);
     traffic.install(&.{meters.Key.init("app.example", "/api", "new", 80)});
-    const current = traffic.borrow(0);
+    const current = traffic.borrow(0, 0);
     traffic.finish(std.Io.failing, .{ .started = .zero, .epoch_ns = 2, .route = current }, .POST, null);
     traffic.finish(std.Io.failing, .{ .started = .fromNanoseconds(-99), .epoch_ns = 1, .route = held }, .POST, 202);
 

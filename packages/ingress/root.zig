@@ -806,6 +806,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         if (is_draining) app.beginDrain();
 
         if (is_draining or hit_max or listener_invalid_draining) {
+            control.renewals_stopped.store(true, .release);
             h3_draining.store(true, .release);
             pump.stopAccepting();
             if (!listener_closed) {

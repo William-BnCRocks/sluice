@@ -109,6 +109,7 @@ pub const Control = struct {
     rate_limiter: ?http_middleware.TokenBucketTable(64) = null,
     state_lock: std.atomic.Value(u32) = .init(0),
     draining: std.atomic.Value(bool) = .init(false),
+    renewals_stopped: std.atomic.Value(bool) = .init(false),
     admin_isolated: std.atomic.Value(bool) = .init(false),
     revocations: tls.RevocationList = .{},
     cluster_leases: cluster.AcmeLeaseCoordinator = .{},
@@ -129,6 +130,7 @@ pub const Control = struct {
         self.ephemeral_rotate_pending.store(false, .release);
         self.rate_limiter = null;
         self.draining.store(false, .release);
+        self.renewals_stopped.store(false, .release);
         self.admin_isolated.store(false, .release);
         self.revocations = .{};
         self.cluster_leases = .{};
@@ -330,7 +332,7 @@ pub const Observation = struct {
     }
 
     pub fn start(io: std.Io, traffic: *Traffic, control: *Control) Observation {
-        return .{ .traffic = traffic, .control = control, .admission = .{ .started = std.Io.Clock.awake.now(io), .epoch_ns = @intCast(std.Io.Clock.real.now(io).nanoseconds) } };
+        return .{ .traffic = traffic, .control = control, .admission = traffic.admit(io) };
     }
 
     pub fn finish(self: Observation, io: std.Io) void {

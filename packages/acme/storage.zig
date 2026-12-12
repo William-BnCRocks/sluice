@@ -20,17 +20,7 @@ const gen_prefix = "gen-";
 const gen_name_len: usize = gen_prefix.len + 16;
 
 var atomic_tmp_seq = std.atomic.Value(u32).init(1);
-var save_mutex_state = std.atomic.Value(u32).init(0);
-
-fn lockInProcessSave() void {
-    while (save_mutex_state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
-        std.atomic.spinLoopHint();
-    }
-}
-
-fn unlockInProcessSave() void {
-    save_mutex_state.store(0, .release);
-}
+var save_mutex: Io.Mutex = .init;
 
 pub const StorageError = error{
     PayloadTooLarge,
@@ -301,7 +291,7 @@ pub fn loadOrCreateAccountKey(io: Io, dir: Dir) !@import("jws.zig").AccountKey {
     const name = "account.pem";
     const guard = try SaveLock.acquire(io, dir);
     defer guard.release(io);
-    return account.loadFile(io, dir, name) catch |err| {
+    var loaded = account.loadFile(io, dir, name) catch |err| {
         if (err != error.FileNotFound) return err;
         var key = @import("jws.zig").AccountKey.generate(io);
         defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
@@ -310,6 +300,10 @@ pub fn loadOrCreateAccountKey(io: Io, dir: Dir) !@import("jws.zig").AccountKey {
         try writeKeyFileAtomic(io, dir, name, try account.encodeSec1Pem(&key, &buf));
         return key;
     };
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&loaded));
+    // A previous attempt may have renamed the key but failed its directory sync.
+    try syncDir(io, dir);
+    return loaded;
 }
 
 /// Atomically and durably persists a certificate chain and private key PEM pair
@@ -327,7 +321,7 @@ pub fn saveCertPairAtomic(
     cert_pem: []const u8,
     key_pem: []const u8,
 ) !void {
-    const pair = try savePair(io, dir, cert_pem, key_pem, .repair);
+    const pair = try savePair(io, dir, cert_pem, key_pem, .repair, null);
     if (pair.sync_error) |err| return err;
 }
 
@@ -339,17 +333,22 @@ pub const PublishedPair = struct {
 /// Refuse a malformed active pointer. After publication a sync error is
 /// reported in the result so the caller can complete the in-memory swap.
 pub fn publishCertPair(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8) !PublishedPair {
-    return savePair(io, dir, cert_pem, key_pem, .renew);
+    return savePair(io, dir, cert_pem, key_pem, .renew, null);
 }
 
-fn savePair(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8, mode: Publication) !PublishedPair {
+/// Check validity after waiting for the lock and syncing the staged generation.
+pub fn publishCertPairBefore(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8, expires: i64) !PublishedPair {
+    return savePair(io, dir, cert_pem, key_pem, .renew, expires);
+}
+
+fn savePair(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8, mode: Publication, expires: ?i64) !PublishedPair {
     if (cert_pem.len > pem_bytes_max or key_pem.len > pem_bytes_max) {
         return error.PayloadTooLarge;
     }
 
     const guard = try SaveLock.acquire(io, dir);
     defer guard.release(io);
-    return publishGeneration(io, dir, cert_pem, key_pem, mode);
+    return publishGeneration(io, dir, cert_pem, key_pem, mode, expires);
 }
 
 const SaveLock = struct {
@@ -357,8 +356,8 @@ const SaveLock = struct {
     locked: bool,
 
     fn acquire(io: Io, dir: Dir) !SaveLock {
-        lockInProcessSave();
-        errdefer unlockInProcessSave();
+        try save_mutex.lock(io);
+        errdefer save_mutex.unlock(io);
         var file = try dir.createFile(io, save_lock_name, .{ .read = true, .truncate = false, .permissions = .default_file });
         errdefer file.close(io);
         file.lock(io, .exclusive) catch |err| switch (err) {
@@ -385,7 +384,7 @@ const SaveLock = struct {
     fn release(self: SaveLock, io: Io) void {
         if (self.locked) self.file.unlock(io);
         self.file.close(io);
-        unlockInProcessSave();
+        save_mutex.unlock(io);
     }
 };
 
@@ -502,7 +501,7 @@ pub fn loadOrCreateCertPair(
     if (!pending) try guard.file.writePositionalAll(io, bootstrap_intent, 0);
     try guard.file.sync(io);
     try syncDir(io, dir);
-    const published = try publishGeneration(io, dir, cert[0..pair.cert_len], key[0..pair.key_len], .bootstrap);
+    const published = try publishGeneration(io, dir, cert[0..pair.cert_len], key[0..pair.key_len], .bootstrap, null);
     if (published.sync_error) |err| return err;
     try guard.finishBootstrap(io);
     return false;
@@ -510,7 +509,13 @@ pub fn loadOrCreateCertPair(
 
 const Publication = enum { bootstrap, renew, repair };
 
-fn publishGeneration(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8, publication: Publication) !PublishedPair {
+fn checkExpiry(io: Io, expires: ?i64) !void {
+    if (expires) |limit| {
+        if (Io.Clock.real.now(io).toSeconds() >= limit) return error.CertificateExpired;
+    }
+}
+
+fn publishGeneration(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8, publication: Publication, expires: ?i64) !PublishedPair {
     var prev_buf: [64]u8 = undefined;
     const prev_gen: ?[]const u8 = if (publication == .bootstrap) null else readActiveGenName(io, dir, &prev_buf) catch |err| blk: {
         if (err == error.InvalidPath and publication == .repair) {
@@ -582,6 +587,7 @@ fn publishGeneration(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8
         if (publication == .repair) dir.deleteFile(io, tmp_marker) catch {};
         try writeFileDurableWithPermissions(io, dir, tmp_marker, gen_name, null, true);
         errdefer if (!committed) dir.deleteFile(io, tmp_marker) catch {};
+        try checkExpiry(io, expires);
         if (publication == .bootstrap) {
             try dir.renamePreserve(tmp_marker, dir, current_marker_name, io);
         } else {
@@ -599,6 +605,7 @@ fn publishGeneration(io: Io, dir: Dir, cert_pem: []const u8, key_pem: []const u8
         if (publication == .repair) dir.deleteFile(io, tmp_link_name) catch {};
         try dir.symLink(io, gen_name, tmp_link_name, .{ .is_directory = true });
         errdefer if (!committed) dir.deleteFile(io, tmp_link_name) catch {};
+        try checkExpiry(io, expires);
         try dir.rename(tmp_link_name, dir, current_link_name, io);
         // Pointer swap is now live; never delete `gen_name` if the post-rename parent sync fails.
         committed = true;
@@ -976,10 +983,25 @@ test "interrupted marker publication reserves its sequence even without its gene
     const name = current_marker_tmp_prefix ++ "gen-0000000000000001";
     try writeFileAtomic(io, tmp.dir, name, "gen-0000000000000001");
     try std.testing.expectEqual(@as(u64, 1), scanMaxExistingGenSeq(io, tmp.dir, .bootstrap));
-    const published = try publishGeneration(io, tmp.dir, "cert", "key", .bootstrap);
+    const published = try publishGeneration(io, tmp.dir, "cert", "key", .bootstrap, null);
     try std.testing.expect(published.sync_error == null);
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("gen-0000000000000002", (try readActiveGenName(io, tmp.dir, &buf)).?);
+}
+
+test "expired staged renewal leaves the active pair unchanged and permits retry" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try saveCertPairAtomic(io, tmp.dir, "old-cert", "old-key");
+    try std.testing.expectError(error.CertificateExpired, publishCertPairBefore(io, tmp.dir, "expired", "key", 0));
+    var cert: [64]u8 = undefined;
+    var key: [64]u8 = undefined;
+    const active = try loadCertPair(io, tmp.dir, &cert, &key);
+    try std.testing.expectEqualStrings("old-cert", cert[0..active.cert_len]);
+    try std.testing.expectEqualStrings("old-key", key[0..active.key_len]);
+    const published = try publishCertPairBefore(io, tmp.dir, "new-cert", "new-key", std.math.maxInt(i64));
+    try std.testing.expect(published.sync_error == null);
 }
 
 test "renewal skips a stale temporary pointer without its generation and retains the previous pair" {
@@ -1018,7 +1040,7 @@ test "first publication preserves an existing generation pointer" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try saveCertPairAtomic(io, tmp.dir, "operator-cert", "operator-key");
-    try std.testing.expectError(error.PathAlreadyExists, publishGeneration(io, tmp.dir, "new-cert", "new-key", .bootstrap));
+    try std.testing.expectError(error.PathAlreadyExists, publishGeneration(io, tmp.dir, "new-cert", "new-key", .bootstrap, null));
     var cert: [64]u8 = undefined;
     var key: [64]u8 = undefined;
     const pair = try loadCertPair(io, tmp.dir, &cert, &key);

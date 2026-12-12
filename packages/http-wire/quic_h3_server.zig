@@ -132,7 +132,24 @@ pub const H3ServerOptions = struct {
         if (self.draining) |flag| if (flag.load(.acquire)) return true;
         return if (self.drain_requested) |requested| requested(ctx) else false;
     }
+
+    fn latchDrain(self: H3ServerOptions, ctx: ?*anyopaque, draining: *bool) void {
+        draining.* = draining.* or self.isDraining(ctx);
+    }
 };
+
+test "HTTP/3 admission stays closed when a drain signal clears during receive" {
+    var flag = std.atomic.Value(bool).init(false);
+    const options = H3ServerOptions{ .draining = &flag };
+    var draining = false;
+    options.latchDrain(null, &draining);
+    try std.testing.expect(!draining);
+    flag.store(true, .release);
+    options.latchDrain(null, &draining);
+    flag.store(false, .release);
+    options.latchDrain(null, &draining);
+    try std.testing.expect(draining);
+}
 
 pub const h3_server_scid_len: usize = 8;
 pub const h3_retry_token_ttl_ns: u64 = 10 * std.time.ns_per_s;
@@ -566,6 +583,7 @@ pub fn serveH3WithSource(
     io.random(&retry_secret);
 
     var served: u32 = 0;
+    var draining = false;
     var scan_cursor: usize = 0;
     var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
 
@@ -615,7 +633,8 @@ pub fn serveH3WithSource(
         // Drop incomplete handshakes immediately so a stalled Initial cannot hold
         // the loop open, while still draining handshake-completed healthy peers.
         const quota_reached = options.max_exchanges > 0 and served >= options.max_exchanges;
-        const stop_admitting = quota_reached or options.isDraining(dispatch_ctx);
+        options.latchDrain(dispatch_ctx, &draining);
+        const stop_admitting = quota_reached or draining;
         if (stop_admitting) {
             var validated_active: usize = 0;
             for (slots) |*slot| {
@@ -659,7 +678,8 @@ pub fn serveH3WithSource(
             error.Timeout => continue,
             else => return err,
         };
-        const stop_now = quota_reached or options.isDraining(dispatch_ctx);
+        options.latchDrain(dispatch_ctx, &draining);
+        const stop_now = quota_reached or draining;
 
         if (findMatchingSlot(slots, rx_buf[0..pkt.len], pkt.peer)) |idx| {
             const slot = &slots[idx];

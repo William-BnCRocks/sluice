@@ -331,7 +331,7 @@ def run(binary, check_http2=False, check_http3=False):
             for target, expected in (("/healthz", b"200"), ("/admin/health", b"403")):
                 probe = subprocess.check_output([binary, "--h3-probe", str(port), target],
                                                 stderr=subprocess.STDOUT, timeout=8)
-                assert probe.startswith(b"HTTP/3 " + expected + b" "), probe
+                assert probe.splitlines()[0] == b"HTTP/3 " + expected, probe
         stop()
         token_file = directory / "operator-token"
         token = "x" * 488

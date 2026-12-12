@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
-from route_metrics_h3 import H3_ALPN, QuicConfiguration, get
+from route_metrics_h3 import H3_ALPN, QuicConfiguration, request as h3_request
 
 DNS = "edge.example.test"
 LOOPBACK = "127.0.0.1"
@@ -152,10 +152,13 @@ def port():
 
 @contextmanager
 def server(binary, base, ca, enabled=True):
-    tcp = port()
+    with socket.socket() as reserved:
+        reserved.bind((LOOPBACK, 0))
+        tcp = reserved.getsockname()[1]
+        if enabled:
+            ca.http_port = port()
     cmd = [binary, "--port", str(tcp), "--admin-token-file", "token", "--h3-max", "8"]
     if enabled:
-        ca.http_port = port()
         cmd += ["--acme-server", ca.url[8:], "--acme-domain", DNS, "--acme-ca-file", "ca.pem",
                 "--http-listen", f"{LOOPBACK}:{ca.http_port}"]
     else:
@@ -210,10 +213,10 @@ def wait_for(request, phase):
     raise AssertionError(status)
 
 
-def verify_h3(trust, port, name=DNS):
+def verify_h3(trust, port, name=DNS, *, expected_leaf=None):
     cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name=name)
     cfg.load_verify_locations(cafile=str(trust))
-    status, _ = asyncio.run(get(cfg, port, "/healthz", authorized=False))
+    status, _, _ = asyncio.run(h3_request(cfg, port, "/healthz", authorized=False, expected_leaf=expected_leaf))
     assert status == 200
 
 
@@ -295,7 +298,7 @@ def run(binary, base, ca):
             assert ready["generation"] == restored["generation"] + 1
             assert ready["active_cert"] != restored["active_cert"]
             assert ready["active_cert"] == "sha256:" + ca.issued.fingerprint(hashes.SHA256()).hex()
-            verify_h3(base / "ca.pem", tcp)
+            verify_h3(base / "ca.pem", tcp, expected_leaf=ca.issued)
         with server(binary, base, ca, enabled=False) as (request, tcp):
             assert request()["next_attempt_epoch"] is None
             assert request()["active_cert"] == ready["active_cert"]

@@ -136,6 +136,7 @@ pub const Route = union(enum) { local: Local, proxy: u16 };
 pub const Admission = struct {
     started: std.Io.Timestamp,
     epoch_ns: i64,
+    run_epoch: u64 = 0,
     route: Route = .{ .local = .rejected },
     parent: ?telemetry.TraceContext = null,
 };
@@ -149,22 +150,23 @@ pub const Registry = struct {
     current: [max_routes]u16 = undefined,
     generation: u64 = 0,
 
-    /// Clear the previous run's counters. Standalone requests still own their
-    /// slot indices until finish, even if the next run installs different keys.
+    /// Erase all series, retaining only outstanding reservations. A slot with
+    /// users but no key is invisible to both install's key lookup and scrapes.
     pub fn reset(self: *Registry) void {
         self.locals = @splat(.{});
         self.current = undefined;
         self.generation = 0;
         for (&self.slots) |*slot| {
-            if (slot.users == 0) {
-                slot.* = .{};
-                continue;
-            }
-            std.debug.assert(slot.occupied);
-            slot.active = false;
-            slot.counts = .{};
-            slot.generation = 0;
+            const users = slot.users;
+            slot.* = .{ .users = users };
         }
+    }
+
+    pub fn releaseRetired(self: *Registry, route: Route) void {
+        if (route != .proxy) return;
+        const slot = &self.slots[route.proxy];
+        std.debug.assert(!slot.occupied and slot.users > 0);
+        slot.users -= 1;
     }
 
     pub fn install(self: *Registry, keys: []const Key) void {
@@ -196,11 +198,12 @@ pub const Registry = struct {
             if (self.current[i] != std.math.maxInt(u16)) continue;
             var oldest: ?usize = null;
             for (&self.slots, 0..) |*slot, idx| {
+                if (slot.users != 0) continue;
                 if (!slot.occupied) {
                     oldest = idx;
                     break;
                 }
-                if (!slot.active and slot.users == 0 and (oldest == null or slot.generation < self.slots[oldest.?].generation)) oldest = idx;
+                if (!slot.active and (oldest == null or slot.generation < self.slots[oldest.?].generation)) oldest = idx;
             }
             const idx = oldest.?;
             self.slots[idx] = .{ .occupied = true, .active = true, .generation = self.generation, .key = key };

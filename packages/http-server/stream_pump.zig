@@ -69,6 +69,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot_idx: u16 = 0,
             now_ns: i64 = 0,
             last_refused_stream_id: i32 = 0,
+            manual_credit: bool = false,
+            window_acknowledged: bool = false,
         };
 
         const H2SessionPtr = if (use_h2) ?*c.nghttp2_session else void;
@@ -215,7 +217,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
             pub fn h2MaxReadableBytes(self: *const ConnSlot, stream_request_bodies: bool) usize {
                 if (comptime !use_h2) return 0;
-                if (!stream_request_bodies) return 8192;
+                // Before the SETTINGS ACK a client may still use the default
+                // 65535-byte window. Afterwards nghttp2 meters each upload,
+                // so even a full stream must let the connection read credit.
+                if (!stream_request_bodies or self.h2_cb_ctx.window_acknowledged) return 8192;
                 var limit: usize = 8192;
                 for (&self.h2_streams) |*st| {
                     if (!st.active or !st.acceptsRequestBody()) continue;
@@ -1204,7 +1209,7 @@ test {
     _ = @import("stream_pump_test.zig");
 }
 
-test "HTTP/2 duplex response keeps upload backpressure until EOF or abort" {
+test "HTTP/2 duplex reads switch from early upload bounds to per-stream credit on SETTINGS ACK" {
     if (comptime !build_options.enable_h2) return;
     const Filter = struct {
         pub const Config = PassThroughFilter.Config;
@@ -1218,6 +1223,9 @@ test "HTTP/2 duplex response keeps upload backpressure until EOF or abort" {
     st.response_submitted = true;
     st.body_len = st.body_buf.len;
     try std.testing.expectEqual(0, slot.h2MaxReadableBytes(true));
+    slot.h2_cb_ctx.window_acknowledged = true;
+    try std.testing.expectEqual(8192, slot.h2MaxReadableBytes(true));
+    slot.h2_cb_ctx.window_acknowledged = false;
     st.body_off = 137;
     try std.testing.expectEqual(137, slot.h2MaxReadableBytes(true));
     st.body_eof = true;

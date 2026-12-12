@@ -307,9 +307,26 @@ fn exchange(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOpt
     var reason: c.ngtcp2_ccerr = undefined;
     c.ngtcp2_ccerr_default(&reason);
     var close_packet: [1452]u8 = undefined;
-    const len = c.ngtcp2_conn_write_connection_close(cli_peer.conn, null, null, &close_packet, close_packet.len, &reason, quicTimestamp(io));
-    if (len > 0) _ = cli_sock.sendBatch(io, &.{.{ .peer = srv_addr, .data = close_packet[0..@intCast(len)] }}) catch {};
+    if (closeTimeout(quicTimestamp(io), deadline)) |timeout| {
+        const len = c.ngtcp2_conn_write_connection_close(cli_peer.conn, null, null, &close_packet, close_packet.len, &reason, quicTimestamp(io));
+        const dest = core_io.os_driver.toIpAddress(srv_addr);
+        if (len > 0) cli_sock.socket.sendTimeout(io, &dest, close_packet[0..@intCast(len)], timeout) catch {};
+    }
     return finishResponse(&cli_peer);
+}
+
+// A best-effort close shares the exchange deadline and never starts a new budget.
+fn closeTimeout(now: u64, deadline: u64) ?std.Io.Timeout {
+    if (now >= deadline) return null;
+    return .{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline } } };
+}
+
+test "HTTP/3 best-effort close has only the remaining exchange budget" {
+    const timeout = closeTimeout(99, 100).?;
+    try std.testing.expectEqual(.awake, timeout.deadline.clock);
+    try std.testing.expectEqual(100, timeout.deadline.raw.nanoseconds);
+    try std.testing.expect(closeTimeout(100, 100) == null);
+    try std.testing.expect(closeTimeout(101, 100) == null);
 }
 
 fn finishResponse(peer: *const PeerCtx) error{ H3ResponseTooLarge, H3NoResponse, Timeout }!H3ResponseView {

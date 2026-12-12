@@ -72,7 +72,7 @@ const Candidate = struct {
         if (quic) |ctx| try x509.copyServerCredentials(identity.ctx, ctx);
 
         // A post-rename sync failure cannot undo visibility. Finish both swaps.
-        const published = try acme.storage.publishCertPair(io, dir, chain, key);
+        const published = try acme.storage.publishCertPairBefore(io, dir, chain, key, valid.not_after_epoch);
         if (published.sync_error) |err|
             std.debug.print("ACME generation published but directory sync failed: {t}\n", .{err});
         const generation = tcp.install(&pump.filter_ctx);
@@ -81,7 +81,7 @@ const Candidate = struct {
         defer control.unlockState();
         control.issuance.generation = generation;
         control.issuance.leaf_sha256 = valid.leaf_sha256;
-        control.issuance.schedule(valid, now, .installed);
+        control.issuance.schedule(valid, std.Io.Clock.real.now(io).toSeconds(), .installed);
     }
 };
 

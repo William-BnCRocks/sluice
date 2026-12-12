@@ -242,7 +242,9 @@ Each managed proxy binding can override these limits with integer milliseconds. 
 | `idle_timeout_ms` | 1,000–3,600,000 | Inactivity, including time waiting in the queue. Progress such as partial response headers refreshes this timer. |
 | `timeout_ms` | 1,000–300,000 | Total time from admission through the upstream response, including queueing, connecting and streaming. Progress never extends this deadline. |
 
-The earliest applicable deadline wins. Before the response starts, an expired request receives 504. After headers, the server ends the stream. A successful WebSocket upgrade switches to a 60-second tunnel idle timeout. With `--disable-origin-queue`, the buffered relay keeps a fixed post-connect budget unless a route sets `idle_timeout_ms`.
+The earliest applicable deadline wins. Before the response starts, an expired request receives 504. After headers, the server ends the stream. A successful WebSocket upgrade switches to a 60-second tunnel idle timeout.
+
+With `--disable-origin-queue`, the buffered relay runs on the TCP pump. It uses a fixed post-connect budget of `--io-timeout-ms` by default. When a route sets `idle_timeout_ms`, progress refreshes the idle timer within a hard five-second limit from admission, including connection setup. Use the origin queue for longer streaming requests.
 
 Run `python3 tests/origin_queues.py zig-out/bin/sluice-server --http2` with Python's `h2` package for scheduling, route replacement, cancellation and duplex coverage. This fixture sets a 1500 ms timeout. Its `--baseline` mode passes `--disable-origin-queue` to the server.
 

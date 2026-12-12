@@ -1942,7 +1942,25 @@ test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB uplo
         try bridge.step(pump, cid, client_sess, 40);
         if (ev2_opt == null) {
             if (pump.pollEvent()) |ev| {
-                if (ev == .http_request) ev2_opt = ev.http_request;
+                if (ev == .http_request) {
+                    ev2_opt = ev.http_request;
+                    try std.testing.expectEqual(sid2, ev.http_request.stream_id);
+                    // Leave the upload full. A second stream must still be
+                    // dispatched and answered without releasing upload credit.
+                    try bridge.step(pump, cid, client_sess, 40);
+                    try std.testing.expectEqual(0, c.nghttp2_session_get_stream_remote_window_size(client_sess, sid2));
+                    const blocked_at = feed2.off;
+                    try std.testing.expect(blocked_at < big_body.len);
+                    const sibling = c.nghttp2_submit_request2(client_sess, null, &nvs, nvs.len, null, null);
+                    try std.testing.expect(sibling > sid2);
+                    try bridge.step(pump, cid, client_sess, 40);
+                    const next = pump.pollEvent() orelse return error.SiblingBlocked;
+                    try std.testing.expect(next == .http_request);
+                    try std.testing.expectEqual(sibling, next.http_request.stream_id);
+                    try pump.respondStream(cid, sibling, &r200);
+                    try bridge.step(pump, cid, client_sess, 40);
+                    try std.testing.expectEqual(blocked_at, feed2.off);
+                }
             }
         }
         if (ev2_opt) |ev2| {
