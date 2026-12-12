@@ -1839,7 +1839,7 @@ test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB uplo
 
     const pump = try std.testing.allocator.create(StreamPump(H2PlainFilter, 4, 32));
     defer std.testing.allocator.destroy(pump);
-    pump.* = try StreamPump(H2PlainFilter, 4, 32).init(std.testing.io, .{ .enable_h2 = true });
+    try pump.initInPlace(std.testing.io, .{ .enable_h2 = true });
     pump.setStreamRequestBodies(true);
     defer pump.deinit();
 
@@ -1858,6 +1858,25 @@ test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB uplo
         tx_buf: [65536]u8 = undefined,
         tx_off: usize = 0,
         tx_len: usize = 0,
+        // Hold back the server's SETTINGS so the client can legally spend
+        // all 65535 bytes of its initial window before it acknowledges them.
+        fn sendOnly(p: *StreamPump(H2PlainFilter, 4, 32), id: ConnId, cli: ?*c.nghttp2_session) !void {
+            for (0..32) |_| {
+                var bytes: [*c]const u8 = null;
+                const n = c.nghttp2_session_mem_send2(cli, &bytes);
+                if (n == 0) return;
+                try std.testing.expect(n > 0);
+                const len: usize = @intCast(n);
+                var off: usize = 0;
+                while (off < len) {
+                    const chunk = bytes[off..@min(off + 3001, len)];
+                    try std.testing.expectEqual(chunk.len, try p.feedRaw(id, chunk, 70));
+                    off += chunk.len;
+                }
+            }
+            return error.TooManyEarlyFrames;
+        }
+
         fn step(self: *@This(), p: *StreamPump(H2PlainFilter, 4, 32), id: ConnId, cli: ?*c.nghttp2_session, now: i64) !void {
             var tmp: [4096]u8 = undefined;
             for (0..16) |_| {
@@ -2016,6 +2035,58 @@ test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB uplo
             }
         }
     }
+
+    // Case 4: an unacknowledged, full default window cannot block a sibling
+    // or a WINDOW_UPDATE. The prefix remains leased after ACK until drained.
+    const early_cid = try pump.openConn(70);
+    _ = pump.pollEvent();
+    var early_client: ?*c.nghttp2_session = null;
+    try std.testing.expectEqual(0, c.nghttp2_session_client_new(&early_client, cbs, null));
+    defer c.nghttp2_session_del(early_client);
+    try std.testing.expectEqual(0, c.nghttp2_submit_settings(early_client, c.NGHTTP2_FLAG_NONE, null, 0));
+    var payload: [65535 + 8192]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i ^ (i >> 8));
+    var early_feed = ClientFeed{ .payload = &payload };
+    var early_provider = c.nghttp2_data_provider2{ .source = .{ .ptr = &early_feed }, .read_callback = ClientFeed.readCb };
+    const upload = c.nghttp2_submit_request2(early_client, null, &nvs, nvs.len, &early_provider, null);
+    try std.testing.expect(upload > 0);
+    try WireBridge.sendOnly(pump, early_cid, early_client);
+    try std.testing.expectEqual(65535, early_feed.off);
+    const upload_event = pump.pollEvent() orelse return error.EarlyUploadBlocked;
+    try std.testing.expect(upload_event == .http_request and upload_event.http_request.body_streaming);
+    const slot = &pump.slots[upload_event.http_request.slot_idx];
+    const window = &pump.h2_early_windows[slot.h2_cb_ctx.early_index.?];
+    try std.testing.expectEqual(65535, window.withheld);
+    try std.testing.expectEqual(window.pages.len, window.used);
+    try std.testing.expectEqual(0, c.nghttp2_session_get_local_window_size(slot.h2_sess));
+    const other = c.nghttp2_submit_request2(early_client, null, &nvs, nvs.len, null, null);
+    try std.testing.expect(other > upload);
+    try std.testing.expectEqual(0, c.nghttp2_submit_window_update(early_client, c.NGHTTP2_FLAG_NONE, upload, 4096));
+    try WireBridge.sendOnly(pump, early_cid, early_client);
+    try std.testing.expectEqual(65535 + 4096, c.nghttp2_session_get_stream_remote_window_size(slot.h2_sess, upload));
+    const other_event = pump.pollEvent() orelse return error.EarlySiblingBlocked;
+    try std.testing.expect(other_event == .http_request and other_event.http_request.stream_id == other);
+    try pump.respondStream(early_cid, other, &r200);
+    try bridge.step(pump, early_cid, early_client, 71);
+    try std.testing.expect(slot.h2_cb_ctx.window_acknowledged and window.claimed);
+    try std.testing.expectEqual(0, window.withheld);
+    var received: usize = 0;
+    for (0..128) |_| {
+        try bridge.step(pump, early_cid, early_client, 72);
+        switch (pump.readRequestBody(early_cid, upload, rx_buf[0..1729])) {
+            .bytes => |n| {
+                try std.testing.expectEqualSlices(u8, payload[received..][0..n], rx_buf[0..n]);
+                received += n;
+                if (received < 7 * 8192) try std.testing.expect(window.claimed);
+            },
+            .would_block => {},
+            .eof => break,
+            .err => return error.EarlyUploadLost,
+        }
+    } else return error.EarlyUploadStalled;
+    try std.testing.expectEqual(payload.len, received);
+    try std.testing.expect(!window.claimed and slot.h2_cb_ctx.early_index == null);
+    try pump.respondStream(early_cid, upload, &r200);
 }
 
 test "Http1HeadScanner scans each byte once across tricky CRLF boundaries and size limits" {
