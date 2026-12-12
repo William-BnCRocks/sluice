@@ -85,7 +85,7 @@ const RecvOutcome = union(enum) {
     err,
 };
 
-const Frame = struct {
+pub const Frame = struct {
     start: usize = 0,
     pos: usize = 0,
     interim: u8 = 0,
@@ -148,6 +148,41 @@ const Frame = struct {
             }
         }
         return true;
+    }
+
+    /// Validate a growing response buffer without consuming its wire bytes.
+    pub fn bufferedComplete(self: *Frame, bytes: []const u8, method: wire.Method, capacity: usize, eof: bool) !bool {
+        _ = try self.parseHead(bytes, method, true, eof);
+        switch (self.mode) {
+            .head => {},
+            .fixed => {
+                if (self.remaining > capacity - self.pos) return error.ResponseTooLarge;
+                const available = bytes.len - self.pos;
+                if (available > self.remaining) return error.InvalidResponse;
+                if (available == self.remaining) return true;
+            },
+            .chunked => {
+                var tmp: [4096]u8 = undefined;
+                while (self.pos < bytes.len and !self.decoder.isDone()) {
+                    const step = self.decoder.feed(bytes[self.pos..], &tmp) catch return error.InvalidResponse;
+                    self.pos += step.consumed;
+                    if (step.consumed == 0 and step.written == 0) break;
+                }
+                if (self.decoder.isDone()) {
+                    if (self.pos != bytes.len) return error.InvalidResponse;
+                    return true;
+                }
+            },
+            .eof => return eof,
+            .tunnel => {
+                // The buffered relay accepts a bare 101 only after EOF and never tunnels.
+                if (bytes.len != self.pos) return error.InvalidResponse;
+                return eof;
+            },
+        }
+        if (eof) return error.InvalidResponse;
+        if (bytes.len == capacity) return error.ResponseTooLarge;
+        return false;
     }
 };
 
@@ -1552,6 +1587,46 @@ test "Frame.parseHead handles persistent, chunked, bodyless, interim, and large 
         try std.testing.expectEqual(case.bodyless, frame.bodyless);
         try std.testing.expectEqual(case.chunked, frame.mode == .chunked);
         if (frame.mode == .fixed) try std.testing.expectEqual(case.remaining, frame.remaining);
+    }
+}
+
+test "buffered responses complete incrementally and reject incomplete or excess bytes" {
+    const interim = "HTTP/1.1 103 Early Hints\r\n\r\n";
+    const fixed = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+    const chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const chunks = "2\r\nok\r\n0\r\n\r\n";
+    for ([_][]const u8{ interim ++ fixed ++ "ok", interim ++ chunked ++ chunks }) |bytes| {
+        var frame: Frame = .{};
+        for (1..bytes.len) |n| {
+            try std.testing.expect(!try frame.bufferedComplete(bytes[0..n], .GET, bytes.len, false));
+        }
+        try std.testing.expect(try frame.bufferedComplete(bytes, .GET, bytes.len, false));
+        try std.testing.expectEqual(interim.len, frame.start);
+        try std.testing.expectEqual(200, frame.status);
+    }
+
+    for ([_][]const u8{
+        interim,
+        fixed ++ "o",
+        fixed ++ "ok!",
+        chunked ++ "2\r\nok\r\n0\r\n",
+        chunked ++ "Z\r\n",
+        chunked ++ chunks ++ "!",
+        "HTTP/1.1 204 No Content\r\n\r\n!",
+        "HTTP/1.1 101 Switching Protocols\r\n\r\n!",
+    }) |bytes| {
+        var frame: Frame = .{};
+        try std.testing.expectError(error.InvalidResponse, frame.bufferedComplete(bytes, .GET, 1024, true));
+    }
+    var head: Frame = .{};
+    try std.testing.expectError(error.InvalidResponse, head.bufferedComplete(fixed ++ "!", .HEAD, 1024, false));
+    var oversized: Frame = .{};
+    try std.testing.expectError(error.ResponseTooLarge, oversized.bufferedComplete(fixed, .GET, fixed.len + 1, false));
+
+    for ([_][]const u8{ "HTTP/1.1 200 OK\r\n\r\nbody", "HTTP/1.1 101 Switching Protocols\r\n\r\n" }) |bytes| {
+        var frame: Frame = .{};
+        try std.testing.expect(!try frame.bufferedComplete(bytes, .GET, bytes.len, false));
+        try std.testing.expect(try frame.bufferedComplete(bytes, .GET, bytes.len, true));
     }
 }
 

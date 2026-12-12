@@ -273,105 +273,44 @@ pub fn handleReverseProxyAdmitted(
         }
     }
 
+    const too_large = badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 27\r\nConnection: close\r\n\r\nupstream response too large");
+    const invalid_framing = badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
+    var frame: state.origin_queue.Frame = .{};
     var total: usize = 0;
-    while (total < raw_out.len) {
+    var extra: [1]u8 = undefined;
+    while (true) {
         const tick = std.Io.Clock.awake.now(io).nanoseconds;
         if (tick >= io_deadline) return gatewayTimeout();
-        switch (up_stream.recvNonBlocking(raw_out[total..])) {
+        // At capacity an EOF-delimited response still needs a one-byte overflow probe.
+        const dst: []u8 = if (total == raw_out.len) &extra else raw_out[total..];
+        var eof = false;
+        switch (up_stream.recvNonBlocking(dst)) {
             .bytes => |n| {
+                if (n == 0) continue;
+                if (total == raw_out.len) return too_large;
                 total += n;
-                if (n > 0 and timeouts.explicit_idle) io_deadline = @min(route_deadline, tick + timeouts.idle_ns);
+                if (timeouts.explicit_idle) io_deadline = @min(route_deadline, tick + timeouts.idle_ns);
             },
-            .eof => break,
-            .would_block => up_stream.waitReady(io, true, false, io_deadline, null) catch |err| {
-                if (err == error.ReadTimeout) return gatewayTimeout();
-                return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway");
+            .eof => eof = true,
+            .would_block => {
+                up_stream.waitReady(io, true, false, io_deadline, null) catch |err| {
+                    if (err == error.ReadTimeout) return gatewayTimeout();
+                    return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway");
+                };
+                continue;
             },
             .err => return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway"),
         }
-    }
-    if (total == raw_out.len) {
-        var extra: [1]u8 = undefined;
-        while (true) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= io_deadline) return gatewayTimeout();
-            switch (up_stream.recvNonBlocking(&extra)) {
-                .bytes => |more| {
-                    if (more > 0) {
-                        return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 27\r\nConnection: close\r\n\r\nupstream response too large");
-                    }
-                },
-                .eof => break,
-                .would_block => up_stream.waitReady(io, true, false, io_deadline, null) catch |err| {
-                    if (err == error.ReadTimeout) return gatewayTimeout();
-                    return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway");
-                },
-                .err => return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway"),
-            }
-        }
-    }
-    if (total == 0) {
-        return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway");
-    }
-
-    // Validate HTTP/1.1 response framing from upstream before relaying (no smuggling in either direction),
-    // skipping up to 8 1xx interim response heads (except 101 Switching Protocols).
-    var resp_start: usize = 0;
-    var parsed_resp: http_wire.ParsedResponse = undefined;
-    var interim_seen: u32 = 0;
-    while (true) {
-        if (resp_start >= total) {
-            return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
-        }
-        const rem_len = total - resp_start;
-        const head_check = raw_out[resp_start .. resp_start + @min(rem_len, http_wire.header_bytes_max)];
-        parsed_resp = http_wire.parseHttp1ResponseHead(head_check) catch {
-            return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
+        if (total == 0) return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway");
+        const done = frame.bufferedComplete(raw_out[0..total], req_method, raw_out.len, eof) catch |err| {
+            if (err == error.ResponseTooLarge) return too_large;
+            return invalid_framing;
         };
-        if (parsed_resp.status >= 100 and parsed_resp.status < 200 and parsed_resp.status != 101) {
-            interim_seen += 1;
-            if (interim_seen > 8) {
-                return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
-            }
-            resp_start += parsed_resp.body_offset;
-            continue;
-        }
-        break;
-    }
-    const body_start: usize = resp_start + parsed_resp.body_offset;
-    const raw_body_len: usize = total - body_start;
-    const is_bodyless = (req_method == .HEAD or (parsed_resp.status >= 100 and parsed_resp.status < 200) or parsed_resp.status == 204 or parsed_resp.status == 304);
-    if (is_bodyless) {
-        if (raw_body_len != 0) {
-            return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
-        }
-    } else if (parsed_resp.chunked) {
-        var dec = http_wire.ChunkedDecoder{};
-        var tmp: [4096]u8 = undefined;
-        var rpos: usize = 0;
-        const enc = raw_out[body_start..total];
-        while (!dec.isDone()) {
-            if (rpos >= enc.len) {
-                return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
-            }
-            const step = dec.feed(enc[rpos..], &tmp) catch {
-                return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
-            };
-            if (step.consumed == 0 and step.written == 0 and !dec.isDone()) {
-                return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
-            }
-            rpos += step.consumed;
-        }
-        if (rpos != enc.len) {
-            return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
-        }
-    } else if (parsed_resp.content_length) |cl| {
-        if (raw_body_len != @as(usize, @intCast(cl))) {
-            return badGateway("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 29\r\nConnection: close\r\n\r\nbad upstream response framing");
-        }
+        if (done) break;
     }
 
     _ = state.global_proxy_forwarded.fetchAdd(1, .monotonic);
-    return .{ .wire = raw_out[resp_start..total], .status = parsed_resp.status, .valid_upstream = true };
+    return .{ .wire = raw_out[frame.start..total], .status = frame.status, .valid_upstream = true };
 }
 
 pub fn proxyFailure(observation: *state.Observation, pump: *state.ServerPump, ev: http_server.stream_pump.HttpRequestEvent, method: http_wire.Method, status: u16, message: []const u8) void {

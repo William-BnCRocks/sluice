@@ -36,7 +36,16 @@ class Origin(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def send_held_response(self):
+        response, release = self.server.held_response
+        self.wfile.write(response)
+        self.wfile.flush()
+        release.wait(6)
+        self.close_connection = True
+
     def do_HEAD(self):
+        if self.path == "/delayed-close":
+            return self.send_held_response()
         if self.path == "/no-response":
             self.server.release.wait(4)
             self.close_connection = True
@@ -53,6 +62,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if self.path == "/delayed-close":
+            return self.send_held_response()
         if self.path == "/slow-head":
             # The complete head takes longer than the server's 1500ms default.
             # Every fragment arrives well inside the route's 1000ms idle limit.
@@ -125,6 +136,24 @@ def route_meter(request, host, port):
     return (int(samples["sluice_route_request_duration_seconds_count" + labels]),
             float(samples["sluice_route_request_duration_seconds_sum" + labels]),
             int(samples.get("sluice_route_requests_canceled_total" + labels, 0)))
+
+
+def check_buffered_completion(origin, request):
+    # Hold the origin socket open until the client has received the complete response.
+    for method, response, expected, payload, length in (
+        ("HEAD", b"HTTP/1.1 200 OK\r\nContent-Length: 25\r\n\r\n", 200, b"", "25"),
+        ("GET", b"HTTP/1.1 204 No Content\r\n\r\n", 204, b"", None),
+        ("GET", b"HTTP/1.1 304 Not Modified\r\nContent-Length: 17\r\n\r\n", 304, b"", "17"),
+        ("GET", b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 200, b"ok", "2"),
+        ("GET", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", 200, b"ok", "2"),
+    ):
+        release = Event()
+        origin.held_response = response, release
+        try:
+            status, body, _, headers = request("fast.test", "/delayed-close", method)
+            assert (status, body, headers.get("Content-Length")) == (expected, payload, length), (response, status, body, headers)
+        finally:
+            release.set()
 
 
 def check_head_lengths(port):
@@ -383,6 +412,8 @@ def run(binary, baseline, rounds, http2):
                               fast_median_ms=round(median(fast_ms), 2),
                               fast_requests=2 * rounds, fast_accepts=fast.accepts, slow_accepts=slow.accepts)), flush=True)
         assert request("idle.test", "/slow-head")[:2] == (200, b"ok")
+        if baseline:
+            check_buffered_completion(fast, request)
         if http2:
             check_head_lengths(port)
         if not baseline:

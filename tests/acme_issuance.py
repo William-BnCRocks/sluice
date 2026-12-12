@@ -264,12 +264,17 @@ def run(binary, base, ca):
             assert current.resolve() == old
             verify_h3(bootstrap, tcp, "localhost")
             obstruction.rmdir()
+            # An interrupted pointer swap can leave a dangling temporary link.
+            # Reserve its number while keeping the previous generation readable.
+            obstruction.symlink_to("gen-0000000000000002")
             ca.mode = "success"
             assert request("renew", 202) == {"queued": True}
             ready = wait_for(request, "ready")
             assert ready["generation"] == initial["generation"] + 1
             assert ready["active_cert"] == "sha256:" + ca.issued.fingerprint(hashes.SHA256()).hex()
-            assert current.resolve() != old and challenge(ca.http_port)[0] == 404
+            assert current.resolve().name == "gen-0000000000000003"
+            assert bootstrap.is_file() and not obstruction.is_symlink()
+            assert challenge(ca.http_port)[0] == 404
             verify_h3(base / "ca.pem", tcp)
         orders = ca.orders
         installed = current.resolve()

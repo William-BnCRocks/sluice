@@ -196,13 +196,24 @@ fn scanMaxExistingGenSeq(io: Io, dir: Dir, publication: Publication) u64 {
     var iter_dir = dir.openDir(io, ".", .{ .iterate = true }) catch return 0;
     defer iter_dir.close(io);
     var it = iter_dir.iterateAssumeFirstIteration();
+    // A failed swap can leave only its temporary pointer. Skip that sequence,
+    // but let unexpected entries such as directories fail publication.
+    const marker = publication == .bootstrap or builtin.os.tag == .windows;
+    const tmp_prefix: []const u8 = if (marker) current_marker_tmp_prefix else current_tmp_prefix;
+    const tmp_kind: Io.File.Kind = if (marker) .file else .sym_link;
     var max_seq: u64 = 0;
     while (it.next(io) catch null) |entry| {
-        const name = if (publication == .bootstrap and std.mem.startsWith(u8, entry.name, current_marker_tmp_prefix))
-            entry.name[current_marker_tmp_prefix.len..]
+        if (parseGenSeq(entry.name)) |seq| {
+            max_seq = @max(max_seq, seq);
+            continue;
+        }
+        if (publication == .repair or !std.mem.startsWith(u8, entry.name, tmp_prefix)) continue;
+        const seq = parseGenSeq(entry.name[tmp_prefix.len..]) orelse continue;
+        const kind = if (entry.kind == .unknown)
+            (iter_dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind
         else
-            entry.name;
-        if (parseGenSeq(name)) |seq| max_seq = @max(max_seq, seq);
+            entry.kind;
+        if (kind == tmp_kind) max_seq = @max(max_seq, seq);
     }
     return max_seq;
 }
@@ -969,6 +980,37 @@ test "interrupted marker publication reserves its sequence even without its gene
     try std.testing.expect(published.sync_error == null);
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("gen-0000000000000002", (try readActiveGenName(io, tmp.dir, &buf)).?);
+}
+
+test "renewal skips a stale temporary pointer without its generation and retains the previous pair" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try saveCertPairAtomic(io, tmp.dir, "old-cert", "old-key");
+
+    const missing = "gen-0000000000000002";
+    if (comptime builtin.os.tag == .windows) {
+        try writeFileAtomic(io, tmp.dir, current_marker_tmp_prefix ++ missing, missing);
+    } else {
+        try tmp.dir.symLink(io, missing, current_tmp_prefix ++ missing, .{ .is_directory = true });
+    }
+
+    const published = try publishCertPair(io, tmp.dir, "new-cert", "new-key");
+    try std.testing.expect(published.sync_error == null);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("gen-0000000000000003", (try readActiveGenName(io, tmp.dir, &buf)).?);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, missing, .{}));
+
+    var cert: [64]u8 = undefined;
+    var key: [64]u8 = undefined;
+    const active = try loadCertPair(io, tmp.dir, &cert, &key);
+    try std.testing.expectEqualStrings("new-cert", cert[0..active.cert_len]);
+    try std.testing.expectEqualStrings("new-key", key[0..active.key_len]);
+    var previous = try tmp.dir.openDir(io, "gen-0000000000000001", .{});
+    defer previous.close(io);
+    const retained = try loadCertPairFromDir(io, previous, &cert, &key);
+    try std.testing.expectEqualStrings("old-cert", cert[0..retained.cert_len]);
+    try std.testing.expectEqualStrings("old-key", key[0..retained.key_len]);
 }
 
 test "first publication preserves an existing generation pointer" {
