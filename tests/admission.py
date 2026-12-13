@@ -77,6 +77,13 @@ def run(binary):
         attempts.add(attempt)
         return control, attempt
 
+    def check_count(expected):
+        status, _, metrics = request("/metrics", auth)
+        assert status == 200
+        series = b'sluice_route_request_duration_seconds_count{route="/",host="app.test",upstream="admission"}'
+        samples = [line.split()[1] for line in metrics.splitlines() if line.startswith(series)]
+        assert samples == [str(expected).encode()], samples
+
     def grant(target):
         control, attempt = accept(target)
         client, peer = socket.socketpair()
@@ -135,7 +142,9 @@ def run(binary):
             pending = worker.submit(request)
             read_head(peer)
             live = publish(second)
+            check_count(1)
             finish(peer, pending)
+            check_count(2)
             assert control.recv(1) == peer.recv(1) == b""
             pending = worker.submit(request)
             control, peer = grant(second)
