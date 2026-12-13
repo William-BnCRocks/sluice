@@ -58,6 +58,8 @@ pub const Routing = struct {
             for (table.exact_routes[0..table.exact_count]) |*route| {
                 keys[len] = if (route.is_static)
                     meters.Key.initStatic(route.host.slice(), route.path_prefix.slice(), route.static_dir.slice())
+                else if (route.admission_target) |target|
+                    meters.Key.initAdmission(route.host.slice(), route.path_prefix.slice(), target)
                 else
                     meters.Key.init(route.host.slice(), route.path_prefix.slice(), route.upstream_host.slice(), route.upstream_port);
                 len += 1;
@@ -66,6 +68,8 @@ pub const Routing = struct {
                 const route = &table.wildcard_route;
                 keys[len] = if (route.is_static)
                     meters.Key.initStatic(route.host.slice(), route.path_prefix.slice(), route.static_dir.slice())
+                else if (route.admission_target) |target|
+                    meters.Key.initAdmission(route.host.slice(), route.path_prefix.slice(), target)
                 else
                     meters.Key.init(route.host.slice(), route.path_prefix.slice(), route.upstream_host.slice(), route.upstream_port);
                 len += 1;

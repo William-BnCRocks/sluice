@@ -447,6 +447,12 @@ pub fn dispatchPumpRequestWithOptions(
                         queued = true;
                         return;
                     }
+                    // Admission can never cross into the synchronous TCP relay.
+                    if (proxy_route.admission_target != null) {
+                        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                        proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "admission unavailable");
+                        return;
+                    }
                     if (ev.body_streaming) {
                         pump.abortRequestBody(ev.conn_id, ev.stream_id);
                         proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 413, "payload too large");

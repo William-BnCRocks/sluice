@@ -53,6 +53,14 @@ pub const Key = struct {
     path: snap.BoundedBytes(snap.path_bytes_max) = .{},
     upstream: snap.BoundedBytes(snap.upstream_host_bytes_max) = .{},
     port: u16 = 0,
+    admission_target: ?[16]u8 = null,
+
+    pub fn initAdmission(host: []const u8, path: []const u8, target: [16]u8) Key {
+        // Reset counters on replacement without exporting per-launch IDs.
+        var key = init(host, path, "admission", 0);
+        key.admission_target = target;
+        return key;
+    }
 
     pub fn init(host: []const u8, path: []const u8, upstream: []const u8, port: u16) Key {
         var key: Key = .{ .port = port };
@@ -71,7 +79,8 @@ pub const Key = struct {
     }
 
     fn eql(a: *const Key, b: *const Key) bool {
-        return a.port == b.port and std.mem.eql(u8, a.host.slice(), b.host.slice()) and
+        return std.meta.eql(a.admission_target, b.admission_target) and
+            a.port == b.port and std.mem.eql(u8, a.host.slice(), b.host.slice()) and
             std.mem.eql(u8, a.path.slice(), b.path.slice()) and std.mem.eql(u8, a.upstream.slice(), b.upstream.slice());
     }
 };
