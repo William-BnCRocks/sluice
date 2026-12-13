@@ -56,18 +56,11 @@ pub const Routing = struct {
         if (self.managed_routes) |*control| {
             const table = control.active.table;
             for (table.exact_routes[0..table.exact_count]) |*route| {
-                keys[len] = if (route.is_static)
-                    meters.Key.initStatic(route.host.slice(), route.path_prefix.slice(), route.static_dir.slice())
-                else
-                    meters.Key.init(route.host.slice(), route.path_prefix.slice(), route.upstream_host.slice(), route.upstream_port);
+                keys[len] = meters.Key.initManaged(route);
                 len += 1;
             }
             if (table.has_wildcard) {
-                const route = &table.wildcard_route;
-                keys[len] = if (route.is_static)
-                    meters.Key.initStatic(route.host.slice(), route.path_prefix.slice(), route.static_dir.slice())
-                else
-                    meters.Key.init(route.host.slice(), route.path_prefix.slice(), route.upstream_host.slice(), route.upstream_port);
+                keys[len] = meters.Key.initManaged(&table.wildcard_route);
                 len += 1;
             }
         } else {

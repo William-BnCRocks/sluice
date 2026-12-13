@@ -61,6 +61,8 @@ pub const Config = struct {
     /// `route_control`. When null, `route_control` fails closed and refuses
     /// any route table containing a `static_dir` target.
     static_root: ?[]const u8 = null,
+    /// Trusted Linux provider directory. Routes supply only opaque target IDs.
+    admission_dir: ?[]const u8 = null,
     cors_origin: ?[]const u8 = null,
     origin_queue_prototype: bool = false,
     disable_origin_queue: bool = false,
@@ -419,6 +421,12 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         if (sroot.len == 0 or std.mem.indexOfScalar(u8, sroot, 0) != null) return error.InvalidStaticRoot;
     }
 
+    if (config.admission_dir) |dir| {
+        if (builtin.os.tag != .linux) return error.AdmissionUnsupported;
+        if (disable_origin_queue or routes_path == null) return error.AdmissionRequiresManagedQueue;
+        try core_io.admission.validateDirectory(dir);
+    }
+
     if (routes_path) |path| {
         if (routing.proxy_config.route_count != 0) return error.CompetingProxyTables;
         const raw = try state.routes.readDocument(allocator, io, path);
@@ -426,6 +434,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         var why: ?http_server.route_preview.Diagnostic = null;
         routing.managed_routes = state.routes.Control.initWithOptions(allocator, io, path, raw, &why, .{
             .allow_static_routes = static_root != null,
+            .allow_admission_routes = config.admission_dir != null,
         }) catch |err| {
             if (why) |v| std.debug.print("route {d}: {s}\n", .{ v.route_index, v.reason });
             return err;
@@ -548,6 +557,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     if (!disable_origin_queue and (origin_queue_prototype or routing.managed_routes != null or routing.proxy_config.route_count > 0)) {
         const scheduler = try allocator.create(state.origin_queue.Scheduler);
         scheduler.* = .{
+            .admission_dir = config.admission_dir,
             .timeout_ns = @as(i64, io_timeout_ms) * std.time.ns_per_ms,
             .connect_timeout_ns = @as(i64, @min(io_timeout_ms, proxy_relay.default_connect_timeout_ms)) * std.time.ns_per_ms,
         };

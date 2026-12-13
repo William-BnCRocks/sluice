@@ -54,6 +54,15 @@ pub const Key = struct {
     upstream: snap.BoundedBytes(snap.upstream_host_bytes_max) = .{},
     port: u16 = 0,
 
+    pub fn initManaged(route: *const snap.IngressRoute) Key {
+        const host = route.host.slice();
+        const path = route.path_prefix.slice();
+        if (route.is_static) return initStatic(host, path, route.static_dir.slice());
+        // Slot identity follows exported labels across admission target rotations.
+        if (route.admission_target != null) return init(host, path, "admission", 0);
+        return init(host, path, route.upstream_host.slice(), route.upstream_port);
+    }
+
     pub fn init(host: []const u8, path: []const u8, upstream: []const u8, port: u16) Key {
         var key: Key = .{ .port = port };
         key.host.setLower(host) catch unreachable;
@@ -317,6 +326,38 @@ test "a held request retains its route meter across replacement and reordering" 
     registry.finish(aborted, 5, true);
     try std.testing.expectEqual(@as(u64, 1), registry.slots[quick.proxy].counts.canceled);
     try std.testing.expectEqual(@as(u64, 1), registry.slots[quick.proxy].counts.hist.total_count);
+}
+
+test "admission target replacement keeps one cumulative series including late completions" {
+    const registry = try std.testing.allocator.create(Registry);
+    defer std.testing.allocator.destroy(registry);
+    registry.* = .{};
+    var route: snap.IngressRoute = .{ .admission_target = @as([16]u8, @splat(1)) };
+    try route.host.set("app.example");
+    try route.path_prefix.set("/api");
+    registry.install(&.{Key.initManaged(&route)});
+    registry.finish(registry.borrow(0), 1, false);
+    registry.finish(registry.borrow(0), 0, true);
+    const held = registry.borrow(0);
+
+    route.admission_target = @as([16]u8, @splat(2));
+    registry.install(&.{Key.initManaged(&route)});
+    try std.testing.expectEqual(held.proxy, registry.current[0]);
+    registry.finish(registry.borrow(0), 2, false);
+    registry.finish(registry.borrow(0), 0, true);
+    registry.finish(held, 4, false);
+
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    try registry.format(&.{}, 0, 0, &output.writer);
+    const body = output.written();
+    const series = "{route=\"/api\",host=\"app.example\",upstream=\"admission\"}";
+    const count = "sluice_route_request_duration_seconds_count" ++ series;
+    const canceled = "sluice_route_requests_canceled_total" ++ series;
+    try std.testing.expectEqual(1, std.mem.count(u8, body, count));
+    try std.testing.expectEqual(1, std.mem.count(u8, body, canceled));
+    try std.testing.expect(std.mem.indexOf(u8, body, count ++ " 3\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, canceled ++ " 2\n") != null);
 }
 
 test "Key.initStatic preserves directory case while lowercasing host" {

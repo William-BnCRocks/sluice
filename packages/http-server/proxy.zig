@@ -32,6 +32,8 @@ pub const ProxyRoute = struct {
     path_prefix: BoundedStr = .{},
     upstream_host: BoundedStr = .{},
     upstream_port: u16 = 8080,
+    /// An opaque target has no TCP fallback and requires the validated request authority.
+    admission_target: ?[16]u8 = null,
     strip_prefix: bool = false,
     /// Preserves the incoming `Host` header by default; set false to rewrite `Host` to `{upstream_host}:{upstream_port}`.
     preserve_host: bool = true,
@@ -470,6 +472,8 @@ fn formatUpstreamHeadImpl(
 
     // Use the single validated authority from parseHttp1Head so routing and forwarding never diverge.
     const orig_host = parsed_head.authority;
+    if (route.admission_target != null and (!route.preserve_host or orig_host == null))
+        return error.InvalidRequest;
     var existing_xff: ?[]const u8 = null;
     var had_framing_header = false;
 

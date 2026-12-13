@@ -18,6 +18,18 @@ pub const conns_per_lane: usize = 4;
 pub const queue_depth: usize = 16;
 const Event = http.stream_pump.HttpRequestEvent;
 const Endpoint = std.Io.net.Ip4Address;
+const Destination = union(enum) {
+    tcp: Endpoint,
+    // A publication fences individual jobs and grants, not lane capacity.
+    admitted: [16]u8,
+
+    fn matches(self: Destination, other: Destination) bool {
+        return switch (self) {
+            .tcp => |ip| other == .tcp and ip.port == other.tcp.port and std.mem.eql(u8, &ip.bytes, &other.tcp.bytes),
+            .admitted => |key| other == .admitted and std.meta.eql(key, other.admitted),
+        };
+    }
+};
 
 pub const Result = union(enum) {
     canceled,
@@ -314,6 +326,8 @@ pub fn http1Response(raw: []u8, method: wire.Method, allow_origin: ?[]const u8, 
 const UpstreamConn = struct {
     generation: [34]u8 = undefined,
     fd: ?core_io.poller.SocketHandle = null,
+    // The exchange owns the grant even while the data socket is idle.
+    dial: ?core_io.admission.Dial = null,
     phase: enum { connecting, writing, writing_body, reading, tunneling, h2c } = .connecting,
     phase_since: i64 = 0,
     last_use: i64 = 0,
@@ -342,6 +356,13 @@ const UpstreamConn = struct {
         self.h2c_submitted = false;
         if (self.fd) |sock| core_io.nb_connect.closeNonBlockingSocket(sock);
         self.fd = null;
+        if (self.dial) |*dial| dial.deinit();
+        self.dial = null;
+    }
+
+    fn revoked(self: *UpstreamConn) bool {
+        // Before grant, readability signals a response for poll() to consume.
+        return self.fd != null and self.dial != null and self.dial.?.revoked();
     }
 
     fn resetTransfer(self: *UpstreamConn, index: usize, now: i64) void {
@@ -361,8 +382,11 @@ const UpstreamConn = struct {
         self.phase_since = now;
     }
 
-    fn start(self: *UpstreamConn, endpoint: Endpoint, index: usize, now: i64, upstream_h2c: bool) !void {
+    fn start(self: *UpstreamConn, driver: SocketDriver, lane: *Lane, index: usize, now: i64) !void {
+        const job = &lane.pending[index].?;
+        const upstream_h2c = job.upstream_h2c;
         self.resetTransfer(index, now);
+        if (self.revoked()) self.close();
         if (self.fd != null and self.is_h2c != upstream_h2c) self.close();
         if (self.fd != null and self.is_h2c and !self.h2c.canReuse()) self.close();
         // An idle socket with pending bytes or EOF is never lent to a request.
@@ -373,7 +397,16 @@ const UpstreamConn = struct {
             self.phase = if (upstream_h2c) .h2c else .writing;
             return;
         }
-        const ip = std.Io.net.IpAddress{ .ip4 = endpoint };
+        if (lane.destination == .admitted) {
+            const dir = driver.admission_dir orelse return error.InvalidUpstream;
+            const deadline = @min(now +| job.timeouts.connect_ns, job.effectiveDeadline());
+            if (deadline <= now) return error.Timeout;
+            driver.attempt.* = try std.math.add(u64, driver.attempt.*, 1);
+            self.phase = .connecting;
+            self.dial = try core_io.admission.Dial.init(dir, lane.destination.admitted, driver.attempt.*, @intCast(deadline));
+            return;
+        }
+        const ip = std.Io.net.IpAddress{ .ip4 = lane.destination.tcp };
         switch (core_io.nb_connect.startConnectNonBlocking(ip)) {
             .connected => |sock| {
                 self.fd = sock;
@@ -985,7 +1018,7 @@ const UpstreamConn = struct {
 
 const Lane = struct {
     assigned: bool = false,
-    endpoint: Endpoint = undefined,
+    destination: Destination = undefined,
     last_use: i64 = 0,
     conns: [conns_per_lane]UpstreamConn = @splat(.{}),
     pending: [queue_depth]?Job = @splat(null),
@@ -1002,6 +1035,13 @@ const Lane = struct {
     fn isAssigned(self: *const Lane, index: usize) bool {
         for (&self.conns) |*conn| {
             if (conn.active == index) return true;
+        }
+        return false;
+    }
+
+    fn canDrain(self: *const Lane, index: usize) bool {
+        for (&self.conns) |*conn| {
+            if (conn.active == index) return conn.fd != null;
         }
         return false;
     }
@@ -1060,23 +1100,30 @@ const Lane = struct {
 };
 
 const SocketDriver = struct {
-    fn start(_: @This(), lane: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
-        try conn.start(lane.endpoint, index, now, lane.pending[index].?.upstream_h2c);
+    admission_dir: ?[]const u8,
+    attempt: *u64,
+
+    fn start(self: @This(), lane: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
+        try conn.start(self, lane, index, now);
     }
 
     fn prepareRead(_: @This(), _: *Lane, conn: *UpstreamConn, job: *const Job) !bool {
-        const sock = conn.fd.?;
         if (conn.phase == .connecting) {
-            switch (core_io.nb_connect.pollConnectNonBlocking(sock)) {
-                .connected => conn.phase = if (job.upstream_h2c) .h2c else .writing,
+            if (conn.dial) |*dial| {
+                if (comptime @import("builtin").os.tag != .linux) return error.InvalidUpstream;
+                conn.fd = try dial.poll() orelse return false;
+                if (conn.revoked()) return error.Revoked;
+            } else switch (core_io.nb_connect.pollConnectNonBlocking(conn.fd.?)) {
+                .connected => {},
                 .in_progress => return false,
                 .err => return error.ConnectFailed,
             }
+            conn.phase = if (job.upstream_h2c) .h2c else .writing;
         }
         if (conn.phase == .h2c) return true;
         if (conn.phase == .writing) {
             const remaining = job.forwarded[conn.written..job.forwarded_len];
-            switch (core_io.poller.sendNonBlocking(sock, remaining)) {
+            switch (core_io.poller.sendNonBlocking(conn.fd.?, remaining)) {
                 .bytes => |n| conn.written += n,
                 .would_block => return false,
                 .err => return error.WriteFailed,
@@ -1108,8 +1155,20 @@ fn staleConnection(err: anyerror) bool {
     return err == error.ReadFailed or err == error.WriteFailed or err == error.UpstreamClosed;
 }
 
+fn upstreamStatus(err: anyerror) u16 {
+    return switch (err) {
+        error.Deadline, error.Timeout => 504,
+        error.Busy, error.Unavailable => 503,
+        error.RequestBodyFailed => 400,
+        else => 502,
+    };
+}
+
 pub const Scheduler = struct {
     lanes: [lanes_max]Lane = @splat(.{}),
+    admission_dir: ?[]const u8 = null,
+    dial_attempt: u64 = 0,
+    publication: ?[34]u8 = null,
     sequence: u64 = 0,
     timeout_ns: i64 = request_timeout_ns,
     connect_timeout_ns: i64 = connect_timeout_ns,
@@ -1149,16 +1208,18 @@ pub const Scheduler = struct {
     pub fn submit(self: *Scheduler, route: *const http.proxy.ProxyRoute, generation: [34]u8, ev: Event, method: wire.Method, raw: []const u8, allow_origin: ?[]const u8, vary_origin: bool, admission: Admission) !void {
         if (raw.len > 20480) return error.RequestTooLarge;
         const host = route.upstream_host.slice();
-        const endpoint = Endpoint.parse(if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host, route.upstream_port) catch return error.InvalidUpstream;
+        const destination: Destination = if (route.admission_target) |target| blk: {
+            if (self.admission_dir == null) return error.InvalidUpstream;
+            break :blk .{ .admitted = target };
+        } else .{ .tcp = Endpoint.parse(if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host, route.upstream_port) catch return error.InvalidUpstream };
         var idle: ?*Lane = null;
         const lane = for (&self.lanes) |*l| {
-            if (l.assigned and l.endpoint.port == endpoint.port and
-                std.mem.eql(u8, &l.endpoint.bytes, &endpoint.bytes)) break l;
+            if (l.assigned and l.destination.matches(destination)) break l;
             if (!l.busy() and (idle == null or !l.assigned or (idle.?.assigned and l.last_use < idle.?.last_use))) idle = l;
         } else blk: {
             const l = idle orelse return error.QueueFull;
             l.close();
-            l.endpoint = endpoint;
+            l.destination = destination;
             l.assigned = true;
             break :blk l;
         };
@@ -1238,25 +1299,50 @@ pub const Scheduler = struct {
         }
     }
 
+    /// Either admin listener can publish between ticks. Reclaim stale work
+    /// before the first request competes for a lane in the new publication.
+    pub fn preparePublication(self: *Scheduler, generation: [34]u8, handoff: anytype) void {
+        if (self.admission_dir == null) return;
+        if (self.publication) |prior| {
+            if (std.mem.eql(u8, &prior, &generation)) return;
+        }
+        self.publication = generation;
+        for (&self.lanes) |*lane| {
+            if (!lane.assigned or lane.destination != .admitted) continue;
+            for (&lane.pending, 0..) |*entry, i| {
+                if (entry.* == null) continue;
+                const job = &entry.*.?;
+                if (std.mem.eql(u8, &job.generation, &generation) or lane.canDrain(i)) continue;
+                lane.abandon(i, handoff, if (handoff.live(job.ev)) .{ .failed = 502 } else .canceled);
+            }
+            for (&lane.conns) |*conn| {
+                if (conn.active == null and conn.fd != null and !std.mem.eql(u8, &conn.generation, &generation)) conn.close();
+            }
+        }
+    }
+
     pub fn tick(self: *Scheduler, now: i64, generation: [34]u8, handoff: anytype) void {
-        self.tickWith(now, generation, SocketDriver{}, handoff);
+        self.tickWith(now, generation, SocketDriver{ .admission_dir = self.admission_dir, .attempt = &self.dial_attempt }, handoff);
     }
 
     fn tickWith(self: *Scheduler, now: i64, generation: [34]u8, driver: anytype, handoff: anytype) void {
         for (&self.lanes) |*lane| {
+            if (!lane.assigned) continue;
             for (&lane.pending, 0..) |*entry, i| {
                 if (entry.*) |*job| {
                     if (!handoff.live(job.ev)) {
                         lane.abandon(i, handoff, .canceled);
                     } else if (now >= job.effectiveDeadline()) {
                         lane.abandon(i, handoff, .{ .failed = 504 });
+                    } else if (lane.destination == .admitted and !std.mem.eql(u8, &job.generation, &generation) and !lane.canDrain(i)) {
+                        lane.abandon(i, handoff, .{ .failed = 502 });
                     }
                 }
             }
             // A lane may still be serving several generations at one endpoint.
             for (&lane.conns) |*conn| {
                 if (conn.active != null or conn.fd == null) continue;
-                if (now - conn.last_use >= idle_timeout_ns or !std.mem.eql(u8, &conn.generation, &generation)) conn.close();
+                if (now - conn.last_use >= idle_timeout_ns or !std.mem.eql(u8, &conn.generation, &generation) or conn.revoked()) conn.close();
             }
             // Assign pending jobs to available upstream connection slots.
             while (lane.findIdleConn()) |conn| {
@@ -1264,22 +1350,29 @@ pub const Scheduler = struct {
                 const pending = &lane.pending[index].?;
                 if (conn.fd != null and (pending.ws_upgrade or !std.mem.eql(u8, &conn.generation, &pending.generation))) conn.close();
                 conn.generation = pending.generation;
-                driver.start(lane, conn, index, now) catch {
-                    lane.abandon(index, handoff, .{ .failed = 502 });
+                driver.start(lane, conn, index, now) catch |err| {
+                    lane.abandon(index, handoff, .{ .failed = upstreamStatus(err) });
                     continue;
                 };
             }
             for (&lane.conns) |*conn| {
                 const i = conn.active orelse continue;
                 const job = &lane.pending[i].?;
+                // Retirement drains only work already assigned a data stream.
+                // Control loss always fences the stream, including during drain.
+                const retired = lane.destination == .admitted and !std.mem.eql(u8, &conn.generation, &generation);
+                if (conn.revoked()) {
+                    lane.abandon(i, handoff, .{ .failed = 502 });
+                    continue;
+                }
                 const done = conn.advanceStreaming(lane, job, now, driver, handoff) catch |err| {
-                    if (conn.reused and job.retry_safe and !conn.stream_started and conn.raw_len == 0 and staleConnection(err)) {
+                    if (conn.reused and job.retry_safe and !conn.stream_started and conn.raw_len == 0 and staleConnection(err) and !retired and !conn.revoked()) {
                         job.retry_safe = false;
                         conn.close();
                         conn.active = null;
                         continue;
                     }
-                    lane.abandon(i, handoff, .{ .failed = if (err == error.Deadline) 504 else if (err == error.RequestBodyFailed) 400 else 502 });
+                    lane.abandon(i, handoff, .{ .failed = upstreamStatus(err) });
                     continue;
                 };
                 if (done) {
@@ -1314,6 +1407,249 @@ pub const Scheduler = struct {
     }
 };
 
+const TestReceipts = struct {
+    count: [queue_depth + 4]u8 = @splat(0),
+    status: [queue_depth + 4]u16 = @splat(0),
+    cancellations: [queue_depth + 4]u8 = @splat(0),
+    uploaded: usize = 0,
+    available: usize = 0,
+    reset_stream: i32 = 0,
+
+    fn live(self: *@This(), ev: Event) bool {
+        return ev.stream_id == 0 or ev.stream_id != self.reset_stream;
+    }
+
+    fn readRequestBody(self: *@This(), _: *const Job, dst: []u8) http.stream_pump.RequestBodyRead {
+        if (self.available == 0 or self.uploaded == 2) return .eof;
+        if (self.uploaded == self.available) return .would_block;
+        dst[0] = "ab"[self.uploaded];
+        self.uploaded += 1;
+        return .{ .bytes = 1 };
+    }
+
+    fn beginStream(self: *@This(), job: *const Job, head: ResponseHead) !void {
+        self.status[job.ev.conn_id] = head.status;
+    }
+
+    fn canPush(_: *@This(), _: *const Job) bool {
+        return true;
+    }
+
+    fn pushBody(_: *@This(), _: *const Job, data: []const u8) !usize {
+        return data.len;
+    }
+
+    fn finishStream(self: *@This(), job: *const Job) void {
+        self.count[job.ev.conn_id] += 1;
+    }
+
+    fn abortStream(self: *@This(), job: *const Job) void {
+        self.cancellations[job.ev.conn_id] += 1;
+        self.count[job.ev.conn_id] += 1;
+    }
+
+    fn complete(self: *@This(), job: *const Job, result: Result) void {
+        const id = job.ev.conn_id;
+        switch (result) {
+            .canceled => self.cancellations[id] += 1,
+            .failed => |status| self.status[id] = status,
+        }
+        self.count[id] += 1;
+    }
+};
+
+test "publication reclaims all queued lanes before the first new submission" {
+    const t = std.testing;
+    const sched = try t.allocator.create(Scheduler);
+    defer t.allocator.destroy(sched);
+    var h = TestReceipts{};
+    sched.* = .{ .admission_dir = "/tmp" };
+    defer sched.deinit(&h);
+    const raw = "GET / HTTP/1.1\r\nHost: fixture\r\n\r\n";
+    const admission: Admission = .{ .started = .{ .nanoseconds = 1 }, .epoch_ns = 0 };
+    var ev: Event = .{ .conn_id = 0, .slot_idx = 0, .raw_len = raw.len, .now_ns = 1 };
+    const old: [34]u8 = @splat('a');
+    const new: [34]u8 = @splat('b');
+    sched.preparePublication(old, &h);
+    var route = http.proxy.ProxyRoute{ .upstream_port = 0 };
+    try route.path_prefix.set("/");
+    for (0..lanes_max) |i| {
+        ev.conn_id = @intCast(i);
+        route.admission_target = @as([16]u8, @splat(@intCast(i)));
+        try sched.submit(&route, old, ev, .GET, raw, null, false, admission);
+    }
+    var tcp = http.proxy.ProxyRoute{ .upstream_port = 9001 };
+    try tcp.upstream_host.set("127.0.0.1");
+    try tcp.path_prefix.set("/");
+    ev.conn_id = lanes_max;
+    try t.expectError(error.QueueFull, sched.submit(&tcp, old, ev, .GET, raw, null, false, admission));
+    sched.preparePublication(new, &h);
+    try sched.submit(&tcp, new, ev, .GET, raw, null, false, admission);
+    sched.preparePublication(new, &h);
+    for (0..lanes_max) |i| {
+        try t.expectEqual(1, h.count[i]);
+        try t.expectEqual(502, h.status[i]);
+    }
+    try t.expectEqual(0, h.count[lanes_max]);
+}
+
+test "admission pool isolates publication and target, drains uploads and fences idle and active grants" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const Case = enum { idle, active, drain, retired_grant, timeout, cancel, isolation, retry, retired_retry };
+    const old: [34]u8 = @splat('a');
+    const new: [34]u8 = @splat('b');
+    const get = "GET / HTTP/1.1\r\nHost: fixture\r\n\r\n";
+    const post = "POST / HTTP/1.1\r\nHost: fixture\r\nContent-Length: 2\r\n\r\n";
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    const sched = try t.allocator.create(Scheduler);
+    defer t.allocator.destroy(sched);
+    for ([_]Case{ .idle, .active, .drain, .retired_grant, .timeout, .cancel, .isolation, .retry, .retired_retry }) |case| {
+        var server = try core_io.admission.TestProvider.init();
+        defer server.deinit();
+        var h = TestReceipts{};
+        sched.* = .{};
+        defer sched.deinit(&h);
+        var route = http.proxy.ProxyRoute{ .upstream_port = 0, .admission_target = server.target };
+        try route.path_prefix.set("/");
+        const now: i64 = @intCast(core_io.admission.nowNs());
+        const admission: Admission = .{ .started = .{ .nanoseconds = now }, .epoch_ns = 0 };
+        var ev: Event = .{ .conn_id = 0, .slot_idx = 0, .raw_len = get.len, .now_ns = now };
+        try t.expectError(error.InvalidUpstream, sched.submit(&route, old, ev, .GET, get, null, false, admission));
+        sched.admission_dir = server.dir();
+        if (case == .drain) {
+            ev.body_streaming = true;
+            ev.content_length = 2;
+            ev.raw_len = post.len;
+            h.available = 1;
+            try sched.submit(&route, old, ev, .POST, post, null, false, admission);
+        } else {
+            try sched.submit(&route, old, ev, .GET, get, null, false, admission);
+        }
+        sched.tick(now, old, &h);
+        try server.grant();
+        var buf: [1024]u8 = undefined;
+        if (case == .retired_grant or case == .timeout or case == .cancel) {
+            if (case == .cancel) sched.cancel(0, &h);
+            const tick_ns = if (case == .timeout) now + connect_timeout_ns else now + 1;
+            sched.tick(tick_ns, if (case == .retired_grant) new else old, &h);
+            const expected: u16 = switch (case) {
+                .retired_grant => 502,
+                .timeout => 504,
+                else => 0,
+            };
+            try t.expectEqual(expected, h.status[0]);
+            try t.expectEqual(1, h.count[0]);
+            try t.expect(!sched.busy());
+            try t.expect(core_io.poller.recvNonBlocking(server.stream, &buf) == .eof);
+            continue;
+        }
+        sched.tick(now + 1, old, &h);
+        const received = core_io.poller.recvNonBlocking(server.stream, &buf);
+        try t.expect(received == .bytes);
+        if (case == .drain) {
+            try t.expect(std.mem.endsWith(u8, buf[0..received.bytes], "\r\n\r\na"));
+            // Fill the remaining slots with pending dials and leave one queued.
+            for (1..conns_per_lane + 1) |id| {
+                ev.conn_id = @intCast(id);
+                try sched.submit(&route, old, ev, .POST, post, null, false, admission);
+            }
+            sched.tick(now + 2, old, &h);
+            try t.expectEqual(conns_per_lane, sched.dial_attempt);
+            // Keep the partial upload alive across more publications than
+            // there are lanes. Each new job shares its target's lane.
+            for (0..lanes_max + 1) |i| {
+                const tag: [34]u8 = @splat(@intCast(i));
+                sched.preparePublication(tag, &h);
+                ev.conn_id = @intCast(conns_per_lane + 1 + i);
+                try sched.submit(&route, tag, ev, .POST, post, null, false, admission);
+                var busy_lanes: usize = 0;
+                for (&sched.lanes) |*lane| {
+                    if (lane.busy()) busy_lanes += 1;
+                }
+                try t.expectEqual(1, busy_lanes);
+                try t.expectEqual(0, h.count[0]);
+            }
+            sched.preparePublication(new, &h);
+            for (conns_per_lane + 1..conns_per_lane + lanes_max + 2) |id| {
+                try t.expectEqual(1, h.count[id]);
+                try t.expectEqual(502, h.status[id]);
+            }
+            h.available = 2;
+            sched.tick(now + 3, new, &h);
+            try t.expectEqual(1, core_io.poller.recvNonBlocking(server.stream, &buf).bytes);
+            try t.expectEqual('b', buf[0]);
+            for (1..conns_per_lane + 1) |id| {
+                try t.expectEqual(502, h.status[id]);
+                try t.expectEqual(1, h.count[id]);
+            }
+        }
+        try t.expectEqual(reply.len, core_io.poller.sendNonBlocking(server.stream, reply).bytes);
+        sched.tick(now + 4, if (case == .drain) new else old, &h);
+        try t.expectEqual(200, h.status[0]);
+        try t.expectEqual(1, h.count[0]);
+        try t.expect(!sched.busy());
+        if (case == .drain) {
+            try t.expect(core_io.poller.recvNonBlocking(server.control, &buf) == .eof);
+            try t.expect(core_io.poller.recvNonBlocking(server.stream, &buf) == .eof);
+            continue;
+        }
+        try t.expect(core_io.poller.recvNonBlocking(server.control, &buf) == .would_block);
+        ev.conn_id = 1;
+        if (case == .isolation) {
+            var other = route;
+            other.admission_target.?[0] ^= 1;
+            try sched.submit(&other, old, ev, .GET, get, null, false, admission);
+            sched.tick(now + 5, old, &h);
+            try t.expectEqual(503, h.status[1]);
+            try t.expect(core_io.poller.recvNonBlocking(server.stream, &buf) == .would_block);
+            ev.conn_id = 2;
+            try sched.submit(&route, new, ev, .GET, get, null, false, admission);
+            sched.tick(now + 6, new, &h);
+            try t.expectEqual(3, sched.dial_attempt);
+            try t.expect(core_io.poller.recvNonBlocking(server.stream, &buf) == .eof);
+            sched.cancel(2, &h);
+        } else {
+            if (case != .idle) {
+                try sched.submit(&route, old, ev, .GET, get, null, false, admission);
+                sched.tick(now + 5, old, &h);
+                try t.expect(core_io.poller.recvNonBlocking(server.stream, &buf) == .bytes);
+            }
+            if (case == .retry or case == .retired_retry) {
+                // Lose the data stream alone after a reused GET. A fresh
+                // attempt is allowed only if the publication is still live.
+                core_io.nb_connect.closeNonBlockingSocket(server.stream);
+                server.stream = -1;
+                sched.tick(now + 6, old, &h);
+                try t.expectEqual(0, h.count[1]);
+                try t.expect(core_io.poller.recvNonBlocking(server.control, &buf) == .eof);
+                sched.tick(now + 7, if (case == .retry) old else new, &h);
+                if (case == .retry) {
+                    try t.expectEqual(2, sched.dial_attempt);
+                    try t.expect(sched.busy());
+                    sched.cancel(1, &h);
+                } else {
+                    try t.expectEqual(1, sched.dial_attempt);
+                    try t.expectEqual(502, h.status[1]);
+                }
+                try t.expectEqual(1, h.count[1]);
+                try t.expect(!sched.busy());
+                continue;
+            }
+            server.revoke();
+            sched.tick(now + 6, old, &h);
+            sched.tick(now + 7, old, &h);
+            try t.expectEqual(1, sched.dial_attempt);
+            try t.expect(core_io.poller.recvNonBlocking(server.stream, &buf) == .eof);
+            if (case == .active) {
+                try t.expectEqual(502, h.status[1]);
+                try t.expectEqual(1, h.count[1]);
+            }
+        }
+        try t.expect(!sched.busy());
+    }
+}
+
 test "held origin leaves capacity for another origin, supports same-origin concurrency, and expires once across route changes" {
     const Pair = @import("core_io").SimStreamPair;
     const Driver = struct {
@@ -1324,7 +1660,7 @@ test "held origin leaves capacity for another origin, supports same-origin concu
         fn start(self: *@This(), lane: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
             conn.resetTransfer(index, now);
             conn.phase = .reading;
-            self.started_on[lane.pending[index].?.ev.conn_id] = lane.endpoint.port;
+            self.started_on[lane.pending[index].?.ev.conn_id] = lane.destination.tcp.port;
         }
 
         fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
@@ -1336,54 +1672,10 @@ test "held origin leaves capacity for another origin, supports same-origin concu
         }
 
         fn recv(self: *@This(), lane: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
-            const pair = if (lane.endpoint.port == 8001) self.slow else self.fast;
+            const pair = if (lane.destination.tcp.port == 8001) self.slow else self.fast;
             const n = pair.endpoint(.a).read(dst) catch return .would_block;
             if (n == 0) return .eof;
             return .{ .bytes = n };
-        }
-    };
-    const Receipts = struct {
-        count: [queue_depth + 4]u8 = @splat(0),
-        status: [queue_depth + 4]u16 = @splat(0),
-        cancellations: [queue_depth + 4]u8 = @splat(0),
-        reset_stream: i32 = 0,
-
-        fn live(self: *@This(), ev: Event) bool {
-            return ev.stream_id == 0 or ev.stream_id != self.reset_stream;
-        }
-
-        fn readRequestBody(_: *@This(), _: *const Job, _: []u8) http.stream_pump.RequestBodyRead {
-            return .eof;
-        }
-
-        fn beginStream(self: *@This(), job: *const Job, head: ResponseHead) !void {
-            self.status[job.ev.conn_id] = head.status;
-        }
-
-        fn canPush(_: *@This(), _: *const Job) bool {
-            return true;
-        }
-
-        fn pushBody(_: *@This(), _: *const Job, data: []const u8) !usize {
-            return data.len;
-        }
-
-        fn finishStream(self: *@This(), job: *const Job) void {
-            self.count[job.ev.conn_id] += 1;
-        }
-
-        fn abortStream(self: *@This(), job: *const Job) void {
-            self.cancellations[job.ev.conn_id] += 1;
-            self.count[job.ev.conn_id] += 1;
-        }
-
-        fn complete(self: *@This(), job: *const Job, result: Result) void {
-            const id = job.ev.conn_id;
-            switch (result) {
-                .canceled => self.cancellations[id] += 1,
-                .failed => |status| self.status[id] = status,
-            }
-            self.count[id] += 1;
         }
     };
     const scheduler = try std.testing.allocator.create(Scheduler);
@@ -1394,7 +1686,7 @@ test "held origin leaves capacity for another origin, supports same-origin concu
     var slow_pair = try Pair.init(&slow_buf);
     var fast_pair = try Pair.init(&fast_buf);
     var driver: Driver = .{ .slow = &slow_pair, .fast = &fast_pair };
-    var receipts: Receipts = .{};
+    var receipts: TestReceipts = .{};
     defer scheduler.deinit(&receipts);
     const admission: Admission = .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 };
     var slow = http.proxy.ProxyRoute{ .upstream_port = 8001 };

@@ -71,6 +71,7 @@ pub const RouteSpec = struct {
     path_prefix: []const u8 = "/",
     upstream_host: []const u8 = "",
     upstream_port: u16 = 0,
+    admission_target: ?[16]u8 = null,
     /// Relative static directory under the operator-configured `--static-root` jail.
     /// Mutually exclusive with `upstream_host` / `upstream_port`.
     static_dir: ?[]const u8 = null,
@@ -126,6 +127,7 @@ pub const IngressRoute = struct {
     path_prefix: BoundedBytes(path_bytes_max) = .{},
     upstream_host: BoundedBytes(upstream_host_bytes_max) = .{},
     upstream_port: u16 = 0,
+    admission_target: ?[16]u8 = null,
     static_dir: BoundedBytes(static_dir_bytes_max) = .{},
     is_static: bool = false,
     spa_fallback: bool = false,
@@ -336,8 +338,11 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
 
     const has_static = spec.static_dir != null;
     const has_upstream = spec.upstream_host.len != 0 or spec.upstream_port != 0;
-    if (has_static and has_upstream) return .conflicting_route_target;
-    if (has_static) {
+    if (spec.admission_target != null) {
+        if (has_static or has_upstream or spec.spa_fallback or spec.l4_passthrough or
+            spec.proxy_v2_write or !spec.preserve_host) return .conflicting_route_target;
+    } else if (has_static) {
+        if (has_upstream) return .conflicting_route_target;
         if (spec.enforce_route_timeout or spec.override_connect_timeout or spec.override_idle_timeout or
             spec.l4_passthrough or spec.allow_websocket or spec.upstream_h2c or spec.proxy_v2_write or spec.strip_prefix)
         {
@@ -441,6 +446,7 @@ pub const IngressSnapshot = struct {
             dst.* = .{
                 .is_wildcard = is_wc,
                 .upstream_port = if (spec.static_dir != null) 0 else spec.upstream_port,
+                .admission_target = spec.admission_target,
                 .is_static = spec.static_dir != null,
                 .spa_fallback = spec.spa_fallback,
                 .strip_prefix = spec.strip_prefix,
@@ -576,7 +582,7 @@ pub const RoutePin = struct {
 };
 
 fn routeMatchesUpstream(route: *const IngressRoute, clean_host: []const u8, port: u16) bool {
-    if (route.is_static or route.upstream_port != port) return false;
+    if (route.is_static or route.admission_target != null or route.upstream_port != port) return false;
     return std.ascii.eqlIgnoreCase(route.upstream_host.slice(), clean_host);
 }
 

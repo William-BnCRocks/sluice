@@ -11,6 +11,7 @@ pub const os_driver = @import("os_driver.zig");
 pub const unix_listener = @import("unix_listener.zig");
 pub const poller = @import("poller.zig");
 pub const nb_connect = @import("nb_connect.zig");
+pub const admission = @import("admission.zig");
 pub const Poller = poller.Poller;
 pub const AcceptError = poller.AcceptError;
 pub const AcceptOutcome = poller.AcceptOutcome;
@@ -1073,6 +1074,7 @@ test {
     _ = os_driver;
     _ = poller;
     _ = nb_connect;
+    _ = admission;
     _ = pump;
     _ = tcp_pump;
     _ = SimStreamPair;

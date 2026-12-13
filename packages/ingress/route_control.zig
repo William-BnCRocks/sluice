@@ -16,11 +16,7 @@ fn freshTag(io: std.Io) !Tag {
     return tag;
 }
 
-pub const InitOptions = struct {
-    /// Permit per-route `static_dir` targets (must only be enabled when the
-    /// operator configures `--static-root` / `Config.static_root`).
-    allow_static_routes: bool = false,
-};
+pub const InitOptions = preview.CompileOptions;
 
 pub const StaticRoute = struct {
     path_prefix: http.snapshot.BoundedBytes(http.snapshot.path_bytes_max) = .{},
@@ -65,7 +61,7 @@ pub const PublicationHeaders = struct {
 pub const Control = struct {
     gpa: Allocator,
     startup_path: []const u8,
-    allow_static_routes: bool = false,
+    options: InitOptions,
     active: Prepared,
     tag: Tag,
     previous: ?Tag = null,
@@ -88,8 +84,8 @@ pub const Control = struct {
         return .{
             .gpa = gpa,
             .startup_path = startup_path,
-            .allow_static_routes = options.allow_static_routes,
-            .active = try Prepared.init(gpa, raw, why, .{ .allow_static_routes = options.allow_static_routes }),
+            .options = options,
+            .active = try Prepared.init(gpa, raw, why, options),
             .tag = tag,
         };
     }
@@ -133,6 +129,7 @@ pub const Control = struct {
         }
         var result = http.proxy.ProxyRoute{
             .upstream_port = route.upstream_port,
+            .admission_target = route.admission_target,
             .strip_prefix = route.strip_prefix,
             .preserve_host = route.preserve_host,
             .allow_websocket = route.allow_websocket,
@@ -187,7 +184,7 @@ pub const Control = struct {
         }
         const raw = staged orelse body;
         var why: ?preview.Diagnostic = null;
-        const next = Prepared.init(self.gpa, raw, &why, .{ .allow_static_routes = self.allow_static_routes }) catch |err| {
+        const next = Prepared.init(self.gpa, raw, &why, self.options) catch |err| {
             const detail = if (why) |v| std.fmt.bufPrint(scratch, "{{\"route_index\":{d},\"error\":\"{s}\"}}", .{ v.route_index, v.reason }) catch unreachable else std.fmt.bufPrint(scratch, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch unreachable;
             return .{ .status = if (err == error.OutOfMemory) 503 else 400, .body = detail };
         };
@@ -270,7 +267,7 @@ pub fn offlineDiff(init: std.process.Init, old_path: []const u8, new_path: []con
         count += 1;
         table.* = .{};
         var why: ?preview.Diagnostic = null;
-        preview.compileWithOptions(gpa, raw, table, &why, .{ .allow_static_routes = true }) catch |err| {
+        preview.compileWithOptions(gpa, raw, table, &why, .{ .allow_static_routes = true, .allow_admission_routes = true }) catch |err| {
             if (why) |v| std.debug.print("{s}: route {d}: {s}\n", .{ path, v.route_index, v.reason });
             return err;
         };
@@ -279,6 +276,48 @@ pub fn offlineDiff(init: std.process.Init, old_path: []const u8, new_path: []con
     var writer = std.Io.File.stdout().writer(init.io, &buffer);
     try preview.diff(gpa, tables[0], tables[1], &writer.interface);
     try writer.interface.flush();
+}
+
+test "admission opt-in survives publication and matching copies only the opaque target" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const candidate =
+        \\{"routes":[{"host":"*.example.test","path_prefix":"/api","admission_target":"00112233445566778899aabbccddeeff","strip_prefix":true,"timeout_ms":2000}]}
+    ;
+    const empty = "{\"routes\":[]}";
+    var why: ?preview.Diagnostic = null;
+    try std.testing.expectError(error.InvalidRoute, Control.init(gpa, io, "", candidate, &why));
+    try std.testing.expectEqualStrings("admission_not_configured", why.?.reason);
+    var scratch: [192]u8 = undefined;
+    for ([_]bool{ false, true }) |enabled| {
+        var control = try Control.initWithOptions(gpa, io, "", empty, &why, .{ .allow_admission_routes = enabled });
+        defer control.deinit();
+        const base = control.tag;
+        const headers = PublicationHeaders{ .base = &base, .operation_id = "apply1", .file_digest = null };
+        const expected: u16 = if (enabled) 200 else 400;
+        try std.testing.expectEqual(expected, control.handle(io, "POST", "/admin/routes/validate", candidate, headers, &scratch).status);
+        try std.testing.expectEqual(base, control.tag);
+        try std.testing.expectEqual(expected, control.handle(io, "POST", "/admin/routes/apply", candidate, headers, &scratch).status);
+        const raw = control.handle(io, "GET", "/admin/routes", "", headers, &scratch).body;
+        if (!enabled) {
+            try std.testing.expectEqual(base, control.tag);
+            try std.testing.expectEqualStrings(empty, raw);
+            continue;
+        }
+        try std.testing.expectEqualStrings(candidate, raw);
+        const route = control.match("app.example.test:443", "/api/path").?;
+        try std.testing.expectEqualStrings("00112233445566778899aabbccddeeff", &std.fmt.bytesToHex(route.admission_target.?, .lower));
+        try std.testing.expectEqualStrings("", route.upstream_host.slice());
+        try std.testing.expectEqual(@as(u16, 0), route.upstream_port);
+        try std.testing.expectEqual(@as(u32, 2000), route.timeout_ms.?);
+        var output: [1024]u8 = undefined;
+        const request = "GET /api/path HTTP/1.1\r\nHost: app.example.test:443\r\n\r\n";
+        const forwarded = try http.proxy.formatUpstreamRequest(request, &route, "127.0.0.1", &output);
+        try std.testing.expect(std.mem.startsWith(u8, forwarded, "GET /path HTTP/1.1\r\nHost: app.example.test:443\r\n"));
+        var invalid = route;
+        invalid.preserve_host = false;
+        try std.testing.expectError(error.InvalidRequest, http.proxy.formatUpstreamRequest(request, &invalid, "127.0.0.1", &output));
+    }
 }
 
 test "control fails closed on static_dir without static_root and allows it when enabled" {

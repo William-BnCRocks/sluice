@@ -277,6 +277,16 @@ Start the TLS server with `--routes-file routes.json --admin-token-file /path/to
 {"routes":[{"host":"*.example.test","upstream_host":"127.0.0.1","upstream_port":9001,"connect_timeout_ms":500,"idle_timeout_ms":3000,"timeout_ms":15000}]}
 ```
 
+On Linux, add `--admission-dir /run/providers` to let a trusted local provider supply connected streams. Restrict write access to that directory to the provider. An admission binding preserves the original Host and uses a 16-byte opaque target encoded as 32 lowercase hex digits. Omit TCP and static destination fields. The origin queue must be enabled.
+
+```json
+{"routes":[{"host":"app.example.test","admission_target":"101112131415161718191a1b1c1d1e1f","connect_timeout_ms":500}]}
+```
+
+For each dial Sluice opens a Unix seqpacket exchange at `<directory>/<target>.sock`. The 40-byte UAD1 request carries four reserved zero bytes, the target, a nonzero 64-bit attempt and an absolute 64-bit monotonic deadline in nanoseconds. Integers use big-endian order. The 16-byte UAR1 response carries a one-byte status, three reserved zero bytes and the echoed attempt. Success (0) requires exactly one connected nonblocking stream via SCM_RIGHTS. Refused (1), busy (2), timeout (3) and unavailable (4) carry no descriptors. There is no TCP fallback.
+
+The provider keeps the exchange open through idle reuse. Closing it revokes the stream. Replacing a route table retires old grants and lets assigned transfers finish. The controller can save the confirmed document and reload it on restart. Run `python3 tests/admission.py zig-out/bin/sluice-server` on Linux to exercise the complete exchange.
+
 Compare two files offline with any build profile.
 
 ```sh

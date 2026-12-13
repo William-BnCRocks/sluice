@@ -11,6 +11,27 @@ pub const CompileOptions = struct {
     /// Permit per-route `static_dir` targets (must be true only when an operator
     /// `--static-root` jail is configured, or during offline `routes diff`).
     allow_static_routes: bool = false,
+    /// Enable only with a configured admission dialer or during offline diff.
+    allow_admission_routes: bool = false,
+};
+
+// Explicit null must never silently select a TCP binding.
+const AdmissionTarget = struct {
+    hex: ?[]const u8 = null,
+
+    pub fn jsonParse(_: Allocator, source: anytype, _: std.json.ParseOptions) !AdmissionTarget {
+        const token = try source.next();
+        if (token != .string) return error.UnexpectedToken;
+        return .{ .hex = token.string };
+    }
+
+    fn decode(hex: []const u8) ?[16]u8 {
+        if (hex.len != 32) return null;
+        var target: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&target, hex) catch return null;
+        if (!std.mem.eql(u8, hex, &std.fmt.bytesToHex(target, .lower))) return null;
+        return target;
+    }
 };
 
 // A missing budget is distinct from an explicit null. Only accept integer
@@ -30,6 +51,7 @@ const Binding = struct {
     path_prefix: []const u8 = "/",
     upstream_host: ?[]const u8 = null,
     upstream_port: ?u16 = null,
+    admission_target: AdmissionTarget = .{},
     static_dir: ?[]const u8 = null,
     spa_fallback: bool = false,
     strip_prefix: bool = false,
@@ -73,25 +95,34 @@ pub fn compileWithOptions(
         }
         const has_static = r.static_dir != null;
         const has_upstream = r.upstream_host != null or r.upstream_port != null;
-        if (has_static and has_upstream) {
+        if ((has_static and has_upstream) or (r.admission_target.hex != null and (has_static or has_upstream))) {
             diagnostic.* = .{ .route_index = i, .reason = "conflicting_route_target" };
             return error.InvalidRoute;
         }
-        if (has_static) {
+        spec.* = .{
+            .host = r.host,
+            .path_prefix = r.path_prefix,
+            .static_dir = r.static_dir,
+            .spa_fallback = r.spa_fallback,
+            .strip_prefix = r.strip_prefix,
+            .preserve_host = r.preserve_host,
+            .allow_websocket = r.allow_websocket,
+            .upstream_h2c = r.upstream_h2c,
+        };
+        if (r.admission_target.hex) |hex| {
+            if (!options.allow_admission_routes) {
+                diagnostic.* = .{ .route_index = i, .reason = "admission_not_configured" };
+                return error.InvalidRoute;
+            }
+            spec.admission_target = AdmissionTarget.decode(hex) orelse {
+                diagnostic.* = .{ .route_index = i, .reason = "invalid_admission_target" };
+                return error.InvalidRoute;
+            };
+        } else if (has_static) {
             if (!options.allow_static_routes) {
                 diagnostic.* = .{ .route_index = i, .reason = "static_root_not_configured" };
                 return error.InvalidRoute;
             }
-            spec.* = .{
-                .host = r.host,
-                .path_prefix = r.path_prefix,
-                .static_dir = r.static_dir,
-                .spa_fallback = r.spa_fallback,
-                .strip_prefix = r.strip_prefix,
-                .preserve_host = r.preserve_host,
-                .allow_websocket = r.allow_websocket,
-                .upstream_h2c = r.upstream_h2c,
-            };
         } else {
             if (r.spa_fallback) {
                 diagnostic.* = .{ .route_index = i, .reason = "conflicting_route_target" };
@@ -111,16 +142,8 @@ pub fn compileWithOptions(
                     return error.InvalidRoute;
                 };
             }
-            spec.* = .{
-                .host = r.host,
-                .path_prefix = r.path_prefix,
-                .upstream_host = up_host,
-                .upstream_port = up_port,
-                .strip_prefix = r.strip_prefix,
-                .preserve_host = r.preserve_host,
-                .allow_websocket = r.allow_websocket,
-                .upstream_h2c = r.upstream_h2c,
-            };
+            spec.upstream_host = up_host;
+            spec.upstream_port = up_port;
         }
         if (r.timeout_ms.ms) |ms| {
             spec.route_timeout_ms = ms;
@@ -174,11 +197,16 @@ fn sortStrings(strings: *Strings) void {
 
 const Destination = union(enum) {
     upstream: struct { host: []const u8, port: u16 },
+    admission: [16]u8,
     static: struct { path_prefix: []const u8, static_dir: []const u8, spa_fallback: bool },
 
     pub fn jsonStringify(self: Destination, jw: anytype) !void {
         switch (self) {
             .upstream => |u| try jw.write(u),
+            .admission => |target| {
+                const hex = std.fmt.bytesToHex(target, .lower);
+                try jw.write(.{ .admission_target = @as([]const u8, &hex) });
+            },
             .static => |st| try jw.write(st),
         }
     }
@@ -186,6 +214,7 @@ const Destination = union(enum) {
 
 fn destination(route: ?*const snap.IngressRoute) ?Destination {
     const r = route orelse return null;
+    if (r.admission_target) |target| return .{ .admission = target };
     if (r.is_static) {
         return .{ .static = .{ .path_prefix = r.path_prefix.slice(), .static_dir = r.static_dir.slice(), .spa_fallback = r.spa_fallback } };
     }
@@ -198,13 +227,14 @@ fn same(a: ?Destination, b: ?Destination) bool {
     return switch (a.?) {
         .upstream => |ua| switch (b.?) {
             .upstream => |ub| ua.port == ub.port and std.mem.eql(u8, ua.host, ub.host),
-            .static => false,
+            else => false,
         },
+        .admission => |target| b.? == .admission and std.mem.eql(u8, &target, &b.?.admission),
         .static => |sa| switch (b.?) {
             .static => |sb| sa.spa_fallback == sb.spa_fallback and
                 std.mem.eql(u8, sa.path_prefix, sb.path_prefix) and
                 std.mem.eql(u8, sa.static_dir, sb.static_dir),
-            .upstream => false,
+            else => false,
         },
     };
 }
@@ -263,6 +293,55 @@ pub fn diff(gpa: Allocator, old: *const Table, new: *const Table, out: *std.Io.W
             try out.writeByte('\n');
         }
     }
+}
+
+test "admission requires canonical hex and a single destination with preserved authority" {
+    const gpa = std.testing.allocator;
+    const table = try gpa.create(Table);
+    defer gpa.destroy(table);
+    table.* = .{};
+    const opts = CompileOptions{ .allow_admission_routes = true, .allow_static_routes = true };
+    const prefix = "{\"routes\":[{\"host\":\"app.test\",\"admission_target\":";
+    const valid = "\"00112233445566778899aabbccddeeff\"";
+    const suffix = "}]}";
+    var why: ?Diagnostic = null;
+    inline for (.{ "\"\"", "\"00112233445566778899aabbccddeef\"", "\"00112233445566778899aabbccddeeff0\"", "\"00112233445566778899AABBCCDDEEFF\"", "\"00112233445566778899aabbccddeefg\"" }) |invalid| {
+        try std.testing.expectError(error.InvalidRoute, compileWithOptions(gpa, prefix ++ invalid ++ suffix, table, &why, opts));
+        try std.testing.expectEqualStrings("invalid_admission_target", why.?.reason);
+    }
+    inline for (.{ "\"upstream_host\":\"127.0.0.1\"", "\"upstream_port\":0", "\"static_dir\":\"app\"", "\"spa_fallback\":true", "\"preserve_host\":false" }) |field| {
+        try std.testing.expectError(error.InvalidRoute, compileWithOptions(gpa, prefix ++ valid ++ "," ++ field ++ suffix, table, &why, opts));
+        try std.testing.expectEqualStrings("conflicting_route_target", why.?.reason);
+    }
+    try std.testing.expectError(error.UnexpectedToken, compileWithOptions(gpa, prefix ++ "null,\"upstream_host\":\"127.0.0.1\",\"upstream_port\":80" ++ suffix, table, &why, opts));
+}
+
+test "offline diff compares admission identities and emits their canonical form" {
+    const gpa = std.testing.allocator;
+    const old = try gpa.create(Table);
+    defer gpa.destroy(old);
+    const new = try gpa.create(Table);
+    defer gpa.destroy(new);
+    old.* = .{};
+    new.* = .{};
+    var why: ?Diagnostic = null;
+    const opts = CompileOptions{ .allow_admission_routes = true };
+    const first =
+        \\{"routes":[{"host":"app.test","admission_target":"00112233445566778899aabbccddeeff"}]}
+    ;
+    const second =
+        \\{"routes":[{"host":"app.test","admission_target":"00112233445566778899aabbccddeefe"}]}
+    ;
+    try compileWithOptions(gpa, first, old, &why, opts);
+    try compileWithOptions(gpa, second, new, &why, opts);
+    var buf: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    try diff(gpa, old, new, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"before\":{\"admission_target\":\"00112233445566778899aabbccddeeff\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"after\":{\"admission_target\":\"00112233445566778899aabbccddeefe\"}") != null);
+    out = std.Io.Writer.fixed(&buf);
+    try diff(gpa, old, old, &out);
+    try std.testing.expectEqualStrings("{\"scope\":\"http_proxy_upstream_selection\"}\n", out.buffered());
 }
 
 test "exact prefix shadows the wildcard outside its own path and reordering changes nothing" {
