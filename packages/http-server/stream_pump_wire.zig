@@ -160,6 +160,7 @@ pub const RequestBodyRead = union(enum) {
 pub const HttpRequestEvent = struct {
     conn_id: ConnId,
     slot_idx: u16,
+    http1_sequence: u16 = 0,
     stream_id: i32 = 0,
     raw_len: u32,
     now_ns: i64,

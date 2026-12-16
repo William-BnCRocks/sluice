@@ -236,7 +236,11 @@ The authenticated `/metrics` scrape then includes `sluice_otlp_export_spans_tota
 
 ### Queued proxy scheduling
 
-Configured proxy routes use the TCP origin scheduler by default. It supports eight origins, four connections per origin and 16 active or queued requests per origin. A full queue returns 503. Each request keeps its admitted destination and route generation. Old connections retire when idle, including connections that finish after a route update.
+Configured proxy routes use the TCP origin scheduler by default. It supports eight origins, 16 connections per origin and 64 total requests per origin, including active transfers. A full queue returns 503. Each request keeps its admitted destination and route generation. Old connections retire when idle, including connections that finish after a route update.
+
+For sequential HTTP/1.1 requests through the queue, send `Connection: keep-alive`. Sluice can reuse the downstream TLS connection after a complete request and a fully flushed, explicitly framed response. It closes on conflicting close tokens, incomplete messages, upgrades outside the tunnel path, or ambiguous framing. Send the next request after reading the entire previous response. Pipelining is unsupported. Each request looks up the current route, even on a reused connection.
+
+Run `python3 tests/ingress_capacity.py zig-out/bin/sluice-server --switches 1000` for 32-client warm, cold and route replacement trials. The fixture checks response identity and TLS connection counts across publications.
 
 `--io-timeout-ms` defaults to 5000. Passing zero restores that default. By default, connects get at most one second, streaming progress refreshes the I/O deadline, and unused pooled sockets expire after five seconds. HTTP/2 requests routed to `upstream_h2c` can start at headers and exchange messages before the upload finishes.
 

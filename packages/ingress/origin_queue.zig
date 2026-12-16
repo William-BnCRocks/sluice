@@ -14,8 +14,10 @@ pub const connect_timeout_ns: i64 = 1 * std.time.ns_per_s;
 const idle_timeout_ns: i64 = 5 * std.time.ns_per_s;
 pub const tunnel_idle_timeout_ns: i64 = 60 * std.time.ns_per_s;
 pub const lanes_max: usize = 8;
-pub const conns_per_lane: usize = 4;
-pub const queue_depth: usize = 16;
+pub const conns_per_lane: usize = 16;
+// Active connections reference slots in this array. The 64 jobs include
+// those in flight, leaving 48 waiting slots when all connections are busy.
+pub const queue_depth: usize = 64;
 const Event = http.stream_pump.HttpRequestEvent;
 const Endpoint = std.Io.net.Ip4Address;
 const Destination = union(enum) {
@@ -48,6 +50,7 @@ pub const FormattedHead = struct {
     head: []const u8,
     chunked: bool,
     bodyless: bool,
+    keep_alive: bool = false,
 };
 
 pub const Job = struct {
@@ -58,6 +61,7 @@ pub const Job = struct {
     vary_origin: bool,
     method: wire.Method,
     downstream_http11: bool = true,
+    downstream_keep_alive: bool = false,
     req_body_streaming: bool = false,
     req_body_chunked: bool = false,
     response_status: u16 = 0,
@@ -236,6 +240,18 @@ pub fn formatHttp1ResponseHead(
     vary_origin: bool,
     out: []u8,
 ) !FormattedHead {
+    return formatProxyResponseHead(raw_head, method, downstream_http11, false, allow_origin, vary_origin, out);
+}
+
+pub fn formatProxyResponseHead(
+    raw_head: []const u8,
+    method: wire.Method,
+    downstream_http11: bool,
+    may_reuse: bool,
+    allow_origin: ?[]const u8,
+    vary_origin: bool,
+    out: []u8,
+) !FormattedHead {
     const head = try wire.parseHttp1ResponseHead(raw_head[0..@min(raw_head.len, wire.header_bytes_max)]);
     const bodyless = method == .HEAD or head.status < 200 or head.status == 204 or head.status == 304;
     const out_chunked = !bodyless and (head.chunked or head.content_length == null) and downstream_http11;
@@ -276,11 +292,18 @@ pub fn formatHttp1ResponseHead(
     if (vary_origin and !has_vary_origin) {
         try w.writeAll("Vary: Origin\r\n");
     }
-    try w.writeAll("Connection: close\r\n\r\n");
+    // Re-chunking an EOF-delimited origin response does not qualify it for reuse.
+    const keep_alive = may_reuse and downstream_http11 and
+        std.mem.startsWith(u8, head_bytes, "HTTP/1.1 ") and
+        head.status >= 200 and head.status < 400 and head.status != 204 and
+        (head.content_length != null or out_chunked and head.chunked) and
+        !(bodyless and http.proxy.isNamedInAnyConnectionHeader(head_bytes, "content-length"));
+    try w.writeAll(if (keep_alive) "Connection: keep-alive\r\n\r\n" else "Connection: close\r\n\r\n");
     return .{
         .head = w.buffered(),
         .chunked = out_chunked,
         .bodyless = bodyless,
+        .keep_alive = keep_alive,
     };
 }
 
@@ -1242,6 +1265,14 @@ pub const Scheduler = struct {
             job.req_body_chunked = ev.body_streaming and ev.content_length == null;
             job.response_status = 0;
             const head = try wire.parseHttp1Head(raw[0..@min(raw.len, wire.header_bytes_max)]);
+            const request_head = raw[0..head.body_offset];
+            // An h2c origin can send the full Content-Length before END_STREAM.
+            // A sequential HTTP/1.1 request could then arrive during the active push.
+            job.downstream_keep_alive = !route.upstream_h2c and ev.stream_id == 0 and job.downstream_http11 and
+                head.getHeader("upgrade") == null and !std.mem.eql(u8, head.methodToken(), "CONNECT") and
+                http.proxy.isNamedInAnyConnectionHeader(request_head, "keep-alive") and
+                !http.proxy.isNamedInAnyConnectionHeader(request_head, "close") and
+                !http.proxy.isNamedInAnyConnectionHeader(request_head, "upgrade");
             job.ws_upgrade = false;
             job.upstream_h2c = false;
             job.ws_key_len = 0;
@@ -1458,6 +1489,123 @@ const TestReceipts = struct {
     }
 };
 
+test "downstream persistence requires explicit framing and a clean HTTP/1.1 exchange" {
+    const fixed = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+    const chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const Case = struct {
+        raw: []const u8,
+        http11: bool = true,
+        requested: bool = true,
+        keep: bool = false,
+    };
+    var buf: [1024]u8 = undefined;
+    for ([_]Case{
+        .{ .raw = fixed, .keep = true },
+        .{ .raw = chunked, .keep = true },
+        .{ .raw = fixed, .requested = false },
+        .{ .raw = fixed, .http11 = false },
+        .{ .raw = "HTTP/1.1 200 OK\r\n\r\n" },
+        .{ .raw = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n" },
+        .{ .raw = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n" },
+    }) |case| {
+        const result = try formatProxyResponseHead(case.raw, .GET, case.http11, case.requested, null, false, &buf);
+        try std.testing.expectEqual(case.keep, result.keep_alive);
+        try std.testing.expect(std.mem.endsWith(u8, result.head, if (case.keep) "Connection: keep-alive\r\n\r\n" else "Connection: close\r\n\r\n"));
+    }
+}
+
+test "origin capacity stays bounded across HTTP configurations" {
+    try std.testing.expect(@sizeOf(Scheduler) <= 32 * 1024 * 1024);
+    try std.testing.expect(conns_per_lane >= 16 and conns_per_lane <= 32);
+    try std.testing.expect(queue_depth >= 64);
+}
+
+test "one admitted origin serves 32 concurrent requests warm, cold and across 1000 switches" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const linux = std.os.linux;
+    var server = try core_io.admission.TestProvider.init();
+    defer server.deinit();
+    try t.expectEqual(0, linux.listen(server.listener, conns_per_lane));
+    // Each peer borrows the listener and owns just its grant and data stream.
+    const Peer = struct {
+        provider: core_io.admission.TestProvider,
+
+        fn close(self: *@This()) void {
+            self.provider.revoke();
+            if (self.provider.stream >= 0) _ = linux.close(self.provider.stream);
+            self.provider.stream = -1;
+        }
+    };
+    var peers: [conns_per_lane]Peer = @splat(.{ .provider = server });
+    defer for (&peers) |*peer| peer.close();
+    const sched = try t.allocator.create(Scheduler);
+    defer t.allocator.destroy(sched);
+    sched.* = .{ .admission_dir = server.dir() };
+    var h = TestReceipts{};
+    defer sched.deinit(&h);
+    var route = http.proxy.ProxyRoute{ .upstream_port = 0, .admission_target = server.target };
+    try route.path_prefix.set("/");
+    const warm = "GET / HTTP/1.1\r\nHost: fixture\r\n\r\n";
+    const cold = "GET / HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n";
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    const closing_reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    var buf: [1024]u8 = undefined;
+    // Two warm bursts, one cold burst, then a fresh publication per burst.
+    var generation: [34]u8 = @splat(0);
+    for (0..1003) |burst| {
+        const is_cold = burst == 2;
+        const raw: []const u8 = if (is_cold) cold else warm;
+        const response: []const u8 = if (is_cold) closing_reply else reply;
+        if (burst >= 3) std.mem.writeInt(u32, generation[0..4], @intCast(burst), .big);
+        sched.preparePublication(generation, &h);
+        if (burst >= 3) {
+            for (&peers) |*peer| {
+                if (peer.provider.stream < 0) continue;
+                try t.expect(core_io.poller.recvNonBlocking(peer.provider.stream, &buf) == .eof);
+                try t.expect(core_io.poller.recvNonBlocking(peer.provider.control, &buf) == .eof);
+                peer.close();
+            }
+        }
+        h = .{};
+        const now: i64 = @intCast(core_io.admission.nowNs());
+        const admission: Admission = .{ .started = .{ .nanoseconds = now }, .epoch_ns = 0 };
+        for (0..32) |id| {
+            const ev: Event = .{ .conn_id = @intCast(id), .slot_idx = 0, .raw_len = @intCast(raw.len), .now_ns = now };
+            try sched.submit(&route, generation, ev, .GET, raw, null, false, admission);
+        }
+        const before = sched.dial_attempt;
+        for (0..32 / conns_per_lane) |_| {
+            sched.tick(now, generation, &h);
+            for (&peers) |*peer| {
+                if (peer.provider.stream < 0) try peer.provider.grant();
+            }
+            sched.tick(now, generation, &h);
+            for (&peers) |*peer| {
+                const fd = peer.provider.stream;
+                const read = core_io.poller.recvNonBlocking(fd, &buf);
+                try t.expect(read == .bytes);
+                try t.expect(std.mem.endsWith(u8, buf[0..read.bytes], "\r\n\r\n"));
+                try t.expectEqual(response.len, core_io.poller.sendNonBlocking(fd, response).bytes);
+            }
+            sched.tick(now, generation, &h);
+            if (is_cold) {
+                for (&peers) |*peer| {
+                    try t.expect(core_io.poller.recvNonBlocking(peer.provider.stream, &buf) == .eof);
+                    peer.close();
+                }
+            }
+        }
+        try t.expect(!sched.busy());
+        for (0..32) |id| {
+            try t.expectEqual(1, h.count[id]);
+            try t.expectEqual(200, h.status[id]);
+        }
+        const expected: usize = if (burst == 1) 0 else if (is_cold) 32 - conns_per_lane else conns_per_lane;
+        try t.expectEqual(expected, sched.dial_attempt - before);
+    }
+}
+
 test "publication reclaims all queued lanes before the first new submission" {
     const t = std.testing;
     const sched = try t.allocator.create(Scheduler);
@@ -1550,6 +1698,7 @@ test "admission pool isolates publication and target, drains uploads and fences 
         if (case == .drain) {
             try t.expect(std.mem.endsWith(u8, buf[0..received.bytes], "\r\n\r\na"));
             // Fill the remaining slots with pending dials and leave one queued.
+            try t.expectEqual(0, std.os.linux.listen(server.listener, conns_per_lane));
             for (1..conns_per_lane + 1) |id| {
                 ev.conn_id = @intCast(id);
                 try sched.submit(&route, old, ev, .POST, post, null, false, admission);

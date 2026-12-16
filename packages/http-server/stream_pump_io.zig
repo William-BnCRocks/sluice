@@ -117,6 +117,9 @@ pub fn Ops(comptime Self: type) type {
                 const written = slot.filter.feedRaw(payload);
                 consumed_total += written;
                 if (written > 0) {
+                    if (slot.mode == .http1 and slot.hasPendingH1Request() and (!slot.req_body_streaming or slot.req_body_eof)) {
+                        slot.http1_extra_input = true;
+                    }
                     slot.last_activity_ns = now_ns;
                     if (comptime use_h2) {
                         if (slot.handshake_done and slot.mode == .http2 and !slot.hasAnyActiveH2Stream() and slot.request_started_ns == null) {
@@ -303,6 +306,34 @@ pub fn Ops(comptime Self: type) type {
             drainFilterIntoTx(self, slot);
         }
 
+        pub fn beginReusablePushResponseHead(self: *Self, conn_id: ConnId, raw_head: []const u8, chunked: bool, bodyless: bool) !void {
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            if (raw_head.len > tx_buf_bytes) return error.BufferTooSmall;
+            slot.http1_reuse = .pushing;
+            slot.close_reason = .response_sent;
+            slot.body_stream = .{ .push = .{ .chunked = chunked and !bodyless, .eof = bodyless } };
+            try writePush(self, slot, raw_head);
+            drainFilterIntoTx(self, slot);
+        }
+
+        // A short write would shift the next response into the current message body.
+        fn writePush(self: *Self, slot: *ConnSlot, bytes: []const u8) !void {
+            if (slot.http1_reuse == .disabled) {
+                slot.filter.writePlain(bytes);
+                return;
+            }
+            errdefer self.releaseSlot(slot, true, .body_stream_error);
+            if (comptime @hasDecl(@TypeOf(slot.filter), "writePlainPartial")) {
+                var off: usize = 0;
+                while (off < bytes.len) {
+                    const n = try slot.filter.writePlainPartial(bytes[off..]);
+                    if (n == 0) return error.TlsWriteFailed;
+                    off += n;
+                }
+            } else return error.TlsWriteFailed;
+        }
+
         /// Starts a push-based HTTP/1.1 streaming response using a pre-formatted header block.
         pub fn beginPushResponseHead(self: *Self, conn_id: ConnId, raw_head: []const u8, chunked: bool, bodyless: bool) !void {
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
@@ -362,11 +393,11 @@ pub fn Ops(comptime Self: type) type {
             if (slot.body_stream.push.chunked) {
                 var hdr_buf: [24]u8 = undefined;
                 const ch_hdr = std.fmt.bufPrint(&hdr_buf, "{x}\r\n", .{n}) catch return error.BufferTooSmall;
-                slot.filter.writePlain(ch_hdr);
-                slot.filter.writePlain(data[0..n]);
-                slot.filter.writePlain("\r\n");
+                try writePush(self, slot, ch_hdr);
+                try writePush(self, slot, data[0..n]);
+                try writePush(self, slot, "\r\n");
             } else {
-                slot.filter.writePlain(data[0..n]);
+                try writePush(self, slot, data[0..n]);
             }
             drainFilterIntoTx(self, slot);
             return n;
@@ -417,9 +448,14 @@ pub fn Ops(comptime Self: type) type {
                 out[pos + 1] = '\n';
                 pos += 2;
                 drainFilterIntoTx(self, slot);
-                slot.filter.writePlain(out[0..pos]);
+                try writePush(self, slot, out[0..pos]);
             }
-            finishBodyStream(slot);
+            if (slot.http1_reuse == .pushing) {
+                slot.body_stream.clear();
+                slot.http1_reuse = .flushing;
+            } else {
+                finishBodyStream(slot);
+            }
             drainFilterIntoTx(self, slot);
         }
 
@@ -730,9 +766,7 @@ pub fn Ops(comptime Self: type) type {
             }
         }
 
-        pub fn finishBodyStream(slot: *ConnSlot) void {
-            var bs = slot.body_stream;
-            slot.body_stream = .none;
+        fn clearHttp1Request(slot: *ConnSlot) void {
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
@@ -741,9 +775,18 @@ pub fn Ops(comptime Self: type) type {
             slot.clearReqBodyStream();
             slot.request_ready = false;
             slot.ready_raw_len = 0;
+            slot.ready_now_ns = 0;
             slot.request_dispatched = false;
             slot.request_started_ns = null;
             slot.retained_for_drain = false;
+            slot.backpressure_paused = false;
+            slot.http1_reuse = .disabled;
+        }
+
+        pub fn finishBodyStream(slot: *ConnSlot) void {
+            var bs = slot.body_stream;
+            slot.body_stream = .none;
+            clearHttp1Request(slot);
             slot.filter.shutdown();
             slot.close_after_flush = true;
             bs.clear();
@@ -752,17 +795,7 @@ pub fn Ops(comptime Self: type) type {
         pub fn abortBodyStream(self: *Self, slot: *ConnSlot) void {
             var bs = slot.body_stream;
             slot.body_stream = .none;
-            std.crypto.secureZero(u8, &slot.req_buf);
-            slot.req_len = 0;
-            slot.expected_req_len = null;
-            slot.head_scanner.reset();
-            slot.req_chunked = false;
-            slot.clearReqBodyStream();
-            slot.request_ready = false;
-            slot.ready_raw_len = 0;
-            slot.request_dispatched = false;
-            slot.request_started_ns = null;
-            slot.retained_for_drain = false;
+            clearHttp1Request(slot);
             self.body_stream_errors +|= 1;
             slot.close_reason = .body_stream_error;
             slot.close_after_flush = true;
@@ -856,7 +889,6 @@ pub fn Ops(comptime Self: type) type {
         }
 
         pub fn drainFilterIntoTx(self: *Self, slot: *ConnSlot) void {
-            _ = self;
             if (slot.tx_off == slot.tx_len) {
                 slot.tx_off = 0;
                 slot.tx_len = 0;
@@ -865,6 +897,18 @@ pub fn Ops(comptime Self: type) type {
                 const n = slot.filter.drainRaw(slot.tx_buf[slot.tx_len..]);
                 slot.tx_len += @intCast(n);
             }
+            if (slot.http1_reuse != .flushing or slot.hasPendingTx()) return;
+            assert(slot.request_dispatched and slot.mode == .http1);
+            // A filter may hold plaintext beyond the request even when the request buffer was full.
+            var probe: [1]u8 = undefined;
+            const clean = !slot.http1_extra_input and !slot.peer_read_eof and !slot.close_after_flush and
+                !self.draining and slot.filter.readPlain(&probe) == .want_io;
+            if (!clean) {
+                finishBodyStream(slot);
+                return;
+            }
+            clearHttp1Request(slot);
+            slot.http1_sequence += 1;
         }
 
         pub fn sendImmediateError(self: *Self, slot: *ConnSlot, raw_wire: []const u8, reason: CloseReason) void {
@@ -969,6 +1013,7 @@ pub fn Ops(comptime Self: type) type {
                                     self.releaseSlot(slot, true, .peer_eof);
                                     return;
                                 }
+                                slot.peer_read_eof = true;
                                 break;
                             },
                         }
@@ -1045,6 +1090,7 @@ pub fn Ops(comptime Self: type) type {
                                 slot.ready_raw_len = @intCast(parsed.body_offset);
                                 slot.ready_now_ns = now_ns;
                                 if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
+                                    .http1_sequence = slot.http1_sequence,
                                     .conn_id = slot.conn_id,
                                     .slot_idx = @intCast(idx),
                                     .raw_len = @intCast(parsed.body_offset),
@@ -1088,6 +1134,7 @@ pub fn Ops(comptime Self: type) type {
                                 slot.ready_raw_len = @intCast(parsed.body_offset);
                                 slot.ready_now_ns = now_ns;
                                 if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
+                                    .http1_sequence = slot.http1_sequence,
                                     .conn_id = slot.conn_id,
                                     .slot_idx = @intCast(idx),
                                     .raw_len = @intCast(parsed.body_offset),
@@ -1145,6 +1192,7 @@ pub fn Ops(comptime Self: type) type {
                             slot.ready_raw_len = @intCast(body_off);
                             slot.ready_now_ns = now_ns;
                             if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
+                                .http1_sequence = slot.http1_sequence,
                                 .conn_id = slot.conn_id,
                                 .slot_idx = @intCast(idx),
                                 .raw_len = @intCast(body_off),
@@ -1189,6 +1237,7 @@ pub fn Ops(comptime Self: type) type {
                             slot.ready_raw_len = final_len;
                             slot.ready_now_ns = now_ns;
                             if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
+                                .http1_sequence = slot.http1_sequence,
                                 .conn_id = slot.conn_id,
                                 .slot_idx = @intCast(idx),
                                 .raw_len = final_len,
@@ -1217,6 +1266,7 @@ pub fn Ops(comptime Self: type) type {
                             slot.ready_raw_len = exp;
                             slot.ready_now_ns = now_ns;
                             if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
+                                .http1_sequence = slot.http1_sequence,
                                 .conn_id = slot.conn_id,
                                 .slot_idx = @intCast(idx),
                                 .raw_len = exp,
@@ -1292,7 +1342,8 @@ pub fn Ops(comptime Self: type) type {
                     continue;
                 }
                 const h1_streaming_need_read = slot.mode == .http1 and slot.req_body_streaming and !slot.req_body_eof and !slot.req_body_err and slot.req_len < slot.req_buf.len;
-                const h1_busy = slot.mode == .http1 and slot.hasPendingH1Request() and !h1_streaming_need_read;
+                const watch_reuse = slot.http1_reuse != .disabled and !slot.http1_extra_input;
+                const h1_busy = slot.mode == .http1 and slot.hasPendingH1Request() and !h1_streaming_need_read and !watch_reuse;
                 const h2_busy = if (comptime use_h2) (slot.mode == .http2 and slot.hasReadyH2Stream()) else false;
                 const filter_has_rx_room = if (@hasDecl(@TypeOf(slot.filter), "availableFeedBytes")) slot.filter.availableFeedBytes() > 0 else true;
                 const want_read = want_read_all and filter_has_rx_room and !slot.peer_read_eof and (!slot.close_after_flush or slot.retained_for_drain) and !h1_busy and !h2_busy;
