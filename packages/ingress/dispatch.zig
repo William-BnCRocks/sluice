@@ -457,6 +457,7 @@ pub fn dispatchPumpRequestWithOptions(
                         pending.* = .{ .observation = observation, .io = io };
                         const now_ns: i64 = @intCast(observation.admission.started.nanoseconds);
                         pump.proxyWebSocket(ev, .{
+                            .route = proxy_route,
                             .address = .{ .ip4 = .{ .bytes = ip, .port = proxy_route.upstream_port } },
                             .connect_timeout_ns = timeouts.connect_ns,
                             .io_timeout_ns = timeouts.idle_ns,

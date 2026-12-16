@@ -76,6 +76,7 @@ pub const TlsRw = struct {
 const ServerThread = struct {
     server: *ingress.Server,
     upstream: []const u8,
+    config_path: []const u8,
     port: std.atomic.Value(u16) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
     result: anyerror!void = undefined,
@@ -86,12 +87,14 @@ const ServerThread = struct {
             .bound_port = &self.port,
             .stop_requested = &self.stop,
             .cli_upstream = self.upstream,
+            .config_path = self.config_path,
             .io_timeout_ms = 1500,
         });
     }
 };
 
-const request = "GET /v3?db=test HTTP/1.1\r\n" ++
+const request = "GET /v3?db=test HTTP/1.1\r\n" ++ headers;
+const headers =
     "Host: db.example:443\r\n" ++
     "Connection: keep-alive, UpGrAdE\r\n" ++
     "Upgrade: WebSocket\r\n" ++
@@ -125,13 +128,26 @@ fn readOrigin(origin: *TcpStream, dst: []u8) !void {
 }
 
 fn acceptRequest(listener: *core_io.os_driver.TcpListener) !TcpStream {
+    return acceptRoute(listener, "db.example:443");
+}
+
+fn acceptRoute(listener: *core_io.os_driver.TcpListener, host: []const u8) !TcpStream {
     if (!listener.waitReadable(3000)) return error.OriginAcceptTimeout;
     var origin = try listener.accept(t.io);
     errdefer origin.close(t.io);
     origin.setTimeouts(3000, 3000);
-    var head: [request.len]u8 = undefined;
-    try readOrigin(&origin, &head);
-    try t.expectEqualStrings(request, &head);
+    var buf: [1024]u8 = undefined;
+    for (0..buf.len) |i| {
+        try readOrigin(&origin, buf[i..][0..1]);
+        const head = buf[0 .. i + 1];
+        if (!std.mem.endsWith(u8, head, "\r\n\r\n")) continue;
+        var prefix: [128]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&prefix, "GET /v3?db=test HTTP/1.1\r\nHost: {s}\r\n", .{host});
+        try t.expect(std.mem.startsWith(u8, head, expected));
+        try t.expect(std.mem.indexOf(u8, head, "\r\nSec-WebSocket-Protocol: hrana3, hrana2\r\n") != null);
+        try t.expect(std.mem.indexOf(u8, head, "\r\nX-Upgrade-Test: hrana-check\r\n") != null);
+        break;
+    } else return error.OriginHeadTooLarge;
     return origin;
 }
 
@@ -145,9 +161,19 @@ test "TLS proxy bypasses the HTTP queue for hrana3, streams a multi-MiB frame an
     const server = try t.allocator.create(ingress.Server);
     defer t.allocator.destroy(server);
     server.init();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var json: [512]u8 = undefined;
+    const config = try std.fmt.bufPrint(&json,
+        \\{{"routes":[{{"host":"*","path_prefix":"/socket","upstream_host":"127.0.0.1","upstream_port":{d},"strip_prefix":true,"preserve_host":false,"allow_websocket":true}}]}}
+    , .{listener.bound_addr.port});
+    try tmp.dir.writeFile(io, .{ .sub_path = "proxy.json", .data = config });
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPathFile(io, "proxy.json", &path);
     var spec: [32]u8 = undefined;
     var runner = ServerThread{
         .server = server,
+        .config_path = path[0..path_len],
         .upstream = try std.fmt.bufPrint(&spec, "127.0.0.1:{d}", .{listener.bound_addr.port}),
     };
     const thread = try std.Thread.spawn(.{}, ServerThread.run, .{&runner});
@@ -189,8 +215,8 @@ test "TLS proxy bypasses the HTTP queue for hrana3, streams a multi-MiB frame an
     var c = try Connection.connect(io, &ctx, addr, .{ .enforce_ssrf = false });
     defer c.deinit();
     const ping = "\x89\x81\x01\x02\x03\x04y";
-    try TlsRw.writeAll(&c, io, request ++ ping);
-    var origin = try acceptRequest(&listener);
+    try TlsRw.writeAll(&c, io, "GET /socket/v3?db=test HTTP/1.1\r\n" ++ headers ++ ping);
+    var origin = try acceptRoute(&listener, runner.upstream);
     defer origin.close(io);
     // Split the head and coalesce the first server frame with the end.
     try origin.writeAll(io, switching[0..12]);

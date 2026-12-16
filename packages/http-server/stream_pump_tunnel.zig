@@ -10,6 +10,7 @@ const poller = core_io.poller;
 const connect = core_io.nb_connect;
 
 pub const Options = struct {
+    route: *const proxy.ProxyRoute,
     address: std.Io.net.IpAddress,
     connect_timeout_ns: i64,
     io_timeout_ns: i64,
@@ -85,7 +86,16 @@ pub fn Ops(comptime Self: type) type {
             const raw = self.requestBytes(ev) orelse return error.InvalidConnMode;
             const key = proxy.isWebSocketUpgradeRequest(raw) orelse return error.InvalidUpgrade;
             const storage = try std.heap.page_allocator.create(Scratch);
-            errdefer std.heap.page_allocator.destroy(storage);
+            errdefer {
+                std.crypto.secureZero(u8, std.mem.asBytes(storage));
+                std.heap.page_allocator.destroy(storage);
+            }
+            // Stage the rewritten head separately. The client buffer can
+            // already contain frames starting at the original head boundary.
+            const bytes = ev.peer_addr.ip_v4;
+            var ip: [16]u8 = undefined;
+            const peer = try std.fmt.bufPrint(&ip, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
+            const head = proxy.formatUpstreamWebSocketRequest(raw, opts.route, peer, &storage.buf) catch return error.InvalidUpgrade;
             const result = connect.startConnectNonBlocking(opts.address);
             const fd = switch (result) {
                 .connected, .in_progress => |fd| fd,
@@ -95,6 +105,7 @@ pub fn Ops(comptime Self: type) type {
             @memcpy(&storage.key, key);
             slot.upstream = .{
                 .scratch = storage,
+                .len = head.len,
                 .fd = fd,
                 .phase = if (result == .connected) .sending else .connecting,
                 .completion = opts.completion,
@@ -106,6 +117,7 @@ pub fn Ops(comptime Self: type) type {
             if (result == .in_progress) slot.upstream.deadline_ns = @min(slot.upstream.deadline_ns, now_ns +| opts.connect_timeout_ns);
             slot.head_scanner.reset();
             slot.clearReqBodyStream();
+            slot.req_body_off = slot.ready_raw_len;
         }
 
         fn finish(self: *Self, slot: *Slot) void {
@@ -197,14 +209,23 @@ pub fn Ops(comptime Self: type) type {
                 up.progress(now_ns);
             }
             if (event.writable and (up.phase == .sending or up.phase == .open)) {
-                const end = if (up.phase == .sending) slot.ready_raw_len else slot.req_len;
-                switch (poller.sendNonBlocking(up.fd, slot.req_buf[slot.req_body_off..end])) {
+                const pending = if (up.phase == .sending)
+                    up.scratch.?.buf[up.off..up.len]
+                else
+                    slot.req_buf[slot.req_body_off..slot.req_len];
+                switch (poller.sendNonBlocking(up.fd, pending)) {
                     .bytes => |n| {
                         slot.last_activity_ns = now_ns;
-                        slot.req_body_off += @intCast(n);
                         if (up.phase == .sending) {
+                            up.off += n;
                             up.progress(now_ns);
-                            if (slot.req_body_off == end) up.phase = .head;
+                            if (up.off == up.len) {
+                                up.off = 0;
+                                up.len = 0;
+                                up.phase = .head;
+                            }
+                        } else {
+                            slot.req_body_off += @intCast(n);
                         }
                     },
                     .would_block => {},

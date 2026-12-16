@@ -248,7 +248,7 @@ When other origins consume all shared space, a fresh origin's private slab fits 
 
 The default pump accepts 64 simultaneous TCP clients. Choose 64, 128, 256 or 512 at build time with `-Dingress-clients`. Larger pumps reserve more memory per worker. HTTP/2 streams share TCP connections. The pump can wake on upstream data or admission control sockets while waiting for downstream traffic.
 
-HTTP/1.1 WebSocket upgrades on TCP proxy routes with `allow_websocket` (including `--upstream`) bypass the queue. Sluice forwards the original path and headers verbatim. The upstream handles authentication and subprotocol negotiation. Treat forwarded client IP headers on these upgrades as client-supplied. Direct upgrades with a request body, an invalid WebSocket handshake or an h2c upstream return `400`. Admission targets continue to use the scheduler.
+HTTP/1.1 WebSocket upgrades on TCP proxy routes with `allow_websocket` (including `--upstream`) bypass the queue. Sluice applies the route’s `strip_prefix`, `preserve_host` and `overwrite_forwarded` settings while preserving the query string and offered subprotocols. The upstream handles authentication and subprotocol negotiation. Direct upgrades with a request body, an invalid WebSocket handshake or an h2c upstream return `400`. Admission targets continue to use the scheduler.
 
 Sluice checks the upstream `101` against the client key before streaming bytes in both directions. It allocates a 16 KiB staging buffer only for a live upgrade or tunnel. Frames can exceed that size. Sluice relays ordinary upstream rejections, returns `502` for an unreachable origin or invalid handshake response, and returns `504` if the handshake expires before a response starts.
 
