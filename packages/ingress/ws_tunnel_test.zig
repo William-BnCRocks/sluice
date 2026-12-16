@@ -86,6 +86,7 @@ const ServerThread = struct {
             .bound_port = &self.port,
             .stop_requested = &self.stop,
             .cli_upstream = self.upstream,
+            .io_timeout_ms = 1500,
         });
     }
 };
@@ -163,6 +164,20 @@ test "TLS proxy bypasses the HTTP queue for hrana3, streams a multi-MiB frame an
     var ctx = try client.TlsClientContext.init(io, .{ .verify_peer = false });
     defer ctx.deinit();
     var probe: [1]u8 = undefined;
+
+    // Both payloads fit in the request buffer, so the streaming-body flag
+    // alone cannot distinguish these requests from a valid early frame.
+    for ([_][]const u8{
+        "Content-Length: 1\r\n\r\nx",
+        "Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+    }) |body| {
+        var invalid = try Connection.connect(io, &ctx, addr, .{ .enforce_ssrf = false });
+        defer invalid.deinit();
+        var buf: [512]u8 = undefined;
+        try TlsRw.writeAll(&invalid, io, try std.fmt.bufPrint(&buf, "{s}{s}", .{ request[0 .. request.len - 2], body }));
+        try expectClient(&invalid, "HTTP/1.1 400 ");
+        try t.expect(!listener.waitReadable(0));
+    }
 
     // Leave one handshake unanswered while another connection upgrades.
     var rejected = try Connection.connect(io, &ctx, addr, .{ .enforce_ssrf = false });
@@ -245,6 +260,22 @@ test "TLS proxy bypasses the HTTP queue for hrana3, streams a multi-MiB frame an
     try t.expectEqual(0, try TlsRw.readSome(&broken, io, &probe));
     try t.expectEqual(0, try truncated.read(io, &probe));
 
+    // A syntactically complete 101 must also acknowledge this client's key.
+    for ([_][]const u8{
+        "HTTP/1.1 101 Switching Protocols\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: A3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+    }) |response| {
+        var invalid = try Connection.connect(io, &ctx, addr, .{ .enforce_ssrf = false });
+        defer invalid.deinit();
+        try TlsRw.writeAll(&invalid, io, request);
+        var peer = try acceptRequest(&listener);
+        defer peer.close(io);
+        try peer.writeAll(io, response);
+        try expectClient(&invalid, bad_gateway);
+        try t.expectEqual(0, try TlsRw.readSome(&invalid, io, &probe));
+        try t.expectEqual(0, try peer.read(io, &probe));
+    }
+
     // Client disconnects must release both pending and established sockets.
     for ([_]bool{ false, true }) |upgraded| {
         var departing = try Connection.connect(io, &ctx, addr, .{ .enforce_ssrf = false });
@@ -269,6 +300,14 @@ test "TLS proxy bypasses the HTTP queue for hrana3, streams a multi-MiB frame an
     try held_peer.writeAll(io, switching);
     try expectClient(&held, switching);
 
+    // Keep a second handshake pending through shutdown. Its 1.5 s timeout
+    // must outlive the 500 ms drain grace and still yield an HTTP response.
+    var pending = try Connection.connect(io, &ctx, addr, .{ .enforce_ssrf = false });
+    defer pending.deinit();
+    try TlsRw.writeAll(&pending, io, request);
+    var waiting = try acceptRequest(&listener);
+    defer waiting.close(io);
+
     listener.close(io);
     listening = false;
     var refused = try Connection.connect(io, &ctx, addr, .{ .enforce_ssrf = false });
@@ -277,5 +316,7 @@ test "TLS proxy bypasses the HTTP queue for hrana3, streams a multi-MiB frame an
     try expectClient(&refused, "HTTP/1.1 502 Bad Gateway\r\n");
 
     runner.stop.store(true, .release);
+    try expectClient(&pending, "HTTP/1.1 504 ");
+    try t.expectEqual(0, try waiting.read(io, &probe));
     try t.expectEqual(0, try held_peer.read(io, &probe));
 }

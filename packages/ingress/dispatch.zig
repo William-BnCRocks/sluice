@@ -28,33 +28,6 @@ pub fn streamH2AtHeaders(table: *const state.Routing, host: []const u8, path: []
     return route.upstream_h2c;
 }
 
-fn websocketUpgrade(head: *const http_wire.ParsedRequest, raw: []const u8) bool {
-    if (head.method != .GET or head.getHeader("Sec-WebSocket-Key") == null) return false;
-    const upgrade = head.getHeader("Upgrade") orelse return false;
-    const line_end = std.mem.indexOf(u8, raw, "\r\n") orelse return false;
-    return std.mem.endsWith(u8, raw[0..line_end], " HTTP/1.1") and
-        std.ascii.eqlIgnoreCase(upgrade, "websocket") and
-        http_server.proxy.isNamedInAnyConnectionHeader(raw[0..head.body_offset], "upgrade");
-}
-
-test "TCP WebSocket upgrades require an HTTP/1.1 GET, a key and an exact Connection token" {
-    const get = "GET / HTTP/1.1\r\nHost: test\r\n";
-    const fields = "Upgrade: websocket\r\nSec-WebSocket-Key: key\r\n";
-    const connection = "Connection: upgrade\r\n\r\n";
-    const valid = get ++ fields ++ "Connection: keep-alive\r\nConnection: a, uPgRaDe , b\r\n\r\n";
-    try std.testing.expect(websocketUpgrade(&try http_wire.parseHttp1Head(valid), valid));
-    for ([_][]const u8{
-        get ++ fields ++ "Connection: keep-alive, preupgrade\r\n\r\n",
-        get ++ fields ++ "\r\n",
-        get ++ "Upgrade: websocket\r\n" ++ connection,
-        get ++ "Upgrade: h2c\r\nSec-WebSocket-Key: key\r\n" ++ connection,
-        "GET / HTTP/1.0\r\nHost: test\r\n" ++ fields ++ connection,
-        "POST / HTTP/1.1\r\nHost: test\r\n" ++ fields ++ connection,
-    }) |raw| {
-        try std.testing.expect(!websocketUpgrade(&try http_wire.parseHttp1Head(raw), raw));
-    }
-}
-
 fn respondWithStaticBufSlot(
     observation: *state.Observation,
     pump: *state.ServerPump,
@@ -463,10 +436,12 @@ pub fn dispatchPumpRequestWithOptions(
                     }
                     // Admission targets have no TCP endpoint. Only the scheduler
                     // can acquire and retain their provider grant.
-                    if (proxy_route.admission_target == null and proxy_route.allow_websocket and ev.stream_id == 0 and websocketUpgrade(&parsed_head, req_slice)) {
-                        if (ev.body_streaming) {
-                            pump.abortRequestBody(ev.conn_id, ev.stream_id);
-                            proxy_relay.proxyFailure(&observation, pump, ev, .GET, 400, "invalid upgrade body");
+                    if (proxy_route.admission_target == null and proxy_route.allow_websocket and ev.stream_id == 0 and
+                        std.ascii.eqlIgnoreCase(parsed_head.getHeader("Upgrade") orelse "", "websocket"))
+                    {
+                        if (ev.body_streaming or proxy_route.upstream_h2c) {
+                            if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                            proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 400, "invalid upgrade");
                             return;
                         }
                         const ip = http_server.proxy.parseIpv4OrLocalhost(proxy_route.upstream_host.slice()) orelse {
@@ -488,8 +463,12 @@ pub fn dispatchPumpRequestWithOptions(
                             .deadline_ns = proxy_route.deadlineNs(now_ns),
                             .tunnel_idle_ns = if (timeouts.explicit_idle) timeouts.idle_ns else state.origin_queue.tunnel_idle_timeout_ns,
                             .completion = .{ .ctx = pending, .finish = state.Routing.Upgrade.finish },
-                        }, now_ns) catch {
-                            proxy_relay.proxyFailure(&observation, pump, ev, .GET, 502, "bad gateway");
+                        }, now_ns) catch |err| {
+                            switch (err) {
+                                error.InvalidUpgrade => proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 400, "invalid upgrade"),
+                                error.OutOfMemory => proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "service unavailable"),
+                                else => proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 502, "bad gateway"),
+                            }
                             return;
                         };
                         queued = true;

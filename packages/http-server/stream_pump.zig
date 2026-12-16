@@ -1044,7 +1044,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (core_io.poller.isValid(slot.upstream.fd) and slot.mode == .http1) {
                     if (now_ns >= slot.upstream.deadline_ns) {
                         slot.last_activity_ns = now_ns;
-                        tunnel_ops.fail(self, slot);
+                        tunnel_ops.timeout(self, slot);
                     }
                     continue;
                 }

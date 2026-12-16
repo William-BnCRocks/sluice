@@ -5,6 +5,7 @@ const std = @import("std");
 const core_io = @import("core_io");
 const http_wire = @import("http_wire");
 const wire = @import("stream_pump_wire.zig");
+const proxy = @import("proxy.zig");
 const poller = core_io.poller;
 const connect = core_io.nb_connect;
 
@@ -23,6 +24,12 @@ const Completion = struct {
     finish: *const fn (*anyopaque, ?u16, bool) void,
 };
 
+// Only a live upgrade owns staging space. Ordinary HTTP slots keep a pointer.
+const Scratch = struct {
+    key: [24]u8,
+    buf: [http_wire.header_bytes_max]u8,
+};
+
 pub const Upstream = struct {
     fd: poller.SocketHandle = poller.invalid_socket,
     phase: enum { connecting, sending, head, rejected, open } = .connecting,
@@ -33,7 +40,7 @@ pub const Upstream = struct {
     tunnel_idle_ns: i64 = 0,
     // After parsing the response this becomes the staging buffer for
     // partial TLS writes. The request buffer stages the opposite direction.
-    buf: [http_wire.header_bytes_max]u8 = undefined,
+    scratch: ?*Scratch = null,
     len: usize = 0,
     off: usize = 0,
     remaining: ?u64 = null,
@@ -46,17 +53,26 @@ pub const Upstream = struct {
     }
 
     pub fn close(up: *Upstream) void {
+        std.debug.assert(poller.isValid(up.fd) == (up.scratch != null));
         if (!poller.isValid(up.fd)) return;
         connect.closeNonBlockingSocket(up.fd);
         up.fd = poller.invalid_socket;
         up.complete(null, false);
-        std.crypto.secureZero(u8, &up.buf);
+        const storage = up.scratch.?;
+        up.scratch = null;
+        std.crypto.secureZero(u8, std.mem.asBytes(storage));
+        std.heap.page_allocator.destroy(storage);
     }
 
     fn progress(up: *Upstream, now_ns: i64) void {
         up.deadline_ns = @min(up.total_deadline_ns, now_ns +| up.io_timeout_ns);
     }
 };
+
+test "ordinary HTTP slots do not reserve a WebSocket response buffer" {
+    try std.testing.expect(@sizeOf(Upstream) < 256);
+    try std.testing.expect((Upstream{}).scratch == null);
+}
 
 pub fn Ops(comptime Self: type) type {
     const Slot = Self.ConnSlot;
@@ -66,12 +82,19 @@ pub fn Ops(comptime Self: type) type {
             const slot = &self.slots[ev.slot_idx];
             if (slot.mode != .http1 or !slot.request_dispatched or slot.close_after_flush or poller.isValid(slot.upstream.fd))
                 return error.InvalidConnMode;
+            const raw = self.requestBytes(ev) orelse return error.InvalidConnMode;
+            const key = proxy.isWebSocketUpgradeRequest(raw) orelse return error.InvalidUpgrade;
+            const storage = try std.heap.page_allocator.create(Scratch);
+            errdefer std.heap.page_allocator.destroy(storage);
             const result = connect.startConnectNonBlocking(opts.address);
             const fd = switch (result) {
                 .connected, .in_progress => |fd| fd,
                 .err => return error.ConnectFailed,
             };
+            std.debug.assert(key.len == storage.key.len);
+            @memcpy(&storage.key, key);
             slot.upstream = .{
+                .scratch = storage,
                 .fd = fd,
                 .phase = if (result == .connected) .sending else .connecting,
                 .completion = opts.completion,
@@ -92,7 +115,15 @@ pub fn Ops(comptime Self: type) type {
             Self.io_ops.drainFilterIntoTx(self, slot);
         }
 
-        pub fn fail(self: *Self, slot: *Slot) void {
+        pub fn timeout(self: *Self, slot: *Slot) void {
+            const up = &slot.upstream;
+            if (up.completion == null) return finish(self, slot);
+            up.complete(504, false);
+            up.close();
+            Self.io_ops.sendImmediateError(self, slot, "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 15\r\nConnection: close\r\n\r\ngateway timeout", .response_sent);
+        }
+
+        fn fail(self: *Self, slot: *Slot) void {
             const up = &slot.upstream;
             if (up.completion == null) return finish(self, slot);
             up.complete(502, false);
@@ -115,9 +146,11 @@ pub fn Ops(comptime Self: type) type {
 
         fn flushClient(self: *Self, slot: *Slot) !void {
             const up = &slot.upstream;
+            std.debug.assert(up.off <= up.len);
+            std.debug.assert(up.len <= http_wire.header_bytes_max);
             while (up.off < up.len) {
                 if (!canReceive(slot)) return;
-                const n = try slot.filter.writePlainPartial(up.buf[up.off..up.len]);
+                const n = try slot.filter.writePlainPartial(up.scratch.?.buf[up.off..up.len]);
                 Self.io_ops.drainFilterIntoTx(self, slot);
                 if (n == 0) return;
                 up.off += n;
@@ -135,7 +168,7 @@ pub fn Ops(comptime Self: type) type {
             const up = &slot.upstream;
             if (up.phase != .open and now_ns >= up.deadline_ns) {
                 slot.last_activity_ns = now_ns;
-                return fail(self, slot);
+                return timeout(self, slot);
             }
             if (up.phase == .open or up.phase == .rejected) {
                 flushClient(self, slot) catch return fail(self, slot);
@@ -145,7 +178,10 @@ pub fn Ops(comptime Self: type) type {
             }
             const read = up.phase == .head or ((up.phase == .open or up.phase == .rejected) and up.len == 0 and canReceive(slot));
             const write = up.phase == .connecting or up.phase == .sending or (up.phase == .open and slot.req_body_off < slot.req_len);
-            if (read or write) _ = p.add(up.fd, token, read, write);
+            if (read or write) {
+                const added = p.add(up.fd, token, read, write);
+                std.debug.assert(added);
+            }
         }
 
         pub fn ready(self: *Self, slot: *Slot, event: poller.ReadyEntry, now_ns: i64) void {
@@ -178,7 +214,7 @@ pub fn Ops(comptime Self: type) type {
             if (!event.readable) return;
             if (up.phase == .sending) return fail(self, slot);
             if (up.phase != .head and (up.len != 0 or !canReceive(slot))) return;
-            switch (poller.recvNonBlocking(up.fd, up.buf[up.len..])) {
+            switch (poller.recvNonBlocking(up.fd, up.scratch.?.buf[up.len..])) {
                 .bytes => |n| {
                     up.len += n;
                     slot.last_activity_ns = now_ns;
@@ -192,16 +228,18 @@ pub fn Ops(comptime Self: type) type {
 
         fn receive(self: *Self, slot: *Slot) !void {
             const up = &slot.upstream;
+            const storage = up.scratch.?;
+            const buf = &storage.buf;
             var body_start: usize = 0;
             while (up.phase == .head) {
-                switch (slot.head_scanner.advance(up.buf[0..up.len])) {
+                switch (slot.head_scanner.advance(buf[0..up.len])) {
                     .incomplete => return,
                     .too_large => return error.InvalidResponse,
                     .ready => {},
                 }
-                const head = try http_wire.parseHttp1ResponseHead(up.buf[0..up.len]);
+                const head = try http_wire.parseHttp1ResponseHead(buf[0..up.len]);
                 if (head.status == 101) {
-                    if (head.http_minor != 1) return error.InvalidResponse;
+                    if (!proxy.validateWebSocketUpgradeResponse(buf[0..head.body_offset], &storage.key)) return error.InvalidResponse;
                     // Leave the head and any coalesced frame bytes staged
                     // together for the same partial-write path as later reads.
                     Self.io_ops.enterTunnel(slot, .ws_tunnel);
@@ -211,7 +249,7 @@ pub fn Ops(comptime Self: type) type {
                 }
                 body_start = head.body_offset;
                 if (head.status < 200) {
-                    std.mem.copyForwards(u8, up.buf[0 .. up.len - body_start], up.buf[body_start..up.len]);
+                    std.mem.copyForwards(u8, buf[0 .. up.len - body_start], buf[body_start..up.len]);
                     up.len -= body_start;
                     slot.head_scanner.reset();
                     continue;
@@ -230,7 +268,7 @@ pub fn Ops(comptime Self: type) type {
                     up.len = body_start + count;
                     up.remaining = remaining - count;
                 } else if (up.chunked) {
-                    const step = try slot.req_body_decoder.feed(up.buf[body_start..up.len], &slot.req_buf);
+                    const step = try slot.req_body_decoder.feed(buf[body_start..up.len], &slot.req_buf);
                     if (step.done) {
                         up.len = body_start + step.consumed;
                         up.remaining = 0;
