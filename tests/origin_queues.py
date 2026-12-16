@@ -2,7 +2,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from http.client import HTTPSConnection, IncompleteRead
+from http.client import HTTPResponse, HTTPSConnection, IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -334,6 +334,43 @@ def check_early_upload(client, downstream, origin, upstream, requests, replies):
     assert next(e for e in replies if isinstance(e, StreamEnded)).stream_id == 1
 
 
+def check_delayed_h2c_end(port, routes, publish, tls):
+    from h2.config import H2Configuration
+    from h2.connection import H2Connection
+    from h2.events import StreamEnded
+
+    with ExitStack() as stack:
+        listener = stack.enter_context(socket.socket())
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(4)
+        publish([*routes, dict(host="trailers.test", upstream_host="127.0.0.1",
+                               upstream_port=listener.getsockname()[1], upstream_h2c=True)],
+                "delayed-h2c-end")
+        tcp = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=4))
+        downstream = stack.enter_context(tls.wrap_socket(tcp, server_hostname="localhost"))
+        downstream.sendall(b"GET / HTTP/1.1\r\nHost: trailers.test\r\nConnection: keep-alive\r\n\r\n")
+        upstream = stack.enter_context(listener.accept()[0])
+        upstream.settimeout(4)
+        origin = H2Connection(config=H2Configuration(client_side=False))
+        origin.initiate_connection()
+        upstream.sendall(origin.data_to_send())
+        stream = next(e.stream_id for e in h2_events(upstream, origin) if isinstance(e, StreamEnded))
+        origin.send_headers(stream, [(":status", "200"), ("content-length", "2")])
+        origin.send_data(stream, b"ok", end_stream=False)
+        upstream.sendall(origin.data_to_send())
+
+        # The client has the entire body while the origin still owes trailers.
+        with HTTPResponse(downstream) as response:
+            response.begin()
+            assert response.status == 200 and response.length == 2
+            assert response.read() == b"ok"
+            assert response.getheader("Connection", "").lower() == "close", response.getheaders()
+        origin.send_headers(stream, [("x-finished", "yes")], end_stream=True)
+        upstream.sendall(origin.data_to_send())
+        assert downstream.recv(1) == b""
+
+
 def check_duplex(port, routes, publish, *, early=False):
     from h2.config import H2Configuration
     from h2.connection import H2Connection
@@ -622,6 +659,7 @@ def run(binary, baseline, rounds, http2):
 
             check_generation_change(slow, routes, request, publish)
             if http2:
+                check_delayed_h2c_end(port, routes, publish, tls)
                 check_duplex(port, routes, publish)
                 check_duplex(port, routes, publish, early=True)
 

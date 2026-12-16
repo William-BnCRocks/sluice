@@ -1266,7 +1266,9 @@ pub const Scheduler = struct {
             job.response_status = 0;
             const head = try wire.parseHttp1Head(raw[0..@min(raw.len, wire.header_bytes_max)]);
             const request_head = raw[0..head.body_offset];
-            job.downstream_keep_alive = ev.stream_id == 0 and job.downstream_http11 and
+            // An h2c origin can send the full Content-Length before END_STREAM.
+            // A sequential HTTP/1.1 request could then arrive during the active push.
+            job.downstream_keep_alive = !route.upstream_h2c and ev.stream_id == 0 and job.downstream_http11 and
                 head.getHeader("upgrade") == null and !std.mem.eql(u8, head.methodToken(), "CONNECT") and
                 http.proxy.isNamedInAnyConnectionHeader(request_head, "keep-alive") and
                 !http.proxy.isNamedInAnyConnectionHeader(request_head, "close") and
