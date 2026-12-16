@@ -200,6 +200,18 @@ def stop(server):
         raise subprocess.CalledProcessError(status, server.args)
 
 
+def add_server_diagnostics(error, log):
+    limit = 4096
+    try:
+        start = max(0, os.fstat(log.fileno()).st_size - limit)
+        tail = os.pread(log.fileno(), limit, start)
+    except OSError as exc:
+        error.add_note(f"could not read server stderr: {exc}")
+        return
+    if tail:
+        error.add_note("server stderr (last 4096 bytes):\n" + tail.decode(errors="replace"))
+
+
 def benchmark(binary, routes, case):
     with TemporaryDirectory() as directory, TemporaryFile() as log:
         table = Path(directory) / "routes.json"
@@ -218,8 +230,13 @@ def benchmark(binary, routes, case):
                 stop(server)
             except Exception as shutdown:
                 error.add_note(f"server shutdown also failed: {shutdown}")
+            add_server_diagnostics(error, log)
             raise
-        stop(server)
+        try:
+            stop(server)
+        except BaseException as error:
+            add_server_diagnostics(error, log)
+            raise
         return result
 
 
