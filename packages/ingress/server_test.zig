@@ -1036,73 +1036,7 @@ test "live loopback TLS reverse proxy upgrades allow_websocket route and tunnels
     });
     defer conn.deinit();
 
-    const TlsRw = struct {
-        fn flushTxUntil(c: *client.TlsClientConnection, io_val: std.Io, deadline_ns: i64) !void {
-            var wire: [4096]u8 = undefined;
-            while (c.pipe.pendingCiphertext() > 0) {
-                const n = c.pipe.drainCiphertext(&wire);
-                if (n == 0) break;
-                var off: usize = 0;
-                while (off < n) {
-                    const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io_val).nanoseconds));
-                    if (now_ns >= deadline_ns) return error.TlsWriteTimeout;
-                    switch (c.stream.sendNonBlocking(wire[off..n])) {
-                        .bytes => |w| off += w,
-                        .would_block => io_val.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {},
-                        .err => return error.TlsWriteFailed,
-                    }
-                }
-            }
-        }
-
-        fn flushTx(c: *client.TlsClientConnection, io_val: std.Io) !void {
-            const deadline_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io_val).nanoseconds) + 3 * std.time.ns_per_s);
-            try flushTxUntil(c, io_val, deadline_ns);
-        }
-
-        fn writeAll(c: *client.TlsClientConnection, io_val: std.Io, data: []const u8) !void {
-            const deadline_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io_val).nanoseconds) + 3 * std.time.ns_per_s);
-            var off: usize = 0;
-            while (off < data.len) {
-                const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io_val).nanoseconds));
-                if (now_ns >= deadline_ns) return error.TlsWriteTimeout;
-                switch (c.pipe.writePlain(data[off..])) {
-                    .wrote => |w| {
-                        off += w;
-                        try flushTxUntil(c, io_val, deadline_ns);
-                    },
-                    .want_write => try flushTxUntil(c, io_val, deadline_ns),
-                    else => return error.TlsWriteFailed,
-                }
-            }
-        }
-
-        fn readSome(c: *client.TlsClientConnection, io_val: std.Io, out: []u8) !usize {
-            var raw: [4096]u8 = undefined;
-            var attempts: usize = 0;
-            while (attempts < 4000) : (attempts += 1) {
-                switch (c.pipe.readPlain(out)) {
-                    .bytes => |n| return n,
-                    .eof => return 0,
-                    .want_write => try flushTx(c, io_val),
-                    .want_read => {
-                        switch (c.stream.recvNonBlocking(&raw)) {
-                            .bytes => |got| _ = try c.pipe.feedCiphertext(raw[0..got]),
-                            .would_block => io_val.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {},
-                            .eof => {
-                                c.pipe.eofCiphertext();
-                                return 0;
-                            },
-                            .err => return error.TlsReadFailed,
-                        }
-                    },
-                    .failed => return error.TlsReadFailed,
-                }
-            }
-            return error.TimedOut;
-        }
-    };
-
+    const TlsRw = @import("ws_tunnel_test.zig").TlsRw;
     const ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
     var expected_accept: [28]u8 = undefined;
     realtime.computeAcceptKey(ws_key, &expected_accept);

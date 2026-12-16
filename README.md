@@ -248,6 +248,10 @@ When other origins consume all shared space, a fresh origin's private slab fits 
 
 The default pump accepts 64 simultaneous TCP clients. Choose 64, 128, 256 or 512 at build time with `-Dingress-clients`. Larger pumps reserve more memory per worker. HTTP/2 streams share TCP connections. The pump can wake on upstream data or admission control sockets while waiting for downstream traffic.
 
+HTTP/1.1 WebSocket upgrades on TCP proxy routes with `allow_websocket` (including `--upstream`) bypass the queue. Sluice applies the route’s `strip_prefix`, `preserve_host` and `overwrite_forwarded` settings while preserving the query string and offered subprotocols. The upstream handles authentication and subprotocol negotiation. Direct upgrades with a request body, an invalid WebSocket handshake or an h2c upstream return `400`. Admission targets continue to use the scheduler.
+
+Sluice checks the upstream `101` against the client key before streaming bytes in both directions. It allocates a 16 KiB staging buffer only for a live upgrade or tunnel. Frames can exceed that size. Sluice relays ordinary upstream rejections, returns `502` for an unreachable origin or invalid handshake response, and returns `504` if the handshake expires before a response starts.
+
 For sequential HTTP/1.1 requests through the queue, send `Connection: keep-alive`. Sluice can reuse the downstream TLS connection after a complete request and a fully flushed, explicitly framed response. It closes on conflicting close tokens, incomplete messages, upgrades outside the tunnel path, ambiguous framing, or an h2c upstream whose trailers may follow the body. Send the next request after reading the entire previous response. Pipelining is unsupported. Each request looks up the current route, even on a reused connection.
 
 Run `python3 tests/ingress_capacity.py zig-out/bin/sluice-server --switches 1000` for 32-client warm, cold and route replacement trials. The fixture checks response identity and TLS connection counts across publications.
@@ -268,7 +272,7 @@ Each managed proxy binding can override these limits with integer milliseconds. 
 | `idle_timeout_ms` | 1,000–3,600,000 | Inactivity, including time waiting in the queue. Progress such as partial response headers refreshes this timer. |
 | `timeout_ms` | 1,000–300,000 | Total time from admission through the upstream response, including queueing, connecting and streaming. Progress never extends this deadline. |
 
-The earliest applicable deadline wins. Before the response starts, an expired request receives 504. After headers, the server ends the stream. A successful WebSocket upgrade switches to a 60-second tunnel idle timeout.
+The earliest applicable deadline wins. Before the response starts, an expired request receives 504. After headers, the server ends the stream. A successful TCP WebSocket upgrade uses the configured `idle_timeout_ms` or a 60-second tunnel idle timeout by default.
 
 With `--disable-origin-queue`, the buffered relay runs on the TCP pump. It uses a fixed post-connect budget of `--io-timeout-ms` by default. When a route sets `idle_timeout_ms`, progress refreshes the idle timer within a hard five-second limit from admission, including connection setup. Use the origin queue for longer streaming requests.
 

@@ -11,6 +11,7 @@ const http_server = @import("root.zig");
 const wire = @import("stream_pump_wire.zig");
 const stream_pump_h2 = @import("stream_pump_h2.zig");
 const stream_pump_realtime = @import("stream_pump_realtime.zig");
+const tunnel = @import("stream_pump_tunnel.zig");
 const stream_pump_io = @import("stream_pump_io.zig");
 
 pub const c = wire.c;
@@ -66,6 +67,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         pub const h2_early_capacity = if (use_h2) @min(max_conns, wire.h2_early_windows_max) else 0;
         pub const h2_ops = stream_pump_h2.Ops(Self);
         pub const rt_ops = stream_pump_realtime.Ops(Self);
+        pub const tunnel_ops = tunnel.Ops(Self);
         pub const io_ops = stream_pump_io.Ops(Self);
 
         pub const H2CbCtx = struct {
@@ -90,6 +92,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             mode: ConnMode = .http1,
             conn_id: ConnId = 0,
             fd: core_io.poller.SocketHandle = core_io.poller.invalid_socket,
+            upstream: tunnel.Upstream = .{},
             transport_is_loopback: bool = false,
             client_is_loopback: bool = false,
             peer_addr: core_io.Address = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 },
@@ -351,6 +354,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.mode = .http1;
                 slot.conn_id = 0;
                 slot.fd = core_io.poller.invalid_socket;
+                slot.upstream = .{};
                 slot.peer_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 };
                 slot.proxy_v2_done = true;
                 slot.proxy_v2_len = 0;
@@ -520,6 +524,17 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         pub fn activeCount(self: *const Self) u32 {
             return self.active_conns;
+        }
+
+        /// Returns the latest non-expired handshake deadline for pending
+        /// HTTP/1.1 WebSocket tunnel upgrades so shutdown drain preserves them.
+        pub fn latestPendingUpgradeDeadline(self: *const Self, now_ns: i96) i96 {
+            var latest = now_ns;
+            for (&self.slots) |*slot| {
+                if (!slot.active or slot.mode != .http1 or !core_io.poller.isValid(slot.upstream.fd)) continue;
+                if (slot.upstream.deadline_ns > latest) latest = slot.upstream.deadline_ns;
+            }
+            return latest;
         }
 
         pub fn stopAccepting(self: *Self) void {
@@ -844,6 +859,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 h2_ops.releaseEarly(self, slot);
                 slot.h2_stream_timeouts = 0;
             }
+            slot.upstream.close();
             slot.filter.deinit();
             if (core_io.poller.isValid(slot.fd)) {
                 core_io.poller.closeSocket(slot.fd);
@@ -1025,7 +1041,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 const idx: usize = (start + offset) % max_conns;
                 const slot = &self.slots[idx];
                 if (!slot.active) continue;
-                if (now_ns - slot.last_activity_ns >= self.cfg.idle_timeout_ns) {
+                if (core_io.poller.isValid(slot.upstream.fd) and slot.mode == .http1) {
+                    if (now_ns >= slot.upstream.deadline_ns) {
+                        slot.last_activity_ns = now_ns;
+                        tunnel_ops.timeout(self, slot);
+                    }
+                    continue;
+                }
+                const idle_ns = if (slot.mode == .ws_tunnel) slot.upstream.tunnel_idle_ns else self.cfg.idle_timeout_ns;
+                if (now_ns - slot.last_activity_ns >= idle_ns) {
                     self.releaseSlot(slot, true, .idle_timeout);
                     self.rr_cursor = @intCast((idx + 1) % max_conns);
                     evicted += 1;
@@ -1221,6 +1245,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         pub fn upgradeWebSocket(self: *Self, conn_id: ConnId, ws_key: []const u8) !void {
             return rt_ops.upgradeWebSocket(self, conn_id, ws_key);
+        }
+
+        pub fn proxyWebSocket(self: *Self, ev: HttpRequestEvent, opts: tunnel.Options, now_ns: i64) !void {
+            try tunnel_ops.start(self, ev, opts, now_ns);
         }
 
         pub fn beginRawTunnel(self: *Self, conn_id: ConnId, response_head: []const u8) !void {

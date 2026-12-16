@@ -686,7 +686,12 @@ pub fn Ops(comptime Self: type) type {
                 off += wrote;
             }
             if (off != response_head.len) return error.BufferTooSmall;
+            enterTunnel(slot, .tunnel);
+        }
 
+        /// Retain plaintext read past the upgrade before reusing the request buffer.
+        pub fn enterTunnel(slot: *ConnSlot, mode: ConnMode) void {
+            assert(mode == .tunnel or mode == .ws_tunnel);
             var trailing_len: u32 = 0;
             if (slot.expected_req_len) |exp| {
                 if (slot.req_len > exp) {
@@ -712,7 +717,7 @@ pub fn Ops(comptime Self: type) type {
             slot.request_started_ns = null;
             slot.retained_for_drain = false;
             slot.close_after_flush = false;
-            slot.mode = .tunnel;
+            slot.mode = mode;
         }
 
         pub fn readTunnelBytes(self: *Self, conn_id: ConnId, dst: []u8) RequestBodyRead {
@@ -1337,14 +1342,14 @@ pub fn Ops(comptime Self: type) type {
             }
 
             const listener_token = std.math.maxInt(usize);
-            var p = core_io.poller.Poller(max_conns + 1 + wake_capacity){};
+            var p = core_io.poller.Poller(2 * max_conns + 1 + wake_capacity){};
             const in_backoff = now_ns < self.accept_backoff_until_ns;
             const can_accept = self.accept_enabled and !self.isListenerInvalid() and !in_backoff and self.active_conns < max_conns and self.ev_count < max_events and core_io.poller.isValid(listen_fd);
             if (can_accept) {
                 _ = p.add(listen_fd, listener_token, true, false);
             }
 
-            const effective_timeout_ms: i32 = if (in_backoff and poll_timeout_ms > 0) blk: {
+            var effective_timeout_ms: i32 = if (in_backoff and poll_timeout_ms > 0) blk: {
                 const rem_ns = self.accept_backoff_until_ns - now_ns;
                 const rem_ms = @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
                 break :blk @intCast(@max(@as(i64, 1), @min(@as(i64, poll_timeout_ms), rem_ms)));
@@ -1368,12 +1373,24 @@ pub fn Ops(comptime Self: type) type {
                     self.releaseSlot(slot, true, reason);
                     continue;
                 }
+                if (core_io.poller.isValid(slot.upstream.fd) and !slot.close_after_flush) {
+                    // Tokens [0, max_conns) belong to clients, the next range to origins.
+                    Self.tunnel_ops.prepare(self, slot, &p, max_conns + idx, now_ns);
+                    if (slot.mode == .http1 and !slot.close_after_flush) {
+                        const left = @max(@as(i64, 0), slot.upstream.deadline_ns - now_ns);
+                        const ms = @divTrunc(left + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+                        if (effective_timeout_ms < 0 or ms < effective_timeout_ms) effective_timeout_ms = @intCast(@min(ms, std.math.maxInt(i32)));
+                    }
+                }
                 const h1_streaming_need_read = slot.mode == .http1 and slot.req_body_streaming and !slot.req_body_eof and !slot.req_body_err and slot.req_len < slot.req_buf.len;
                 const watch_reuse = slot.http1_reuse != .disabled and !slot.http1_extra_input;
-                const h1_busy = slot.mode == .http1 and slot.hasPendingH1Request() and !h1_streaming_need_read and !watch_reuse;
+                // During an upgrade, keep polling for client EOF. Any early
+                // application data remains bounded by the filter's RX capacity.
+                const h1_busy = slot.mode == .http1 and slot.hasPendingH1Request() and !h1_streaming_need_read and !watch_reuse and !core_io.poller.isValid(slot.upstream.fd);
                 const h2_busy = if (comptime use_h2) (slot.mode == .http2 and slot.hasReadyH2Stream()) else false;
                 const filter_has_rx_room = if (@hasDecl(@TypeOf(slot.filter), "availableFeedBytes")) slot.filter.availableFeedBytes() > 0 else true;
-                const want_read = want_read_all and filter_has_rx_room and !slot.peer_read_eof and (!slot.close_after_flush or slot.retained_for_drain) and !h1_busy and !h2_busy;
+                const tunnel_busy = slot.mode == .ws_tunnel and slot.req_body_off < slot.req_len;
+                const want_read = !tunnel_busy and want_read_all and filter_has_rx_room and !slot.peer_read_eof and (!slot.close_after_flush or slot.retained_for_drain) and !h1_busy and !h2_busy;
                 const want_write = slot.wantsSocketWrite();
                 if (!want_read and !want_write) continue;
                 _ = p.add(slot.fd, idx, want_read, want_write);
@@ -1429,6 +1446,13 @@ pub fn Ops(comptime Self: type) type {
                             continue;
                         }
                         if (!ev.readable and !ev.writable and !ev.err) continue;
+                        if (ev.token >= max_conns) {
+                            const idx = ev.token - max_conns;
+                            Self.tunnel_ops.ready(self, &self.slots[idx], ev, now_ns);
+                            made_progress = true;
+                            self.rr_cursor = @intCast((idx + 1) % max_conns);
+                            continue;
+                        }
                         const slot = &self.slots[ev.token];
                         if (!slot.active or !core_io.poller.isValid(slot.fd)) continue;
 
@@ -1455,6 +1479,11 @@ pub fn Ops(comptime Self: type) type {
                                     made_progress = true;
                                     slot.peer_read_eof = true;
                                     slot.retained_for_drain = false;
+                                    if (core_io.poller.isValid(slot.upstream.fd)) {
+                                        self.releaseSlot(slot, true, .peer_eof);
+                                        self.rr_cursor = @intCast((ev.token + 1) % max_conns);
+                                        continue;
+                                    }
                                     if (!slot.proxy_v2_done) {
                                         const reason: CloseReason = if (self.proxy_v2_mode == .required or slot.proxy_v2_len > 0) .bad_request else .peer_eof;
                                         self.releaseSlot(slot, true, reason);

@@ -40,7 +40,7 @@ pub const ProxyRoute = struct {
     /// Overwrites `X-Forwarded-For`, `X-Real-IP`, and `Fly-Client-IP` with the verified peer IP
     /// and strips client-spoofed `Forwarded` / `X-Forwarded-*` headers by default.
     overwrite_forwarded: bool = true,
-    /// Permits HTTP/1.1 WebSocket (`Upgrade: websocket`) pass-through and raw tunneling on this route.
+    /// Permits WebSocket upgrades via the TCP pump or admitted origin scheduler.
     allow_websocket: bool = false,
     /// Forwards HTTP requests to the upstream origin using cleartext HTTP/2 prior knowledge (h2c / gRPC).
     upstream_h2c: bool = false,

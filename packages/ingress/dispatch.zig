@@ -429,12 +429,53 @@ pub fn dispatchPumpRequestWithOptions(
                     return;
                 },
                 .proxy => |*proxy_route| {
-                    if (table.queued_origins) |scheduler| {
-                        if (opts.control.isDraining()) {
+                    if (opts.control.isDraining()) {
+                        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                        proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
+                        return;
+                    }
+                    // Admission targets have no TCP endpoint. Only the scheduler
+                    // can acquire and retain their provider grant.
+                    if (proxy_route.admission_target == null and proxy_route.allow_websocket and ev.stream_id == 0 and
+                        std.ascii.eqlIgnoreCase(parsed_head.getHeader("Upgrade") orelse "", "websocket"))
+                    {
+                        if (ev.body_streaming or proxy_route.upstream_h2c) {
                             if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
-                            proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
+                            proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 400, "invalid upgrade");
                             return;
                         }
+                        const ip = http_server.proxy.parseIpv4OrLocalhost(proxy_route.upstream_host.slice()) orelse {
+                            proxy_relay.proxyFailure(&observation, pump, ev, .GET, 502, "bad gateway");
+                            return;
+                        };
+                        const timeout_ms = if (io_timeout_ms == 0) proxy_relay.default_io_timeout_ms else io_timeout_ms;
+                        const timeouts = proxy_route.ioTimeouts(
+                            @as(i64, @min(timeout_ms, proxy_relay.default_connect_timeout_ms)) * std.time.ns_per_ms,
+                            @as(i64, timeout_ms) * std.time.ns_per_ms,
+                        );
+                        const pending = &table.upgrades[ev.slot_idx];
+                        pending.* = .{ .observation = observation, .io = io };
+                        const now_ns: i64 = @intCast(observation.admission.started.nanoseconds);
+                        pump.proxyWebSocket(ev, .{
+                            .route = proxy_route,
+                            .address = .{ .ip4 = .{ .bytes = ip, .port = proxy_route.upstream_port } },
+                            .connect_timeout_ns = timeouts.connect_ns,
+                            .io_timeout_ns = timeouts.idle_ns,
+                            .deadline_ns = proxy_route.deadlineNs(now_ns),
+                            .tunnel_idle_ns = if (timeouts.explicit_idle) timeouts.idle_ns else state.origin_queue.tunnel_idle_timeout_ns,
+                            .completion = .{ .ctx = pending, .finish = state.Routing.Upgrade.finish },
+                        }, now_ns) catch |err| {
+                            switch (err) {
+                                error.InvalidUpgrade => proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 400, "invalid upgrade"),
+                                error.OutOfMemory => proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "service unavailable"),
+                                else => proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 502, "bad gateway"),
+                            }
+                            return;
+                        };
+                        queued = true;
+                        return;
+                    }
+                    if (table.queued_origins) |scheduler| {
                         const gen_tag: [34]u8 = if (table.managed_routes) |*ctrl| ctrl.tag else @splat(0);
                         scheduler.preparePublication(gen_tag, proxy_relay.QueuedProxyHandoff{ .io = io, .pump = pump, .traffic = traffic });
                         // A successful CORS match is either the configured origin or the configured wildcard.

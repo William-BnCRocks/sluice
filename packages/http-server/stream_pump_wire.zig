@@ -135,6 +135,7 @@ pub const ConnMode = enum(u8) {
     sse = 2,
     http2 = 3,
     tunnel = 4,
+    ws_tunnel = 5,
 };
 
 pub const CloseReason = enum(u8) {
