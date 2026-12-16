@@ -1466,6 +1466,20 @@ pub const Scheduler = struct {
             if (std.mem.eql(u8, &prior, &generation)) return;
         }
         self.publication = generation;
+        // Retire before rematching. Even if every lane changes targets at
+        // once, siblings in the old queues must not block the new allocation.
+        // Stage metadata only. Payloads stay in the downstream pump.
+        var capacity: usize = 0;
+        for (&self.lanes) |*lane| {
+            if (lane.assigned and lane.destination == .admitted) capacity += lane.occupied.count();
+        }
+        var local: [32]Job = undefined;
+        const detached: []Job = if (capacity <= local.len) &local else std.heap.page_allocator.alloc(Job, capacity) catch &local;
+        var count: usize = 0;
+        defer {
+            std.crypto.secureZero(u8, std.mem.sliceAsBytes(detached[0..count]));
+            if (detached.len > local.len) std.heap.page_allocator.free(detached);
+        }
         for (&self.lanes) |*lane| {
             if (!lane.assigned or lane.destination != .admitted) continue;
             var live = lane.occupied.iterator(.{});
@@ -1482,12 +1496,10 @@ pub const Scheduler = struct {
                     lane.abandon(i, handoff, .{ .failed = 502 });
                     continue;
                 }
-                const Handoff = if (@typeInfo(@TypeOf(handoff)) == .pointer) std.meta.Child(@TypeOf(handoff)) else @TypeOf(handoff);
-                const next = if (@hasDecl(Handoff, "replacement")) handoff.replacement(job.ev, generation) else @as(?Replacement, null);
-                const replacement = next orelse {
+                if (count == detached.len) {
                     lane.abandon(i, handoff, .{ .failed = 503 });
                     continue;
-                };
+                }
                 // Retire any unfinished dial before releasing the lane. No
                 // stream was granted, so the downstream body is still intact.
                 for (&lane.conns) |*conn| {
@@ -1495,16 +1507,25 @@ pub const Scheduler = struct {
                     conn.close();
                     conn.active = null;
                 }
-                var prior = job.*;
-                prior.forwarded = "";
+                detached[count] = job.*;
+                detached[count].forwarded = "";
+                count += 1;
                 lane.clearJob(i);
-                self.enqueue(&replacement.route, generation, prior.ev, prior.method, replacement.raw, prior.allow_origin, prior.vary_origin, prior.admission, &prior) catch {
-                    handoff.complete(&prior, .{ .failed = 503 });
-                };
             }
             for (&lane.conns) |*conn| {
                 if (conn.active == null and conn.fd != null and !std.mem.eql(u8, &conn.generation, &generation)) conn.close();
             }
+        }
+        const Handoff = if (@typeInfo(@TypeOf(handoff)) == .pointer) std.meta.Child(@TypeOf(handoff)) else @TypeOf(handoff);
+        for (detached[0..count]) |*prior| {
+            const next = if (@hasDecl(Handoff, "replacement")) handoff.replacement(prior.ev, generation) else @as(?Replacement, null);
+            const replacement = next orelse {
+                handoff.complete(prior, .{ .failed = 503 });
+                continue;
+            };
+            self.enqueue(&replacement.route, generation, prior.ev, prior.method, replacement.raw, prior.allow_origin, prior.vary_origin, prior.admission, prior) catch {
+                handoff.complete(prior, .{ .failed = 503 });
+            };
         }
     }
 
@@ -1598,6 +1619,7 @@ pub const Scheduler = struct {
 
 const TestReceipts = struct {
     next_route: ?Replacement = null,
+    split_targets: bool = false,
 
     count: [queue_depth + 4]u8 = @splat(0),
     status: [queue_depth + 4]u16 = @splat(0),
@@ -1606,8 +1628,10 @@ const TestReceipts = struct {
     available: usize = 0,
     reset_stream: i32 = 0,
 
-    pub fn replacement(self: *@This(), _: Event, _: [34]u8) ?Replacement {
-        return self.next_route;
+    pub fn replacement(self: *@This(), ev: Event, _: [34]u8) ?Replacement {
+        var next = self.next_route orelse return null;
+        if (self.split_targets) next.route.admission_target = @as([16]u8, @splat(@intCast(100 + ev.conn_id / 2)));
+        return next;
     }
 
     fn live(self: *@This(), ev: Event) bool {
@@ -1807,6 +1831,36 @@ test "repeated publications preserve queue order, original budget and original r
             }
         }
         try t.expectEqual(queue_depth, count);
+    }
+}
+
+test "publication vacates all eight lanes before rematching their pending jobs" {
+    const t = std.testing;
+    const sched = try t.allocator.create(Scheduler);
+    defer t.allocator.destroy(sched);
+    sched.* = .{ .admission_dir = "/tmp" };
+    var h = TestReceipts{ .split_targets = true };
+    defer sched.deinit(&h);
+    const raw = "GET / HTTP/1.1\r\nHost: fixture\r\n\r\n";
+    const admission: Admission = .{ .started = .{ .nanoseconds = 1 }, .epoch_ns = 0 };
+    var route = http.proxy.ProxyRoute{ .upstream_port = 0 };
+    try route.path_prefix.set("/");
+    for (0..2 * lanes_max) |id| {
+        route.admission_target = @as([16]u8, @splat(@intCast(id / 2)));
+        const ev: Event = .{ .conn_id = @intCast(id), .slot_idx = 0, .raw_len = raw.len, .now_ns = 1 };
+        try sched.submit(&route, @splat('a'), ev, .GET, raw, null, false, admission);
+    }
+    h.next_route = .{ .route = route, .raw = raw };
+    sched.preparePublication(@splat('b'), &h);
+    for (&sched.lanes) |*lane| {
+        try t.expectEqual(2, lane.waiting.count());
+        var waiting = lane.waiting.iterator(.{});
+        while (waiting.next()) |i| {
+            const job = &lane.pending[i].?;
+            try t.expectEqual(0, h.count[job.ev.conn_id]);
+            try t.expectEqual(job.ev.conn_id + 1, job.sequence);
+            try t.expectEqual(100 + job.ev.conn_id / 2, lane.destination.admitted[0]);
+        }
     }
 }
 
