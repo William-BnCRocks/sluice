@@ -14,10 +14,11 @@ from math import ceil
 import multiprocessing
 import os
 from pathlib import Path
-import socket
+import re
+import secrets
 import ssl
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import time
 
 
@@ -163,6 +164,7 @@ async def measure(server, port, mode, width, iterations):
         count = width * iterations
         return dict(mode=mode, clients=width, requests=count, slow_ms=SLOW_MS,
                     rps=round(count / elapsed, 1), cpu_us_per_request=round(1e6 * used / count, 1),
+                    cpu_tick_us_per_request=1e6 / (os.sysconf("SC_CLK_TCK") * count),
                     idle_kib=idle, end_kib=rss["VmRSS"], peak_kib=rss["VmHWM"],
                     lanes={lane: dict(requests=len(times), **latency(times))
                            for lane, times in samples.items()})
@@ -172,28 +174,53 @@ async def measure(server, port, mode, width, iterations):
                 pair[1].close()
 
 
+def bound_port(server, log):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        # pread leaves the child's file position untouched and cannot wait for a newline.
+        startup = os.pread(log.fileno(), 65536, 0)
+        if server.poll() is not None:
+            raise RuntimeError(f"server exited during startup with status {server.returncode}")
+        match = re.search(rb"listening on https://127\.0\.0\.1:(\d+)\s", startup)
+        if match:
+            return int(match[1])
+        time.sleep(.01)
+    raise TimeoutError("no bound port in server startup log")
+
+
+def stop(server):
+    server.terminate()
+    try:
+        status = server.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.wait()
+        raise
+    if status:
+        raise subprocess.CalledProcessError(status, server.args)
+
+
 def benchmark(binary, routes, case):
-    with TemporaryDirectory() as directory:
+    with TemporaryDirectory() as directory, TemporaryFile() as log:
         table = Path(directory) / "routes.json"
         table.write_text(json.dumps(dict(routes=routes)))
         token = Path(directory) / "admin.token"
-        token.write_text("local\n")
-        token.chmod(0o600)
-        with socket.socket() as reserve:
-            reserve.bind((LOOPBACK, 0))
-            port = reserve.getsockname()[1]
-        server = subprocess.Popen([str(binary.resolve()), "--port", str(port),
-                                   "--routes-file", str(table), "--admin-token-file", str(token)])
+        token.touch(mode=0o600)
+        token.write_text(secrets.token_hex(32) + "\n")
+        server = subprocess.Popen([str(binary.resolve()), "--port", "0",
+                                   "--routes-file", str(table), "--admin-token-file", str(token)],
+                                  stderr=log)
         try:
-            return asyncio.run(asyncio.wait_for(measure(server, port, *case), timeout=90))
-        finally:
-            server.terminate()
+            port = bound_port(server, log)
+            result = asyncio.run(asyncio.wait_for(measure(server, port, *case), timeout=90))
+        except BaseException as error:
             try:
-                server.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait()
-                raise
+                stop(server)
+            except Exception as shutdown:
+                error.add_note(f"server shutdown also failed: {shutdown}")
+            raise
+        stop(server)
+        return result
 
 
 if __name__ == "__main__":

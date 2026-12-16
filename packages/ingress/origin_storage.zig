@@ -112,8 +112,18 @@ test "saturation protects other origins and released storage is scrubbed and reu
     try t.expectEqualSlices(u8, &large, sibling);
     pool.release(short);
     held[1] = try pool.store(0, &large);
-    for (held) |slot| pool.release(slot);
     pool.release(sibling);
+    // Fill even the last 4 KiB in each borrowed slab. A fresh sibling can
+    // still use all sixteen upstream connections with 4 KiB requests.
+    var tails: [shared_slabs + 1][]const u8 = undefined;
+    for (&tails) |*slot| slot.* = try pool.store(0, large[0..4096]);
+    try t.expectError(error.QueueFull, pool.store(0, "x"));
+    var burst: [16][]const u8 = undefined;
+    for (&burst) |*slot| slot.* = try pool.store(1, large[0..4096]);
+    try t.expectError(error.QueueFull, pool.store(1, "x"));
+    for (burst) |slot| pool.release(slot);
+    for (tails) |slot| pool.release(slot);
+    for (held) |slot| pool.release(slot);
     try t.expect(pool.empty());
 }
 
