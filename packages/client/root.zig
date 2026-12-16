@@ -43,6 +43,9 @@ pub const TlsClientContext = tls_conn.TlsClientContext;
 pub const TlsConnectOptions = tls_conn.TlsConnectOptions;
 pub const ExchangeOutcome = tls_conn.ExchangeOutcome;
 pub const TlsClientConnection = tls_conn.TlsClientConnection;
+/// HTTP framing permits reuse only after the entire exchange has succeeded.
+/// This does not check the underlying transport's health.
+pub const responseAllowsKeepAlive = tls_conn.responseAllowsKeepAlive;
 
 const TransferBudget = budget_mod.TransferBudget;
 const computeDeadlineFromTimeoutMs = budget_mod.computeDeadlineFromTimeoutMs;

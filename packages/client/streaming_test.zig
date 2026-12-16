@@ -112,6 +112,65 @@ test "caller inspects response head before streaming fixed, chunked, and close-d
     }
 }
 
+test "SimStream delivers chunked HTTP one byte at a time and reports resets through the last trailer byte" {
+    const core_io = @import("core_io");
+    const Peer = struct {
+        const Stream = core_io.SimStream(.{ .send_buf_bytes = 128, .recv_buf_bytes = 128, .mss_bytes = 128 });
+        const a = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 1 }, .port = 5000 };
+        const b = core_io.Address{ .ip_v4 = .{ 10, 0, 0, 2 }, .port = 5001 };
+
+        net: core_io.SimNet(4) = .init(1, .{ .min_delay_ns = 0, .max_jitter_ns = 0 }),
+        local: Stream = .initEstablished(a, b, 1, .{}),
+        remote: Stream = .initEstablished(b, a, 1, .{}),
+        remaining: []const u8,
+
+        fn send(ctx: *anyopaque, data: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try expectEqual(data.len, try self.local.write(0, data));
+            self.local.step(&self.net);
+            _ = self.remote.pollNet(&self.net);
+            var request: [128]u8 = undefined;
+            const n = try self.remote.read(0, &request);
+            try expectEqualStrings(data, request[0..n]);
+        }
+
+        fn receive(ctx: *anyopaque, dest: []u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.remaining.len == 0) {
+                self.remote.reset(&self.net);
+            } else {
+                try expectEqual(1, try self.remote.write(0, self.remaining[0..1]));
+                self.remaining = self.remaining[1..];
+                self.remote.step(&self.net);
+            }
+            _ = self.local.pollNet(&self.net);
+            return self.local.read(0, dest);
+        }
+    };
+
+    const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const reply = head ++ "2\r\nhe\r\n3\r\nllo\r\n0\r\nTag: ok\r\n\r\n";
+    // Even after the payload is complete, only the final CRLF permits success.
+    for (head.len..reply.len + 1) |cut| {
+        var peer = Peer{ .remaining = reply[0..cut] };
+        var wire: [128]u8 = undefined;
+        var buf: [128]u8 = undefined;
+        const result = client.executeOnTransport(.{
+            .ctx = &peer,
+            .writeAllFn = Peer.send,
+            .readFn = Peer.receive,
+        }, .{ .max_read_calls = reply.len }, &wire, &buf);
+        if (cut < reply.len) {
+            try expectError(error.ConnectionReset, result);
+        } else {
+            const response = try result;
+            try expectEqual(200, response.status);
+            try expectEqualStrings("hello", response.body);
+        }
+        try expectEqual(0, peer.remaining.len);
+    }
+}
+
 test "streamed bodies enforce framing, writer limits and read budgets" {
     const Case = struct { wire: []const u8, limit: u64, err: anyerror, cap: u32 = 0 };
     for ([_]Case{

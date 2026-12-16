@@ -837,7 +837,7 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
     }
 };
 
-fn responseAllowsKeepAlive(req_opts: RequestOptions, response: ClientResponse) bool {
+pub fn responseAllowsKeepAlive(req_opts: RequestOptions, response: ClientResponse) bool {
     if (!req_opts.keep_alive) return false;
     if (response.early_upload_response) return false;
     if (response.status == 101) return false;

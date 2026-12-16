@@ -110,6 +110,9 @@ jobs:
           zig build
           zig build run
 
+      - name: Verify HTTP/1 response framing in both TLS clients
+        run: python3 tests/cli_framing.py zig-out/bin/sluice-client zig-out/bin/sluice-load
+
       - name: Verify managed route preview, publication, and control access
         run: python3 tests/managed_routes.py zig-out/bin/sluice-server --http2 --http3
 

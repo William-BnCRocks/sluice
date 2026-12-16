@@ -189,6 +189,7 @@ fn advanceLine(source: []const u8, cursor_idx: *usize, cursor_line: *usize, targ
 fn testTargetFor(rel_path: []const u8) []const u8 {
     if (std.mem.eql(u8, rel_path, "packages/ingress/origin_queue.zig")) return "zig build test-origin-queue";
     if (std.mem.startsWith(u8, rel_path, "packages/ingress/")) return "zig build test-ingress -Dprofile=full";
+    if (std.mem.eql(u8, rel_path, "cmd/http1_exchange.zig")) return "zig build test-client-cli test-load-cli -Dprofile=full";
     if (std.mem.startsWith(u8, rel_path, "cmd/sluice-server/")) return "zig build test-server -Dprofile=full";
     if (std.mem.startsWith(u8, rel_path, "cmd/sluice-client/")) return "zig build test-client-cli -Dprofile=tls";
     if (std.mem.startsWith(u8, rel_path, "cmd/sluice-load/")) return "zig build test-load-cli -Dprofile=full";
