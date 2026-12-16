@@ -28,6 +28,33 @@ pub fn streamH2AtHeaders(table: *const state.Routing, host: []const u8, path: []
     return route.upstream_h2c;
 }
 
+fn websocketUpgrade(head: *const http_wire.ParsedRequest, raw: []const u8) bool {
+    if (head.method != .GET or head.getHeader("Sec-WebSocket-Key") == null) return false;
+    const upgrade = head.getHeader("Upgrade") orelse return false;
+    const line_end = std.mem.indexOf(u8, raw, "\r\n") orelse return false;
+    return std.mem.endsWith(u8, raw[0..line_end], " HTTP/1.1") and
+        std.ascii.eqlIgnoreCase(upgrade, "websocket") and
+        http_server.proxy.isNamedInAnyConnectionHeader(raw[0..head.body_offset], "upgrade");
+}
+
+test "TCP WebSocket upgrades require an HTTP/1.1 GET, a key and an exact Connection token" {
+    const get = "GET / HTTP/1.1\r\nHost: test\r\n";
+    const fields = "Upgrade: websocket\r\nSec-WebSocket-Key: key\r\n";
+    const connection = "Connection: upgrade\r\n\r\n";
+    const valid = get ++ fields ++ "Connection: keep-alive\r\nConnection: a, uPgRaDe , b\r\n\r\n";
+    try std.testing.expect(websocketUpgrade(&try http_wire.parseHttp1Head(valid), valid));
+    for ([_][]const u8{
+        get ++ fields ++ "Connection: keep-alive, preupgrade\r\n\r\n",
+        get ++ fields ++ "\r\n",
+        get ++ "Upgrade: websocket\r\n" ++ connection,
+        get ++ "Upgrade: h2c\r\nSec-WebSocket-Key: key\r\n" ++ connection,
+        "GET / HTTP/1.0\r\nHost: test\r\n" ++ fields ++ connection,
+        "POST / HTTP/1.1\r\nHost: test\r\n" ++ fields ++ connection,
+    }) |raw| {
+        try std.testing.expect(!websocketUpgrade(&try http_wire.parseHttp1Head(raw), raw));
+    }
+}
+
 fn respondWithStaticBufSlot(
     observation: *state.Observation,
     pump: *state.ServerPump,
@@ -429,12 +456,46 @@ pub fn dispatchPumpRequestWithOptions(
                     return;
                 },
                 .proxy => |*proxy_route| {
-                    if (table.queued_origins) |scheduler| {
-                        if (opts.control.isDraining()) {
-                            if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
-                            proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
+                    if (opts.control.isDraining()) {
+                        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                        proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
+                        return;
+                    }
+                    // Admission targets have no TCP endpoint. Only the scheduler
+                    // can acquire and retain their provider grant.
+                    if (proxy_route.admission_target == null and proxy_route.allow_websocket and ev.stream_id == 0 and websocketUpgrade(&parsed_head, req_slice)) {
+                        if (ev.body_streaming) {
+                            pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                            proxy_relay.proxyFailure(&observation, pump, ev, .GET, 400, "invalid upgrade body");
                             return;
                         }
+                        const ip = http_server.proxy.parseIpv4OrLocalhost(proxy_route.upstream_host.slice()) orelse {
+                            proxy_relay.proxyFailure(&observation, pump, ev, .GET, 502, "bad gateway");
+                            return;
+                        };
+                        const timeout_ms = if (io_timeout_ms == 0) proxy_relay.default_io_timeout_ms else io_timeout_ms;
+                        const timeouts = proxy_route.ioTimeouts(
+                            @as(i64, @min(timeout_ms, proxy_relay.default_connect_timeout_ms)) * std.time.ns_per_ms,
+                            @as(i64, timeout_ms) * std.time.ns_per_ms,
+                        );
+                        const pending = &table.upgrades[ev.slot_idx];
+                        pending.* = .{ .observation = observation, .io = io };
+                        const now_ns: i64 = @intCast(observation.admission.started.nanoseconds);
+                        pump.proxyWebSocket(ev, .{
+                            .address = .{ .ip4 = .{ .bytes = ip, .port = proxy_route.upstream_port } },
+                            .connect_timeout_ns = timeouts.connect_ns,
+                            .io_timeout_ns = timeouts.idle_ns,
+                            .deadline_ns = proxy_route.deadlineNs(now_ns),
+                            .tunnel_idle_ns = if (timeouts.explicit_idle) timeouts.idle_ns else state.origin_queue.tunnel_idle_timeout_ns,
+                            .completion = .{ .ctx = pending, .finish = state.Routing.Upgrade.finish },
+                        }, now_ns) catch {
+                            proxy_relay.proxyFailure(&observation, pump, ev, .GET, 502, "bad gateway");
+                            return;
+                        };
+                        queued = true;
+                        return;
+                    }
+                    if (table.queued_origins) |scheduler| {
                         const gen_tag: [34]u8 = if (table.managed_routes) |*ctrl| ctrl.tag else @splat(0);
                         scheduler.preparePublication(gen_tag, proxy_relay.QueuedProxyHandoff{ .io = io, .pump = pump, .traffic = traffic });
                         // A successful CORS match is either the configured origin or the configured wildcard.

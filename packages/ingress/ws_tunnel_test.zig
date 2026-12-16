@@ -1,0 +1,281 @@
+const std = @import("std");
+const t = std.testing;
+const core_io = @import("core_io");
+const client = @import("client");
+const ingress = @import("root.zig");
+const TcpStream = core_io.os_driver.TcpStream;
+const Connection = client.TlsClientConnection;
+
+pub const TlsRw = struct {
+    fn flushTxUntil(c: *client.TlsClientConnection, io_val: std.Io, deadline_ns: i64) !void {
+        var wire: [4096]u8 = undefined;
+        while (c.pipe.pendingCiphertext() > 0) {
+            const n = c.pipe.drainCiphertext(&wire);
+            if (n == 0) break;
+            var off: usize = 0;
+            while (off < n) {
+                const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io_val).nanoseconds));
+                if (now_ns >= deadline_ns) return error.TlsWriteTimeout;
+                switch (c.stream.sendNonBlocking(wire[off..n])) {
+                    .bytes => |w| off += w,
+                    .would_block => io_val.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {},
+                    .err => return error.TlsWriteFailed,
+                }
+            }
+        }
+    }
+
+    fn flushTx(c: *client.TlsClientConnection, io_val: std.Io) !void {
+        const deadline_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io_val).nanoseconds) + 3 * std.time.ns_per_s);
+        try flushTxUntil(c, io_val, deadline_ns);
+    }
+
+    pub fn writeAll(c: *client.TlsClientConnection, io_val: std.Io, data: []const u8) !void {
+        const deadline_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io_val).nanoseconds) + 3 * std.time.ns_per_s);
+        var off: usize = 0;
+        while (off < data.len) {
+            const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io_val).nanoseconds));
+            if (now_ns >= deadline_ns) return error.TlsWriteTimeout;
+            switch (c.pipe.writePlain(data[off..])) {
+                .wrote => |w| {
+                    off += w;
+                    try flushTxUntil(c, io_val, deadline_ns);
+                },
+                .want_write => try flushTxUntil(c, io_val, deadline_ns),
+                else => return error.TlsWriteFailed,
+            }
+        }
+    }
+
+    pub fn readSome(c: *client.TlsClientConnection, io_val: std.Io, out: []u8) !usize {
+        var raw: [4096]u8 = undefined;
+        var attempts: usize = 0;
+        while (attempts < 4000) : (attempts += 1) {
+            switch (c.pipe.readPlain(out)) {
+                .bytes => |n| return n,
+                .eof => return 0,
+                .want_write => try flushTx(c, io_val),
+                .want_read => {
+                    switch (c.stream.recvNonBlocking(&raw)) {
+                        .bytes => |got| _ = try c.pipe.feedCiphertext(raw[0..got]),
+                        .would_block => io_val.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {},
+                        .eof => {
+                            c.pipe.eofCiphertext();
+                            return 0;
+                        },
+                        .err => return error.TlsReadFailed,
+                    }
+                },
+                .failed => return error.TlsReadFailed,
+            }
+        }
+        return error.TimedOut;
+    }
+};
+
+const ServerThread = struct {
+    server: *ingress.Server,
+    upstream: []const u8,
+    port: std.atomic.Value(u16) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    result: anyerror!void = undefined,
+
+    fn run(self: *@This()) void {
+        self.result = self.server.run(t.allocator, t.io, .{
+            .port = 0,
+            .bound_port = &self.port,
+            .stop_requested = &self.stop,
+            .cli_upstream = self.upstream,
+        });
+    }
+};
+
+const request = "GET /v3?db=test HTTP/1.1\r\n" ++
+    "Host: db.example:443\r\n" ++
+    "Connection: keep-alive, UpGrAdE\r\n" ++
+    "Upgrade: WebSocket\r\n" ++
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+    "Sec-WebSocket-Version: 13\r\n" ++
+    "Sec-WebSocket-Protocol: hrana3, hrana2\r\n" ++
+    "X-Upgrade-Test: hrana-check\r\n\r\n";
+const switching = "HTTP/1.1 101 Switching Protocols\r\n" ++
+    "Connection: Upgrade\r\nUpgrade: websocket\r\n" ++
+    "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n" ++
+    "Sec-WebSocket-Protocol: hrana3\r\n\r\n";
+
+fn expectClient(c: *Connection, expected: []const u8) !void {
+    var buf: [16384]u8 = undefined;
+    var off: usize = 0;
+    while (off < expected.len) {
+        const n = try TlsRw.readSome(c, t.io, buf[0..@min(buf.len, expected.len - off)]);
+        if (n == 0) return error.UnexpectedClientEof;
+        try t.expectEqualSlices(u8, expected[off..][0..n], buf[0..n]);
+        off += n;
+    }
+}
+
+fn readOrigin(origin: *TcpStream, dst: []u8) !void {
+    var off: usize = 0;
+    while (off < dst.len) {
+        const n = try origin.read(t.io, dst[off..]);
+        if (n == 0) return error.UnexpectedOriginEof;
+        off += n;
+    }
+}
+
+fn acceptRequest(listener: *core_io.os_driver.TcpListener) !TcpStream {
+    if (!listener.waitReadable(3000)) return error.OriginAcceptTimeout;
+    var origin = try listener.accept(t.io);
+    errdefer origin.close(t.io);
+    origin.setTimeouts(3000, 3000);
+    var head: [request.len]u8 = undefined;
+    try readOrigin(&origin, &head);
+    try t.expectEqualStrings(request, &head);
+    return origin;
+}
+
+test "TLS proxy bypasses the HTTP queue for hrana3, streams a multi-MiB frame and relays rejected upgrades" {
+    if (!@import("build_options").enable_tls) return;
+    const io = t.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    var listening = true;
+    defer if (listening) listener.close(io);
+
+    const server = try t.allocator.create(ingress.Server);
+    defer t.allocator.destroy(server);
+    server.init();
+    var spec: [32]u8 = undefined;
+    var runner = ServerThread{
+        .server = server,
+        .upstream = try std.fmt.bufPrint(&spec, "127.0.0.1:{d}", .{listener.bound_addr.port}),
+    };
+    const thread = try std.Thread.spawn(.{}, ServerThread.run, .{&runner});
+    defer {
+        runner.stop.store(true, .release);
+        thread.join();
+        runner.result catch |err| @panic(@errorName(err));
+    }
+    for (0..600) |_| {
+        if (runner.port.load(.acquire) != 0) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.IngressStartTimeout;
+    const addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = runner.port.load(.acquire) };
+    var ctx = try client.TlsClientContext.init(io, .{ .verify_peer = false });
+    defer ctx.deinit();
+    var probe: [1]u8 = undefined;
+
+    // Leave one handshake unanswered while another connection upgrades.
+    var rejected = try Connection.connect(io, &ctx, addr, .{ .enforce_ssrf = false });
+    defer rejected.deinit();
+    try TlsRw.writeAll(&rejected, io, request);
+    var denied = try acceptRequest(&listener);
+    defer denied.close(io);
+
+    var c = try Connection.connect(io, &ctx, addr, .{ .enforce_ssrf = false });
+    defer c.deinit();
+    const ping = "\x89\x81\x01\x02\x03\x04y";
+    try TlsRw.writeAll(&c, io, request ++ ping);
+    var origin = try acceptRequest(&listener);
+    defer origin.close(io);
+    // Split the head and coalesce the first server frame with the end.
+    try origin.writeAll(io, switching[0..12]);
+    try origin.writeAll(io, switching[12..] ++ "\x81\x02hi");
+    try expectClient(&c, switching ++ "\x81\x02hi");
+    var early: [ping.len]u8 = undefined;
+    try readOrigin(&origin, &early);
+    try t.expectEqualStrings(ping, &early);
+
+    const unauthorized = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 6\r\n\r\n";
+    try denied.writeAll(io, unauthorized ++ "den");
+    try expectClient(&rejected, unauthorized ++ "den");
+    try denied.writeAll(io, "ied");
+    try expectClient(&rejected, "ied");
+    try t.expectEqual(0, try TlsRw.readSome(&rejected, io, &probe));
+    try t.expectEqual(0, try denied.read(io, &probe));
+
+    // One masked binary frame, echoed unmasked. Neither endpoint needs
+    // the entire payload in memory at once.
+    const size = 2 * 1024 * 1024 + 37;
+    const mask = [4]u8{ 0x11, 0x22, 0x33, 0x44 };
+    var header: [14]u8 = undefined;
+    header[0] = 0x82;
+    header[1] = 0xff;
+    std.mem.writeInt(u64, header[2..10], size, .big);
+    header[10..].* = mask;
+    try TlsRw.writeAll(&c, io, &header);
+    var received: [14]u8 = undefined;
+    try readOrigin(&origin, &received);
+    try t.expectEqualSlices(u8, &header, &received);
+    received[1] = 127;
+    try origin.writeAll(io, received[0..10]);
+    try expectClient(&c, received[0..10]);
+    var sent: [128 * 1024]u8 = undefined;
+    var echoed: [sent.len]u8 = undefined;
+    var pos: usize = 0;
+    while (pos < size) {
+        const n = @min(sent.len, size - pos);
+        for (sent[0..n], 0..) |*b, i| b.* = @as(u8, @truncate((pos + i) % 251)) ^ mask[i % 4];
+        try TlsRw.writeAll(&c, io, sent[0..n]);
+        try readOrigin(&origin, echoed[0..n]);
+        try t.expectEqualSlices(u8, sent[0..n], echoed[0..n]);
+        for (echoed[0..n], 0..) |*b, i| b.* ^= mask[i % 4];
+        try origin.writeAll(io, echoed[0..n]);
+        try expectClient(&c, echoed[0..n]);
+        pos += n;
+    }
+    const close = "\x88\x80\x11\x22\x33\x44";
+    try TlsRw.writeAll(&c, io, close);
+    try readOrigin(&origin, received[0..close.len]);
+    try t.expectEqualStrings(close, received[0..close.len]);
+    try origin.writeAll(io, "\x88\x00");
+    core_io.poller.shutdownWrite(origin.handle());
+    try expectClient(&c, "\x88\x00");
+    try t.expectEqual(0, try TlsRw.readSome(&c, io, &probe));
+    try t.expectEqual(0, try origin.read(io, &probe));
+
+    var broken = try Connection.connect(io, &ctx, addr, .{ .enforce_ssrf = false });
+    defer broken.deinit();
+    try TlsRw.writeAll(&broken, io, request);
+    var truncated = try acceptRequest(&listener);
+    defer truncated.close(io);
+    try truncated.writeAll(io, "HTTP/1.1 101");
+    core_io.poller.shutdownWrite(truncated.handle());
+    const bad_gateway = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway";
+    try expectClient(&broken, bad_gateway);
+    try t.expectEqual(0, try TlsRw.readSome(&broken, io, &probe));
+    try t.expectEqual(0, try truncated.read(io, &probe));
+
+    // Client disconnects must release both pending and established sockets.
+    for ([_]bool{ false, true }) |upgraded| {
+        var departing = try Connection.connect(io, &ctx, addr, .{ .enforce_ssrf = false });
+        defer departing.deinit();
+        try TlsRw.writeAll(&departing, io, request);
+        var peer = try acceptRequest(&listener);
+        defer peer.close(io);
+        if (upgraded) {
+            try peer.writeAll(io, switching);
+            try expectClient(&departing, switching);
+        }
+        departing.deinit();
+        try t.expectEqual(0, try peer.read(io, &probe));
+    }
+
+    // Keep an established connection open through server shutdown.
+    var held = try Connection.connect(io, &ctx, addr, .{ .enforce_ssrf = false });
+    defer held.deinit();
+    try TlsRw.writeAll(&held, io, request);
+    var held_peer = try acceptRequest(&listener);
+    defer held_peer.close(io);
+    try held_peer.writeAll(io, switching);
+    try expectClient(&held, switching);
+
+    listener.close(io);
+    listening = false;
+    var refused = try Connection.connect(io, &ctx, addr, .{ .enforce_ssrf = false });
+    defer refused.deinit();
+    try TlsRw.writeAll(&refused, io, request);
+    try expectClient(&refused, "HTTP/1.1 502 Bad Gateway\r\n");
+
+    runner.stop.store(true, .release);
+    try t.expectEqual(0, try held_peer.read(io, &probe));
+}

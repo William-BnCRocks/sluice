@@ -50,6 +50,21 @@ pub const Routing = struct {
     proxy_config: http_server.proxy.ProxyConfig = .{},
     managed_routes: ?routes.Control = null,
     queued_origins: ?*origin_queue.Scheduler = null,
+    // One pending upgrade per pump slot. Route publication may replace the
+    // matched route while the origin is still sending its response.
+    upgrades: [ServerPump.max_conns_count]Upgrade = undefined,
+
+    pub const Upgrade = struct {
+        observation: Observation,
+        io: std.Io,
+
+        pub fn finish(ctx: *anyopaque, status: ?u16, forwarded: bool) void {
+            const self: *Upgrade = @ptrCast(@alignCast(ctx));
+            if (forwarded) _ = self.observation.traffic.proxy_forwarded.fetchAdd(1, .monotonic);
+            self.observation.status = status;
+            self.observation.finish(self.io);
+        }
+    };
 
     pub fn installRouteMeters(self: *Routing, traffic: *Traffic) void {
         var keys: [meters.max_routes]meters.Key = undefined;

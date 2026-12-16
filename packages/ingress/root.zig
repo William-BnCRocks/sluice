@@ -411,6 +411,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     if (cli_upstream) |up_spec| {
         const hp = try http_server.proxy.parseHostPort(up_spec);
         try routing.proxy_config.addRoute("*", "/", hp.host, hp.port, false);
+        routing.proxy_config.routes[routing.proxy_config.route_count - 1].allow_websocket = true;
     }
 
     if (config.admin_listen != null and config.admin_unix != null) {
@@ -841,7 +842,8 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
             const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (drain_deadline_ns == null) {
                 const admitted = if (routing.queued_origins) |scheduler| scheduler.latestDeadline(now_ns) else now_ns;
-                drain_deadline_ns = admitted + 500 * std.time.ns_per_ms;
+                const upgrades = pump.latestPendingUpgradeDeadline(now_ns);
+                drain_deadline_ns = @max(admitted, upgrades) + 500 * std.time.ns_per_ms;
             }
             const admin_idle = isolated_admin == null or !isolated_admin.?.hasActivePeers();
             const http_idle = companion_http == null or !companion_http.?.hasActivePeers();
@@ -966,7 +968,8 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
             const fail_now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (drain_deadline_ns == null) {
                 const admitted = if (routing.queued_origins) |scheduler| scheduler.latestDeadline(fail_now_ns) else fail_now_ns;
-                drain_deadline_ns = admitted + 500 * std.time.ns_per_ms;
+                const upgrades = pump.latestPendingUpgradeDeadline(fail_now_ns);
+                drain_deadline_ns = @max(admitted, upgrades) + 500 * std.time.ns_per_ms;
             }
         }
     }
@@ -1319,6 +1322,7 @@ test {
     _ = @import("admin_listener.zig");
     _ = @import("http_companion.zig");
     _ = @import("server_test.zig");
+    _ = @import("ws_tunnel_test.zig");
 }
 
 test "ingress.run enforces static_root jail and serves per-route static_dir with SPA fallback and HEAD" {
