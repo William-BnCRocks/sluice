@@ -20,8 +20,8 @@ def run(binary):
     tls = ssl._create_unverified_context()  # ephemeral local test certificate
     attempts = set()
 
-    def document(target):
-        return json.dumps({"routes": [{"host": "app.test", "admission_target": target.hex()}]}).encode()
+    def document(target, host="app.test"):
+        return json.dumps({"routes": [{"host": host, "admission_target": target.hex()}]}).encode()
 
     def request(path="/", headers=None, body=None):
         conn = HTTPSConnection("127.0.0.1", port, context=tls, timeout=5)
@@ -56,10 +56,10 @@ def run(binary):
                 proc.wait()
                 raise
 
-    def publish(target):
+    def publish(target, host="app.test"):
         status, headers, _ = request("/admin/routes", auth)
         assert status == 200
-        doc = document(target)
+        doc = document(target, host)
         update = {**auth, "If-Match": headers["ETag"], "Idempotency-Key": target.hex()}
         result = request("/admin/routes/apply", update, doc)
         assert result[0] == 200, result
@@ -102,6 +102,36 @@ def run(binary):
             assert data and len(head) < 16384, head
             head += data
         assert b"\r\nhost: app.test\r\n" in head.lower(), head
+        return head.split(b" ", 2)[1]
+
+    def swap_under_load():
+        # Fill the 16 grants before sending a second wave. Keep every response
+        # outstanding through the admin GET and conditional publication.
+        clients = []
+        old = []
+        paths = [f"/swap/{i}" for i in range(32)]
+        for path in paths:
+            conn = HTTPSConnection("127.0.0.1", port, context=tls, timeout=5)
+            stack.callback(conn.close)
+            conn.request("GET", path, headers={"Host": "app.test"})
+            clients.append(conn)
+            if len(clients) <= 16:
+                control, peer = grant(first)
+                old.append((control, peer))
+                assert read_head(peer) == path.encode()
+        publish(second)
+        for control, peer in old:
+            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nold")
+        for control, peer in old:
+            assert peer.recv(1) == control.recv(1) == b""
+        new = [grant(second) for _ in range(16)]
+        assert {read_head(peer) for _, peer in new} == {p.encode() for p in paths[16:]}
+        for _, peer in new:
+            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew")
+        for index, conn in enumerate(clients):
+            response = conn.getresponse()
+            result = response.status, response.read()
+            assert result == (200, b"old" if index < 16 else b"new"), (index, result)
 
     def finish(peer, future):
         peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -167,6 +197,25 @@ def run(binary):
             finish(peer, pending)
             control.close()
             assert peer.recv(1) == b""
+
+        attempts.clear()
+        routes.write_bytes(document(first))
+        with server():
+            swap_under_load()
+
+        attempts.clear()
+        routes.write_bytes(document(first))
+        with server():
+            # Cancel an unfinished dial before trying the replacement. A
+            # subsequent publication removing this host must stop the request.
+            pending = worker.submit(request)
+            old_control, _ = accept(first)
+            publish(second)
+            assert old_control.recv(1) == b""
+            new_control, _ = accept(second)
+            publish(first, host="other.test")
+            assert new_control.recv(1) == b""
+            assert pending.result()[0] == 503
 
 
 if __name__ == "__main__":

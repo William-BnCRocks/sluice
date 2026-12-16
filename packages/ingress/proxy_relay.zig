@@ -352,6 +352,20 @@ pub const QueuedProxyHandoff = struct {
     io: std.Io,
     pump: *state.ServerPump,
     tick_ns: ?i64 = null,
+    routing: ?*const state.Routing = null,
+
+    pub fn replacement(self: QueuedProxyHandoff, ev: http_server.stream_pump.HttpRequestEvent, generation: [34]u8) ?state.origin_queue.Replacement {
+        const table = self.routing orelse return null;
+        const control = if (table.managed_routes) |*ctrl| ctrl else return null;
+        if (!std.mem.eql(u8, &control.tag, &generation)) return null;
+        // The forwarded request may have a stripped prefix. Match and format
+        // again from the live downstream request, before any body was consumed.
+        const raw = self.pump.requestBytes(ev) orelse return null;
+        const head = http_wire.parseHttp1Head(raw[0..@min(raw.len, http_wire.header_bytes_max)]) catch return null;
+        const route = control.match(head.getHeader("Host"), head.path) orelse return null;
+        if (route.admission_target == null) return null;
+        return .{ .route = route, .raw = raw };
+    }
 
     pub fn live(self: QueuedProxyHandoff, ev: http_server.stream_pump.HttpRequestEvent) bool {
         const now_ns = self.tick_ns orelse @as(i64, @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds)));
@@ -482,7 +496,7 @@ pub const QueuedProxyHandoff = struct {
             .canceled => {},
             .failed => |status| {
                 self.pump.touchConn(job.ev.conn_id, touch_ns);
-                const msg: []const u8 = if (status == 504) "gateway timeout" else if (status == 400) "bad request" else "bad gateway";
+                const msg: []const u8 = if (status == 504) "gateway timeout" else if (status == 503) "service unavailable" else if (status == 400) "bad request" else "bad gateway";
                 proxyFailure(&observation, self.pump, job.ev, job.method, status, msg);
             },
         }

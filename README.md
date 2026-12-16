@@ -240,7 +240,11 @@ The authenticated `/metrics` scrape then includes `sluice_otlp_export_spans_tota
 
 ### Queued proxy scheduling
 
-Configured proxy routes use the TCP origin scheduler by default. Each pump supports eight origins, 16 upstream connections per origin and up to 512 request descriptors per origin, including active transfers. Each request keeps its admitted destination and route generation. Old connections retire when idle, including connections that finish after a route update.
+Configured proxy routes use the TCP origin scheduler by default. Each pump supports eight origins, 16 upstream connections per origin and up to 512 request descriptors per origin, including active transfers. Direct TCP requests keep their original destination and route generation. Old connections retire when idle, including connections that finish after a route update.
+
+For managed `admission_target` routes, publish replacements only if they are trusted to handle requests already accepted for the matching host and path. Until a stream is granted, a route update cancels any unfinished dial and matches the original request again. The replacement requires a fresh grant under the new publication. A missing match or a switch to static or direct TCP service returns 503. An already expired request gets 504. A transfer with a granted stream drains on that stream unless revoked. Sluice never retries a previously attempted transfer across publications.
+
+Route metrics attribute the request to the binding that accepted it, including time spent waiting through updates. A replacement does not start another observation or extend the request deadline.
 
 The scheduler limits forwarding bytes separately. Each origin has a private 64 KiB slab and can borrow from 21 shared slabs, for 1,856 KiB total per pump. Forwarded requests occupy contiguous 512-byte pages until completion or cancellation, including retries. Small requests can fill a lane's 512 slots. Large requests or fragmentation can exhaust usable space earlier. A full queue or lack of a suitable span returns 503. The fixed scheduler fits in 6.5 MiB. An h2c connection acquires its own protocol buffers on first use and releases them on close. These buffers, TLS, the downstream pump and library allocations are additional costs.
 

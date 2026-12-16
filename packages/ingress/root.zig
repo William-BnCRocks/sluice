@@ -554,7 +554,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     });
     defer pump.deinit();
 
-    const handoff = proxy_relay.QueuedProxyHandoff{ .io = io, .pump = pump, .traffic = traffic };
+    const handoff = proxy_relay.QueuedProxyHandoff{ .io = io, .pump = pump, .traffic = traffic, .routing = routing };
     if (!disable_origin_queue and (origin_queue_prototype or routing.managed_routes != null or routing.proxy_config.route_count > 0)) {
         const scheduler = try allocator.create(state.origin_queue.Scheduler);
         scheduler.* = .{
