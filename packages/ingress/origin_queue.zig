@@ -1460,7 +1460,7 @@ pub const Scheduler = struct {
 
     /// Either admin listener can publish between ticks. Reclaim stale work
     /// before the first request competes for a lane in the new publication.
-    pub fn preparePublication(self: *Scheduler, generation: [34]u8, handoff: anytype) void {
+    pub fn preparePublication(self: *Scheduler, now: i64, generation: [34]u8, handoff: anytype) void {
         if (self.admission_dir == null) return;
         if (self.publication) |prior| {
             if (std.mem.eql(u8, &prior, &generation)) return;
@@ -1488,6 +1488,10 @@ pub const Scheduler = struct {
                 if (std.mem.eql(u8, &job.generation, &generation) or lane.canDrain(i)) continue;
                 if (!handoff.live(job.ev)) {
                     lane.abandon(i, handoff, .canceled);
+                    continue;
+                }
+                if (now >= job.effectiveDeadline()) {
+                    lane.abandon(i, handoff, .{ .failed = 504 });
                     continue;
                 }
                 // A stale keep-alive retry may already have sent bytes. Never
@@ -1534,7 +1538,7 @@ pub const Scheduler = struct {
     }
 
     fn tickWith(self: *Scheduler, now: i64, generation: [34]u8, driver: anytype, handoff: anytype) void {
-        self.preparePublication(generation, handoff);
+        self.preparePublication(now, generation, handoff);
         for (&self.lanes) |*lane| {
             if (!lane.assigned) continue;
             var live = lane.occupied.iterator(.{});
@@ -1746,7 +1750,7 @@ test "one admitted origin serves 32 concurrent requests warm, cold and across 10
         const raw: []const u8 = if (is_cold) cold else warm;
         const response: []const u8 = if (is_cold) closing_reply else reply;
         if (burst >= 3) std.mem.writeInt(u32, generation[0..4], @intCast(burst), .big);
-        sched.preparePublication(generation, &h);
+        sched.preparePublication(@intCast(core_io.admission.nowNs()), generation, &h);
         if (burst >= 3) {
             for (&peers) |*peer| {
                 if (peer.provider.stream < 0) continue;
@@ -1816,7 +1820,7 @@ test "repeated publications preserve queue order, original budget and original r
         route.admission_target = @as([16]u8, @splat(target));
         h.next_route = .{ .route = route, .raw = raw };
         const tag: [34]u8 = @splat(@intCast(n + 1));
-        sched.preparePublication(tag, &h);
+        sched.preparePublication(1, tag, &h);
         var count: usize = 0;
         for (&sched.lanes) |*lane| {
             var waiting = lane.waiting.iterator(.{});
@@ -1851,7 +1855,7 @@ test "publication vacates all eight lanes before rematching their pending jobs" 
         try sched.submit(&route, @splat('a'), ev, .GET, raw, null, false, admission);
     }
     h.next_route = .{ .route = route, .raw = raw };
-    sched.preparePublication(@splat('b'), &h);
+    sched.preparePublication(1, @splat('b'), &h);
     for (&sched.lanes) |*lane| {
         try t.expectEqual(2, lane.waiting.count());
         var waiting = lane.waiting.iterator(.{});
@@ -1876,11 +1880,13 @@ test "publication reclaims all queued lanes before the first new submission" {
     var ev: Event = .{ .conn_id = 0, .slot_idx = 0, .raw_len = raw.len, .now_ns = 1 };
     const old: [34]u8 = @splat('a');
     const new: [34]u8 = @splat('b');
-    sched.preparePublication(old, &h);
+    sched.preparePublication(1, old, &h);
     var route = http.proxy.ProxyRoute{ .upstream_port = 0 };
     try route.path_prefix.set("/");
     for (0..lanes_max) |i| {
         ev.conn_id = @intCast(i);
+        // Expiration takes precedence over removal on the same publication.
+        route.timeout_ms = if (i == 0) 1 else null;
         route.admission_target = @as([16]u8, @splat(@intCast(i)));
         try sched.submit(&route, old, ev, .GET, raw, null, false, admission);
     }
@@ -1889,12 +1895,12 @@ test "publication reclaims all queued lanes before the first new submission" {
     try tcp.path_prefix.set("/");
     ev.conn_id = lanes_max;
     try t.expectError(error.QueueFull, sched.submit(&tcp, old, ev, .GET, raw, null, false, admission));
-    sched.preparePublication(new, &h);
+    sched.preparePublication(1 + std.time.ns_per_ms, new, &h);
     try sched.submit(&tcp, new, ev, .GET, raw, null, false, admission);
-    sched.preparePublication(new, &h);
+    sched.preparePublication(1 + std.time.ns_per_ms, new, &h);
     for (0..lanes_max) |i| {
         try t.expectEqual(1, h.count[i]);
-        try t.expectEqual(503, h.status[i]);
+        try t.expectEqual(@as(u16, if (i == 0) 504 else 503), h.status[i]);
     }
     try t.expectEqual(0, h.count[lanes_max]);
 }
@@ -1967,7 +1973,7 @@ test "admission pool isolates publication and target, drains uploads and fences 
             // there are lanes. Each new job shares its target's lane.
             for (0..lanes_max + 1) |i| {
                 const tag: [34]u8 = @splat(@intCast(i));
-                sched.preparePublication(tag, &h);
+                sched.preparePublication(now + 2, tag, &h);
                 ev.conn_id = @intCast(conns_per_lane + 1 + i);
                 try sched.submit(&route, tag, ev, .POST, post, null, false, admission);
                 var busy_lanes: usize = 0;
@@ -1977,7 +1983,7 @@ test "admission pool isolates publication and target, drains uploads and fences 
                 try t.expectEqual(1, busy_lanes);
                 try t.expectEqual(0, h.count[0]);
             }
-            sched.preparePublication(new, &h);
+            sched.preparePublication(now + 2, new, &h);
             for (conns_per_lane + 1..conns_per_lane + lanes_max + 2) |id| {
                 try t.expectEqual(1, h.count[id]);
                 try t.expectEqual(503, h.status[id]);
