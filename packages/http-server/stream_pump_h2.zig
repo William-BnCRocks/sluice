@@ -534,7 +534,7 @@ pub fn Ops(comptime Self: type) type {
                 if (raw_len > 0) {
                     st.raw_req_len = raw_len;
                     st.ready_now_ns = slot.last_activity_ns;
-                    st.request_ready = true;
+                    self.markPending(&st.request_ready);
                     self.flushPendingEvents();
                 } else {
                     const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
@@ -781,7 +781,7 @@ pub fn Ops(comptime Self: type) type {
                         st.request_ready = false;
                         st.request_dispatched = true;
                     } else {
-                        st.request_ready = true;
+                        self.markPending(&st.request_ready);
                     }
                 } else {
                     const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
@@ -869,7 +869,7 @@ pub fn Ops(comptime Self: type) type {
                                         st_hdr.request_ready = false;
                                         st_hdr.request_dispatched = true;
                                     } else {
-                                        st_hdr.request_ready = true;
+                                        self.markPending(&st_hdr.request_ready);
                                     }
                                 } else {
                                     const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
@@ -946,7 +946,7 @@ pub fn Ops(comptime Self: type) type {
                         st.request_ready = false;
                         st.request_dispatched = true;
                     } else {
-                        st.request_ready = true;
+                        self.markPending(&st.request_ready);
                     }
                 } else {
                     const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
@@ -1064,7 +1064,7 @@ pub fn Ops(comptime Self: type) type {
             var reads: u32 = 0;
             while (reads < 16) : (reads += 1) {
                 if (self.ev_count >= max_events or slot.hasReadyH2Stream()) {
-                    slot.backpressure_paused = true;
+                    self.markPending(&slot.backpressure_paused);
                     break;
                 }
                 switch (slot.filter.readPlain(&tmp)) {

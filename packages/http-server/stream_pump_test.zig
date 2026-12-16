@@ -1058,6 +1058,29 @@ test "StreamPump PROXY v2 rejects oversized payloads, short AF_UNIX payloads, ha
     }
 }
 
+test "StreamPump wakes a quiet ring for deferred requests and again for deferred closes" {
+    var pump = try HttpPump(3, 2).init(std.testing.io, .{});
+    defer pump.deinit();
+    var ids: [3]ConnId = undefined;
+    for (&ids) |*id| {
+        id.* = try pump.openConn(1);
+        try std.testing.expectEqual(id.*, pump.pollEvent().?.connected.conn_id);
+    }
+    try std.testing.expect(!pump.pending_work);
+    for (ids) |id| {
+        _ = try pump.feedRaw(id, "GET / HTTP/1.1\r\nHost: local\r\n\r\n", 2);
+    }
+    try std.testing.expect(pump.pending_work);
+    for (ids) |id| try std.testing.expectEqual(id, pump.pollEvent().?.http_request.conn_id);
+    try std.testing.expect(!pump.pending_work);
+    for (ids) |id| pump.closeConn(id);
+    try std.testing.expect(pump.pending_work);
+    for (ids) |id| try std.testing.expectEqual(id, pump.pollEvent().?.closed.conn_id);
+    try std.testing.expect(!pump.pending_work);
+    try std.testing.expect(pump.pollEvent() == null);
+    try std.testing.expectEqual(0, pump.events_dropped);
+}
+
 test "StreamPump delivers HTTP/1.1 requests and deferred closes without loss when bounded event ring saturates" {
     const io = std.testing.io;
 

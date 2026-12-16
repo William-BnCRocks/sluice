@@ -351,12 +351,11 @@ pub const QueuedProxyHandoff = struct {
     traffic: *state.Traffic = &state.default_traffic,
     io: std.Io,
     pump: *state.ServerPump,
+    tick_ns: ?i64 = null,
 
     pub fn live(self: QueuedProxyHandoff, ev: http_server.stream_pump.HttpRequestEvent) bool {
-        if (!self.pump.isRequestLive(ev)) return false;
-        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds));
-        self.pump.touchConn(ev.conn_id, now_ns);
-        return true;
+        const now_ns = self.tick_ns orelse @as(i64, @intCast(@max(0, std.Io.Clock.awake.now(self.io).nanoseconds)));
+        return self.pump.touchRequestIfLive(ev, now_ns);
     }
 
     pub fn readRequestBody(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, dst: []u8) http_server.stream_pump.RequestBodyRead {

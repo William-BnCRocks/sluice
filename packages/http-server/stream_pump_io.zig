@@ -1125,7 +1125,7 @@ pub fn Ops(comptime Self: type) type {
                                     slot.request_ready = false;
                                     slot.request_dispatched = true;
                                 } else {
-                                    slot.request_ready = true;
+                                    self.markPending(&slot.request_ready);
                                 }
                             } else {
                                 slot.req_chunked = true;
@@ -1169,7 +1169,7 @@ pub fn Ops(comptime Self: type) type {
                                     slot.request_ready = false;
                                     slot.request_dispatched = true;
                                 } else {
-                                    slot.request_ready = true;
+                                    self.markPending(&slot.request_ready);
                                 }
                             } else {
                                 slot.expected_req_len = @intCast(@as(u64, parsed.body_offset) + cl);
@@ -1227,7 +1227,7 @@ pub fn Ops(comptime Self: type) type {
                                 slot.request_ready = false;
                                 slot.request_dispatched = true;
                             } else {
-                                slot.request_ready = true;
+                                self.markPending(&slot.request_ready);
                             }
                         } else if (dec.isDone()) {
                             if (res.consumed != encoded_body.len) {
@@ -1270,7 +1270,7 @@ pub fn Ops(comptime Self: type) type {
                                 slot.request_ready = false;
                                 slot.request_dispatched = true;
                             } else {
-                                slot.request_ready = true;
+                                self.markPending(&slot.request_ready);
                             }
                         } else if (slot.req_len >= slot.req_buf.len) {
                             sendImmediateError(
@@ -1299,7 +1299,7 @@ pub fn Ops(comptime Self: type) type {
                                 slot.request_ready = false;
                                 slot.request_dispatched = true;
                             } else {
-                                slot.request_ready = true;
+                                self.markPending(&slot.request_ready);
                             }
                         }
                     }

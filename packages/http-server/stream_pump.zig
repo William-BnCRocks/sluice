@@ -264,6 +264,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         trusted_proxies: http_server.conn_pipeline.TrustedProxyList = .{},
 
         slots: [max_conns]ConnSlot = @splat(.{}),
+        // A hint only. Churn can map two live IDs to the same bucket, so
+        // always validate the full ID and fall back to the authoritative slots.
+        slot_hint: [max_conns]u16 = @splat(0),
         h2_early_windows: [h2_early_capacity]wire.H2EarlyWindow = @splat(.{}),
         h2_early_rejections: u64 = 0,
         active_conns: u32 = 0,
@@ -274,6 +277,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         next_conn_id: ConnId = 1,
         rr_cursor: u32 = 0,
         in_flush: bool = false,
+        pending_work: bool = false,
 
         events: [max_events]StreamPumpEvent = undefined,
         ev_head: u32 = 0,
@@ -341,6 +345,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.h2_early_rejections = 0;
             for (&self.h2_early_windows) |*window| window.* = .{};
             self.trusted_proxies.clear();
+            @memset(&self.slot_hint, 0);
             for (&self.slots) |*slot| {
                 slot.active = false;
                 slot.mode = .http1;
@@ -391,6 +396,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.next_conn_id = 1;
             self.rr_cursor = 0;
             self.in_flush = false;
+            self.pending_work = false;
             self.active_conns = 0;
             self.accept_enabled = true;
             self.draining = false;
@@ -658,6 +664,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return slot.http1_sequence == ev.http1_sequence;
         }
 
+        /// Queued requests already carry the slot and request generation.
+        /// Reject stale events before refreshing any connection's deadline.
+        pub fn touchRequestIfLive(self: *Self, ev: HttpRequestEvent, now_ns: i64) bool {
+            if (!self.isRequestLive(ev)) return false;
+            const slot = &self.slots[ev.slot_idx];
+            slot.last_activity_ns = @max(slot.last_activity_ns, now_ns);
+            return true;
+        }
+
         pub fn tryPushEvent(self: *Self, ev: StreamPumpEvent) bool {
             if (self.ev_count >= max_events) return false;
             const tail = (self.ev_head + self.ev_count) % max_events;
@@ -672,8 +687,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
         }
 
+        /// Pair every deferred event or paused reader with a future flush.
+        /// The event ring itself does not require a slot scan.
+        pub fn markPending(self: *Self, flag: *bool) void {
+            flag.* = true;
+            self.pending_work = true;
+        }
+
         pub fn flushPendingEvents(self: *Self) void {
-            if (self.in_flush) return;
+            if (!self.pending_work or self.in_flush or self.ev_count == max_events) return;
             self.in_flush = true;
             defer self.in_flush = false;
 
@@ -758,13 +780,20 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 }
 
                 if (!made_progress and self.ev_count < max_events) {
+                    // Only a complete, quiet pass proves no events are staged.
+                    // Clear before calling stepSlot so reentrant marks survive.
+                    self.pending_work = false;
                     const before_ev = self.ev_count;
                     var any_slot_progressed = false;
                     for (0..max_conns) |offset| {
                         if (self.ev_count >= max_events) break;
                         const idx: usize = (start + offset) % max_conns;
                         const slot = &self.slots[idx];
-                        if (!slot.active or !slot.proxy_v2_done or !slot.backpressure_paused) continue;
+                        if (!slot.active or !slot.backpressure_paused) continue;
+                        defer if (slot.active and slot.backpressure_paused) {
+                            self.pending_work = true;
+                        };
+                        if (!slot.proxy_v2_done) continue;
                         if (slot.mode == .http1 and slot.hasPendingH1Request() and !(slot.req_body_streaming and !slot.req_body_eof and !slot.req_body_err and slot.req_len < slot.req_buf.len)) continue;
                         if (comptime use_h2) {
                             if (slot.mode == .http2 and slot.hasReadyH2Stream()) continue;
@@ -782,11 +811,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     if (self.ev_count > before_ev or any_slot_progressed) {
                         made_progress = true;
                     }
+                    if (self.ev_count == max_events) self.pending_work = true;
                 }
             }
         }
 
         pub fn findSlotIndex(self: *const Self, conn_id: ConnId) ?usize {
+            const hint = self.slot_hint[conn_id % max_conns];
+            const candidate = &self.slots[hint];
+            if (candidate.active and candidate.conn_id == conn_id) return hint;
             for (&self.slots, 0..) |*slot, idx| {
                 if (slot.active and slot.conn_id == conn_id) return idx;
             }
@@ -852,7 +885,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (!slot.pending_close and self.tryPushEvent(.{ .closed = .{ .conn_id = cid, .reason = reason } })) {
                     // Emitted immediately.
                 } else if (!slot.pending_close) {
-                    slot.pending_close = true;
+                    self.markPending(&slot.pending_close);
                     slot.pending_close_conn_id = cid;
                     slot.pending_close_reason = reason;
                 } else {
@@ -877,7 +910,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 return error.UntrustedProxyPeer;
             }
             self.flushPendingEvents();
-            for (&self.slots) |*slot| {
+            for (&self.slots, 0..) |*slot, idx| {
                 if (slot.active or slot.pending_close) continue;
 
                 const filter_state = try ByteFilter.ConnState.init(&self.filter_ctx);
@@ -896,11 +929,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     .proxy_v2_done = (self.proxy_v2_mode == .off) or (self.proxy_v2_mode == .optional and !peer_trusted),
                     .proxy_v2_len = 0,
                     .filter = filter_state,
-                    .pending_connected = true,
                     .connected_now_ns = now_ns,
                     .last_activity_ns = now_ns,
                 };
                 self.active_conns += 1;
+                self.slot_hint[cid % max_conns] = @intCast(idx);
+                self.markPending(&slot.pending_connected);
                 self.flushPendingEvents();
                 return cid;
             }
@@ -1253,6 +1287,56 @@ pub fn HttpPump(comptime max_conns: u32, comptime max_events: u32) type {
 test {
     _ = wire;
     _ = @import("stream_pump_test.zig");
+}
+
+test "connection hints tolerate collisions, closed IDs and slot reuse" {
+    var pump = try HttpPump(2, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+    const first = try pump.openConn(1);
+    const second = try pump.openConn(2);
+    pump.closeConn(second);
+    const third = try pump.openConn(3);
+    try std.testing.expectEqual(first % 2, third % 2);
+    try std.testing.expectEqual(0, pump.findSlotIndex(first).?);
+    try std.testing.expectEqual(1, pump.findSlotIndex(third).?);
+    try std.testing.expect(pump.findSlotIndex(second) == null);
+    const ev: HttpRequestEvent = .{ .conn_id = second, .slot_idx = 1, .raw_len = 0, .now_ns = 2 };
+    try std.testing.expect(!pump.touchRequestIfLive(ev, 9));
+    try std.testing.expectEqual(3, pump.slots[1].last_activity_ns);
+    pump.closeConn(third);
+    try std.testing.expectEqual(0, pump.findSlotIndex(first).?);
+    try std.testing.expect(pump.findSlotIndex(third) == null);
+}
+
+test "HTTP/2 drains sibling requests across repeated one-event ring saturation" {
+    if (comptime !build_options.enable_h2) return;
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    const Pump = StreamPump(Filter, 1, 1);
+    const pump = try std.testing.allocator.create(Pump);
+    defer std.testing.allocator.destroy(pump);
+    try pump.initInPlace(std.testing.io, .{ .enable_h2 = true });
+    defer pump.deinit();
+    const cid = try pump.openConn(0);
+    try std.testing.expectEqual(cid, pump.pollEvent().?.connected.conn_id);
+    pump.slots[0].handshake_done = true;
+    try std.testing.expect(Pump.h2_ops.initSlotH2(pump, 0, 1));
+    // One plaintext read carries three complete HEADERS frames.
+    const batch = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++
+        "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x87\x84\x01\x01x" ++
+        "\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x87\x84\x01\x01x" ++
+        "\x00\x00\x06\x01\x05\x00\x00\x00\x05\x82\x87\x84\x01\x01x";
+    _ = try pump.feedRaw(cid, batch, 1);
+    for ([_]i32{ 1, 3, 5 }) |id| {
+        const event = pump.pollEvent() orelse return error.MissingSibling;
+        try std.testing.expectEqual(id, event.http_request.stream_id);
+    }
+    try std.testing.expect(pump.pollEvent() == null);
+    try std.testing.expect(!pump.pending_work);
+    try std.testing.expectEqual(0, pump.events_dropped);
 }
 
 test "HTTP/2 early upload pressure preserves GETs and releases on abort, close and timeout" {
