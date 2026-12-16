@@ -236,11 +236,17 @@ The authenticated `/metrics` scrape then includes `sluice_otlp_export_spans_tota
 
 ### Queued proxy scheduling
 
-Configured proxy routes use the TCP origin scheduler by default. It supports eight origins, 16 connections per origin and 64 total requests per origin, including active transfers. A full queue returns 503. Each request keeps its admitted destination and route generation. Old connections retire when idle, including connections that finish after a route update.
+Configured proxy routes use the TCP origin scheduler by default. Each pump supports eight origins, 16 upstream connections per origin and up to 512 request descriptors per origin, including active transfers. Each request keeps its admitted destination and route generation. Old connections retire when idle, including connections that finish after a route update.
 
-For sequential HTTP/1.1 requests through the queue, send `Connection: keep-alive`. Sluice can reuse the downstream TLS connection after a complete request and a fully flushed, explicitly framed response. It closes on conflicting close tokens, incomplete messages, upgrades outside the tunnel path, or ambiguous framing. Send the next request after reading the entire previous response. Pipelining is unsupported. Each request looks up the current route, even on a reused connection.
+The scheduler limits forwarding bytes separately. Each origin has a private 64 KiB slab and can borrow from 21 shared slabs, for 1,856 KiB total per pump. Forwarded requests occupy contiguous 512-byte pages until completion or cancellation, including retries. Small requests can fill a lane's 512 slots. Large requests or fragmentation can exhaust usable space earlier. A full queue or lack of a suitable span returns 503. The fixed scheduler fits in 6.5 MiB. An h2c connection acquires its own protocol buffers on first use and releases them on close. These buffers, TLS, the downstream pump and library allocations are additional costs.
+
+The default pump accepts 64 simultaneous TCP clients. Choose 64, 128, 256 or 512 at build time with `-Dingress-clients`. Larger pumps reserve more memory per worker. HTTP/2 streams share TCP connections. The pump can wake on upstream data or admission control sockets while waiting for downstream traffic.
+
+For sequential HTTP/1.1 requests through the queue, send `Connection: keep-alive`. Sluice can reuse the downstream TLS connection after a complete request and a fully flushed, explicitly framed response. It closes on conflicting close tokens, incomplete messages, upgrades outside the tunnel path, ambiguous framing, or an h2c upstream whose trailers may follow the body. Send the next request after reading the entire previous response. Pipelining is unsupported. Each request looks up the current route, even on a reused connection.
 
 Run `python3 tests/ingress_capacity.py zig-out/bin/sluice-server --switches 1000` for 32-client warm, cold and route replacement trials. The fixture checks response identity and TLS connection counts across publications.
+
+For a Linux loopback comparison, run `python3 tests/scheduler_profile.py old-server new-server --rounds 2` with matching profiles. Use `python3 tests/scheduler_profile.py new-server --scale 512` with a 512-client build to exercise persistent connections. The separate `python3 tests/scheduler_credits.py` simulation compares static, shared and deferred allocation under identical arrivals. Only shared allocation runs in the server.
 
 `--io-timeout-ms` defaults to 5000. Passing zero restores that default. By default, connects get at most one second, streaming progress refreshes the I/O deadline, and unused pooled sockets expire after five seconds. HTTP/2 requests routed to `upstream_h2c` can start at headers and exchange messages before the upload finishes.
 

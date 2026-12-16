@@ -100,6 +100,12 @@ pub fn build(b: *std.Build) !void {
     ) orelse default_aws_lc_no_getenv;
 
     const build_options = b.addOptions();
+    if (b.option(u32, "ingress-clients", "TCP client slots per ingress pump (64, 128, 256 or 512)")) |clients| {
+        switch (clients) {
+            64, 128, 256, 512 => build_options.addOption(u32, "ingress_clients", clients),
+            else => @panic("-Dingress-clients must be 64, 128, 256 or 512"),
+        }
+    }
     addProtocolOptions(build_options, enable_tls, enable_h2, enable_quic, aws_lc_no_getenv);
     const build_options_mod = build_options.createModule();
 

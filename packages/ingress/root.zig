@@ -904,7 +904,15 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
 
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
         const poll_ms: i32 = if ((routing.queued_origins != null and routing.queued_origins.?.busy()) or (isolated_admin != null and isolated_admin.?.hasActivePeers()) or (companion_http != null and companion_http.?.hasActivePeers())) 2 else 20;
-        pump.stepPoll(io, &listener, poll_ms, now_ns);
+        if (routing.queued_origins) |scheduler| {
+            // Retain the timeout as a ceiling for deadlines, buffered work and
+            // companion services that have no pollable wake source.
+            const capacity = origin_queue.Scheduler.wake_capacity;
+            var wakes: [capacity]http_server.stream_pump.WakeInterest = undefined;
+            _ = pump.stepPollWithWake(io, &listener, poll_ms, now_ns, capacity, scheduler.wakeInterests(handoff, &wakes));
+        } else {
+            pump.stepPoll(io, &listener, poll_ms, now_ns);
+        }
         traffic.inflight_conns.store(pump.activeCount(), .release);
 
         while (pump.pollEvent()) |ev| {

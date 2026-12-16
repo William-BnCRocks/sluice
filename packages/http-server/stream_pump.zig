@@ -14,6 +14,7 @@ const stream_pump_realtime = @import("stream_pump_realtime.zig");
 const stream_pump_io = @import("stream_pump_io.zig");
 
 pub const c = wire.c;
+pub const WakeInterest = stream_pump_io.WakeInterest;
 pub const ConnId = wire.ConnId;
 pub const conns_max_cap = wire.conns_max_cap;
 pub const events_max_cap = wire.events_max_cap;
@@ -1230,7 +1231,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         pub fn stepPoll(self: *Self, io: std.Io, listener: *core_io.os_driver.TcpListener, timeout_ms: i32, now_ns: i64) void {
-            return io_ops.stepPoll(self, io, listener, timeout_ms, now_ns);
+            _ = io_ops.stepPoll(self, io, listener, timeout_ms, now_ns, 0, &.{});
+        }
+
+        /// Same as stepPoll, also waking for caller-owned sockets. True means at
+        /// least one of those sockets was ready. The caller retains all I/O.
+        pub fn stepPollWithWake(self: *Self, io: std.Io, listener: *core_io.os_driver.TcpListener, timeout_ms: i32, now_ns: i64, comptime capacity: usize, wakes: []const WakeInterest) bool {
+            return io_ops.stepPoll(self, io, listener, timeout_ms, now_ns, capacity, wakes);
         }
     };
 }

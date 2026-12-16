@@ -15,9 +15,11 @@ const idle_timeout_ns: i64 = 5 * std.time.ns_per_s;
 pub const tunnel_idle_timeout_ns: i64 = 60 * std.time.ns_per_s;
 pub const lanes_max: usize = 8;
 pub const conns_per_lane: usize = 16;
-// Active connections reference slots in this array. The 64 jobs include
-// those in flight, leaving 48 waiting slots when all connections are busy.
-pub const queue_depth: usize = 64;
+// Capacity includes active jobs. Request bytes have a separate bounded budget.
+pub const queue_depth: usize = 512;
+const origin_storage = @import("origin_storage.zig");
+const ForwardPool = origin_storage.Pool(lanes_max);
+const Slots = std.bit_set.ArrayBitSet(usize, queue_depth);
 const Event = http.stream_pump.HttpRequestEvent;
 const Endpoint = std.Io.net.Ip4Address;
 const Destination = union(enum) {
@@ -76,8 +78,7 @@ pub const Job = struct {
     upstream_h2c: bool = false,
     ws_key: [64]u8 = @splat(0),
     ws_key_len: u8 = 0,
-    forwarded: [20480]u8,
-    forwarded_len: usize,
+    forwarded: []const u8,
 
     fn effectiveDeadline(self: *const Job) i64 {
         return @min(self.deadline, self.total_deadline);
@@ -371,10 +372,15 @@ const UpstreamConn = struct {
     frame: Frame = .{},
     is_h2c: bool = false,
     h2c_submitted: bool = false,
-    h2c: origin_h2c.H2cClient = .{},
+    // One stable client per live h2c connection, never per request.
+    h2c: ?*origin_h2c.H2cClient = null,
 
     fn close(self: *UpstreamConn) void {
-        self.h2c.deinit();
+        if (self.h2c) |client| {
+            client.deinit();
+            std.heap.page_allocator.destroy(client);
+            self.h2c = null;
+        }
         self.is_h2c = false;
         self.h2c_submitted = false;
         if (self.fd) |sock| core_io.nb_connect.closeNonBlockingSocket(sock);
@@ -386,6 +392,67 @@ const UpstreamConn = struct {
     fn revoked(self: *UpstreamConn) bool {
         // Before grant, readability signals a response for poll() to consume.
         return self.fd != null and self.dial != null and self.dial.?.revoked();
+    }
+
+    fn dataInterest(self: *const UpstreamConn, job: *const Job, handoff: anytype) ?http.stream_pump.WakeInterest {
+        var wake = http.stream_pump.WakeInterest{ .fd = self.fd orelse return null };
+        switch (self.phase) {
+            .connecting, .writing => wake.write = true,
+            .writing_body => {
+                // An early final response can interrupt a blocked upload.
+                wake.read = !self.req_eof;
+                wake.write = self.dec_off < self.dec_len;
+            },
+            .reading => {
+                wake.read = !self.eof_seen and (!self.stream_started or
+                    (self.raw_off == self.raw_len and self.dec_off == self.dec_len and handoff.canPush(job)));
+            },
+            .tunneling => {
+                wake.read = !self.eof_seen and !self.client_eof and self.raw_off == self.raw_len and handoff.canWriteTunnel(job);
+                wake.write = self.dec_off < self.dec_len;
+            },
+            .h2c => {
+                const client = self.h2c orelse return null;
+                wake.read = !self.eof_seen and client.rxSpace() > 0;
+                wake.write = client.txPending().len > 0;
+            },
+        }
+        if (!wake.read and !wake.write) return null;
+        return wake;
+    }
+
+    test "origin readiness respects upload starvation and downstream backpressure" {
+        const Sink = struct {
+            ready: bool = false,
+
+            fn canPush(self: @This(), _: *const Job) bool {
+                return self.ready;
+            }
+
+            fn canWriteTunnel(self: @This(), _: *const Job) bool {
+                return self.ready;
+            }
+        };
+        const job: Job = undefined;
+        var sink = Sink{};
+        var conn = UpstreamConn{ .fd = core_io.poller.invalid_socket, .phase = .writing_body };
+        const waiting = conn.dataInterest(&job, sink).?;
+        try std.testing.expect(waiting.read and !waiting.write);
+        conn.dec_len = 1;
+        const uploading = conn.dataInterest(&job, sink).?;
+        try std.testing.expect(uploading.read and uploading.write);
+        conn.phase = .reading;
+        conn.stream_started = true;
+        conn.dec_len = 0;
+        try std.testing.expect(conn.dataInterest(&job, sink) == null);
+        sink.ready = true;
+        try std.testing.expect(conn.dataInterest(&job, sink).?.read);
+        conn.raw_len = 1;
+        try std.testing.expect(conn.dataInterest(&job, sink) == null);
+        conn.phase = .tunneling;
+        conn.dec_len = 1;
+        const tunnel = conn.dataInterest(&job, sink).?;
+        try std.testing.expect(!tunnel.read and tunnel.write);
     }
 
     fn resetTransfer(self: *UpstreamConn, index: usize, now: i64) void {
@@ -411,7 +478,7 @@ const UpstreamConn = struct {
         self.resetTransfer(index, now);
         if (self.revoked()) self.close();
         if (self.fd != null and self.is_h2c != upstream_h2c) self.close();
-        if (self.fd != null and self.is_h2c and !self.h2c.canReuse()) self.close();
+        if (self.fd != null and self.is_h2c and (self.h2c == null or !self.h2c.?.canReuse())) self.close();
         // An idle socket with pending bytes or EOF is never lent to a request.
         if (self.fd) |sock| if (core_io.nb_connect.isSocketReadableOrClosed(sock)) self.close();
         self.reused = self.fd != null;
@@ -809,11 +876,17 @@ const UpstreamConn = struct {
         driver: anytype,
         handoff: anytype,
     ) !bool {
+        const client = self.h2c orelse blk: {
+            const fresh = try std.heap.page_allocator.create(origin_h2c.H2cClient);
+            fresh.* = .{};
+            self.h2c = fresh;
+            break :blk fresh;
+        };
         if (!self.h2c_submitted) {
-            if (!self.reused or !self.h2c.canReuse()) {
-                try self.h2c.initSession();
+            if (!self.reused or !client.canReuse()) {
+                try client.initSession();
             }
-            try self.h2c.submitRequest(job.forwarded[0..job.forwarded_len], job.req_body_streaming, job.req_body_chunked);
+            try client.submitRequest(job.forwarded, job.req_body_streaming, job.req_body_chunked);
             self.h2c_submitted = true;
             job.deadline = now + io_timeout_ns;
         }
@@ -821,19 +894,19 @@ const UpstreamConn = struct {
         for (0..8) |_| {
             var progressed = false;
 
-            if (job.req_body_streaming and !self.h2c.req_eof and self.h2c.reqAvailableSpace() > 0) {
+            if (job.req_body_streaming and !client.req_eof and client.reqAvailableSpace() > 0) {
                 var tmp: [4096]u8 = undefined;
-                const want = @min(tmp.len, self.h2c.reqAvailableSpace());
+                const want = @min(tmp.len, client.reqAvailableSpace());
                 switch (handoff.readRequestBody(job, tmp[0..want])) {
                     .bytes => |n| {
                         if (n > 0) {
-                            try self.h2c.supplyReqBody(tmp[0..n], false);
+                            try client.supplyReqBody(tmp[0..n], false);
                             job.deadline = now + io_timeout_ns;
                             progressed = true;
                         }
                     },
                     .eof => {
-                        try self.h2c.supplyReqBody("", true);
+                        try client.supplyReqBody("", true);
                         job.deadline = now + io_timeout_ns;
                         progressed = true;
                     },
@@ -842,35 +915,35 @@ const UpstreamConn = struct {
                 }
             }
 
-            try self.h2c.drainTx();
-            while (self.h2c.txPending().len > 0) {
-                switch (driver.send(lane, self, self.h2c.txPending())) {
+            try client.drainTx();
+            while (client.txPending().len > 0) {
+                switch (driver.send(lane, self, client.txPending())) {
                     .bytes => |n| {
                         if (n == 0) break;
-                        self.h2c.advanceTx(n);
+                        client.advanceTx(n);
                         job.deadline = now + io_timeout_ns;
                         progressed = true;
-                        try self.h2c.drainTx();
+                        try client.drainTx();
                     },
                     .would_block => break,
                     .err => return error.WriteFailed,
                 }
             }
 
-            if (!self.eof_seen and self.h2c.rxSpace() > 0) {
+            if (!self.eof_seen and client.rxSpace() > 0) {
                 var rx_tmp: [4096]u8 = undefined;
-                const rx_want = @min(rx_tmp.len, self.h2c.rxSpace());
+                const rx_want = @min(rx_tmp.len, client.rxSpace());
                 switch (driver.recv(lane, self, rx_tmp[0..rx_want])) {
                     .bytes => |n| {
                         if (n > 0) {
-                            try self.h2c.feedRx(rx_tmp[0..n]);
+                            try client.feedRx(rx_tmp[0..n]);
                             job.deadline = now + io_timeout_ns;
                             progressed = true;
                         }
                     },
                     .eof => {
                         self.eof_seen = true;
-                        self.h2c.session_closed = true;
+                        client.session_closed = true;
                         progressed = true;
                     },
                     .would_block => {},
@@ -878,16 +951,16 @@ const UpstreamConn = struct {
                 }
             }
 
-            if (self.h2c.resp_head_err) return error.InvalidResponse;
-            if (self.h2c.takeContinuePending()) {
+            if (client.resp_head_err) return error.InvalidResponse;
+            if (client.takeContinuePending()) {
                 const HandoffT = if (@typeInfo(@TypeOf(handoff)) == .pointer) std.meta.Child(@TypeOf(handoff)) else @TypeOf(handoff);
                 if (@hasDecl(HandoffT, "sendContinue")) handoff.sendContinue(job);
                 progressed = true;
             }
-            if (self.h2c.stream_closed and (self.h2c.stream_rst_code != 0 or !self.h2c.resp_end_stream)) return error.ReadFailed;
+            if (client.stream_closed and (client.stream_rst_code != 0 or !client.resp_end_stream)) return error.ReadFailed;
 
-            if (self.h2c.resp_headers_done and !self.stream_started) {
-                const h = self.h2c.responseHead(job.method);
+            if (client.resp_headers_done and !self.stream_started) {
+                const h = client.responseHead(job.method);
                 job.response_status = h.status;
                 try handoff.beginStream(job, .{
                     .status = h.status,
@@ -900,41 +973,41 @@ const UpstreamConn = struct {
                 progressed = true;
             }
 
-            while (self.stream_started and self.h2c.rxPending().len > 0 and handoff.canPush(job)) {
-                const pushed = try handoff.pushBody(job, self.h2c.rxPending());
+            while (self.stream_started and client.rxPending().len > 0 and handoff.canPush(job)) {
+                const pushed = try handoff.pushBody(job, client.rxPending());
                 if (pushed == 0) break;
-                self.h2c.consumeRespBody(pushed);
+                client.consumeRespBody(pushed);
                 job.deadline = now + io_timeout_ns;
                 progressed = true;
             }
 
-            try self.h2c.drainTx();
-            while (self.h2c.txPending().len > 0) {
-                switch (driver.send(lane, self, self.h2c.txPending())) {
+            try client.drainTx();
+            while (client.txPending().len > 0) {
+                switch (driver.send(lane, self, client.txPending())) {
                     .bytes => |n| {
                         if (n == 0) break;
-                        self.h2c.advanceTx(n);
+                        client.advanceTx(n);
                         job.deadline = now + io_timeout_ns;
                         progressed = true;
-                        try self.h2c.drainTx();
+                        try client.drainTx();
                     },
                     .would_block => break,
                     .err => return error.WriteFailed,
                 }
             }
 
-            if (self.stream_started and self.h2c.resp_end_stream and self.h2c.rxPending().len == 0) {
-                if (job.req_body_streaming and !self.h2c.req_eof) {
+            if (self.stream_started and client.resp_end_stream and client.rxPending().len == 0) {
+                if (job.req_body_streaming and !client.req_eof) {
                     const HandoffT = if (@typeInfo(@TypeOf(handoff)) == .pointer) std.meta.Child(@TypeOf(handoff)) else @TypeOf(handoff);
                     if (@hasDecl(HandoffT, "abortRequestBody")) handoff.abortRequestBody(job);
                     self.req_aborted_early = true;
-                    self.h2c.cancelStream();
-                    while (self.h2c.txPending().len > 0) {
-                        switch (driver.send(lane, self, self.h2c.txPending())) {
+                    client.cancelStream();
+                    while (client.txPending().len > 0) {
+                        switch (driver.send(lane, self, client.txPending())) {
                             .bytes => |n| {
                                 if (n == 0) break;
-                                self.h2c.advanceTx(n);
-                                self.h2c.drainTx() catch break;
+                                client.advanceTx(n);
+                                client.drainTx() catch break;
                             },
                             .would_block, .err => break,
                         }
@@ -942,7 +1015,7 @@ const UpstreamConn = struct {
                 }
                 return true;
             }
-            if (self.eof_seen and !self.h2c.resp_end_stream) return error.ReadFailed;
+            if (self.eof_seen and !client.resp_end_stream) return error.ReadFailed;
             if (!progressed) break;
         }
         return false;
@@ -1045,21 +1118,16 @@ const Lane = struct {
     last_use: i64 = 0,
     conns: [conns_per_lane]UpstreamConn = @splat(.{}),
     pending: [queue_depth]?Job = @splat(null),
+    occupied: Slots = .empty,
+    waiting: Slots = .empty,
+    pool: *ForwardPool = undefined,
 
     fn busy(self: *const Lane) bool {
-        for (&self.pending) |*job| if (job.* != null) return true;
-        return false;
+        return self.occupied.findFirstSet() != null;
     }
 
     fn close(self: *Lane) void {
         for (&self.conns) |*conn| conn.close();
-    }
-
-    fn isAssigned(self: *const Lane, index: usize) bool {
-        for (&self.conns) |*conn| {
-            if (conn.active == index) return true;
-        }
-        return false;
     }
 
     fn canDrain(self: *const Lane, index: usize) bool {
@@ -1082,16 +1150,21 @@ const Lane = struct {
 
     fn oldestUnassigned(self: *const Lane) ?usize {
         var best: ?usize = null;
-        for (&self.pending, 0..) |*entry, i| if (entry.*) |*job| {
-            if (self.isAssigned(i)) continue;
-            if (best == null or job.sequence < self.pending[best.?].?.sequence) best = i;
-        };
+        var waiting = self.waiting.iterator(.{});
+        while (waiting.next()) |i| {
+            if (best == null or self.pending[i].?.sequence < self.pending[best.?].?.sequence) best = i;
+        }
         return best;
     }
 
     fn clearJob(self: *Lane, index: usize) void {
-        if (self.pending[index]) |*job| std.crypto.secureZero(u8, std.mem.asBytes(job));
+        std.debug.assert(self.occupied.isSet(index));
+        const job = &self.pending[index].?;
+        self.pool.release(job.forwarded);
+        std.crypto.secureZero(u8, std.mem.asBytes(job));
         self.pending[index] = null;
+        self.occupied.unset(index);
+        self.waiting.unset(index);
     }
 
     fn abandon(self: *Lane, index: usize, handoff: anytype, result: Result) void {
@@ -1145,13 +1218,13 @@ const SocketDriver = struct {
         }
         if (conn.phase == .h2c) return true;
         if (conn.phase == .writing) {
-            const remaining = job.forwarded[conn.written..job.forwarded_len];
+            const remaining = job.forwarded[conn.written..];
             switch (core_io.poller.sendNonBlocking(conn.fd.?, remaining)) {
                 .bytes => |n| conn.written += n,
                 .would_block => return false,
                 .err => return error.WriteFailed,
             }
-            if (conn.written != job.forwarded_len) return false;
+            if (conn.written != job.forwarded.len) return false;
         }
         return true;
     }
@@ -1187,8 +1260,11 @@ fn upstreamStatus(err: anyerror) u16 {
     };
 }
 
+/// Keep at a stable address from first submit until deinit. Lanes and queued
+/// jobs borrow the scheduler's pool, including while a stale socket is retried.
 pub const Scheduler = struct {
     lanes: [lanes_max]Lane = @splat(.{}),
+    pool: ForwardPool = .{},
     admission_dir: ?[]const u8 = null,
     dial_attempt: u64 = 0,
     publication: ?[34]u8 = null,
@@ -1199,14 +1275,15 @@ pub const Scheduler = struct {
     pub fn deinit(self: *Scheduler, handoff: anytype) void {
         for (&self.lanes) |*lane| {
             lane.close();
-            for (&lane.pending, 0..) |*entry, i| {
-                if (entry.* != null) lane.abandon(i, handoff, .canceled);
-            }
+            var live = lane.occupied.iterator(.{});
+            while (live.next()) |i| lane.abandon(i, handoff, .canceled);
             for (&lane.conns) |*conn| {
                 std.crypto.secureZero(u8, &conn.response);
                 std.crypto.secureZero(u8, &conn.decoded);
             }
+            std.debug.assert(lane.waiting.findFirstSet() == null);
         }
+        std.debug.assert(self.pool.empty());
     }
 
     pub fn busy(self: *const Scheduler) bool {
@@ -1214,40 +1291,70 @@ pub const Scheduler = struct {
         return false;
     }
 
+    // One data socket and at most one admission control socket per connection.
+    pub const wake_capacity = lanes_max * conns_per_lane * 2;
+
+    pub fn wakeInterests(self: *const Scheduler, handoff: anytype, out: *[wake_capacity]http.stream_pump.WakeInterest) []const http.stream_pump.WakeInterest {
+        var n: usize = 0;
+        for (&self.lanes) |*lane| {
+            if (!lane.assigned) continue;
+            for (&lane.conns) |*conn| {
+                // Idle grants must also wake the scheduler on revocation.
+                if (comptime @import("builtin").os.tag == .linux) {
+                    if (conn.dial) |*dial| {
+                        if (dial.state != .closed) {
+                            out[n] = .{ .fd = dial.control, .read = dial.state != .sending, .write = dial.state == .sending };
+                            n += 1;
+                        }
+                    }
+                }
+                const index = conn.active orelse continue;
+                out[n] = conn.dataInterest(&lane.pending[index].?, handoff) orelse continue;
+                n += 1;
+            }
+        }
+        return out[0..n];
+    }
+
     pub fn latestDeadline(self: *const Scheduler, now: i96) i96 {
         var deadline = now;
         for (&self.lanes) |*lane| {
-            for (&lane.pending) |*slot| if (slot.*) |*job| {
+            var live = lane.occupied.iterator(.{});
+            while (live.next()) |i| {
+                const job = &lane.pending[i].?;
                 const job_deadline: i96 = if (job.ws_upgrade and job.response_status == 101)
                     @min(@as(i96, job.deadline), now + self.timeout_ns)
                 else
                     job.effectiveDeadline();
                 deadline = @max(deadline, job_deadline);
-            };
+            }
         }
         return deadline;
     }
 
     pub fn submit(self: *Scheduler, route: *const http.proxy.ProxyRoute, generation: [34]u8, ev: Event, method: wire.Method, raw: []const u8, allow_origin: ?[]const u8, vary_origin: bool, admission: Admission) !void {
-        if (raw.len > 20480) return error.RequestTooLarge;
+        if (raw.len > origin_storage.request_max) return error.RequestTooLarge;
         const host = route.upstream_host.slice();
         const destination: Destination = if (route.admission_target) |target| blk: {
             if (self.admission_dir == null) return error.InvalidUpstream;
             break :blk .{ .admitted = target };
         } else .{ .tcp = Endpoint.parse(if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host, route.upstream_port) catch return error.InvalidUpstream };
-        var idle: ?*Lane = null;
-        const lane = for (&self.lanes) |*l| {
-            if (l.assigned and l.destination.matches(destination)) break l;
-            if (!l.busy() and (idle == null or !l.assigned or (idle.?.assigned and l.last_use < idle.?.last_use))) idle = l;
+        var idle: ?usize = null;
+        const lane_index = for (&self.lanes, 0..) |*l, idx| {
+            if (l.assigned and l.destination.matches(destination)) break idx;
+            if (!l.busy() and (idle == null or !l.assigned or (self.lanes[idle.?].assigned and l.last_use < self.lanes[idle.?].last_use))) idle = idx;
         } else blk: {
-            const l = idle orelse return error.QueueFull;
+            const idx = idle orelse return error.QueueFull;
+            const l = &self.lanes[idx];
             l.close();
             l.destination = destination;
             l.assigned = true;
-            break :blk l;
+            break :blk idx;
         };
-        for (&lane.pending) |*entry| {
-            if (entry.* != null) continue;
+        const lane = &self.lanes[lane_index];
+        var free = lane.occupied.iterator(.{ .kind = .unset });
+        if (free.next()) |index| {
+            const entry = &lane.pending[index];
             entry.* = @as(Job, undefined);
             errdefer {
                 std.crypto.secureZero(u8, std.mem.asBytes(&entry.*.?));
@@ -1280,11 +1387,9 @@ pub const Scheduler = struct {
             if (ws_key_opt) |ws_key| {
                 if (ev.stream_id > 0) return error.InvalidRequest;
                 var ws_jobs: usize = 0;
-                for (&lane.pending) |*other| {
-                    if (other == entry) continue;
-                    if (other.*) |*oj| {
-                        if (oj.ws_upgrade) ws_jobs += 1;
-                    }
+                var live = lane.occupied.iterator(.{});
+                while (live.next()) |i| {
+                    if (lane.pending[i].?.ws_upgrade) ws_jobs += 1;
                 }
                 if (ws_jobs >= conns_per_lane - 1) return error.QueueFull;
                 job.ws_upgrade = true;
@@ -1304,19 +1409,24 @@ pub const Scheduler = struct {
             job.timeouts = route.ioTimeouts(self.connect_timeout_ns, self.timeout_ns);
             job.deadline = admitted_ns + job.timeouts.idle_ns;
             job.total_deadline = route.deadlineNs(admitted_ns);
-            self.sequence += 1;
-            job.sequence = self.sequence;
             var ip: [16]u8 = undefined;
             const bytes = ev.peer_addr.ip_v4;
             const peer = try std.fmt.bufPrint(&ip, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
-            if (job.ws_upgrade) {
-                job.forwarded_len = (try http.proxy.formatUpstreamWebSocketRequest(raw, route, peer, &job.forwarded)).len;
-            } else if (ev.body_streaming) {
-                job.forwarded_len = (try http.proxy.formatUpstreamRequestHead(raw, route, peer, &job.forwarded, true, ev.content_length, job.req_body_chunked)).len;
-            } else {
-                job.forwarded_len = (try http.proxy.formatUpstreamRequestWithPersistence(raw, route, peer, &job.forwarded, true)).len;
-            }
+            var scratch: [origin_storage.request_max]u8 = undefined;
+            defer std.crypto.secureZero(u8, &scratch);
+            const formatted = if (job.ws_upgrade)
+                try http.proxy.formatUpstreamWebSocketRequest(raw, route, peer, &scratch)
+            else if (ev.body_streaming)
+                try http.proxy.formatUpstreamRequestHead(raw, route, peer, &scratch, true, ev.content_length, job.req_body_chunked)
+            else
+                try http.proxy.formatUpstreamRequestWithPersistence(raw, route, peer, &scratch, true);
+            job.forwarded = try self.pool.store(lane_index, formatted);
+            lane.pool = &self.pool;
+            self.sequence += 1;
+            job.sequence = self.sequence;
             job.admission = admission;
+            lane.occupied.set(index);
+            lane.waiting.set(index);
             return;
         }
         return error.QueueFull;
@@ -1324,8 +1434,9 @@ pub const Scheduler = struct {
 
     pub fn cancel(self: *Scheduler, conn_id: u32, handoff: anytype) void {
         for (&self.lanes) |*lane| {
-            for (&lane.pending, 0..) |*entry, i| {
-                if (entry.*) |*job| if (job.ev.conn_id == conn_id) lane.abandon(i, handoff, .canceled);
+            var live = lane.occupied.iterator(.{});
+            while (live.next()) |i| {
+                if (lane.pending[i].?.ev.conn_id == conn_id) lane.abandon(i, handoff, .canceled);
             }
         }
     }
@@ -1340,9 +1451,9 @@ pub const Scheduler = struct {
         self.publication = generation;
         for (&self.lanes) |*lane| {
             if (!lane.assigned or lane.destination != .admitted) continue;
-            for (&lane.pending, 0..) |*entry, i| {
-                if (entry.* == null) continue;
-                const job = &entry.*.?;
+            var live = lane.occupied.iterator(.{});
+            while (live.next()) |i| {
+                const job = &lane.pending[i].?;
                 if (std.mem.eql(u8, &job.generation, &generation) or lane.canDrain(i)) continue;
                 lane.abandon(i, handoff, if (handoff.live(job.ev)) .{ .failed = 502 } else .canceled);
             }
@@ -1359,15 +1470,15 @@ pub const Scheduler = struct {
     fn tickWith(self: *Scheduler, now: i64, generation: [34]u8, driver: anytype, handoff: anytype) void {
         for (&self.lanes) |*lane| {
             if (!lane.assigned) continue;
-            for (&lane.pending, 0..) |*entry, i| {
-                if (entry.*) |*job| {
-                    if (!handoff.live(job.ev)) {
-                        lane.abandon(i, handoff, .canceled);
-                    } else if (now >= job.effectiveDeadline()) {
-                        lane.abandon(i, handoff, .{ .failed = 504 });
-                    } else if (lane.destination == .admitted and !std.mem.eql(u8, &job.generation, &generation) and !lane.canDrain(i)) {
-                        lane.abandon(i, handoff, .{ .failed = 502 });
-                    }
+            var live = lane.occupied.iterator(.{});
+            while (live.next()) |i| {
+                const job = &lane.pending[i].?;
+                if (!handoff.live(job.ev)) {
+                    lane.abandon(i, handoff, .canceled);
+                } else if (now >= job.effectiveDeadline()) {
+                    lane.abandon(i, handoff, .{ .failed = 504 });
+                } else if (lane.destination == .admitted and !std.mem.eql(u8, &job.generation, &generation) and !lane.canDrain(i)) {
+                    lane.abandon(i, handoff, .{ .failed = 502 });
                 }
             }
             // A lane may still be serving several generations at one endpoint.
@@ -1378,6 +1489,7 @@ pub const Scheduler = struct {
             // Assign pending jobs to available upstream connection slots.
             while (lane.findIdleConn()) |conn| {
                 const index = lane.oldestUnassigned() orelse break;
+                lane.waiting.unset(index);
                 const pending = &lane.pending[index].?;
                 if (conn.fd != null and (pending.ws_upgrade or !std.mem.eql(u8, &conn.generation, &pending.generation))) conn.close();
                 conn.generation = pending.generation;
@@ -1399,6 +1511,7 @@ pub const Scheduler = struct {
                 const done = conn.advanceStreaming(lane, job, now, driver, handoff) catch |err| {
                     if (conn.reused and job.retry_safe and !conn.stream_started and conn.raw_len == 0 and staleConnection(err) and !retired and !conn.revoked()) {
                         job.retry_safe = false;
+                        lane.waiting.set(i);
                         conn.close();
                         conn.active = null;
                         continue;
@@ -1417,11 +1530,11 @@ pub const Scheduler = struct {
                         conn.close();
                     } else if (conn.is_h2c) {
                         if (@hasDecl(HandoffT, "finishStreamWithTrailers")) {
-                            handoff.finishStreamWithTrailers(job, conn.h2c.trailers());
+                            handoff.finishStreamWithTrailers(job, conn.h2c.?.trailers());
                         } else {
                             handoff.finishStream(job);
                         }
-                        if (conn.eof_seen or conn.req_aborted_early or !conn.h2c.canReuse()) conn.close();
+                        if (conn.eof_seen or conn.req_aborted_early or !conn.h2c.?.canReuse()) conn.close();
                     } else {
                         handoff.finishStream(job);
                         if (!conn.frame.reusable or conn.req_aborted_early) conn.close();
@@ -1515,9 +1628,9 @@ test "downstream persistence requires explicit framing and a clean HTTP/1.1 exch
 }
 
 test "origin capacity stays bounded across HTTP configurations" {
-    try std.testing.expect(@sizeOf(Scheduler) <= 32 * 1024 * 1024);
+    try std.testing.expect(@sizeOf(Scheduler) <= 6656 * 1024);
     try std.testing.expect(conns_per_lane >= 16 and conns_per_lane <= 32);
-    try std.testing.expect(queue_depth >= 64);
+    try std.testing.expect(queue_depth >= 512);
 }
 
 test "one admitted origin serves 32 concurrent requests warm, cold and across 1000 switches" {
@@ -1914,6 +2027,7 @@ test "held origin leaves capacity for another origin, supports same-origin concu
     try std.testing.expect(!scheduler.busy());
     try std.testing.expectEqual(2, receipts.count[1]); // earlier 504, then disconnect
     try std.testing.expectEqual(1, receipts.cancellations[1]);
+    try std.testing.expect(scheduler.pool.empty());
 
     try scheduler.submit(&slow, new, ev, .GET, raw, null, false, admission);
     scheduler.deinit(&receipts);
@@ -2971,7 +3085,7 @@ test "origin_queue relays 100 Continue during writing_body and handles early 413
                 conn.phase = .writing;
             }
             fn prepareRead(self: *@This(), _: *Lane, _: *UpstreamConn, job: *const Job) !bool {
-                _ = self.pair.endpoint(.a).write(job.forwarded[0..job.forwarded_len]) catch return false;
+                _ = self.pair.endpoint(.a).write(job.forwarded) catch return false;
                 return true;
             }
             fn send(self: *@This(), _: *Lane, _: *UpstreamConn, data: []const u8) SendOutcome {
@@ -3288,10 +3402,10 @@ test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirect
         }
 
         fn prepareRead(self: *@This(), _: *Lane, conn: *UpstreamConn, job: *const Job) !bool {
-            const n = @min(job.forwarded_len, self.captured_req.len);
+            const n = @min(job.forwarded.len, self.captured_req.len);
             @memcpy(self.captured_req[0..n], job.forwarded[0..n]);
             self.captured_len = n;
-            conn.written = job.forwarded_len;
+            conn.written = job.forwarded.len;
             return true;
         }
 
@@ -3821,7 +3935,7 @@ test "origin_queue upstream_h2c relays 24 KiB body under backpressure with trail
         }
         fn start(self: *@This(), lane: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
             const job = &lane.pending[index].?;
-            const reuse = conn.is_h2c and conn.h2c.canReuse();
+            const reuse = conn.is_h2c and conn.h2c != null and conn.h2c.?.canReuse();
             conn.resetTransfer(index, now);
             conn.is_h2c = job.upstream_h2c;
             conn.reused = reuse;
@@ -4016,7 +4130,7 @@ test "origin_queue upstream_h2c handles early response during streaming body, EO
         }
         fn start(self: *@This(), lane: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
             const job = &lane.pending[index].?;
-            const reuse = conn.is_h2c and conn.h2c.canReuse();
+            const reuse = conn.is_h2c and conn.h2c != null and conn.h2c.?.canReuse();
             conn.resetTransfer(index, now);
             conn.is_h2c = job.upstream_h2c;
             conn.reused = reuse;
