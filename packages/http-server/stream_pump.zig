@@ -106,6 +106,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             ready_raw_len: u32 = 0,
             ready_now_ns: i64 = 0,
             request_dispatched: bool = false,
+            http1_sequence: u16 = 0,
+            http1_extra_input: bool = false,
+            http1_reuse: enum { disabled, pushing, flushing } = .disabled,
             backpressure_paused: bool = false,
             req_chunked: bool = false,
             req_body_streaming: bool = false,
@@ -362,6 +365,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.ws_frag_len = 0;
                 slot.ws_tx_frag_open = false;
                 slot.request_dispatched = false;
+                slot.http1_sequence = 0;
+                slot.http1_extra_input = false;
+                slot.http1_reuse = .disabled;
                 slot.clearReqBodyStream();
                 slot.backpressure_paused = false;
                 slot.req_chunked = false;
@@ -636,7 +642,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (ev.raw_len > st.raw_req_buf.len) return null;
                 return st.raw_req_buf[0..ev.raw_len];
             }
-            if (slot.req_head_consumed) return null;
+            if (slot.http1_sequence != ev.http1_sequence or slot.req_head_consumed) return null;
             if (ev.raw_len > slot.req_buf.len) return null;
             return slot.req_buf[0..ev.raw_len];
         }
@@ -648,7 +654,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             if (ev.stream_id > 0) {
                 return slot.findH2StreamConst(ev.stream_id) != null;
             }
-            return true;
+            return slot.http1_sequence == ev.http1_sequence;
         }
 
         pub fn tryPushEvent(self: *Self, ev: StreamPumpEvent) bool {
@@ -710,6 +716,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         slot.request_dispatched = true;
                         const pushed = self.tryPushEvent(.{ .http_request = .{
                             .conn_id = slot.conn_id,
+                            .http1_sequence = slot.http1_sequence,
                             .slot_idx = @intCast(idx),
                             .raw_len = slot.ready_raw_len,
                             .now_ns = slot.ready_now_ns,
@@ -1091,6 +1098,25 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return io_ops.beginPushResponseHead(self, conn_id, raw_head, chunked, bodyless);
         }
 
+        /// Transport eligibility only. The caller must also check request and response persistence semantics.
+        pub fn canReuseHttp1(self: *const Self, conn_id: ConnId) bool {
+            if (comptime !@hasDecl(ByteFilter.ConnState, "writePlainPartial")) return false;
+            const idx = self.findSlotIndex(conn_id) orelse return false;
+            const slot = &self.slots[idx];
+            if (self.draining or !slot.handshake_done or slot.mode != .http1 or !slot.request_dispatched or
+                slot.close_after_flush or slot.peer_read_eof or slot.retained_for_drain or slot.http1_extra_input or
+                slot.http1_sequence == std.math.maxInt(u16) or slot.http1_reuse != .disabled or
+                slot.body_stream != .none or slot.req_body_err) return false;
+            if (slot.req_body_streaming) return slot.req_body_eof and slot.req_body_off == slot.req_len;
+            return slot.expected_req_len == slot.req_len and slot.ready_raw_len == slot.req_len;
+        }
+
+        /// A reusable push, including a bodyless one, must be finished or aborted by the producer.
+        pub fn beginReusablePushResponseHead(self: *Self, conn_id: ConnId, raw_head: []const u8, chunked: bool, bodyless: bool) !void {
+            if (!self.canReuseHttp1(conn_id)) return error.InvalidStreamState;
+            return io_ops.beginReusablePushResponseHead(self, conn_id, raw_head, chunked, bodyless);
+        }
+
         pub fn beginPushH2Response(self: *Self, conn_id: ConnId, stream_id: i32, resp: *const http_server.Response, bodyless: bool) !void {
             return h2_ops.beginPushH2Response(self, conn_id, stream_id, resp, bodyless);
         }
@@ -1426,6 +1452,115 @@ test "StreamPump supports more than 256 concurrent connections up to 1024" {
             try std.testing.expectEqualStrings(req, raw);
         },
         else => return error.TestUnexpectedResult,
+    }
+}
+
+test "HTTP/1 reusable pushes retire each event only after the last byte drains" {
+    var pump = try StreamPump(PassThroughFilter, 1, 2).init(std.testing.io, .{ .request_timeout_ns = 10, .idle_timeout_ns = 100 });
+    defer pump.deinit();
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    const req = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
+    const chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const fixed = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+    const empty = "HTTP/1.1 204 No Content\r\n\r\n";
+    const expected = chunked ++ "2\r\nok\r\n0\r\nX-End: yes\r\n\r\n";
+    var out: [256]u8 = undefined;
+    _ = try pump.feedRaw(cid, req, 1);
+    const first = pump.pollEvent().?.http_request;
+    try std.testing.expect(pump.canReuseHttp1(cid));
+    try pump.beginReusablePushResponseHead(cid, chunked, true, false);
+    try std.testing.expect(!pump.canReuseHttp1(cid));
+    _ = try pump.pushResponseBytes(cid, 0, "ok");
+    try pump.finishPushResponseWithTrailers(cid, 0, "X-End: yes\r\n");
+    try std.testing.expectEqual(expected.len - 1, pump.drainRaw(cid, out[0 .. expected.len - 1]));
+    try std.testing.expect(pump.isRequestLive(first));
+    try std.testing.expect(!pump.canReuseHttp1(cid));
+    try std.testing.expectEqual(1, pump.drainRaw(cid, out[expected.len - 1 ..]));
+    try std.testing.expectEqualStrings(expected, out[0..expected.len]);
+    try std.testing.expect(!pump.isRequestLive(first));
+    try std.testing.expect(pump.pollEvent() == null);
+
+    _ = try pump.feedRaw(cid, req, 1);
+    const second = pump.pollEvent().?.http_request;
+    try std.testing.expectEqual(cid, second.conn_id);
+    try std.testing.expect(pump.requestBytes(first) == null);
+    try std.testing.expectEqualStrings(req, pump.requestBytes(second).?);
+    try pump.beginReusablePushResponseHead(cid, fixed, false, false);
+    _ = try pump.pushResponseBytes(cid, 0, "ok");
+    const n = pump.drainRaw(cid, &out);
+    try std.testing.expectEqualStrings(fixed ++ "ok", out[0..n]);
+    try std.testing.expect(pump.isRequestLive(second));
+    try pump.finishPushResponse(cid, 0);
+    try std.testing.expect(!pump.isRequestLive(second));
+
+    _ = try pump.feedRaw(cid, req, 2);
+    _ = pump.pollEvent();
+    try pump.beginReusablePushResponseHead(cid, empty, false, true);
+    try std.testing.expect(!pump.canPushResponse(cid, 0));
+    try pump.finishPushResponse(cid, 0);
+    try std.testing.expectEqualStrings(empty, out[0..pump.drainRaw(cid, &out)]);
+    try std.testing.expectEqual(0, pump.tick(20));
+    _ = try pump.feedRaw(cid, "GE", 21);
+    try std.testing.expectEqual(1, pump.tick(31));
+    try std.testing.expectEqual(CloseReason.request_timeout, pump.pollEvent().?.closed.reason);
+}
+
+test "HTTP/1 push reuse excludes dirty, unfinished, half-closed and exhausted requests" {
+    var pump = try StreamPump(PassThroughFilter, 1, 2).init(std.testing.io, .{});
+    defer pump.deinit();
+    pump.setStreamRequestBodies(true);
+    const req = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(cid, req ++ req, 1);
+    _ = pump.pollEvent();
+    try std.testing.expect(!pump.canReuseHttp1(cid));
+    try std.testing.expectError(error.InvalidStreamState, pump.beginReusablePushResponseHead(cid, "", false, true));
+    pump.closeConn(cid);
+    _ = pump.pollEvent();
+    const upload = try pump.openConn(2);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(upload, "POST / HTTP/1.1\r\nHost: local\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n", 3);
+    try std.testing.expect(pump.pollEvent().?.http_request.body_streaming);
+    try std.testing.expect(!pump.canReuseHttp1(upload));
+    _ = try pump.feedRaw(upload, "ok", 4);
+    var body: [2]u8 = undefined;
+    try std.testing.expectEqual(2, pump.readRequestBody(upload, 0, &body).bytes);
+    try std.testing.expect(pump.canReuseHttp1(upload));
+    pump.slots[0].peer_read_eof = true;
+    try std.testing.expect(!pump.canReuseHttp1(upload));
+    pump.slots[0].peer_read_eof = false;
+    pump.slots[0].http1_sequence = std.math.maxInt(u16);
+    try std.testing.expect(!pump.canReuseHttp1(upload));
+}
+
+test "HTTP/1 reusable push closes on abort, drain or bytes arriving before final flush" {
+    const Action = enum { abort, drain, pipeline };
+    for ([_]Action{ .abort, .drain, .pipeline }) |action| {
+        var pump = try StreamPump(PassThroughFilter, 1, 2).init(std.testing.io, .{});
+        defer pump.deinit();
+        const cid = try pump.openConn(0);
+        _ = pump.pollEvent();
+        const req = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
+        _ = try pump.feedRaw(cid, req, 1);
+        _ = pump.pollEvent();
+        try pump.beginReusablePushResponseHead(cid, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", true, false);
+        if (action == .abort) {
+            pump.abortPushResponse(cid, 0);
+        } else {
+            try pump.finishPushResponse(cid, 0);
+            if (action == .drain) {
+                pump.beginDrain();
+            } else {
+                _ = try pump.feedRaw(cid, req, 2);
+            }
+        }
+        var out: [256]u8 = undefined;
+        const n = pump.drainRaw(cid, &out);
+        try std.testing.expectEqual(action != .abort, std.mem.endsWith(u8, out[0..n], "0\r\n\r\n"));
+        try std.testing.expectEqual(cid, pump.pollEvent().?.closed.conn_id);
+        try std.testing.expect(pump.pollEvent() == null);
     }
 }
 

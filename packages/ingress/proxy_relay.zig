@@ -380,15 +380,20 @@ pub const QueuedProxyHandoff = struct {
         self.pump.touchConn(job.ev.conn_id, touch_ns);
         if (job.ev.stream_id == 0) {
             var head_buf: [http_wire.header_bytes_max + endpoints.cors_origin_bytes_max + 512]u8 = undefined;
-            const formatted = try state.origin_queue.formatHttp1ResponseHead(
+            const formatted = try state.origin_queue.formatProxyResponseHead(
                 head.raw_head,
                 job.method,
                 job.downstream_http11,
+                job.downstream_keep_alive and self.pump.canReuseHttp1(job.ev.conn_id),
                 job.allow_origin,
                 job.vary_origin,
                 &head_buf,
             );
-            try self.pump.beginPushResponseHead(job.ev.conn_id, formatted.head, formatted.chunked, formatted.bodyless);
+            if (formatted.keep_alive) {
+                try self.pump.beginReusablePushResponseHead(job.ev.conn_id, formatted.head, formatted.chunked, formatted.bodyless);
+            } else {
+                try self.pump.beginPushResponseHead(job.ev.conn_id, formatted.head, formatted.chunked, formatted.bodyless);
+            }
             return;
         }
 

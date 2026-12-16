@@ -117,6 +117,9 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 tests/admission.py zig-out/bin/sluice-server
 
+      - name: Exercise single-origin bursts and HTTP/1.1 connection reuse
+        run: python3 tests/ingress_capacity.py zig-out/bin/sluice-server
+
       - name: Verify static CORS over HTTP/1.1, HTTP/2 and the browser cache
         run: python3 tests/static_cors.py zig-out/bin/sluice-server --browser google-chrome
 
