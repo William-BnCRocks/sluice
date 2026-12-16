@@ -720,8 +720,9 @@ test "admin metrics retain the snapshot across short writes and release on compl
     slot.queueMetrics(try Scrape.create());
     slot.deadline_ns = std.math.minInt(i96);
     var app = admin_handlers.AppServer{};
-    var pump: state.ServerPump = undefined;
-    listener.tick(std.testing.io, &pump, &app, null);
+    const pump = try std.testing.allocator.create(state.ServerPump);
+    defer std.testing.allocator.destroy(pump);
+    listener.tick(std.testing.io, pump, &app, null);
     try std.testing.expect(!slot.active and slot.scrape == null);
     Scrape.release(try Scrape.create());
 }
@@ -796,7 +797,8 @@ test "prebound admin literals lease storage on tick and isolate peers through dr
     const spec = "127.0.0.1:0";
     const ip = (try parseLoopbackListen(spec)).ip;
     var app = admin_handlers.AppServer{};
-    var pump: state.ServerPump = undefined;
+    const pump = try std.testing.allocator.create(state.ServerPump);
+    defer std.testing.allocator.destroy(pump);
 
     var first = AdminListener{
         .mode = .loopback_tcp,
@@ -805,7 +807,7 @@ test "prebound admin literals lease storage on tick and isolate peers through dr
     defer first.deinit(io);
     var silent = try core_io.os_driver.TcpStream.connectIp(io, first.tcp.?.boundIp());
     defer silent.close(io);
-    first.tick(io, &pump, &app, null);
+    first.tick(io, pump, &app, null);
     try t.expect(first.tcp.?.non_blocking and first.hasActivePeers());
     const peer = &first.storage.slots[0];
     const fd = peer.sock;
@@ -821,16 +823,16 @@ test "prebound admin literals lease storage on tick and isolate peers through dr
     var queued = try core_io.os_driver.TcpStream.connectIp(io, next.tcp.?.boundIp());
     defer queued.close(io);
     peer.deadline_ns = std.math.minInt(i96);
-    next.tick(io, &pump, &app, null);
+    next.tick(io, pump, &app, null);
     try t.expect(!next.hasActivePeers() and peer.active and peer.sock == fd);
     first.deinit(io);
     try t.expect(!peer.active and !core_io.listen_fds.isLoopbackSocketPosix(fd));
 
-    first.tick(io, &pump, &app, null);
-    next.tick(io, &pump, &app, null);
+    first.tick(io, pump, &app, null);
+    next.tick(io, pump, &app, null);
     try t.expect(next.hasActivePeers() and !first.hasActivePeers());
     next.storage.slots[0].deadline_ns = std.math.minInt(i96);
-    first.tick(io, &pump, &app, null);
+    first.tick(io, pump, &app, null);
     first.deinit(io);
     try t.expect(next.hasActivePeers());
 }
@@ -894,7 +896,8 @@ test "AdminListener serves GET /admin/health over loopback TCP and respects drai
     try std.testing.expect(listener.bound_port != 0);
 
     var app = admin_handlers.AppServer{};
-    var dummy_pump: state.ServerPump = undefined;
+    const dummy_pump = try std.testing.allocator.create(state.ServerPump);
+    defer std.testing.allocator.destroy(dummy_pump);
 
     const exchange = struct {
         fn send(test_io: std.Io, l: *AdminListener, p: *state.ServerPump, a: *admin_handlers.AppServer, token: ?[]const u8, req: []const u8, out: []u8) ![]const u8 {
@@ -920,28 +923,28 @@ test "AdminListener serves GET /admin/health over loopback TCP and respects drai
 
     var buf: [4096]u8 = undefined;
     // 1. Healthy GET /admin/health without token on loopback succeeds (200 OK).
-    const r1 = try exchange(io, &listener, &dummy_pump, &app, null, "GET /admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
+    const r1 = try exchange(io, &listener, dummy_pump, &app, null, "GET /admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 200 OK\r\n"));
     try std.testing.expect(std.mem.endsWith(u8, r1, "{\"status\":\"ok\"}"));
 
     // 2. Non-health /admin/* without token on loopback fails closed (403).
-    const r2 = try exchange(io, &listener, &dummy_pump, &app, null, "GET /admin/cluster/status HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
+    const r2 = try exchange(io, &listener, dummy_pump, &app, null, "GET /admin/cluster/status HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, r2, "HTTP/1.1 403 Forbidden\r\n"));
 
     // 3. With token configured, missing bearer returns 401; valid bearer returns 200.
-    const r3 = try exchange(io, &listener, &dummy_pump, &app, "secret-op", "GET /admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
+    const r3 = try exchange(io, &listener, dummy_pump, &app, "secret-op", "GET /admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, r3, "HTTP/1.1 401 Unauthorized\r\n"));
 
-    const r4 = try exchange(io, &listener, &dummy_pump, &app, "secret-op", "GET /admin/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-op\r\n\r\n", &buf);
+    const r4 = try exchange(io, &listener, dummy_pump, &app, "secret-op", "GET /admin/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-op\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, r4, "HTTP/1.1 200 OK\r\n"));
 
     // 4. Non-admin path returns 404.
-    const r5 = try exchange(io, &listener, &dummy_pump, &app, "secret-op", "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
+    const r5 = try exchange(io, &listener, dummy_pump, &app, "secret-op", "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, r5, "HTTP/1.1 404 Not Found\r\n"));
 
     // 5. Draining flips GET /admin/health to 503 Service Unavailable.
     state.default_control.draining.store(true, .release);
-    const r6 = try exchange(io, &listener, &dummy_pump, &app, null, "GET /admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
+    const r6 = try exchange(io, &listener, dummy_pump, &app, null, "GET /admin/health HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, r6, "HTTP/1.1 503 Service Unavailable\r\n"));
     try std.testing.expect(std.mem.endsWith(u8, r6, "{\"status\":\"draining\"}"));
 }
@@ -956,7 +959,8 @@ test "AdminListener.tick does not block on silent peer and resumes split request
     defer listener.deinit(io);
 
     var app = admin_handlers.AppServer{};
-    var dummy_pump: state.ServerPump = undefined;
+    const dummy_pump = try std.testing.allocator.create(state.ServerPump);
+    defer std.testing.allocator.destroy(dummy_pump);
 
     const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = listener.bound_port } };
     var silent = try core_io.os_driver.TcpStream.connectIp(io, addr);
@@ -967,7 +971,7 @@ test "AdminListener.tick does not block on silent peer and resumes split request
     try split.writeAll(io, "GET /admin/hea");
 
     const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
-    listener.tick(io, &dummy_pump, &app, null);
+    listener.tick(io, dummy_pump, &app, null);
     const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start_ns, std.time.ns_per_ms);
     try std.testing.expect(elapsed_ms < 50);
     try std.testing.expect(listener.hasActivePeers());
@@ -976,7 +980,7 @@ test "AdminListener.tick does not block on silent peer and resumes split request
     try split.writeAll(io, "lth HTTP/1.1\r\nHost: localhost\r\n\r\n");
     var spins: usize = 0;
     while (spins < 20) : (spins += 1) {
-        listener.tick(io, &dummy_pump, &app, null);
+        listener.tick(io, dummy_pump, &app, null);
         try io.sleep(.fromMilliseconds(1), .awake);
     }
     var buf: [1024]u8 = undefined;
@@ -1025,10 +1029,11 @@ test "AdminListener binds chmod 0600 Unix domain socket, serves /admin/health, a
         }
 
         var app = admin_handlers.AppServer{};
-        var dummy_pump: state.ServerPump = undefined;
+        const dummy_pump = try std.testing.allocator.create(state.ServerPump);
+        defer std.testing.allocator.destroy(dummy_pump);
         var tick_spins: usize = 0;
         while (tick_spins < 20) : (tick_spins += 1) {
-            listener.tick(io, &dummy_pump, &app, null);
+            listener.tick(io, dummy_pump, &app, null);
             if (!listener.hasActivePeers() and tick_spins > 0) break;
             try io.sleep(.fromMilliseconds(1), .awake);
         }
@@ -1064,7 +1069,8 @@ test "AdminListener handles Expect: 100-continue, health query strings, metrics 
     defer listener.deinit(io);
 
     var app = admin_handlers.AppServer{};
-    var dummy_pump: state.ServerPump = undefined;
+    const dummy_pump = try std.testing.allocator.create(state.ServerPump);
+    defer std.testing.allocator.destroy(dummy_pump);
     const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = listener.bound_port } };
 
     // 1. GET /admin/health?probe=1 succeeds and increments the request count.
@@ -1074,7 +1080,7 @@ test "AdminListener handles Expect: 100-continue, health query strings, metrics 
         try conn.writeAll(io, "GET /admin/health?probe=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         var spins: usize = 0;
         while (spins < 30) : (spins += 1) {
-            listener.tick(io, &dummy_pump, &app, null);
+            listener.tick(io, dummy_pump, &app, null);
             if (!listener.hasActivePeers() and spins > 0) break;
             try io.sleep(.fromMilliseconds(1), .awake);
         }
@@ -1097,7 +1103,7 @@ test "AdminListener handles Expect: 100-continue, health query strings, metrics 
         try conn.writeAll(io, "GET /admin/metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\n\r\n");
         var spins: usize = 0;
         while (spins < 30) : (spins += 1) {
-            listener.tick(io, &dummy_pump, &app, "tok");
+            listener.tick(io, dummy_pump, &app, "tok");
             if (!listener.hasActivePeers() and spins > 0) break;
             try io.sleep(.fromMilliseconds(1), .awake);
         }
@@ -1119,7 +1125,7 @@ test "AdminListener handles Expect: 100-continue, health query strings, metrics 
         try conn.writeAll(io, "POST /admin/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n");
         var spins: usize = 0;
         while (spins < 10) : (spins += 1) {
-            listener.tick(io, &dummy_pump, &app, "tok");
+            listener.tick(io, dummy_pump, &app, "tok");
             try io.sleep(.fromMilliseconds(1), .awake);
         }
         var interim: [64]u8 = undefined;
@@ -1129,7 +1135,7 @@ test "AdminListener handles Expect: 100-continue, health query strings, metrics 
         try conn.writeAll(io, "{}");
         spins = 0;
         while (spins < 30) : (spins += 1) {
-            listener.tick(io, &dummy_pump, &app, "tok");
+            listener.tick(io, dummy_pump, &app, "tok");
             if (!listener.hasActivePeers() and spins > 0) break;
             try io.sleep(.fromMilliseconds(1), .awake);
         }

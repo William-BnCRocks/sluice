@@ -26,7 +26,8 @@ pub const Traffic = request_telemetry.Traffic;
 pub const SpanExporter = request_telemetry.SpanExporter;
 pub const Responses = @import("response_pool.zig").ResponsePool(struct {}, 16);
 pub const StaticBufSlot = Responses.Slot;
-pub const ServerPump = http_server.tls_pump.TlsPump(64, 128);
+const ingress_clients = if (@hasDecl(build_options, "ingress_clients")) build_options.ingress_clients else 64;
+pub const ServerPump = http_server.tls_pump.TlsPump(ingress_clients, 2 * ingress_clients);
 pub const workers_max: u32 = 16;
 pub const identity_source_options = [_][]const u8{"--mtls-provisioned-dir"};
 /// Private first argument that turns this executable into the exporter's

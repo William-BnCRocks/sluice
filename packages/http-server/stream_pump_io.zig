@@ -8,6 +8,13 @@ const http_wire = @import("http_wire");
 const http_server = @import("root.zig");
 const wire = @import("stream_pump_wire.zig");
 
+/// Borrowed for one wait. Only the caller consumes I/O on this socket.
+pub const WakeInterest = struct {
+    fd: core_io.poller.SocketHandle,
+    read: bool = false,
+    write: bool = false,
+};
+
 const ConnId = wire.ConnId;
 const RequestBodyRead = wire.RequestBodyRead;
 const ConnMode = wire.ConnMode;
@@ -1295,7 +1302,11 @@ pub fn Ops(comptime Self: type) type {
             listener: *core_io.os_driver.TcpListener,
             poll_timeout_ms: i32,
             now_ns: i64,
-        ) void {
+            comptime wake_capacity: usize,
+            wakes: []const WakeInterest,
+        ) bool {
+            assert(wakes.len <= wake_capacity);
+            var woke = false;
             self.flushPendingEvents();
 
             const listen_fd = listener.handle();
@@ -1310,7 +1321,7 @@ pub fn Ops(comptime Self: type) type {
             }
 
             const listener_token = std.math.maxInt(usize);
-            var p = core_io.poller.Poller(max_conns + 1){};
+            var p = core_io.poller.Poller(max_conns + 1 + wake_capacity){};
             const in_backoff = now_ns < self.accept_backoff_until_ns;
             const can_accept = self.accept_enabled and !self.isListenerInvalid() and !in_backoff and self.active_conns < max_conns and self.ev_count < max_events and core_io.poller.isValid(listen_fd);
             if (can_accept) {
@@ -1352,12 +1363,26 @@ pub fn Ops(comptime Self: type) type {
                 _ = p.add(slot.fd, idx, want_read, want_write);
             }
 
+            const pump_fds = p.len;
+            for (wakes) |wake| {
+                assert(wake.read or wake.write);
+                const added = p.add(wake.fd, 0, wake.read, wake.write);
+                assert(added);
+            }
             if (p.len > 0) {
                 const ready = p.wait(effective_timeout_ms);
                 if (ready > 0) {
-                    var made_progress = false;
+                    // Wake sources never enter slot dispatch or the no-progress sleep.
+                    for (pump_fds..p.len) |fi| {
+                        const ev = p.entry(fi);
+                        if (ev.readable or ev.writable or ev.err) {
+                            woke = true;
+                            break;
+                        }
+                    }
+                    var made_progress = woke;
                     var rx_buf: [8192]u8 = undefined;
-                    for (0..p.len) |fi| {
+                    for (0..pump_fds) |fi| {
                         const ev = p.entry(fi);
                         if (ev.token == listener_token) {
                             if ((ev.readable or ev.err) and self.accept_enabled and self.active_conns < max_conns and self.ev_count < max_events) {
@@ -1487,6 +1512,7 @@ pub fn Ops(comptime Self: type) type {
             }
 
             _ = self.tick(now_ns);
+            return woke;
         }
     };
 }

@@ -482,6 +482,28 @@ fn readClosedResponse(client: *const core_io.os_driver.TcpStream, buf: []u8) ![]
     return error.ResponseTooLarge;
 }
 
+test "HttpPump wakes on an external listener without accepting its client" {
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+    try std.testing.expect(listener.setListenerNonBlocking());
+    var external = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer external.close(io);
+    try std.testing.expect(external.setListenerNonBlocking());
+    var pump = try HttpPump(1, 4).init(io, .{});
+    defer pump.deinit();
+    const wakes = [_]stream_pump.WakeInterest{.{ .fd = external.handle(), .read = true }};
+    try std.testing.expect(!pump.stepPollWithWake(io, &listener, 0, 0, wakes.len, &wakes));
+    var client = try sendLiveRequest(external.bound_addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer client.close(io);
+    try std.testing.expect(pump.stepPollWithWake(io, &listener, 1000, 1, wakes.len, &wakes));
+    try std.testing.expectEqual(0, pump.activeCount());
+    switch (core_io.poller.acceptPeerNonBlocking(external.handle())) {
+        .accepted => |peer| core_io.poller.closeSocket(peer.handle),
+        else => return error.ExternalConnectionLost,
+    }
+}
+
 test "HttpPump stepPoll aborts failing stream over live socket and preserves response across peer write half-close" {
     const io = std.testing.io;
     var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
