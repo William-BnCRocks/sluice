@@ -207,7 +207,7 @@ pub fn Ops(comptime Self: type) type {
                 }
             }
             if (reads == 16 or slot.req_len == slot.req_buf.len) {
-                slot.backpressure_paused = true;
+                self.markPending(&slot.backpressure_paused);
             }
 
             var frames: u32 = 0;
@@ -239,7 +239,7 @@ pub fn Ops(comptime Self: type) type {
                             return;
                         }
                         if (hdr.fin and self.ev_count >= max_events) {
-                            slot.backpressure_paused = true;
+                            self.markPending(&slot.backpressure_paused);
                             break;
                         }
                     },
@@ -253,7 +253,7 @@ pub fn Ops(comptime Self: type) type {
                             return;
                         }
                         if (hdr.fin and self.ev_count >= max_events) {
-                            slot.backpressure_paused = true;
+                            self.markPending(&slot.backpressure_paused);
                             break;
                         }
                     },
@@ -347,7 +347,7 @@ pub fn Ops(comptime Self: type) type {
                 slot.req_len = rem;
             }
             if (frames == 16 and slot.req_len >= 2) {
-                slot.backpressure_paused = true;
+                self.markPending(&slot.backpressure_paused);
             }
         }
     };

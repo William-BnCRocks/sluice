@@ -952,7 +952,10 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         }
         if (routing.queued_origins) |scheduler| {
             const gen_tag: [34]u8 = if (routing.managed_routes) |*ctrl| ctrl.tag else @splat(0);
-            scheduler.tick(@intCast(std.Io.Clock.awake.now(io).nanoseconds), gen_tag, handoff);
+            const tick_ns: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+            var tick_handoff = handoff;
+            tick_handoff.tick_ns = tick_ns;
+            scheduler.tick(tick_ns, gen_tag, tick_handoff);
         }
         _ = pump.tick(now_ns);
         const now_draining = control.isDraining();
