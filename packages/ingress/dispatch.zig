@@ -436,7 +436,7 @@ pub fn dispatchPumpRequestWithOptions(
                             return;
                         }
                         const gen_tag: [34]u8 = if (table.managed_routes) |*ctrl| ctrl.tag else @splat(0);
-                        scheduler.preparePublication(gen_tag, proxy_relay.QueuedProxyHandoff{ .io = io, .pump = pump, .traffic = traffic });
+                        scheduler.preparePublication(gen_tag, proxy_relay.QueuedProxyHandoff{ .io = io, .pump = pump, .traffic = traffic, .routing = table });
                         // A successful CORS match is either the configured origin or the configured wildcard.
                         scheduler.submit(proxy_route, gen_tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null, vary_proxy_origin, observation.admission) catch |err| {
                             if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
