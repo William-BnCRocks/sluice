@@ -395,9 +395,13 @@ Before publishing a route with `max_body_bytes`, run each candidate and rollback
 If bootstrap or replay fails, leave A serving and replace B with a compatible build. Never strip the limit to make rollback succeed. If A is unavailable, keep the affected routes offline until a compatible build can enforce the confirmed policy.
 
 1. Leave A serving. Start B with `--start-paused`. B handles private admin calls while its health endpoint returns 503 and it accepts no public connections.
-2. Serialize controller writes across the cutover. Replay the intended routes to B through `/admin/routes/apply` using B's ETag and an idempotency key, even for an identical seed. PUT each desired PEM bundle to `/admin/sni/<host>` from the controller's certificate source. A never exports private keys. Keep live publications in memory and repeat replay after a cold restart.
-3. Authenticate `GET /admin/handover` on B. Check `paused`, `draining`, `routes_applied`, `route_count` and `sni_host_count`. Verify route readback and each intended hostname against the controller's desired state. Counts alone cannot identify the correct hosts. Use B's own generations in `POST /admin/activate`, for example `{"routes_generation":"0123456789abcdef0123456789abcdef","sni_generation":7,"min_sni_hosts":2}`. Both calls require a bearer token. Activation requires a nonempty applied table, a positive minimum host count and matching generations. A stale or incomplete publication returns 412 and leaves B paused.
-4. On preparation failure, discard B and keep A serving. If the activation reply is lost, read B's state again before retiring A. Confirm B is active, healthy and serving the intended generations. Switch the controller's admin target to B, then POST `/admin/drain` to A. Resume writes on B. A releases its listener and gives accepted work, including WebSockets, up to the configured deadline to finish. Long-lived connections can be interrupted at expiry.
+2. Serialize controller writes across the cutover. Replay the intended routes to B through `/admin/routes/apply` using B's ETag and an idempotency key, even for an identical seed. PUT each desired PEM bundle to `/admin/sni/<host>` from the controller's certificate source. A never exports private keys. If mTLS revocations are in use, replay the controller's ordered revocation history (`POST /admin/cluster/revoke-sync/:version/:serial`, contiguous from version 1) onto B. Keep live publications and revocation history in the controller and repeat replay after a cold restart.
+3. Authenticate `GET /admin/handover` on B. It returns `paused`, `draining`, `routes_generation`, `routes_applied`, `route_count`, `sni_generation`, `sni_host_count`, `identity_sha256` (64 lowercase hex characters or `null` when unavailable) and `revocation_version` (applied `u64`, starting at 0). `identity_sha256` is a deterministic SHA-256 of the installed public TLS state (`unknown_sni` policy, default server context and canonical sorted SNI host contexts—leaf and extra chain DER certificates plus, when client auth is enabled, verify mode, depth, verification parameters, trust-store certificates/CRLs and client CA distinguished names; never private keys or session secrets, measured on the cold admin path with no hot-path cost). Verify route readback (`GET /admin/routes`) and each intended hostname against the controller's desired state. Counts alone cannot identify the correct hosts. Send `POST /admin/activate` with B's own `routes_generation` (32 lowercase hex characters) and `sni_generation` (`u64`), a positive `min_sni_hosts`, and optional `identity_sha256` and `revocation_version`, for example `{"routes_generation":"0123456789abcdef0123456789abcdef","sni_generation":7,"min_sni_hosts":2,"identity_sha256":"<64-lower-hex>","revocation_version":2}`. Both calls require a bearer token (401/403 without valid auth, 405 on wrong method).
+4. On preparation, readback, pinning or activation failure, leave B paused, discard B and keep A serving. If the activation reply is lost, read `GET /admin/handover` on B before retiring A. Confirm B is active, healthy and serving the intended generations, identity and revocation version. Switch the controller's admin target to B, then POST `/admin/drain` to A; if checks on B fail before draining A, drain B instead and keep A serving. Resume writes on B. A releases its listener and gives accepted work, including WebSockets, up to the configured deadline to finish. Long-lived connections can be interrupted at expiry. Sluice keeps no persistent state, coordinator or auto-failover; rolling back after A exits repeats this handover in reverse with a compatible rollback binary and the controller's own confirmed routes, certificates and revocation history.
+
+**Activation preconditions and trust pinning.** `identity_sha256` and `revocation_version` are optional on `POST /admin/activate`: omitting either skips that check, so legacy callers sending only `routes_generation`, `sni_generation` and `min_sni_hosts` remain valid. When present, `identity_sha256` must be a 64-character lowercase hex string (no `sha256:` prefix or uppercase) and `revocation_version` must be a JSON unsigned 64-bit integer. Explicit `null` for either key, wrong JSON types (such as quoted integers, floats, booleans or negatives), overflow, invalid hex, duplicate keys, unknown fields, trailing data or malformed JSON return `400` (`invalid_activation`). Activation is a single transition: repeating it after activation returns `409` (`already_active`), and a draining candidate returns `503` (`draining`). Unapplied or empty routes, `sni_host_count < min_sni_hosts`, or requesting `identity_sha256` when B reports `null` (for example when TLS identity or client-auth policy cannot be measured) return `412` (`publication_incomplete`). Mismatched `routes_generation`, `sni_generation`, `identity_sha256` (constant-time comparison) or `revocation_version` (exact match against B's `applied_version`, rejecting both behind and ahead) return `412` (`stale_generation`). Every failure leaves B paused.
+
+Do not echo B's self-reported `identity_sha256` or `revocation_version` back to B as proof of correctness—never trust a candidate to certify itself. Pin `identity_sha256` from an independently trusted source: read it from an identical known-good incumbent A's authenticated `GET /admin/handover` when A and B share the same default certificate, `unknown_sni` policy, SNI bundles and mTLS trust policy, or from an independently provisioned desired TLS configuration when rotating certificates, changing trust policy or starting cold. Pin `revocation_version` from the controller's authoritative ordered revocation history. A matching `revocation_version` is not content or freshness proof: two processes can reach the same version from different deltas or both lag behind current revocations, so always replay contiguous deltas `1..N` from the authoritative log without reusing a version for a different serial.
 
 Run `python3 tests/ingress_handover.py zig-out/bin/sluice-server` with an H2-enabled build, Python h2 and OpenSSL. Add `--reuseport` to observe the independent-socket control. Separate listening sockets can queue clients on a paused candidate.
 
@@ -443,6 +447,108 @@ transfers to the server as soon as the run is admitted, including when
 later configuration checks fail. Give each server its own mutable files, such as its
 managed routes and certificate directory. See the
 [two-server test](packages/ingress/instance_test.zig) for a complete example.
+
+#### Embedded paused-startup lifecycle
+
+On POSIX TLS builds (`-Dprofile=tls`, `h2` or `full`), embedders can replace a
+live `sluice.ingress.Server` on a shared supervisor-owned listening socket
+without an admin listener or bearer token by setting `Config.startup_lifecycle`
+(`sluice.ingress.lifecycle.StartupHook`). This requires `start_paused = true`,
+`routes_path != null` (a bootstrap managed routes file) and a single inherited
+listening TCP socket named `"https"` in `Config.inherited_fds`. It forbids
+`admin_unix`, `admin_listen`, `admin_token`, `admin_token_path`, `http_listen`,
+`h3_max != 0` and `stun_max != 0` (`error.InvalidPausedConfiguration`), and the
+public listener isolates `/admin/*` as `404`. Existing guards still apply
+(`drain_timeout_ms` must be positive when set; `unknown_sni = .reject` returns
+`error.UnsupportedUnknownSniBootstrap`).
+
+`StartupHook.bind` (or `StartupHook.init`) runs synchronously once on the
+server's dispatch owner thread while the adopted listener is paused, before the
+event loop starts or `bound_port` is published, and never on the request hot
+path. Never store or pass `*Candidate` across threads. `Candidate` provides
+bounded, atomic `readRoutes`, `validateRoutes`, `applyRoutes` (`.document` up
+to `route_document_bytes_max` or `.staged_file_sha256` matching `routes_path`,
+idempotent on identical `(expected_generation, operation_id, source)`),
+`installSniPem`, `removeSniHost`, `hasSniHost`, `applyRevocationDelta`,
+`replayRevocations` (atomic multi-delta batch), `revocationVersion`, `snapshot`
+and one-shot `activate`. Failed mutations leave state unchanged; after
+`activate` succeeds, further mutations and repeated activation return
+`error.AlreadyActive`. `activate` enforces the same `handover.Preconditions`
+contract (`InvalidActivation`, `AlreadyActive`, `PublicationIncomplete`,
+`StaleGeneration`, `Draining`) and checks `Config.stop_requested`. Returning an
+error from the hook, or returning without activating
+(`error.StartupNotActivated`), aborts `run` with `bound_port` still `0` and
+without accepting any connection on the shared socket.
+
+`Status.preconditions(min_sni_hosts)` builds `Preconditions` from a captured
+`Status` and returns an error when `routes_generation` or `identity_sha256` is
+unavailable. Do not rely on a candidate's self-reported digest or revocation
+version alone: pin `identity_sha256` from an independently trusted source (such
+as the verified `Status.identity_sha256` recorded from an identical known-good
+incumbent, or a digest computed independently from the desired TLS configuration
+with `sluice.Tls13BioFilter.Context.measurePublicIdentity`) and pin
+`revocation_version` from the application's authoritative ordered revocation
+history (the same version number is not content or freshness proof).
+
+```zig
+const lifecycle = sluice.ingress.lifecycle;
+
+const CandidatePlan = struct {
+    routes_doc: []const u8,
+    sni_host: []const u8,
+    cert_pem: []const u8,
+    key_pem: []const u8,
+    revocations: []const lifecycle.RevocationDelta,
+    // Independently trusted expectations (from an identical known-good incumbent
+    // or independently provisioned desired TLS config and revocation history).
+    expected_identity_sha256: [32]u8,
+    expected_revocation_version: u64,
+
+    fn onStart(self: *@This(), cand: *lifecycle.Candidate) anyerror!void {
+        var read_buf: [lifecycle.route_document_bytes_max]u8 = undefined;
+        const initial = try cand.readRoutes(&read_buf);
+        _ = try cand.applyRoutes(initial.generation, "handover-boot", .{ .document = self.routes_doc });
+        _ = try cand.installSniPem(self.sni_host, self.cert_pem, self.key_pem);
+        _ = try cand.replayRevocations(self.revocations);
+
+        const rb = try cand.readRoutes(&read_buf);
+        if (!std.mem.eql(u8, rb.document, self.routes_doc)) return error.RouteReadbackMismatch;
+        if (!cand.hasSniHost(self.sni_host)) return error.MissingSniHost;
+
+        var expected = try cand.snapshot().preconditions(1);
+        expected.identity_sha256 = self.expected_identity_sha256;
+        expected.revocation_version = self.expected_revocation_version;
+        _ = try cand.activate(expected);
+    }
+};
+
+// On the candidate's thread, adopt a dup of the supervisor-owned TCP listener:
+const dup_fd = try sluice.core_io.listen_fds.dupFdPosix(@intCast(supervisor_listener.handle()));
+const inherited = try sluice.core_io.listen_fds.ActivationSet.fromSlice(&.{
+    .{ .fd = dup_fd, .name = "https" },
+});
+try candidate.run(allocator, io, .{
+    .start_paused = true,
+    .drain_timeout_ms = 5_000,
+    .routes_path = bootstrap_routes_path,
+    .unknown_sni = .reject_uncovered,
+    .inherited_fds = inherited,
+    .bound_port = &candidate_port,
+    .stop_requested = &candidate_stop,
+    .startup_lifecycle = lifecycle.StartupHook.bind(CandidatePlan, &plan, CandidatePlan.onStart),
+});
+```
+
+Wait until `candidate_port` becomes nonzero (or the candidate's `run` returns
+an error) before draining the incumbent with `incumbent.beginDrain()`. If
+startup or activation fails, the incumbent stays active and queued clients on
+the shared socket remain untouched. To roll back before draining the incumbent,
+drain the candidate with `candidate.beginDrain()` (or set `candidate_stop`
+before `run` starts) and keep the incumbent serving; after the incumbent has
+exited, roll back by starting a fresh paused candidate from the application's
+own confirmed routes, certificates and revocation log. See the
+[embedded lifecycle tests](packages/ingress/lifecycle_test.zig) for complete
+examples.
 
 ### Zero-Downtime Restart & Socket Handover (`LISTEN_FDS` / `LISTEN_FDNAMES`)
 
