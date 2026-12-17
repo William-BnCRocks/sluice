@@ -123,10 +123,8 @@ pub fn getConnRef(conn_ref: [*c]c.ngtcp2_crypto_conn_ref) callconv(.c) ?*c.ngtcp
 }
 
 pub fn randCb(dest: [*c]u8, destlen: usize, _: [*c]const c.ngtcp2_rand_ctx) callconv(.c) void {
-    var i: usize = 0;
-    while (i < destlen) : (i += 1) {
-        dest[i] = @truncate(0xA5 ^ i);
-    }
+    // ngtcp2's callback cannot return an error. AWS-LC aborts on entropy failure.
+    if (destlen != 0 and c.RAND_bytes(dest, destlen) != 1) @panic("QUIC random source failed");
 }
 
 pub var global_cid_seq: std.atomic.Value(u64) = .init(1);
@@ -147,15 +145,8 @@ pub fn getNewCidCb(
             return 0;
         }
     }
-    const seq = global_cid_seq.fetchAdd(1, .monotonic);
-    var i: usize = 0;
-    while (i < cidlen) : (i += 1) {
-        cid.*.data[i] = @truncate(seq +% i);
-    }
-    var j: usize = 0;
-    while (j < c.NGTCP2_STATELESS_RESET_TOKENLEN) : (j += 1) {
-        token[j] = @truncate(0x70 +% j +% seq);
-    }
+    randCb(&cid.*.data, cidlen, null);
+    randCb(token, c.NGTCP2_STATELESS_RESET_TOKENLEN, null);
     return 0;
 }
 
@@ -290,6 +281,28 @@ pub fn streamCreditExtended(_: ?*c.ngtcp2_conn, stream_id: i64, _: u64, ctx: ?*a
     return 0;
 }
 
+fn requestAuthority(authority: ?[]const u8, host: ?[]const u8) ?[]const u8 {
+    const framing = @import("http_framing");
+    const selected = authority orelse host orelse return null;
+    if (authority != null and host != null) {
+        if (!framing.authoritiesMatch(selected, host.?, 443)) return null;
+    } else {
+        _ = framing.parseAuthority(selected) catch return null;
+    }
+    return selected;
+}
+
+test "HTTP/3 resolves one valid authority before dispatch" {
+    const t = std.testing;
+    try t.expectEqualStrings("Example.com", requestAuthority("Example.com", "example.com:443").?);
+    try t.expectEqualStrings("[::1]", requestAuthority(null, "[::1]").?);
+    try t.expectEqualStrings("example.com", requestAuthority("example.com", null).?);
+    try t.expect(requestAuthority("example.com", "other.example") == null);
+    try t.expect(requestAuthority("example.com", "example.com:80") == null);
+    try t.expect(requestAuthority("", "example.com") == null);
+    try t.expect(requestAuthority(null, null) == null);
+}
+
 pub fn h3SrvEndStream(
     h3: ?*c.nghttp3_conn,
     stream_id: i64,
@@ -307,7 +320,12 @@ pub fn h3SrvEndStream(
     const path = peer.req_path[0..peer.req_path_len];
     var status_slice: []const u8 = "200";
     var metadata: H3DispatchResult = .{ .status_len = 0, .body_len = 0 };
-    if (peer.invalid_target or method.len == 0 or path.len == 0 or peer.origin.duplicate or peer.authority.duplicate or peer.host.duplicate) {
+    // Only request-aware dispatch retains authority fields. The legacy
+    // method/path callback never routes on them.
+    const authority = if (peer.request_fn != null) requestAuthority(peer.authority.value(), peer.host.value()) else null;
+    if (peer.invalid_target or method.len == 0 or path.len == 0 or peer.origin.duplicate or peer.authority.duplicate or peer.host.duplicate or
+        (peer.request_fn != null and authority == null))
+    {
         peer.invalid_target = true;
         status_slice = "400";
     } else if (peer.request_fn) |request_fn| {
@@ -318,7 +336,7 @@ pub fn h3SrvEndStream(
             const out = request_fn(peer.dispatch_ctx, .{
                 .method = method,
                 .path = path,
-                .authority = peer.authority.value() orelse peer.host.value(),
+                .authority = authority,
                 .authorization = peer.authorization.value(),
                 .traceparent = peer.traceparent.value(),
                 .fetch_site = if (peer.fetch_site.duplicate) "invalid" else peer.fetch_site.value(),

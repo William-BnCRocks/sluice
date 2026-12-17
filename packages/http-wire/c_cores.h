@@ -18,6 +18,7 @@
 #endif
 
 #ifdef SLUICE_ENABLE_QUIC
+#include <openssl/rand.h>
 #define NGTCP2_STATICLIB 1
 #define NGHTTP3_STATICLIB 1
 #include <ngtcp2/ngtcp2.h>

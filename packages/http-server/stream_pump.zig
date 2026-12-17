@@ -69,6 +69,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         /// Only uploads started before the SETTINGS ACK need a reservation.
         /// At capacity refuse the new upload before dispatch, never its connection.
         pub const h2_early_capacity = if (use_h2) @min(max_conns, wire.h2_early_windows_max) else 0;
+        // Bound the wait for SETTINGS ACK from the first reservation, even
+        // when ordinary request timeouts are disabled or control traffic flows.
+        pub const h2_early_ack_timeout_ns: i64 = 5 * std.time.ns_per_s;
         pub const h2_ops = stream_pump_h2.Ops(Self);
         pub const rt_ops = stream_pump_realtime.Ops(Self);
         pub const tunnel_ops = tunnel.Ops(Self);
@@ -129,6 +132,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             req_body_err: bool = false,
             req_body_off: u32 = 0,
             req_body_remaining: u64 = 0,
+            req_chunk_decoded_len: u32 = 0,
             req_body_content_length: ?u64 = null,
             req_body_decoder: http_wire.ChunkedDecoder = .{},
             retained_for_drain: bool = false,
@@ -161,6 +165,17 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 self.client_is_loopback = if (client) |addr| addr.isLoopback() else false;
                 if (client) |addr| self.peer_addr = addr;
                 self.proxy_v2_done = true;
+            }
+
+            // Inactive streams are only inspected for activity. Seed the two
+            // resources reset() releases before getOrAllocH2Stream publishes one.
+            fn initInactiveH2Streams(self: *ConnSlot) void {
+                if (comptime !use_h2) return;
+                for (&self.h2_streams) |*st| {
+                    st.active = false;
+                    st.upload = null;
+                    st.body_stream = .none;
+                }
             }
 
             pub fn findH2Stream(self: *ConnSlot, stream_id: i32) ?*H2StreamSlot {
@@ -224,6 +239,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 self.req_body_err = false;
                 self.req_body_off = 0;
                 self.req_body_remaining = 0;
+                self.req_chunk_decoded_len = 0;
                 self.req_body_content_length = null;
                 self.req_body_decoder = .{};
             }
@@ -287,6 +303,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         stream_request_bodies: bool = false,
         stream_h2_at_headers: ?*const H2BodyPolicy = null,
         next_conn_id: ConnId = 1,
+        next_possible_collision: ConnId = 0,
         rr_cursor: u32 = 0,
         in_flush: bool = false,
         pending_work: bool = false,
@@ -404,15 +421,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (comptime use_h2) {
                     slot.h2_sess = null;
                     slot.h2_cb_ctx = .{};
-                    for (&slot.h2_streams) |*st| {
-                        st.active = false;
-                        st.upload = null;
-                        st.body_stream = .none;
-                    }
+                    slot.initInactiveH2Streams();
                     slot.h2_stream_timeouts = 0;
                 }
             }
             self.next_conn_id = 1;
+            self.next_possible_collision = 0;
             self.rr_cursor = 0;
             self.in_flush = false;
             self.pending_work = false;
@@ -950,6 +964,41 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
         }
 
+        // Within one pass through the ID space, new connections only take
+        // IDs behind the cursor. Scan at wrap and at the next possible live
+        // ID from a prior pass. Zero means no such ID remains this pass.
+        fn allocateConnId(self: *Self) ConnId {
+            while (self.next_conn_id == self.next_possible_collision) {
+                var nearest: ConnId = 0;
+                for (&self.slots) |*slot| {
+                    const id = if (slot.active) slot.conn_id else if (slot.pending_close) slot.pending_close_conn_id else continue;
+                    if (id >= self.next_conn_id and (nearest == 0 or id < nearest)) nearest = id;
+                }
+                // A released slot can still have a request or close notification
+                // in the ring. Its identity must survive until delivery.
+                for (0..self.ev_count) |offset| {
+                    const id = switch (self.events[(self.ev_head + offset) % max_events]) {
+                        inline else => |event| event.conn_id,
+                    };
+                    if (id >= self.next_conn_id and (nearest == 0 or id < nearest)) nearest = id;
+                }
+                if (nearest != self.next_conn_id) {
+                    self.next_possible_collision = nearest;
+                    break;
+                }
+                self.next_conn_id = nextNonzeroId(nearest);
+                self.next_possible_collision = self.next_conn_id;
+            }
+            const id = self.next_conn_id;
+            self.next_conn_id = nextNonzeroId(id);
+            if (self.next_conn_id == 1) self.next_possible_collision = 1;
+            return id;
+        }
+
+        fn nextNonzeroId(id: ConnId) ConnId {
+            return if (id == std.math.maxInt(ConnId)) 1 else id + 1;
+        }
+
         /// Opens a new sans-IO / `SimNet` connection slot (`fd = invalid_socket`).
         pub fn openConn(self: *Self, now_ns: i64) !ConnId {
             return self.openConnWithFdAndPeer(core_io.poller.invalid_socket, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, now_ns);
@@ -971,9 +1020,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
                 const filter_state = try ByteFilter.ConnState.init(&self.filter_ctx);
 
-                const cid = self.next_conn_id;
-                self.next_conn_id +%= 1;
-                if (self.next_conn_id == 0) self.next_conn_id = 1;
+                const cid = self.allocateConnId();
                 slot.* = .{
                     .active = true,
                     .mode = .http1,
@@ -987,7 +1034,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     .filter = filter_state,
                     .connected_now_ns = now_ns,
                     .last_activity_ns = now_ns,
+                    .h2_streams = undefined,
                 };
+                slot.initInactiveH2Streams();
                 self.active_conns += 1;
                 self.slot_hint[cid % max_conns] = @intCast(idx);
                 self.markPending(&slot.pending_connected);
@@ -1096,7 +1145,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 // Control traffic must not keep a handshake reservation forever.
                 if (comptime use_h2) {
                     const ctx = &slot.h2_cb_ctx;
-                    const budget = if (self.cfg.request_timeout_ns > 0) self.cfg.request_timeout_ns else self.cfg.idle_timeout_ns;
+                    const request_limit = if (self.cfg.request_timeout_ns > 0) self.cfg.request_timeout_ns else h2_early_ack_timeout_ns;
+                    const budget = @min(h2_early_ack_timeout_ns, self.cfg.idle_timeout_ns, request_limit);
                     if (ctx.early_index != null and !ctx.window_acknowledged and now_ns -| ctx.early_reserved_ns >= budget) {
                         self.releaseSlot(slot, true, .request_timeout);
                         self.rr_cursor = @intCast((idx + 1) % max_conns);
@@ -1410,6 +1460,54 @@ test "HTTP/2 drains sibling requests across repeated one-event ring saturation" 
     try std.testing.expectEqual(0, pump.events_dropped);
 }
 
+test "H2 pre-ACK reservation expires despite traffic and spares ACKed and GET-only peers" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    const Pump = StreamPump(Filter, 3, 32);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    // A large header borrows an upload block as well as an early window.
+    const value: [8192]u8 = @splat('v');
+    const upload = "\x00\x20\x0c\x01\x04\x00\x00\x00\x01\x83\x87\x84\x01\x01x\x00\x01x\x7f\x81\x3f".* ++ value;
+    const get = "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x87\x84\x01\x01x";
+    const ack = "\x00\x00\x00\x04\x01\x00\x00\x00\x00";
+    const ping = "\x00\x00\x08\x06\x00\x00\x00\x00\x00abcdefgh";
+    const sec = std.time.ns_per_s;
+    const cases = [_]struct { request: i64, idle: i64, budget: i64 }{
+        .{ .request = 30 * sec, .idle = 60 * sec, .budget = 5 * sec },
+        .{ .request = 0, .idle = 60 * sec, .budget = 5 * sec },
+        .{ .request = 0, .idle = sec, .budget = sec },
+    };
+    for (cases) |case| {
+        const budget = case.budget;
+        try pump.initInPlace(t.io, .{ .enable_h2 = true, .idle_timeout_ns = case.idle, .request_timeout_ns = case.request });
+        defer pump.deinit();
+        pump.setStreamRequestBodies(true);
+        const start = 100;
+        for (0..3) |i| {
+            const cid = try pump.openConn(0);
+            pump.slots[i].handshake_done = true;
+            try t.expect(Pump.h2_ops.initSlotH2(pump, i, start));
+            _ = try pump.feedRaw(cid, if (i == 2) preface ++ get else &(preface.* ++ upload), start);
+            if (i == 1) _ = try pump.feedRaw(cid, ack, start + 1);
+            _ = try pump.feedRaw(cid, ping, start + budget - 1);
+        }
+        const index = pump.slots[0].h2_cb_ctx.early_index.?;
+        try t.expect(pump.h2_uploads[0].occupied and pump.h2_uploads[1].occupied);
+        try t.expectEqual(0, pump.tick(start + budget - 1));
+        try t.expectEqual(1, pump.tick(start + budget));
+        try t.expect(!pump.h2_early_windows[index].claimed);
+        try t.expect(!pump.slots[0].active and pump.slots[1].active and pump.slots[2].active);
+        try t.expect(!pump.h2_uploads[0].occupied and pump.h2_uploads[1].occupied);
+    }
+}
+
 test "HTTP/2 early upload pressure preserves GETs and releases on abort, close and timeout" {
     if (comptime !build_options.enable_h2) return;
     const Filter = struct {
@@ -1605,6 +1703,52 @@ test "PROXY client address projection distinguishes loopback, mapped, remote and
     try std.testing.expect(!slot.client_is_loopback);
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 2 }, slot.peer_addr.ip_v4);
     try std.testing.expectEqual(@as(u16, 1234), slot.peer_addr.port);
+}
+
+test "StreamPump wraps past live connection IDs including gaps and hint collisions" {
+    const Pump = HttpPump(6, 32);
+    const pump = try std.testing.allocator.create(Pump);
+    defer std.testing.allocator.destroy(pump);
+    try pump.initInPlace(std.testing.io, .{});
+    defer pump.deinit();
+    const first = try pump.openConn(0);
+    const second = try pump.openConn(0);
+    const retired = try pump.openConn(0);
+    pump.closeConn(retired);
+    while (pump.pollEvent() != null) {}
+    pump.next_conn_id = 7; // Shadows the first slot hint.
+    const later = try pump.openConn(0);
+    pump.next_conn_id = std.math.maxInt(ConnId);
+    try std.testing.expectEqual(std.math.maxInt(ConnId), try pump.openConn(0));
+    for (retired..7) |expected| {
+        const fresh = try pump.openConn(1);
+        try std.testing.expectEqual(expected, fresh);
+        pump.closeConn(fresh);
+    }
+    try std.testing.expectEqual(8, try pump.openConn(2));
+    try std.testing.expectEqual(0, pump.findSlotIndex(first).?);
+    try std.testing.expectEqual(1, pump.findSlotIndex(second).?);
+    try std.testing.expectEqual(2, pump.findSlotIndex(later).?);
+}
+
+test "connection ID wrap cannot retarget a queued request after the slot closes" {
+    const t = std.testing;
+    const Pump = HttpPump(2, 16);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{});
+    defer pump.deinit();
+    const old = try pump.openConn(0);
+    pump.next_conn_id = std.math.maxInt(ConnId);
+    _ = try pump.openConn(0);
+    while (pump.pollEvent() != null) {}
+    _ = try pump.feedRaw(old, "GET /a HTTP/1.1\r\nHost: test\r\n\r\n", 1);
+    pump.closeConn(old);
+    const fresh = try pump.openConn(2);
+    _ = try pump.feedRaw(fresh, "GET /b HTTP/1.1\r\nHost: test\r\n\r\n", 3);
+    const stale = pump.pollEvent().?.http_request;
+    try t.expect(fresh != old);
+    try t.expect(pump.requestView(stale) == null);
 }
 
 test "StreamPump supports more than 256 concurrent connections up to 1024" {
@@ -2220,4 +2364,125 @@ test "H2 rejected generated framing cannot redispatch at END_STREAM" {
     var out: [512]u8 = undefined;
     const n = pump.drainRaw(cid, &out);
     try t.expect(std.mem.indexOf(u8, out[0..n], "headers too large") != null);
+}
+
+test "buffered chunked input advances once per fragment and dispatches only after trailers" {
+    const Pump = StreamPump(PassThroughFilter, 1, 16);
+    const pump = try std.testing.allocator.create(Pump);
+    defer std.testing.allocator.destroy(pump);
+    try pump.initInPlace(std.testing.io, .{ .max_body_bytes = 4096 });
+    defer pump.deinit();
+    const cid = try pump.openConn(1);
+    _ = pump.pollEvent();
+    const head = "POST /upload HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const chunk = "1;x=y\r\na\r\n";
+    const end = "0\r\nX-End: yes\r\n\r\n";
+    var body: [chunk.len * 256 + end.len]u8 = undefined;
+    for (0..256) |i| @memcpy(body[i * chunk.len ..][0..chunk.len], chunk);
+    @memcpy(body[chunk.len * 256 ..], end);
+    const payload: [256]u8 = @splat('a');
+    _ = try pump.feedRaw(cid, head, 2);
+    for (0..body.len) |i| {
+        try std.testing.expect(pump.pollEvent() == null);
+        try std.testing.expectEqual(1, try pump.feedRaw(cid, body[i..][0..1], 3));
+        if (i + 1 < body.len) try std.testing.expectEqual(head.len + i + 1, pump.slots[0].req_body_off);
+    }
+    const req = pump.pollEvent().?.http_request;
+    try std.testing.expect(!req.body_streaming);
+    try std.testing.expectEqualStrings("POST /upload HTTP/1.1\r\nHost: test\r\nContent-Length: 256\r\n\r\n" ++ payload, pump.requestBytes(req).?);
+    try std.testing.expect(pump.pollEvent() == null);
+}
+
+test "fragmented chunks promote cumulatively after keepalive and replay the full wire body" {
+    var pump = try StreamPump(PassThroughFilter, 1, 2).init(std.testing.io, .{ .max_body_bytes = 3 });
+    defer pump.deinit();
+    pump.setStreamRequestBodies(true);
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    const head = "POST /upload HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n";
+    _ = try pump.feedRaw(cid, head ++ "3\r\nabc", 1);
+    try std.testing.expect(pump.pollEvent() == null);
+    _ = try pump.feedRaw(cid, "\r\n0\r\n\r\n", 2);
+    const first = pump.pollEvent().?.http_request;
+    try std.testing.expect(!first.body_streaming);
+    try std.testing.expect(pump.canReuseHttp1(cid));
+    try pump.beginReusablePushResponseHead(cid, "HTTP/1.1 204 No Content\r\n\r\n", false, true);
+    try pump.finishPushResponse(cid, 0);
+    var out: [128]u8 = undefined;
+    _ = pump.drainRaw(cid, &out);
+    _ = try pump.feedRaw(cid, head ++ "2\r\nab\r\n2\r\nc", 3);
+    try std.testing.expect(pump.pollEvent() == null);
+    _ = try pump.feedRaw(cid, "d\r\n0\r\nX-End: yes\r\n\r\n", 4);
+    const second = pump.pollEvent().?.http_request;
+    try std.testing.expect(second.body_streaming);
+    try std.testing.expectEqualStrings(head, pump.requestBytes(second).?);
+    try std.testing.expectEqualStrings("abcd", out[0..pump.readRequestBody(cid, 0, &out).bytes]);
+    try std.testing.expectEqual(RequestBodyRead.eof, pump.readRequestBody(cid, 0, &out));
+    try std.testing.expect(pump.pollEvent() == null);
+}
+
+test "buffered chunks reject malformed split trailers and bytes beyond the terminator" {
+    for ([_][]const u8{ "\r\n\r\n", ": yes\r\n\r\nextra" }) |tail| {
+        var pump = try StreamPump(PassThroughFilter, 1, 2).init(std.testing.io, .{});
+        defer pump.deinit();
+        const cid = try pump.openConn(0);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(cid, "POST / HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-End", 1);
+        try std.testing.expect(pump.pollEvent() == null);
+        _ = try pump.feedRaw(cid, tail, 2);
+        try std.testing.expect(pump.pollEvent() == null);
+        var out: [256]u8 = undefined;
+        try std.testing.expect(std.mem.startsWith(u8, out[0..pump.drainRaw(cid, &out)], "HTTP/1.1 400 Bad Request"));
+    }
+}
+
+test "reopened H2 slots expose no previous request, response or upload" {
+    if (comptime !build_options.enable_h2) return;
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    const Pump = StreamPump(Filter, 1, 2);
+    const pump = try std.testing.allocator.create(Pump);
+    defer std.testing.allocator.destroy(pump);
+    try pump.initInPlace(std.testing.io, .{ .enable_h2 = true });
+    defer pump.deinit();
+    const slot = &pump.slots[0];
+    const first = try pump.openConn(1);
+    _ = pump.pollEvent();
+    for (0..h2_streams_max) |i| {
+        const st = slot.getOrAllocH2Stream(@intCast(2 * i + 1), 2).?;
+        st.upload = &pump.h2_uploads[i];
+        st.upload.?.occupied = true;
+        st.upload.?.data[0] = 'u';
+        st.storage[0] = 's';
+        st.raw_req_len = 1;
+        st.resp_buf[0] = 'r';
+        st.resp_len = 1;
+        st.trailer_buf[0] = 't';
+        st.trailer_len = 1;
+        st.request_ready = true;
+    }
+    pump.closeConn(first);
+    _ = pump.pollEvent();
+    for (&slot.h2_streams, 0..) |*st, i| {
+        try std.testing.expect(!pump.h2_uploads[i].occupied and pump.h2_uploads[i].data[0] == 0);
+        try std.testing.expect(st.storage[0] == 0 and st.trailer_buf[0] == 0);
+    }
+    const second = try pump.openConn(3);
+    try std.testing.expectEqual(second, pump.pollEvent().?.connected.conn_id);
+    try std.testing.expect(!slot.hasAnyActiveH2Stream() and !slot.hasPendingTx());
+    for (0..h2_streams_max) |i| {
+        const id: i32 = @intCast(2 * i + 1);
+        try std.testing.expect(slot.findH2Stream(id) == null);
+        const st = slot.getOrAllocH2Stream(id, 4).?;
+        try std.testing.expect(st.upload == null and st.body_stream == .none);
+        try std.testing.expect(!st.request_ready and st.raw_req_len == 0 and st.trailer_len == 0);
+        var source = c.nghttp2_data_source{ .ptr = st };
+        var flags: u32 = 0;
+        var out = [_]u8{'x'};
+        try std.testing.expectEqual(0, h2DataReadCb(null, id, &out, out.len, &flags, &source, null));
+        try std.testing.expectEqual('x', out[0]);
+    }
 }

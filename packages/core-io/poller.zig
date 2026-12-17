@@ -1477,6 +1477,9 @@ pub fn Poller(comptime max_fds: usize) type {
                 return .{
                     .sock = pfd.fd,
                     .token = self.tokens[idx],
+                    // Winsock can return HUP alone while a peer that shut down
+                    // its send side is still draining our backpressured reply.
+                    // Let readers observe EOF and writers wait for WRNORM or ERR.
                     .readable = (pfd.revents & win_poll_rdnorm) != 0 or ((pfd.events & win_poll_rdnorm) != 0 and (pfd.revents & win_poll_hup) != 0),
                     .writable = (pfd.revents & win_poll_wrnorm) != 0,
                     .err = (pfd.revents & (win_poll_err | win_poll_nval)) != 0,
@@ -1492,6 +1495,27 @@ pub fn Poller(comptime max_fds: usize) type {
             }
         }
     };
+}
+
+test "Windows write-only HUP preserves a backpressured half-closed reply" {
+    if (comptime !is_windows) return error.SkipZigTest;
+    var poll = Poller(2){};
+    // Inject the WSAPoll results directly to avoid timing the TCP receive window.
+    const sock: SocketHandle = @ptrFromInt(1);
+    try std.testing.expect(poll.add(sock, 0, false, true));
+    try std.testing.expect(poll.add(sock, 1, true, false));
+    poll.fds[0].revents = win_poll_hup;
+    poll.fds[1].revents = win_poll_hup;
+    const blocked = poll.entry(0);
+    try std.testing.expect(!blocked.readable and !blocked.writable and !blocked.err);
+    const eof = poll.entry(1);
+    try std.testing.expect(eof.readable and !eof.writable and !eof.err);
+
+    poll.fds[0].revents = win_poll_hup | win_poll_wrnorm;
+    const drained = poll.entry(0);
+    try std.testing.expect(!drained.readable and drained.writable and !drained.err);
+    poll.fds[0].revents = win_poll_hup | win_poll_err;
+    try std.testing.expect(poll.entry(0).err);
 }
 
 test {

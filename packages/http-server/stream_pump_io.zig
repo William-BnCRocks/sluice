@@ -523,6 +523,7 @@ pub fn Ops(comptime Self: type) type {
                 slot.clearReqBodyStream();
                 slot.req_local_buffered_only = true;
                 slot.req_chunked = true;
+                slot.req_body_off = body_off;
                 slot.expected_req_len = body_off;
             }
             slot.request_ready = false;
@@ -1154,6 +1155,9 @@ pub fn Ops(comptime Self: type) type {
                                 }
                             } else {
                                 slot.req_chunked = true;
+                                slot.req_body_off = parsed.body_offset;
+                                slot.req_chunk_decoded_len = 0;
+                                slot.req_body_decoder = .{};
                                 slot.expected_req_len = parsed.body_offset;
                             }
                         } else {
@@ -1204,10 +1208,13 @@ pub fn Ops(comptime Self: type) type {
 
                     if (slot.req_chunked) {
                         const body_off: usize = slot.expected_req_len orelse 0;
-                        const encoded_body = slot.req_buf[body_off..slot.req_len];
+                        // Keep the wire bytes intact for possible promotion to streaming.
+                        // Only advance through bytes appended since the last pump step.
+                        const fresh = slot.req_buf[slot.req_body_off..slot.req_len];
+                        const prior = slot.req_chunk_decoded_len;
                         var dec_buf: [req_buf_bytes]u8 = undefined;
-                        var dec = http_wire.ChunkedDecoder{};
-                        const res = dec.feed(encoded_body, &dec_buf) catch {
+                        const dec = &slot.req_body_decoder;
+                        const res = dec.feed(fresh, &dec_buf) catch {
                             sendImmediateError(
                                 self,
                                 slot,
@@ -1216,7 +1223,9 @@ pub fn Ops(comptime Self: type) type {
                             );
                             return;
                         };
-                        if (res.written > self.cfg.max_body_bytes or (!dec.isDone() and slot.req_len >= slot.req_buf.len)) {
+                        slot.req_body_off += @intCast(res.consumed);
+                        slot.req_chunk_decoded_len += @intCast(res.written);
+                        if (slot.req_chunk_decoded_len > self.cfg.max_body_bytes or (!dec.isDone() and slot.req_len >= slot.req_buf.len)) {
                             if (!self.stream_request_bodies or slot.req_local_buffered_only) {
                                 sendImmediateError(
                                     self,
@@ -1255,7 +1264,7 @@ pub fn Ops(comptime Self: type) type {
                                 self.markPending(&slot.request_ready);
                             }
                         } else if (dec.isDone()) {
-                            if (res.consumed != encoded_body.len) {
+                            if (slot.req_body_off != slot.req_len) {
                                 sendImmediateError(
                                     self,
                                     slot,
@@ -1264,10 +1273,16 @@ pub fn Ops(comptime Self: type) type {
                                 );
                                 return;
                             }
+                            // If previous reads produced payload, materialize the validated
+                            // body once. A single read already has the whole body in dec_buf.
+                            if (prior != 0) {
+                                var replay = http_wire.ChunkedDecoder{};
+                                _ = replay.feed(slot.req_buf[body_off..slot.req_len], &dec_buf) catch unreachable;
+                            }
                             const final_len: u32 = normalizeDechunkedRequest(
                                 &slot.req_buf,
                                 body_off,
-                                dec_buf[0..res.written],
+                                dec_buf[0..slot.req_chunk_decoded_len],
                             ) orelse {
                                 sendImmediateError(
                                     self,
@@ -1282,6 +1297,7 @@ pub fn Ops(comptime Self: type) type {
                                 sendImmediateError(self, slot, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .bad_request);
                                 return;
                             };
+                            slot.clearReqBodyStream();
                             slot.req_len = final_len;
                             slot.expected_req_len = final_len;
                             slot.req_chunked = false;
