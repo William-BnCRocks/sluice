@@ -98,9 +98,9 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (!build_options.enable_c_cores) {
-        std.debug.print("sluice-client requires -Dc_cores=true (AWS-LC TLS 1.3)\n", .{});
-        return;
+    if (!build_options.enable_tls) {
+        std.debug.print("sluice-client requires TLS support (-Dprofile=tls, h2 or full)\n", .{});
+        return error.TlsDisabled;
     }
 
     const ip1 = try parseIpv4(host);

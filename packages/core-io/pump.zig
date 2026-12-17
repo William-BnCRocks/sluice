@@ -341,7 +341,12 @@ test "SluicePump live non-blocking OS UDP poll receives peers and broadcasts via
     _ = try c1.sendBatch(io, &.{.{ .peer = srv.bound_addr, .data = "join-1" }});
     _ = try c2.sendBatch(io, &.{.{ .peer = srv.bound_addr, .data = "join-2" }});
 
-    pump.stepUdp(io, &srv, 50_000_000, 100);
+    // stepUdp waits for the first datagram, then drains only those already
+    // readable. The second peer's datagram can arrive on the next poll.
+    for (0..2) |_| {
+        pump.stepUdp(io, &srv, 50_000_000, 100);
+        if (pump.peerCount() == 2) break;
+    }
     try std.testing.expectEqual(@as(u32, 2), pump.peerCount());
 
     var saw_packets: u32 = 0;

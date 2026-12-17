@@ -488,6 +488,7 @@ test "requestTls13 reads multi-record early 413 response while upload socket is 
         io: std.Io,
         listener: *core_io.os_driver.TcpListener,
         leaf: *pki.x509.KeyCertPair,
+        client_done: std.Io.Event = .unset,
 
         fn run(ctx: *@This()) void {
             const ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return;
@@ -598,12 +599,17 @@ test "requestTls13 reads multi-record early 413 response while upload socket is 
                     }
                 }
             }
+            // Closing with unread upload bytes can reset the connection before
+            // the last response record reaches the client. Keep backpressure
+            // intact until the client's bounded exchange finishes.
+            ctx.client_done.wait(ctx.io) catch return;
         }
     };
 
     var sctx = ServerCtx{ .io = io, .listener = &listener, .leaf = &leaf };
     var th = try std.Thread.spawn(.{}, ServerCtx.run, .{&sctx});
     defer th.join();
+    defer sctx.client_done.set(io);
 
     const upload_buf = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
     defer std.testing.allocator.free(upload_buf);
