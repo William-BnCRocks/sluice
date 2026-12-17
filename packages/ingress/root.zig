@@ -21,8 +21,10 @@ pub const admin_listener = @import("admin_listener.zig");
 pub const admin_policy = @import("admin_policy.zig");
 pub const dispatch = @import("dispatch.zig");
 pub const endpoints = @import("endpoints.zig");
+pub const handover = @import("handover.zig");
 pub const http_companion = @import("http_companion.zig");
 const issuance = @import("issuance.zig");
+pub const lifecycle = @import("lifecycle.zig");
 pub const acme_tls = @import("acme_tls.zig");
 pub const proxy_relay = @import("proxy_relay.zig");
 pub const origin_queue = @import("origin_queue.zig");
@@ -50,6 +52,12 @@ pub const Config = struct {
     max_requests: u32 = 0,
     /// Keep the inherited public listener out of the poll set until admin activation.
     start_paused: bool = false,
+    /// Opt-in synchronous lifecycle hook invoked on the dispatch owner thread
+    /// during paused candidate startup without an admin listener. Requires
+    /// `start_paused = true`, `routes_path != null`, a single inherited
+    /// `"https"` listening socket, and no admin listener or admin credentials.
+    /// Returning an error or leaving the server paused aborts startup before serving.
+    startup_lifecycle: ?lifecycle.StartupHook = null,
     /// Opt in to graceful handover with a hard deadline measured from drain start.
     drain_timeout_ms: ?u32 = null,
     /// Worker count modeled by /admin/io/offload. The TCP listener runs one pump.
@@ -307,10 +315,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
 }
 
 fn validatePausedStartup(config: Config, activation: ?*const core_io.listen_fds.ActivationSet) !void {
-    if (config.admin_unix == null or config.admin_unix.?.len == 0 or config.admin_listen != null or
-        (config.admin_token == null and config.admin_token_path == null) or config.routes_path == null or
+    if (config.routes_path == null or config.admin_listen != null or
         config.http_listen != null or config.h3_max != 0 or config.stun_max != 0)
         return error.InvalidPausedConfiguration;
+    if (config.startup_lifecycle != null) {
+        if (config.admin_unix != null or config.admin_token != null or config.admin_token_path != null)
+            return error.InvalidPausedConfiguration;
+    } else {
+        if (config.admin_unix == null or config.admin_unix.?.len == 0 or
+            (config.admin_token == null and config.admin_token_path == null))
+            return error.InvalidPausedConfiguration;
+    }
     const set = activation orelse return error.MissingInheritedHttpsListener;
     if (set.count != 1 or set.isAdopted(0) or set.entries[0].role != .https or
         !std.mem.eql(u8, set.entries[0].name, "https")) return error.InvalidInheritedSocket;
@@ -387,7 +402,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     traffic.reset();
 
     if (config.drain_timeout_ms == 0) return error.InvalidDrainTimeout;
-    const handover = config.start_paused or config.drain_timeout_ms != null;
+    const handover_enabled = config.start_paused or config.drain_timeout_ms != null;
     if (config.disable_origin_queue) return error.OriginQueueRequired;
 
     if (config.cors_origin) |origin| try endpoints.checkConfiguredCorsOrigin(origin);
@@ -395,6 +410,9 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
 
     if (!build_options.enable_tls) {
         return error.TlsDisabled;
+    }
+    if (config.startup_lifecycle != null and !config.start_paused) {
+        return error.InvalidPausedConfiguration;
     }
     if (config.start_paused) {
         if (activation == null and config.use_inherited_listen_fd) activation = try detectInheritedListenFds();
@@ -731,9 +749,13 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         al.table = routing;
     }
 
+    if (config.startup_lifecycle != null) {
+        control.admin_isolated.store(true, .release);
+    }
+
     if (routes_path != null and (admin_token == null or admin_token.?.len == 0)) {
         const unix_admin_active = if (isolated_admin) |al| al.mode == .unix else false;
-        if (!unix_admin_active) return error.ManagedRoutesRequireAdminToken;
+        if (!unix_admin_active and config.startup_lifecycle == null) return error.ManagedRoutesRequireAdminToken;
     }
 
     var companion_http: ?http_companion.HttpCompanionListener = null;
@@ -838,6 +860,15 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         }});
     }
 
+    if (config.startup_lifecycle) |hook| {
+        if (config.stop_requested) |stop| {
+            if (stop.load(.acquire)) control.draining.store(true, .release);
+        }
+        var candidate = lifecycle.Candidate.init(io, control, traffic, routing, pump, config.stop_requested);
+        try hook.run(&candidate);
+        if (control.isPaused()) return error.StartupNotActivated;
+    }
+
     // Publish readiness only after every requested listener and worker has started.
     if (isolated_admin) |*al| {
         if (al.mode != .unix) {
@@ -872,7 +903,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         if (is_draining or hit_max or listener_invalid_draining) {
             control.renewals_stopped.store(true, .release);
             h3_draining.store(true, .release);
-            if (handover and is_draining and !hit_max) pump.advanceHandoverDrain() else pump.stopAccepting();
+            if (handover_enabled and is_draining and !hit_max) pump.advanceHandoverDrain() else pump.stopAccepting();
             if (!listener_closed) {
                 listener.close(io);
                 listener_closed = true;
@@ -951,7 +982,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         }
         // An admin request can change admission during this tick. Never
         // re-enable a drained listener, even if activation and drain coincide.
-        if (handover and !is_draining and control.isDraining()) continue;
+        if (handover_enabled and !is_draining and control.isDraining()) continue;
         if (config.start_paused and !listener_closed) pump.accept_enabled = !control.isPaused();
         if (companion_http) |*ch| {
             ch.tick(io, config.http01_responder orelse control.issuance.responder);
@@ -977,10 +1008,10 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         while (pump.pollEvent()) |ev| {
             switch (ev) {
                 .http_request => |req_ev| {
-                    const draining_now = (control.isDraining() and !handover) or listener_invalid_draining;
+                    const draining_now = (control.isDraining() and !handover_enabled) or listener_invalid_draining;
                     if (!draining_now and (max_requests == 0 or traffic.requests_total.load(.acquire) < max_requests)) {
                         dispatch.dispatchPumpRequestWithOptions(io, pump, &app, req_ev, .{
-                            .handover = handover,
+                            .handover = handover_enabled,
                             .control = control,
                             .traffic = traffic,
                             .table = routing,
@@ -1381,6 +1412,8 @@ test {
     _ = @import("instance_test.zig");
     _ = @import("admin_listener.zig");
     _ = @import("http_companion.zig");
+    _ = @import("lifecycle.zig");
+    _ = @import("lifecycle_test.zig");
     _ = @import("server_test.zig");
     _ = @import("ws_tunnel_test.zig");
 }
