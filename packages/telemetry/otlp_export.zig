@@ -199,6 +199,7 @@ pub const Options = struct {
 /// `queued`, `in_flight`, `exported`, `collector_rejected`, `unconfirmed` or
 /// `dropped_export_failed`.
 pub const Stats = struct {
+    signal: enum { spans, data_points } = .spans,
     accepted: u64 = 0,
     /// Accepted by the collector.
     exported: u64 = 0,
@@ -220,19 +221,30 @@ pub const Stats = struct {
 
 /// Writes Prometheus exposition lines for `stats`.
 pub fn formatMetrics(stats: Stats, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    switch (stats.signal) {
+        .spans => try writeMetrics(stats, w, "spans", ""),
+        .data_points => try writeMetrics(stats, w, "data_points", "metrics_"),
+    }
+}
+
+fn writeMetrics(stats: Stats, w: *std.Io.Writer, comptime unit: []const u8, comptime prefix: []const u8) std.Io.Writer.Error!void {
+    const total = "sluice_otlp_export_" ++ unit ++ "_total";
+    const queue = "sluice_otlp_export_queue_" ++ unit;
+    const failures = "sluice_otlp_export_" ++ prefix ++ "failed_attempts_total";
+    const warnings = "sluice_otlp_export_" ++ prefix ++ "partial_success_warnings_total";
     try w.print(
-        "# TYPE sluice_otlp_export_spans_total counter\n" ++
-            "sluice_otlp_export_spans_total{{outcome=\"exported\"}} {d}\n" ++
-            "sluice_otlp_export_spans_total{{outcome=\"collector_rejected\"}} {d}\n" ++
-            "sluice_otlp_export_spans_total{{outcome=\"unconfirmed\"}} {d}\n" ++
-            "sluice_otlp_export_spans_total{{outcome=\"dropped_queue_full\"}} {d}\n" ++
-            "sluice_otlp_export_spans_total{{outcome=\"dropped_export_failed\"}} {d}\n" ++
-            "# TYPE sluice_otlp_export_failed_attempts_total counter\n" ++
-            "sluice_otlp_export_failed_attempts_total {d}\n" ++
-            "# TYPE sluice_otlp_export_partial_success_warnings_total counter\n" ++
-            "sluice_otlp_export_partial_success_warnings_total {d}\n" ++
-            "# TYPE sluice_otlp_export_queue_spans gauge\n" ++
-            "sluice_otlp_export_queue_spans {d}\n",
+        "# TYPE " ++ total ++ " counter\n" ++
+            total ++ "{{outcome=\"exported\"}} {d}\n" ++
+            total ++ "{{outcome=\"collector_rejected\"}} {d}\n" ++
+            total ++ "{{outcome=\"unconfirmed\"}} {d}\n" ++
+            total ++ "{{outcome=\"dropped_queue_full\"}} {d}\n" ++
+            total ++ "{{outcome=\"dropped_export_failed\"}} {d}\n" ++
+            "# TYPE " ++ failures ++ " counter\n" ++
+            failures ++ " {d}\n" ++
+            "# TYPE " ++ warnings ++ " counter\n" ++
+            warnings ++ " {d}\n" ++
+            "# TYPE " ++ queue ++ " gauge\n" ++
+            queue ++ " {d}\n",
         .{
             stats.exported,                 stats.collector_rejected,       stats.unconfirmed,
             stats.dropped_queue_full,       stats.dropped_export_failed,    stats.failed_attempts,
@@ -556,6 +568,7 @@ fn ExporterFor(comptime encoding: Encoding, comptime queue_capacity: u32, compti
             self.acquire();
             defer self.release();
             var out = self.counts;
+            if (encoding == .metrics) out.signal = .data_points;
             out.queued = self.tail -% self.head;
             return out;
         }
@@ -879,8 +892,8 @@ fn exchange(
     session.finish();
     // A complete body that cannot be read here proves nothing about the batch.
     if (final.encoded and len != 0) return .unconfirmed;
-    // A close-delimited body can only prove completeness by parsing as a whole document.
-    if (!framed and std.mem.trim(u8, scratch.body[0..len], " \t\r\n").len == 0) return .unconfirmed;
+    // Empty protobuf encodes an ExportResponse with no partial success.
+    if (encoding == .json and !framed and std.mem.trim(u8, scratch.body[0..len], " \t\r\n").len == 0) return .unconfirmed;
     const reply = if (encoding == .json)
         parseExportResponse(scratch.body[0..len], sent, &scratch.parse) catch return .unconfirmed
     else
@@ -1564,12 +1577,12 @@ test "OTLP protobuf workers send each signal to its own path and account rejecte
     const collector = try startCollector(io, gpa);
     defer gpa.destroy(collector);
     defer collector.server.deinit(io);
-    collector.mode.store(.protobuf, .release);
     var task = try io.concurrent(Collector.serve, .{ collector, io });
     defer task.cancel(io);
     var buf: [80]u8 = undefined;
     const endpoint = try Endpoint.parse(try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}", .{collector.port()}));
     inline for (.{ ProtoSpanExporter(4, 2), MetricExporter(4, 2) }, 0..) |Exporter, i| {
+        collector.mode.store(.protobuf, .release);
         const exporter = try gpa.create(Exporter);
         defer gpa.destroy(exporter);
         try exporter.configure(gpa, endpoint, .{});
@@ -1578,6 +1591,11 @@ test "OTLP protobuf workers send each signal to its own path and account rejecte
             try std.testing.expect(exporter.offer(io, delivery_span));
         } else {
             try std.testing.expect(exporter.offer(io, try proto.Point.gauge("depth", 123, -2)));
+            var scrape: [1024]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&scrape);
+            try formatMetrics(exporter.stats(), &writer);
+            try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "sluice_otlp_export_queue_data_points 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "spans") == null);
             try std.testing.expect(exporter.offer(io, try proto.Point.counter("requests", 10, 123, 7)));
         }
         var worker = try io.concurrent(Exporter.run, .{ exporter, io });
@@ -1586,6 +1604,13 @@ test "OTLP protobuf workers send each signal to its own path and account rejecte
         try std.testing.expectEqual(1, exporter.stats().collector_rejected);
         try expectHeader(collector, io, if (i == 0) "POST /v1/traces " else "POST /v1/metrics ");
         try expectHeader(collector, io, "content-type: application/x-protobuf");
+        collector.mode.store(.unframed_empty, .release);
+        for (0..2) |_| {
+            const record = if (i == 0) delivery_span else try proto.Point.gauge("depth", 124, 3);
+            try std.testing.expect(exporter.offer(io, record));
+        }
+        try waitStats(io, exporter, "exported", 3);
+        try std.testing.expectEqual(0, exporter.stats().unconfirmed);
     }
 }
 
