@@ -13,6 +13,7 @@ pub const WakeInterest = struct {
     fd: core_io.poller.SocketHandle,
     read: bool = false,
     write: bool = false,
+    quiet: ?*bool = null,
 };
 
 const ConnId = wire.ConnId;
@@ -1408,10 +1409,9 @@ pub fn Ops(comptime Self: type) type {
                     // Wake sources never enter slot dispatch or the no-progress sleep.
                     for (pump_fds..p.len) |fi| {
                         const ev = p.entry(fi);
-                        if (ev.readable or ev.writable or ev.err) {
-                            woke = true;
-                            break;
-                        }
+                        const signaled = ev.readable or ev.writable or ev.err;
+                        if (wakes[fi - pump_fds].quiet) |result| result.* = !signaled;
+                        woke = woke or signaled;
                     }
                     var made_progress = woke;
                     var rx_buf: [8192]u8 = undefined;

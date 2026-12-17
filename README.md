@@ -240,7 +240,11 @@ The authenticated `/metrics` scrape then includes `sluice_otlp_export_spans_tota
 
 ### Queued proxy scheduling
 
-Configured proxy routes use the TCP origin scheduler by default. Each pump supports eight origins, 16 upstream connections per origin and up to 512 request descriptors per origin, including active transfers. Direct TCP requests keep their original destination and route generation. Old connections retire when idle, including connections that finish after a route update.
+Configured proxy routes use the TCP origin scheduler by default. Each pump supports eight origins. Each origin has 16 private upstream connection slots and up to 512 request descriptors, including active transfers. Waiting requests keep their FIFO order across retries and route changes.
+
+After 12 ms of demand above the private capacity, an origin can borrow up to 16 more slots from a pool of 32 shared across the pump. That raises the limit to 32 connections per origin and 160 per pump. The scheduler divides loans among competing origins according to current demand. Active transfers keep their slots until they finish. Idle loans can stay warm for 250 ms after pressure subsides and yield to competing demand sooner. Borrowed slots allocate memory on demand beyond the fixed scheduler budget. If allocation fails, the scheduler continues with the slots it already has.
+
+Direct TCP requests keep their original destination and route generation. Old connections retire when idle, including connections that finish after a route update.
 
 For managed `admission_target` routes, publish replacements only if they are trusted to handle requests already accepted for the matching host and path. Until a stream is granted, a route update cancels any unfinished dial and matches the original request again. The replacement requires a fresh grant under the new publication. A missing match or a switch to static or direct TCP service returns 503. An already expired request gets 504. A transfer with a granted stream drains on that stream unless revoked. Sluice never retries a previously attempted transfer across publications.
 
