@@ -133,7 +133,7 @@ jobs:
           "$RUNNER_TEMP/route-tests/bin/python" tests/head_parity.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/ingress_handover.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/acme_issuance.py zig-out/bin/sluice-server
-          "$RUNNER_TEMP/route-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --baseline --rounds 1 --http2
+          "$RUNNER_TEMP/route-tests/bin/python" tests/ipv6_proxy.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --rounds 3 --http2
           "$RUNNER_TEMP/route-tests/bin/python" tests/route_metrics_h3.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/otlp_push.py zig-out/bin/sluice-server --http3

@@ -837,7 +837,8 @@ pub fn Ops(comptime Self: type) type {
             self.body_stream_errors +|= 1;
             slot.close_reason = .body_stream_error;
             slot.close_after_flush = true;
-            slot.filter.shutdown();
+            // A close-delimited HTTP/1 response has no other end marker.
+            // Flush pending bytes, but never certify an abort with close_notify.
             bs.clear();
         }
 

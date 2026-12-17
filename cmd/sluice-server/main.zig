@@ -62,6 +62,8 @@ pub fn main(init: std.process.Init) !void {
             show_help = true;
         } else if (std.mem.eql(u8, arg, "--port")) {
             if (try nextOperand(&args)) |p_str| cfg.port = std.fmt.parseInt(u16, p_str, 10) catch 8443;
+        } else if (std.mem.eql(u8, arg, "--https-bind")) {
+            cfg.https_bind = try nextOperand(&args) orelse return error.MissingHttpsBind;
         } else if (std.mem.eql(u8, arg, "--workers")) {
             if (try nextOperand(&args)) |w_str| {
                 const parsed = std.fmt.parseInt(u32, w_str, 10) catch 1;
@@ -118,7 +120,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--origin-queue-prototype")) {
             cfg.origin_queue_prototype = true;
         } else if (std.mem.eql(u8, arg, "--disable-origin-queue")) {
-            cfg.disable_origin_queue = true;
+            return error.OriginQueueRequired;
         } else if (std.mem.eql(u8, arg, "--routes-file")) {
             cfg.routes_path = try nextOperand(&args) orelse return error.MissingRouteTable;
         } else if (std.mem.eql(u8, arg, "--config")) {
@@ -185,13 +187,13 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(
             "sluice-server — TlsPump-powered single-binary direct-TLS 1.3 (TCP h2+h1+ws+sse, UDP h3+stun, ACME hot-swap, mTLS, Proxy, Static, Admin) server\n" ++
                 "Usage: sluice-server routes diff OLD.json NEW.json\n" ++
-                "       sluice-server [--routes-file TABLE.json --admin-token-file <file>] [--disable-origin-queue]\n" ++
-                "       sluice-server [--port <port>] [--workers <1..16>] [--max-requests <n>] [--h3-max <n>]\n" ++
+                "       sluice-server [--routes-file TABLE.json --admin-token-file <file>]\n" ++
+                "       sluice-server [--https-bind <ip>] [--port <port>] [--workers <1..16>] [--max-requests <n>] [--h3-max <n>]\n" ++
                 "                     [--stun-max <n>] [--stun-port <port>] [--static-dir <dir>] [--static-root <dir>] [--rate-limit <burst>]\n" ++
                 "                     [--admission-dir <absolute Linux provider directory>]\n" ++
                 "                     [--cors-origin <origin>] [--proxy-v2] [--cert-dir <dir>]\n" ++
                 "                     [--mtls-dir <dir> | --mtls-provisioned-dir <dir>]\n" ++
-                "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
+                "                     [--config <sluice.json>] [--upstream <host:port|[IPv6]:port>] [--acme-server <host:port>]\n" ++
                 "                     [--acme-domain <host>] [--acme-ca-file <pem>] [--admin-token-file <file>]\n" ++
                 "                     [--admin-listen <loopback:port> | --admin-unix <path>] [--http-listen <addr:port>]\n" ++
                 "                     [--start-paused] [--drain-timeout-ms <n>]\n" ++
@@ -203,6 +205,7 @@ pub fn main(init: std.process.Init) !void {
                 "  --io-timeout-ms    proxy I/O timeout in ms (default 5000, connect capped at 1000)\n" ++
                 "  --start-paused     wait for admin activation of one inherited https listener\n" ++
                 "                     requires --routes-file, --admin-unix and --admin-token-file\n" ++
+                "  --https-bind       bind HTTPS to an IPv4 or bare IPv6 literal (default 127.0.0.1, incompatible with inherited HTTPS, H3 or STUN)\n" ++
                 "  --drain-timeout-ms graceful handover deadline in ms from drain start (positive)\n" ++
                 "  --acme-server      HTTPS issuer at localhost or IPv4 host:port, directory path /directory\n" ++
                 "  --acme-ca-file     PEM trust roots for the issuer connection\n" ++

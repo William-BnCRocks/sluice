@@ -22,15 +22,14 @@ const ForwardPool = origin_storage.Pool(lanes_max);
 const Slots = std.bit_set.ArrayBitSet(usize, queue_depth);
 const Event = http.stream_pump.HttpRequestEvent;
 const RequestView = http.stream_pump.RequestView;
-const Endpoint = std.Io.net.Ip4Address;
 const Destination = union(enum) {
-    tcp: Endpoint,
+    tcp: std.Io.net.IpAddress,
     // A publication fences individual jobs and grants, not lane capacity.
     admitted: [16]u8,
 
     fn matches(self: Destination, other: Destination) bool {
         return switch (self) {
-            .tcp => |ip| other == .tcp and ip.port == other.tcp.port and std.mem.eql(u8, &ip.bytes, &other.tcp.bytes),
+            .tcp => |ip| other == .tcp and ip.eql(&other.tcp),
             .admitted => |key| other == .admitted and std.meta.eql(key, other.admitted),
         };
     }
@@ -510,8 +509,7 @@ const UpstreamConn = struct {
             self.dial = try core_io.admission.Dial.init(dir, lane.destination.admitted, driver.attempt.*, @intCast(deadline));
             return;
         }
-        const ip = std.Io.net.IpAddress{ .ip4 = lane.destination.tcp };
-        switch (core_io.nb_connect.startConnectNonBlocking(ip)) {
+        switch (core_io.nb_connect.startConnectNonBlocking(lane.destination.tcp)) {
             .connected => |sock| {
                 self.fd = sock;
                 self.phase = if (upstream_h2c) .h2c else .writing;
@@ -1520,7 +1518,7 @@ pub const Scheduler = struct {
         const destination: Destination = if (route.admission_target) |target| blk: {
             if (self.admission_dir == null) return error.InvalidUpstream;
             break :blk .{ .admitted = target };
-        } else .{ .tcp = Endpoint.parse(if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host, route.upstream_port) catch return error.InvalidUpstream };
+        } else .{ .tcp = try http.proxy.parseEndpoint(host, route.upstream_port) };
         var idle: ?usize = null;
         const lane_index = for (&self.lanes, 0..) |*l, idx| {
             if (l.assigned and l.destination.matches(destination)) break idx;
@@ -2263,7 +2261,7 @@ test "held origin leaves capacity for another origin, supports same-origin concu
         fn start(self: *@This(), lane: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
             conn.resetTransfer(index, now);
             conn.phase = .reading;
-            self.started_on[lane.pending[index].?.ev.conn_id] = lane.destination.tcp.port;
+            self.started_on[lane.pending[index].?.ev.conn_id] = lane.destination.tcp.getPort();
         }
 
         fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
@@ -2275,7 +2273,7 @@ test "held origin leaves capacity for another origin, supports same-origin concu
         }
 
         fn recv(self: *@This(), lane: *Lane, _: *UpstreamConn, dst: []u8) RecvOutcome {
-            const pair = if (lane.destination.tcp.port == 8001) self.slow else self.fast;
+            const pair = if (lane.destination.tcp.getPort() == 8001) self.slow else self.fast;
             const n = pair.endpoint(.a).read(dst) catch return .would_block;
             if (n == 0) return .eof;
             return .{ .bytes = n };
@@ -2583,12 +2581,55 @@ test "http1Response and formatHttp1ResponseHead strip hop-by-hop and multi-line 
     try std.testing.expect(std.mem.indexOf(u8, head_out, "Content-Length:") == null);
 }
 
+test "IPv6 origins isolate address families, ports and peers while coalescing equivalent literals" {
+    const t = std.testing;
+    const sched = try t.allocator.create(Scheduler);
+    defer t.allocator.destroy(sched);
+    sched.* = .{};
+    var receipts = TestReceipts{};
+    defer sched.deinit(&receipts);
+    const raw = "GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+    const adm: Admission = .{ .started = .{ .nanoseconds = 1 }, .epoch_ns = 0 };
+    var route = http.proxy.ProxyRoute{ .upstream_port = 8080 };
+    try route.path_prefix.set("/");
+    const cases = [_]struct { host: []const u8, port: u16, lanes: usize }{
+        .{ .host = "::1", .port = 8080, .lanes = 1 },
+        .{ .host = "0:0:0:0:0:0:0:1", .port = 8080, .lanes = 1 },
+        .{ .host = "::1", .port = 8081, .lanes = 2 },
+        .{ .host = "2001:db8::1", .port = 8080, .lanes = 3 },
+        .{ .host = "2001:db8:1::1", .port = 8080, .lanes = 4 },
+        .{ .host = "127.0.0.1", .port = 8080, .lanes = 5 },
+        .{ .host = "localhost", .port = 8080, .lanes = 5 },
+    };
+    for (cases, 0..) |case, id| {
+        try route.upstream_host.set(case.host);
+        route.upstream_port = case.port;
+        try sched.submit(&route, @splat(0), .{ .conn_id = @intCast(id), .slot_idx = 0, .raw_len = raw.len, .now_ns = 1 }, .GET, raw, null, false, adm);
+        var lanes: usize = 0;
+        for (&sched.lanes) |*lane| lanes += @intFromBool(lane.busy());
+        try t.expectEqual(case.lanes, lanes);
+    }
+}
+
 test "Scheduler isolates hung upstream (504) from fast upstream (200) and reuses keep-alive socket over live loopback" {
+    var listener = try core_io.os_driver.TcpListener.bind(std.testing.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(std.testing.io);
+    try checkOriginReuse(&listener, "127.0.0.1", "127.0.0.1");
+}
+
+test "Scheduler reuses one IPv6 socket across compressed and expanded literals beside a hung IPv4 peer" {
+    var listener = core_io.os_driver.TcpListener.bindIp(std.testing.io, .{ .ip6 = std.Io.net.Ip6Address.loopback(0) }, 8) catch |err| switch (@as(anyerror, err)) {
+        error.AddressUnavailable, error.AddressNotAvailable, error.NetworkUnreachable, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    defer listener.close(std.testing.io);
+    try checkOriginReuse(&listener, "::1", "0:0:0:0:0:0:0:1");
+}
+
+fn checkOriginReuse(fast_listener: *core_io.os_driver.TcpListener, first_host: []const u8, next_host: []const u8) !void {
     const io = std.testing.io;
     var hung_listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
     defer hung_listener.close(io);
-    var fast_listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
-    defer fast_listener.close(io);
 
     var stop_flag = std.atomic.Value(bool).init(false);
     var fast_accepts = std.atomic.Value(u32).init(0);
@@ -2615,13 +2656,19 @@ test "Scheduler isolates hung upstream (504) from fast upstream (200) and reuses
             var buf: [2048]u8 = undefined;
             var served: u32 = 0;
             while (!args.stop.load(.acquire) and served < 2) {
-                const n = srv.read(args.io, &buf) catch break;
-                if (n == 0) break;
+                // The second GET is submitted only after the first response.
+                var used: usize = 0;
+                while (std.mem.indexOf(u8, buf[0..used], "\r\n\r\n") == null) {
+                    if (used == buf.len) return;
+                    const n = srv.read(args.io, buf[used..]) catch return;
+                    if (n == 0) return;
+                    used += n;
+                }
                 srv.writeAll(args.io, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfast") catch break;
                 served += 1;
             }
         }
-    }.run, .{FastArgs{ .io = io, .listener = &fast_listener, .stop = &stop_flag, .accepts = &fast_accepts }});
+    }.run, .{FastArgs{ .io = io, .listener = fast_listener, .stop = &stop_flag, .accepts = &fast_accepts }});
     defer {
         stop_flag.store(true, .release);
         fast_thread.join();
@@ -2676,8 +2723,8 @@ test "Scheduler isolates hung upstream (504) from fast upstream (200) and reuses
     try hung_route.upstream_host.set("127.0.0.1");
     try hung_route.path_prefix.set("/hung");
 
-    var fast_route = http.proxy.ProxyRoute{ .upstream_port = fast_listener.bound_addr.port };
-    try fast_route.upstream_host.set("127.0.0.1");
+    var fast_route = http.proxy.ProxyRoute{ .upstream_port = fast_listener.boundIp().getPort() };
+    try fast_route.upstream_host.set(first_host);
     try fast_route.path_prefix.set("/fast");
 
     const gen: [34]u8 = @splat(0);
@@ -2709,6 +2756,7 @@ test "Scheduler isolates hung upstream (504) from fast upstream (200) and reuses
     try std.testing.expect(!handoff.done[1]);
 
     // Submit a second fast request and verify it reuses the pooled keep-alive socket (accepts == 1).
+    try fast_route.upstream_host.set(next_host);
     const now2: i64 = 100 * std.time.ns_per_ms;
     const adm2: Admission = .{ .started = .{ .nanoseconds = now2 }, .epoch_ns = 0 };
     try sched.submit(&fast_route, gen, .{ .conn_id = 3, .slot_idx = 2, .raw_len = fast_req.len, .now_ns = now2 }, .GET, fast_req, null, false, adm2);
@@ -4747,7 +4795,7 @@ test "borrowed slots obey a pump-wide limit and retire without moving live work"
             try s.submit(&route, @splat(0), ev, .GET, raw, null, false, admission);
         }
         lanes[i] = for (&s.lanes) |*lane| {
-            if (lane.assigned and lane.destination.tcp.port == route.upstream_port) break lane;
+            if (lane.assigned and lane.destination.tcp.getPort() == route.upstream_port) break lane;
         } else return error.MissingLane;
         const now: i64 = @intCast(1 + 2 * borrow_after_ns * i);
         s.rebalance(now);

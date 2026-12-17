@@ -160,7 +160,7 @@ def run(binary):
                 "--routes-file", str(routes)]
         for extra, reason in [([], b"admission_not_configured"),
                               (["--admission-dir", str(directory), "--disable-origin-queue"],
-                               b"AdmissionRequiresManagedQueue")]:
+                               b"OriginQueueRequired")]:
             result = subprocess.run(args + extra, capture_output=True, timeout=6)
             assert result.returncode and reason in result.stderr, result
         args += ["--admission-dir", str(directory)]

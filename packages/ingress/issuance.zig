@@ -21,7 +21,7 @@ pub const Endpoint = struct {
         if (name[0] == '*' or name.len > acme.rfc8555.domain_bytes_max) return error.InvalidHost;
         return .{
             .host = hp.host,
-            .address = .{ .ip_v4 = http_server.proxy.parseIpv4OrLocalhost(hp.host).?, .port = hp.port },
+            .address = .{ .ip_v4 = http_server.proxy.parseIpv4OrLocalhost(hp.host) orelse return error.InvalidAcmeHost, .port = hp.port },
             .domain = name,
         };
     }
@@ -373,6 +373,10 @@ test "ACME retries back off to one hour, permit manual override and reset after 
     try t.expect(status.beginIfDue(now));
     status.failed(error.AcmeFailed, now);
     try t.expectEqual(now + 60, status.next_attempt_epoch.?);
+}
+
+test "IPv6 proxy authority syntax does not enable IPv6 ACME issuers" {
+    try std.testing.expectError(error.InvalidAcmeHost, Endpoint.init("[::1]:14000", "app.test"));
 }
 
 test "matching localhost bootstrap certificate still needs issuance" {

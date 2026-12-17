@@ -216,12 +216,23 @@ pub fn closeNonBlockingSocket(sock: poller.SocketHandle) void {
 }
 
 test "nb_connect connects non-blocking to loopback listener and detects idle readability" {
-    const io = std.testing.io;
-    var listener = try os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
-    defer listener.close(io);
+    var listener = try os_driver.TcpListener.bind(std.testing.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(std.testing.io);
+    try checkLoopback(&listener);
+}
 
-    const ip = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port } };
-    const start_out = startConnectNonBlocking(ip);
+test "nonblocking IPv6 connect preserves the listener family and detects readability" {
+    var listener = os_driver.TcpListener.bindIp(std.testing.io, .{ .ip6 = std.Io.net.Ip6Address.loopback(0) }, 8) catch |err| switch (@as(anyerror, err)) {
+        error.AddressUnavailable, error.AddressNotAvailable, error.NetworkUnreachable, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    defer listener.close(std.testing.io);
+    try checkLoopback(&listener);
+}
+
+fn checkLoopback(listener: *os_driver.TcpListener) !void {
+    const io = std.testing.io;
+    const start_out = startConnectNonBlocking(listener.boundIp());
     const sock = switch (start_out) {
         .connected => |s| s,
         .in_progress => |s| blk: {
@@ -251,6 +262,7 @@ test "nb_connect connects non-blocking to loopback listener and detects idle rea
 
     var srv = try listener.accept(io);
     defer srv.close(io);
+    try std.testing.expectEqual(std.meta.activeTag(listener.boundIp()), std.meta.activeTag(srv.stream.socket.address));
 
     // Idle connected socket must not report readable/closed.
     try std.testing.expect(!isSocketReadableOrClosed(sock));

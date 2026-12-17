@@ -240,7 +240,7 @@ The authenticated `/metrics` scrape then includes `sluice_otlp_export_spans_tota
 
 ### Queued proxy scheduling
 
-Configured proxy routes use the TCP origin scheduler by default. Each pump supports eight origins. Each origin has 16 private upstream connection slots and up to 512 request descriptors, including active transfers. Waiting requests keep their FIFO order across retries and route changes.
+All HTTP proxy routes use the TCP origin scheduler. Each pump supports eight origins. Each origin has 16 private upstream connection slots and up to 512 request descriptors, including active transfers. Waiting requests keep their FIFO order across retries and route changes.
 
 After 12 ms of demand above the private capacity, an origin can borrow up to 16 more slots from a pool of 32 shared across the pump. That raises the limit to 32 connections per origin and 160 per pump. The scheduler divides loans among competing origins according to current demand. Active transfers keep their slots until they finish. Idle loans can stay warm for 250 ms after pressure subsides and yield to competing demand sooner. Borrowed slots allocate memory on demand beyond the fixed scheduler budget. If allocation fails, the scheduler continues with the slots it already has.
 
@@ -284,9 +284,19 @@ Each managed proxy binding can override these limits with integer milliseconds. 
 
 The earliest applicable deadline wins. Before the response starts, an expired request receives 504. After headers, the server ends the stream. A successful TCP WebSocket upgrade uses the configured `idle_timeout_ms` or a 60-second tunnel idle timeout by default.
 
-With `--disable-origin-queue`, the buffered relay runs on the TCP pump. It uses a fixed post-connect budget of `--io-timeout-ms` by default. When a route sets `idle_timeout_ms`, progress refreshes the idle timer within a hard five-second limit from admission, including connection setup. Use the origin queue for longer streaming requests.
+The synchronous proxy relay has been removed. Remove `--disable-origin-queue` from launch scripts and leave `Config.disable_origin_queue` false when embedding. Opting out fails startup with `OriginQueueRequired`. Clients can receive headers before the response body finishes. A timeout after that point ends the stream. For close-delimited HTTP/1 responses, check for a clean TLS shutdown to distinguish completion from interruption.
 
-Run `python3 tests/origin_queues.py zig-out/bin/sluice-server --http2` with Python's `h2` package for scheduling, route replacement, cancellation and duplex coverage. This fixture sets a 1500 ms timeout. Its `--baseline` mode passes `--disable-origin-queue` to the server.
+Run `python3 tests/origin_queues.py zig-out/bin/sluice-server --http2` with Python's `h2` package for scheduling, route replacement, cancellation and duplex coverage. This fixture sets a 1500 ms timeout.
+
+### IPv4 and IPv6 proxying
+
+Use `--https-bind ::1 --port 8443 --upstream [::1]:9000` for an IPv6 loopback frontend and origin. The default HTTPS bind remains `127.0.0.1`. Use one numeric address per listener. An explicit HTTPS bind cannot be combined with an inherited HTTPS listener, HTTP/3 or STUN. Inherited IPv6 HTTPS sockets also work without a bind flag.
+
+Use bare addresses in separate JSON fields, such as `"upstream_host":"::1","upstream_port":9000`. Brackets are required for IPv6 in a combined `--upstream` argument. Scoped addresses and DNS names are rejected. `localhost` selects `127.0.0.1`. With `preserve_host: false`, the outgoing Host for that IPv6 example is `[::1]:9000`. IPv4 and IPv6 origins on the same port have distinct connection pools.
+
+Before publishing an IPv6 origin, verify that every rollback binary can load the entire route document. An older IPv4-only process rejects the whole table. Keep a compatible seed and a working IPv4 destination for rollback, or retain an IPv6-capable binary for recovery.
+
+Run `python3 tests/ipv6_proxy.py zig-out/bin/sluice-server` on Linux with IPv6 loopback, OpenSSL and Python h2.
 
 ### Preview and publish HTTP proxy routes
 
@@ -310,7 +320,7 @@ ExecStart=
 ExecStart=/usr/local/bin/sluice-server --config /etc/sluice/sluice.json --cert-dir /var/lib/sluice/certs --admin-token-file %d/admin-token
 ```
 
-Start the TLS server with `--routes-file routes.json --admin-token-file /path/to/admin.token` to enable versioned HTTP routing. Each binding has a host, an IPv4 or `localhost` upstream, a port, and an optional path prefix (default `/`). The optional `strip_prefix` and `preserve_host` fields control forwarding. To serve files instead, configure `--static-root` and set `static_dir` to a directory relative to that root. A static binding can enable `spa_fallback` for client-side routing.
+Start the TLS server with `--routes-file routes.json --admin-token-file /path/to/admin.token` to enable versioned HTTP routing. Each binding has a host, an IPv4, bare IPv6 or `localhost` upstream, a port, and an optional path prefix (default `/`). The optional `strip_prefix` and `preserve_host` fields control forwarding. To serve files instead, configure `--static-root` and set `static_dir` to a directory relative to that root. A static binding can enable `spa_fallback` for client-side routing.
 
 ```json
 {"routes":[{"host":"*.example.test","upstream_host":"127.0.0.1","upstream_port":9001,"connect_timeout_ms":500,"idle_timeout_ms":3000,"timeout_ms":15000}]}
@@ -423,7 +433,7 @@ On POSIX targets, `sluice-server` (and `ingress.run`) adopts all pre-bound liste
 
 **Socket activation for static configurations**
 
-For managed routes and runtime SNI, follow [Replacing a live HTTPS process on Linux](#replacing-a-live-https-process-on-linux) instead. Activate B before draining A and leave the origin queue enabled. Handover rejects `--disable-origin-queue` because a synchronous upstream request can block shutdown.
+For managed routes and runtime SNI, follow [Replacing a live HTTPS process on Linux](#replacing-a-live-https-process-on-linux) instead. Activate B before draining A.
 
 1. The supervisor owns the listening sockets (for example via `systemd` `.socket` units with `FileDescriptorName=` or a parent process that `dup()`s its bound sockets across generations).
 2. To replace a running worker without dropping traffic, the supervisor signals the old process to drain (`SIGTERM` or `POST /admin/drain` on the isolated admin socket). The old process immediately closes its copies of the listening sockets (stopping `accept()` on HTTPS, companion HTTP, and isolated admin) while continuing to serve and flush in-flight requests until active peers finish or the drain deadline expires.
