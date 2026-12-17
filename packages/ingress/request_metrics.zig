@@ -281,10 +281,19 @@ fn labels(key: *const Key, buf: []u8) ![]const u8 {
     try w.writeAll("\",host=\"");
     try labelValue(&w, key.host.slice());
     try w.writeAll("\",upstream=\"");
+    const ipv6 = key.port != 0 and std.mem.indexOfScalar(u8, key.upstream.slice(), ':') != null;
+    if (ipv6) try w.writeByte('[');
     try labelValue(&w, key.upstream.slice());
+    if (ipv6) try w.writeByte(']');
     if (key.port != 0) try w.print(":{d}", .{key.port});
     try w.writeByte('"');
     return w.buffered();
+}
+
+test "IPv6 metrics distinguish the upstream address from its port" {
+    var buf: [1200]u8 = undefined;
+    const key = Key.init("app.test", "/", "::1", 8080);
+    try std.testing.expectEqualStrings("route=\"/\",host=\"app.test\",upstream=\"[::1]:8080\"", try labels(&key, &buf));
 }
 
 fn writeHistogram(w: *std.Io.Writer, key: *const Key, hist: *const telemetry.LatencyHistogram) !void {

@@ -375,6 +375,10 @@ test "ACME retries back off to one hour, permit manual override and reset after 
     try t.expectEqual(now + 60, status.next_attempt_epoch.?);
 }
 
+test "IPv6 proxy authority syntax does not enable IPv6 ACME issuers" {
+    try std.testing.expectError(error.InvalidAcmeHost, Endpoint.init("[::1]:14000", "app.test"));
+}
+
 test "matching localhost bootstrap certificate still needs issuance" {
     if (!@import("build_options").enable_tls) return;
     var pair = try x509.issueLeaf(null, "localhost", "DNS:localhost", .server_auth, 1, 86400);

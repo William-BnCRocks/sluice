@@ -224,7 +224,13 @@ fn same(a: ?Destination, b: ?Destination) bool {
     if (a == null or b == null) return a == null and b == null;
     return switch (a.?) {
         .upstream => |ua| switch (b.?) {
-            .upstream => |ub| ua.port == ub.port and std.mem.eql(u8, ua.host, ub.host),
+            .upstream => |ub| blk: {
+                if (ua.port != ub.port) break :blk false;
+                if (std.mem.eql(u8, ua.host, ub.host)) break :blk true;
+                const left = std.Io.net.Ip6Address.parse(ua.host, ua.port) catch break :blk false;
+                const right = std.Io.net.Ip6Address.parse(ub.host, ub.port) catch break :blk false;
+                break :blk std.mem.eql(u8, &left.bytes, &right.bytes);
+            },
             else => false,
         },
         .admission => |target| b.? == .admission and std.mem.eql(u8, &target, &b.?.admission),
@@ -373,6 +379,13 @@ test "exact prefix shadows the wildcard outside its own path and reordering chan
     out = std.Io.Writer.fixed(&buf);
     try diff(gpa, old, new, &out);
     try std.testing.expectEqualStrings("{\"scope\":\"http_proxy_upstream_selection\"}\n", out.buffered());
+}
+
+test "route_preview compares IPv6 origins by address and port" {
+    const a = Destination{ .upstream = .{ .host = "::1", .port = 9000 } };
+    try std.testing.expect(same(a, .{ .upstream = .{ .host = "0:0:0:0:0:0:0:1", .port = 9000 } }));
+    try std.testing.expect(!same(a, .{ .upstream = .{ .host = "::1", .port = 9001 } }));
+    try std.testing.expect(!same(a, .{ .upstream = .{ .host = "127.0.0.1", .port = 9000 } }));
 }
 
 test "route_preview.diff reports IPv6 route upstream changes" {

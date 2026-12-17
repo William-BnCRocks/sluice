@@ -204,8 +204,8 @@ pub fn main(init: std.process.Init) !void {
                 "  --h3-max           HTTP/3 request limit (0 disables UDP for HTTP/3, --h3-once sets 1)\n" ++
                 "  --io-timeout-ms    proxy I/O timeout in ms (default 5000, connect capped at 1000)\n" ++
                 "  --start-paused     wait for admin activation of one inherited https listener\n" ++
-                "  --https-bind       bind HTTPS to an IPv4 or bare IPv6 literal (default 127.0.0.1, incompatible with inherited HTTPS, H3 or STUN)\n" ++
                 "                     requires --routes-file, --admin-unix and --admin-token-file\n" ++
+                "  --https-bind       bind HTTPS to an IPv4 or bare IPv6 literal (default 127.0.0.1, incompatible with inherited HTTPS, H3 or STUN)\n" ++
                 "  --drain-timeout-ms graceful handover deadline in ms from drain start (positive)\n" ++
                 "  --acme-server      HTTPS issuer at localhost or IPv4 host:port, directory path /directory\n" ++
                 "  --acme-ca-file     PEM trust roots for the issuer connection\n" ++

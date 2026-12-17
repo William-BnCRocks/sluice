@@ -331,6 +331,7 @@ fn drainDeadline(config: Config, routing: *const state.Routing, pump: *const sta
 
 fn openHttpsListener(io: std.Io, config: *const Config, port: u16, inherited: ?i32) !core_io.os_driver.TcpListener {
     if (inherited) |fd| {
+        if (comptime builtin.os.tag == .windows or builtin.os.tag == .freestanding) return error.InvalidInheritedSocket;
         errdefer core_io.listen_fds.closeFdPosix(fd);
         if (config.https_bind != null) return error.ConflictingHttpsBind;
         if (!core_io.listen_fds.classifySocketPosix(fd).isTcp()) return error.InvalidInheritedSocket;
