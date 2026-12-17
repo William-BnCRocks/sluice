@@ -84,6 +84,7 @@ pub const DispatchOptions = struct {
     cors_origin: ?[]const u8 = null,
     admin_token: ?[]const u8 = null,
     require_client_cert: bool = false,
+    handover: bool = false,
     io_timeout_ms: u32 = 30_000,
 };
 
@@ -427,7 +428,9 @@ pub fn dispatchPumpRequestWithOptions(
                     return;
                 },
                 .proxy => |*proxy_route| {
-                    if (opts.control.isDraining()) {
+                    // A stop can race this poll batch. The handover pump owns
+                    // admission, so work already emitted must still dispatch.
+                    if (opts.control.isDraining() and !opts.handover) {
                         if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
                         proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "server draining");
                         return;

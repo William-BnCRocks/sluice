@@ -94,6 +94,8 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
     const clean_path = http_server.route_preview.pathWithoutQuery(path);
     if (ctx.parsed.method == .GET and std.mem.eql(u8, clean_path, "/admin/health")) {
         const draining = control.isDraining();
+        if (!draining and control.isPaused())
+            return .{ .status = 503, .content_type = "application/json", .body = .{ .slice = "{\"status\":\"paused\"}" } };
         const body = if (draining) "{\"status\":\"draining\"}" else "{\"status\":\"ok\"}";
         return .{ .status = if (draining) 503 else 200, .content_type = "application/json", .body = .{ .slice = body } };
     }

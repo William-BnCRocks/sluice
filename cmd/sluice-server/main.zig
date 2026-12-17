@@ -69,6 +69,12 @@ pub fn main(init: std.process.Init) !void {
             }
         } else if (std.mem.eql(u8, arg, "--max-requests")) {
             if (try nextOperand(&args)) |n_str| cfg.max_requests = std.fmt.parseInt(u32, n_str, 10) catch 0;
+        } else if (std.mem.eql(u8, arg, "--start-paused")) {
+            cfg.start_paused = true;
+        } else if (std.mem.eql(u8, arg, "--drain-timeout-ms")) {
+            const value = try nextOperand(&args) orelse return error.MissingDrainTimeout;
+            cfg.drain_timeout_ms = std.fmt.parseInt(u32, value, 10) catch return error.InvalidDrainTimeout;
+            if (cfg.drain_timeout_ms.? == 0) return error.InvalidDrainTimeout;
         } else if (std.mem.eql(u8, arg, "--h3-once")) {
             cfg.h3_max = 1;
         } else if (std.mem.eql(u8, arg, "--h3-max")) {
@@ -188,12 +194,16 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--config <sluice.json>] [--upstream <host:port>] [--acme-server <host:port>]\n" ++
                 "                     [--acme-domain <host>] [--acme-ca-file <pem>] [--admin-token-file <file>]\n" ++
                 "                     [--admin-listen <loopback:port> | --admin-unix <path>] [--http-listen <addr:port>]\n" ++
+                "                     [--start-paused] [--drain-timeout-ms <n>]\n" ++
                 "                     [--http-redirect-port <port>] [--h3-probe <port> <path>]\n" ++
                 "                     [--otlp-endpoint http[s]://<host>[:port][/path]] [--otlp-timeout-ms <n>]\n" ++
                 "                     [--unknown-sni <default|reject-uncovered>]\n" ++
                 "  --workers          worker count for the /admin/io/offload simulation (one TCP pump)\n" ++
                 "  --h3-max           HTTP/3 request limit (0 disables UDP for HTTP/3, --h3-once sets 1)\n" ++
                 "  --io-timeout-ms    proxy I/O timeout in ms (default 5000, connect capped at 1000)\n" ++
+                "  --start-paused     wait for admin activation of one inherited https listener\n" ++
+                "                     requires --routes-file, --admin-unix and --admin-token-file\n" ++
+                "  --drain-timeout-ms graceful handover deadline in ms from drain start (positive)\n" ++
                 "  --acme-server      HTTPS issuer at localhost or IPv4 host:port, directory path /directory\n" ++
                 "  --acme-ca-file     PEM trust roots for the issuer connection\n" ++
                 "  --unknown-sni      TCP TLS unknown-SNI policy (cannot combine non-default with --h3-max > 0)\n" ++

@@ -82,6 +82,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot_idx: u16 = 0,
             now_ns: i64 = 0,
             last_refused_stream_id: i32 = 0,
+            last_accepted_stream_id: i32 = 0,
             manual_credit: bool = false,
             window_acknowledged: bool = false,
             early_index: ?u8 = null,
@@ -300,6 +301,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         active_conns: u32 = 0,
         accept_enabled: bool = true,
         draining: bool = false,
+        handover_draining: bool = false,
         stream_request_bodies: bool = false,
         stream_h2_at_headers: ?*const H2BodyPolicy = null,
         next_conn_id: ConnId = 1,
@@ -433,6 +435,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.active_conns = 0;
             self.accept_enabled = true;
             self.draining = false;
+            self.handover_draining = false;
             self.ev_head = 0;
             self.ev_count = 0;
             self.events_dropped = 0;
@@ -570,6 +573,37 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         pub fn stopAccepting(self: *Self) void {
             self.accept_enabled = false;
+        }
+
+        /// Revisit on each handover tick until the owner's deadline. A connection
+        /// accepted before the cutover still gets its first request, including
+        /// when its TLS handshake was incomplete. Upgrades retain both directions.
+        pub fn advanceHandoverDrain(self: *Self) void {
+            self.stopAccepting();
+            self.handover_draining = true;
+            for (&self.slots) |*slot| {
+                if (!slot.active or slot.close_after_flush) continue;
+                if (slot.mode == .http1) {
+                    if (slot.http1_sequence == 0 or slot.req_len != 0 or slot.hasPendingH1Request() or slot.hasPendingTx()) continue;
+                    self.releaseSlot(slot, true, .app_closed);
+                    continue;
+                }
+                if (comptime use_h2) {
+                    if (slot.mode != .http2 or slot.hasAnyActiveH2Stream()) continue;
+                    const last = slot.h2_cb_ctx.last_accepted_stream_id;
+                    if (last == 0) continue;
+                    const session = slot.h2_sess orelse continue;
+                    // Keep WINDOW_UPDATE and upload reads enabled until the final
+                    // accepted response has been serialized ahead of GOAWAY.
+                    if (c.nghttp2_submit_goaway(session, c.NGHTTP2_FLAG_NONE, last, c.NGHTTP2_NO_ERROR, null, 0) != 0) {
+                        self.releaseSlot(slot, true, .tls_error);
+                        continue;
+                    }
+                    slot.close_after_flush = true;
+                    slot.close_reason = .app_closed;
+                    h2_ops.flushH2Tx(self, slot);
+                }
+            }
         }
 
         /// Stops accepting new connections and closes idle slots that have no in-flight
@@ -1250,7 +1284,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             if (comptime !@hasDecl(ByteFilter.ConnState, "writePlainPartial")) return false;
             const idx = self.findSlotIndex(conn_id) orelse return false;
             const slot = &self.slots[idx];
-            if (self.draining or !slot.handshake_done or slot.mode != .http1 or !slot.request_dispatched or
+            if (self.draining or self.handover_draining or !slot.handshake_done or slot.mode != .http1 or !slot.request_dispatched or
                 slot.close_after_flush or slot.peer_read_eof or slot.retained_for_drain or slot.http1_extra_input or
                 slot.http1_sequence == std.math.maxInt(u16) or slot.http1_reuse != .disabled or
                 slot.body_stream != .none or slot.req_body_err) return false;
@@ -1427,6 +1461,69 @@ test "connection hints tolerate collisions, closed IDs and slot reuse" {
     pump.closeConn(third);
     try std.testing.expectEqual(0, pump.findSlotIndex(first).?);
     try std.testing.expect(pump.findSlotIndex(third) == null);
+}
+
+test "handover admits the first H2 request, refuses later streams and sends GOAWAY after DATA" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    const Pump = StreamPump(Filter, 1, 4);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .enable_h2 = true });
+    defer pump.deinit();
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    pump.advanceHandoverDrain();
+    pump.slots[0].handshake_done = true;
+    try t.expect(Pump.h2_ops.initSlotH2(pump, 0, 1));
+    pump.advanceHandoverDrain();
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    const first = "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x87\x84\x01\x01x";
+    const later = "\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x87\x84\x01\x01x";
+    _ = try pump.feedRaw(cid, preface ++ first, 1);
+    try t.expectEqual(1, pump.pollEvent().?.http_request.stream_id);
+    pump.advanceHandoverDrain();
+    _ = try pump.feedRaw(cid, later, 2);
+    try t.expect(pump.pollEvent() == null);
+    try t.expect(pump.slots[0].findH2Stream(3) == null);
+    var out: [1024]u8 = undefined;
+    const rst = "\x00\x00\x04\x03\x00\x00\x00\x00\x03\x00\x00\x00\x07";
+    try t.expect(std.mem.indexOf(u8, out[0..pump.drainRaw(cid, &out)], rst) != null);
+    try pump.respondStream(cid, 1, &.{ .status = 200, .body = .{ .slice = "done" } });
+    pump.advanceHandoverDrain();
+    const data = "\x00\x00\x04\x00\x01\x00\x00\x00\x01done";
+    const goaway = "\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00";
+    try t.expect(std.mem.endsWith(u8, out[0..pump.drainRaw(cid, &out)], data ++ goaway));
+    try t.expectEqual(0, pump.activeCount());
+}
+
+test "handover keeps the first HTTP/1 request and retires idle keepalives" {
+    const t = std.testing;
+    var pump = try HttpPump(2, 8).init(t.io, .{});
+    defer pump.deinit();
+    const idle = try pump.openConn(0);
+    _ = pump.pollEvent();
+    const req = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
+    _ = try pump.feedRaw(idle, req, 1);
+    _ = pump.pollEvent();
+    try pump.beginReusablePushResponseHead(idle, "HTTP/1.1 204 No Content\r\n\r\n", false, true);
+    try pump.finishPushResponse(idle, 0);
+    var out: [128]u8 = undefined;
+    _ = pump.drainRaw(idle, &out);
+    const held = try pump.openConn(2);
+    _ = pump.pollEvent();
+    pump.advanceHandoverDrain();
+    try t.expectEqual(idle, pump.pollEvent().?.closed.conn_id);
+    _ = try pump.feedRaw(held, req, 3);
+    try t.expectEqual(held, pump.pollEvent().?.http_request.conn_id);
+    try t.expect(!pump.canReuseHttp1(held));
+    pump.advanceHandoverDrain();
+    try t.expectEqual(1, pump.activeCount());
 }
 
 test "HTTP/2 drains sibling requests across repeated one-event ring saturation" {
