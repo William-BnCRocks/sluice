@@ -367,16 +367,16 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     const handover = config.start_paused or config.drain_timeout_ms != null;
     // Synchronous upstream I/O could block the dispatcher past the deadline.
     if (handover and config.disable_origin_queue) return error.HandoverRequiresOriginQueue;
-    if (config.start_paused) {
-        if (activation == null and config.use_inherited_listen_fd) activation = try detectInheritedListenFds();
-        try validatePausedStartup(config, if (activation) |*act| act else null);
-    }
 
     if (config.cors_origin) |origin| try endpoints.checkConfiguredCorsOrigin(origin);
     try state.sni.validateUnknownSniStartup(config.unknown_sni, config.h3_max);
 
     if (!build_options.enable_tls) {
         return error.TlsDisabled;
+    }
+    if (config.start_paused) {
+        if (activation == null and config.use_inherited_listen_fd) activation = try detectInheritedListenFds();
+        try validatePausedStartup(config, if (activation) |*act| act else null);
     }
 
     var port: u16 = config.port;
