@@ -456,6 +456,7 @@ pub fn encodeHttp1RequestHead(req: OutboundRequest, content_length: ?u64, out: [
         if (req.method == .OTHER) return error.InvalidMethod;
         break :blk req.method.asText();
     };
+    if (std.mem.eql(u8, req.path, "*") and !std.mem.eql(u8, method_text, "OPTIONS")) return error.InvalidRequestTarget;
 
     var pos: usize = 0;
     const conn_val = if (req.keep_alive) "keep-alive" else "close";
@@ -989,6 +990,28 @@ test "encodeHttp1Request validates Method.OTHER and explicit extension method_to
     const parsed = try parseHttp1Head(encoded);
     try std.testing.expectEqual(Method.OTHER, parsed.method);
     try std.testing.expectEqualStrings("LOCK", parsed.methodToken());
+}
+
+test "encodeHttp1RequestHead permits asterisk-form only for the effective OPTIONS method" {
+    var buf: [256]u8 = undefined;
+    var req = OutboundRequest{ .path = "*", .host = "example.test" };
+    try std.testing.expectError(error.InvalidRequestTarget, encodeHttp1RequestHead(req, null, &buf));
+
+    req.method = .OPTIONS;
+    const encoded = try encodeHttp1RequestHead(req, null, &buf);
+    const parsed = try parseHttp1Head(encoded);
+    try std.testing.expectEqual(Method.OPTIONS, parsed.method);
+    try std.testing.expectEqualStrings("*", parsed.path);
+
+    req.method_token = "GET";
+    try std.testing.expectError(error.InvalidRequestTarget, encodeHttp1RequestHead(req, null, &buf));
+    req.method_token = "options";
+    try std.testing.expectError(error.InvalidRequestTarget, encodeHttp1RequestHead(req, null, &buf));
+    req.method = .OTHER;
+    req.method_token = "OPTIONS";
+    const explicit = try parseHttp1Head(try encodeHttp1RequestHead(req, null, &buf));
+    try std.testing.expectEqual(Method.OPTIONS, explicit.method);
+    try std.testing.expectEqualStrings("*", explicit.path);
 }
 
 test "request and response field grammar preserves valid octets and rejects separators and controls" {

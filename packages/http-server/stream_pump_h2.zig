@@ -61,6 +61,14 @@ fn appendResponseFields(resp: *const http_server.Response, nvs: []c.nghttp2_nv, 
         nv_count += 1;
     }
 
+    // nghttp2 checks this bound only while packing HEADERS, after submit
+    // has returned success. Include generated fields and the priority reserve.
+    var bound: usize = 12 + 5 + 12 * nv_count;
+    for (nvs[0..nv_count]) |nv| {
+        bound +|= nv.namelen;
+        bound +|= nv.valuelen;
+    }
+    if (bound > 64 * 1024) return error.BufferTooSmall;
     return nv_count;
 }
 
@@ -146,14 +154,15 @@ pub fn Ops(comptime Self: type) type {
             const h2_sess = slot.h2_sess orelse return error.InvalidConnMode;
             const st = slot.findH2Stream(stream_id) orelse return error.UnknownStream;
 
-            if (resp.status >= 100 and resp.status < 200)
+            const status = resp.status;
+            if (status >= 100 and status < 200)
                 return replaceInvalidResponse(self, conn_id, stream_id, resp, flush_now);
 
             const is_head_req = std.ascii.eqlIgnoreCase(st.method[0..st.method_len], "HEAD");
-            const suppress_body = is_head_req or isBodylessStatus(resp.status);
+            const suppress_body = is_head_req or isBodylessStatus(status);
 
             var status_buf: [8]u8 = undefined;
-            const status_str = std.fmt.bufPrint(&status_buf, "{d}", .{resp.status}) catch "500";
+            const status_str = std.fmt.bufPrint(&status_buf, "{d}", .{status}) catch unreachable;
 
             var nvs: [http_server.response_headers_max + 4]c.nghttp2_nv = undefined;
             var nv_count: usize = 0;
@@ -191,9 +200,10 @@ pub fn Ops(comptime Self: type) type {
             st.trailer_len = 0;
             st.trailers_submitted = false;
             st.body_stream.clear();
-            if (suppress_body) {
-                releaseResponseBodyIfStream(resp);
-            } else switch (resp.body) {
+            // A release callback can invalidate response storage or close the
+            // session. Finish using the borrowed fields before calling it.
+            defer if (suppress_body) releaseResponseBodyIfStream(resp);
+            if (!suppress_body) switch (resp.body) {
                 .empty => {},
                 .slice => |s| {
                     if (s.len <= st.resp_buf.len) {
@@ -220,7 +230,7 @@ pub fn Ops(comptime Self: type) type {
                 .stream => |bs| {
                     st.body_stream = .{ .stream = .{ .ctx = bs.ctx, .nextFn = bs.nextFn, .releaseFn = bs.releaseFn } };
                 },
-            }
+            };
 
             var provider = c.nghttp2_data_provider2{
                 .source = .{ .ptr = st },
@@ -239,7 +249,7 @@ pub fn Ops(comptime Self: type) type {
                 Self.io_ops.drainFilterIntoTx(self, slot);
             }
             self.flushPendingEvents();
-            return resp.status;
+            return status;
         }
 
         fn replaceInvalidResponse(self: *Self, conn_id: ConnId, stream_id: i32, resp: *const http_server.Response, flush_now: bool) error{H2SubmitFailed}!u16 {
@@ -797,6 +807,11 @@ pub fn Ops(comptime Self: type) type {
                     if (ftype == c.NGHTTP2_HEADERS) {
                         if (slot.findH2Stream(frame.*.hd.stream_id)) |st_hdr| {
                             if (frame.*.headers.cat == c.NGHTTP2_HCAT_REQUEST) {
+                                // Classic CONNECT has no :path. Preserve the embedded
+                                // handler's historical target without relaxing other methods.
+                                if (st_hdr.path_len == 0 and st_hdr.saw_authority and
+                                    std.mem.eql(u8, st_hdr.method[0..st_hdr.method_len], "CONNECT"))
+                                    st_hdr.recordPath("/");
                                 const status: u16 = if (st_hdr.target_too_long)
                                     414
                                 else if (st_hdr.fields_too_large)

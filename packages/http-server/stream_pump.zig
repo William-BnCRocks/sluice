@@ -2089,7 +2089,7 @@ test "H2 upload blocks refuse only excess uploads and return after timeout and c
     try t.expect(pump.requestView(retried) == null);
 }
 
-test "H2 name scratch exhaustion releases a replaced stream once and submits 500" {
+test "H2 response bounds reject oversized names and aggregate values before submission" {
     if (comptime !build_options.enable_h2) return;
     const t = std.testing;
     const Filter = struct {
@@ -2132,8 +2132,58 @@ test "H2 name scratch exhaustion releases a replaced stream once and submits 500
     var tx: [1024]u8 = undefined;
     const n = pump.drainRaw(cid, &tx);
     try t.expect(std.mem.indexOf(u8, tx[0..n], "internal error") != null);
+    _ = try pump.feedRaw(cid, "\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x87\x84\x01\x01x", 2);
+    const second = pump.pollEvent().?.http_request;
+    const value: [32 * 1024]u8 = @splat('v');
+    var large = http_server.Response{ .status = 201, .content_type = &value };
+    try t.expect(large.addHeader("x", &value));
+    try t.expectError(error.BufferTooSmall, pump.beginPushH2Response(cid, second.stream_id, &large, false));
+    try t.expectEqual(500, try pump.respondStreamWithStatus(cid, second.stream_id, &large));
+    try t.expect(std.mem.indexOf(u8, tx[0..pump.drainRaw(cid, &tx)], "internal error") != null);
     pump.closeConn(cid);
     try t.expectEqual(1, count);
+}
+
+test "H2 classic CONNECT preserves the embedded target and response status survives release" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    const Pump = StreamPump(Filter, 1, 4);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .enable_h2 = true });
+    defer pump.deinit();
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    pump.slots[0].handshake_done = true;
+    try t.expect(Pump.h2_ops.initSlotH2(pump, 0, 1));
+    const batch = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++
+        "\x00\x00\x15\x01\x05\x00\x00\x00\x01\x02\x07CONNECT\x01\x05x:443\x00\x01x\x01v";
+    _ = try pump.feedRaw(cid, batch, 1);
+    const ev = pump.pollEvent().?.http_request;
+    const view = pump.requestView(ev).?;
+    try t.expectEqualStrings("CONNECT", view.head.methodToken());
+    try t.expectEqualStrings("x:443", view.head.authority.?);
+    try t.expectEqualStrings("/", view.head.path);
+    try t.expectEqualStrings("v", view.head.getHeader("x").?);
+    try t.expect(std.mem.startsWith(u8, pump.requestBytes(ev).?, "CONNECT / HTTP/1.1\r\nHost: x:443\r\n"));
+    const Producer = struct {
+        fn next(_: *anyopaque, _: []u8) anyerror!?u32 {
+            unreachable;
+        }
+        fn release(ctx: *anyopaque) void {
+            const response: *http_server.Response = @ptrCast(@alignCast(ctx));
+            response.status = 599;
+        }
+    };
+    var response = http_server.Response{ .status = 204 };
+    response.body = .{ .stream = .{ .ctx = &response, .nextFn = Producer.next, .releaseFn = Producer.release } };
+    try t.expectEqual(204, try pump.respondStreamWithStatus(cid, ev.stream_id, &response));
+    try t.expectEqual(599, response.status);
 }
 
 test "H2 rejected generated framing cannot redispatch at END_STREAM" {
