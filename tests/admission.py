@@ -207,6 +207,35 @@ def run(binary):
         attempts.clear()
         routes.write_bytes(document(first))
         with server():
+            # A provider at capacity declines a speculative loan. The queued
+            # request must still be able to reuse a private stream.
+            clients = []
+            streams = []
+            for i in range(16):
+                client = HTTPSConnection("127.0.0.1", port, context=tls, timeout=5)
+                stack.callback(client.close)
+                client.request("GET", f"/hold/{i}", headers={"Host": "app.test"})
+                clients.append(client)
+                _, peer = grant(first)
+                streams.append(peer)
+                assert read_head(peer) == f"/hold/{i}".encode()
+            pending = worker.submit(request, "/queued")
+            control, attempt = accept(first)
+            control.sendall(struct.pack(">4sB3xQ", b"UAR1", 2, attempt))
+            assert control.recv(1) == b""
+            reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            streams[0].sendall(reply)
+            assert read_head(streams[0]) == b"/queued"
+            finish(streams[0], pending)
+            for peer in streams[1:]:
+                peer.sendall(reply)
+            for client in clients:
+                response = client.getresponse()
+                assert (response.status, response.read()) == (200, b"ok")
+
+        attempts.clear()
+        routes.write_bytes(document(first))
+        with server():
             # Cancel an unfinished dial before trying the replacement. A
             # subsequent publication removing this host must stop the request.
             pending = worker.submit(request)

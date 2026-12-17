@@ -75,6 +75,7 @@ pub const Job = struct {
     sequence: u64,
     retry_safe: bool,
     retried: bool = false,
+    loan_declined: bool = false,
     deadline: i64,
     // Progress refreshes the inactivity timer only. The absolute admission
     // deadline also covers pending jobs, nonblocking connects and reuse.
@@ -88,6 +89,10 @@ pub const Job = struct {
 
     fn effectiveDeadline(self: *const Job) i64 {
         return @min(self.deadline, self.total_deadline);
+    }
+
+    fn privateOnly(self: *const Job) bool {
+        return self.ws_upgrade or self.loan_declined;
     }
 
     pub fn wsKey(self: *const Job) []const u8 {
@@ -1180,6 +1185,9 @@ const Lane = struct {
             self.pressure_since = null;
             return 0;
         }
+        if (self.oldestUnassigned()) |head| {
+            if (self.pending[head].?.privateOnly() and self.findIdleConn(true) == null) return 0;
+        }
         if (self.pressure_since == null) self.pressure_since = now;
         if (now - self.pressure_since.? < borrow_after_ns and now >= self.keep_until) return 0;
         self.keep_until = now +| hold_ns;
@@ -1246,6 +1254,22 @@ const Lane = struct {
     }
     fn oldestUnassigned(self: *const Lane) ?usize {
         return if (self.first == none) null else self.first - 1;
+    }
+
+    // A speculative admission dial can hit the provider's capacity. No data
+    // stream was granted, so wait in sequence for a private slot exactly once.
+    fn deferBusyLoan(self: *Lane, conn: *UpstreamConn, index: usize, err: anyerror) bool {
+        if (err != error.Busy or self.destination != .admitted or conn.fd != null or conn.phase != .connecting) return false;
+        for (self.borrowed[0..self.extra]) |loan| {
+            if (loan != conn) continue;
+            self.pending[index].?.loan_declined = true;
+            conn.close();
+            conn.active = null;
+            self.waiting.set(index);
+            self.retry(index);
+            return true;
+        }
+        return false;
     }
 
     fn clearJob(self: *Lane, index: usize) void {
@@ -1378,26 +1402,22 @@ pub const Scheduler = struct {
         }
         if (active == 0 and wanted == 0) return;
         var quota: [lanes_max]usize = @splat(0);
-        var awarded: usize = 0;
-        while (awarded < @min(wanted, pump_extra_max)) {
+        var spare: usize = pump_extra_max;
+        for (&self.lanes, 0..) |*lane, i| {
+            for (lane.borrowed[0..lane.extra]) |conn| quota[i] += @intFromBool(conn.active != null);
+            spare -= quota[i];
+        }
+        // Fill from the lowest level, counting pinned transfers in each share.
+        for (1..extra_max + 1) |level| {
+            if (spare == 0 or wanted == 0) break;
             for (demand, 0..) |need, i| {
-                if (quota[i] == need) continue;
+                if (need < level or quota[i] >= level) continue;
                 quota[i] += 1;
-                awarded += 1;
-                if (awarded == pump_extra_max) break;
+                spare -= 1;
+                if (spare == 0) break;
             }
         }
         // Warm sockets can use spare capacity, never another lane's quota.
-        // Count pinned transfers above quota before reserving idle sockets.
-        var committed = awarded;
-        for (&self.lanes, quota) |*lane, cap| {
-            if (committed >= pump_extra_max) break;
-            if (lane.extra <= cap) continue;
-            var pinned: usize = 0;
-            for (lane.borrowed[0..lane.extra]) |conn| pinned += @intFromBool(conn.active != null);
-            committed += pinned -| cap;
-        }
-        var spare = pump_extra_max -| committed;
         var free: usize = pump_extra_max;
         for (&self.lanes, quota) |*lane, cap| {
             const warm = if (now < lane.keep_until) @min(spare, lane.extra -| cap) else 0;
@@ -1517,6 +1537,7 @@ pub const Scheduler = struct {
             const job = &entry.*.?;
             job.ev = ev;
             job.retried = false;
+            job.loan_declined = false;
             job.generation = generation;
             job.allow_origin = allow_origin;
             job.vary_origin = vary_origin;
@@ -1706,13 +1727,14 @@ pub const Scheduler = struct {
             }
             // Assign pending jobs to available upstream connection slots.
             while (lane.oldestUnassigned()) |index| {
-                const conn = lane.findIdleConn(lane.pending[index].?.ws_upgrade) orelse break;
+                const conn = lane.findIdleConn(lane.pending[index].?.privateOnly()) orelse break;
                 lane.waiting.unset(index);
                 lane.unlink(index);
                 const pending = &lane.pending[index].?;
                 if (conn.fd != null and (pending.ws_upgrade or !std.mem.eql(u8, &conn.generation, &pending.generation))) conn.close();
                 conn.generation = pending.generation;
                 driver.start(lane, conn, index, now) catch |err| {
+                    if (lane.deferBusyLoan(conn, index, err)) break;
                     lane.abandon(index, handoff, .{ .failed = upstreamStatus(err) });
                     continue;
                 };
@@ -1733,6 +1755,7 @@ pub const Scheduler = struct {
                     continue;
                 }
                 const done = conn.advanceStreaming(lane, job, now, driver, handoff) catch |err| {
+                    if (lane.deferBusyLoan(conn, i, err)) continue;
                     if (conn.reused and job.retry_safe and !conn.stream_started and conn.raw_len == 0 and staleConnection(err) and !retired and !conn.revoked()) {
                         job.retry_safe = false;
                         job.retried = true;
@@ -4599,6 +4622,58 @@ test "origin_queue upstream_h2c handles early response during streaming body, EO
         try std.testing.expectEqual(@as(u32, 0), handoff.finished);
         try std.testing.expectEqual(@as(u32, 1), handoff.aborted);
     }
+}
+
+test "an upgrade blocked on private slots does not compete for loans" {
+    const t = std.testing;
+    const lane = try t.allocator.create(Lane);
+    defer t.allocator.destroy(lane);
+    lane.* = .{};
+    for (&lane.conns, 0..) |*conn, i| {
+        conn.active = i;
+        lane.occupied.set(i);
+    }
+    const head = conns_per_lane;
+    lane.occupied.set(head);
+    lane.pending[head] = @as(Job, undefined);
+    lane.pending[head].?.ws_upgrade = true;
+    lane.pending[head].?.loan_declined = false;
+    lane.insertBefore(head, Lane.none);
+    lane.pressure_since = 0;
+    try t.expectEqual(0, lane.demand(borrow_after_ns));
+    lane.pending[head].?.ws_upgrade = false;
+    try t.expectEqual(1, lane.demand(borrow_after_ns));
+}
+
+test "pinned loans leave the remaining capacity evenly split among competitors" {
+    const t = std.testing;
+    const s = try t.allocator.create(Scheduler);
+    defer t.allocator.destroy(s);
+    s.* = .{};
+    defer for (&s.lanes) |*lane| lane.close();
+    const a = &s.lanes[0];
+    a.assigned = true;
+    for (0..32) |i| a.occupied.set(i);
+    s.rebalance(0);
+    s.rebalance(borrow_after_ns);
+    try t.expectEqual(16, a.extra);
+    for (a.borrowed, 0..) |conn, i| conn.active = i;
+    defer for (a.borrowed) |conn| {
+        conn.active = null;
+    };
+    for (16..32) |i| a.occupied.unset(i);
+    for (s.lanes[1..]) |*lane| {
+        lane.assigned = true;
+        for (0..32) |i| lane.occupied.set(i);
+    }
+    s.rebalance(borrow_after_ns + 1);
+    s.rebalance(2 * borrow_after_ns + 1);
+    var assigned: usize = 0;
+    for (s.lanes[1..]) |*lane| {
+        try t.expect(lane.extra == 2 or lane.extra == 3);
+        assigned += lane.extra;
+    }
+    try t.expectEqual(16, assigned);
 }
 
 test "warm loans yield to current demand when a hot origin cools" {
