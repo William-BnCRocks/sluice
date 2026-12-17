@@ -44,6 +44,10 @@ pub const ProxyRoute = struct {
     allow_websocket: bool = false,
     /// Forwards HTTP requests to the upstream origin using cleartext HTTP/2 prior knowledge (h2c / gRPC).
     upstream_h2c: bool = false,
+    /// Operator-declared scheduling class, independent of HTTP body framing.
+    streaming: bool = false,
+    /// Optional time from admission to dispatch, independent of transfer idle time.
+    queue_timeout_ms: ?u32 = null,
     /// Managed HTTP budget from admission through origin response completion.
     timeout_ms: ?u32 = null,
     connect_timeout_ms: ?u32 = null,

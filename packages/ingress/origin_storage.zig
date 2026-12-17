@@ -33,7 +33,8 @@ pub fn Pool(comptime lanes: usize) type {
             return dst;
         }
 
-        fn place(self: *Self, slab: usize, mask: Mask, src: []const u8) ?[]const u8 {
+        fn place(self: *Self, slab: usize, mask: Mask, src: []const u8, reserved: Mask) ?[]const u8 {
+            const used = self.used[slab] | reserved;
             // Spread the first three private allocations across 20 KiB windows.
             // Two small long-lived requests must not strand the third large one
             // when siblings have exhausted all shared slabs. Pack gaps afterward.
@@ -41,16 +42,16 @@ pub fn Pool(comptime lanes: usize) type {
                 const stride = request_max / page_size;
                 inline for (0..slab_bytes / request_max) |window| {
                     const start = window * stride;
-                    if (self.used[slab] & (maskFor(request_max) << start) == 0)
+                    if (used & (maskFor(request_max) << start) == 0)
                         return self.save(slab, start, mask << start, src);
                 }
             }
-            var free = ~self.used[slab];
+            var free = ~used;
             while (free != 0) {
                 const first = @ctz(free);
                 if (first + @popCount(mask) > pages) return null;
                 const run = mask << @intCast(first);
-                const blocked = run & self.used[slab];
+                const blocked = run & used;
                 if (blocked == 0) return self.save(slab, first, run, src);
                 // No start through the last occupied page in this run can fit.
                 free &= ~(@as(Mask, std.math.maxInt(Mask)) >> @intCast(@clz(blocked)));
@@ -59,11 +60,18 @@ pub fn Pool(comptime lanes: usize) type {
         }
 
         pub fn store(self: *Self, lane: usize, src: []const u8) error{QueueFull}![]const u8 {
+            return self.storeReserved(lane, src, 0);
+        }
+
+        /// Exclude a contiguous tail of the private slab for this placement only.
+        pub fn storeReserved(self: *Self, lane: usize, src: []const u8, comptime reserve_bytes: usize) error{QueueFull}![]const u8 {
+            comptime std.debug.assert(reserve_bytes < slab_bytes and reserve_bytes % page_size == 0);
             std.debug.assert(lane < lanes);
             const mask = maskFor(src.len);
-            if (self.place(lane, mask, src)) |saved| return saved;
+            const reserved: Mask = if (reserve_bytes == 0) 0 else std.math.maxInt(Mask) ^ ((1 << (pages - reserve_bytes / page_size)) - 1);
+            if (self.place(lane, mask, src, reserved)) |saved| return saved;
             for (lanes..slabs) |i| {
-                if (self.place(i, mask, src)) |saved| return saved;
+                if (self.place(i, mask, src, 0)) |saved| return saved;
             }
             return error.QueueFull;
         }
@@ -83,6 +91,26 @@ pub fn Pool(comptime lanes: usize) type {
             return std.mem.allEqual(Mask, &self.used, 0);
         }
     };
+}
+
+test "stream saturation preserves two private 4 KiB requests even after failed placement" {
+    const t = std.testing;
+    const pool = try t.allocator.create(Pool(1));
+    defer t.allocator.destroy(pool);
+    pool.* = .{};
+    const request: [4096]u8 = @splat(0xac);
+    var held: [(shared_slabs + 1) * (slab_bytes / request.len) - 2][]const u8 = undefined;
+    for (&held) |*slot| slot.* = try pool.storeReserved(0, &request, 2 * request.len);
+    try t.expectError(error.QueueFull, pool.storeReserved(0, "x", 2 * request.len));
+    const first = try pool.store(0, &request);
+    try t.expectError(error.QueueFull, pool.storeReserved(0, "x", 2 * request.len));
+    const second = try pool.store(0, &request);
+    try t.expectError(error.QueueFull, pool.store(0, "x"));
+    try t.expectEqualSlices(u8, &request, first);
+    pool.release(first);
+    pool.release(second);
+    for (held) |slot| pool.release(slot);
+    try t.expect(pool.empty());
 }
 
 test "saturation protects other origins and released storage is scrubbed and reusable" {

@@ -58,6 +58,8 @@ const Binding = struct {
     preserve_host: bool = true,
     allow_websocket: bool = false,
     upstream_h2c: bool = false,
+    streaming: bool = false,
+    queue_timeout_ms: Timeout = .{},
     timeout_ms: Timeout = .{},
     connect_timeout_ms: Timeout = .{},
     idle_timeout_ms: Timeout = .{},
@@ -108,6 +110,8 @@ pub fn compileWithOptions(
             .preserve_host = r.preserve_host,
             .allow_websocket = r.allow_websocket,
             .upstream_h2c = r.upstream_h2c,
+            .streaming = r.streaming,
+            .queue_timeout_ms = r.queue_timeout_ms.ms,
         };
         if (r.admission_target.hex) |hex| {
             if (!options.allow_admission_routes) {
@@ -507,6 +511,41 @@ test "route_preview compiles upstream_h2c on upstream routes and rejects it on s
         .{ .allow_static_routes = true },
     ));
     try std.testing.expectEqualStrings("conflicting_route_target", diag.?.reason);
+}
+
+test "managed scheduling policy preserves defaults and requires a bounded integer queue timeout" {
+    const t = std.testing;
+    var table = Table{};
+    var diag: ?Diagnostic = null;
+    const prefix =
+        \\{"routes":[{"host":"api.test","upstream_host":"localhost","upstream_port":9001
+    ;
+    try compile(t.allocator, prefix ++ "}]}", &table, &diag);
+    const legacy = table.matchHttp("api.test", "/").?;
+    try t.expect(!legacy.streaming and legacy.queue_timeout_ms == null);
+
+    for ([_]u32{ 1000, 300000 }) |ms| {
+        var buf: [256]u8 = undefined;
+        const doc = try std.fmt.bufPrint(&buf, "{s},\"streaming\":true,\"upstream_h2c\":true,\"queue_timeout_ms\":{d}}}]}}", .{ prefix, ms });
+        try compile(t.allocator, doc, &table, &diag);
+        const route = table.matchHttp("api.test", "/").?;
+        try t.expect(route.streaming and route.upstream_h2c);
+        try t.expectEqual(ms, route.queue_timeout_ms.?);
+        try t.expect(!route.enforce_route_timeout and !route.override_idle_timeout);
+    }
+    inline for (.{ "0", "999", "300001" }) |value| {
+        const doc = prefix ++ ",\"queue_timeout_ms\":" ++ value ++ "}]}";
+        try t.expectError(error.InvalidRoute, compile(t.allocator, doc, &table, &diag));
+        try t.expectEqualStrings("invalid_timeout", diag.?.reason);
+    }
+    inline for (.{ "\"queue_timeout_ms\":null", "\"queue_timeout_ms\":\"1000\"", "\"streaming\":1", "\"streaming\":\"true\"" }) |field| {
+        try t.expectError(error.UnexpectedToken, compile(t.allocator, prefix ++ "," ++ field ++ "}]}", &table, &diag));
+    }
+    inline for (.{ "\"streaming\":true", "\"queue_timeout_ms\":1000" }) |field| {
+        const doc = "{\"routes\":[{\"host\":\"docs.test\",\"static_dir\":\"site\"," ++ field ++ "}]}";
+        try t.expectError(error.InvalidRoute, compileWithOptions(t.allocator, doc, &table, &diag, .{ .allow_static_routes = true }));
+        try t.expectEqualStrings("conflicting_route_target", diag.?.reason);
+    }
 }
 
 test "managed timeouts are bounded integer budgets for upstream routes only" {

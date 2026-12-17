@@ -83,6 +83,8 @@ pub const RouteSpec = struct {
     connect_timeout_ms: u32 = 1_000,
     route_timeout_ms: u32 = 15_000,
     idle_timeout_ms: u32 = 60_000,
+    streaming: bool = false,
+    queue_timeout_ms: ?u32 = null,
     enforce_route_timeout: bool = false,
     override_connect_timeout: bool = false,
     override_idle_timeout: bool = false,
@@ -136,6 +138,8 @@ pub const IngressRoute = struct {
     connect_timeout_ms: u32 = 1_000,
     route_timeout_ms: u32 = 15_000,
     idle_timeout_ms: u32 = 60_000,
+    streaming: bool = false,
+    queue_timeout_ms: ?u32 = null,
     enforce_route_timeout: bool = false,
     override_connect_timeout: bool = false,
     override_idle_timeout: bool = false,
@@ -337,6 +341,8 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
     if (spec.l4_passthrough and !std.mem.eql(u8, spec.path_prefix, "/")) return .invalid_path_prefix;
 
     const has_static = spec.static_dir != null;
+    if ((has_static or spec.l4_passthrough) and (spec.streaming or spec.queue_timeout_ms != null))
+        return .conflicting_route_target;
     const has_upstream = spec.upstream_host.len != 0 or spec.upstream_port != 0;
     if (spec.admission_target != null) {
         if (has_static or has_upstream or spec.spa_fallback or spec.l4_passthrough or
@@ -367,6 +373,9 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
     }
     if (spec.route_timeout_ms < route_timeout_ms_min or spec.route_timeout_ms > route_timeout_ms_max) {
         return .invalid_timeout;
+    }
+    if (spec.queue_timeout_ms) |ms| {
+        if (ms < route_timeout_ms_min or ms > route_timeout_ms_max) return .invalid_timeout;
     }
     if (spec.idle_timeout_ms < idle_timeout_ms_min or spec.idle_timeout_ms > idle_timeout_ms_max) {
         return .invalid_timeout;
@@ -457,6 +466,8 @@ pub const IngressSnapshot = struct {
                 .override_connect_timeout = spec.override_connect_timeout,
                 .override_idle_timeout = spec.override_idle_timeout,
                 .idle_timeout_ms = spec.idle_timeout_ms,
+                .streaming = spec.streaming,
+                .queue_timeout_ms = spec.queue_timeout_ms,
                 .allow_websocket = spec.allow_websocket,
                 .upstream_h2c = spec.upstream_h2c,
                 .l4_passthrough = spec.l4_passthrough,
@@ -1413,6 +1424,16 @@ test "IngressSnapshot validates and matches per-route static_dir targets" {
         const specs = [_]RouteSpec{.{ .host = "bad.example.com", .static_dir = bad }};
         try std.testing.expectEqual(RefuseReason.invalid_static_dir, store.apply(&specs, .off, .overwrite_and_strip).refused.reason);
     }
+}
+
+test "L4 passthrough has no HTTP scheduling policy" {
+    var spec = RouteSpec{ .host = "app.test", .upstream_host = "127.0.0.1", .upstream_port = 443, .l4_passthrough = true };
+    try std.testing.expect(validateRouteSpec(spec) == null);
+    spec.streaming = true;
+    try std.testing.expectEqual(RefuseReason.conflicting_route_target, validateRouteSpec(spec).?);
+    spec.streaming = false;
+    spec.queue_timeout_ms = 1000;
+    try std.testing.expectEqual(RefuseReason.conflicting_route_target, validateRouteSpec(spec).?);
 }
 
 test "validateRouteSpec rejects DNS upstream_host for l4_passthrough routes" {
