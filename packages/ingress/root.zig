@@ -46,6 +46,10 @@ pub fn validateAdminTokenConflict(admin_token: ?[]const u8, admin_token_path: ?[
 pub const Config = struct {
     port: u16 = 8443,
     max_requests: u32 = 0,
+    /// Keep the inherited public listener out of the poll set until admin activation.
+    start_paused: bool = false,
+    /// Opt in to graceful handover with a hard deadline measured from drain start.
+    drain_timeout_ms: ?u32 = null,
     /// Worker count modeled by /admin/io/offload. The TCP listener runs one pump.
     workers: u32 = 1,
     h3_max: u32 = 0,
@@ -202,9 +206,10 @@ fn detectInheritedListenFds() core_io.listen_fds.ActivationError!?core_io.listen
 
 /// Returns the value for the option just read, or null when the arguments end.
 /// Values are otherwise returned as given, including ones that begin with '-';
-/// an identity-source option in that position is refused with error.MissingOptionValue instead of being accepted as an operand.
+/// identity and handover options must never be swallowed as another flag's value.
 pub fn nextOperand(args: anytype) error{MissingOptionValue}!?[]const u8 {
     const operand = args.next() orelse return null;
+    if (std.mem.eql(u8, operand, "--start-paused") or std.mem.eql(u8, operand, "--drain-timeout-ms")) return error.MissingOptionValue;
     for (state.identity_source_options) |source| {
         if (std.mem.eql(u8, operand, source)) return error.MissingOptionValue;
     }
@@ -297,6 +302,29 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, config: Config) !void {
     return runOwned(allocator, io, config, .{});
 }
 
+fn validatePausedStartup(config: Config, activation: ?*const core_io.listen_fds.ActivationSet) !void {
+    if (config.admin_unix == null or config.admin_unix.?.len == 0 or config.admin_listen != null or
+        (config.admin_token == null and config.admin_token_path == null) or config.routes_path == null or
+        config.http_listen != null or config.h3_max != 0 or config.stun_max != 0)
+        return error.InvalidPausedConfiguration;
+    const set = activation orelse return error.MissingInheritedHttpsListener;
+    if (set.count != 1 or set.isAdopted(0) or set.entries[0].role != .https or
+        !std.mem.eql(u8, set.entries[0].name, "https")) return error.InvalidInheritedSocket;
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .freestanding) return error.InvalidInheritedSocket;
+    const fd = set.entries[0].fd;
+    var listening: c_int = 0;
+    var len: std.posix.socklen_t = @sizeOf(c_int);
+    if (!core_io.listen_fds.classifySocketPosix(fd).isTcp() or
+        std.posix.errno(std.posix.system.getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.ACCEPTCONN, std.mem.asBytes(&listening).ptr, &len)) != .SUCCESS or
+        listening == 0) return error.InvalidInheritedSocket;
+}
+
+fn drainDeadline(config: Config, routing: *const state.Routing, pump: *const state.ServerPump, now: i96) i96 {
+    if (config.drain_timeout_ms) |ms| return now + @as(i96, ms) * std.time.ns_per_ms;
+    const admitted = if (routing.queued_origins) |scheduler| scheduler.latestDeadline(now) else now;
+    return @max(admitted, pump.latestPendingUpgradeDeadline(now)) + 500 * std.time.ns_per_ms;
+}
+
 fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: RunStorage) !void {
     const control = storage.control;
     try control.lifecycle.enter();
@@ -331,8 +359,18 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     const cancelation_mask = CancelationSignalMask.unblock();
     defer cancelation_mask.restore();
     control.reset();
+    control.setPaused(config.start_paused);
     routing.* = .{};
     traffic.reset();
+
+    if (config.drain_timeout_ms == 0) return error.InvalidDrainTimeout;
+    const handover = config.start_paused or config.drain_timeout_ms != null;
+    // Synchronous upstream I/O could block the dispatcher past the deadline.
+    if (handover and config.disable_origin_queue) return error.HandoverRequiresOriginQueue;
+    if (config.start_paused) {
+        if (activation == null and config.use_inherited_listen_fd) activation = try detectInheritedListenFds();
+        try validatePausedStartup(config, if (activation) |*act| act else null);
+    }
 
     if (config.cors_origin) |origin| try endpoints.checkConfiguredCorsOrigin(origin);
     try state.sni.validateUnknownSniStartup(config.unknown_sni, config.h3_max);
@@ -553,6 +591,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         .unknown_sni = unknown_sni,
     });
     defer pump.deinit();
+    if (config.start_paused) pump.stopAccepting();
 
     const handoff = proxy_relay.QueuedProxyHandoff{ .io = io, .pump = pump, .traffic = traffic, .routing = routing };
     if (!disable_origin_queue and (origin_queue_prototype or routing.managed_routes != null or routing.proxy_config.route_count > 0)) {
@@ -821,7 +860,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         if (is_draining or hit_max or listener_invalid_draining) {
             control.renewals_stopped.store(true, .release);
             h3_draining.store(true, .release);
-            pump.stopAccepting();
+            if (handover and is_draining and !hit_max) pump.advanceHandoverDrain() else pump.stopAccepting();
             if (!listener_closed) {
                 listener.close(io);
                 listener_closed = true;
@@ -841,9 +880,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
             }
             const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (drain_deadline_ns == null) {
-                const admitted = if (routing.queued_origins) |scheduler| scheduler.latestDeadline(now_ns) else now_ns;
-                const upgrades = pump.latestPendingUpgradeDeadline(now_ns);
-                drain_deadline_ns = @max(admitted, upgrades) + 500 * std.time.ns_per_ms;
+                drain_deadline_ns = drainDeadline(config, routing, pump, now_ns);
             }
             const admin_idle = isolated_admin == null or !isolated_admin.?.hasActivePeers();
             const http_idle = companion_http == null or !companion_http.?.hasActivePeers();
@@ -900,12 +937,20 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         if (isolated_admin) |*al| {
             al.tick(io, pump, &app, admin_token);
         }
+        // An admin request can change admission during this tick. Never
+        // re-enable a drained listener, even if activation and drain coincide.
+        if (handover and !is_draining and control.isDraining()) continue;
+        if (config.start_paused and !listener_closed) pump.accept_enabled = !control.isPaused();
         if (companion_http) |*ch| {
             ch.tick(io, config.http01_responder orelse control.issuance.responder);
         }
 
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-        const poll_ms: i32 = if ((routing.queued_origins != null and routing.queued_origins.?.busy()) or (isolated_admin != null and isolated_admin.?.hasActivePeers()) or (companion_http != null and companion_http.?.hasActivePeers())) 2 else 20;
+        var poll_ms: i32 = if ((routing.queued_origins != null and routing.queued_origins.?.busy()) or (isolated_admin != null and isolated_admin.?.hasActivePeers()) or (companion_http != null and companion_http.?.hasActivePeers())) 2 else 20;
+        if (drain_deadline_ns) |deadline| {
+            if (now_ns >= deadline) continue;
+            poll_ms = @intCast(@min(poll_ms, @divTrunc(deadline - now_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+        }
         if (routing.queued_origins) |scheduler| {
             // Retain the timeout as a ceiling for deadlines, buffered work and
             // companion services that have no pollable wake source.
@@ -920,9 +965,10 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         while (pump.pollEvent()) |ev| {
             switch (ev) {
                 .http_request => |req_ev| {
-                    const draining_now = control.isDraining() or listener_invalid_draining;
+                    const draining_now = (control.isDraining() and !handover) or listener_invalid_draining;
                     if (!draining_now and (max_requests == 0 or traffic.requests_total.load(.acquire) < max_requests)) {
                         dispatch.dispatchPumpRequestWithOptions(io, pump, &app, req_ev, .{
+                            .handover = handover,
                             .control = control,
                             .traffic = traffic,
                             .table = routing,
@@ -971,9 +1017,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
             pump.stopAccepting();
             const fail_now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (drain_deadline_ns == null) {
-                const admitted = if (routing.queued_origins) |scheduler| scheduler.latestDeadline(fail_now_ns) else fail_now_ns;
-                const upgrades = pump.latestPendingUpgradeDeadline(fail_now_ns);
-                drain_deadline_ns = @max(admitted, upgrades) + 500 * std.time.ns_per_ms;
+                drain_deadline_ns = drainDeadline(config, routing, pump, fail_now_ns);
             }
         }
     }
@@ -1467,6 +1511,60 @@ fn bindDetachedLoopbackTcpFd(io: std.Io) !struct { fd: i32, port: u16 } {
     const port = listener.bound_addr.port;
     const dup_fd = try core_io.listen_fds.dupFdPosix(@intCast(listener.handle()));
     return .{ .fd = dup_fd, .port = port };
+}
+
+test "paused startup enforces a single named listening socket and isolated managed control" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    try t.expectError(error.HandoverRequiresOriginQueue, run(t.allocator, t.io, .{ .disable_origin_queue = true, .drain_timeout_ms = 1000 }));
+    const socket = try bindDetachedLoopbackTcpFd(t.io);
+    defer core_io.listen_fds.closeFdPosix(socket.fd);
+    const cfg = Config{ .start_paused = true, .admin_unix = "private.sock", .admin_token = "fixture", .routes_path = "routes.json" };
+    const Set = core_io.listen_fds.ActivationSet;
+    try t.expectError(error.MissingInheritedHttpsListener, validatePausedStartup(cfg, null));
+    const unnamed = try Set.fromSlice(&.{.{ .fd = socket.fd }});
+    try t.expectError(error.InvalidInheritedSocket, validatePausedStartup(cfg, &unnamed));
+    var named = try Set.fromSlice(&.{.{ .fd = socket.fd, .name = "https" }});
+    try validatePausedStartup(cfg, &named);
+    inline for (.{ "admin_unix", "admin_token", "routes_path" }) |field| {
+        var invalid = cfg;
+        @field(invalid, field) = null;
+        try t.expectError(error.InvalidPausedConfiguration, validatePausedStartup(invalid, &named));
+    }
+    var companion = cfg;
+    companion.http_listen = "127.0.0.1:0";
+    try t.expectError(error.InvalidPausedConfiguration, validatePausedStartup(companion, &named));
+    var quic = cfg;
+    quic.h3_max = 1;
+    try t.expectError(error.InvalidPausedConfiguration, validatePausedStartup(quic, &named));
+    named.markAdopted(0);
+    try t.expectError(error.InvalidInheritedSocket, validatePausedStartup(cfg, &named));
+}
+
+test "stopAccepting leaves the shared listener and queued client live for a successor" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var owner = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer owner.close(io);
+    var pump = try http_server.stream_pump.HttpPump(1, 4).init(io, .{});
+    defer pump.deinit();
+    var peer = try core_io.os_driver.TcpStream.connectIp(io, owner.boundIp());
+    defer peer.close(io);
+    {
+        const copy = try core_io.listen_fds.dupFdPosix(@intCast(owner.handle()));
+        var inherited = core_io.os_driver.TcpListener.fromInheritedFd(copy, owner.bound_addr);
+        defer inherited.close(io);
+        pump.stopAccepting();
+        pump.stepPoll(io, &inherited, 0, 1);
+        try t.expectEqual(0, pump.activeCount());
+        try t.expect(core_io.listen_fds.isFdOpenPosix(copy));
+    }
+    var server = try owner.acceptIfReady() orelse return error.QueuedClientLost;
+    defer server.close(io);
+    try peer.writeAll(io, "x");
+    var buf: [1]u8 = undefined;
+    try t.expectEqualStrings("x", buf[0..try server.read(io, &buf)]);
 }
 
 test "explicit sockets transfer only after admission and validation, even on early startup failure" {

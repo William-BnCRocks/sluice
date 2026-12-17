@@ -356,6 +356,17 @@ Control requests require the configured bearer token and a loopback connection. 
 
 On startup, `--cert-dir` reuses the active generation or an existing `fullchain.pem` and `privkey.pem` pair. An empty directory gets a self-signed localhost certificate when the filesystem supports file locking. Partial, unreadable or invalid certificate state stops startup so operators can repair it. On Linux Sluice creates its directories with mode 0700 and its keys with mode 0600. Existing directory and file permissions are preserved. An operator key may grant its service group read access. Executable keys, group-writable keys and keys accessible to other users are rejected. An interrupted first publication retries under the same lock using a fresh generation. Install legacy PEM files before starting the service, or hold its `.save.lock` during provisioning.
 
+### Replacing a live HTTPS process on Linux
+
+Keep one listening TCP socket open in the supervisor. Pass a duplicate as fd 3 to each generation with `LISTEN_PID` set to the child's PID, `LISTEN_FDS=1` and `LISTEN_FDNAMES=https`. Give each process its own private `--admin-unix` path (0600), a bearer token via `--admin-token-file`, a bootstrap `--routes-file` and an explicit positive `--drain-timeout-ms`. Allow more time than this grace period before the supervisor kills the retiring process. This procedure excludes companion HTTP, QUIC and STUN listeners.
+
+1. Leave A serving. Start B with `--start-paused`. B handles private admin calls while its health endpoint returns 503 and it accepts no public connections.
+2. Serialize controller writes across the cutover. Replay the intended routes to B through `/admin/routes/apply` using B's ETag and an idempotency key, even for an identical seed. PUT each desired PEM bundle to `/admin/sni/<host>` from the controller's certificate source. A never exports private keys. Keep live publications in memory and repeat replay after a cold restart.
+3. Authenticate `GET /admin/handover` on B. Check `paused`, `draining`, `routes_applied`, `route_count` and `sni_host_count`. Verify route readback and each intended hostname against the controller's desired state. Counts alone cannot identify the correct hosts. Use B's own generations in `POST /admin/activate`, for example `{"routes_generation":"0123456789abcdef0123456789abcdef","sni_generation":7,"min_sni_hosts":2}`. Both calls require a bearer token. Activation requires a nonempty applied table, a positive minimum host count and matching generations. A stale or incomplete publication returns 412 and leaves B paused.
+4. On preparation failure, discard B and keep A serving. If the activation reply is lost, read B's state again before retiring A. Confirm B is active, healthy and serving the intended generations. Switch the controller's admin target to B, then POST `/admin/drain` to A. Resume writes on B. A releases its listener and gives accepted work, including WebSockets, up to the configured deadline to finish. Long-lived connections can be interrupted at expiry.
+
+Run `python3 tests/ingress_handover.py zig-out/bin/sluice-server` with an H2-enabled build, Python h2 and OpenSSL. Add `--reuseport` to observe the independent-socket control. Separate listening sockets can queue clients on a paused candidate.
+
 ### Embedding one or more servers
 
 `sluice.ingress.run(allocator, io, config)` runs the default server. Call
@@ -410,7 +421,9 @@ On POSIX targets, `sluice-server` (and `ingress.run`) adopts all pre-bound liste
 | `admin`, `control`, `sluice-admin` | Isolated HTTP/1.1 admin listener (`AF_UNIX` stream or loopback TCP) | Non-loopback TCP descriptors are rejected fail-closed (`AdminListenMustBeLoopback`). |
 | `quic`, `h3`, `udp`, `sluice-quic`, `sluice-h3` | QUIC / HTTP/3 UDP listener | Falls back to the first unnamed UDP descriptor when `LISTEN_FDNAMES` is absent. |
 
-**Old-drains / new-accepts handover protocol:**
+**Socket activation for static configurations**
+
+For managed routes and runtime SNI, follow [Replacing a live HTTPS process on Linux](#replacing-a-live-https-process-on-linux) instead. Activate B before draining A and leave the origin queue enabled. Handover rejects `--disable-origin-queue` because a synchronous upstream request can block shutdown.
 
 1. The supervisor owns the listening sockets (for example via `systemd` `.socket` units with `FileDescriptorName=` or a parent process that `dup()`s its bound sockets across generations).
 2. To replace a running worker without dropping traffic, the supervisor signals the old process to drain (`SIGTERM` or `POST /admin/drain` on the isolated admin socket). The old process immediately closes its copies of the listening sockets (stopping `accept()` on HTTPS, companion HTTP, and isolated admin) while continuing to serve and flush in-flight requests until active peers finish or the drain deadline expires.

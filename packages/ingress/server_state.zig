@@ -118,6 +118,7 @@ pub const Control = struct {
     rate_limiter: ?http_middleware.TokenBucketTable(64) = null,
     state_lock: std.atomic.Value(u32) = .init(0),
     draining: std.atomic.Value(bool) = .init(false),
+    paused: std.atomic.Value(bool) = .init(false),
     renewals_stopped: std.atomic.Value(bool) = .init(false),
     admin_isolated: std.atomic.Value(bool) = .init(false),
     revocations: tls.RevocationList = .{},
@@ -139,6 +140,7 @@ pub const Control = struct {
         self.ephemeral_rotate_pending.store(false, .release);
         self.rate_limiter = null;
         self.draining.store(false, .release);
+        self.setPaused(false);
         self.renewals_stopped.store(false, .release);
         self.admin_isolated.store(false, .release);
         self.revocations = .{};
@@ -159,6 +161,16 @@ pub const Control = struct {
     /// during startup or mid-poll, so every admission also checks the guard.
     pub fn isDraining(self: *const Control) bool {
         return self.draining.load(.acquire) or self.lifecycle.isDraining();
+    }
+
+    pub fn isPaused(self: *const Control) bool {
+        return self.paused.load(.acquire);
+    }
+
+    /// Only the owning dispatcher changes this gate, after initialization
+    /// or after validating both publications in the same dispatcher turn.
+    pub fn setPaused(self: *Control, paused: bool) void {
+        self.paused.store(paused, .release);
     }
 
     pub fn lockState(self: *Control) void {

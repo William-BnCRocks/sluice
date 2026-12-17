@@ -13,6 +13,7 @@ const http_server = @import("http_server");
 const state = @import("server_state.zig");
 const admin_handlers = @import("admin_handlers.zig");
 const endpoints = @import("endpoints.zig");
+const handover = @import("handover.zig");
 
 pub const max_accepts_per_tick: usize = 4;
 pub const max_peers: usize = 4;
@@ -486,6 +487,8 @@ pub const AdminListener = struct {
         const request_path = http_server.route_preview.pathWithoutQuery(parsed.path);
         const operation = state.admin_policy.resolve(parsed.path, .application);
         const is_health = parsed.method == .GET and std.mem.eql(u8, request_path, "/admin/health");
+        const activation = std.mem.eql(u8, request_path, "/admin/activate");
+        const handover_request = activation or std.mem.eql(u8, request_path, "/admin/handover");
 
         switch (operation) {
             .admin, .route_control, .sni_control, .metrics => {},
@@ -521,13 +524,23 @@ pub const AdminListener = struct {
                 }
                 return;
             }
-        } else if (self.mode != .unix and !is_health) {
+        } else if (handover_request or (self.mode != .unix and !is_health)) {
             observation.status = 403;
             queueSimpleResponse(slot, 403, "text/plain", "forbidden", &.{});
             return;
         }
 
         const body_slice = req_slice[parsed.body_offset..];
+        // Only this dispatcher owns both publications. Never expose this
+        // transition on the public listener or by Unix permissions alone.
+        if (handover_request) {
+            var scratch: [512]u8 = undefined;
+            const snapshot = handover.Snapshot.capture(self.table, pump);
+            const reply = snapshot.handle(self.control, activation, parsed.method, body_slice, &scratch);
+            observation.status = reply.status;
+            queueSimpleResponse(slot, reply.status, "application/json", reply.body, &.{.{ .name = "Cache-Control", .value = "no-store" }});
+            return;
+        }
         if (operation == .sni_control) {
             var reply_buf: [state.sni.reply_bytes_max]u8 = undefined;
             const reply = state.sni.handle(
@@ -682,6 +695,59 @@ fn queueSimpleResponse(
     }
     slot.tx_off = 0;
     slot.phase = .writing;
+}
+
+test "isolated handover requires a unique bearer and reports only published metadata" {
+    const t = std.testing;
+    var app = admin_handlers.AppServer{};
+    var control = state.Control{};
+    control.setPaused(true);
+    var table = state.Routing{};
+    const traffic = try t.allocator.create(state.Traffic);
+    defer t.allocator.destroy(traffic);
+    traffic.* = .{};
+    const pump = try t.allocator.create(state.ServerPump);
+    defer t.allocator.destroy(pump);
+    pump.filter_ctx = .{ .cert_generation = 9 };
+    pump.filter_ctx.sni_entries[0].occupied = true;
+    var listener = AdminListener{ .mode = .unix, .control = &control, .table = &table, .traffic = traffic };
+    var slot = PeerSlot{};
+    const get = "GET /admin/handover HTTP/1.1\r\nHost: localhost\r\n";
+    const auth = "Authorization: Bearer secret\r\n";
+    const post = "POST /admin/activate HTTP/1.1\r\nHost: localhost\r\n";
+    listener.dispatchRequest(t.io, &slot, get ++ "\r\n", pump, &app, null);
+    try t.expect(std.mem.startsWith(u8, slot.pendingWrite(), "HTTP/1.1 403 "));
+    listener.mode = .loopback_tcp;
+    listener.dispatchRequest(t.io, &slot, post ++ "\r\n", pump, &app, "secret");
+    try t.expect(std.mem.startsWith(u8, slot.pendingWrite(), "HTTP/1.1 401 "));
+    listener.dispatchRequest(t.io, &slot, post ++ auth ++ auth ++ "\r\n", pump, &app, "secret");
+    try t.expect(std.mem.startsWith(u8, slot.pendingWrite(), "HTTP/1.1 401 "));
+    listener.dispatchRequest(t.io, &slot, get ++ auth ++ "\r\n", pump, &app, "secret");
+    try t.expect(std.mem.indexOf(u8, slot.pendingWrite(), "\"routes_generation\":null") != null);
+    const seed = "{\"routes\":[{\"host\":\"private.example\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":8042}]}";
+    var why: ?http_server.route_preview.Diagnostic = null;
+    table.managed_routes = try state.routes.Control.init(t.allocator, t.io, "", seed, &why);
+    const routes = &table.managed_routes.?;
+    defer routes.deinit();
+    const initial = routes.tag;
+    var buf: [512]u8 = undefined;
+    const request = try std.fmt.bufPrint(&buf, "POST /admin/routes/apply HTTP/1.1\r\nHost: localhost\r\n" ++ auth ++ "If-Match: {s}\r\nIdempotency-Key: private-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ &initial, seed.len, seed });
+    listener.dispatchRequest(t.io, &slot, request, pump, &app, "secret");
+    try t.expect(std.mem.startsWith(u8, slot.pendingWrite(), "HTTP/1.1 200 "));
+    try t.expect(!std.mem.eql(u8, &initial, &routes.tag));
+    listener.dispatchRequest(t.io, &slot, get ++ auth ++ "\r\n", pump, &app, "secret");
+    const result = slot.pendingWrite();
+    try t.expect(std.mem.indexOf(u8, result, &routes.tag) != null);
+    try t.expect(std.mem.indexOf(u8, result, "private") == null);
+    try t.expect(std.mem.indexOf(u8, result, "secret") == null);
+    try t.expect(std.mem.indexOf(u8, result, "\"routes_applied\":true,\"route_count\":1,\"sni_generation\":9,\"sni_host_count\":1") != null);
+    try t.expect(control.isPaused());
+    var body_buf: [192]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf, "{{\"routes_generation\":{s},\"sni_generation\":9,\"min_sni_hosts\":1}}", .{&routes.tag});
+    const activate = try std.fmt.bufPrint(&buf, post ++ auth ++ "Content-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    listener.dispatchRequest(t.io, &slot, activate, pump, &app, "secret");
+    try t.expect(std.mem.startsWith(u8, slot.pendingWrite(), "HTTP/1.1 200 "));
+    try t.expect(!control.isPaused());
 }
 
 test "admin metrics retain the snapshot across short writes and release on completion, disconnect and timeout" {

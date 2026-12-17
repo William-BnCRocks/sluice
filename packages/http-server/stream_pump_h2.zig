@@ -570,13 +570,14 @@ pub fn Ops(comptime Self: type) type {
             const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
-            if (self.draining) {
+            if (self.draining or (self.handover_draining and cb_ctx.last_accepted_stream_id != 0)) {
                 if (slot.h2_sess) |hs| {
                     _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
                 }
                 return 0;
             }
             if (slot.getOrAllocH2Stream(frame.*.hd.stream_id, cb_ctx.now_ns)) |_| {
+                cb_ctx.last_accepted_stream_id = frame.*.hd.stream_id;
                 slot.request_started_ns = null;
             } else {
                 if (cb_ctx.last_refused_stream_id != frame.*.hd.stream_id) {
@@ -623,6 +624,8 @@ pub fn Ops(comptime Self: type) type {
                     return 0;
                 }
             }
+            // Do not recreate a stream refused by h2OnBeginHeaders during handover.
+            if (self.handover_draining and slot.findH2Stream(frame.*.hd.stream_id) == null) return 0;
             const st = slot.getOrAllocH2Stream(frame.*.hd.stream_id, cb_ctx.now_ns) orelse {
                 if (cb_ctx.last_refused_stream_id != frame.*.hd.stream_id) {
                     cb_ctx.last_refused_stream_id = frame.*.hd.stream_id;
