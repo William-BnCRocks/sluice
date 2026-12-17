@@ -31,14 +31,15 @@ fn setTcpNoDelay(fd: net.Socket.Handle) void {
 }
 
 pub fn toIpAddress(addr: core_io.Address) net.IpAddress {
-    if (addr.ip_v6) |bytes| return .{ .ip6 = .{ .bytes = bytes, .port = addr.port } };
+    if (addr.ip_v6) |bytes| return .{ .ip6 = .{ .bytes = bytes, .port = addr.port, .interface = .{ .index = addr.scope_id } } };
     return .{ .ip4 = .{ .bytes = addr.ip_v4, .port = addr.port } };
 }
 
 pub fn fromIpAddress(ip: net.IpAddress) core_io.Address {
     return switch (ip) {
         .ip4 => |v4| .{ .ip_v4 = v4.bytes, .port = v4.port },
-        .ip6 => |v6| .{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = v6.port },
+        // Keep IPv4-mapped sources in the socket's own family for UDP replies.
+        .ip6 => |v6| .{ .ip_v4 = @splat(0), .ip_v6 = v6.bytes, .scope_id = v6.interface.index, .port = v6.port },
     };
 }
 
@@ -1201,4 +1202,41 @@ test "acceptIfReady and acceptNonBlocking recover from EMFILE on the same listen
     var stale_listener = listener;
     stale_listener.server.socket.handle = core_io.poller.invalid_socket;
     try std.testing.expectError(error.AcceptFailed, stale_listener.acceptIfReady());
+}
+
+test "UDP IPv6 retains the bound address and sender for replies" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const loop = core_io.Address.fromPeer(.{ .ip6 = net.Ip6Address.loopback(0) });
+    var srv = UdpSocket.bind(io, loop) catch |err| switch (@as(anyerror, err)) {
+        error.AddressUnavailable, error.AddressNotAvailable, error.NetworkUnreachable, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    defer srv.close(io);
+    try std.testing.expect(srv.bound_addr.ip_v6 != null);
+    try std.testing.expectEqual(loop.ip_v6.?, srv.bound_addr.ip_v6.?);
+    var cli = try UdpSocket.bind(io, loop);
+    defer cli.close(io);
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(1000), .clock = .awake } };
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqual(@as(u32, 1), try cli.sendBatch(io, &.{.{ .peer = srv.bound_addr, .data = "ping" }}));
+    const ping = try srv.receiveListener(io, &buf, timeout);
+    try std.testing.expectEqualStrings("ping", buf[0..ping.len]);
+    try std.testing.expect(ping.peer.eql(cli.bound_addr));
+    try std.testing.expectEqual(@as(u32, 1), try srv.sendBatch(io, &.{.{ .peer = ping.peer, .data = "pong" }}));
+    const pong = try cli.receiveListener(io, &buf, timeout);
+    try std.testing.expectEqualStrings("pong", buf[0..pong.len]);
+    try std.testing.expect(pong.peer.eql(srv.bound_addr));
+}
+
+test "IPv6 socket conversion retains link-local interface without exporting it in headers" {
+    var ip = try net.Ip6Address.parse("fe80::42", 1234);
+    ip.interface.index = 7;
+    const addr = fromIpAddress(.{ .ip6 = ip });
+    try std.testing.expectEqual(ip, toIpAddress(addr).ip6);
+    var other = addr;
+    other.scope_id = 8;
+    try std.testing.expect(!addr.eql(other));
+    var buf: core_io.Address.IpBuffer = undefined;
+    try std.testing.expectEqualStrings("fe80::42", addr.formatIp(&buf));
 }
