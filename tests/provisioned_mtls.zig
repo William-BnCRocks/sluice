@@ -1128,6 +1128,13 @@ pub fn main(init: std.process.Init) !void {
     try expectServed(&trusted, revoking_port, &response);
     try expectStatus((try synced_client.getTcp(revoking_port, &response)).status, 200, "synced client after another revocation");
 
+    // Version two must not revoke the long-name client or hide version one.
+    const gap = try trusted.operatorTcp(revoking_port, .POST, "/admin/cluster/revoke-sync/2/0x02BE", &response);
+    try expectStatus(gap.status, 409, "out-of-order revocation sync");
+    if (!std.mem.eql(u8, gap.body, "{\"applied_version\":0,\"expected_version\":1}")) return error.UnexpectedRevocationGap;
+    try expectServed(&long_name_client, revoking_port, &response);
+    try expectServed(&synced_client, revoking_port, &response);
+
     // The cluster delta path writes the same list.
     try expectStatus((try trusted.operatorTcp(revoking_port, .POST, "/admin/cluster/revoke-sync/1/701", &response)).status, 200, "revocation sync");
     try expectStatus((try synced_client.getTcp(revoking_port, &response)).status, 403, "synced client after revocation sync");

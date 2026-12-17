@@ -36,15 +36,19 @@ const AdmissionTarget = struct {
 
 // A missing budget is distinct from an explicit null. Only accept integer
 // JSON tokens, since the default integer decoder also accepts quoted numbers.
-const Timeout = struct {
-    ms: ?u32 = null,
+fn Budget(comptime T: type) type {
+    return struct {
+        value: ?T = null,
 
-    pub fn jsonParse(_: Allocator, source: anytype, _: std.json.ParseOptions) !Timeout {
-        const token = try source.next();
-        if (token != .number) return error.UnexpectedToken;
-        return .{ .ms = try std.fmt.parseInt(u32, token.number, 10) };
-    }
-};
+        pub fn jsonParse(_: Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+            const token = try source.next();
+            if (token != .number) return error.UnexpectedToken;
+            return .{ .value = try std.fmt.parseInt(T, token.number, 10) };
+        }
+    };
+}
+
+const Timeout = Budget(u32);
 
 const Binding = struct {
     host: []const u8,
@@ -59,6 +63,7 @@ const Binding = struct {
     allow_websocket: bool = false,
     upstream_h2c: bool = false,
     streaming: bool = false,
+    max_body_bytes: Budget(u64) = .{},
     queue_timeout_ms: Timeout = .{},
     timeout_ms: Timeout = .{},
     connect_timeout_ms: Timeout = .{},
@@ -111,7 +116,8 @@ pub fn compileWithOptions(
             .allow_websocket = r.allow_websocket,
             .upstream_h2c = r.upstream_h2c,
             .streaming = r.streaming,
-            .queue_timeout_ms = r.queue_timeout_ms.ms,
+            .queue_timeout_ms = r.queue_timeout_ms.value,
+            .max_body_bytes = r.max_body_bytes.value,
         };
         if (r.admission_target.hex) |hex| {
             if (!options.allow_admission_routes) {
@@ -147,15 +153,15 @@ pub fn compileWithOptions(
             spec.upstream_host = up_host;
             spec.upstream_port = up_port;
         }
-        if (r.timeout_ms.ms) |ms| {
+        if (r.timeout_ms.value) |ms| {
             spec.route_timeout_ms = ms;
             spec.enforce_route_timeout = true;
         }
-        if (r.connect_timeout_ms.ms) |ms| {
+        if (r.connect_timeout_ms.value) |ms| {
             spec.connect_timeout_ms = ms;
             spec.override_connect_timeout = true;
         }
-        if (r.idle_timeout_ms.ms) |ms| {
+        if (r.idle_timeout_ms.value) |ms| {
             spec.idle_timeout_ms = ms;
             spec.override_idle_timeout = true;
         }
@@ -513,6 +519,25 @@ test "route_preview compiles upstream_h2c on upstream routes and rejects it on s
     try std.testing.expectEqualStrings("conflicting_route_target", diag.?.reason);
 }
 
+test "managed upstream body ceilings accept integer bytes beyond 4 GiB and reject ambiguous input" {
+    const t = std.testing;
+    var table = Table{};
+    var diag: ?Diagnostic = null;
+    const prefix =
+        \\{"routes":[{"host":"api.test","upstream_host":"localhost","upstream_port":9001,"max_body_bytes":
+    ;
+    try compile(t.allocator, prefix ++ "8589934592}]}", &table, &diag);
+    try t.expectEqual(8589934592, table.matchHttp("api.test", "/").?.max_body_bytes.?);
+    try compile(t.allocator, prefix ++ "0}]}", &table, &diag);
+    try t.expectEqual(0, table.matchHttp("api.test", "/").?.max_body_bytes.?);
+    inline for (.{ "null", "\"123\"", "true" }) |value| {
+        try t.expectError(error.UnexpectedToken, compile(t.allocator, prefix ++ value ++ "}]}", &table, &diag));
+    }
+    try t.expectError(error.Overflow, compile(t.allocator, prefix ++ "18446744073709551616}]}", &table, &diag));
+    try t.expectError(error.InvalidCharacter, compile(t.allocator, prefix ++ "1.5}]}", &table, &diag));
+    try t.expectError(error.Overflow, compile(t.allocator, prefix ++ "-1}]}", &table, &diag));
+}
+
 test "managed scheduling policy preserves defaults and requires a bounded integer queue timeout" {
     const t = std.testing;
     var table = Table{};
@@ -523,6 +548,7 @@ test "managed scheduling policy preserves defaults and requires a bounded intege
     try compile(t.allocator, prefix ++ "}]}", &table, &diag);
     const legacy = table.matchHttp("api.test", "/").?;
     try t.expect(!legacy.streaming and legacy.queue_timeout_ms == null);
+    try t.expectEqual(null, legacy.max_body_bytes);
 
     for ([_]u32{ 1000, 300000 }) |ms| {
         var buf: [256]u8 = undefined;
@@ -541,7 +567,7 @@ test "managed scheduling policy preserves defaults and requires a bounded intege
     inline for (.{ "\"queue_timeout_ms\":null", "\"queue_timeout_ms\":\"1000\"", "\"streaming\":1", "\"streaming\":\"true\"" }) |field| {
         try t.expectError(error.UnexpectedToken, compile(t.allocator, prefix ++ "," ++ field ++ "}]}", &table, &diag));
     }
-    inline for (.{ "\"streaming\":true", "\"queue_timeout_ms\":1000" }) |field| {
+    inline for (.{ "\"streaming\":true", "\"queue_timeout_ms\":1000", "\"max_body_bytes\":0" }) |field| {
         const doc = "{\"routes\":[{\"host\":\"docs.test\",\"static_dir\":\"site\"," ++ field ++ "}]}";
         try t.expectError(error.InvalidRoute, compileWithOptions(t.allocator, doc, &table, &diag, .{ .allow_static_routes = true }));
         try t.expectEqualStrings("conflicting_route_target", diag.?.reason);

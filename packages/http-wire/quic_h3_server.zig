@@ -104,6 +104,7 @@ pub fn quicTimestamp(io: std.Io) u64 {
 }
 
 pub const h3_server_max_peers_cap: usize = 8;
+pub const max_udp_payload_size = 2048;
 
 pub const H3ServerOptions = struct {
     /// Admission cutoff for completed HTTP/3 exchanges before stopping new peer admission
@@ -293,6 +294,7 @@ pub const H3PeerSlot = struct {
 
         var tparams = std.mem.zeroes(c.ngtcp2_transport_params);
         c.ngtcp2_transport_params_default(&tparams);
+        tparams.max_udp_payload_size = max_udp_payload_size;
         tparams.initial_max_streams_bidi = 1;
         tparams.initial_max_streams_uni = 10;
         tparams.initial_max_data = 1024 * 1024;
@@ -552,7 +554,7 @@ pub fn serveH3WithSource(
         return error.AddressFamilyUnsupported;
     const peer_cap = std.math.clamp(options.max_peers, 1, h3_server_max_peers_cap);
 
-    var rx_buf: [2048]u8 = undefined;
+    var rx_buf: [max_udp_payload_size]u8 = undefined;
     var srv_sa = std.mem.zeroes(c.sockaddr_in);
     srv_sa.sin_family = c.AF_INET;
     srv_sa.sin_port = std.mem.nativeToBig(u16, srv_sock.bound_addr.port);

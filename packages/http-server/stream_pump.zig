@@ -688,6 +688,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return slot.filter.extractVerifiedPeer(cn_buf, san_buf);
         }
 
+        /// TLS NamedGroup after handshake. No value for plaintext, stale IDs
+        /// or handshakes without a negotiated group.
+        pub fn negotiatedGroupId(self: *const Self, conn_id: ConnId) ?u16 {
+            if (comptime !@hasDecl(ByteFilter.ConnState, "negotiatedGroupId")) return null;
+            const slot = &self.slots[self.findSlotIndex(conn_id) orelse return null];
+            if (!slot.handshake_done) return null;
+            return slot.filter.negotiatedGroupId();
+        }
+
         /// Kernel peer before any PROXY header rewrites.
         pub fn transportIsLoopback(self: *const Self, conn_id: ConnId) bool {
             const idx = self.findSlotIndex(conn_id) orelse return false;
@@ -1045,7 +1054,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
 
         pub fn openConnWithFdAndPeer(self: *Self, fd: core_io.poller.SocketHandle, peer_addr: core_io.Address, now_ns: i64) !ConnId {
             const peer_trusted = self.isTrustedProxyPeer(peer_addr);
-            if (self.proxy_v2_mode == .required and !peer_trusted) {
+            if (self.proxy_v2_mode.requiredHeader() and !peer_trusted) {
                 return error.UntrustedProxyPeer;
             }
             self.flushPendingEvents();
@@ -1093,7 +1102,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         /// Feeds raw wire bytes (plaintext for `PassThroughFilter`, TLS ciphertext for `Tls13BioFilter`,
-        /// preceded by optional/required PROXY v2 header when `proxy_v2_mode != .off`).
+        /// preceded by the configured PROXY header when `proxy_v2_mode != .off`).
         pub fn feedCiphertext(self: *Self, conn_id: ConnId, ciphertext: []const u8, now_ns: i64) !usize {
             return self.feedRaw(conn_id, ciphertext, now_ns);
         }
@@ -1746,6 +1755,44 @@ test "StreamPump stepPoll clears listener_invalid when given a valid replacement
     pump.stepPoll(io, &replacement, 0, 3000);
     try std.testing.expect(!pump.isListenerInvalid());
     try std.testing.expectEqual(@as(?core_io.poller.AcceptError, null), pump.lastAcceptError());
+}
+
+test "dual PROXY mode requires trust and preserves the first byte after either header" {
+    const t = std.testing;
+    var pump = try HttpPump(1, 8).init(t.io, .{});
+    defer pump.deinit();
+    pump.setProxyV2Mode(.required_v1_or_v2);
+    const peer = core_io.Address{ .ip_v4 = .{ 192, 0, 2, 1 }, .port = 999 };
+    try t.expectError(error.UntrustedProxyPeer, pump.openConnWithPeer(peer, 0));
+    try pump.allowTrustedProxyIpv4(peer.ip_v4, 32);
+    const request = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
+    const line = "PROXY TCP4 198.51.100.9 192.0.2.1 1234 443\r\n";
+    var buf: [core_io.proxy_v2.inet4_header_bytes]u8 = undefined;
+    const binary = try core_io.proxy_v2.encode(.proxy, .stream, .{ .inet4 = .{
+        .src_ip = .{ 198, 51, 100, 9 },
+        .dst_ip = peer.ip_v4,
+        .src_port = 1234,
+        .dst_port = 443,
+    } }, &buf);
+    for ([_][]const u8{ line, binary, "PROXY UNKNOWN\r\n" }, 0..) |header, i| {
+        const id = try pump.openConnWithPeer(peer, 1);
+        _ = pump.pollEvent();
+        for (header[0 .. header.len - 1]) |ch| try t.expectEqual(1, try pump.feedRaw(id, &.{ch}, 2));
+        var tail = ("\n" ++ request).*;
+        tail[0] = header[header.len - 1];
+        try t.expectEqual(tail.len, try pump.feedRaw(id, &tail, 3));
+        const event = pump.pollEvent().?.http_request;
+        try t.expectEqualStrings(request, pump.requestBytes(event).?);
+        const expected = if (i == 2) peer else core_io.Address{ .ip_v4 = .{ 198, 51, 100, 9 }, .port = 1234 };
+        try t.expect(event.peer_addr.eql(expected));
+        pump.closeConn(id);
+        _ = pump.pollEvent();
+    }
+    pump.setProxyV2Mode(.required);
+    const id = try pump.openConnWithPeer(peer, 4);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(id, line ++ request, 5);
+    try t.expectEqual(CloseReason.bad_request, pump.pollEvent().?.closed.reason);
 }
 
 test "PROXY UNSPEC and LOCAL retain the IPv6 transport without local control privileges" {

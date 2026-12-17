@@ -55,6 +55,7 @@ pub const TlsRequestOptions = struct {
     revocations: ?*const tls.RevocationList = null,
     /// Optional single custom ALPN protocol offered by the client and verified fail-closed after handshake.
     alpn_protocol: ?[]const u8 = null,
+    groups: [:0]const u8 = tls.ctx.default_pq_groups,
 };
 
 pub const TlsTransportCtx = if (build_options.enable_tls) struct {
@@ -449,6 +450,7 @@ pub fn requestTls13(
         .disable_session_resumption = tls_opts.disable_session_resumption,
         .revocations = tls_opts.revocations,
         .alpn_protocol = tls_opts.alpn_protocol,
+        .groups = tls_opts.groups,
     });
     defer tls_ctx.deinit();
 

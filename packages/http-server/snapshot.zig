@@ -28,6 +28,12 @@ pub const ProxyV2Mode = enum(u8) {
     off = 0,
     optional = 1,
     required = 2,
+    /// Require a trusted transport and exactly one text v1 or binary v2 header.
+    required_v1_or_v2 = 3,
+
+    pub fn requiredHeader(self: ProxyV2Mode) bool {
+        return self == .required or self == .required_v1_or_v2;
+    }
 };
 
 pub const ForwardedHeaderPolicy = enum(u8) {
@@ -85,6 +91,7 @@ pub const RouteSpec = struct {
     idle_timeout_ms: u32 = 60_000,
     streaming: bool = false,
     queue_timeout_ms: ?u32 = null,
+    max_body_bytes: ?u64 = null,
     enforce_route_timeout: bool = false,
     override_connect_timeout: bool = false,
     override_idle_timeout: bool = false,
@@ -140,6 +147,7 @@ pub const IngressRoute = struct {
     idle_timeout_ms: u32 = 60_000,
     streaming: bool = false,
     queue_timeout_ms: ?u32 = null,
+    max_body_bytes: ?u64 = null,
     enforce_route_timeout: bool = false,
     override_connect_timeout: bool = false,
     override_idle_timeout: bool = false,
@@ -341,7 +349,7 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
     if (spec.l4_passthrough and !std.mem.eql(u8, spec.path_prefix, "/")) return .invalid_path_prefix;
 
     const has_static = spec.static_dir != null;
-    if ((has_static or spec.l4_passthrough) and (spec.streaming or spec.queue_timeout_ms != null))
+    if ((has_static or spec.l4_passthrough) and (spec.streaming or spec.queue_timeout_ms != null or spec.max_body_bytes != null))
         return .conflicting_route_target;
     const has_upstream = spec.upstream_host.len != 0 or spec.upstream_port != 0;
     if (spec.admission_target != null) {
@@ -468,6 +476,7 @@ pub const IngressSnapshot = struct {
                 .idle_timeout_ms = spec.idle_timeout_ms,
                 .streaming = spec.streaming,
                 .queue_timeout_ms = spec.queue_timeout_ms,
+                .max_body_bytes = spec.max_body_bytes,
                 .allow_websocket = spec.allow_websocket,
                 .upstream_h2c = spec.upstream_h2c,
                 .l4_passthrough = spec.l4_passthrough,

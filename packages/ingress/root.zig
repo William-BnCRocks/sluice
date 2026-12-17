@@ -380,6 +380,8 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     const cancelation_mask = CancelationSignalMask.unblock();
     defer cancelation_mask.restore();
     control.reset();
+    try control.startTurnFixture(io);
+    defer control.stopTurnFixture();
     control.setPaused(config.start_paused);
     routing.* = .{};
     traffic.reset();

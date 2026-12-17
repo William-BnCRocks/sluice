@@ -569,6 +569,43 @@ pub const UdpSocket = struct {
         };
     }
 
+    // Threaded creates AFD handles directly, not Winsock SOCKETs. Its Windows
+    // batch path cannot submit net_receive, but AFD can wait for readability
+    // with a kernel timeout through the normal cancelable Io operation.
+    fn waitDatagramWindows(self: *const UdpSocket, io: Io, deadline: Io.Timeout) net.Socket.ReceiveTimeoutError!void {
+        const w = std.os.windows;
+        const PollInfo = extern struct {
+            timeout: w.LARGE_INTEGER,
+            count: w.ULONG = 1,
+            exclusive: w.ULONG = 0,
+            handle: w.HANDLE,
+            events: w.ULONG = 1, // AFD_POLL_RECEIVE
+            status: w.NTSTATUS = .SUCCESS,
+        };
+        // Negative NT intervals are relative and use 100ns units. Round up
+        // so the remaining fraction of a tick cannot become an early timeout.
+        const ns = @max(0, deadline.toDurationFromNow(io).?.raw.nanoseconds);
+        var poll: PollInfo = .{
+            .timeout = -std.math.lossyCast(i64, (ns +| 99) / 100),
+            .handle = self.socket.handle,
+        };
+        const result = (try io.operate(.{ .device_io_control = .{
+            .file = .{ .handle = self.socket.handle, .flags = .{ .nonblocking = true } },
+            .code = w.IOCTL.AFD.POLL,
+            .in = std.mem.asBytes(&poll),
+            .out = std.mem.asBytes(&poll),
+        } })).device_io_control;
+        switch (result.u.Status) {
+            .SUCCESS => {
+                if (poll.count == 0) return error.Timeout;
+                if (poll.status != .SUCCESS) return w.unexpectedStatus(poll.status);
+            },
+            .TIMEOUT => return error.Timeout,
+            .INSUFFICIENT_RESOURCES => return error.SystemResources,
+            else => |status| return w.unexpectedStatus(status),
+        }
+    }
+
     /// Receives the next datagram for a listener that must outlive one bad datagram.
     /// `error.PortUnreachable` (an ICMP report queued by an earlier send),
     /// `error.MessageOversize` (a datagram larger than `out`) and a datagram
@@ -576,11 +613,19 @@ pub const UdpSocket = struct {
     /// each consume one queued event and leave the socket usable, so the receive
     /// is repeated. Every other error, including cancelation and descriptor or
     /// resource errors, is returned at once. The timeout is fixed to one deadline
-    /// up front and bounds all the repeated receives together.
+    /// up front and bounds all the repeated receives together. Use a single
+    /// receiver per listener so readiness cannot be consumed by a competing read.
+    /// On Windows a buffer larger than ULONG is rejected before receiving.
     pub fn receiveListener(self: *const UdpSocket, io: Io, out: []u8, timeout: Io.Timeout) net.Socket.ReceiveTimeoutError!RecvPacket {
         const deadline = timeout.toDeadline(io);
+        // An unrepresentable WSABUF length fails before consuming anything.
+        if (is_windows and out.len > std.math.maxInt(u32)) return error.MessageOversize;
+        // Keep custom Io implementations on their own timed receive path.
+        const poll_windows = is_windows and deadline != .none and
+            io.vtable.operate == Io.Threaded.global_single_threaded.io().vtable.operate;
         while (true) {
-            if (self.socket.receiveTimeout(io, out, deadline)) |msg| {
+            if (poll_windows) try self.waitDatagramWindows(io, deadline);
+            if (self.socket.receiveTimeout(io, out, if (poll_windows) .none else deadline)) |msg| {
                 if (!msg.flags.trunc) return .{
                     .peer = fromIpAddress(msg.from),
                     .len = msg.data.len,
@@ -678,6 +723,11 @@ const ScriptedReceive = struct {
     }
 
     fn run(self: *ScriptedReceive, timeout: Io.Timeout) net.Socket.ReceiveTimeoutError!UdpSocket.RecvPacket {
+        var out: [16]u8 = undefined;
+        return self.runWithBuffer(timeout, &out);
+    }
+
+    fn runWithBuffer(self: *ScriptedReceive, timeout: Io.Timeout, out: []u8) net.Socket.ReceiveTimeoutError!UdpSocket.RecvPacket {
         var vtable = Io.failing.vtable.*;
         vtable.operate = operate;
         vtable.batchAwaitConcurrent = awaitReady;
@@ -687,8 +737,7 @@ const ScriptedReceive = struct {
             .socket = .{ .handle = undefined, .address = .{ .ip4 = .loopback(3478) } },
             .bound_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 3478 },
         };
-        var out: [16]u8 = undefined;
-        return sock.receiveListener(io, &out, timeout);
+        return sock.receiveListener(io, out, timeout);
     }
 
     /// Asserts every receive took the timed batch path with the same absolute deadline.
@@ -1204,8 +1253,64 @@ test "acceptIfReady and acceptNonBlocking recover from EMFILE on the same listen
     try std.testing.expectError(error.AcceptFailed, stale_listener.acceptIfReady());
 }
 
+test "UDP timed listener skips oversize, expires and leaves no pending receive" {
+    const io = std.testing.io;
+    const loop: core_io.Address = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 };
+    var srv = try UdpSocket.bind(io, loop);
+    defer srv.close(io);
+    var cli = try UdpSocket.bind(io, loop);
+    defer cli.close(io);
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(1000), .clock = .awake } };
+    var buf: [4]u8 = undefined;
+    _ = try cli.sendBatch(io, &.{.{ .peer = srv.bound_addr, .data = "too long" }});
+    _ = try cli.sendBatch(io, &.{.{ .peer = srv.bound_addr, .data = "ping" }});
+    const ping = try srv.receiveListener(io, &buf, timeout);
+    try std.testing.expectEqualStrings("ping", buf[0..ping.len]);
+    try std.testing.expect(ping.peer.eql(cli.bound_addr));
+    const started = Io.Clock.awake.now(io);
+    try std.testing.expectError(error.Timeout, srv.receiveListener(io, &buf, .{
+        .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake },
+    }));
+    try std.testing.expect(Io.Clock.awake.now(io).nanoseconds - started.nanoseconds >= std.time.ns_per_ms);
+    _ = try cli.sendBatch(io, &.{.{ .peer = srv.bound_addr, .data = "next" }});
+    const next = try srv.receiveListener(io, &buf, timeout.toDeadline(io));
+    try std.testing.expectEqualStrings("next", buf[0..next.len]);
+}
+
+test "UDP Windows listener rejects an unrepresentable buffer before receiving" {
+    if (!is_windows or @bitSizeOf(usize) <= 32) return error.SkipZigTest;
+    // Reserve address space without committing 4 GiB of physical storage.
+    const w = std.os.windows;
+    var base: ?*anyopaque = null;
+    var len: usize = 1 << 32;
+    const process = w.GetCurrentProcess();
+    if (w.ntdll.NtAllocateVirtualMemory(process, @ptrCast(&base), 0, &len, .{ .RESERVE = true }, .{ .NOACCESS = true }) != .SUCCESS)
+        return error.SkipZigTest;
+    defer {
+        var size: usize = 0;
+        _ = w.ntdll.NtFreeVirtualMemory(process, @ptrCast(&base), &size, .{ .RELEASE = true });
+    }
+    // An empty script returns Canceled instead of hanging if the guard regresses.
+    var script: ScriptedReceive = .{ .outcomes = &.{} };
+    const bytes: [*]u8 = @ptrCast(base.?);
+    try std.testing.expectError(error.MessageOversize, script.runWithBuffer(.none, bytes[0..len]));
+    try std.testing.expectEqual(0, script.untimed_receives);
+}
+
+test "UDP timed Windows listener can be canceled while polling" {
+    if (!is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var srv = try UdpSocket.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer srv.close(io);
+    var buf: [4]u8 = undefined;
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(3000), .clock = .awake } };
+    var task = try io.concurrent(UdpSocket.receiveListener, .{ &srv, io, &buf, timeout });
+    defer _ = task.cancel(io) catch {};
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try std.testing.expectError(error.Canceled, task.cancel(io));
+}
+
 test "UDP IPv6 retains the bound address and sender for replies" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     const loop = core_io.Address.fromPeer(.{ .ip6 = net.Ip6Address.loopback(0) });
     var srv = UdpSocket.bind(io, loop) catch |err| switch (@as(anyerror, err)) {

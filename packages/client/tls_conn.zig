@@ -68,6 +68,7 @@ pub const TlsClientContext = struct {
 
     pub fn init(io: std.Io, cfg: TlsClientContextConfig) !TlsClientContext {
         if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
+        if (std.mem.indexOfScalar(u8, cfg.groups, 0) != null) return error.SslGroupsFailed;
 
         if (cfg.expected_spki_sha256_pins) |pins| {
             if (pins.len == 0) return error.EmptySpkiPinSet;
@@ -301,6 +302,13 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
             self.tx_stash_off == self.tx_stash_len and
             self.pipe.pendingCiphertext() == 0 and
             !self.isExpired();
+    }
+
+    /// TLS NamedGroup for the established connection, if negotiated.
+    pub fn negotiatedGroupId(self: *const TlsClientConnection) ?u16 {
+        if (self.closed or self.pipe.state != .established) return null;
+        const id = tls.ctx.negotiatedGroupId(self.pipe.sslPtr() orelse return null);
+        return if (id == 0) null else id;
     }
 
     /// Computes the SHA-256 SPKI digest of the established peer's leaf certificate.
@@ -811,6 +819,9 @@ pub const TlsClientConnection = if (build_options.enable_tls) struct {
     }
 
     pub fn deinit(_: *TlsClientConnection) void {}
+    pub fn negotiatedGroupId(_: *const TlsClientConnection) ?u16 {
+        return null;
+    }
     pub fn isExpired(_: *const TlsClientConnection) bool {
         return true;
     }

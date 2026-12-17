@@ -321,6 +321,9 @@ test "serveOneH3WithSource drains a concurrent healthy peer with 8 SCIDs after a
         };
         try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_read_pkt(peer_a.conn, &cli_path, &pi, &rx_buf, pkt.len, quicTimestamp(io)));
     }
+    const params = c.ngtcp2_conn_get_remote_transport_params(peer_a.conn);
+    try std.testing.expect(params != null);
+    try std.testing.expectEqual(server.max_udp_payload_size, params.*.max_udp_payload_size);
     // Flush client HANDSHAKE_DONE / 1-RTT ACK so the server marks Peer A handshake-completed too.
     try flushPeerToUdp(io, &peer_a, &cli_a, srv_addr, quicTimestamp(io));
     try io.sleep(.fromMilliseconds(20), .awake);

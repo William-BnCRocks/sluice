@@ -314,7 +314,7 @@ pub const ConnPipeline = struct {
         peer_is_trusted_proxy: bool,
     ) ConnPipeline {
         const h = store.acquire();
-        if (h.snapshot.proxy_v2_mode == .required and !peer_is_trusted_proxy) {
+        if (h.snapshot.proxy_v2_mode.requiredHeader() and !peer_is_trusted_proxy) {
             return .{
                 .store = store,
                 .handle = h,
@@ -450,7 +450,9 @@ pub const ConnPipeline = struct {
                 }
             }
             if (self.stage == .proxy_v2_peek) {
-                const hdr = core_io.proxy_v2.parse(slice) catch |err| switch (err) {
+                const text = h.snapshot.proxy_v2_mode == .required_v1_or_v2 and slice.len != 0 and slice[0] == 'P';
+                const result = if (text) core_io.proxy_v1.parse(slice) else core_io.proxy_v2.parse(slice);
+                const hdr = result catch |err| switch (err) {
                     error.Incomplete => return,
                     else => {
                         self.closeWith(.invalid_proxy_v2);
@@ -732,6 +734,33 @@ test "ConnPipeline parses PROXY v2 + ClientHello SNI, multi-record and oversized
     _ = bad_sni.feedDownstream(ch_unknown);
     try std.testing.expectEqual(Stage.closed, bad_sni.stage);
     try std.testing.expectEqual(CloseCause.unknown_sni, bad_sni.close_cause);
+}
+
+test "trusted dual PROXY mode accepts a fragmented v1 prelude before SNI" {
+    const t = std.testing;
+    const store = try t.allocator.create(snapshot.SnapshotStore);
+    defer t.allocator.destroy(store);
+    store.initInPlace();
+    const specs = [_]snapshot.RouteSpec{
+        .{ .host = "app.example.com", .upstream_host = "127.0.0.1", .upstream_port = 9000 },
+    };
+    _ = store.apply(&specs, .required_v1_or_v2, .overwrite_and_strip);
+    var untrusted = ConnPipeline.init(store, .unspec);
+    defer untrusted.deinit(store);
+    try t.expectEqual(Stage.closed, untrusted.stage);
+    var pipe = ConnPipeline.initWithTrust(store, .unspec, true);
+    defer pipe.deinit(store);
+    _ = pipe.feedDownstream("PROXY TCP6 2001:db8::1 ::1 1234 443\r");
+    try t.expectEqual(Stage.proxy_v2_peek, pipe.stage);
+    var ch_buf: [512]u8 = undefined;
+    ch_buf[0] = '\n';
+    var hello: [512]u8 = undefined;
+    const bytes = buildTestClientHello("app.example.com", &hello);
+    @memcpy(ch_buf[1..][0..bytes.len], bytes);
+    _ = pipe.feedDownstream(ch_buf[0 .. bytes.len + 1]);
+    try t.expectEqual(Stage.tls_ready, pipe.stage);
+    try t.expectEqual(1234, pipe.client_endpoint.inet6.src_port);
+    try t.expectEqualStrings("app.example.com", pipe.sniHost());
 }
 
 test "ConnPipeline streams 16 MiB through a 32 KiB ring buffer under asymmetric stalls with zero data loss" {

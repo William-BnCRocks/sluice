@@ -73,6 +73,7 @@ pub const Job = struct {
     downstream_keep_alive: bool = false,
     req_body_streaming: bool = false,
     req_body_chunked: bool = false,
+    body_remaining: u64 = std.math.maxInt(u64),
     response_status: u16 = 0,
     sequence: u64,
     retry_safe: bool,
@@ -103,6 +104,17 @@ pub const Job = struct {
 
     fn privateOnly(self: *const Job) bool {
         return self.ws_upgrade or self.loan_declined;
+    }
+
+    // Charge decoded bytes once when pulling from the pump, before either
+    // upstream codec can frame them or report a successful end of stream.
+    fn readUpload(self: *Job, handoff: anytype, dst: []u8) error{RequestTooLarge}!http.stream_pump.RequestBodyRead {
+        const read = handoff.readRequestBody(self, dst);
+        if (read == .bytes) {
+            if (read.bytes > self.body_remaining) return error.RequestTooLarge;
+            self.body_remaining -= read.bytes;
+        }
+        return read;
     }
 
     pub fn wsKey(self: *const Job) []const u8 {
@@ -705,7 +717,7 @@ const UpstreamConn = struct {
                 if (job.req_body_chunked) {
                     const payload_start: usize = 20;
                     const payload_end: usize = self.decoded.len - 2;
-                    switch (handoff.readRequestBody(job, self.decoded[payload_start..payload_end])) {
+                    switch (try job.readUpload(handoff, self.decoded[payload_start..payload_end])) {
                         .bytes => |n| {
                             if (n == 0) return false;
                             var hdr_buf: [20]u8 = undefined;
@@ -732,7 +744,7 @@ const UpstreamConn = struct {
                         .err => return error.RequestBodyFailed,
                     }
                 } else {
-                    switch (handoff.readRequestBody(job, &self.decoded)) {
+                    switch (try job.readUpload(handoff, &self.decoded)) {
                         .bytes => |n| {
                             if (n == 0) return false;
                             self.dec_off = 0;
@@ -953,7 +965,7 @@ const UpstreamConn = struct {
             if (job.req_body_streaming and !client.req_eof and client.reqAvailableSpace() > 0) {
                 var tmp: [4096]u8 = undefined;
                 const want = @min(tmp.len, client.reqAvailableSpace());
-                switch (handoff.readRequestBody(job, tmp[0..want])) {
+                switch (try job.readUpload(handoff, tmp[0..want])) {
                     .bytes => |n| {
                         if (n > 0) {
                             try client.supplyReqBody(tmp[0..n], false);
@@ -1463,6 +1475,7 @@ fn upstreamStatus(err: anyerror) u16 {
         error.Deadline, error.Timeout => 504,
         error.Busy, error.Unavailable => 503,
         error.RequestBodyFailed => 400,
+        error.RequestTooLarge => 413,
         else => 502,
     };
 }
@@ -1605,6 +1618,12 @@ pub const Scheduler = struct {
     fn enqueue(self: *Scheduler, route: *const http.proxy.ProxyRoute, generation: [34]u8, ev: Event, request: *const RequestView, allow_origin: ?[]const u8, vary_origin: bool, admission: Admission, prior: ?*const Job) !void {
         const head = &request.head;
         const method = head.method;
+        // Rematching an unfinished admission dial can tighten the original
+        // ceiling, but cannot relax it. No body bytes have been pulled yet.
+        var limit: u64 = route.max_body_bytes orelse std.math.maxInt(u64);
+        if (prior) |old| limit = @min(limit, old.body_remaining);
+        if ((head.content_length orelse 0) > limit or (ev.content_length orelse 0) > limit or
+            (!ev.body_streaming and request.body.len > limit)) return error.RequestTooLarge;
         const host = route.upstream_host.slice();
         const destination: Destination = if (route.admission_target) |target| blk: {
             if (self.admission_dir == null) return error.InvalidUpstream;
@@ -1644,6 +1663,7 @@ pub const Scheduler = struct {
             job.downstream_http11 = ev.stream_id > 0 or request.http11;
             job.req_body_streaming = ev.body_streaming;
             job.req_body_chunked = ev.body_streaming and ev.content_length == null;
+            job.body_remaining = limit;
             job.response_status = 0;
             // An h2c origin can send the full Content-Length before END_STREAM.
             // A sequential HTTP/1.1 request could then arrive during the active push.
@@ -1812,8 +1832,8 @@ pub const Scheduler = struct {
                 handoff.complete(prior, .{ .failed = 503 });
                 continue;
             };
-            self.enqueue(&replacement.route, generation, prior.ev, &replacement.request, prior.allow_origin, prior.vary_origin, prior.admission, prior) catch {
-                handoff.complete(prior, .{ .failed = 503 });
+            self.enqueue(&replacement.route, generation, prior.ev, &replacement.request, prior.allow_origin, prior.vary_origin, prior.admission, prior) catch |err| {
+                handoff.complete(prior, .{ .failed = if (err == error.RequestTooLarge) 413 else 503 });
             };
         }
     }
@@ -3374,6 +3394,93 @@ test "Scheduler refreshes inactivity deadline during active streaming and aborts
     sched.tickWith(5_400 * ms, gen, &driver4, &h4);
     try std.testing.expect(h4.aborted and !h4.finished);
     try std.testing.expect(!sched.busy());
+}
+
+test "route body ceiling checks declared and buffered bytes before dialing and cannot loosen on rematch" {
+    const t = std.testing;
+    const s = try t.allocator.create(Scheduler);
+    defer t.allocator.destroy(s);
+    s.* = .{ .admission_dir = "/tmp" };
+    var h = TestReceipts{};
+    defer s.deinit(&h);
+    const raw = "POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n";
+    const admission: Admission = .{ .started = .{ .nanoseconds = 1 }, .epoch_ns = 0 };
+    var route = http.proxy.ProxyRoute{ .admission_target = @as([16]u8, @splat(1)), .max_body_bytes = 1 };
+    try route.path_prefix.set("/");
+    var ev = Event{ .conn_id = 1, .slot_idx = 0, .raw_len = raw.len, .now_ns = 1, .body_streaming = true, .content_length = 2 };
+    try t.expectError(error.RequestTooLarge, s.submit(&route, @splat(1), ev, .POST, raw, null, false, admission));
+    const buffered = "POST / HTTP/1.1\r\nHost: test\r\n\r\nab";
+    try t.expectError(error.RequestTooLarge, s.submit(&route, @splat(1), .{ .conn_id = 2, .slot_idx = 0, .raw_len = buffered.len, .now_ns = 1, .stream_id = 1 }, .POST, buffered, null, false, admission));
+    try t.expect(!s.busy() and s.pool.empty());
+    try t.expectEqual(0, s.dial_attempt);
+    route.max_body_bytes = 2;
+    ev.stream_id = 1;
+    try s.submit(&route, @splat(1), ev, .POST, raw, null, false, admission);
+    route.max_body_bytes = null;
+    h.next_route = .{ .route = route, .request = try RequestView.parse(raw) };
+    s.preparePublication(2, @splat(2), &h);
+    const lane = for (&s.lanes) |*l| {
+        if (l.busy()) break l;
+    } else return error.MissingLane;
+    try t.expectEqual(2, lane.pending[lane.oldestUnassigned().?].?.body_remaining);
+    h.next_route.?.route.max_body_bytes = 0;
+    s.preparePublication(3, @splat(3), &h);
+    try t.expectEqual(413, h.status[1]);
+    try t.expect(!s.busy() and s.pool.empty());
+    try t.expectEqual(0, s.dial_attempt);
+}
+
+test "fragmented uploads stop before forwarding an excess byte or a clean terminator" {
+    const Driver = struct {
+        sent: [64]u8 = undefined,
+        len: usize = 0,
+
+        fn start(_: *@This(), _: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
+            conn.resetTransfer(index, now);
+            conn.phase = .writing;
+        }
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
+            return true;
+        }
+        fn send(self: *@This(), _: *Lane, _: *UpstreamConn, data: []const u8) SendOutcome {
+            @memcpy(self.sent[self.len..][0..data.len], data);
+            self.len += data.len;
+            return .{ .bytes = data.len };
+        }
+        fn recv(_: *@This(), _: *Lane, _: *UpstreamConn, _: []u8) RecvOutcome {
+            return .would_block;
+        }
+    };
+    const t = std.testing;
+    const s = try t.allocator.create(Scheduler);
+    defer t.allocator.destroy(s);
+    s.* = .{};
+    const raw = "POST / HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const admission: Admission = .{ .started = .{ .nanoseconds = 1 }, .epoch_ns = 0 };
+    var route = http.proxy.ProxyRoute{};
+    try route.upstream_host.set("127.0.0.1");
+    try route.path_prefix.set("/");
+    for ([_]u64{ 0, 1, 2 }) |limit| {
+        var driver = Driver{};
+        var h = TestReceipts{ .available = 1 };
+        defer s.deinit(&h);
+        route.max_body_bytes = limit;
+        try s.submit(&route, @splat(0), .{ .conn_id = 1, .slot_idx = 0, .raw_len = raw.len, .now_ns = 1, .body_streaming = true }, .POST, raw, null, false, admission);
+        s.tickWith(1, @splat(0), &driver, &h);
+        h.available = 2;
+        s.tickWith(2, @splat(0), &driver, &h);
+        const expected: []const u8 = switch (limit) {
+            0 => "",
+            1 => "1\r\na\r\n",
+            else => "1\r\na\r\n1\r\nb\r\n0\r\n\r\n",
+        };
+        try t.expectEqualStrings(expected, driver.sent[0..driver.len]);
+        if (limit < 2) {
+            try t.expectEqual(413, h.status[1]);
+            try t.expectEqual(1, h.count[1]);
+            try t.expect(!s.busy() and s.pool.empty());
+        } else try t.expect(s.busy() and h.count[1] == 0);
+    }
 }
 
 test "Scheduler streams 16 MiB fixed-length and 16 MiB chunked request uploads over live loopback with backpressure and keep-alive reuse" {

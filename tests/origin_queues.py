@@ -400,7 +400,41 @@ def check_delayed_h2c_end(port, routes, publish, tls):
         assert downstream.recv(1) == b""
 
 
-def check_duplex(port, routes, publish, *, early=False):
+def check_body_ceiling(port, routes, publish, tls):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(4)
+        publish([*routes, dict(host="upload.test", upstream_host="127.0.0.1",
+                               upstream_port=listener.getsockname()[1], max_body_bytes=15000)], "limit-upload")
+        head = b"POST / HTTP/1.1\r\nHost: upload.test\r\n"
+        with socket.create_connection(("127.0.0.1", port), timeout=4) as tcp:
+            with tls.wrap_socket(tcp, server_hostname="localhost") as client:
+                client.sendall(head + b"Content-Length: 15001\r\nExpect: 100-continue\r\n\r\n")
+                assert client.recv(128).startswith(b"HTTP/1.1 413 ")
+        with socket.create_connection(("127.0.0.1", port), timeout=4) as tcp:
+            with tls.wrap_socket(tcp, server_hostname="localhost") as client:
+                client.sendall(head + b"Transfer-Encoding: chunked\r\n\r\n3a98\r\n" + b"a" * 15000 + b"\r\n")
+                with listener.accept()[0] as upstream:
+                    upstream.settimeout(4)
+                    with upstream.makefile("rb") as wire:
+                        assert wire.readline().startswith(b"POST / ")
+                        while (line := wire.readline()) != b"\r\n":
+                            assert line
+                        received = 0
+                        while received < 15000:
+                            n = int(wire.readline(), 16)
+                            assert n and wire.read(n) == b"a" * n and wire.read(2) == b"\r\n"
+                            received += n
+                        assert received == 15000
+                        client.sendall(b"1\r\nb\r\n0\r\n\r\nGET / HTTP/1.1\r\nHost: fast.test\r\n\r\n")
+                        with client.makefile("rb") as reply:
+                            response = reply.read()
+                        assert response.startswith(b"HTTP/1.1 413 ") and response.count(b"HTTP/1.1 ") == 1
+                        assert wire.read() == b"", "over-limit upload reached origin or terminated cleanly"
+
+
+def check_duplex(port, routes, publish, *, early=False, oversized=False):
     from h2.config import H2Configuration
     from h2.connection import H2Connection
     from h2.events import DataReceived, RequestReceived, ResponseReceived, StreamEnded, TrailersReceived
@@ -424,9 +458,11 @@ def check_duplex(port, routes, publish, *, early=False):
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         listener.settimeout(4)
-        publish([*routes, dict(host="rpc.test", upstream_host="127.0.0.1",
-                               upstream_port=listener.getsockname()[1], upstream_h2c=True)],
-                "early-rpc" if early else "add-rpc")
+        rpc = dict(host="rpc.test", upstream_host="127.0.0.1",
+                   upstream_port=listener.getsockname()[1], upstream_h2c=True)
+        if oversized:
+            rpc["max_body_bytes"] = 6
+        publish([*routes, rpc], "limit-rpc" if oversized else "early-rpc" if early else "add-rpc")
         tcp = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=4))
         downstream = stack.enter_context(tls.wrap_socket(tcp, server_hostname="localhost"))
         assert downstream.selected_alpn_protocol() == "h2"
@@ -450,6 +486,15 @@ def check_duplex(port, routes, publish, *, early=False):
         client.send_data(1, first)
         downstream.sendall(client.data_to_send())
         message(requests, first)
+        if oversized:
+            client.send_data(1, second, end_stream=True)
+            downstream.sendall(client.data_to_send())
+            reply = next(e for e in replies if isinstance(e, ResponseReceived))
+            assert dict(reply.headers)[":status"] == "413"
+            while data := upstream.recv(8192):
+                for event in origin.receive_data(data):
+                    assert not isinstance(event, (DataReceived, StreamEnded)), event
+            return
         origin.send_headers(head.stream_id, [(":status", "200"), ("content-type", "application/grpc")])
         origin.send_data(head.stream_id, first)
         upstream.sendall(origin.data_to_send())
@@ -684,10 +729,12 @@ def run(binary, rounds, http2):
         assert request("slow.test")[:2] == (200, b"slow")
 
         check_generation_change(slow, routes, request, publish)
+        check_body_ceiling(port, routes, publish, tls)
         if http2:
             check_delayed_h2c_end(port, routes, publish, tls)
             check_duplex(port, routes, publish)
             check_duplex(port, routes, publish, early=True)
+            check_duplex(port, routes, publish, oversized=True)
 
         fast.entered.clear()
         fast.release.clear()

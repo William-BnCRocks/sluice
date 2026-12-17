@@ -47,12 +47,35 @@ pub fn Ops(comptime Self: type) type {
 
             if (!slot.proxy_v2_done) {
                 if (!self.isTrustedProxyPeer(slot.peer_addr)) {
-                    if (self.proxy_v2_mode == .required) {
+                    if (self.proxy_v2_mode.requiredHeader()) {
                         self.releaseSlot(slot, true, .bad_request);
                         return consumed_total;
                     }
                     slot.proxy_v2_done = true;
                 }
+            }
+
+            if (!slot.proxy_v2_done and self.proxy_v2_mode == .required_v1_or_v2 and
+                (if (slot.proxy_v2_len == 0) payload[0] else slot.proxy_v2_buf[0]) == 'P')
+            {
+                // UNKNOWN is shorter than the fixed v2 prefix. Never consume
+                // bytes past the newline, even with a coalesced ClientHello.
+                const room = core_io.proxy_v1.header_bytes_max - slot.proxy_v2_len;
+                const part = payload[0..@min(room, payload.len)];
+                const take = if (std.mem.indexOfScalar(u8, part, '\n')) |end| end + 1 else part.len;
+                @memcpy(slot.proxy_v2_buf[slot.proxy_v2_len..][0..take], part[0..take]);
+                slot.proxy_v2_len += @intCast(take);
+                consumed_total += take;
+                payload = payload[take..];
+                const hdr = core_io.proxy_v1.parse(slot.proxy_v2_buf[0..slot.proxy_v2_len]) catch |err| switch (err) {
+                    error.Incomplete => return consumed_total,
+                    else => {
+                        self.releaseSlot(slot, true, .bad_request);
+                        return consumed_total;
+                    },
+                };
+                slot.applyProxyIdentity(hdr.command, hdr.endpoint);
+                slot.last_activity_ns = now_ns;
             }
 
             if (!slot.proxy_v2_done) {
@@ -1532,7 +1555,7 @@ pub fn Ops(comptime Self: type) type {
                                         continue;
                                     }
                                     if (!slot.proxy_v2_done) {
-                                        const reason: CloseReason = if (self.proxy_v2_mode == .required or slot.proxy_v2_len > 0) .bad_request else .peer_eof;
+                                        const reason: CloseReason = if (self.proxy_v2_mode.requiredHeader() or slot.proxy_v2_len > 0) .bad_request else .peer_eof;
                                         self.releaseSlot(slot, true, reason);
                                         self.rr_cursor = @intCast((ev.token + 1) % max_conns);
                                         continue;

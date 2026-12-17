@@ -48,7 +48,7 @@ async def get(config, port, path, duplicate_parent=False, authorized=True, origi
 
 
 async def request(config, port, path, method=b"GET", duplicate_parent=False, authorized=True, origin=None,
-                  fields=(), expected_leaf=None, authority=b"localhost"):
+                  fields=(), expected_leaf=None, authority=b"localhost", split_fin=False):
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as client:
         if expected_leaf is not None:
             assert client._quic.tls._peer_certificate == expected_leaf, "unexpected HTTP/3 leaf after renewal"
@@ -61,7 +61,14 @@ async def request(config, port, path, method=b"GET", duplicate_parent=False, aut
             *([(b"authorization", b"Bearer fixture-token")] if authorized else []),
             *([(b"traceparent", b"invalid")] if duplicate_parent else []),
             (b"traceparent", f"00-{TRACE}-{PARENT}-01".encode()),
-        ], end_stream=True)
+        ], end_stream=not split_fin)
+        if split_fin:
+            client.transmit()
+            # Wait for an acknowledged round trip before sending FIN. A timer
+            # delay alone cannot guarantee that the headers left the client.
+            await asyncio.wait_for(client.ping(), 3)
+            assert not client.finished.done(), "dispatched before end of request"
+            client.http.send_data(stream, b"", end_stream=True)
         client.transmit()
         status, body = await asyncio.wait_for(client.finished, 8)
         if origin is not None:
@@ -133,7 +140,7 @@ def run(binary, directory, count):
     token_file.write_text("fixture-token\n")
     os.chmod(token_file, 0o600)
     proc = subprocess.Popen([binary, "--port", str(port), "--mtls-dir", str(chain), "--routes-file", str(table),
-                             "--admin-token-file", str(token_file), "--cors-origin", origin, "--h3-max", "13"])
+                             "--admin-token-file", str(token_file), "--cors-origin", origin, "--h3-max", "15"])
     try:
         for _ in range(300):
             if proc.poll() is not None:
@@ -186,6 +193,10 @@ def run(binary, directory, count):
             (b"access-control-allow-headers", b"Authorization"),
             (b"access-control-allow-methods", b"GET, POST, OPTIONS"),
             (b"access-control-allow-origin", origin.encode())], fields
+        status, _, _ = asyncio.run(request(cfg, port, "/healthz", split_fin=True))
+        assert status == 200, status
+        status, _, _ = asyncio.run(request(cfg, port, "/" + "x" * 128))
+        assert status == 400, status
         cfg.max_stream_data = 8
         status, data = asyncio.run(get(cfg, port, "/admin/spans", authorized=False))
         assert (status, data) == (401, b"")

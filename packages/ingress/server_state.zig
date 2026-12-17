@@ -127,10 +127,33 @@ pub const Control = struct {
     stek_epoch: u64 = 1,
     revocation_sync: cluster.RevocationSync = .{},
     whip_sessions: u32 = 0,
+    turn_fixture_key: [32]u8 = @splat(0),
+    turn_fixture_ready: bool = false,
     webrtc_session: webrtc.WebRtcSession = webrtc.WebRtcSession.init(0),
     workers_configured: u16 = 2,
     issuance: Issuance = .{},
     provisioned: ?ProvisionedIdentity = null,
+
+    pub fn startTurnFixture(self: *Control, io: std.Io) !void {
+        var key: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key);
+        try io.randomSecure(&key);
+        self.lockState();
+        defer self.unlockState();
+        self.turn_fixture_key = key;
+        self.turn_fixture_ready = true;
+    }
+
+    pub fn stopTurnFixture(self: *Control) void {
+        self.lockState();
+        defer self.unlockState();
+        self.clearTurnFixture();
+    }
+
+    fn clearTurnFixture(self: *Control) void {
+        std.crypto.secureZero(u8, &self.turn_fixture_key);
+        self.turn_fixture_ready = false;
+    }
 
     /// The default adapter also serves standalone handlers. Never overwrite
     /// a held lock, or the lifecycle that a concurrent drain just signaled.
@@ -150,6 +173,7 @@ pub const Control = struct {
         self.revocation_sync = .{};
         self.whip_sessions = 0;
         self.webrtc_session = webrtc.WebRtcSession.init(0);
+        self.clearTurnFixture();
         self.workers_configured = 2;
         self.issuance = .{};
         self.provisioned = null;

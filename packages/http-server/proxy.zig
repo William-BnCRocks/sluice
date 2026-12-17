@@ -48,6 +48,8 @@ pub const ProxyRoute = struct {
     streaming: bool = false,
     /// Optional time from admission to dispatch, independent of transfer idle time.
     queue_timeout_ms: ?u32 = null,
+    /// Maximum request payload bytes after transfer decoding. Zero permits only empty bodies.
+    max_body_bytes: ?u64 = null,
     /// Managed HTTP budget from admission through origin response completion.
     timeout_ms: ?u32 = null,
     connect_timeout_ms: ?u32 = null,

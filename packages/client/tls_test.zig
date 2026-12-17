@@ -35,7 +35,7 @@ test "requestTls13 pins hybrid PQ groups and rejects P-384-only TLS 1.3 servers"
         listener: *core_io.os_driver.TcpListener,
         leaf: *pki.x509.KeyCertPair,
         groups: [:0]const u8,
-        out_group: *u16,
+        out_group: *std.atomic.Value(u16),
 
         fn run(ctx: @This()) void {
             const ssl_ctx_raw = tls.ctx.createServerCtx(.{ .groups = ctx.groups }) catch return;
@@ -52,7 +52,7 @@ test "requestTls13 pins hybrid PQ groups and rejects P-384-only TLS 1.3 servers"
             defer c.SSL_free(ssl);
             if (c.SSL_set_fd(ssl, @intCast(peer.handle())) != 1) return;
             if (c.SSL_accept(ssl) != 1) return;
-            ctx.out_group.* = tls.ctx.negotiatedGroupId(ssl);
+            ctx.out_group.store(tls.ctx.negotiatedGroupId(ssl), .release);
             var req_buf: [512]u8 = undefined;
             const n = c.SSL_read(ssl, &req_buf, req_buf.len);
             if (n > 0) {
@@ -67,7 +67,7 @@ test "requestTls13 pins hybrid PQ groups and rejects P-384-only TLS 1.3 servers"
     {
         var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
         defer listener.close(io);
-        var neg_group: u16 = 0;
+        var neg_group = std.atomic.Value(u16).init(0);
         const th = try std.Thread.spawn(.{}, Srv.run, .{Srv{
             .io = io,
             .listener = &listener,
@@ -92,14 +92,17 @@ test "requestTls13 pins hybrid PQ groups and rejects P-384-only TLS 1.3 servers"
                 &rbuf,
             ),
         );
-        try std.testing.expectEqual(@as(u16, 0), neg_group);
+        try std.testing.expectEqual(@as(u16, 0), neg_group.load(.acquire));
     }
 
-    // 2. Server offering X25519:X25519MLKEM768 negotiates hybrid X25519MLKEM768 (0x11EC) with requestTls13.
-    {
+    // Default client preference and a caller's explicit classical-only pin.
+    for ([_]struct { groups: [:0]const u8, expected: u16 }{
+        .{ .groups = tls.ctx.default_pq_groups, .expected = tls.ctx.hybrid_x25519_mlkem768_id },
+        .{ .groups = "X25519", .expected = 0x001d },
+    }) |case| {
         var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
         defer listener.close(io);
-        var neg_group: u16 = 0;
+        var neg_group = std.atomic.Value(u16).init(0);
         const th = try std.Thread.spawn(.{}, Srv.run, .{Srv{
             .io = io,
             .listener = &listener,
@@ -115,6 +118,7 @@ test "requestTls13 pins hybrid PQ groups and rejects P-384-only TLS 1.3 servers"
             io,
             listener.bound_addr,
             .{
+                .groups = case.groups,
                 .verify_peer = false,
                 .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2000, .total_timeout_ms = 5000 },
             },
@@ -122,7 +126,7 @@ test "requestTls13 pins hybrid PQ groups and rejects P-384-only TLS 1.3 servers"
             &rbuf,
         );
         try std.testing.expectEqual(@as(u16, 200), res.status);
-        try std.testing.expectEqual(tls.ctx.hybrid_x25519_mlkem768_id, neg_group);
+        try std.testing.expectEqual(case.expected, neg_group.load(.acquire));
     }
 }
 
