@@ -891,7 +891,7 @@ fn exchange(
     if (framed and session.http.state != .ready) return error.ResponseTruncated;
     session.finish();
     // A complete body that cannot be read here proves nothing about the batch.
-    if (final.encoded and len != 0) return .unconfirmed;
+    if (final.encoded) return .unconfirmed;
     // Empty protobuf encodes an ExportResponse with no partial success.
     if (encoding == .json and !framed and std.mem.trim(u8, scratch.body[0..len], " \t\r\n").len == 0) return .unconfirmed;
     const reply = if (encoding == .json)
@@ -1384,6 +1384,7 @@ const Collector = struct {
         truncated,
         /// No framing and an empty body before close.
         unframed_empty,
+        encoded_empty,
         unavailable,
     };
 
@@ -1500,6 +1501,7 @@ const Collector = struct {
             },
             .truncated => try out.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{\"partialSuccess\":"),
             .unframed_empty => try out.writeAll("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"),
+            .encoded_empty => try out.writeAll("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n"),
         }
     }
 };
@@ -1611,6 +1613,14 @@ test "OTLP protobuf workers send each signal to its own path and account rejecte
         }
         try waitStats(io, exporter, "exported", 3);
         try std.testing.expectEqual(0, exporter.stats().unconfirmed);
+        collector.mode.store(.encoded_empty, .release);
+        for (0..2) |_| {
+            const record = if (i == 0) delivery_span else try proto.Point.gauge("depth", 125, 4);
+            try std.testing.expect(exporter.offer(io, record));
+        }
+        try waitStats(io, exporter, "unconfirmed", 2);
+        try std.testing.expectEqual(3, exporter.stats().exported);
+        try expectBalanced(exporter.stats());
     }
 }
 
