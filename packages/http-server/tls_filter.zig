@@ -57,6 +57,8 @@ pub const TlsPumpConfig = struct {
     alpn_protocol: ?[]const u8 = null,
     min_version: TlsMinVersion = .tls1_3,
     tls12_cipher_list: [:0]const u8 = default_tls12_cipher_list,
+    /// Borrowed through context deinit, including SNI updates and leaf reloads.
+    groups: [:0]const u8 = tls.ctx.default_pq_groups,
     /// Legacy boolean alias for `.unknown_sni = .reject` (honored when `unknown_sni` is `.default_certificate`).
     reject_unknown_sni: bool = false,
     /// Applies when SNI selects no per-name entry; a rejected handshake ends with a fatal alert.
@@ -352,17 +354,20 @@ pub const Tls13BioFilter = struct {
         custom_alpn: ?tls.ctx.AlpnWire = null,
         min_version: TlsMinVersion = .tls1_3,
         tls12_cipher_list: [:0]const u8 = default_tls12_cipher_list,
+        groups: [:0]const u8 = tls.ctx.default_pq_groups,
         unknown_sni: UnknownSniPolicy = .default_certificate,
         sni_entries: [sni_hosts_max]SniEntry = @splat(.{}),
 
-        fn buildBaseSslCtx(enable_h2: bool, has_custom_alpn: bool, min_version: TlsMinVersion, tls12_ciphers: [:0]const u8) !*c.SSL_CTX {
+        fn buildBaseSslCtx(self: *const Context) !*c.SSL_CTX {
+            if (std.mem.indexOfScalar(u8, self.groups, 0) != null) return error.SslCtxInitFailed;
             const raw_ctx = tls.ctx.createServerCtx(.{
-                .min_version = min_version,
-                .tls12_cipher_list = tls12_ciphers,
+                .min_version = self.min_version,
+                .tls12_cipher_list = self.tls12_cipher_list,
+                .groups = self.groups,
             }) catch return error.SslCtxInitFailed;
             const ssl_ctx: *c.SSL_CTX = @ptrCast(@alignCast(raw_ctx));
             errdefer c.SSL_CTX_free(ssl_ctx);
-            if (!has_custom_alpn and build_options.enable_h2 and enable_h2) {
+            if (self.custom_alpn == null and build_options.enable_h2 and self.enable_h2) {
                 c.SSL_CTX_set_alpn_select_cb(ssl_ctx, alpnSelectH2OrHttp1, null);
             }
             return ssl_ctx;
@@ -376,7 +381,15 @@ pub const Tls13BioFilter = struct {
                 }
                 break :blk try tls.ctx.encodeAlpnProtocol(proto);
             } else null;
-            const ssl_ctx = try buildBaseSslCtx(cfg.enable_h2, custom_alpn != null, cfg.min_version, cfg.tls12_cipher_list);
+            var context = Context{
+                .enable_h2 = cfg.enable_h2,
+                .custom_alpn = custom_alpn,
+                .min_version = cfg.min_version,
+                .tls12_cipher_list = cfg.tls12_cipher_list,
+                .groups = cfg.groups,
+                .unknown_sni = if (cfg.unknown_sni == .default_certificate and cfg.reject_unknown_sni) .reject else cfg.unknown_sni,
+            };
+            const ssl_ctx = try context.buildBaseSslCtx();
             errdefer c.SSL_CTX_free(ssl_ctx);
 
             var default_sid: [32]u8 = undefined;
@@ -397,16 +410,9 @@ pub const Tls13BioFilter = struct {
                 if (c.SSL_CTX_use_PrivateKey(ssl_ctx, @ptrCast(leaf.?.pkey)) != 1) return error.KeyLoadFailed;
             }
 
-            return .{
-                .ssl_ctx = ssl_ctx,
-                .ephemeral_leaf = leaf,
-                .cert_generation = 1,
-                .enable_h2 = cfg.enable_h2,
-                .custom_alpn = custom_alpn,
-                .min_version = cfg.min_version,
-                .tls12_cipher_list = cfg.tls12_cipher_list,
-                .unknown_sni = if (cfg.unknown_sni == .default_certificate and cfg.reject_unknown_sni) .reject else cfg.unknown_sni,
-            };
+            context.ssl_ctx = ssl_ctx;
+            context.ephemeral_leaf = leaf;
+            return context;
         }
 
         pub fn deinit(self: *Context) void {
@@ -453,7 +459,7 @@ pub const Tls13BioFilter = struct {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
             const clean_host = try validateSniHost(hostname);
 
-            const new_ctx = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
+            const new_ctx = try self.buildBaseSslCtx();
             errdefer c.SSL_CTX_free(new_ctx);
             try pki.x509.loadPemFilesIntoSslCtx(io, new_ctx, cacert_pem_path, cert_pem_path, key_pem_path);
             if (cacert_pem_path != null) {
@@ -481,7 +487,7 @@ pub const Tls13BioFilter = struct {
             if (!try pki.x509.serverIdentityCoversHost(identity.ctx, clean_host)) return error.CertHostMismatch;
             if (self.findSniEntry(clean_host) == null and self.sniHostCount() == sni_hosts_max) return error.SniTableFull;
 
-            const new_ctx = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
+            const new_ctx = try self.buildBaseSslCtx();
             errdefer c.SSL_CTX_free(new_ctx);
             try pki.x509.copyServerCredentials(identity.ctx, new_ctx);
             // Inherit client-certificate authentication from the current default context first
@@ -531,7 +537,7 @@ pub const Tls13BioFilter = struct {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
             const clean_host = try validateSniHost(hostname);
 
-            const new_ctx = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
+            const new_ctx = try self.buildBaseSslCtx();
             errdefer c.SSL_CTX_free(new_ctx);
             var leaf = try pki.x509.issueLeaf(null, cn.ptr, san.ptr, .server_auth, serial, 86400);
             errdefer leaf.deinit();
@@ -602,7 +608,7 @@ pub const Tls13BioFilter = struct {
             key_pem_path: []const u8,
         ) !u64 {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
-            const new_ctx = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
+            const new_ctx = try self.buildBaseSslCtx();
             errdefer c.SSL_CTX_free(new_ctx);
             try pki.x509.loadPemFilesIntoSslCtx(io, new_ctx, cacert_pem_path, cert_pem_path, key_pem_path);
             if (cacert_pem_path != null) {
@@ -614,7 +620,7 @@ pub const Tls13BioFilter = struct {
 
         pub fn reloadServerCredentials(self: *Context, source: *anyopaque) !u64 {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
-            const new_ctx = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
+            const new_ctx = try self.buildBaseSslCtx();
             errdefer c.SSL_CTX_free(new_ctx);
             try pki.x509.copyServerCredentials(source, new_ctx);
             return try self.installDefaultContext(new_ctx);
@@ -637,7 +643,7 @@ pub const Tls13BioFilter = struct {
         pub fn prepareServerIdentity(self: *Context, source: *const pki.x509.ServerIdentity) !PreparedServer {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
             const active = self.ssl_ctx orelse return error.SslCtxNotInitialized;
-            const next = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
+            const next = try self.buildBaseSslCtx();
             errdefer c.SSL_CTX_free(next);
             const mode = c.SSL_CTX_get_verify_mode(next);
             if (c.SSL_CTX_get_verify_mode(active) != mode or
@@ -680,7 +686,7 @@ pub const Tls13BioFilter = struct {
         /// Zero-downtime ephemeral leaf rotation.
         pub fn rotateEphemeralLeaf(self: *Context, cn: [:0]const u8, san: [:0]const u8, serial: c_long) !u64 {
             if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
-            const new_ctx = try buildBaseSslCtx(self.enable_h2, self.custom_alpn != null, self.min_version, self.tls12_cipher_list);
+            const new_ctx = try self.buildBaseSslCtx();
             errdefer c.SSL_CTX_free(new_ctx);
 
             var new_leaf = try pki.x509.issueLeaf(null, cn.ptr, san.ptr, .server_auth, serial, 86400);
@@ -752,6 +758,13 @@ pub const Tls13BioFilter = struct {
             if (comptime !build_options.enable_tls) return "";
             const ssl_raw = self.pipe.sslPtr() orelse return "";
             return tls.ctx.selectedAlpn(ssl_raw);
+        }
+
+        pub fn negotiatedGroupId(self: *const ConnState) ?u16 {
+            if (comptime !build_options.enable_tls) return null;
+            if (self.pipe.state != .established) return null;
+            const id = tls.ctx.negotiatedGroupId(self.pipe.sslPtr() orelse return null);
+            return if (id == 0) null else id;
         }
 
         /// Extracts verified mTLS client certificate identity (`PeerCert`) into caller-owned
@@ -904,7 +917,7 @@ test "Tls13BioFilter selects per-name SNI cert, propagates per-SNI mTLS verify m
         "URI:spiffe://cluster.local/sni-client-1",
     );
     defer mtls_harness.deinit();
-    const mtls_sni_ctx = try Tls13BioFilter.Context.buildBaseSslCtx(false, false, .tls1_3, default_tls12_cipher_list);
+    const mtls_sni_ctx = try (Tls13BioFilter.Context{ .enable_h2 = false }).buildBaseSslCtx();
     try mtls_harness.configureServerSslCtx(mtls_sni_ctx, true);
     _ = try ctx.installSniSlot("mtls.test", mtls_sni_ctx, null);
 
@@ -1298,6 +1311,7 @@ test "Tls13BioFilter enforces server PQ preference, classical fallback, and reje
             try std.testing.expect(cli_done and srv_done);
             const gid = tls.ctx.negotiatedGroupId(cli_ssl);
             try std.testing.expect(gid != 0);
+            try std.testing.expectEqual(gid, srv.negotiatedGroupId().?);
             try std.testing.expectEqual(tc.expect_hybrid, tls.ctx.isHybridPqGroup(gid));
         } else {
             try std.testing.expect(!(cli_done and srv_done));
@@ -1545,7 +1559,7 @@ test "the SNI table holds sni_hosts_max names, selects the last one, and refuses
     var name_buf: [32]u8 = undefined;
     for (0..sni_hosts_max - 1) |i| {
         const name = try std.fmt.bufPrint(&name_buf, "h{d}.fill.test", .{i});
-        const empty_ctx = try Tls13BioFilter.Context.buildBaseSslCtx(false, false, .tls1_3, default_tls12_cipher_list);
+        const empty_ctx = try (Tls13BioFilter.Context{ .enable_h2 = false }).buildBaseSslCtx();
         _ = try ctx.installSniSlot(name, empty_ctx, null);
     }
     var last: PemFixture = .{};

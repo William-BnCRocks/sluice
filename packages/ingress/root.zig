@@ -380,6 +380,8 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     const cancelation_mask = CancelationSignalMask.unblock();
     defer cancelation_mask.restore();
     control.reset();
+    try control.startTurnFixture(io);
+    defer control.stopTurnFixture();
     control.setPaused(config.start_paused);
     routing.* = .{};
     traffic.reset();
@@ -1596,6 +1598,8 @@ test "stopAccepting leaves the shared listener and queued client live for a succ
     defer pump.deinit();
     var peer = try core_io.os_driver.TcpStream.connectIp(io, owner.boundIp());
     defer peer.close(io);
+    // The client must already be queued when the retiring pump gets its turn.
+    try t.expect(owner.waitReadable(1000));
     {
         const copy = try core_io.listen_fds.dupFdPosix(@intCast(owner.handle()));
         var inherited = core_io.os_driver.TcpListener.fromInheritedFd(copy, owner.bound_addr);

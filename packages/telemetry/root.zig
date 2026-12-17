@@ -7,6 +7,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+pub const otlp_proto = @import("otlp_proto.zig");
 pub const otlp_export = @import("otlp_export.zig");
 pub const otlp_resolve = @import("otlp_resolve.zig");
 

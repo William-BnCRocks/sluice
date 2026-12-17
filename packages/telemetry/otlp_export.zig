@@ -29,6 +29,8 @@ const Certificate = std.crypto.Certificate;
 const TlsClient = @import("verified_tls_client");
 const TlsHost = @FieldType(TlsClient.Options, "host");
 const SpanRecord = telemetry.SpanRecord;
+const proto = telemetry.otlp_proto;
+const Encoding = enum { json, traces, metrics };
 
 /// Collector address parsed from `http[s]://HOST[:PORT][/PATH]`.
 ///
@@ -56,6 +58,7 @@ pub const Endpoint = struct {
     host_len: u16 = 0,
     target_buf: [target_bytes_max]u8 = undefined,
     target_len: u16 = 0,
+    default_target: bool = false,
 
     /// Name or address to connect to, without IPv6 brackets.
     pub fn host(self: *const Endpoint) []const u8 {
@@ -145,7 +148,7 @@ pub const Endpoint = struct {
             default_port;
         if (port == 0) return error.InvalidOtlpEndpoint;
 
-        var out: Endpoint = .{ .scheme = scheme, .port = port };
+        var out: Endpoint = .{ .scheme = scheme, .port = port, .default_target = slash == rest.len };
         @memcpy(out.host_buf[0..host_text.len], host_text);
         out.host_len = @intCast(host_text.len);
         @memcpy(out.target_buf[0..target.len], target);
@@ -196,6 +199,7 @@ pub const Options = struct {
 /// `queued`, `in_flight`, `exported`, `collector_rejected`, `unconfirmed` or
 /// `dropped_export_failed`.
 pub const Stats = struct {
+    signal: enum { spans, data_points } = .spans,
     accepted: u64 = 0,
     /// Accepted by the collector.
     exported: u64 = 0,
@@ -217,19 +221,30 @@ pub const Stats = struct {
 
 /// Writes Prometheus exposition lines for `stats`.
 pub fn formatMetrics(stats: Stats, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    switch (stats.signal) {
+        .spans => try writeMetrics(stats, w, "spans", ""),
+        .data_points => try writeMetrics(stats, w, "data_points", "metrics_"),
+    }
+}
+
+fn writeMetrics(stats: Stats, w: *std.Io.Writer, comptime unit: []const u8, comptime prefix: []const u8) std.Io.Writer.Error!void {
+    const total = "sluice_otlp_export_" ++ unit ++ "_total";
+    const queue = "sluice_otlp_export_queue_" ++ unit;
+    const failures = "sluice_otlp_export_" ++ prefix ++ "failed_attempts_total";
+    const warnings = "sluice_otlp_export_" ++ prefix ++ "partial_success_warnings_total";
     try w.print(
-        "# TYPE sluice_otlp_export_spans_total counter\n" ++
-            "sluice_otlp_export_spans_total{{outcome=\"exported\"}} {d}\n" ++
-            "sluice_otlp_export_spans_total{{outcome=\"collector_rejected\"}} {d}\n" ++
-            "sluice_otlp_export_spans_total{{outcome=\"unconfirmed\"}} {d}\n" ++
-            "sluice_otlp_export_spans_total{{outcome=\"dropped_queue_full\"}} {d}\n" ++
-            "sluice_otlp_export_spans_total{{outcome=\"dropped_export_failed\"}} {d}\n" ++
-            "# TYPE sluice_otlp_export_failed_attempts_total counter\n" ++
-            "sluice_otlp_export_failed_attempts_total {d}\n" ++
-            "# TYPE sluice_otlp_export_partial_success_warnings_total counter\n" ++
-            "sluice_otlp_export_partial_success_warnings_total {d}\n" ++
-            "# TYPE sluice_otlp_export_queue_spans gauge\n" ++
-            "sluice_otlp_export_queue_spans {d}\n",
+        "# TYPE " ++ total ++ " counter\n" ++
+            total ++ "{{outcome=\"exported\"}} {d}\n" ++
+            total ++ "{{outcome=\"collector_rejected\"}} {d}\n" ++
+            total ++ "{{outcome=\"unconfirmed\"}} {d}\n" ++
+            total ++ "{{outcome=\"dropped_queue_full\"}} {d}\n" ++
+            total ++ "{{outcome=\"dropped_export_failed\"}} {d}\n" ++
+            "# TYPE " ++ failures ++ " counter\n" ++
+            failures ++ " {d}\n" ++
+            "# TYPE " ++ warnings ++ " counter\n" ++
+            warnings ++ " {d}\n" ++
+            "# TYPE " ++ queue ++ " gauge\n" ++
+            queue ++ " {d}\n",
         .{
             stats.exported,                 stats.collector_rejected,       stats.unconfirmed,
             stats.dropped_queue_full,       stats.dropped_export_failed,    stats.failed_attempts,
@@ -249,11 +264,7 @@ pub const response_bytes_max = 16 * 1024;
 const response_parse_bytes_max = 32 * 1024;
 
 /// A valid `ExportTraceServiceResponse` for one batch.
-const Reply = struct {
-    rejected: u32 = 0,
-    /// `errorMessage` set while no span was rejected.
-    warning: bool = false,
-};
+const Reply = proto.Reply;
 
 const Outcome = union(enum) {
     /// 2xx with a complete and valid response body.
@@ -443,6 +454,20 @@ fn ms(n: u32) std.Io.Timeout {
 /// Fixed-capacity export queue plus the state of its single delivery worker.
 /// Keep at a stable address: `run` and `offer` share it across threads.
 pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type {
+    return ExporterFor(.json, queue_capacity, batch_max);
+}
+
+pub fn ProtoSpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type {
+    return ExporterFor(.traces, queue_capacity, batch_max);
+}
+
+/// Stats count data points. Explicit endpoint paths override /v1/metrics.
+pub fn MetricExporter(comptime queue_capacity: u32, comptime batch_max: u32) type {
+    return ExporterFor(.metrics, queue_capacity, batch_max);
+}
+
+fn ExporterFor(comptime encoding: Encoding, comptime queue_capacity: u32, comptime batch_max: u32) type {
+    const Record = if (encoding == .metrics) proto.Point else SpanRecord;
     comptime {
         assert(queue_capacity > 0 and std.math.isPowerOfTwo(queue_capacity));
         assert(batch_max > 0 and batch_max <= queue_capacity);
@@ -455,7 +480,7 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
 
         // Shared with producers; guarded by `lock`.
         lock: std.atomic.Value(u32) = .init(0),
-        items: [queue_capacity]SpanRecord = undefined,
+        items: [queue_capacity]Record = undefined,
         head: u32 = 0,
         tail: u32 = 0,
         stopping: bool = false,
@@ -468,7 +493,7 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
         gpa: std.mem.Allocator,
         endpoint: Endpoint,
         options: Options,
-        batch: [batch_max]SpanRecord = undefined,
+        batch: [batch_max]Record = undefined,
         body: [body_bytes_max]u8 = undefined,
         backoff_ms: u32 = 0,
         /// Collector-requested delay before the next attempt.
@@ -499,6 +524,11 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
                 .options = options,
                 .resolver = .{ .command = command, .environ = options.resolver_environ },
             };
+            if (encoding == .metrics and endpoint.default_target) {
+                const path = "/v1/metrics";
+                @memcpy(self.endpoint.target_buf[0..path.len], path);
+                self.endpoint.target_len = path.len;
+            }
         }
 
         fn acquire(self: *Self) void {
@@ -515,8 +545,9 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
         }
 
         /// Copies `rec` into the export queue. Never blocks on the worker or the
-        /// network; returns false when the span was dropped.
-        pub fn offer(self: *Self, io: std.Io, rec: SpanRecord) bool {
+        /// network. Invalid metric points are rejected before queue admission.
+        pub fn offer(self: *Self, io: std.Io, rec: Record) bool {
+            if (encoding == .metrics and !rec.valid()) return false;
             self.acquire();
             const depth = self.tail -% self.head;
             if (self.stopping or depth >= queue_capacity) {
@@ -537,6 +568,7 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
             self.acquire();
             defer self.release();
             var out = self.counts;
+            if (encoding == .metrics) out.signal = .data_points;
             out.queued = self.tail -% self.head;
             return out;
         }
@@ -655,8 +687,13 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
         }
 
         fn deliver(self: *Self, io: std.Io, n: u32) std.Io.Cancelable!void {
-            const len = (telemetry.formatOtlpJsonBatch(self.options.service_name, self.batch[0..n], &self.body) catch unreachable).len;
-            const body = self.body[0..len];
+            const service = self.options.service_name;
+            const records = self.batch[0..n];
+            const body = switch (encoding) {
+                .json => self.body[0..(telemetry.formatOtlpJsonBatch(service, records, &self.body) catch unreachable).len],
+                .traces => proto.traces(service, records, &self.body) catch unreachable,
+                .metrics => proto.metrics(service, records, &self.body) catch unreachable,
+            };
             var attempt: u32 = 0;
             while (true) : (attempt += 1) {
                 const delay = @max(self.backoff_ms, self.hold_ms);
@@ -773,7 +810,7 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
                 self.dial.word.store(Dial.finished, .release);
                 io.futexWake(u32, &self.dial.word.raw, 1);
             }
-            return exchange(io, self.gpa, &self.endpoint, &self.roots, &self.resolver, &self.dial, &self.session, deadline, body, sent, &self.scratch) catch .{ .retry = 0 };
+            return exchange(encoding, io, self.gpa, &self.endpoint, &self.roots, &self.resolver, &self.dial, &self.session, deadline, body, sent, &self.scratch) catch .{ .retry = 0 };
         }
     };
 }
@@ -782,6 +819,7 @@ pub fn SpanExporter(comptime queue_capacity: u32, comptime batch_max: u32) type 
 /// Every error is a resolution, transport, TLS or framing failure of this
 /// attempt.
 fn exchange(
+    encoding: Encoding,
     io: std.Io,
     gpa: std.mem.Allocator,
     endpoint: *const Endpoint,
@@ -817,7 +855,7 @@ fn exchange(
     const w = session.writer();
     try w.print("POST {s} HTTP/1.1\r\nhost: {s}:{d}\r\n", .{ endpoint.path(), endpoint.host_buf[0..endpoint.host_len], endpoint.port });
     try w.print("user-agent: sluice-otlp-exporter\r\nconnection: close\r\naccept-encoding: identity\r\n" ++
-        "content-type: application/json\r\ncontent-length: {d}\r\n\r\n", .{body.len});
+        "content-type: {s}\r\ncontent-length: {d}\r\n\r\n", .{ if (encoding == .json) "application/json" else "application/x-protobuf", body.len });
     try w.writeAll(body);
     try session.flush();
 
@@ -853,10 +891,13 @@ fn exchange(
     if (framed and session.http.state != .ready) return error.ResponseTruncated;
     session.finish();
     // A complete body that cannot be read here proves nothing about the batch.
-    if (final.encoded and len != 0) return .unconfirmed;
-    // A close-delimited body can only prove completeness by parsing as a whole document.
-    if (!framed and std.mem.trim(u8, scratch.body[0..len], " \t\r\n").len == 0) return .unconfirmed;
-    const reply = parseExportResponse(scratch.body[0..len], sent, &scratch.parse) catch return .unconfirmed;
+    if (final.encoded) return .unconfirmed;
+    // Empty protobuf encodes an ExportResponse with no partial success.
+    if (encoding == .json and !framed and std.mem.trim(u8, scratch.body[0..len], " \t\r\n").len == 0) return .unconfirmed;
+    const reply = if (encoding == .json)
+        parseExportResponse(scratch.body[0..len], sent, &scratch.parse) catch return .unconfirmed
+    else
+        proto.reply(scratch.body[0..len], sent) catch return .unconfirmed;
     return .{ .delivered = reply };
 }
 
@@ -1309,6 +1350,7 @@ test "export responses report accepted, rejected and warned spans" {
 const Collector = struct {
     const Mode = enum(u8) {
         ok,
+        protobuf,
         early_hints,
         encoded_success,
         encoded_failure,
@@ -1342,6 +1384,7 @@ const Collector = struct {
         truncated,
         /// No framing and an empty body before close.
         unframed_empty,
+        encoded_empty,
         unavailable,
     };
 
@@ -1424,6 +1467,7 @@ const Collector = struct {
                 try out.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{{}}", .{n});
                 try out.splatByteAll(' ', n - 2);
             },
+            .protobuf => try out.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x0a\x02\x08\x01"),
             .ok => try out.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"),
             .partial => for ([_][]const u8{
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -1457,6 +1501,7 @@ const Collector = struct {
             },
             .truncated => try out.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{\"partialSuccess\":"),
             .unframed_empty => try out.writeAll("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"),
+            .encoded_empty => try out.writeAll("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n"),
         }
     }
 };
@@ -1526,6 +1571,57 @@ fn expectReaped(exporter: anytype) !void {
 
 fn launches(exporter: anytype) u32 {
     return exporter.resolver.launches.load(.acquire);
+}
+
+test "OTLP protobuf workers send each signal to its own path and account rejected points" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const collector = try startCollector(io, gpa);
+    defer gpa.destroy(collector);
+    defer collector.server.deinit(io);
+    var task = try io.concurrent(Collector.serve, .{ collector, io });
+    defer task.cancel(io);
+    var buf: [80]u8 = undefined;
+    const endpoint = try Endpoint.parse(try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}", .{collector.port()}));
+    inline for (.{ ProtoSpanExporter(4, 2), MetricExporter(4, 2) }, 0..) |Exporter, i| {
+        collector.mode.store(.protobuf, .release);
+        const exporter = try gpa.create(Exporter);
+        defer gpa.destroy(exporter);
+        try exporter.configure(gpa, endpoint, .{});
+        if (i == 0) {
+            try std.testing.expect(exporter.offer(io, delivery_span));
+            try std.testing.expect(exporter.offer(io, delivery_span));
+        } else {
+            try std.testing.expect(exporter.offer(io, try proto.Point.gauge("depth", 123, -2)));
+            var scrape: [1024]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&scrape);
+            try formatMetrics(exporter.stats(), &writer);
+            try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "sluice_otlp_export_queue_data_points 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "spans") == null);
+            try std.testing.expect(exporter.offer(io, try proto.Point.counter("requests", 10, 123, 7)));
+        }
+        var worker = try io.concurrent(Exporter.run, .{ exporter, io });
+        defer exporter.shutdown(io, &worker);
+        try waitStats(io, exporter, "exported", 1);
+        try std.testing.expectEqual(1, exporter.stats().collector_rejected);
+        try expectHeader(collector, io, if (i == 0) "POST /v1/traces " else "POST /v1/metrics ");
+        try expectHeader(collector, io, "content-type: application/x-protobuf");
+        collector.mode.store(.unframed_empty, .release);
+        for (0..2) |_| {
+            const record = if (i == 0) delivery_span else try proto.Point.gauge("depth", 124, 3);
+            try std.testing.expect(exporter.offer(io, record));
+        }
+        try waitStats(io, exporter, "exported", 3);
+        try std.testing.expectEqual(0, exporter.stats().unconfirmed);
+        collector.mode.store(.encoded_empty, .release);
+        for (0..2) |_| {
+            const record = if (i == 0) delivery_span else try proto.Point.gauge("depth", 125, 4);
+            try std.testing.expect(exporter.offer(io, record));
+        }
+        try waitStats(io, exporter, "unconfirmed", 2);
+        try std.testing.expectEqual(3, exporter.stats().exported);
+        try expectBalanced(exporter.stats());
+    }
 }
 
 test "worker accounts complete, partial, warned and invalid collector replies" {

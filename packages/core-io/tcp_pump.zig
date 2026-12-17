@@ -1039,13 +1039,17 @@ test "TcpPump stepPoll flushes queued responses after peer write half-close acro
     cli_c_open = false;
 
     var closed_c: ?CloseReason = null;
-    for (0..30) |step_i| {
-        pump.send(cid_c, "write-into-rst") catch {};
-        pump.stepPoll(io, &listener, 5, 850_000_000 + @as(i64, @intCast(step_i)) * 1_000_000);
+    // A writable socket can return immediately on every poll before the
+    // loopback stack delivers the RST. Bound the wait by real elapsed time.
+    const reset_start = std.Io.Clock.awake.now(io).nanoseconds;
+    while (std.Io.Clock.awake.now(io).nanoseconds - reset_start < std.time.ns_per_s) {
+        try pump.send(cid_c, "write-into-rst");
+        pump.stepPoll(io, &listener, 5, 850_000_000);
         while (pump.pollEvent()) |ev| {
             if (ev == .closed) closed_c = ev.closed.reason;
         }
         if (closed_c != null) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
     }
     try std.testing.expectEqual(@as(?CloseReason, .peer_eof), closed_c);
     try std.testing.expectEqual(@as(u32, 0), pump.activeCount());

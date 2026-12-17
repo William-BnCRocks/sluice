@@ -58,8 +58,14 @@ test "TlsPump completes real TLS 1.3 HTTP/1.1 exchange deterministically inside 
     });
 
     var app: TestApp = .{};
-    var pump = try TlsPump(4, 16).init(io, .{ .idle_timeout_ns = 10_000_000_000 });
+    var pump = try TlsPump(4, 16).init(io, .{
+        .idle_timeout_ns = 10_000_000_000,
+        .groups = "X25519",
+        .enable_h2 = false,
+        .alpn_protocol = "http/1.1",
+    });
     defer pump.deinit();
+    _ = try pump.rotateEphemeralLeaf("localhost", "DNS:localhost", 2);
 
     var sim = core_io.SimNet(128).init(0x51C3_0037, .{
         .drop_pct = 0,
@@ -73,6 +79,7 @@ test "TlsPump completes real TLS 1.3 HTTP/1.1 exchange deterministically inside 
     defer c.SSL_CTX_free(cli_ctx);
     const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
     defer c.SSL_free(cli_ssl);
+    try @import("tls").ctx.setClientAlpn(cli_ssl, "http/1.1");
     var cli_int: ?*c.BIO = null;
     var cli_net: ?*c.BIO = null;
     try std.testing.expectEqual(@as(c_int, 1), c.BIO_new_bio_pair(&cli_int, bio_buf_bytes, &cli_net, bio_buf_bytes));
@@ -81,6 +88,7 @@ test "TlsPump completes real TLS 1.3 HTTP/1.1 exchange deterministically inside 
     c.SSL_set_connect_state(cli_ssl);
 
     const conn_id = try pump.openConn(0);
+    try std.testing.expect(pump.negotiatedGroupId(conn_id) == null);
     var req_sent = false;
     var resp_buf: [2048]u8 = undefined;
     var resp_len: usize = 0;
@@ -113,7 +121,11 @@ test "TlsPump completes real TLS 1.3 HTTP/1.1 exchange deterministically inside 
         }
         while (pump.pollEvent()) |ev| {
             switch (ev) {
-                .http_request => |req_ev| try pump.dispatchApp(TestApp, &app, null, req_ev, &scratch),
+                .http_request => |req_ev| {
+                    try std.testing.expectEqualStrings("http/1.1", @import("tls").ctx.selectedAlpn(cli_ssl));
+                    try std.testing.expectEqual(0x001d, pump.negotiatedGroupId(req_ev.conn_id).?);
+                    try pump.dispatchApp(TestApp, &app, null, req_ev, &scratch);
+                },
                 else => {},
             }
         }

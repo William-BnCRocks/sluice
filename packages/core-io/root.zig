@@ -4,6 +4,7 @@
 //! Zero dynamic memory allocation on the hot path; all bounds explicit.
 
 const std = @import("std");
+pub const proxy_v1 = @import("proxy_v1.zig");
 pub const proxy_v2 = @import("proxy_v2.zig");
 pub const listen_fds = @import("listen_fds.zig");
 pub const udp_offload = @import("udp_offload.zig");
@@ -1108,6 +1109,7 @@ test "SimNet enforces Xoshiro256++ draw order, (deliver_at_ns, seq) ordering, Qu
 
 test {
     _ = @import("sim_faults_test.zig");
+    _ = proxy_v1;
     _ = proxy_v2;
     _ = listen_fds;
     _ = udp_offload;

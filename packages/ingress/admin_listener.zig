@@ -831,6 +831,8 @@ test "AdminListener default storage survives contention and drain, and releases 
     errdefer first.deinit(io);
     var client = try core_io.os_driver.TcpStream.connectIp(io, first.tcp.?.boundIp());
     defer client.close(io);
+    // Loopback connect can complete before the listener's accept queue is readable.
+    try t.expect(first.tcp.?.waitReadable(1000));
     const peer = first.allocSlot().?;
     peer.sock = switch (core_io.poller.acceptNonBlocking(first.listenHandle())) {
         .accepted => |fd| fd,
@@ -873,6 +875,7 @@ test "prebound admin literals lease storage on tick and isolate peers through dr
     defer first.deinit(io);
     var silent = try core_io.os_driver.TcpStream.connectIp(io, first.tcp.?.boundIp());
     defer silent.close(io);
+    try t.expect(first.tcp.?.waitReadable(1000));
     first.tick(io, pump, &app, null);
     try t.expect(first.tcp.?.non_blocking and first.hasActivePeers());
     const peer = &first.storage.slots[0];
@@ -888,6 +891,7 @@ test "prebound admin literals lease storage on tick and isolate peers through dr
     defer next.deinit(io);
     var queued = try core_io.os_driver.TcpStream.connectIp(io, next.tcp.?.boundIp());
     defer queued.close(io);
+    try t.expect(next.tcp.?.waitReadable(1000));
     peer.deadline_ns = std.math.minInt(i96);
     next.tick(io, pump, &app, null);
     try t.expect(!next.hasActivePeers() and peer.active and peer.sock == fd);

@@ -73,11 +73,14 @@ jobs:
       - name: Run tests (-Dprofile=${{ matrix.profile }})
         run: zig build test -Dprofile=${{ matrix.profile }} --summary all
 
+      - name: Verify both HTTP/1 clients without the full protocol stack
+        if: matrix.profile == 'tls' || matrix.profile == 'h2'
+        run: |
+          zig build -Dprofile=${{ matrix.profile }}
+          python3 tests/cli_framing.py zig-out/bin/sluice-client zig-out/bin/sluice-load
       - name: Verify static CORS in the HTTP/1-only TLS profile
         if: matrix.profile == 'tls'
-        run: |
-          zig build -Dprofile=tls
-          python3 tests/static_cors.py zig-out/bin/sluice-server --http1-only
+        run: python3 tests/static_cors.py zig-out/bin/sluice-server --http1-only
 
       - name: Exercise QUIC with an explicit protocol override
         if: matrix.profile == 'tls' || matrix.profile == 'h2'

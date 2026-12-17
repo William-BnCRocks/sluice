@@ -205,7 +205,13 @@ pub const QueuedProxyHandoff = struct {
             .canceled => {},
             .failed => |status| {
                 self.pump.touchConn(job.ev.conn_id, touch_ns);
-                const msg: []const u8 = if (status == 504) "gateway timeout" else if (status == 503) "service unavailable" else if (status == 400) "bad request" else "bad gateway";
+                const msg: []const u8 = switch (status) {
+                    504 => "gateway timeout",
+                    503 => "service unavailable",
+                    413 => "payload too large",
+                    400 => "bad request",
+                    else => "bad gateway",
+                };
                 proxyFailure(&observation, self.pump, job.ev, job.method, status, msg);
             },
         }

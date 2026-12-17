@@ -154,6 +154,11 @@ test "TURN fixture expiry follows wall time at admission, independent of pump ti
     var buf: [512]u8 = undefined;
     const raw = "GET /webrtc/turn-credentials HTTP/1.1\r\nHost: localhost\r\n\r\n";
     var observation = state.Observation.begin(std.testing.io);
+    var control: state.Control = .{};
+    observation.control = &control;
+    try std.testing.expectEqual(503, app.dispatchRawWithContext(raw, null, 42, &observation, &buf).status);
+    try control.startTurnFixture(std.testing.io);
+    defer control.stopTurnFixture();
     for ([_]i64{ 1_800_000_000, 1_900_000_000 }) |now| {
         observation.admission.epoch_ns = now * std.time.ns_per_s + 123;
         const resp = app.dispatchRawWithContext(raw, null, 42, &observation, &buf);
@@ -164,6 +169,11 @@ test "TURN fixture expiry follows wall time at admission, independent of pump ti
         try std.testing.expect(std.mem.indexOf(u8, resp.body.slice, "\"fixture\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, resp.body.slice, "\"ttl\":3600") != null);
     }
+    const previous = control.turn_fixture_key;
+    control.stopTurnFixture();
+    try std.testing.expectEqual(@as([32]u8, @splat(0)), control.turn_fixture_key);
+    try control.startTurnFixture(std.testing.io);
+    try std.testing.expect(!std.mem.eql(u8, &previous, &control.turn_fixture_key));
 }
 
 test "admin replies retain their own formatted response until consumed" {
@@ -249,6 +259,7 @@ test "revocation sync takes the operator serial forms and refuses invalid serial
     var buf: [512]u8 = undefined;
     const Case = struct { target: []const u8, status: u16, body: []const u8 };
     for ([_]Case{
+        .{ .target = "/admin/cluster/revoke-sync/2/702", .status = 409, .body = "{\"applied_version\":0,\"expected_version\":1}" },
         .{ .target = "/admin/cluster/revoke-sync/1/0", .status = 400, .body = "invalid serial" },
         .{ .target = "/admin/cluster/revoke-sync/1/0x", .status = 400, .body = "invalid serial" },
         .{ .target = "/admin/cluster/revoke-sync/1/0x0000", .status = 400, .body = "invalid serial" },
@@ -257,6 +268,7 @@ test "revocation sync takes the operator serial forms and refuses invalid serial
         .{ .target = "/admin/cluster/revoke-sync/1/0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", .status = 400, .body = "invalid serial" },
         .{ .target = "/admin/cluster/revoke-sync/1/701", .status = 200, .body = "{\"applied_version\":1,\"added\":1,\"revoked_count\":1}" },
         .{ .target = "/admin/cluster/revoke-sync/2/0", .status = 400, .body = "invalid serial" },
+        .{ .target = "/admin/cluster/revoke-sync/3/703", .status = 409, .body = "{\"applied_version\":1,\"expected_version\":2}" },
         // A full 20-byte serial in hex.
         .{ .target = "/admin/cluster/revoke-sync/2/0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", .status = 200, .body = "{\"applied_version\":2,\"added\":1,\"revoked_count\":2}" },
         // Stale and repeated deltas are acknowledged without change.

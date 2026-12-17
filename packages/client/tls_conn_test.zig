@@ -284,6 +284,7 @@ test "TlsClientContext and TlsClientConnection reuse one TLS 1.3 connection acro
         });
         defer conn.deinit();
 
+        try std.testing.expect(conn.negotiatedGroupId() != null);
         const expected_bodies = [_][]const u8{ "req-1", "req-2", "req-3" };
         for (expected_bodies, 0..) |expected, idx| {
             var reach: root.AbortReach = .after_request_write;

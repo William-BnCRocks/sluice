@@ -60,12 +60,18 @@ pub fn turnCredsHandler(ctx: *const http_server.RequestContext) http_server.Resp
         return .{ .status = 503, .body = .{ .slice = "request time unavailable" } };
     const now = @divFloor(observation.admission.epoch_ns, std.time.ns_per_s);
     const ttl = 3600;
-    const creds = webrtc.generateTurnCredentials("sluice-turn-shared-secret", "sluice-peer", now, ttl) catch
-        return .{ .status = 500, .body = .{ .slice = "turn error" } };
     const control = observation.control;
     control.lockState();
+    if (!control.turn_fixture_ready) {
+        control.unlockState();
+        return .{ .status = 503, .body = .{ .slice = "turn fixture unavailable" } };
+    }
+    var key = control.turn_fixture_key;
+    defer std.crypto.secureZero(u8, &key);
     const media_port = control.webrtc_session.local_port;
     control.unlockState();
+    const creds = webrtc.generateTurnCredentials(&key, "sluice-peer", now, ttl) catch
+        return .{ .status = 500, .body = .{ .slice = "turn error" } };
     const body = std.fmt.bufPrint(
         ctx.scratch,
         "{{\"fixture\":true,\"username\":\"{s}\",\"password\":\"{s}\",\"ttl\":{d},\"media_udp_port\":{d},\"uris\":[\"turn:127.0.0.1:3478?transport=udp\"]}}",
@@ -207,6 +213,15 @@ pub fn adminHandler(ctx: *const http_server.RequestContext) http_server.Response
             .{ .version = ver, .serial_bytes = &.{serial} },
             &control.revocations,
         ) catch |err| switch (err) {
+            error.VersionGap => {
+                const applied = control.revocation_sync.applied_version;
+                const body = std.fmt.bufPrint(
+                    ctx.scratch,
+                    "{{\"applied_version\":{d},\"expected_version\":{d}}}",
+                    .{ applied, applied + 1 },
+                ) catch return .{ .status = 500, .body = .{ .slice = "cluster buffer full" } };
+                return .{ .status = 409, .content_type = "application/json", .body = .{ .slice = body } };
+            },
             error.InvalidSerial => return .{ .status = 400, .body = .{ .slice = "invalid serial" } },
             error.RevocationListFull => return .{ .status = 500, .body = .{ .slice = "revocation list full" } },
         };

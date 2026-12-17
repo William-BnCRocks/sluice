@@ -92,6 +92,7 @@ pub const Iterator = struct {
             const line_end = std.mem.findPos(u8, self.data, line_start, "\r\n") orelse
                 return error.MalformedPart;
             const line = self.data[line_start..line_end];
+            if (std.mem.findAny(u8, line, "\r\n") != null) return error.MalformedPart;
             if (line.len == 0) {
                 line_start = line_end + 2;
                 break;
@@ -117,9 +118,11 @@ pub const Iterator = struct {
         if (part.name.len == 0) return error.MalformedPart;
 
         const body_start = line_start;
-        const following = findDelimiterLine(self.data, body_start, marker) orelse
+        // Include the blank line's CRLF in the scan to detect a delimiter
+        // that would borrow it. Even an empty body needs its own separator.
+        const following = findDelimiterLine(self.data, body_start - 2, marker) orelse
             return error.MalformedPart;
-        assert(following.crlf >= body_start);
+        if (following.crlf < body_start) return error.MalformedPart;
         part.body = self.data[body_start..following.crlf];
 
         self.pos = following.line.end;
@@ -684,6 +687,33 @@ test "multipart delimiter lines must be exact" {
 
     var it_missing = try Iterator.init("b", "--bc\r\n");
     try std.testing.expectError(error.MalformedPart, it_missing.next());
+}
+
+test "multipart rejects a delimiter that borrows the header terminator" {
+    const prefix = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n";
+    inline for (.{
+        "--b\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\nsecret\r\n--b--\r\n",
+        "--b--\r\n",
+        "--b-- \t",
+    }) |suffix| {
+        var it = try Iterator.init("b", prefix ++ suffix);
+        try std.testing.expectError(error.MalformedPart, it.next());
+    }
+    // A near match and bare line breaks remain legal body bytes.
+    const data = "--b--x\rvalue\n";
+    var it = try Iterator.init("b", prefix ++ data ++ "\r\n--b--");
+    try std.testing.expectEqualStrings(data, (try it.next()).?.body);
+}
+
+test "multipart rejects bare CR or LF in part headers" {
+    inline for (.{
+        "Content-Disposition: form-data; name=\"first\nsecond\"",
+        "Content-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain\rvalue",
+        "X-Foo: x\ny\r\nContent-Disposition: form-data; name=\"a\"",
+    }) |headers| {
+        var it = try Iterator.init("b", "--b\r\n" ++ headers ++ "\r\n\r\nv\r\n--b--");
+        try std.testing.expectError(error.MalformedPart, it.next());
+    }
 }
 
 test "multipart headers stay within their part" {

@@ -149,33 +149,34 @@ pub const RevocationDelta = struct {
     serial_bytes: []const []const u8 = &.{},
 };
 
-/// Applies monotonic cluster-wide mTLS revocation deltas to a local `tls.RevocationList`.
+/// Applies consecutive cluster-wide mTLS revocation deltas starting at version 1.
 pub const RevocationSync = struct {
     applied_version: u64 = 0,
 
-    /// Keeps the original u64 delta API and error set. Malformed deltas are
-    /// ignored as a whole and leave the version available for a corrected retry.
+    /// Deprecated. Use applyCheckedDelta to distinguish invalid serials and
+    /// version gaps from a replay. This compatibility API returns zero for
+    /// either error, leaving both the list and applied version unchanged.
     pub fn applyDelta(
         self: *RevocationSync,
         delta: RevocationDelta,
         target: *tls.RevocationList,
     ) error{RevocationListFull}!u32 {
         return self.applyCheckedDelta(delta, target) catch |err| switch (err) {
-            error.InvalidSerial => 0,
+            error.InvalidSerial, error.VersionGap => 0,
             error.RevocationListFull => error.RevocationListFull,
         };
     }
 
-    /// Returns the number of newly installed wildcard revocations. A stale
-    /// version is ignored. Errors leave the list and version untouched; a
-    /// delta with any invalid serial fails with `InvalidSerial`, even if it
-    /// would also overflow the list.
+    /// Returns the number of newly installed wildcard revocations. Replays
+    /// return zero. On VersionGap, retry from applied_version + 1. Errors
+    /// leave both the list and version untouched.
     pub fn applyCheckedDelta(
         self: *RevocationSync,
         delta: RevocationDelta,
         target: *tls.RevocationList,
-    ) error{ InvalidSerial, RevocationListFull }!u32 {
+    ) error{ InvalidSerial, RevocationListFull, VersionGap }!u32 {
         if (delta.version <= self.applied_version) return 0;
+        if (delta.version != self.applied_version + 1) return error.VersionGap;
         // The wire endpoint submits one parsed serial. A single list operation
         // is already atomic and does not need a copy of the list.
         const added = if (delta.serials.len == 0 and delta.serial_bytes.len == 1)
@@ -335,6 +336,57 @@ test "StekRing rotates 3-slot keys, retains decrypt history, and wipes evicted s
     ring.wipeAll();
     try std.testing.expect(ring.currentEncryptKey() == null);
     try std.testing.expectEqualSlices(u8, &@as([stek_key_bytes]u8, @splat(0)), &ring.slots[0].key);
+}
+
+test "RevocationSync rejects gaps until each missing delta has been replayed" {
+    const t = std.testing;
+    var sync = RevocationSync{};
+    var list = tls.RevocationList{};
+    const first = RevocationDelta{ .version = 1, .serials = &.{101} };
+    const second = RevocationDelta{ .version = 2, .serial_bytes = &.{"\xca"} };
+    try t.expectError(error.VersionGap, sync.applyCheckedDelta(second, &list));
+    try t.expectEqual(0, sync.applied_version);
+    try t.expectEqual(0, list.count);
+    try t.expectEqual(1, try sync.applyCheckedDelta(first, &list));
+    try t.expectError(error.VersionGap, sync.applyCheckedDelta(.{ .version = 3, .serials = &.{303} }, &list));
+    try t.expectEqual(1, sync.applied_version);
+    try t.expect(!list.isRevoked(303));
+    try t.expectEqual(1, try sync.applyCheckedDelta(second, &list));
+    try t.expectEqual(0, try sync.applyCheckedDelta(first, &list));
+    try t.expectEqual(0, try sync.applyCheckedDelta(second, &list));
+    try t.expectEqual(2, sync.applied_version);
+    try t.expectEqual(2, list.count);
+    try t.expect(list.isRevokedWildcard(101));
+    try t.expect(list.isRevokedWildcard(202));
+}
+
+test "RevocationSync replays the last representable version without wrapping" {
+    const t = std.testing;
+    const last = std.math.maxInt(u64);
+    var sync = RevocationSync{ .applied_version = last - 1 };
+    var list = tls.RevocationList{};
+    const final = RevocationDelta{ .version = last, .serials = &.{42} };
+    try t.expectEqual(1, try sync.applyCheckedDelta(final, &list));
+    try t.expectEqual(0, try sync.applyCheckedDelta(final, &list));
+    try t.expectEqual(0, try sync.applyCheckedDelta(.{ .version = 0, .serials = &.{43} }, &list));
+    try t.expectEqual(last, sync.applied_version);
+    try t.expectEqual(1, list.count);
+}
+
+test "legacy malformed batches do not allow a later version to bypass the corrected retry" {
+    const t = std.testing;
+    var sync = RevocationSync{};
+    var list = tls.RevocationList{};
+    const too_long: [tls.serial_bytes_max + 1]u8 = @splat(1);
+    try t.expectEqual(0, try sync.applyDelta(.{ .version = 1, .serials = &.{ 42, 0 } }, &list));
+    try t.expectEqual(0, try sync.applyDelta(.{ .version = 1, .serials = &.{42}, .serial_bytes = &.{&too_long} }, &list));
+    const later: error{RevocationListFull}!u32 = sync.applyDelta(.{ .version = 2, .serials = &.{43} }, &list);
+    try t.expectEqual(0, try later);
+    try t.expectEqual(0, sync.applied_version);
+    try t.expectEqual(0, list.count);
+    try t.expectEqual(1, try sync.applyDelta(.{ .version = 1, .serials = &.{42} }, &list));
+    try t.expectEqual(1, try sync.applyDelta(.{ .version = 2, .serials = &.{43} }, &list));
+    try t.expectEqual(2, list.count);
 }
 
 test "RevocationSync applies monotonic mTLS revocation deltas idempotently" {
