@@ -408,22 +408,16 @@ pub fn isLoopbackSocketPosix(fd: i32) bool {
 
 /// Queries the bound local port of an inherited IPv4/IPv6 socket descriptor.
 pub fn queryBoundPortPosix(fd: i32, fallback_port: u16) u16 {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .freestanding) return fallback_port;
-    if (fd < 0) return fallback_port;
-    var sa: std.posix.sockaddr.storage = std.mem.zeroes(std.posix.sockaddr.storage);
-    var sa_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
-    if (std.posix.errno(std.posix.system.getsockname(fd, @ptrCast(&sa), &sa_len)) != .SUCCESS) {
-        return fallback_port;
-    }
-    if (sa.family == std.posix.AF.INET) {
-        const sin: *const std.posix.sockaddr.in = @ptrCast(@alignCast(&sa));
-        return std.mem.bigToNative(u16, sin.port);
-    }
-    if (sa.family == std.posix.AF.INET6) {
-        const sin6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(&sa));
-        return std.mem.bigToNative(u16, sin6.port);
-    }
-    return fallback_port;
+    return (queryBoundIpPosix(fd) orelse return fallback_port).getPort();
+}
+
+pub fn queryBoundIpPosix(fd: i32) ?std.Io.net.IpAddress {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .freestanding) return null;
+    if (fd < 0) return null;
+    var sa: [128]u8 align(@alignOf(std.posix.sockaddr.storage)) = undefined;
+    var sa_len: std.posix.socklen_t = sa.len;
+    if (std.posix.errno(std.posix.system.getsockname(fd, @ptrCast(&sa), &sa_len)) != .SUCCESS) return null;
+    return @import("poller.zig").decodeIpAddressSockaddr(&sa, sa_len);
 }
 
 /// Returns true iff `fd` is a non-abstract, filesystem-bound `AF_UNIX` socket

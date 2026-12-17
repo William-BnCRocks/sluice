@@ -548,60 +548,86 @@ test "the cancelation signal mask is unblocked for workers and restored as inher
     }
 }
 
-test "proxy_relay.handleReverseProxy fails closed on unparsable upstream host without dialing loopback" {
-    const io = std.testing.io;
+test "queued proxy rejects invalid endpoints and expires pending and stalled work" {
+    const t = std.testing;
+    const io = t.io;
+    const queue = state.origin_queue;
+    const Handoff = struct {
+        status: u16 = 0,
+
+        pub fn live(_: *@This(), _: http_server.stream_pump.HttpRequestEvent) bool {
+            return true;
+        }
+        pub fn readRequestBody(_: *@This(), _: *const queue.Job, _: []u8) http_server.stream_pump.RequestBodyRead {
+            return .eof;
+        }
+        pub fn beginStream(_: *@This(), _: *const queue.Job, _: queue.ResponseHead) !void {
+            unreachable;
+        }
+        pub fn canPush(_: *@This(), _: *const queue.Job) bool {
+            unreachable;
+        }
+        pub fn pushBody(_: *@This(), _: *const queue.Job, _: []const u8) !usize {
+            unreachable;
+        }
+        pub fn finishStream(_: *@This(), _: *const queue.Job) void {
+            unreachable;
+        }
+        pub fn abortStream(_: *@This(), _: *const queue.Job) void {
+            unreachable;
+        }
+        pub fn complete(self: *@This(), _: *const queue.Job, result: queue.Result) void {
+            self.status = switch (result) {
+                .failed => |status| status,
+                .canceled => 499,
+            };
+        }
+    };
     var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
     defer listener.close(io);
-
-    var route = http_server.proxy.ProxyRoute{};
-    try route.host.set("app.example.com");
+    const scheduler = try t.allocator.create(queue.Scheduler);
+    defer t.allocator.destroy(scheduler);
+    scheduler.* = .{ .timeout_ns = 100 * std.time.ns_per_ms };
+    var handoff = Handoff{};
+    defer scheduler.deinit(&handoff);
+    const gen: [34]u8 = @splat(0);
+    const req = "GET /slow HTTP/1.1\r\nHost: app.example.com\r\n\r\n";
+    const ev = http_server.stream_pump.HttpRequestEvent{ .conn_id = 1, .slot_idx = 0, .raw_len = req.len, .now_ns = 0 };
+    const admission = state.meters.Admission{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 };
+    var route = http_server.proxy.ProxyRoute{ .upstream_port = listener.bound_addr.port };
     try route.path_prefix.set("/");
     try route.upstream_host.set("unparsable.example.invalid");
-    route.upstream_port = listener.bound_addr.port;
+    try t.expectError(error.InvalidUpstream, scheduler.submit(&route, gen, ev, .GET, req, null, false, admission));
+    try t.expect(!scheduler.busy());
 
-    var out: [4096]u8 = undefined;
-    const req = "GET /hello HTTP/1.1\r\nHost: app.example.com\r\n\r\n";
-    const res = proxy_relay.handleReverseProxy(io, &route, req, .GET, .{ 127, 0, 0, 1 }, &out);
-    try std.testing.expect(!res.valid_upstream);
-    try std.testing.expectEqual(@as(u16, 502), res.status);
-    // Confirm zero loopback connection attempts reached the listener.
-    try std.testing.expect((try listener.acceptIfReady()) == null);
-
-    // Positive control: a valid loopback upstream connects and reaches the same listener.
+    // Expired work must never dial, even if its origin is reachable.
     try route.upstream_host.set("127.0.0.1");
-    var client_conn = try core_io.os_driver.TcpStream.connect(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = listener.bound_addr.port });
-    defer client_conn.close(io);
-    var accepted = (try listener.acceptIfReady()).?;
-    defer accepted.close(io);
-}
+    try scheduler.submit(&route, gen, ev, .GET, req, null, false, admission);
+    scheduler.tick(scheduler.timeout_ns, gen, &handoff);
+    try t.expectEqual(504, handoff.status);
+    try t.expect((try listener.acceptIfReady()) == null);
 
-test "proxy_relay.handleReverseProxyWithTimeouts returns 504 on expired connect deadline and stalled upstream" {
-    const io = std.testing.io;
-    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
-    defer listener.close(io);
-
-    var route = http_server.proxy.ProxyRoute{};
-    try route.host.set("app.example.com");
-    try route.path_prefix.set("/");
-    try route.upstream_host.set("127.0.0.1");
-    route.upstream_port = listener.bound_addr.port;
-
-    var out: [4096]u8 = undefined;
-    const req = "GET /slow HTTP/1.1\r\nHost: app.example.com\r\n\r\n";
-
-    // Connect deadline of 0 ms expires immediately -> 504 Gateway Timeout.
-    const expired_connect = proxy_relay.handleReverseProxyWithTimeouts(io, &route, req, .GET, .{ 127, 0, 0, 1 }, &out, 0, 500);
-    try std.testing.expect(!expired_connect.valid_upstream);
-    try std.testing.expectEqual(@as(u16, 504), expired_connect.status);
-
-    // Accepted connection that never replies hits the bounded I/O deadline -> 504 Gateway Timeout.
-    const stalled = proxy_relay.handleReverseProxyWithTimeouts(io, &route, req, .GET, .{ 127, 0, 0, 1 }, &out, 1_000, 100);
-    try std.testing.expect(!stalled.valid_upstream);
-    try std.testing.expectEqual(@as(u16, 504), stalled.status);
-    if (try listener.acceptIfReady()) |accepted_conn| {
-        var c = accepted_conn;
-        c.close(io);
+    // A fresh job connects but the peer never sends headers.
+    handoff.status = 0;
+    const start = scheduler.timeout_ns;
+    var fresh = admission;
+    fresh.started.nanoseconds = start;
+    try scheduler.submit(&route, gen, ev, .GET, req, null, false, fresh);
+    var accepted: ?core_io.os_driver.TcpStream = null;
+    defer if (accepted) |*conn| conn.close(io);
+    for (0..500) |_| {
+        scheduler.tick(start, gen, &handoff);
+        accepted = try listener.acceptIfReady();
+        if (accepted != null) break;
+        try io.sleep(std.Io.Duration.fromMilliseconds(2), .awake);
     }
+    try t.expect(accepted != null);
+    for (0..4) |_| scheduler.tick(start, gen, &handoff);
+    scheduler.tick(start + scheduler.timeout_ns - 1, gen, &handoff);
+    try t.expectEqual(0, handoff.status);
+    scheduler.tick(start + scheduler.timeout_ns, gen, &handoff);
+    try t.expectEqual(504, handoff.status);
+    try t.expect(!scheduler.busy());
 }
 
 test "ACME rejects invalid issuer hosts, wildcard HTTP-01, and renewal without an issuer" {

@@ -445,7 +445,7 @@ pub fn dispatchPumpRequestWithOptions(
                             proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 400, "invalid upgrade");
                             return;
                         }
-                        const ip = http_server.proxy.parseIpv4OrLocalhost(proxy_route.upstream_host.slice()) orelse {
+                        const address = http_server.proxy.parseEndpoint(proxy_route.upstream_host.slice(), proxy_route.upstream_port) catch {
                             proxy_relay.proxyFailure(&observation, pump, ev, .GET, 502, "bad gateway");
                             return;
                         };
@@ -459,7 +459,7 @@ pub fn dispatchPumpRequestWithOptions(
                         const now_ns: i64 = @intCast(observation.admission.started.nanoseconds);
                         pump.proxyWebSocket(ev, .{
                             .route = proxy_route,
-                            .address = .{ .ip4 = .{ .bytes = ip, .port = proxy_route.upstream_port } },
+                            .address = address,
                             .connect_timeout_ns = timeouts.connect_ns,
                             .io_timeout_ns = timeouts.idle_ns,
                             .deadline_ns = proxy_route.deadlineNs(now_ns),
@@ -476,51 +476,22 @@ pub fn dispatchPumpRequestWithOptions(
                         queued = true;
                         return;
                     }
-                    if (table.queued_origins) |scheduler| {
-                        const gen_tag: [34]u8 = if (table.managed_routes) |*ctrl| ctrl.tag else @splat(0);
-                        scheduler.preparePublication(@intCast(observation.admission.started.nanoseconds), gen_tag, proxy_relay.QueuedProxyHandoff{ .io = io, .pump = pump, .traffic = traffic, .routing = table });
-                        // A successful CORS match is either the configured origin or the configured wildcard.
-                        scheduler.submitView(proxy_route, gen_tag, ev, &request, if (allow_origin != null) cors_origin else null, vary_proxy_origin, observation.admission) catch |err| {
-                            if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
-                            const status: u16 = if (err == error.QueueFull) 503 else if (err == error.RequestTooLarge) 413 else if (err == error.HeadersTooLarge) 431 else if (err == error.InvalidUpstream or err == error.H2Disabled) 502 else 400;
-                            const msg: []const u8 = if (status == 503) "origin queue full" else if (status == 413) "payload too large" else if (status == 431) "headers too large" else if (status == 502) "bad gateway" else "invalid proxy request";
-                            proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, status, msg);
-                            return;
-                        };
-                        queued = true;
-                        return;
-                    }
-                    // Admission can never cross into the synchronous TCP relay.
-                    if (proxy_route.admission_target != null) {
+                    const scheduler = table.queued_origins orelse {
                         if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
-                        proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "admission unavailable");
-                        return;
-                    }
-                    if (ev.body_streaming) {
-                        pump.abortRequestBody(ev.conn_id, ev.stream_id);
-                        proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 413, "payload too large");
-                        return;
-                    }
-                    const proxy_bytes = pump.requestBytes(ev) orelse return;
-                    const slot = opts.responses.acquire() orelse {
-                        const busy = http_server.Response{ .status = 503, .body = .{ .slice = "proxy buffers busy" } };
-                        observation.respond(pump, ev, &busy) catch {};
+                        proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 503, "origin scheduler unavailable");
                         return;
                     };
-                    var up_wire_buf: [32768]u8 = undefined;
-                    const res = proxy_relay.handleReverseProxyAdmittedPeer(
-                        traffic,
-                        io,
-                        proxy_route,
-                        proxy_bytes,
-                        parsed_head.method,
-                        ev.peer_addr,
-                        &up_wire_buf,
-                        proxy_relay.default_connect_timeout_ms,
-                        io_timeout_ms,
-                        @intCast(observation.admission.started.nanoseconds),
-                    );
-                    proxy_relay.relayProxyResult(&observation, pump, ev, parsed_head.method, slot, &up_wire_buf, res, allow_origin, vary_proxy_origin);
+                    const gen_tag: [34]u8 = if (table.managed_routes) |*ctrl| ctrl.tag else @splat(0);
+                    scheduler.preparePublication(@intCast(observation.admission.started.nanoseconds), gen_tag, proxy_relay.QueuedProxyHandoff{ .io = io, .pump = pump, .traffic = traffic, .routing = table });
+                    // A successful CORS match is either the configured origin or the configured wildcard.
+                    scheduler.submitView(proxy_route, gen_tag, ev, &request, if (allow_origin != null) cors_origin else null, vary_proxy_origin, observation.admission) catch |err| {
+                        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                        const status: u16 = if (err == error.QueueFull) 503 else if (err == error.RequestTooLarge) 413 else if (err == error.HeadersTooLarge) 431 else if (err == error.InvalidUpstream or err == error.H2Disabled) 502 else 400;
+                        const msg: []const u8 = if (status == 503) "origin queue full" else if (status == 413) "payload too large" else if (status == 431) "headers too large" else if (status == 502) "bad gateway" else "invalid proxy request";
+                        proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, status, msg);
+                        return;
+                    };
+                    queued = true;
                     return;
                 },
             }

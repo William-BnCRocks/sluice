@@ -140,20 +140,22 @@ def route_meter(request, host, port):
             int(samples.get("sluice_route_requests_canceled_total" + labels, 0)))
 
 
-def check_buffered_completion(origin, request):
+def check_framed_completion(origin, request):
     # Hold the origin socket open until the client has received the complete response.
     for method, response, expected, payload, length in (
         ("HEAD", b"HTTP/1.1 200 OK\r\nContent-Length: 25\r\n\r\n", 200, b"", "25"),
         ("GET", b"HTTP/1.1 204 No Content\r\n\r\n", 204, b"", None),
         ("GET", b"HTTP/1.1 304 Not Modified\r\nContent-Length: 17\r\n\r\n", 304, b"", "17"),
         ("GET", b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 200, b"ok", "2"),
-        ("GET", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", 200, b"ok", "2"),
+        ("GET", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", 200, b"ok", None),
     ):
         release = Event()
         origin.held_response = response, release
         try:
             status, body, _, headers = request("fast.test", "/delayed-close", method)
             assert (status, body, headers.get("Content-Length")) == (expected, payload, length), (response, status, body, headers)
+            if b"Transfer-Encoding: chunked" in response:
+                assert headers.get("Transfer-Encoding") == "chunked"
         finally:
             release.set()
 
@@ -440,7 +442,7 @@ def check_duplex(port, routes, publish, *, early=False):
         assert next(e for e in replies if isinstance(e, StreamEnded)).stream_id == 1
 
 
-def run(binary, baseline, rounds, http2):
+def run(binary, rounds, http2):
     with ExitStack() as stack:
         slow, fast = (stack.enter_context(Origin(label)) for label in ("slow", "fast"))
         for origin in (slow, fast):
@@ -455,8 +457,7 @@ def run(binary, baseline, rounds, http2):
         table = directory / "routes.json"
         timed = dict(routes[0], host="idle.test", idle_timeout_ms=1000, connect_timeout_ms=500)
         initial_routes = [*routes, timed]
-        if baseline:
-            initial_routes.append(dict(timed, host="limited.test", timeout_ms=1000, idle_timeout_ms=60000))
+        initial_routes.append(dict(timed, host="limited.test", timeout_ms=1000, idle_timeout_ms=60000))
         table.write_text(json.dumps({"routes": initial_routes}))
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
@@ -466,10 +467,6 @@ def run(binary, baseline, rounds, http2):
         os.chmod(token_file, 0o600)
         args = [binary, "--port", str(port), "--routes-file", str(table), "--admin-token-file", str(token_file),
                 "--cors-origin", "https://app.example", "--io-timeout-ms", "1500"]
-        if baseline:
-            args.append("--disable-origin-queue")
-        else:
-            args.append("--origin-queue-prototype")
         server = subprocess.Popen(args, stderr=subprocess.PIPE)
 
         def stop():
@@ -520,8 +517,7 @@ def run(binary, baseline, rounds, http2):
                     quick = workers.submit(request, "fast.test")
                     h, q = health.result(), quick.result()
                     assert h[:2] == (200, b"ok") and q[:2] == (200, b"fast")
-                    if not baseline:
-                        assert not slow.release.is_set(), "unrelated requests waited for the slow origin"
+                    assert not slow.release.is_set(), "unrelated requests waited for the slow origin"
                     health_ms.append(h[2] * 1000)
                     fast_ms.append(q[2] * 1000)
                     assert held.result()[:2] == (200, b"slow")
@@ -534,34 +530,37 @@ def run(binary, baseline, rounds, http2):
                               fast_median_ms=round(median(fast_ms), 2),
                               fast_requests=2 * rounds, fast_accepts=fast.accepts, slow_accepts=slow.accepts)), flush=True)
         assert request("idle.test", "/slow-head")[:2] == (200, b"ok")
-        if baseline:
-            # Each fragment refreshes the idle timer, but the complete response is late.
-            assert request("limited.test", "/trickle")[0] == 504
-            assert request("localhost", "/healthz")[:2] == (200, b"ok")
-            check_buffered_completion(fast, request)
         if http2:
             check_head_lengths(port)
-        if not baseline:
-            assert fast.accepts == slow.accepts == 1
-            completed, elapsed, canceled = route_meter(request, "slow.test", slow.server_port)
-            assert completed == rounds and elapsed >= rounds * .4 and canceled == 0
-            for path, method, expected, length in (("/", "HEAD", 200, "25"),
-                                                    ("/unchanged", "GET", 304, "17"),
-                                                    ("/empty", "GET", 204, None)):
-                status, body, _, headers = request("fast.test", path, method)
-                assert (status, body, headers.get("Content-Length")) == (expected, b"", length)
-            status, body, _, headers = request("fast.test", "/headers")
-            assert status == 200 and body == b"fast"
-            assert "Example-One" not in headers and "Example-Two" not in headers
-            status, data, _, fields = request("fast.test", "/wide", headers={"Origin": "https://app.example"})
-            assert (status, len(data)) == (200, 17000), (status, len(data))
-            assert fields["Access-Control-Allow-Origin"] == "https://app.example"
-            assert all(fields[f"Example-{i}"] == "v" * 640 for i in range(20))
-            assert fields["Example-" + "N" * 64] == "present"
-            assert request("fast.test", "/near-cap")[:2] == (200, b"z" * 32720)
-            accepts = fast.accepts
-            assert request("fast.test", "/stale-once")[:2] == (200, b"fast")
-            assert fast.accepts == accepts + 1
+        assert fast.accepts == slow.accepts == 1
+        completed, elapsed, canceled = route_meter(request, "slow.test", slow.server_port)
+        assert completed == rounds and elapsed >= rounds * .4 and canceled == 0
+        for path, method, expected, length in (("/", "HEAD", 200, "25"),
+                                                ("/unchanged", "GET", 304, "17"),
+                                                ("/empty", "GET", 204, None)):
+            status, body, _, headers = request("fast.test", path, method)
+            assert (status, body, headers.get("Content-Length")) == (expected, b"", length)
+        status, body, _, headers = request("fast.test", "/headers")
+        assert status == 200 and body == b"fast"
+        assert "Example-One" not in headers and "Example-Two" not in headers
+        status, data, _, fields = request("fast.test", "/wide", headers={"Origin": "https://app.example"})
+        assert (status, len(data)) == (200, 17000), (status, len(data))
+        assert fields["Access-Control-Allow-Origin"] == "https://app.example"
+        assert all(fields[f"Example-{i}"] == "v" * 640 for i in range(20))
+        assert fields["Example-" + "N" * 64] == "present"
+        assert request("fast.test", "/near-cap")[:2] == (200, b"z" * 32720)
+        accepts = fast.accepts
+        assert request("fast.test", "/stale-once")[:2] == (200, b"fast")
+        assert fast.accepts == accepts + 1
+        check_framed_completion(fast, request)
+        # The proxy has already committed 200 when the total budget expires.
+        try:
+            request("limited.test", "/trickle")
+        except IncompleteRead as exc:
+            assert 0 < len(exc.partial) < 40
+        else:
+            raise AssertionError("trickling body exceeded its total budget")
+        assert request("localhost", "/healthz")[:2] == (200, b"ok")
         slow.release.clear()
         try:
             # http.client deliberately hides a HEAD body. Read the TLS stream to EOF instead.
@@ -573,118 +572,116 @@ def run(binary, baseline, rounds, http2):
                     assert head.startswith(b"HTTP/1.1 504 ") and body == b""
         finally:
             slow.release.set()
-        if not baseline:
-            auth = {"Authorization": "Bearer fixture"}
+        auth = {"Authorization": "Bearer fixture"}
 
-            def publish(next_routes, key):
-                status, _, _, headers = request("localhost", "/admin/routes", headers=auth)
-                assert status == 200
-                publication = {**auth, "If-Match": headers["ETag"], "Idempotency-Key": key}
-                status, _, _, _ = request("localhost", "/admin/routes/apply", "POST", publication,
-                                          json.dumps({"routes": next_routes}).encode())
-                assert status == 200
+        def publish(next_routes, key):
+            status, _, _, headers = request("localhost", "/admin/routes", headers=auth)
+            assert status == 200
+            publication = {**auth, "If-Match": headers["ETag"], "Idempotency-Key": key}
+            status, _, _, _ = request("localhost", "/admin/routes/apply", "POST", publication,
+                                      json.dumps({"routes": next_routes}).encode())
+            assert status == 200
 
-            # Publish a replacement while an admitted request holds its old destination.
-            assert request("localhost", "/admin/spans", headers=auth)[0] == 200  # leave room in the span ring
-            trace_id, parent_id = "abcdef0123456789abcdef0123456789", "1234567890abcdef"
-            traced_headers = {"traceparent": f"00-{trace_id}-{parent_id}-01"}
-            old = route_meter(request, "slow.test", slow.server_port)
-            slow.entered.clear()
-            slow.release.clear()
-            with ThreadPoolExecutor(max_workers=2) as workers:
-                held = workers.submit(request, "slow.test", "/hold", headers=traced_headers)
-                try:
-                    assert slow.entered.wait(3)
-                    assert route_meter(request, "slow.test", slow.server_port) == old
-                    publish([dict(routes[0], upstream_port=fast.server_port), routes[1]], "replace-origin")
-                    assert request("slow.test")[:2] == (200, b"fast")
-                    replacement = route_meter(request, "slow.test", fast.server_port)
-                    assert replacement[0] == 1 and replacement[2] == 0
-                    assert route_meter(request, "slow.test", slow.server_port) == old
-                    # Keep the original upstream open until its admission deadline expires.
-                    status, _, duration, _ = held.result()
-                    assert status == 504 and duration < 3, (status, duration)
-                    count, elapsed, canceled = route_meter(request, "slow.test", slow.server_port)
-                    assert (count, canceled) == (old[0] + 1, old[2]) and elapsed - old[1] >= 1.3
-                    assert route_meter(request, "slow.test", fast.server_port) == replacement
-                    for _ in range(5):
-                        exported = json.loads(request("localhost", "/admin/spans", headers=auth)[1])
-                        spans = exported["resourceSpans"][0]["scopeSpans"][0]["spans"]
-                        traced = next((span for span in spans if span["traceId"] == trace_id), None)
-                        if traced:
-                            break
-                    assert traced and traced["parentSpanId"] == parent_id
-                    assert int(traced["endTimeUnixNano"]) - int(traced["startTimeUnixNano"]) >= 1_300_000_000
-                    assert {"key": "http.response.status_code", "value": {"intValue": "504"}} in traced["attributes"]
-                    assert request("localhost", "/healthz")[:2] == (200, b"ok")
-                finally:
-                    slow.release.set()
-
-            if http2:
-                check_stream_cancellation(port, fast, request)
-
-            # A successful response also keeps its route when the original configuration returns.
-            previous = route_meter(request, "slow.test", fast.server_port)
-            reinstated = route_meter(request, "slow.test", slow.server_port)
-            fast.entered.clear()
-            fast.release.clear()
-            with ThreadPoolExecutor(max_workers=1) as workers:
-                held = workers.submit(request, "slow.test", "/hold")
-                try:
-                    assert fast.entered.wait(3)
-                    publish(routes, "restore-origin")
-                    assert request("slow.test")[:2] == (200, b"slow")
-                    assert route_meter(request, "slow.test", fast.server_port) == previous
-                    time.sleep(.15)
-                finally:
-                    fast.release.set()
-                assert held.result()[:2] == (200, b"fast")
-            count, elapsed, canceled = route_meter(request, "slow.test", fast.server_port)
-            assert (count, canceled) == (previous[0] + 1, previous[2]) and elapsed - previous[1] >= .14
-            count, _, canceled = route_meter(request, "slow.test", slow.server_port)
-            assert (count, canceled) == (reinstated[0] + 1, reinstated[2])
-
-            # Keep making progress well inside the idle timer. The route budget
-            # must truncate the committed response without appending a 504.
-            publish([dict(routes[0], timeout_ms=1000), routes[1]], "limit-stream")
-            before = route_meter(request, "slow.test", slow.server_port)
+        # Publish a replacement while an admitted request holds its old destination.
+        assert request("localhost", "/admin/spans", headers=auth)[0] == 200  # leave room in the span ring
+        trace_id, parent_id = "abcdef0123456789abcdef0123456789", "1234567890abcdef"
+        traced_headers = {"traceparent": f"00-{trace_id}-{parent_id}-01"}
+        old = route_meter(request, "slow.test", slow.server_port)
+        slow.entered.clear()
+        slow.release.clear()
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            held = workers.submit(request, "slow.test", "/hold", headers=traced_headers)
             try:
-                request("slow.test", "/trickle")
-            except IncompleteRead as exc:
-                assert 1 < len(exc.partial) < 40 and exc.partial == b"x" * len(exc.partial)
-            else:
-                raise AssertionError("trickle outlived the route deadline")
-            assert route_meter(request, "slow.test", slow.server_port) == (*before[:2], before[2] + 1)
-            assert request("slow.test")[:2] == (200, b"slow")
+                assert slow.entered.wait(3)
+                assert route_meter(request, "slow.test", slow.server_port) == old
+                publish([dict(routes[0], upstream_port=fast.server_port), routes[1]], "replace-origin")
+                assert request("slow.test")[:2] == (200, b"fast")
+                replacement = route_meter(request, "slow.test", fast.server_port)
+                assert replacement[0] == 1 and replacement[2] == 0
+                assert route_meter(request, "slow.test", slow.server_port) == old
+                # Keep the original upstream open until its admission deadline expires.
+                status, _, duration, _ = held.result()
+                assert status == 504 and duration < 3, (status, duration)
+                count, elapsed, canceled = route_meter(request, "slow.test", slow.server_port)
+                assert (count, canceled) == (old[0] + 1, old[2]) and elapsed - old[1] >= 1.3
+                assert route_meter(request, "slow.test", fast.server_port) == replacement
+                for _ in range(5):
+                    exported = json.loads(request("localhost", "/admin/spans", headers=auth)[1])
+                    spans = exported["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                    traced = next((span for span in spans if span["traceId"] == trace_id), None)
+                    if traced:
+                        break
+                assert traced and traced["parentSpanId"] == parent_id
+                assert int(traced["endTimeUnixNano"]) - int(traced["startTimeUnixNano"]) >= 1_300_000_000
+                assert {"key": "http.response.status_code", "value": {"intValue": "504"}} in traced["attributes"]
+                assert request("localhost", "/healthz")[:2] == (200, b"ok")
+            finally:
+                slow.release.set()
 
-            check_generation_change(slow, routes, request, publish)
-            if http2:
-                check_delayed_h2c_end(port, routes, publish, tls)
-                check_duplex(port, routes, publish)
-                check_duplex(port, routes, publish, early=True)
+        if http2:
+            check_stream_cancellation(port, fast, request)
 
-            fast.entered.clear()
-            fast.release.clear()
-            with ThreadPoolExecutor(max_workers=1) as workers:
-                admitted = workers.submit(request, "fast.test", "/hold")
-                try:
-                    assert fast.entered.wait(3)
-                    server.terminate()
-                    time.sleep(.65)
-                    fast.release.set()
-                    assert admitted.result()[:2] == (200, b"fast")
-                    assert server.wait(timeout=3) == 0
-                finally:
-                    fast.release.set()
+        # A successful response also keeps its route when the original configuration returns.
+        previous = route_meter(request, "slow.test", fast.server_port)
+        reinstated = route_meter(request, "slow.test", slow.server_port)
+        fast.entered.clear()
+        fast.release.clear()
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            held = workers.submit(request, "slow.test", "/hold")
+            try:
+                assert fast.entered.wait(3)
+                publish(routes, "restore-origin")
+                assert request("slow.test")[:2] == (200, b"slow")
+                assert route_meter(request, "slow.test", fast.server_port) == previous
+                time.sleep(.15)
+            finally:
+                fast.release.set()
+            assert held.result()[:2] == (200, b"fast")
+        count, elapsed, canceled = route_meter(request, "slow.test", fast.server_port)
+        assert (count, canceled) == (previous[0] + 1, previous[2]) and elapsed - previous[1] >= .14
+        count, _, canceled = route_meter(request, "slow.test", slow.server_port)
+        assert (count, canceled) == (reinstated[0] + 1, reinstated[2])
+
+        # Keep making progress well inside the idle timer. The route budget
+        # must truncate the committed response without appending a 504.
+        publish([dict(routes[0], timeout_ms=1000), routes[1]], "limit-stream")
+        before = route_meter(request, "slow.test", slow.server_port)
+        try:
+            request("slow.test", "/trickle")
+        except IncompleteRead as exc:
+            assert 1 < len(exc.partial) < 40 and exc.partial == b"x" * len(exc.partial)
+        else:
+            raise AssertionError("trickle outlived the route deadline")
+        assert route_meter(request, "slow.test", slow.server_port) == (*before[:2], before[2] + 1)
+        assert request("slow.test")[:2] == (200, b"slow")
+
+        check_generation_change(slow, routes, request, publish)
+        if http2:
+            check_delayed_h2c_end(port, routes, publish, tls)
+            check_duplex(port, routes, publish)
+            check_duplex(port, routes, publish, early=True)
+
+        fast.entered.clear()
+        fast.release.clear()
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            admitted = workers.submit(request, "fast.test", "/hold")
+            try:
+                assert fast.entered.wait(3)
+                server.terminate()
+                time.sleep(.65)
+                fast.release.set()
+                assert admitted.result()[:2] == (200, b"fast")
+                assert server.wait(timeout=3) == 0
+            finally:
+                fast.release.set()
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("binary")
-    ap.add_argument("--baseline", action="store_true")
     ap.add_argument("--http2", action="store_true", help="check cancellation and duplex RPCs with Python h2")
     ap.add_argument("--rounds", type=int, default=5)
     opts = ap.parse_args()
     if opts.rounds < 1:
         ap.error("rounds must be positive")
-    run(str(Path(opts.binary).resolve()), opts.baseline, opts.rounds, opts.http2)
+    run(str(Path(opts.binary).resolve()), opts.rounds, opts.http2)

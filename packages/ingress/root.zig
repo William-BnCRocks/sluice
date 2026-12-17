@@ -45,6 +45,8 @@ pub fn validateAdminTokenConflict(admin_token: ?[]const u8, admin_token_path: ?[
 /// Runtime configuration for the embeddable ingress server.
 pub const Config = struct {
     port: u16 = 8443,
+    /// Numeric address for a directly bound HTTPS listener. Defaults to IPv4 loopback.
+    https_bind: ?[]const u8 = null,
     max_requests: u32 = 0,
     /// Keep the inherited public listener out of the poll set until admin activation.
     start_paused: bool = false,
@@ -69,6 +71,7 @@ pub const Config = struct {
     admission_dir: ?[]const u8 = null,
     cors_origin: ?[]const u8 = null,
     origin_queue_prototype: bool = false,
+    /// Retained for source compatibility. Setting this returns OriginQueueRequired.
     disable_origin_queue: bool = false,
     routes_path: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
@@ -76,7 +79,7 @@ pub const Config = struct {
     acme_server: ?[]const u8 = null,
     acme_domain: []const u8 = "localhost",
     acme_ca_file: ?[]const u8 = null,
-    /// Zero restores the same default for the TCP pump and both proxy paths.
+    /// Zero restores the same default for the TCP pump and proxy scheduler.
     io_timeout_ms: u32 = proxy_relay.default_io_timeout_ms,
     max_body_bytes: u32 = 12_288,
     admin_token: ?[]const u8 = null,
@@ -209,7 +212,8 @@ fn detectInheritedListenFds() core_io.listen_fds.ActivationError!?core_io.listen
 /// identity and handover options must never be swallowed as another flag's value.
 pub fn nextOperand(args: anytype) error{MissingOptionValue}!?[]const u8 {
     const operand = args.next() orelse return null;
-    if (std.mem.eql(u8, operand, "--start-paused") or std.mem.eql(u8, operand, "--drain-timeout-ms")) return error.MissingOptionValue;
+    if (std.mem.eql(u8, operand, "--start-paused") or std.mem.eql(u8, operand, "--drain-timeout-ms") or
+        std.mem.eql(u8, operand, "--https-bind")) return error.MissingOptionValue;
     for (state.identity_source_options) |source| {
         if (std.mem.eql(u8, operand, source)) return error.MissingOptionValue;
     }
@@ -325,6 +329,22 @@ fn drainDeadline(config: Config, routing: *const state.Routing, pump: *const sta
     return @max(admitted, pump.latestPendingUpgradeDeadline(now)) + 500 * std.time.ns_per_ms;
 }
 
+fn openHttpsListener(io: std.Io, config: *const Config, port: u16, inherited: ?i32) !core_io.os_driver.TcpListener {
+    if (inherited) |fd| {
+        errdefer core_io.listen_fds.closeFdPosix(fd);
+        if (config.https_bind != null) return error.ConflictingHttpsBind;
+        if (!core_io.listen_fds.classifySocketPosix(fd).isTcp()) return error.InvalidInheritedSocket;
+        const ip = core_io.listen_fds.queryBoundIpPosix(fd) orelse return error.InvalidInheritedSocket;
+        return core_io.os_driver.TcpListener.fromInheritedFd(@intCast(fd), core_io.os_driver.fromIpAddress(ip));
+    }
+    const ip: std.Io.net.IpAddress = if (config.https_bind) |host| blk: {
+        if (config.h3_max != 0 or config.stun_max != 0) return error.ConflictingHttpsBind;
+        if (std.mem.indexOfAny(u8, host, "[]%") != null) return error.InvalidHttpsBind;
+        break :blk std.Io.net.IpAddress.parse(host, port) catch return error.InvalidHttpsBind;
+    } else .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
+    return core_io.os_driver.TcpListener.bindIp(io, ip, 128);
+}
+
 fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: RunStorage) !void {
     const control = storage.control;
     try control.lifecycle.enter();
@@ -365,8 +385,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
 
     if (config.drain_timeout_ms == 0) return error.InvalidDrainTimeout;
     const handover = config.start_paused or config.drain_timeout_ms != null;
-    // Synchronous upstream I/O could block the dispatcher past the deadline.
-    if (handover and config.disable_origin_queue) return error.HandoverRequiresOriginQueue;
+    if (config.disable_origin_queue) return error.OriginQueueRequired;
 
     if (config.cors_origin) |origin| try endpoints.checkConfiguredCorsOrigin(origin);
     try state.sni.validateUnknownSniStartup(config.unknown_sni, config.h3_max);
@@ -394,7 +413,6 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     const static_root: ?[]const u8 = config.static_root;
     var cors_origin: ?[]const u8 = config.cors_origin;
     const origin_queue_prototype: bool = config.origin_queue_prototype;
-    const disable_origin_queue: bool = config.disable_origin_queue;
     const routes_path: ?[]const u8 = config.routes_path;
     const config_path: ?[]const u8 = config.config_path;
     const cli_upstream: ?[]const u8 = config.cli_upstream;
@@ -462,7 +480,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
 
     if (config.admission_dir) |dir| {
         if (builtin.os.tag != .linux) return error.AdmissionUnsupported;
-        if (disable_origin_queue or routes_path == null) return error.AdmissionRequiresManagedQueue;
+        if (routes_path == null) return error.AdmissionRequiresManagedQueue;
         try core_io.admission.validateDirectory(dir);
     }
 
@@ -594,7 +612,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     if (config.start_paused) pump.stopAccepting();
 
     const handoff = proxy_relay.QueuedProxyHandoff{ .io = io, .pump = pump, .traffic = traffic, .routing = routing };
-    if (!disable_origin_queue and (origin_queue_prototype or routing.managed_routes != null or routing.proxy_config.route_count > 0)) {
+    if (origin_queue_prototype or routing.managed_routes != null or routing.proxy_config.route_count > 0) {
         const scheduler = try allocator.create(state.origin_queue.Scheduler);
         scheduler.* = .{
             .admission_dir = config.admission_dir,
@@ -669,16 +687,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     } else null;
     if (inherited_https_fd != null) adopted_any_fd = true;
 
-    var listener = if (inherited_https_fd) |fd| blk: {
-        if (!core_io.listen_fds.classifySocketPosix(fd).isTcp()) {
-            core_io.poller.closeSocket(@intCast(fd));
-            return error.InvalidInheritedSocket;
-        }
-        break :blk core_io.os_driver.TcpListener.fromInheritedFd(
-            @intCast(fd),
-            .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = core_io.listen_fds.queryBoundPortPosix(fd, port) },
-        );
-    } else try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port }, 128);
+    var listener = try openHttpsListener(io, &config, port, inherited_https_fd);
     var listener_closed = false;
     defer if (!listener_closed) listener.close(io);
     const saved_signals = if (config.install_signal_handlers) SavedShutdownSignals.install() else SavedShutdownSignals{};
@@ -839,8 +848,8 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
 
     const sock_mode: []const u8 = if (adopted_any_fd) "listen_fds" else "bind";
     std.debug.print(
-        "sluice-server listening on https://127.0.0.1:{d} (pump=TlsPump, socket={s}, proxy_v2={any}, TCP {s}h1+ws+sse+whip+multipart, UDP h3_port={?d} h3_max={d} stun_max={d}@{d}, cert={s}, rate_limit={d})\n",
-        .{ listener.bound_addr.port, sock_mode, proxy_v2, if (build_options.enable_h2) "h2+" else "", if (h3_udp) |u| u.bound_addr.port else null, h3_max, stun_max, if (stun_udp) |u| u.bound_addr.port else 0, cert_status, rate_limit_burst },
+        "sluice-server listening on https://{f} (pump=TlsPump, socket={s}, proxy_v2={any}, TCP {s}h1+ws+sse+whip+multipart, UDP h3_port={?d} h3_max={d} stun_max={d}@{d}, cert={s}, rate_limit={d})\n",
+        .{ listener.boundIp(), sock_mode, proxy_v2, if (build_options.enable_h2) "h2+" else "", if (h3_udp) |u| u.bound_addr.port else null, h3_max, stun_max, if (stun_udp) |u| u.bound_addr.port else 0, cert_status, rate_limit_burst },
     );
 
     var app = admin_handlers.AppServer{};
@@ -1513,10 +1522,45 @@ fn bindDetachedLoopbackTcpFd(io: std.Io) !struct { fd: i32, port: u16 } {
     return .{ .fd = dup_fd, .port = port };
 }
 
+test "HTTPS bind defaults to IPv4 loopback and rejects malformed or ambiguous overrides" {
+    const t = std.testing;
+    var listener = try openHttpsListener(t.io, &.{}, 0, null);
+    defer listener.close(t.io);
+    try t.expectEqual([4]u8{ 127, 0, 0, 1 }, listener.boundIp().ip4.bytes);
+    try t.expect(listener.boundIp().getPort() != 0);
+    for ([_][]const u8{ "", "example.com", "[::1]", "fe80::1%en0", "127.0.0.1:443" }) |bad| {
+        try t.expectError(error.InvalidHttpsBind, openHttpsListener(t.io, &.{ .https_bind = bad }, 0, null));
+    }
+    try t.expectError(error.ConflictingHttpsBind, openHttpsListener(t.io, &.{ .https_bind = "::1", .h3_max = 1 }, 0, null));
+    try t.expectError(error.ConflictingHttpsBind, openHttpsListener(t.io, &.{ .https_bind = "::1", .stun_max = 1 }, 0, null));
+    if (comptime builtin.os.tag != .windows) {
+        const fd = try core_io.listen_fds.dupFdPosix(@intCast(listener.handle()));
+        try t.expectError(error.ConflictingHttpsBind, openHttpsListener(t.io, &.{ .https_bind = "::1" }, 0, fd));
+        try t.expect(!core_io.listen_fds.isFdOpenPosix(fd));
+    }
+}
+
+test "direct and inherited HTTPS listeners retain the same IPv6 address and ephemeral port" {
+    const t = std.testing;
+    var listener = openHttpsListener(t.io, &.{ .https_bind = "::1" }, 0, null) catch |err| switch (@as(anyerror, err)) {
+        error.AddressUnavailable, error.AddressNotAvailable, error.NetworkUnreachable, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    defer listener.close(t.io);
+    try t.expect(listener.boundIp().ip6.isLoopBack());
+    try t.expect(listener.boundIp().getPort() != 0);
+    if (comptime builtin.os.tag != .windows) {
+        const fd = try core_io.listen_fds.dupFdPosix(@intCast(listener.handle()));
+        var adopted = try openHttpsListener(t.io, &.{}, 8443, fd);
+        defer adopted.close(t.io);
+        try t.expectEqualDeep(listener.boundIp(), adopted.boundIp());
+    }
+}
+
 test "paused startup enforces a single named listening socket and isolated managed control" {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
-    try t.expectError(error.HandoverRequiresOriginQueue, run(t.allocator, t.io, .{ .disable_origin_queue = true, .drain_timeout_ms = 1000 }));
+    try t.expectError(error.OriginQueueRequired, run(t.allocator, t.io, .{ .disable_origin_queue = true, .drain_timeout_ms = 1000 }));
     const socket = try bindDetachedLoopbackTcpFd(t.io);
     defer core_io.listen_fds.closeFdPosix(socket.fd);
     const cfg = Config{ .start_paused = true, .admin_unix = "private.sock", .admin_token = "fixture", .routes_path = "routes.json" };

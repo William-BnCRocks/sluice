@@ -136,12 +136,10 @@ pub fn compileWithOptions(
                 diagnostic.* = .{ .route_index = i, .reason = "missing_route_target" };
                 return error.InvalidRoute;
             };
-            if (!std.mem.eql(u8, up_host, "localhost")) {
-                _ = std.Io.net.Ip4Address.parse(up_host, up_port) catch {
-                    diagnostic.* = .{ .route_index = i, .reason = "expected_ipv4_or_localhost" };
-                    return error.InvalidRoute;
-                };
-            }
+            _ = @import("proxy.zig").parseEndpoint(up_host, up_port) catch {
+                diagnostic.* = .{ .route_index = i, .reason = if (up_port == 0) "invalid_upstream_port" else "expected_ip_or_localhost" };
+                return error.InvalidRoute;
+            };
             spec.upstream_host = up_host;
             spec.upstream_port = up_port;
         }

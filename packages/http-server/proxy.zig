@@ -138,7 +138,7 @@ pub const ProxyConfig = struct {
         preserve_host: bool,
         overwrite_forwarded: bool,
     ) error{ TooManyRoutes, InputTooLong, InvalidUpstream }!void {
-        if (upstream_port == 0 or parseIpv4OrLocalhost(upstream_host) == null) return error.InvalidUpstream;
+        _ = try parseEndpoint(upstream_host, upstream_port);
         return self.addRouteWithOpts(host, path_prefix, upstream_host, upstream_port, strip_prefix, preserve_host, overwrite_forwarded);
     }
 
@@ -501,6 +501,7 @@ pub fn formatValidatedHead(
     }
 
     const effective_orig_host = orig_host orelse route.upstream_host.slice();
+    const ipv6 = std.mem.indexOfScalar(u8, route.upstream_host.slice(), ':') != null;
     var pos: usize = 0;
     const line0 = if (route.preserve_host and orig_host != null)
         try std.fmt.bufPrint(out[pos..], "{s} {s}{s} HTTP/1.1\r\nHost: {s}\r\n", .{
@@ -510,11 +511,13 @@ pub fn formatValidatedHead(
             effective_orig_host,
         })
     else
-        try std.fmt.bufPrint(out[pos..], "{s} {s}{s} HTTP/1.1\r\nHost: {s}:{d}\r\n", .{
+        try std.fmt.bufPrint(out[pos..], "{s} {s}{s} HTTP/1.1\r\nHost: {s}{s}{s}:{d}\r\n", .{
             method,
             target_leading_slash,
             target,
+            if (ipv6) "[" else "",
             route.upstream_host.slice(),
+            if (ipv6) "]" else "",
             route.upstream_port,
         });
     pos += line0.len;
@@ -637,14 +640,34 @@ pub fn parseIpv4OrLocalhost(host: []const u8) ?[4]u8 {
     return addr.bytes;
 }
 
-/// Parses and validates a `host:port` specification into an IPv4/`localhost` host slice and non-zero port.
+/// Numeric origins only. JSON stores bare literals and never an interface name.
+pub fn parseEndpoint(host: []const u8, port: u16) error{InvalidUpstream}!std.Io.net.IpAddress {
+    if (port == 0 or host.len == 0 or std.mem.indexOfAny(u8, host, "[]%") != null) return error.InvalidUpstream;
+    const literal = if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host;
+    return std.Io.net.IpAddress.parse(literal, port) catch error.InvalidUpstream;
+}
+
+/// Require brackets only for an IPv6 host sharing a string with its port.
 pub fn parseHostPort(spec: []const u8) !struct { host: []const u8, port: u16 } {
     const colon = std.mem.lastIndexOfScalar(u8, spec, ':') orelse return error.InvalidUpstream;
-    const host = spec[0..colon];
-    if (host.len == 0 or parseIpv4OrLocalhost(host) == null) return error.InvalidUpstream;
-    const port = try std.fmt.parseInt(u16, spec[colon + 1 ..], 10);
-    if (port == 0) return error.InvalidUpstream;
+    const bracketed = colon >= 2 and spec[0] == '[' and spec[colon - 1] == ']';
+    const host = if (bracketed) spec[1 .. colon - 1] else spec[0..colon];
+    const digits = spec[colon + 1 ..];
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidUpstream;
+    const port = std.fmt.parseInt(u16, digits, 10) catch return error.InvalidUpstream;
+    const endpoint = try parseEndpoint(host, port);
+    if (bracketed != (endpoint == .ip6)) return error.InvalidUpstream;
     return .{ .host = host, .port = port };
+}
+
+test "numeric origin syntax distinguishes bare route addresses from CLI authorities" {
+    const hp = try parseHostPort("[2001:db8::1]:8080");
+    try std.testing.expectEqualStrings("2001:db8::1", hp.host);
+    try std.testing.expectEqual(@as(u16, 8080), hp.port);
+    for ([_][]const u8{ "::1:80", "[localhost]:80", "[127.0.0.1]:80", "[::1]:+1", "[::1]:65536", "[::1]:", "[fe80::1%lo]:80" }) |spec|
+        try std.testing.expectError(error.InvalidUpstream, parseHostPort(spec));
+    for ([_][]const u8{ "[::1]", "::1%2", "::g", "bad.test" }) |host|
+        try std.testing.expectError(error.InvalidUpstream, parseEndpoint(host, 80));
 }
 
 test "ProxyConfig parses JSON and matches host + longest segment-aware path prefix" {

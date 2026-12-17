@@ -21,7 +21,7 @@ pub const Endpoint = struct {
         if (name[0] == '*' or name.len > acme.rfc8555.domain_bytes_max) return error.InvalidHost;
         return .{
             .host = hp.host,
-            .address = .{ .ip_v4 = http_server.proxy.parseIpv4OrLocalhost(hp.host).?, .port = hp.port },
+            .address = .{ .ip_v4 = http_server.proxy.parseIpv4OrLocalhost(hp.host) orelse return error.InvalidAcmeHost, .port = hp.port },
             .domain = name,
         };
     }
