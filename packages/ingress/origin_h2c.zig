@@ -1024,6 +1024,36 @@ test "origin_h2c surfaces 100 Continue, accurate reason phrases, preserves long 
 test "h2c accepts the generated fields beyond both downstream limits" {
     if (comptime !build_options.enable_h2) return;
     const t = std.testing;
+    const Origin = struct {
+        small: usize = 0,
+        last: ?[]const u8 = null,
+        via: bool = false,
+        complete: bool = false,
+
+        fn onHeader(_: ?*c.nghttp2_session, _: [*c]const c.nghttp2_frame, name: [*c]const u8, namelen: usize, value: [*c]const u8, valuelen: usize, _: u8, ctx: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const key = name[0..namelen];
+            const val = value[0..valuelen];
+            if (std.mem.eql(u8, key, "x-small") and std.mem.eql(u8, val, "ok")) self.small += 1;
+            if (std.mem.eql(u8, key, "via")) self.via = std.mem.eql(u8, val, "1.1 sluice");
+            if (std.mem.eql(u8, key, "x-last")) {
+                if (self.last == null or !std.mem.eql(u8, val, self.last.?)) return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+                self.last = null;
+            }
+            return 0;
+        }
+
+        fn onFrame(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, ctx: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (frame.*.hd.type == c.NGHTTP2_HEADERS and frame.*.hd.stream_id == 1) self.complete = true;
+            return 0;
+        }
+    };
+    var callbacks: ?*c.nghttp2_session_callbacks = null;
+    try t.expectEqual(0, c.nghttp2_session_callbacks_new(&callbacks));
+    defer c.nghttp2_session_callbacks_del(callbacks);
+    c.nghttp2_session_callbacks_set_on_header_callback(callbacks, Origin.onHeader);
+    c.nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, Origin.onFrame);
     for ([_]usize{ 58, 64 }) |fields| {
         var request: [wire.header_bytes_max]u8 = undefined;
         var w = std.Io.Writer.fixed(&request);
@@ -1048,6 +1078,19 @@ test "h2c accepts the generated fields beyond both downstream limits" {
         defer client.deinit();
         try client.submitRequest(forwarded, false, false);
         try t.expectEqual(1, client.stream_id);
+        var origin = Origin{ .last = head.getHeader("X-Last").? };
+        var server: ?*c.nghttp2_session = null;
+        try t.expectEqual(0, c.nghttp2_session_server_new(&server, callbacks, &origin));
+        defer c.nghttp2_session_del(server);
+        while (true) {
+            try client.drainTx();
+            const bytes = client.txPending();
+            if (bytes.len == 0) break;
+            try t.expectEqual(@as(isize, @intCast(bytes.len)), c.nghttp2_session_mem_recv2(server, bytes.ptr, bytes.len));
+            client.advanceTx(bytes.len);
+        }
+        try t.expect(origin.complete and origin.via and origin.last == null);
+        try t.expectEqual(fields - 2, origin.small);
         const oversized: [req_buf_cap + 1]u8 = @splat('x');
         try t.expectError(error.RequestTooLarge, client.submitRequest(&oversized, false, false));
     }
