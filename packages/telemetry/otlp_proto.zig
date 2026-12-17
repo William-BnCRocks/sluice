@@ -185,7 +185,7 @@ pub const Reply = struct { rejected: u32 = 0, warning: bool = false };
 // Rejected spans and rejected data points use the same field numbers.
 pub fn reply(body: []const u8, sent: u32) !Reply {
     var r = Reader{ .rest = body };
-    var seen = false;
+    // Repeated partial_success messages merge. The last value of each scalar wins.
     var count: ?u64 = null;
     var message: ?[]const u8 = null;
     while (r.rest.len != 0) {
@@ -194,18 +194,17 @@ pub fn reply(body: []const u8, sent: u32) !Reply {
             try r.skip(key);
             continue;
         }
-        if (seen or key != 10) return error.MalformedResponse;
-        seen = true;
+        if (key != 10) return error.MalformedResponse;
         var sub = Reader{ .rest = try r.take(try r.integer()) };
         while (sub.rest.len != 0) {
             const field = try sub.integer();
             switch (field >> 3) {
                 1 => {
-                    if (count != null or field != 8) return error.MalformedResponse;
+                    if (field != 8) return error.MalformedResponse;
                     count = try sub.integer();
                 },
                 2 => {
-                    if (message != null or field != 18) return error.MalformedResponse;
+                    if (field != 18) return error.MalformedResponse;
                     message = try sub.take(try sub.integer());
                     if (!std.unicode.utf8ValidateSlice(message.?)) return error.MalformedResponse;
                 },
@@ -249,7 +248,12 @@ test "protobuf export reports partial acceptance without retrying malformed repl
     try t.expect((try reply("\x0a\x03\x12\x01x", 2)).warning);
     try t.expectEqual(0, (try reply("", 1)).rejected);
     try t.expectError(error.ImpossibleRejectedCount, reply("\x0a\x02\x08\x02", 1));
-    for ([_][]const u8{ "\x0a", "\x0a\x01\x08", "\x08\x01", "\x0a\x00\x0a\x00", "\x0a\x04\x08\x01\x08\x01" }) |bad| {
+    try t.expectEqual(1, (try reply("\x0a\x00\x0a\x02\x08\x01", 2)).rejected);
+    try t.expectEqual(1, (try reply("\x0a\x04\x08\x03\x08\x01\x0a\x00", 2)).rejected);
+    try t.expect(!(try reply("\x0a\x03\x12\x01x\x0a\x02\x12\x00", 2)).warning);
+    try t.expect((try reply("\x0a\x03\x12\x01x\x0a\x02\x08\x00", 2)).warning);
+    try t.expectError(error.ImpossibleRejectedCount, reply("\x0a\x02\x08\x01\x0a\x02\x08\x03", 2));
+    for ([_][]const u8{ "\x0a", "\x0a\x01\x08", "\x08\x01", "\x0a\x02\x08\x01\x0a\x01\x08" }) |bad| {
         try t.expectError(error.MalformedResponse, reply(bad, 2));
     }
 }

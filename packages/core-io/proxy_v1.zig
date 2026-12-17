@@ -26,13 +26,13 @@ pub fn parse(bytes: []const u8) ParseError!v2.ProxyHeader {
     };
     if (end == 0 or bytes[end - 1] != '\r') return error.InvalidHeader;
     const line = bytes[0 .. end - 1];
-    for (line) |ch| if (ch < ' ' or ch > '~') return error.InvalidHeader;
     var fields = std.mem.splitScalar(u8, line, ' ');
     if (!std.mem.eql(u8, fields.first(), "PROXY")) return error.InvalidHeader;
     const family = fields.next() orelse return error.InvalidHeader;
     const consumed: u32 = @intCast(end + 1);
     if (std.mem.eql(u8, family, "UNKNOWN"))
         return .{ .command = .proxy, .transport = .unspec, .endpoint = .unspec, .consumed_bytes = consumed };
+    for (line) |ch| if (ch < ' ' or ch > '~') return error.InvalidHeader;
     const src = fields.next() orelse return error.InvalidHeader;
     const dst = fields.next() orelse return error.InvalidHeader;
     const src_port = try port(fields.next() orelse return error.InvalidHeader);
@@ -66,6 +66,10 @@ test "PROXY v1 consumes only a bounded CRLF line and rejects ambiguous fields" {
     const filler: [91]u8 = @splat('x');
     const full = "PROXY UNKNOWN " ++ filler;
     try t.expect((try parse(full ++ "\r\npayload")).endpoint == .unspec);
+    const unknown = "PROXY UNKNOWN \t\r\n";
+    const ignored = try parse(unknown ++ "GET /");
+    try t.expectEqual(unknown.len, ignored.consumed_bytes);
+    try t.expect(ignored.endpoint == .unspec);
     try t.expectError(error.HeaderTooLong, parse(full ++ "x\r\n"));
     for ([_][]const u8{
         "PROXY UNKNOWN\n",

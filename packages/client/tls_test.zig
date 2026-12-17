@@ -96,8 +96,8 @@ test "requestTls13 pins hybrid PQ groups and rejects P-384-only TLS 1.3 servers"
     }
 
     // Default client preference and a caller's explicit classical-only pin.
-    for ([_]struct { groups: [:0]const u8, expected: u16 }{
-        .{ .groups = tls.ctx.default_pq_groups, .expected = tls.ctx.hybrid_x25519_mlkem768_id },
+    for ([_]struct { groups: ?[:0]const u8 = null, expected: u16 }{
+        .{ .expected = tls.ctx.hybrid_x25519_mlkem768_id },
         .{ .groups = "X25519", .expected = 0x001d },
     }) |case| {
         var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 4);
@@ -114,17 +114,12 @@ test "requestTls13 pins hybrid PQ groups and rejects P-384-only TLS 1.3 servers"
 
         var wire: [1024]u8 = undefined;
         var rbuf: [1024]u8 = undefined;
-        const res = try requestTls13(
-            io,
-            listener.bound_addr,
-            .{
-                .groups = case.groups,
-                .verify_peer = false,
-                .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2000, .total_timeout_ms = 5000 },
-            },
-            &wire,
-            &rbuf,
-        );
+        var options = TlsRequestOptions{
+            .verify_peer = false,
+            .request = .{ .enforce_ssrf = false, .read_timeout_ms = 2000, .total_timeout_ms = 5000 },
+        };
+        if (case.groups) |groups| options.groups = groups;
+        const res = try requestTls13(io, listener.bound_addr, options, &wire, &rbuf);
         try std.testing.expectEqual(@as(u16, 200), res.status);
         try std.testing.expectEqual(case.expected, neg_group.load(.acquire));
     }
