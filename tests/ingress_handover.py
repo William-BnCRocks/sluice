@@ -36,6 +36,26 @@ IP = "127.0.0.1"
 TOKEN = "handover-fixture"
 AUTH = {"Authorization": "Bearer " + TOKEN}
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+HEX = frozenset("0123456789abcdef")
+
+
+def is_hex(value, length):
+    return isinstance(value, str) and len(value) == length and all(ch in HEX for ch in value)
+
+
+def check_handover_fields(state, *, require_identity=False, revocation_version=None):
+    assert "identity_sha256" in state, state
+    ident = state["identity_sha256"]
+    if require_identity:
+        assert is_hex(ident, 64), state
+    else:
+        assert ident is None or is_hex(ident, 64), state
+    assert "revocation_version" in state, state
+    version = state["revocation_version"]
+    assert type(version) is int and version >= 0, state
+    if revocation_version is not None:
+        assert version == revocation_version, state
+    return state
 
 
 def accept_key(key):
@@ -186,7 +206,10 @@ class Generation:
     def install(self, bundle):
         self.admin("/admin/sni/" + HOST, "PUT", bundle, {"Content-Type": "application/x-pem-file"})
         assert json.loads(self.admin("/admin/sni/" + HOST)[1])["present"]
-        assert self.state()["sni_host_count"] == 1
+        state = self.state()
+        assert state["sni_host_count"] == 1
+        check_handover_fields(state, require_identity=True)
+        return state
 
     def publish(self, document):
         headers, _ = self.admin("/admin/routes")
@@ -198,6 +221,17 @@ class Generation:
         assert state["routes_generation"] == new["ETag"].strip('"') and state["route_count"] == 1
         return state
 
+    def revoke_sync(self, version, serial, expected=200, auth=True):
+        _, data = self.admin(f"/admin/cluster/revoke-sync/{version}/{serial}", "POST",
+                             expected=expected, auth=auth)
+        if expected != 200:
+            return data
+        reply = json.loads(data)
+        assert reply["applied_version"] == version, reply
+        status = json.loads(self.admin("/admin/cluster/status")[1])
+        assert status["revocation_version"] == version, status
+        return check_handover_fields(self.state(), revocation_version=version)
+
     def activate(self, state, expected=200, auth=True, **overrides):
         guard = dict(routes_generation=state["routes_generation"], sni_generation=state["sni_generation"],
                      min_sni_hosts=1)
@@ -205,10 +239,24 @@ class Generation:
         _, data = self.admin("/admin/activate", "POST", json.dumps(guard).encode(),
                              {"Content-Type": "application/json"}, expected, auth)
         if expected == 200:
-            assert json.loads(data)["paused"] is False
+            result = json.loads(data)
+            assert result["paused"] is False, result
+            check_handover_fields(result, require_identity=True,
+                                  revocation_version=overrides.get("revocation_version"))
+            if "identity_sha256" in overrides:
+                assert result["identity_sha256"] == overrides["identity_sha256"], result
             self.admin("/admin/health")
-        elif expected != 409:
+            return result
+        if expected != 409:
             assert self.state()["paused"]
+            self.admin("/admin/health", expected=503)
+        return None
+
+    def activate_raw(self, body, expected=400, method="POST", auth=True):
+        self.admin("/admin/activate", method, body,
+                   {"Content-Type": "application/json"}, expected, auth)
+        assert self.state()["paused"]
+        self.admin("/admin/health", expected=503)
 
     def drain(self):
         self.admin("/admin/drain", "POST")
@@ -325,7 +373,8 @@ def run(binary, reuse):
         seed.mkdir(mode=0o700)
         old_cert, _ = identity(seed / "tls")
         cert, bundle = identity(base / "controller")
-        assert cert != old_cert
+        stale_cert, stale_bundle = identity(base / "stale")
+        assert len({old_cert, cert, stale_cert}) == 3
         seed_doc = routes(stack.enter_context(upstream("seed")))
         live = stack.enter_context(origin())
         document = routes(live.server_port)
@@ -351,11 +400,19 @@ def run(binary, reuse):
                 check_request(sock)
 
         a = launch("A")
+        init_a = check_handover_fields(a.state(), revocation_version=0)
+        assert init_a["sni_host_count"] == 0 and not init_a["routes_applied"]
         with connect(port, old_cert) as sock:
             check_request(sock, b"seed")
-        a.install(bundle)
-        active = a.publish(document)
-        assert active["routes_applied"]
+        after_sni = a.install(bundle)
+        assert after_sni["identity_sha256"] != init_a["identity_sha256"]
+        a.publish(document)
+        a.revoke_sync(1, "701", auth=False, expected=401)
+        a.revoke_sync(1, "701")
+        a.revoke_sync(3, "703", expected=409)
+        active = a.revoke_sync(2, "0x02be")
+        assert active["routes_applied"] and active["route_count"] == 1 and active["sni_host_count"] == 1
+        check_handover_fields(active, require_identity=True, revocation_version=2)
         fresh()
         with ExitStack() as traffic:
             h2 = traffic.enter_context(connect(port, cert, "h2"))
@@ -364,35 +421,116 @@ def run(binary, reuse):
             upgrade(ws)
             echo(ws, b"before")
             with probing(port, cert, reuse):
-                # An unsuccessful replay never owns traffic. Kill this candidate
-                # to exercise loss of the child and all its inherited references.
+                # An unsuccessful or partial replay never owns traffic. Kill
+                # paused candidates mid-replay to exercise loss of the child
+                # and its inherited listener reference while A keeps serving.
                 failed = launch("failed", paused=True)
+                assert (a.socket_id != failed.socket_id) == reuse
                 failed.publish(document)
                 failed.admin("/admin/sni/" + HOST, "PUT", b"invalid", expected=400)
-                failed.activate(failed.state(), expected=412)
+                failed_state = failed.revoke_sync(1, "701")
+                failed.activate(failed_state, expected=412)
+                failed.activate(failed_state, identity_sha256=active["identity_sha256"],
+                                revocation_version=active["revocation_version"], expected=412)
                 failed.cleanup()
-                assert a.state() == active
+                assert failed.proc.poll() is not None and not failed.listening()
+                assert a.listening() and a.state() == active
                 fresh()
                 echo(ws, b"survived")
+
+                partial = launch("partial", paused=True)
+                assert (a.socket_id != partial.socket_id) == reuse
+                partial.install(bundle)
+                partial.publish(document)
+                partial_state = partial.revoke_sync(1, "701")
+                assert partial_state["identity_sha256"] == active["identity_sha256"]
+                partial.activate(partial_state, identity_sha256=active["identity_sha256"],
+                                 revocation_version=active["revocation_version"], expected=412)
+                assert partial.state() == partial_state
+                partial.cleanup()
+                assert partial.proc.poll() is not None and not partial.listening()
+                assert a.listening() and a.state() == active
+                fresh()
+                echo(ws, b"survived-partial")
 
                 b = launch("B", paused=True)
                 assert (a.socket_id != b.socket_id) == reuse
                 assert b.admin("/admin/routes")[1] == seed_doc
-                assert b.state()["sni_host_count"] == 0
-                b.install(bundle)
-                seed_state = b.state()
+                b_init = check_handover_fields(b.state(), revocation_version=0)
+                assert b_init["sni_host_count"] == 0 and not b_init["routes_applied"]
+                # Install a different leaf for the same hostname first so counts
+                # and generations match A while identity_sha256 disagrees.
+                seed_state = b.install(stale_bundle)
                 assert not seed_state["routes_applied"]
                 b.activate(seed_state, expected=412)
                 # The controller owns both publications. Verify A's readback
                 # separately and replay the original bytes against B's own tag.
                 assert a.admin("/admin/routes")[1] == document
-                replay = b.publish(document)
-                assert replay["paused"] and replay["routes_applied"]
+                b_stale = check_handover_fields(b.publish(document), require_identity=True, revocation_version=0)
+                assert b_stale["paused"] and b_stale["routes_applied"]
+                # Reject activation before revocation replay catches up.
+                b.activate(b_stale, identity_sha256=b_stale["identity_sha256"],
+                           revocation_version=active["revocation_version"], expected=412)
+                assert b.state() == b_stale
+                b_rev1 = b.revoke_sync(1, "701")
+                b.activate(b_rev1, identity_sha256=b_stale["identity_sha256"],
+                           revocation_version=active["revocation_version"], expected=412)
+                assert b.state() == b_rev1
+                b_stale_synced = b.revoke_sync(2, "0x02be")
+                assert b_stale_synced["route_count"] == active["route_count"] == 1
+                assert b_stale_synced["sni_host_count"] == active["sni_host_count"] == 1
+                assert b_stale_synced["sni_generation"] == active["sni_generation"]
+                assert b_stale_synced["revocation_version"] == active["revocation_version"] == 2
+                assert b_stale_synced["identity_sha256"] != active["identity_sha256"]
+                b.activate(b_stale_synced, identity_sha256=active["identity_sha256"],
+                           revocation_version=active["revocation_version"], expected=412)
+                b.activate(b_stale_synced, identity_sha256=active["identity_sha256"], expected=412)
+                assert b.state() == b_stale_synced and a.state() == active
+                if not reuse:
+                    fresh()
+
+                # Recover by installing the expected leaf for the same host.
+                replay = check_handover_fields(b.install(bundle), require_identity=True,
+                                               revocation_version=active["revocation_version"])
+                assert replay["paused"] and replay["routes_applied"] and replay["sni_host_count"] == 1
+                assert replay["sni_generation"] == b_stale_synced["sni_generation"] + 1
+                assert replay["identity_sha256"] == active["identity_sha256"]
                 b.activate(replay, auth=False, expected=401)
+                b.activate_raw(b"", method="GET", expected=405)
+                b.admin("/admin/handover", "POST", expected=405)
                 b.activate(replay, min_sni_hosts=0, expected=400)
+                b.activate(replay, min_sni_hosts="1", expected=400)
+                b.activate(replay, sni_generation=str(replay["sni_generation"]), expected=400)
+                b.activate(replay, routes_generation="A" * 32, expected=400)
+                b.activate(replay, extra=1, expected=400)
+                for bad_identity in ("", "0" * 63, "0" * 65, "g" * 64, "A" * 64, 123, True, []):
+                    b.activate(replay, identity_sha256=bad_identity, expected=400)
+                for bad_version in ("2", -1, 1.5, 1 << 64, True, []):
+                    b.activate(replay, revocation_version=bad_version, expected=400)
+                base_body = (
+                    f'{{"routes_generation":"{replay["routes_generation"]}",'
+                    f'"sni_generation":{replay["sni_generation"]},"min_sni_hosts":1'
+                )
+                for raw_bad in (
+                    b"",
+                    b"{}",
+                    b"{",
+                    (base_body + "} trailing").encode(),
+                    (base_body + f',"identity_sha256":"{active["identity_sha256"]}",'
+                     f'"identity_sha256":"{active["identity_sha256"]}"}}').encode(),
+                    (base_body + ',"revocation_version":2,"revocation_version":2}').encode(),
+                ):
+                    b.activate_raw(raw_bad, expected=400)
                 b.activate(replay, min_sni_hosts=2, expected=412)
                 b.activate(replay, routes_generation=active["routes_generation"], expected=412)
                 b.activate(replay, sni_generation=replay["sni_generation"] + 1, expected=412)
+                b.activate(replay, identity_sha256=b_stale["identity_sha256"],
+                           revocation_version=active["revocation_version"], expected=412)
+                b.activate(replay, identity_sha256=active["identity_sha256"],
+                           revocation_version=active["revocation_version"] + 1, expected=412)
+                b.activate(replay, identity_sha256=active["identity_sha256"],
+                           revocation_version=active["revocation_version"] - 1, expected=412)
+                b.activate(replay, revocation_version=0, expected=412)
                 assert b.state() == replay and a.state() == active
                 assert snapshot(seed) == original
                 if not reuse:
@@ -400,8 +538,10 @@ def run(binary, reuse):
                     # Finish TLS while only A accepts. Delay the first HTTP
                     # request until A's copy of the listener has closed.
                     held = traffic.enter_context(connect(port, cert))
-                b.activate(replay)
-                b.activate(replay, expected=409)
+                b.activate(replay, identity_sha256=active["identity_sha256"],
+                           revocation_version=active["revocation_version"])
+                b.activate(replay, identity_sha256=active["identity_sha256"],
+                           revocation_version=active["revocation_version"], expected=409)
                 fresh()
                 a.drain()
                 assert a.proc.poll() is None and b.listening()
@@ -425,11 +565,25 @@ def run(binary, reuse):
                 a.exited()
                 fresh()
         assert snapshot(seed) == original
+        # Legacy activation without identity_sha256 or revocation_version stays valid.
+        c = launch("C", paused=True)
+        assert (b.socket_id != c.socket_id) == reuse
+        c.install(bundle)
+        c_replay = check_handover_fields(c.publish(document), require_identity=True, revocation_version=0)
+        assert c_replay["identity_sha256"] == active["identity_sha256"]
+        c_activated = c.activate(c_replay)
+        assert c_activated["identity_sha256"] == active["identity_sha256"]
+        assert c_activated["revocation_version"] == 0
+        c.activate(c_replay, expected=409)
         b.drain()
         b.exited()
+        fresh()
+        c.drain()
+        c.exited()
         cold = launch("cold")
         assert cold.admin("/admin/routes")[1] == seed_doc
-        assert cold.state()["sni_host_count"] == 0
+        cold_state = check_handover_fields(cold.state(), revocation_version=0)
+        assert cold_state["sni_host_count"] == 0 and cold_state["identity_sha256"] == init_a["identity_sha256"]
         with connect(port, old_cert) as sock:
             check_request(sock, b"seed")
         cold.drain()
