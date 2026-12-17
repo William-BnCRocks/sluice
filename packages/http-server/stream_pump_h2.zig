@@ -16,12 +16,6 @@ const RequestBodyRead = wire.RequestBodyRead;
 const H2StreamSlot = wire.H2StreamSlot;
 const h2_streams_max = wire.h2_streams_max;
 const h2_stream_timeouts_max = wire.h2_stream_timeouts_max;
-const h2_method_bytes = wire.h2_method_bytes;
-const h2_path_bytes = wire.h2_path_bytes;
-const h2_authority_bytes = wire.h2_authority_bytes;
-const h2_extra_header_bytes = wire.h2_extra_header_bytes;
-const h2_extra_header_reserve_bytes = wire.h2_extra_header_reserve_bytes;
-const h2_auth_line_bytes = wire.h2_auth_line_bytes;
 const h2_body_bytes = wire.h2_body_bytes;
 const h2_resp_buf_bytes = wire.h2_resp_buf_bytes;
 const tx_buf_bytes = wire.tx_buf_bytes;
@@ -41,6 +35,41 @@ fn representationLength(resp: *const http_server.Response, is_head: bool) ?u64 {
         .file_region => |region| region.len,
         .stream, .empty => null,
     };
+}
+
+fn appendResponseFields(resp: *const http_server.Response, nvs: []c.nghttp2_nv, start: usize, lower_names: []u8) !usize {
+    var used: usize = 0;
+    var nv_count = start;
+    for (resp.headerSlice()) |hdr| {
+        if (!http_server.isCleanHeaderToken(hdr.name) or !http_server.isCleanHeaderValue(hdr.value)) return error.InvalidHeader;
+        if (std.ascii.eqlIgnoreCase(hdr.name, "transfer-encoding") or
+            std.ascii.eqlIgnoreCase(hdr.name, "connection") or
+            std.ascii.eqlIgnoreCase(hdr.name, "keep-alive") or
+            std.ascii.eqlIgnoreCase(hdr.name, "upgrade") or
+            std.ascii.eqlIgnoreCase(hdr.name, "proxy-connection"))
+        {
+            continue;
+        }
+        if (forbidsContentLengthHeader(resp.status) and std.ascii.eqlIgnoreCase(hdr.name, "content-length")) {
+            continue;
+        }
+        if (hdr.name.len > lower_names.len - used) return error.BufferTooSmall;
+        const name = lower_names[used..][0..hdr.name.len];
+        for (hdr.name, name) |ch, *dst| dst.* = std.ascii.toLower(ch);
+        used += name.len;
+        nvs[nv_count] = makeNv(name, hdr.value);
+        nv_count += 1;
+    }
+
+    // nghttp2 checks this bound only while packing HEADERS, after submit
+    // has returned success. Include generated fields and the priority reserve.
+    var bound: usize = 12 + 5 + 12 * nv_count;
+    for (nvs[0..nv_count]) |nv| {
+        bound +|= nv.namelen;
+        bound +|= nv.valuelen;
+    }
+    if (bound > 64 * 1024) return error.BufferTooSmall;
+    return nv_count;
 }
 
 pub fn Ops(comptime Self: type) type {
@@ -90,12 +119,12 @@ pub fn Ops(comptime Self: type) type {
 
         fn appendBody(self: *Self, slot: *ConnSlot, st: *H2StreamSlot, data: []const u8) bool {
             st.compactBodyBuf();
-            if (data.len > st.body_buf.len - st.body_len) {
+            if (data.len > st.bodyBuffer().len - st.body_len) {
                 if (slot.h2_cb_ctx.window_acknowledged) return false;
                 const window = earlyWindow(self, slot) orelse return false;
                 return window.spill(st, data);
             }
-            @memcpy(st.body_buf[st.body_len..][0..data.len], data);
+            @memcpy(st.bodyBuffer()[st.body_len..][0..data.len], data);
             st.body_len += @intCast(data.len);
             return true;
         }
@@ -107,6 +136,16 @@ pub fn Ops(comptime Self: type) type {
             resp: *const http_server.Response,
             flush_now: bool,
         ) !void {
+            _ = try submitH2ResponseWithStatus(self, conn_id, stream_id, resp, flush_now);
+        }
+
+        pub fn submitH2ResponseWithStatus(
+            self: *Self,
+            conn_id: ConnId,
+            stream_id: i32,
+            resp: *const http_server.Response,
+            flush_now: bool,
+        ) !u16 {
             assert(stream_id > 0);
             if (comptime !use_h2) return error.H2Disabled;
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
@@ -115,17 +154,15 @@ pub fn Ops(comptime Self: type) type {
             const h2_sess = slot.h2_sess orelse return error.InvalidConnMode;
             const st = slot.findH2Stream(stream_id) orelse return error.UnknownStream;
 
-            if (resp.status >= 100 and resp.status < 200) {
-                releaseResponseBodyIfStream(resp);
-                const err_resp = http_server.Response{ .status = 500, .body = .{ .slice = "internal error" } };
-                return submitH2Response(self, conn_id, stream_id, &err_resp, flush_now);
-            }
+            const status = resp.status;
+            if (status >= 100 and status < 200)
+                return replaceInvalidResponse(self, conn_id, stream_id, resp, flush_now);
 
             const is_head_req = std.ascii.eqlIgnoreCase(st.method[0..st.method_len], "HEAD");
-            const suppress_body = is_head_req or isBodylessStatus(resp.status);
+            const suppress_body = is_head_req or isBodylessStatus(status);
 
             var status_buf: [8]u8 = undefined;
-            const status_str = std.fmt.bufPrint(&status_buf, "{d}", .{resp.status}) catch "500";
+            const status_str = std.fmt.bufPrint(&status_buf, "{d}", .{status}) catch unreachable;
 
             var nvs: [http_server.response_headers_max + 4]c.nghttp2_nv = undefined;
             var nv_count: usize = 0;
@@ -154,36 +191,19 @@ pub fn Ops(comptime Self: type) type {
                 nv_count += 1;
             }
 
-            var lower_names: [http_server.response_headers_max][64]u8 = undefined;
-            for (resp.headerSlice(), 0..) |hdr, hi| {
-                if (!http_server.isCleanHeaderToken(hdr.name) or !http_server.isCleanHeaderValue(hdr.value)) continue;
-                if (hdr.name.len > 64) continue;
-                if (std.ascii.eqlIgnoreCase(hdr.name, "transfer-encoding") or
-                    std.ascii.eqlIgnoreCase(hdr.name, "connection") or
-                    std.ascii.eqlIgnoreCase(hdr.name, "keep-alive") or
-                    std.ascii.eqlIgnoreCase(hdr.name, "upgrade") or
-                    std.ascii.eqlIgnoreCase(hdr.name, "proxy-connection"))
-                {
-                    continue;
-                }
-                if (forbidsContentLengthHeader(resp.status) and std.ascii.eqlIgnoreCase(hdr.name, "content-length")) {
-                    continue;
-                }
-                for (hdr.name, 0..) |ch, ci| {
-                    lower_names[hi][ci] = std.ascii.toLower(ch);
-                }
-                nvs[nv_count] = makeNv(lower_names[hi][0..hdr.name.len], hdr.value);
-                nv_count += 1;
-            }
+            var lower_names: [http_wire.header_bytes_max]u8 = undefined;
+            nv_count = appendResponseFields(resp, nvs[0..], nv_count, &lower_names) catch
+                return replaceInvalidResponse(self, conn_id, stream_id, resp, flush_now);
 
             st.resp_len = 0;
             st.resp_off = 0;
             st.trailer_len = 0;
             st.trailers_submitted = false;
             st.body_stream.clear();
-            if (suppress_body) {
-                releaseResponseBodyIfStream(resp);
-            } else switch (resp.body) {
+            // A release callback can invalidate response storage or close the
+            // session. Finish using the borrowed fields before calling it.
+            defer if (suppress_body) releaseResponseBodyIfStream(resp);
+            if (!suppress_body) switch (resp.body) {
                 .empty => {},
                 .slice => |s| {
                     if (s.len <= st.resp_buf.len) {
@@ -210,7 +230,7 @@ pub fn Ops(comptime Self: type) type {
                 .stream => |bs| {
                     st.body_stream = .{ .stream = .{ .ctx = bs.ctx, .nextFn = bs.nextFn, .releaseFn = bs.releaseFn } };
                 },
-            }
+            };
 
             var provider = c.nghttp2_data_provider2{
                 .source = .{ .ptr = st },
@@ -229,6 +249,15 @@ pub fn Ops(comptime Self: type) type {
                 Self.io_ops.drainFilterIntoTx(self, slot);
             }
             self.flushPendingEvents();
+            return status;
+        }
+
+        fn replaceInvalidResponse(self: *Self, conn_id: ConnId, stream_id: i32, resp: *const http_server.Response, flush_now: bool) error{H2SubmitFailed}!u16 {
+            // Ownership has transferred. A reentrant release may even close the
+            // connection. Report any subsequent failure as already consumed.
+            releaseResponseBodyIfStream(resp);
+            const fallback = http_server.Response{ .status = 500, .body = .{ .slice = "internal error" } };
+            return submitH2ResponseWithStatus(self, conn_id, stream_id, &fallback, flush_now) catch error.H2SubmitFailed;
         }
 
         pub fn beginPushH2Response(
@@ -288,27 +317,8 @@ pub fn Ops(comptime Self: type) type {
                 nv_count += 1;
             }
 
-            var lower_names: [http_server.response_headers_max][64]u8 = undefined;
-            for (resp.headerSlice(), 0..) |hdr, hi| {
-                if (!http_server.isCleanHeaderToken(hdr.name) or !http_server.isCleanHeaderValue(hdr.value)) continue;
-                if (hdr.name.len > 64) continue;
-                if (std.ascii.eqlIgnoreCase(hdr.name, "transfer-encoding") or
-                    std.ascii.eqlIgnoreCase(hdr.name, "connection") or
-                    std.ascii.eqlIgnoreCase(hdr.name, "keep-alive") or
-                    std.ascii.eqlIgnoreCase(hdr.name, "upgrade") or
-                    std.ascii.eqlIgnoreCase(hdr.name, "proxy-connection"))
-                {
-                    continue;
-                }
-                if (forbidsContentLengthHeader(resp.status) and std.ascii.eqlIgnoreCase(hdr.name, "content-length")) {
-                    continue;
-                }
-                for (hdr.name, 0..) |ch, ci| {
-                    lower_names[hi][ci] = std.ascii.toLower(ch);
-                }
-                nvs[nv_count] = makeNv(lower_names[hi][0..hdr.name.len], hdr.value);
-                nv_count += 1;
-            }
+            var lower_names: [http_wire.header_bytes_max]u8 = undefined;
+            nv_count = try appendResponseFields(resp, nvs[0..], nv_count, &lower_names);
 
             st.resp_len = 0;
             st.resp_off = 0;
@@ -432,7 +442,7 @@ pub fn Ops(comptime Self: type) type {
                 if (!st.body_streaming or st.body_aborted or st.body_err) return .err;
             }
             const early = if (earlyWindow(self, slot)) |window| window.first(stream_id) else null;
-            const src = if (early) |page| page.bytes[page.off..] else st.body_buf[st.body_off..st.body_len];
+            const src = if (early) |page| page.bytes[page.off..] else st.bodyBuffer()[st.body_off..st.body_len];
             if (src.len > 0) {
                 const n = @min(src.len, dst.len);
                 // Return stream credit only as the application frees storage.
@@ -440,6 +450,7 @@ pub fn Ops(comptime Self: type) type {
                     const hs = slot.h2_sess orelse return .err;
                     if (c.nghttp2_session_consume_stream(hs, stream_id, n) != 0) return .err;
                 }
+                if (n != 0) st.body_started = true;
                 @memcpy(dst[0..n], src[0..n]);
                 if (early) |page| {
                     page.off += @intCast(n);
@@ -504,6 +515,14 @@ pub fn Ops(comptime Self: type) type {
             Self.io_ops.drainFilterIntoTx(self, slot);
         }
 
+        fn rejectOversizedHead(self: *Self, slot: *ConnSlot, st: *H2StreamSlot) void {
+            // Streaming admission can add a framing field which did not exist
+            // in the incoming list. Never dispatch a second time at END_STREAM.
+            abortRequestBodyH2(self, slot.conn_id, st.stream_id);
+            const resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
+            submitH2Response(self, slot.conn_id, st.stream_id, &resp, false) catch {};
+        }
+
         pub fn continueAndBufferRequestH2(self: *Self, conn_id: ConnId, stream_id: i32) !void {
             if (comptime !use_h2) return error.InvalidConnMode;
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
@@ -530,15 +549,14 @@ pub fn Ops(comptime Self: type) type {
             st.request_ready = false;
             st.request_dispatched = false;
             if (st.body_eof) {
-                const raw_len = st.buildRawHttp1();
+                const raw_len = st.prepare(false);
                 if (raw_len > 0) {
                     st.raw_req_len = raw_len;
                     st.ready_now_ns = slot.last_activity_ns;
                     self.markPending(&st.request_ready);
                     self.flushPendingEvents();
                 } else {
-                    const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
-                    submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                    rejectOversizedHead(self, slot, st);
                 }
             }
         }
@@ -616,22 +634,17 @@ pub fn Ops(comptime Self: type) type {
             };
             const k = name[0..namelen];
             const v = value[0..valuelen];
+            if (!st.account(k, v)) return 0;
             if (std.mem.eql(u8, k, ":method")) {
                 // Reject empty or overlong :method whole instead of truncating into a different token.
-                if (v.len == 0 or v.len > st.method.len) {
+                if (st.method_len != 0 or !http_wire.isValidMethodToken(v)) {
                     st.framing_error = true;
                     return 0;
                 }
                 @memcpy(st.method[0..v.len], v);
                 st.method_len = @intCast(v.len);
             } else if (std.mem.eql(u8, k, ":path")) {
-                // A truncated prefix could match a different route, so an overlong target is refused whole.
-                if (v.len > st.path.len) {
-                    st.target_too_long = true;
-                    return 0;
-                }
-                @memcpy(st.path[0..v.len], v);
-                st.path_len = @intCast(v.len);
+                st.recordPath(v);
             } else if (std.mem.eql(u8, k, ":scheme")) {
                 // All pseudo-headers precede Host on a valid request.
                 st.default_port = if (std.ascii.eqlIgnoreCase(v, "https")) 443 else if (std.ascii.eqlIgnoreCase(v, "http")) 80 else null;
@@ -642,15 +655,16 @@ pub fn Ops(comptime Self: type) type {
             } else if (k.len > 0 and k[0] != ':') {
                 if (std.ascii.eqlIgnoreCase(k, "content-length")) {
                     const trimmed = std.mem.trim(u8, v, " \t");
+                    for (trimmed) |ch| if (!std.ascii.isDigit(ch)) {
+                        st.framing_error = true;
+                        return 0;
+                    };
                     const parsed_cl = std.fmt.parseInt(u64, trimmed, 10) catch {
                         st.framing_error = true;
                         return 0;
                     };
-                    if (st.content_length_hdr) |prev| {
-                        if (prev != parsed_cl) st.framing_error = true;
-                    } else {
-                        st.content_length_hdr = parsed_cl;
-                    }
+                    if (st.content_length_hdr != null) st.framing_error = true;
+                    st.content_length_hdr = parsed_cl;
                     if (parsed_cl > self.cfg.max_body_bytes or parsed_cl > wire.h2_body_bytes) {
                         if (cb_ctx.manual_credit) {
                             st.body_streaming = true;
@@ -660,35 +674,10 @@ pub fn Ops(comptime Self: type) type {
                     }
                     return 0;
                 }
-                if (std.ascii.eqlIgnoreCase(k, "authorization")) {
-                    if (st.authorization_len != null or v.len > st.authorization.len) {
-                        st.framing_error = true;
-                    } else {
-                        @memcpy(st.authorization[0..v.len], v);
-                        st.authorization_len = @intCast(v.len);
-                    }
-                    return 0;
-                }
                 if (std.ascii.eqlIgnoreCase(k, "expect") and std.ascii.eqlIgnoreCase(std.mem.trim(u8, v, " \t"), "100-continue")) {
                     st.expect_continue = true;
                 }
-                const need = k.len + 2 + v.len + 2;
-                if (st.extra_hdrs_len + need <= st.extra_hdrs.len) {
-                    var pos: usize = st.extra_hdrs_len;
-                    @memcpy(st.extra_hdrs[pos .. pos + k.len], k);
-                    pos += k.len;
-                    st.extra_hdrs[pos] = ':';
-                    st.extra_hdrs[pos + 1] = ' ';
-                    pos += 2;
-                    @memcpy(st.extra_hdrs[pos .. pos + v.len], v);
-                    pos += v.len;
-                    st.extra_hdrs[pos] = '\r';
-                    st.extra_hdrs[pos + 1] = '\n';
-                    pos += 2;
-                    st.extra_hdrs_len = @intCast(pos);
-                } else {
-                    st.framing_error = true;
-                }
+                st.recordField(k, v);
             }
             return 0;
         }
@@ -741,7 +730,7 @@ pub fn Ops(comptime Self: type) type {
                 if (len > 0 and !appendBody(self, slot, st, data[0..len])) st.body_err = true;
                 return 0;
             }
-            const avail = st.body_buf.len - st.body_len;
+            const avail = st.bodyBuffer().len - st.body_len;
             const limit: usize = @min(@as(usize, self.cfg.max_body_bytes), wire.h2_body_bytes);
             if (len > avail or @as(u64, st.body_len) + len > limit) {
                 if (!cb_ctx.manual_credit or st.local_buffered_only) {
@@ -764,7 +753,7 @@ pub fn Ops(comptime Self: type) type {
                     submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
                     return 0;
                 }
-                const raw_len = st.buildRawHttp1Head();
+                const raw_len = st.prepare(true);
                 if (raw_len > 0) {
                     st.raw_req_len = raw_len;
                     st.ready_now_ns = cb_ctx.now_ns;
@@ -784,13 +773,12 @@ pub fn Ops(comptime Self: type) type {
                         self.markPending(&st.request_ready);
                     }
                 } else {
-                    const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
-                    submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                    rejectOversizedHead(self, slot, st);
                 }
                 return 0;
             }
             if (len > 0) {
-                @memcpy(st.body_buf[st.body_len .. st.body_len + len], data[0..len]);
+                @memcpy(st.bodyBuffer()[st.body_len .. st.body_len + len], data[0..len]);
                 st.body_len += @intCast(len);
                 st.body_received = st.body_len;
             }
@@ -818,15 +806,40 @@ pub fn Ops(comptime Self: type) type {
                     }
                     if (ftype == c.NGHTTP2_HEADERS) {
                         if (slot.findH2Stream(frame.*.hd.stream_id)) |st_hdr| {
+                            if (frame.*.headers.cat == c.NGHTTP2_HCAT_REQUEST) {
+                                // Classic CONNECT has no :path. Preserve the embedded
+                                // handler's historical target without relaxing other methods.
+                                if (st_hdr.path_len == 0 and st_hdr.saw_authority and
+                                    std.mem.eql(u8, st_hdr.method[0..st_hdr.method_len], "CONNECT"))
+                                    st_hdr.recordPath("/");
+                                const status: u16 = if (st_hdr.target_too_long)
+                                    414
+                                else if (st_hdr.fields_too_large)
+                                    431
+                                else if (!st_hdr.validRequest())
+                                    400
+                                else if (st_hdr.prepare(false) == 0)
+                                    431
+                                else
+                                    0;
+                                if (status != 0) {
+                                    slot.request_started_ns = null;
+                                    st_hdr.body_aborted = true;
+                                    const err_resp = http_server.Response{ .status = status };
+                                    submitH2Response(self, slot.conn_id, st_hdr.stream_id, &err_resp, false) catch {};
+                                    return 0;
+                                }
+                            }
                             st_hdr.headers_done = true;
                             slot.request_started_ns = null;
-                            if (cb_ctx.manual_credit and frame.*.headers.cat == c.NGHTTP2_HCAT_REQUEST and
+                            if (frame.*.headers.cat == c.NGHTTP2_HCAT_REQUEST and
                                 (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0)
                             {
                                 // REFUSED_STREAM permits replay. Reserve before any
                                 // policy callback or dispatch, never on a later spill.
-                                if (!cb_ctx.window_acknowledged and cb_ctx.early_index == null and
-                                    !claimEarly(self, slot, cb_ctx.now_ns))
+                                if (!st_hdr.reserveUpload(&self.h2_uploads) or
+                                    (cb_ctx.manual_credit and !cb_ctx.window_acknowledged and cb_ctx.early_index == null and
+                                        !claimEarly(self, slot, cb_ctx.now_ns)))
                                 {
                                     assert(!st_hdr.request_dispatched and !st_hdr.request_ready);
                                     if (c.nghttp2_submit_rst_stream(session, c.NGHTTP2_FLAG_NONE, st_hdr.stream_id, c.NGHTTP2_REFUSED_STREAM) != 0)
@@ -834,10 +847,11 @@ pub fn Ops(comptime Self: type) type {
                                     st_hdr.reset();
                                     return 0;
                                 }
+                                if (!cb_ctx.manual_credit) return 0;
                                 if (st_hdr.expect_continue) st_hdr.body_streaming = true;
                                 if (self.stream_h2_at_headers) |policy| {
-                                    const host = if (st_hdr.authority_len > 0) st_hdr.authority[0..st_hdr.authority_len] else "localhost";
-                                    const path = if (st_hdr.path_len > 0) st_hdr.path[0..st_hdr.path_len] else "/";
+                                    const host = st_hdr.authority[0..st_hdr.authority_len];
+                                    const path = st_hdr.path();
                                     if (policy.select(policy.ctx, host, path)) st_hdr.body_streaming = true;
                                 }
                             }
@@ -852,7 +866,7 @@ pub fn Ops(comptime Self: type) type {
                                     submitH2Response(self, slot.conn_id, st_hdr.stream_id, &err_resp, false) catch {};
                                     return 0;
                                 }
-                                const raw_len = st_hdr.buildRawHttp1Head();
+                                const raw_len = st_hdr.prepare(true);
                                 if (raw_len > 0) {
                                     st_hdr.raw_req_len = raw_len;
                                     st_hdr.ready_now_ns = cb_ctx.now_ns;
@@ -872,8 +886,7 @@ pub fn Ops(comptime Self: type) type {
                                         self.markPending(&st_hdr.request_ready);
                                     }
                                 } else {
-                                    const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
-                                    submitH2Response(self, slot.conn_id, st_hdr.stream_id, &err_resp, false) catch {};
+                                    rejectOversizedHead(self, slot, st_hdr);
                                 }
                             }
                         }
@@ -931,7 +944,7 @@ pub fn Ops(comptime Self: type) type {
                     submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
                     return 0;
                 }
-                const raw_len = st.buildRawHttp1();
+                const raw_len = st.prepare(false);
                 if (raw_len > 0) {
                     st.raw_req_len = @intCast(raw_len);
                     st.ready_now_ns = cb_ctx.now_ns;
@@ -949,8 +962,7 @@ pub fn Ops(comptime Self: type) type {
                         self.markPending(&st.request_ready);
                     }
                 } else {
-                    const err_resp = http_server.Response{ .status = 431, .body = .{ .slice = "headers too large" } };
-                    submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                    rejectOversizedHead(self, slot, st);
                 }
             }
             return 0;
@@ -1044,9 +1056,10 @@ pub fn Ops(comptime Self: type) type {
             slot.request_started_ns = now_ns;
             const iv = [_]c.nghttp2_settings_entry{
                 .{ .settings_id = c.NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, .value = h2_streams_max },
+                .{ .settings_id = c.NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, .value = wire.h2_list_bytes },
                 .{ .settings_id = c.NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, .value = wire.h2_body_bytes + wire.h2_body_lookahead_bytes },
             };
-            const count: usize = if (self.stream_request_bodies) iv.len else 1;
+            const count: usize = if (self.stream_request_bodies) iv.len else iv.len - 1;
             if (c.nghttp2_submit_settings(sess, c.NGHTTP2_FLAG_NONE, &iv, count) != 0) return false;
             flushH2Tx(self, slot);
             return true;

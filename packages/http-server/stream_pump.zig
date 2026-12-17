@@ -25,7 +25,7 @@ pub const ws_payload_bytes_max = wire.ws_payload_bytes_max;
 pub const sse_event_bytes_max = wire.sse_event_bytes_max;
 pub const h2_streams_max = wire.h2_streams_max;
 pub const h2_extra_header_bytes = wire.h2_extra_header_bytes;
-pub const h2_extra_header_reserve_bytes = wire.h2_extra_header_reserve_bytes;
+pub const h2_list_bytes = wire.h2_list_bytes;
 pub const h2_path_bytes = wire.h2_path_bytes;
 pub const h2_body_bytes = wire.h2_body_bytes;
 pub const h2_raw_req_bytes = wire.h2_raw_req_bytes;
@@ -37,6 +37,7 @@ pub const ConnMode = wire.ConnMode;
 pub const CloseReason = wire.CloseReason;
 pub const RequestBodyRead = wire.RequestBodyRead;
 pub const HttpRequestEvent = wire.HttpRequestEvent;
+pub const RequestView = wire.RequestView;
 pub const WsFrameEvent = wire.WsFrameEvent;
 pub const StreamPumpEvent = wire.StreamPumpEvent;
 pub const PassThroughFilter = wire.PassThroughFilter;
@@ -120,6 +121,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             req_chunked: bool = false,
             req_body_streaming: bool = false,
             req_head_consumed: bool = false,
+            req_spans: ?http_wire.ParsedRequestSpans = null,
+            req_body_started: bool = false,
             req_local_buffered_only: bool = false,
             req_body_chunked: bool = false,
             req_body_eof: bool = false,
@@ -214,6 +217,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             pub fn clearReqBodyStream(self: *ConnSlot) void {
                 self.req_body_streaming = false;
                 self.req_head_consumed = false;
+                self.req_body_started = false;
                 self.req_local_buffered_only = false;
                 self.req_body_chunked = false;
                 self.req_body_eof = false;
@@ -275,6 +279,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         // always validate the full ID and fall back to the authoritative slots.
         slot_hint: [max_conns]u16 = @splat(0),
         h2_early_windows: [h2_early_capacity]wire.H2EarlyWindow = @splat(.{}),
+        h2_uploads: [if (use_h2) @min(max_conns * h2_streams_max, 32) else 0]wire.H2UploadBlock = @splat(.{}),
         h2_early_rejections: u64 = 0,
         active_conns: u32 = 0,
         accept_enabled: bool = true,
@@ -351,6 +356,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.stream_h2_at_headers = null;
             self.h2_early_rejections = 0;
             for (&self.h2_early_windows) |*window| window.* = .{};
+            for (&self.h2_uploads) |*block| block.occupied = false;
             self.trusted_proxies.clear();
             @memset(&self.slot_hint, 0);
             for (&self.slots) |*slot| {
@@ -374,6 +380,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.ready_now_ns = 0;
                 slot.req_len = 0;
                 slot.expected_req_len = null;
+                slot.req_spans = null;
                 slot.head_scanner.reset();
                 slot.ws_frag_opcode = null;
                 slot.ws_frag_len = 0;
@@ -397,7 +404,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (comptime use_h2) {
                     slot.h2_sess = null;
                     slot.h2_cb_ctx = .{};
-                    for (&slot.h2_streams) |*st| st.active = false;
+                    for (&slot.h2_streams) |*st| {
+                        st.active = false;
+                        st.upload = null;
+                        st.body_stream = .none;
+                    }
                     slot.h2_stream_timeouts = 0;
                 }
             }
@@ -661,14 +672,36 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return ev;
         }
 
-        pub fn requestBytes(self: *const Self, ev: HttpRequestEvent) ?[]const u8 {
+        /// Borrow through the current dispatch or synchronous enqueue only.
+        /// Store the event, never this view, across an event-loop turn.
+        pub fn requestView(self: *const Self, ev: HttpRequestEvent) ?RequestView {
+            if (!self.isRequestLive(ev)) return null;
+            const slot = &self.slots[ev.slot_idx];
+            if (ev.stream_id > 0) {
+                const st = slot.findH2StreamConst(ev.stream_id) orelse return null;
+                if (st.body_started or st.body_aborted or st.body_err or !st.request_dispatched or
+                    ev.body_streaming != st.body_streaming or ev.raw_len != st.raw_req_len) return null;
+                return st.view();
+            }
+            if (!slot.request_dispatched or slot.req_head_consumed or slot.req_body_started or
+                ev.body_streaming != slot.req_body_streaming or ev.raw_len != slot.ready_raw_len or
+                ev.raw_len > slot.req_len) return null;
+            const spans = &(slot.req_spans orelse return null);
+            if (spans.body_offset > ev.raw_len) return null;
+            const raw = slot.req_buf[0..ev.raw_len];
+            return RequestView.fromHead(spans.materialize(raw), raw);
+        }
+
+        /// Compatibility boundary. The first H2 call fills the reserved delimiters
+        /// in stream storage. Reborrow a view after calling this method.
+        pub fn requestBytes(self: *Self, ev: HttpRequestEvent) ?[]const u8 {
             if (ev.slot_idx >= max_conns) return null;
             const slot = &self.slots[ev.slot_idx];
             if (!slot.active or slot.conn_id != ev.conn_id) return null;
             if (ev.stream_id > 0) {
-                const st = slot.findH2StreamConst(ev.stream_id) orelse return null;
-                if (ev.raw_len > st.raw_req_buf.len) return null;
-                return st.raw_req_buf[0..ev.raw_len];
+                const st = slot.findH2Stream(ev.stream_id) orelse return null;
+                if (!st.request_dispatched or ev.body_streaming != st.body_streaming or ev.raw_len != st.raw_req_len) return null;
+                return st.compatibilityBytes();
             }
             if (slot.http1_sequence != ev.http1_sequence or slot.req_head_consumed) return null;
             if (ev.raw_len > slot.req_buf.len) return null;
@@ -877,6 +910,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             std.crypto.secureZero(u8, &slot.ws_frag_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.req_spans = null;
             slot.head_scanner.reset();
             slot.ws_frag_opcode = null;
             slot.ws_frag_len = 0;
@@ -994,12 +1028,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             _ = try self.respondStreamWithStatus(conn_id, stream_id, resp);
         }
 
-        /// Returns the HTTP status handed to the transport, including an HTTP/1 formatting fallback.
+        /// Returns the HTTP status handed to the transport, including a formatting fallback.
         pub fn respondStreamWithStatus(self: *Self, conn_id: ConnId, stream_id: i32, resp: *const http_server.Response) !u16 {
             if (stream_id <= 0) return io_ops.respondHttp1WithStatus(self, conn_id, resp);
-            const status: u16 = if (resp.status >= 100 and resp.status < 200) 500 else resp.status;
-            try h2_ops.submitH2Response(self, conn_id, stream_id, resp, true);
-            return status;
+            return h2_ops.submitH2ResponseWithStatus(self, conn_id, stream_id, resp, true);
         }
 
         pub fn dispatchApp(
@@ -1442,8 +1474,8 @@ test "HTTP/2 early upload pressure preserves GETs and releases on abort, close a
         const st = slot.getOrAllocH2Stream(id, 0).?;
         st.body_streaming = true;
         st.request_dispatched = true;
-        st.body_len = st.body_buf.len;
-        @memset(&st.body_buf, @intCast(id));
+        st.body_len = @intCast(st.bodyBuffer().len);
+        @memset(st.bodyBuffer(), @intCast(id));
         try std.testing.expect(window.spill(st, "x"));
     }
     _ = try pump.feedRaw(slot.conn_id, ack, 3);
@@ -1645,6 +1677,8 @@ test "HTTP/1 reusable pushes retire each event only after the last byte drains" 
     _ = try pump.feedRaw(cid, req, 1);
     const second = pump.pollEvent().?.http_request;
     try std.testing.expectEqual(cid, second.conn_id);
+    try std.testing.expect(pump.requestView(first) == null);
+    try std.testing.expectEqualStrings("local", pump.requestView(second).?.head.authority.?);
     try std.testing.expect(pump.requestBytes(first) == null);
     try std.testing.expectEqualStrings(req, pump.requestBytes(second).?);
     try pump.beginReusablePushResponseHead(cid, fixed, false, false);
@@ -1918,10 +1952,12 @@ test "StreamPump streams HTTP/1 fixed-length and chunked request bodies above re
     const fix_hdr = "POST /fix HTTP/1.1\r\nHost: test\r\nContent-Length: 20000\r\n\r\n";
     _ = try pump.feedRaw(cid3, fix_hdr ++ "hello", 80);
     const ev3 = pump.pollEvent().?.http_request;
+    try std.testing.expectEqualStrings("/fix", pump.requestView(ev3).?.head.path);
     try std.testing.expect(pump.requestBytes(ev3) != null);
     try std.testing.expect(pump.isRequestLive(ev3));
     const r3 = pump.readRequestBody(cid3, 0, &dst_chunk);
     try std.testing.expectEqual(RequestBodyRead{ .bytes = 5 }, r3);
+    try std.testing.expect(pump.requestView(ev3) == null);
     try std.testing.expect(pump.requestBytes(ev3) == null);
     try std.testing.expect(pump.isRequestLive(ev3));
     pump.closeConn(cid3);
@@ -1980,4 +2016,208 @@ test "StreamPump streams HTTP/1 fixed-length and chunked request bodies above re
     var err_out: [256]u8 = undefined;
     const en6 = pump.drainRaw(cid6, &err_out);
     try std.testing.expect(std.mem.indexOf(u8, err_out[0..en6], "413 Payload Too Large") != null);
+}
+
+test "H2 upload blocks refuse only excess uploads and return after timeout and close" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    const Pump = StreamPump(Filter, 1, 16);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .enable_h2 = true, .idle_timeout_ns = 1000, .request_timeout_ns = 100 });
+    defer pump.deinit();
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    const slot = &pump.slots[0];
+    slot.handshake_done = true;
+    try t.expect(Pump.h2_ops.initSlotH2(pump, 0, 1));
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    _ = try pump.feedRaw(cid, preface, 1);
+    // Simulate other clients occupying all but one loan. The literal HPACK
+    // field x contains 8192 'v' bytes, crossing the inline upload boundary.
+    for (pump.h2_uploads[1..]) |*block| block.occupied = true;
+    defer for (pump.h2_uploads[1..]) |*block| {
+        block.occupied = false;
+    };
+    const block = &pump.h2_uploads[0];
+    const value: [8192]u8 = @splat('v');
+    var frame = "\x00\x20\x0c\x01\x04\x00\x00\x00\x01\x83\x87\x84\x01\x01x\x00\x01x\x7f\x81\x3f".* ++ value;
+    _ = try pump.feedRaw(cid, &frame, 2);
+    try t.expect(block.occupied);
+    try t.expect(!slot.findH2Stream(1).?.request_dispatched);
+    frame[8] = 3;
+    _ = try pump.feedRaw(cid, &frame, 3);
+    var tx: [256]u8 = undefined;
+    const n = pump.drainRaw(cid, &tx);
+    const refused = "\x00\x00\x04\x03\x00\x00\x00\x00\x03\x00\x00\x00\x07";
+    try t.expect(std.mem.indexOf(u8, tx[0..n], refused) != null);
+    try t.expect(slot.findH2Stream(3) == null);
+    try t.expect(pump.pollEvent() == null);
+
+    frame[4] = 5;
+    frame[8] = 5;
+    _ = try pump.feedRaw(cid, &frame, 4);
+    const sibling = pump.pollEvent().?.http_request;
+    try t.expectEqual(5, sibling.stream_id);
+    try t.expectEqualStrings(&value, pump.requestView(sibling).?.head.getHeader("x").?);
+    try t.expect(slot.findH2Stream(5).?.upload == null);
+    @memset(&block.data, 0xa5);
+    _ = pump.tick(103);
+    try t.expect(slot.active and !block.occupied);
+    try t.expect(std.mem.allEqual(u8, &block.data, 0));
+    try t.expect(pump.requestView(sibling) != null);
+
+    frame[4] = 4;
+    frame[8] = 7;
+    _ = try pump.feedRaw(cid, &frame, 104);
+    try t.expect(block.occupied);
+    const data = "\x00\x00\x04\x00\x01\x00\x00\x00\x07body";
+    _ = try pump.feedRaw(cid, data, 105);
+    const retried = pump.pollEvent().?.http_request;
+    try t.expectEqual(7, retried.stream_id);
+    try t.expectEqualStrings("body", pump.requestView(retried).?.body);
+    const bytes = pump.requestBytes(retried).?;
+    try t.expect(std.mem.endsWith(u8, bytes, "Content-Length: 4\r\n\r\nbody"));
+    try t.expectEqualStrings("body", pump.requestView(retried).?.body);
+    pump.closeConn(cid);
+    try t.expect(!block.occupied and std.mem.allEqual(u8, &block.data, 0));
+    try t.expect(pump.requestView(retried) == null);
+}
+
+test "H2 response bounds reject oversized names and aggregate values before submission" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    const Pump = StreamPump(Filter, 1, 4);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .enable_h2 = true });
+    defer pump.deinit();
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    pump.slots[0].handshake_done = true;
+    try t.expect(Pump.h2_ops.initSlotH2(pump, 0, 1));
+    const batch = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++
+        "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x87\x84\x01\x01x";
+    _ = try pump.feedRaw(cid, batch, 1);
+    const ev = pump.pollEvent().?.http_request;
+    const Producer = struct {
+        fn next(_: *anyopaque, _: []u8) anyerror!?u32 {
+            unreachable;
+        }
+
+        fn release(ctx: *anyopaque) void {
+            const count: *usize = @ptrCast(@alignCast(ctx));
+            count.* += 1;
+        }
+    };
+    var count: usize = 0;
+    var response = http_server.Response{
+        .status = 201,
+        .body = .{ .stream = .{ .ctx = &count, .nextFn = Producer.next, .releaseFn = Producer.release } },
+    };
+    const name: [9 * 1024]u8 = @splat('x');
+    try t.expect(response.addHeader(&name, "1"));
+    try t.expect(response.addHeader(&name, "2"));
+    try t.expectEqual(500, try pump.respondStreamWithStatus(cid, ev.stream_id, &response));
+    var tx: [1024]u8 = undefined;
+    const n = pump.drainRaw(cid, &tx);
+    try t.expect(std.mem.indexOf(u8, tx[0..n], "internal error") != null);
+    _ = try pump.feedRaw(cid, "\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x87\x84\x01\x01x", 2);
+    const second = pump.pollEvent().?.http_request;
+    const value: [32 * 1024]u8 = @splat('v');
+    var large = http_server.Response{ .status = 201, .content_type = &value };
+    try t.expect(large.addHeader("x", &value));
+    try t.expectError(error.BufferTooSmall, pump.beginPushH2Response(cid, second.stream_id, &large, false));
+    try t.expectEqual(500, try pump.respondStreamWithStatus(cid, second.stream_id, &large));
+    try t.expect(std.mem.indexOf(u8, tx[0..pump.drainRaw(cid, &tx)], "internal error") != null);
+    pump.closeConn(cid);
+    try t.expectEqual(1, count);
+}
+
+test "H2 classic CONNECT preserves the embedded target and response status survives release" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    const Pump = StreamPump(Filter, 1, 4);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .enable_h2 = true });
+    defer pump.deinit();
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    pump.slots[0].handshake_done = true;
+    try t.expect(Pump.h2_ops.initSlotH2(pump, 0, 1));
+    const batch = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++
+        "\x00\x00\x15\x01\x05\x00\x00\x00\x01\x02\x07CONNECT\x01\x05x:443\x00\x01x\x01v";
+    _ = try pump.feedRaw(cid, batch, 1);
+    const ev = pump.pollEvent().?.http_request;
+    const view = pump.requestView(ev).?;
+    try t.expectEqualStrings("CONNECT", view.head.methodToken());
+    try t.expectEqualStrings("x:443", view.head.authority.?);
+    try t.expectEqualStrings("/", view.head.path);
+    try t.expectEqualStrings("v", view.head.getHeader("x").?);
+    try t.expect(std.mem.startsWith(u8, pump.requestBytes(ev).?, "CONNECT / HTTP/1.1\r\nHost: x:443\r\n"));
+    const Producer = struct {
+        fn next(_: *anyopaque, _: []u8) anyerror!?u32 {
+            unreachable;
+        }
+        fn release(ctx: *anyopaque) void {
+            const response: *http_server.Response = @ptrCast(@alignCast(ctx));
+            response.status = 599;
+        }
+    };
+    var response = http_server.Response{ .status = 204 };
+    response.body = .{ .stream = .{ .ctx = &response, .nextFn = Producer.next, .releaseFn = Producer.release } };
+    try t.expectEqual(204, try pump.respondStreamWithStatus(cid, ev.stream_id, &response));
+    try t.expectEqual(599, response.status);
+}
+
+test "H2 rejected generated framing cannot redispatch at END_STREAM" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    const Pump = StreamPump(Filter, 1, 8);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .enable_h2 = true });
+    defer pump.deinit();
+    pump.setStreamRequestBodies(true);
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    pump.slots[0].handshake_done = true;
+    try t.expect(Pump.h2_ops.initSlotH2(pump, 0, 1));
+    var data: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&data);
+    try w.writeAll("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00");
+    // 6 pseudo-field bytes + 21 Expect bytes + 62 five-byte literal fields.
+    try w.writeAll("\x00\x01\x51\x01\x04\x00\x00\x00\x01\x83\x87\x84\x01\x01x");
+    try w.writeAll("\x00\x06expect\x0c100-continue");
+    for (0..62) |_| try w.writeAll("\x00\x01x\x01v");
+    try w.writeAll("\x00\x00\x00\x00\x01\x00\x00\x00\x01");
+    try w.writeAll("\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x87\x84\x01\x01x");
+    _ = try pump.feedRaw(cid, w.buffered(), 1);
+    const event = pump.pollEvent() orelse return error.SiblingBlocked;
+    try t.expectEqual(3, event.http_request.stream_id);
+    try t.expect(pump.pollEvent() == null);
+    var out: [512]u8 = undefined;
+    const n = pump.drainRaw(cid, &out);
+    try t.expect(std.mem.indexOf(u8, out[0..n], "headers too large") != null);
 }

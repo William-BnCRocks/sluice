@@ -371,11 +371,10 @@ pub const QueuedProxyHandoff = struct {
         if (!std.mem.eql(u8, &control.tag, &generation)) return null;
         // The forwarded request may have a stripped prefix. Match and format
         // again from the live downstream request, before any body was consumed.
-        const raw = self.pump.requestBytes(ev) orelse return null;
-        const head = http_wire.parseHttp1Head(raw[0..@min(raw.len, http_wire.header_bytes_max)]) catch return null;
-        const route = control.match(head.getHeader("Host"), head.path) orelse return null;
+        const request = self.pump.requestView(ev) orelse return null;
+        const route = control.match(request.head.authority, request.head.path) orelse return null;
         if (route.admission_target == null) return null;
-        return .{ .route = route, .raw = raw };
+        return .{ .route = route, .request = request };
     }
 
     pub fn live(self: QueuedProxyHandoff, ev: http_server.stream_pump.HttpRequestEvent) bool {
@@ -513,3 +512,20 @@ pub const QueuedProxyHandoff = struct {
         }
     }
 };
+
+test "H2 relay preserves repeated Set-Cookie and long names with both CORS slots" {
+    var buffer: [8192]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writer.writeAll("HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2");
+    const name: [65]u8 = @splat('X');
+    for (2..64) |_| try writer.print("\r\n{s}: v", .{&name});
+    const resp = try h2ResponseHead(writer.buffered(), 200, .GET, "https://example.test", true);
+    try std.testing.expectEqual(66, resp.header_count);
+    try std.testing.expectEqualStrings("a=1", resp.headers[0].value);
+    try std.testing.expectEqualStrings("b=2", resp.headers[1].value);
+    try std.testing.expectEqualStrings(&name, resp.headers[63].name);
+    try std.testing.expectEqualStrings("Access-Control-Allow-Origin", resp.headers[64].name);
+    try std.testing.expectEqualStrings("Vary", resp.headers[65].name);
+    try writer.writeAll("\r\nX-Extra: rejected");
+    try std.testing.expectError(error.InvalidResponse, h2ResponseHead(writer.buffered(), 200, .GET, null, false));
+}

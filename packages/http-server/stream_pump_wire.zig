@@ -24,15 +24,13 @@ pub const h2_streams_max: u32 = 8;
 /// Per-connection-lifetime cap on timed-out or peer-reset incomplete HTTP/2 streams before evicting the slot.
 pub const h2_stream_timeouts_max: u8 = 2;
 pub const h2_method_bytes = http_wire.method_token_bytes_max;
-pub const h2_path_bytes = 512;
-// A full DNS hostname, optional trailing dot, colon and five-digit port.
-pub const h2_authority_bytes = http_server.snapshot.host_bytes_max + 7;
-/// Ordinary request fields, kept in arrival order. Leaves room for a browser
-/// preflight whose Origin and same-origin Referer each use up to half of what
-/// remains after the reserve.
-pub const h2_extra_header_bytes = 1536;
-pub const h2_extra_header_reserve_bytes = 768;
-pub const h2_auth_line_bytes = 512;
+// The list budget includes :method, :scheme, :path and :authority. The
+// normalized head and the incoming (pre-Cookie-join) field count also have
+// independent limits.
+pub const h2_list_bytes = http_wire.header_bytes_max + 32 * (http_wire.headers_max + 4);
+pub const h2_path_bytes = http_wire.header_bytes_max - "GET  HTTP/1.1\r\nHost: x\r\n\r\n".len;
+pub const h2_authority_bytes = 260;
+pub const h2_extra_header_bytes = http_wire.header_bytes_max;
 pub const h2_body_bytes = 8 * 1024;
 pub const h2_body_lookahead_bytes = 1024;
 pub const h2_early_windows_max = 8;
@@ -92,7 +90,7 @@ pub const H2EarlyWindow = struct {
     /// The read pump feeds nghttp2 at most one page per call. Move the
     /// oldest complete page out of the stream, keeping its suffix in order.
     pub fn spill(self: *H2EarlyWindow, st: *H2StreamSlot, data: []const u8) bool {
-        assert(st.body_off == 0 and st.body_len + data.len > st.body_buf.len);
+        assert(st.body_off == 0 and st.body_len + data.len > st.bodyBuffer().len);
         if (data.len > h2_body_bytes or self.used == self.pages.len) return false;
         const page = &self.pages[self.used];
         self.used += 1;
@@ -100,18 +98,17 @@ pub const H2EarlyWindow = struct {
         page.off = 0;
         const prefix = @min(st.body_len, h2_body_bytes);
         const take = h2_body_bytes - prefix;
-        @memcpy(page.bytes[0..prefix], st.body_buf[0..prefix]);
+        @memcpy(page.bytes[0..prefix], st.bodyBuffer()[0..prefix]);
         @memcpy(page.bytes[prefix..], data[0..take]);
         st.body_off = prefix;
         st.compactBodyBuf();
         const tail = data[take..];
-        @memcpy(st.body_buf[st.body_len..][0..tail.len], tail);
+        @memcpy(st.bodyBuffer()[st.body_len..][0..tail.len], tail);
         st.body_len += @intCast(tail.len);
         return true;
     }
 };
-pub const h2_raw_req_bytes: u32 = h2_method_bytes + h2_path_bytes + h2_authority_bytes +
-    h2_extra_header_bytes + h2_auth_line_bytes + h2_body_bytes + "  HTTP/1.1\r\nHost: \r\nContent-Length: 65535\r\n\r\n".len;
+pub const h2_raw_req_bytes: u32 = http_wire.header_bytes_max + h2_body_bytes;
 pub const h2_resp_buf_bytes: u32 = 4096;
 /// HTTP/1 status line and header fields are formatted into this fixed buffer.
 pub const h1_resp_head_bytes: u32 = 12 * 1024;
@@ -576,6 +573,51 @@ pub fn sameAuthority(a: []const u8, b: []const u8, default_port: ?u16) bool {
     return left.port == right.port and std.ascii.eqlIgnoreCase(left.host, right.host);
 }
 
+/// A scoped view. Neither protocol lends any buffer to the queue itself.
+pub const RequestView = struct {
+    head: http_wire.ParsedRequest,
+    body: []const u8,
+    http11: bool,
+
+    pub fn fromHead(head: http_wire.ParsedRequest, raw: []const u8) RequestView {
+        const version_start = head.methodToken().len + head.path.len + 2;
+        return .{
+            .head = head,
+            .body = raw[head.body_offset..],
+            .http11 = std.mem.startsWith(u8, raw[version_start..], "HTTP/1.1\r\n"),
+        };
+    }
+
+    pub fn parse(raw: []const u8) !RequestView {
+        return fromHead(try http_wire.parseHttp1Head(raw), raw);
+    }
+};
+
+// A name and value separated by the two bytes reserved for ": ". This is
+// enough information to borrow both slices, without keeping callback pointers.
+const Field = struct {
+    start: u16,
+    name_len: u16,
+    value_len: u16,
+
+    fn header(self: Field, data: []const u8) http_wire.Header {
+        return .{
+            .name = data[self.start..][0..self.name_len],
+            .value = data[self.start + self.name_len + 2 ..][0..self.value_len],
+        };
+    }
+};
+
+// Every head fits inline. The last 9 KiB also carry the receive window
+// whenever the head leaves enough space. Larger upload heads need a loan
+// before DATA can arrive. A loan can hold the contiguous byte adapter too.
+const window_bytes = h2_body_bytes + h2_body_lookahead_bytes;
+const inline_body_start = http_wire.header_bytes_max - window_bytes;
+pub const H2UploadBlock = struct {
+    occupied: bool = false,
+    data: [http_wire.header_bytes_max + window_bytes]u8 = undefined,
+};
+
 pub const H2StreamSlot = struct {
     active: bool = false,
     headers_done: bool = false,
@@ -591,7 +633,7 @@ pub const H2StreamSlot = struct {
     stream_id: i32 = 0,
     method: [h2_method_bytes]u8 = @splat(0),
     method_len: u8 = 0,
-    path: [h2_path_bytes]u8 = @splat(0),
+    path_off: u16 = 0,
     path_len: u16 = 0,
     target_too_long: bool = false,
     default_port: ?u16 = null,
@@ -599,10 +641,19 @@ pub const H2StreamSlot = struct {
     saw_host: bool = false,
     authority: [h2_authority_bytes]u8 = @splat(0),
     authority_len: u16 = 0,
-    extra_hdrs: [h2_extra_header_bytes]u8 = @splat(0),
-    extra_hdrs_len: u16 = 0,
-    authorization: [h2_auth_line_bytes - "authorization: \r\n".len]u8 = undefined,
-    authorization_len: ?u16 = null,
+    fields: [http_wire.headers_max]Field = undefined,
+    count: u8 = 0,
+    field_end: u16 = 0,
+    cookie: ?u8 = null,
+    authorization_seen: bool = false,
+    early_data: bool = false,
+    list_bytes: u32 = 0,
+    ordinary_count: u8 = 0,
+    fields_too_large: bool = false,
+    length_digits: [20]u8 = undefined,
+    length_len: u8 = 0,
+    body_started: bool = false,
+    rendered: bool = false,
     content_length_hdr: ?u64 = null,
     framing_error: bool = false,
     body_overflow: bool = false,
@@ -610,11 +661,12 @@ pub const H2StreamSlot = struct {
     body_aborted: bool = false,
     body_eof: bool = false,
     body_err: bool = false,
-    body_buf: [h2_body_bytes + h2_body_lookahead_bytes]u8 = @splat(0),
+
     body_off: u16 = 0,
     body_len: u16 = 0,
     body_received: u64 = 0,
-    raw_req_buf: [h2_raw_req_bytes]u8 = @splat(0),
+    storage: [http_wire.header_bytes_max]u8 = undefined,
+    upload: ?*H2UploadBlock = null,
     raw_req_len: u16 = 0,
     resp_buf: [h2_resp_buf_bytes]u8 = @splat(0),
     resp_len: u32 = 0,
@@ -625,8 +677,15 @@ pub const H2StreamSlot = struct {
     trailers_submitted: bool = false,
 
     pub fn reset(self: *H2StreamSlot) void {
-        std.crypto.secureZero(u8, &self.body_buf);
-        std.crypto.secureZero(u8, &self.raw_req_buf);
+        if (self.upload) |block| {
+            assert(block.occupied);
+            std.crypto.secureZero(u8, &block.data);
+            block.occupied = false;
+            self.upload = null;
+        }
+        std.crypto.secureZero(u8, &self.storage);
+        std.crypto.secureZero(u8, &self.authority);
+        std.crypto.secureZero(u8, &self.method);
         self.active = false;
         self.headers_done = false;
         self.request_ready = false;
@@ -646,9 +705,18 @@ pub const H2StreamSlot = struct {
         self.saw_authority = false;
         self.saw_host = false;
         self.authority_len = 0;
-        self.extra_hdrs_len = 0;
-        std.crypto.secureZero(u8, &self.authorization);
-        self.authorization_len = null;
+        self.path_off = 0;
+        self.count = 0;
+        self.field_end = 0;
+        self.cookie = null;
+        self.authorization_seen = false;
+        self.early_data = false;
+        self.list_bytes = 0;
+        self.ordinary_count = 0;
+        self.fields_too_large = false;
+        self.length_len = 0;
+        self.body_started = false;
+        self.rendered = false;
         self.content_length_hdr = null;
         self.framing_error = false;
         self.body_overflow = false;
@@ -676,6 +744,10 @@ pub const H2StreamSlot = struct {
             self.framing_error = true;
             return;
         }
+        _ = http_wire.parseAuthority(value) catch {
+            self.framing_error = true;
+            return;
+        };
         seen.* = true;
         if (self.authority_len == 0 or source == .pseudo) {
             @memcpy(self.authority[0..value.len], value);
@@ -683,46 +755,232 @@ pub const H2StreamSlot = struct {
         }
     }
 
-    pub fn buildRawHttp1(self: *H2StreamSlot) u16 {
-        const meth = if (self.method_len > 0) self.method[0..self.method_len] else "GET";
-        const path = if (self.path_len > 0) self.path[0..self.path_len] else "/";
-        const host = if (self.authority_len > 0) self.authority[0..self.authority_len] else "localhost";
-        var pos: usize = 0;
-        const head = std.fmt.bufPrint(
-            self.raw_req_buf[pos..],
-            "{s} {s} HTTP/1.1\r\nHost: {s}\r\n",
-            .{ meth, path, host },
-        ) catch return 0;
-        pos += head.len;
+    /// Only called at end of the initial field section, before admission.
+    /// Reserve room for either framing decision, including local 100-continue
+    /// buffering. No loan or body movement is possible after publication.
+    pub fn reserveUpload(self: *H2StreamSlot, blocks: []H2UploadBlock) bool {
+        assert(self.body_len == 0 and self.upload == null and !self.request_dispatched);
+        const reserve = "Content-Length: \r\n\r\n".len + 20;
+        if (self.field_end + reserve <= inline_body_start) return true;
+        for (blocks) |*block| {
+            if (block.occupied) continue;
+            block.occupied = true;
+            self.upload = block;
+            return true;
+        }
+        return false;
+    }
 
-        if (self.authorization_len) |len| {
-            const auth = std.fmt.bufPrint(self.raw_req_buf[pos..], "authorization: {s}\r\n", .{self.authorization[0..len]}) catch return 0;
-            pos += auth.len;
+    pub fn bodyBuffer(self: *H2StreamSlot) []u8 {
+        if (self.upload) |block| return block.data[http_wire.header_bytes_max..];
+        return self.storage[inline_body_start..];
+    }
+
+    pub fn path(self: *const H2StreamSlot) []const u8 {
+        return self.storage[self.path_off..][0..self.path_len];
+    }
+
+    pub fn validRequest(self: *const H2StreamSlot) bool {
+        if (self.framing_error or self.method_len == 0 or self.authority_len == 0 or self.path_len == 0) return false;
+        return !std.mem.eql(u8, self.path(), "*") or std.mem.eql(u8, self.method[0..self.method_len], "OPTIONS");
+    }
+
+    pub fn recordPath(self: *H2StreamSlot, value: []const u8) void {
+        if (value.len > h2_path_bytes) {
+            self.target_too_long = true;
+            return;
         }
-        if (pos + self.extra_hdrs_len > self.raw_req_buf.len) return 0;
-        @memcpy(self.raw_req_buf[pos .. pos + self.extra_hdrs_len], self.extra_hdrs[0..self.extra_hdrs_len]);
-        pos += self.extra_hdrs_len;
-        if (self.body_len > 0 or self.content_length_hdr != null) {
-            const cl = std.fmt.bufPrint(self.raw_req_buf[pos..], "Content-Length: {d}\r\n", .{self.body_len}) catch return 0;
-            pos += cl.len;
+        if (self.path_len != 0 or value.len == 0 or (value[0] != '/' and !std.mem.eql(u8, value, "*"))) {
+            self.framing_error = true;
+            return;
         }
-        if (pos + 2 + self.body_len > self.raw_req_buf.len) return 0;
-        self.raw_req_buf[pos] = '\r';
-        self.raw_req_buf[pos + 1] = '\n';
-        pos += 2;
-        if (self.body_len > 0) {
-            @memcpy(self.raw_req_buf[pos .. pos + self.body_len], self.body_buf[0..self.body_len]);
-            pos += self.body_len;
+        for (value) |ch| if (ch <= 0x20 or ch >= 0x7f) {
+            self.framing_error = true;
+            return;
+        };
+        self.path_off = @as(u16, self.method_len) + 1;
+        if (value.len > self.storage.len - self.path_off) {
+            self.target_too_long = true;
+            return;
         }
-        self.raw_req_len = @intCast(pos);
+        self.path_len = @intCast(value.len);
+        @memcpy(self.storage[self.path_off..][0..value.len], value);
+    }
+
+    pub fn account(self: *H2StreamSlot, name: []const u8, value: []const u8) bool {
+        if (self.fields_too_large or self.target_too_long) return false;
+        if (std.mem.eql(u8, name, ":path") and value.len > h2_path_bytes) {
+            self.target_too_long = true;
+            return false;
+        }
+        if (!std.mem.startsWith(u8, name, ":")) self.ordinary_count += 1;
+        if (name.len + value.len + 32 > h2_list_bytes - self.list_bytes or self.ordinary_count > http_wire.headers_max) {
+            self.fields_too_large = true;
+            return false;
+        }
+        self.list_bytes += @intCast(name.len + value.len + 32);
+        return true;
+    }
+
+    // Pseudo-fields can arrive in any order. A Host without :authority can
+    // also arrive after ordinary fields. Move only when the prefix changed.
+    fn positionFields(self: *H2StreamSlot) bool {
+        const off = @as(u16, self.method_len) + 1;
+        const start: u16 = @intCast(off + self.path_len + " HTTP/1.1\r\nHost: \r\n".len + self.authority_len);
+        if (start + 2 > http_wire.header_bytes_max) return false;
+        if (self.count != 0) {
+            const old = self.fields[0].start;
+            if (start == old) return true;
+            assert(start >= old);
+            const delta = start - old;
+            if (self.field_end + delta + 2 > http_wire.header_bytes_max) return false;
+            std.mem.copyBackwards(u8, self.storage[start..][0 .. self.field_end - old], self.storage[old..self.field_end]);
+            for (self.fields[0..self.count]) |*field| field.start += delta;
+            self.field_end += delta;
+        } else self.field_end = start;
+        if (off != self.path_off and self.path_len != 0) {
+            std.mem.copyBackwards(u8, self.storage[off..][0..self.path_len], self.path());
+            self.path_off = off;
+        }
+        return true;
+    }
+
+    pub fn recordField(self: *H2StreamSlot, name: []const u8, value: []const u8) void {
+        if (!self.positionFields() or self.count == self.fields.len) {
+            self.fields_too_large = true;
+            return;
+        }
+        if (!http_server.isCleanHeaderToken(name) or !http_server.isCleanHeaderValue(value)) {
+            self.framing_error = true;
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "authorization")) {
+            if (self.authorization_seen) self.framing_error = true;
+            self.authorization_seen = true;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "early-data") and std.mem.eql(u8, value, "1")) self.early_data = true;
+        if (std.ascii.eqlIgnoreCase(name, "cookie")) {
+            if (self.cookie) |idx| {
+                const field = &self.fields[idx];
+                const pos = field.start + field.name_len + 2 + field.value_len;
+                const delta = value.len + 2;
+                if (self.field_end + delta + 2 > http_wire.header_bytes_max) {
+                    self.fields_too_large = true;
+                    return;
+                }
+                std.mem.copyBackwards(u8, self.storage[pos + delta ..][0 .. self.field_end - pos], self.storage[pos..self.field_end]);
+                self.storage[pos..][0..2].* = "; ".*;
+                @memcpy(self.storage[pos + 2 ..][0..value.len], value);
+                for (self.fields[idx + 1 .. self.count]) |*later| later.start += @intCast(delta);
+                field.value_len += @intCast(delta);
+                self.field_end += @intCast(delta);
+                return;
+            }
+            self.cookie = self.count;
+        }
+        const size = name.len + value.len + 4;
+        if (self.field_end + size + 2 > http_wire.header_bytes_max) {
+            self.fields_too_large = true;
+            return;
+        }
+        self.fields[self.count] = .{ .start = self.field_end, .name_len = @intCast(name.len), .value_len = @intCast(value.len) };
+        @memcpy(self.storage[self.field_end..][0..name.len], name);
+        @memcpy(self.storage[self.field_end + name.len + 2 ..][0..value.len], value);
+        self.field_end += @intCast(size);
+        self.count += 1;
+    }
+
+    /// Establish the exact byte compatibility budget before publishing an event.
+    /// The normal proxy path will never fill the delimiters or copy the body.
+    pub fn prepare(self: *H2StreamSlot, streaming: bool) u16 {
+        if (self.fields_too_large or !self.positionFields()) return 0;
+        self.rendered = false;
+        self.length_len = 0;
+        var end: usize = self.field_end + 2;
+        var count = self.count + 1; // resolved Host
+        if (self.content_length_hdr != null or (!streaming and self.body_len > 0)) {
+            const n = self.content_length_hdr orelse self.body_len;
+            const digits = std.fmt.bufPrint(&self.length_digits, "{d}", .{n}) catch unreachable;
+            self.length_len = @intCast(digits.len);
+            end += "Content-Length: \r\n".len + digits.len;
+            count += 1;
+        } else if (streaming) {
+            end += "Transfer-Encoding: chunked\r\n".len;
+            count += 1;
+        }
+        if (end > http_wire.header_bytes_max or count > http_wire.headers_max) return 0;
+        self.raw_req_len = @intCast(end + if (streaming) @as(usize, 0) else self.body_len);
         return self.raw_req_len;
+    }
+
+    pub fn view(self: *const H2StreamSlot) RequestView {
+        const method = self.method[0..self.method_len];
+        const host = self.authority[0..self.authority_len];
+        const body_len = if (self.body_streaming) @as(u16, 0) else self.body_len;
+        const head_len = self.raw_req_len - body_len;
+        var head = http_wire.ParsedRequest{
+            .method = http_wire.Method.parse(method) orelse .OTHER,
+            .method_token = method,
+            .path = self.path(),
+            .authority = host,
+            .header_count = 1,
+            .early_data = self.early_data,
+            .body_offset = head_len,
+        };
+        head.headers[0] = .{ .name = "Host", .value = host };
+        for (self.fields[0..self.count]) |field| {
+            head.headers[head.header_count] = field.header(&self.storage);
+            head.header_count += 1;
+        }
+        if (self.length_len > 0) {
+            head.content_length = self.content_length_hdr orelse body_len;
+            head.headers[head.header_count] = .{ .name = "Content-Length", .value = self.length_digits[0..self.length_len] };
+            head.header_count += 1;
+        } else if (self.body_streaming) {
+            head.chunked = true;
+            head.headers[head.header_count] = .{ .name = "Transfer-Encoding", .value = "chunked" };
+            head.header_count += 1;
+        }
+        const data: []const u8 = if (self.upload) |block| &block.data else &self.storage;
+        const body_start = if (self.rendered) @as(usize, head_len) else data.len - window_bytes;
+        return .{ .head = head, .body = data[body_start..][0..body_len], .http11 = true };
+    }
+
+    pub fn compatibilityBytes(self: *H2StreamSlot) []const u8 {
+        const data: []u8 = if (self.upload) |block| &block.data else &self.storage;
+        if (!self.rendered) {
+            const request = self.view();
+            if (self.upload != null) @memcpy(data[0..self.field_end], self.storage[0..self.field_end]);
+            @memcpy(data[0..self.method_len], request.head.methodToken());
+            data[self.method_len] = ' ';
+            _ = std.fmt.bufPrint(data[self.path_off + self.path_len ..], " HTTP/1.1\r\nHost: {s}\r\n", .{request.head.authority.?}) catch unreachable;
+            for (self.fields[0..self.count]) |field| {
+                const colon = field.start + field.name_len;
+                data[colon..][0..2].* = ": ".*;
+                data[colon + 2 + field.value_len ..][0..2].* = "\r\n".*;
+            }
+            var end: usize = self.field_end;
+            if (self.length_len > 0) {
+                end += (std.fmt.bufPrint(data[end..], "Content-Length: {s}\r\n", .{self.length_digits[0..self.length_len]}) catch unreachable).len;
+            } else if (self.body_streaming) {
+                const te = "Transfer-Encoding: chunked\r\n";
+                @memcpy(data[end..][0..te.len], te);
+                end += te.len;
+            }
+            data[end..][0..2].* = "\r\n".*;
+            end += 2;
+            assert(end == request.head.body_offset);
+            std.mem.copyForwards(u8, data[end..][0..request.body.len], request.body);
+            self.rendered = true;
+        }
+        return data[0..self.raw_req_len];
     }
 
     pub fn compactBodyBuf(self: *H2StreamSlot) void {
         if (self.body_off == 0) return;
         const rem = self.body_len - self.body_off;
         if (rem > 0) {
-            std.mem.copyForwards(u8, self.body_buf[0..rem], self.body_buf[self.body_off..self.body_len]);
+            std.mem.copyForwards(u8, self.bodyBuffer()[0..rem], self.bodyBuffer()[self.body_off..self.body_len]);
         }
         self.body_off = 0;
         self.body_len = rem;
@@ -733,75 +991,52 @@ pub const H2StreamSlot = struct {
         return !self.body_aborted and !self.rst_submitted and !self.resp_end_stream_sent and
             (!self.response_submitted or self.body_streaming);
     }
-
-    pub fn buildRawHttp1Head(self: *H2StreamSlot) u16 {
-        const meth = if (self.method_len > 0) self.method[0..self.method_len] else "GET";
-        const path = if (self.path_len > 0) self.path[0..self.path_len] else "/";
-        const host = if (self.authority_len > 0) self.authority[0..self.authority_len] else "localhost";
-        var pos: usize = 0;
-        const head = std.fmt.bufPrint(
-            self.raw_req_buf[pos..],
-            "{s} {s} HTTP/1.1\r\nHost: {s}\r\n",
-            .{ meth, path, host },
-        ) catch return 0;
-        pos += head.len;
-
-        if (self.authorization_len) |len| {
-            const auth = std.fmt.bufPrint(self.raw_req_buf[pos..], "authorization: {s}\r\n", .{self.authorization[0..len]}) catch return 0;
-            pos += auth.len;
-        }
-        if (pos + self.extra_hdrs_len > self.raw_req_buf.len) return 0;
-        @memcpy(self.raw_req_buf[pos .. pos + self.extra_hdrs_len], self.extra_hdrs[0..self.extra_hdrs_len]);
-        pos += self.extra_hdrs_len;
-        if (self.content_length_hdr) |cl_val| {
-            const cl = std.fmt.bufPrint(self.raw_req_buf[pos..], "Content-Length: {d}\r\n", .{cl_val}) catch return 0;
-            pos += cl.len;
-        } else {
-            const te = std.fmt.bufPrint(self.raw_req_buf[pos..], "Transfer-Encoding: chunked\r\n", .{}) catch return 0;
-            pos += te.len;
-        }
-        if (pos + 2 > self.raw_req_buf.len) return 0;
-        self.raw_req_buf[pos] = '\r';
-        self.raw_req_buf[pos + 1] = '\n';
-        pos += 2;
-        self.raw_req_len = @intCast(pos);
-        return self.raw_req_len;
-    }
 };
 
-test "HTTP/2 translation preserves a full set of bounded request fields" {
+test "HTTP/2 borrows browser fields and joins interleaved cookie crumbs before byte adaptation" {
     var st: H2StreamSlot = .{};
-    @memset(&st.method, 'M');
-    st.method_len = st.method.len;
-    @memset(&st.path, 'p');
-    st.path[0] = '/';
-    st.path_len = st.path.len;
-    @memset(&st.authority, 'a');
-    st.authority_len = st.authority.len;
-    @memset(&st.extra_hdrs, 'v');
-    st.extra_hdrs[0..3].* = "x: ".*;
-    st.extra_hdrs[st.extra_hdrs.len - 2 ..].* = "\r\n".*;
-    st.extra_hdrs_len = st.extra_hdrs.len;
-    @memset(&st.authorization, 't');
-    st.authorization_len = st.authorization.len;
-    @memset(st.body_buf[0..h2_body_bytes], 'b');
+    const target = &("/".* ++ @as([1024]u8, @splat('p')));
+    const browser: [3072]u8 = @splat('v');
+    const auth: [1024]u8 = @splat('t');
+    const body: [h2_body_bytes]u8 = @splat('b');
+    st.recordPath(target);
+    st.method[0..4].* = "POST".*;
+    st.method_len = 4;
+    st.recordField("cookie", "a=1");
+    st.recordField("x-browser", &browser);
+    st.recordAuthority("example.test", .host);
+    st.recordField("cookie", "b=2");
+    st.recordField("authorization", &auth);
+    @memset(st.bodyBuffer()[0..h2_body_bytes], 'b');
     st.body_len = h2_body_bytes;
-    const raw = st.raw_req_buf[0..st.buildRawHttp1()];
-    // Only the four-digit Content-Length leaves a byte of the five-digit reserve unused.
-    try std.testing.expectEqual(h2_raw_req_bytes - 1, raw.len);
-    try std.testing.expect(std.mem.indexOf(u8, raw, &st.extra_hdrs) != null);
-    try std.testing.expect(std.mem.indexOf(u8, raw, std.fmt.comptimePrint("\r\nContent-Length: {d}\r\n\r\n", .{h2_body_bytes})) != null);
-    try std.testing.expect(std.mem.endsWith(u8, raw, st.body_buf[0..h2_body_bytes]));
+    try std.testing.expect(st.prepare(false) > 0);
+    const view = st.view();
+    try std.testing.expect(!st.rendered);
+    try std.testing.expectEqualStrings("a=1; b=2", view.head.getHeader("cookie").?);
+    try std.testing.expectEqualStrings(&browser, view.head.getHeader("x-browser").?);
+    try std.testing.expectEqualStrings(&auth, view.head.getHeader("authorization").?);
+    try std.testing.expectEqualStrings(target, view.head.path);
+    const raw = st.compatibilityBytes();
+    const parsed = try RequestView.parse(raw);
+    try std.testing.expectEqualStrings("a=1; b=2", parsed.head.getHeader("cookie").?);
+    try std.testing.expectEqualStrings(&body, parsed.body);
+    try std.testing.expectEqualStrings(raw, st.compatibilityBytes());
+    try std.testing.expectEqualStrings(parsed.body, st.view().body);
 }
 
 test "HTTP/2 translates Host and authority to one routing field" {
     var st: H2StreamSlot = .{};
+    st.method[0..3].* = "GET".*;
+    st.method_len = 3;
+    st.recordPath("/");
     st.recordAuthority("Example.test:443", .host);
     try std.testing.expect(!st.framing_error);
-    try std.testing.expectEqualStrings("GET / HTTP/1.1\r\nHost: Example.test:443\r\n\r\n", st.raw_req_buf[0..st.buildRawHttp1()]);
+    try std.testing.expect(st.prepare(false) > 0);
+    try std.testing.expectEqualStrings("GET / HTTP/1.1\r\nHost: Example.test:443\r\n\r\n", st.compatibilityBytes());
     st.recordAuthority("example.test:443", .pseudo);
     try std.testing.expect(!st.framing_error);
-    try std.testing.expectEqualStrings("GET / HTTP/1.1\r\nHost: example.test:443\r\n\r\n", st.raw_req_buf[0..st.buildRawHttp1()]);
+    try std.testing.expect(st.prepare(false) > 0);
+    try std.testing.expectEqualStrings("GET / HTTP/1.1\r\nHost: example.test:443\r\n\r\n", st.compatibilityBytes());
     st.reset();
     st.recordAuthority("example.test", .pseudo);
     st.default_port = 443;
@@ -1142,3 +1377,65 @@ pub const Http1HeadScanner = struct {
         return .incomplete;
     }
 };
+
+test "H2 byte, decoded list and pre-join count limits are independent" {
+    const t = std.testing;
+    const limit = http_wire.header_bytes_max;
+    const overhead = "GET / HTTP/1.1\r\nHost: x\r\nx: \r\n\r\n".len;
+    const value: [limit]u8 = @splat('v');
+    for ([_]usize{ limit - 1, limit, limit + 1 }) |n| {
+        var st: H2StreamSlot = .{};
+        st.method[0..3].* = "GET".*;
+        st.method_len = 3;
+        st.recordPath("/");
+        st.recordAuthority("x", .pseudo);
+        st.recordField("x", value[0 .. n - overhead]);
+        if (n <= limit) {
+            try t.expectEqual(n, st.prepare(false));
+            const raw = st.compatibilityBytes();
+            try t.expectEqual(n, raw.len);
+            _ = try http_wire.parseHttp1Head(raw);
+        } else {
+            try t.expectEqual(0, st.prepare(false));
+            try t.expect(st.fields_too_large);
+        }
+    }
+    for ([_]usize{ 16, 17, 64, 65 }) |n| {
+        var st: H2StreamSlot = .{};
+        st.method[0..3].* = "GET".*;
+        st.method_len = 3;
+        st.recordPath("/");
+        st.recordAuthority("x", .pseudo);
+        for (1..n) |_| {
+            try t.expect(st.account("x", "v"));
+            st.recordField("x", "v");
+        }
+        try t.expectEqual(n <= http_wire.headers_max, st.prepare(false) != 0);
+        st.reset();
+        for (0..n) |i| {
+            try t.expectEqual(i < http_wire.headers_max, st.account("cookie", "a=1"));
+        }
+        try t.expectEqual(n > http_wire.headers_max, st.fields_too_large);
+    }
+    const list: [h2_list_bytes]u8 = @splat('b');
+    for ([_]usize{ h2_list_bytes - 1, h2_list_bytes, h2_list_bytes + 1 }) |n| {
+        var st: H2StreamSlot = .{};
+        try t.expect(st.account(":method", "GET"));
+        try t.expectEqual(42, st.list_bytes);
+        try t.expectEqual(n <= h2_list_bytes, st.account("x", list[0 .. n - 42 - 33]));
+    }
+}
+
+test "H2 asterisk form requires OPTIONS even when :path arrives first" {
+    var st: H2StreamSlot = .{};
+    st.recordPath("*");
+    st.recordAuthority("example.test", .pseudo);
+    st.method[0..3].* = "GET".*;
+    st.method_len = 3;
+    try std.testing.expect(!st.validRequest());
+    st.method[0..7].* = "OPTIONS".*;
+    st.method_len = 7;
+    try std.testing.expect(st.validRequest());
+    try std.testing.expect(st.prepare(false) > 0);
+    try std.testing.expectEqualStrings("OPTIONS * HTTP/1.1\r\nHost: example.test\r\n\r\n", st.compatibilityBytes());
+}

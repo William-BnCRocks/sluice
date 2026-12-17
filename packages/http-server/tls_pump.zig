@@ -634,13 +634,13 @@ test "TlsPump negotiates ALPN h2, multiplexes concurrent HTTP/2 streams and refu
                 var req3 = [_]c.nghttp2_nv{
                     testMakeNv(":method", "GET"),
                     testMakeNv(":scheme", "https"),
-                    testMakeNv(":authority", "sim.local"),
+                    testMakeNv(":authority", "x"),
                     testMakeNv(":path", long_path),
                 };
                 var req4 = [_]c.nghttp2_nv{
                     testMakeNv(":method", "GET"),
                     testMakeNv(":scheme", "https"),
-                    testMakeNv(":authority", "sim.local"),
+                    testMakeNv(":authority", "x"),
                     testMakeNv(":path", full_path),
                 };
                 try std.testing.expectEqual(@as(i32, 3), c.nghttp2_submit_request2(cli_sess, null, &req2, req2.len, null, null));

@@ -17,7 +17,12 @@ pub const method_token_bytes_max: usize = 64;
 
 /// Validates an RFC 9110 Section 5.6.2 HTTP token (`tchar+`) for method names.
 pub fn isValidMethodToken(raw: []const u8) bool {
-    if (raw.len == 0 or raw.len > method_token_bytes_max) return false;
+    return raw.len <= method_token_bytes_max and isFieldName(raw);
+}
+
+/// Field names use the same token grammar as methods, with an independent byte budget.
+pub fn isFieldName(raw: []const u8) bool {
+    if (raw.len == 0) return false;
     for (raw) |c| {
         const is_tchar = (c >= 'A' and c <= 'Z') or
             (c >= 'a' and c <= 'z') or
@@ -173,45 +178,50 @@ pub const AbsoluteRequestTarget = struct {
     origin_path: []const u8,
 };
 
-pub const ParsedRequest = struct {
-    method: Method,
-    method_token: []const u8 = "",
-    path: []const u8,
-    /// Single validated HTTP authority from `Host` or an absolute-form request-target.
-    authority: ?[]const u8 = null,
-    headers: [headers_max]Header = undefined,
-    header_count: u32 = 0,
-    content_length: ?u64 = null,
-    chunked: bool = false,
-    early_data: bool = false,
-    body_offset: u32 = 0,
+pub const ParsedRequest = ParsedRequestWithLimit(headers_max);
 
-    /// Returns the exact wire method token (for both standard and extension methods).
-    pub fn methodToken(self: *const ParsedRequest) []const u8 {
-        return if (self.method_token.len > 0) self.method_token else self.method.asText();
-    }
+/// Same syntax and borrowed fields at trust boundaries with different budgets.
+pub fn ParsedRequestWithLimit(comptime field_limit: usize) type {
+    return struct {
+        method: Method,
+        method_token: []const u8 = "",
+        path: []const u8,
+        /// Single validated HTTP authority from `Host` or an absolute-form request-target.
+        authority: ?[]const u8 = null,
+        headers: [field_limit]Header = undefined,
+        header_count: u32 = 0,
+        content_length: ?u64 = null,
+        chunked: bool = false,
+        early_data: bool = false,
+        body_offset: u32 = 0,
 
-    pub fn getHeader(self: *const ParsedRequest, target_name: []const u8) ?[]const u8 {
-        assert(self.header_count <= headers_max);
-        for (self.headers[0..self.header_count]) |hdr| {
-            if (std.ascii.eqlIgnoreCase(hdr.name, target_name)) {
-                return hdr.value;
+        /// Returns the exact wire method token (for both standard and extension methods).
+        pub fn methodToken(self: *const @This()) []const u8 {
+            return if (self.method_token.len > 0) self.method_token else self.method.asText();
+        }
+
+        pub fn getHeader(self: *const @This(), target_name: []const u8) ?[]const u8 {
+            assert(self.header_count <= field_limit);
+            for (self.headers[0..self.header_count]) |hdr| {
+                if (std.ascii.eqlIgnoreCase(hdr.name, target_name)) {
+                    return hdr.value;
+                }
             }
+            if (std.ascii.eqlIgnoreCase(target_name, "host")) {
+                return self.authority;
+            }
+            return null;
         }
-        if (std.ascii.eqlIgnoreCase(target_name, "host")) {
-            return self.authority;
-        }
-        return null;
-    }
 
-    /// Returns the origin-form request path, stripping `http://authority` or `https://authority`
-    /// when the request-target used absolute-form.
-    pub fn originPath(self: *const ParsedRequest) []const u8 {
-        const abs = (parseAbsoluteRequestTarget(self.path) catch return self.path) orelse return self.path;
-        if (abs.origin_path.len == 0) return "/";
-        return abs.origin_path;
-    }
-};
+        /// Returns the origin-form request path, stripping `http://authority` or `https://authority`
+        /// when the request-target used absolute-form.
+        pub fn originPath(self: *const @This()) []const u8 {
+            const abs = (parseAbsoluteRequestTarget(self.path) catch return self.path) orelse return self.path;
+            if (abs.origin_path.len == 0) return "/";
+            return abs.origin_path;
+        }
+    };
+}
 
 pub const ParseError = error{
     Incomplete,
@@ -249,16 +259,13 @@ pub const EncodeError = error{
 };
 
 fn isCleanToken(s: []const u8) bool {
-    if (s.len == 0 or s.len > 128) return false;
-    for (s) |c| {
-        if (c <= 0x20 or c >= 0x7F or c == ':') return false;
-    }
-    return true;
+    return s.len <= 128 and isFieldName(s);
 }
 
-fn isCleanValue(s: []const u8) bool {
+/// Preserve horizontal tab and obs-text, reject other controls and DEL.
+pub fn isFieldValue(s: []const u8) bool {
     for (s) |c| {
-        if (c == '\r' or c == '\n' or c == 0) return false;
+        if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
     }
     return true;
 }
@@ -449,6 +456,7 @@ pub fn encodeHttp1RequestHead(req: OutboundRequest, content_length: ?u64, out: [
         if (req.method == .OTHER) return error.InvalidMethod;
         break :blk req.method.asText();
     };
+    if (std.mem.eql(u8, req.path, "*") and !std.mem.eql(u8, method_text, "OPTIONS")) return error.InvalidRequestTarget;
 
     var pos: usize = 0;
     const conn_val = if (req.keep_alive) "keep-alive" else "close";
@@ -465,7 +473,7 @@ pub fn encodeHttp1RequestHead(req: OutboundRequest, content_length: ?u64, out: [
     }
 
     for (req.headers) |hdr| {
-        if (!isCleanToken(hdr.name) or !isCleanValue(hdr.value)) return error.InvalidHeader;
+        if (!isCleanToken(hdr.name) or !isFieldValue(hdr.value)) return error.InvalidHeader;
         if (std.ascii.eqlIgnoreCase(hdr.name, "Host") or
             std.ascii.eqlIgnoreCase(hdr.name, "Connection") or
             std.ascii.eqlIgnoreCase(hdr.name, "Content-Length") or
@@ -526,7 +534,7 @@ pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse
     const head = raw[0..head_end];
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     const status_line = lines.next() orelse return error.InvalidStatusLine;
-    if (!isCleanValue(status_line)) return error.InvalidStatusLine;
+    if (!isFieldValue(status_line)) return error.InvalidStatusLine;
 
     const is_http10 = std.mem.startsWith(u8, status_line, "HTTP/1.0 ");
     if (!std.mem.startsWith(u8, status_line, "HTTP/1.1 ") and !is_http10) {
@@ -556,11 +564,9 @@ pub fn parseHttp1ResponseHead(raw: []const u8) ResponseParseError!ParsedResponse
         if (colon == 0) return error.InvalidHeader;
 
         const name = line[0..colon];
-        for (name) |c| {
-            if (c <= 0x20 or c >= 0x7F) return error.InvalidHeader;
-        }
+        if (!isFieldName(name)) return error.InvalidHeader;
         const raw_val = line[colon + 1 ..];
-        if (!isCleanValue(raw_val)) return error.InvalidHeader;
+        if (!isFieldValue(raw_val)) return error.InvalidHeader;
         const value = std.mem.trim(u8, raw_val, " \t");
 
         if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
@@ -618,16 +624,22 @@ pub fn parseHttp1HeadSpans(raw: []const u8) ParseError!ParsedRequestSpans {
 /// Strict HTTP/1.1 head parser: rejects CL+TE smuggling, duplicate CL, obs-fold, and oversized heads.
 /// Note: returned `path` and `headers` borrow from `raw`. Use `parseHttp1HeadSpans` if `raw` may reallocate.
 pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
-    const search_slice = raw[0..@min(raw.len, header_bytes_max)];
+    return parseHttp1HeadWithLimits(raw, header_bytes_max, headers_max);
+}
+
+/// The origin adapter also validates locally generated fields. Keep that
+/// larger budget separate from the public ingress parser's defaults.
+pub fn parseHttp1HeadWithLimits(raw: []const u8, comptime byte_limit: usize, comptime field_limit: usize) ParseError!ParsedRequestWithLimit(field_limit) {
+    const search_slice = raw[0..@min(raw.len, byte_limit)];
     const head_end = std.mem.indexOf(u8, search_slice, "\r\n\r\n") orelse {
-        if (raw.len >= header_bytes_max) return error.HeadersTooLarge;
+        if (raw.len >= byte_limit) return error.HeadersTooLarge;
         return error.Incomplete;
     };
 
     const head = raw[0..head_end];
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     const req_line = lines.next() orelse return error.InvalidRequestLine;
-    if (!isCleanValue(req_line)) return error.InvalidRequestLine;
+    if (!isFieldValue(req_line)) return error.InvalidRequestLine;
 
     var parts = std.mem.splitScalar(u8, req_line, ' ');
     const method_str = parts.next() orelse return error.InvalidRequestLine;
@@ -639,6 +651,7 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
         return error.InvalidRequestLine;
     }
     if (path.len == 0) return error.InvalidRequestLine;
+    if (std.mem.eql(u8, path, "*") and !std.mem.eql(u8, method_str, "OPTIONS")) return error.InvalidRequestLine;
     for (path) |pc| {
         if (pc <= 0x20 or pc >= 0x7F) return error.InvalidRequestLine;
     }
@@ -646,7 +659,7 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
     if (!isValidMethodToken(method_str)) return error.InvalidRequestLine;
     const method = Method.parse(method_str) orelse .OTHER;
 
-    var req = ParsedRequest{
+    var req = ParsedRequestWithLimit(field_limit){
         .method = method,
         .method_token = method_str,
         .path = path,
@@ -661,17 +674,15 @@ pub fn parseHttp1Head(raw: []const u8) ParseError!ParsedRequest {
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         if (line[0] == ' ' or line[0] == '\t') return error.ObsoleteLineFolding;
-        if (req.header_count >= headers_max) return error.TooManyHeaders;
+        if (req.header_count >= field_limit) return error.TooManyHeaders;
 
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeader;
         if (colon == 0) return error.InvalidHeader;
 
         const name = line[0..colon];
-        for (name) |c| {
-            if (c <= 0x20 or c >= 0x7F) return error.InvalidHeader;
-        }
+        if (!isFieldName(name)) return error.InvalidHeader;
         const raw_val = line[colon + 1 ..];
-        if (!isCleanValue(raw_val)) return error.InvalidHeader;
+        if (!isFieldValue(raw_val)) return error.InvalidHeader;
         const value = std.mem.trim(u8, raw_val, " \t");
 
         if (std.ascii.eqlIgnoreCase(name, "Host")) {
@@ -979,4 +990,41 @@ test "encodeHttp1Request validates Method.OTHER and explicit extension method_to
     const parsed = try parseHttp1Head(encoded);
     try std.testing.expectEqual(Method.OTHER, parsed.method);
     try std.testing.expectEqualStrings("LOCK", parsed.methodToken());
+}
+
+test "encodeHttp1RequestHead permits asterisk-form only for the effective OPTIONS method" {
+    var buf: [256]u8 = undefined;
+    var req = OutboundRequest{ .path = "*", .host = "example.test" };
+    try std.testing.expectError(error.InvalidRequestTarget, encodeHttp1RequestHead(req, null, &buf));
+
+    req.method = .OPTIONS;
+    const encoded = try encodeHttp1RequestHead(req, null, &buf);
+    const parsed = try parseHttp1Head(encoded);
+    try std.testing.expectEqual(Method.OPTIONS, parsed.method);
+    try std.testing.expectEqualStrings("*", parsed.path);
+
+    req.method_token = "GET";
+    try std.testing.expectError(error.InvalidRequestTarget, encodeHttp1RequestHead(req, null, &buf));
+    req.method_token = "options";
+    try std.testing.expectError(error.InvalidRequestTarget, encodeHttp1RequestHead(req, null, &buf));
+    req.method = .OTHER;
+    req.method_token = "OPTIONS";
+    const explicit = try parseHttp1Head(try encodeHttp1RequestHead(req, null, &buf));
+    try std.testing.expectEqual(Method.OPTIONS, explicit.method);
+    try std.testing.expectEqualStrings("*", explicit.path);
+}
+
+test "request and response field grammar preserves valid octets and rejects separators and controls" {
+    const request = "GET / HTTP/1.1\r\nHost: example.test\r\n";
+    const response = "HTTP/1.1 200 OK\r\n";
+    inline for (.{ "X(Bad): ok", "X/Bad: ok", "X: a\x01b", "X: a\x7fb" }) |line| {
+        try std.testing.expectError(error.InvalidHeader, parseHttp1Head(request ++ line ++ "\r\n\r\n"));
+        try std.testing.expectError(error.InvalidHeader, parseHttp1ResponseHead(response ++ line ++ "\r\n\r\n"));
+    }
+    const valid = "X-Tag: a\tb\x80\r\n\r\n";
+    const parsed = try parseHttp1Head(request ++ valid);
+    try std.testing.expectEqualStrings("a\tb\x80", parsed.getHeader("x-tag").?);
+    _ = try parseHttp1ResponseHead(response ++ valid);
+    _ = try parseHttp1Head("OPTIONS * HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    try std.testing.expectError(error.InvalidRequestLine, parseHttp1Head("GET * HTTP/1.1\r\nHost: example.test\r\n\r\n"));
 }

@@ -130,6 +130,7 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/route-tests"
           "$RUNNER_TEMP/route-tests/bin/pip" install h2==4.3.0 aioquic==1.9.2
+          "$RUNNER_TEMP/route-tests/bin/python" tests/head_parity.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/acme_issuance.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --baseline --rounds 1 --http2
           "$RUNNER_TEMP/route-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --rounds 3 --http2

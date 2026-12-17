@@ -1434,5 +1434,7 @@ test "HTTP/3 rejects IPv6 sockets before IPv4-only Retry or peer admission" {
     defer sock.close(io);
     const ctx = try initH3ServerContext();
     defer deinitH3ServerContext(ctx);
-    try std.testing.expectError(error.AddressFamilyUnsupported, serveH3WithSource(io, &sock, .{ .fixed = ctx }, .health, null, .{ .max_exchanges = 1, .exchange_timeout_ns = 100 * std.time.ns_per_ms }));
+    // A missing family guard must fail the assertion without waiting for a packet.
+    const drain = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.AddressFamilyUnsupported, serveH3WithSource(io, &sock, .{ .fixed = ctx }, .health, null, .{ .draining = &drain }));
 }

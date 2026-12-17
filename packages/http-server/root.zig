@@ -45,8 +45,8 @@ pub const WsFrameEvent = tls_pump.WsFrameEvent;
 pub const ConnMode = tls_pump.ConnMode;
 
 pub const route_params_max: u32 = 8;
-/// Room for sixteen relayed fields plus generated Allow-Origin and Vary.
-pub const response_headers_max: u32 = 16 + 2;
+/// Room for the entire relayed field section plus generated Allow-Origin and Vary.
+pub const response_headers_max: u32 = http_wire.headers_max + 2;
 
 pub const RouteParam = struct {
     name: []const u8,
@@ -101,21 +101,14 @@ pub const RequestContext = struct {
     }
 };
 
-pub const response_header_name_max: usize = 64;
+pub const response_header_name_max: usize = http_wire.header_bytes_max;
 
 pub fn isCleanHeaderToken(name: []const u8) bool {
-    if (name.len == 0 or name.len > response_header_name_max) return false;
-    for (name) |c| {
-        if (c <= 0x20 or c >= 0x7F or c == ':') return false;
-    }
-    return true;
+    return name.len <= response_header_name_max and http_wire.framing.isFieldName(name);
 }
 
 pub fn isCleanHeaderValue(value: []const u8) bool {
-    for (value) |c| {
-        if (c == '\r' or c == '\n' or c == 0) return false;
-    }
-    return true;
+    return http_wire.framing.isFieldValue(value);
 }
 
 fn isCleanCookiePart(s: []const u8) bool {
