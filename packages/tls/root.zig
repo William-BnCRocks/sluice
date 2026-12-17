@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 
 pub const ctx = @import("ctx.zig");
 pub const bio_pipe = @import("bio_pipe.zig");
+pub const identity = @import("identity.zig");
 
 pub const revocations_max: u32 = 1024;
 pub const hosts_max: u32 = 64;
@@ -562,4 +563,5 @@ test "RevocationList fails closed on null PeerCert issuer_sha256 and upgrades sc
 test {
     _ = ctx;
     _ = bio_pipe;
+    _ = identity;
 }
