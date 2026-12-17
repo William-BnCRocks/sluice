@@ -363,6 +363,7 @@ const UpstreamConn = struct {
     last_use: i64 = 0,
     active: ?usize = null,
     reused: bool = false,
+    read_quiet: bool = false,
     stream_started: bool = false,
     req_eof: bool = false,
     req_aborted_early: bool = false,
@@ -463,6 +464,7 @@ const UpstreamConn = struct {
 
     fn resetTransfer(self: *UpstreamConn, index: usize, now: i64) void {
         self.active = index;
+        self.read_quiet = false;
         self.stream_started = false;
         self.req_eof = false;
         self.req_aborted_early = false;
@@ -1118,7 +1120,27 @@ const UpstreamConn = struct {
     }
 };
 
+const extra_max = 16;
+const pump_extra_max = 32;
+const borrow_after_ns = 12 * std.time.ns_per_ms;
+const hold_ns = 250 * std.time.ns_per_ms;
+
 const Lane = struct {
+    // One-based links keep the empty lane zero-initialized.
+    const none: u16 = 0;
+    const Links = struct { prev: u16 = none, next: u16 = none };
+
+    // Slot numbers are stable until clearJob. Active and free slots have
+    // detached links, so cancellation never has to search the FIFO.
+    links: [queue_depth]Links = @splat(.{}),
+    first: u16 = none,
+    last: u16 = none,
+
+    borrowed: [extra_max]*UpstreamConn = undefined,
+    extra: usize = 0,
+    pressure_since: ?i64 = null,
+    keep_until: i64 = 0,
+
     assigned: bool = false,
     destination: Destination = undefined,
     last_use: i64 = 0,
@@ -1128,24 +1150,67 @@ const Lane = struct {
     waiting: Slots = .empty,
     pool: *ForwardPool = undefined,
 
+    fn at(self: anytype, i: usize) @TypeOf(&self.conns[0]) {
+        if (i < conns_per_lane) return &self.conns[i];
+        return self.borrowed[i - conns_per_lane];
+    }
+
+    fn releaseExtra(self: *Lane, i: usize) void {
+        const conn = self.borrowed[i];
+        std.debug.assert(conn.active == null);
+        conn.close();
+        std.crypto.secureZero(u8, std.mem.asBytes(conn));
+        std.heap.page_allocator.destroy(conn);
+        self.extra -= 1;
+        self.borrowed[i] = self.borrowed[self.extra];
+        self.borrowed[self.extra] = undefined;
+    }
+
+    fn shrink(self: *Lane, quota: usize) void {
+        var i = self.extra;
+        while (i > 0 and self.extra > quota) {
+            i -= 1;
+            if (self.borrowed[i].active == null) self.releaseExtra(i);
+        }
+    }
+
+    fn demand(self: *Lane, now: i64) usize {
+        const busy_count = self.occupied.count();
+        if (busy_count <= conns_per_lane) {
+            self.pressure_since = null;
+            return 0;
+        }
+        if (self.pressure_since == null) self.pressure_since = now;
+        if (now - self.pressure_since.? < borrow_after_ns and now >= self.keep_until) return 0;
+        self.keep_until = now +| hold_ns;
+        return @min(extra_max, busy_count - conns_per_lane);
+    }
+
     fn busy(self: *const Lane) bool {
         return self.occupied.findFirstSet() != null;
     }
 
     fn close(self: *Lane) void {
         for (&self.conns) |*conn| conn.close();
+        for (self.borrowed[0..self.extra]) |conn| conn.close();
+        self.shrink(0);
+        self.pressure_since = null;
+        self.keep_until = 0;
     }
 
     fn canDrain(self: *const Lane, index: usize) bool {
-        for (&self.conns) |*conn| {
+        for (0..conns_per_lane + self.extra) |ci| {
+            const conn = self.at(ci);
             if (conn.active == index) return conn.fd != null;
         }
         return false;
     }
 
-    fn findIdleConn(self: *Lane) ?*UpstreamConn {
+    fn findIdleConn(self: *Lane, private_only: bool) ?*UpstreamConn {
         var fresh: ?*UpstreamConn = null;
-        for (&self.conns) |*conn| {
+        const limit = if (private_only) 0 else self.extra;
+        for (0..conns_per_lane + limit) |ci| {
+            const conn = self.at(ci);
             if (conn.active != null) continue;
             // Prefer an already-open keep-alive socket before opening a new one.
             if (conn.fd != null) return conn;
@@ -1154,13 +1219,33 @@ const Lane = struct {
         return fresh;
     }
 
-    fn oldestUnassigned(self: *const Lane) ?usize {
-        var best: ?usize = null;
-        var waiting = self.waiting.iterator(.{});
-        while (waiting.next()) |i| {
-            if (best == null or self.pending[i].?.sequence < self.pending[best.?].?.sequence) best = i;
+    fn insertBefore(self: *Lane, index: usize, next: u16) void {
+        const i: u16 = @intCast(index + 1);
+        const prev = if (next == none) self.last else self.links[next - 1].prev;
+        self.links[index] = .{ .prev = prev, .next = next };
+        if (prev == none) self.first = i else self.links[prev - 1].next = i;
+        if (next == none) self.last = i else self.links[next - 1].prev = i;
+    }
+
+    fn unlink(self: *Lane, index: usize) void {
+        const link = self.links[index];
+        if (link.prev == none and self.first != index + 1) return;
+        if (link.prev == none) self.first = link.next else self.links[link.prev - 1].next = link.next;
+        if (link.next == none) self.last = link.prev else self.links[link.next - 1].prev = link.prev;
+        self.links[index] = .{};
+    }
+
+    fn retry(self: *Lane, index: usize) void {
+        // Active jobs predate fresh waiting jobs. Each stale retry frees
+        // one link, so only this tick's other retries can precede it.
+        var next = self.first;
+        while (next != none and self.pending[next - 1].?.sequence < self.pending[index].?.sequence) {
+            next = self.links[next - 1].next;
         }
-        return best;
+        self.insertBefore(index, next);
+    }
+    fn oldestUnassigned(self: *const Lane) ?usize {
+        return if (self.first == none) null else self.first - 1;
     }
 
     fn clearJob(self: *Lane, index: usize) void {
@@ -1170,13 +1255,15 @@ const Lane = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(job));
         self.pending[index] = null;
         self.occupied.unset(index);
+        self.unlink(index);
         self.waiting.unset(index);
     }
 
     fn abandon(self: *Lane, index: usize, handoff: anytype, result: Result) void {
         var was_streaming = false;
         var was_tunnel = false;
-        for (&self.conns) |*conn| {
+        for (0..conns_per_lane + self.extra) |ci| {
+            const conn = self.at(ci);
             if (conn.active == index) {
                 was_streaming = conn.stream_started;
                 was_tunnel = conn.phase == .tunneling;
@@ -1278,15 +1365,68 @@ pub const Scheduler = struct {
     timeout_ns: i64 = request_timeout_ns,
     connect_timeout_ns: i64 = connect_timeout_ns,
 
+    // Max-min allocation. No active transfer ever moves or loses its grant.
+    fn rebalance(self: *Scheduler, now: i64) void {
+        var demand: [lanes_max]usize = @splat(0);
+        var active: usize = 0;
+        var wanted: usize = 0;
+        for (&self.lanes, 0..) |*lane, i| {
+            if (!lane.assigned) continue;
+            demand[i] = lane.demand(now);
+            wanted += demand[i];
+            active += lane.extra;
+        }
+        if (active == 0 and wanted == 0) return;
+        var quota: [lanes_max]usize = @splat(0);
+        var awarded: usize = 0;
+        while (awarded < @min(wanted, pump_extra_max)) {
+            for (demand, 0..) |need, i| {
+                if (quota[i] == need) continue;
+                quota[i] += 1;
+                awarded += 1;
+                if (awarded == pump_extra_max) break;
+            }
+        }
+        // Warm sockets can use spare capacity, never another lane's quota.
+        // Count pinned transfers above quota before reserving idle sockets.
+        var committed = awarded;
+        for (&self.lanes, quota) |*lane, cap| {
+            if (committed >= pump_extra_max) break;
+            if (lane.extra <= cap) continue;
+            var pinned: usize = 0;
+            for (lane.borrowed[0..lane.extra]) |conn| pinned += @intFromBool(conn.active != null);
+            committed += pinned -| cap;
+        }
+        var spare = pump_extra_max -| committed;
+        var free: usize = pump_extra_max;
+        for (&self.lanes, quota) |*lane, cap| {
+            const warm = if (now < lane.keep_until) @min(spare, lane.extra -| cap) else 0;
+            lane.shrink(cap + warm);
+            spare -= warm;
+            free -= lane.extra;
+        }
+        for (&self.lanes, quota) |*lane, cap| {
+            while (lane.extra < cap and free > 0) {
+                const conn = std.heap.page_allocator.create(UpstreamConn) catch return;
+                conn.* = .{};
+                lane.borrowed[lane.extra] = conn;
+                lane.extra += 1;
+                free -= 1;
+            }
+        }
+    }
+
     pub fn deinit(self: *Scheduler, handoff: anytype) void {
         for (&self.lanes) |*lane| {
             lane.close();
             var live = lane.occupied.iterator(.{});
             while (live.next()) |i| lane.abandon(i, handoff, .canceled);
-            for (&lane.conns) |*conn| {
+            for (0..conns_per_lane + lane.extra) |ci| {
+                const conn = lane.at(ci);
                 std.crypto.secureZero(u8, &conn.response);
                 std.crypto.secureZero(u8, &conn.decoded);
             }
+            lane.shrink(0);
             std.debug.assert(lane.waiting.findFirstSet() == null);
         }
         std.debug.assert(self.pool.empty());
@@ -1298,13 +1438,14 @@ pub const Scheduler = struct {
     }
 
     // One data socket and at most one admission control socket per connection.
-    pub const wake_capacity = lanes_max * conns_per_lane * 2;
+    pub const wake_capacity = (lanes_max * conns_per_lane + pump_extra_max) * 2;
 
-    pub fn wakeInterests(self: *const Scheduler, handoff: anytype, out: *[wake_capacity]http.stream_pump.WakeInterest) []const http.stream_pump.WakeInterest {
+    pub fn wakeInterests(self: *Scheduler, handoff: anytype, out: *[wake_capacity]http.stream_pump.WakeInterest) []const http.stream_pump.WakeInterest {
         var n: usize = 0;
         for (&self.lanes) |*lane| {
             if (!lane.assigned) continue;
-            for (&lane.conns) |*conn| {
+            for (0..conns_per_lane + lane.extra) |ci| {
+                const conn = lane.at(ci);
                 // Idle grants must also wake the scheduler on revocation.
                 if (comptime @import("builtin").os.tag == .linux) {
                     if (conn.dial) |*dial| {
@@ -1316,6 +1457,9 @@ pub const Scheduler = struct {
                 }
                 const index = conn.active orelse continue;
                 out[n] = conn.dataInterest(&lane.pending[index].?, handoff) orelse continue;
+                if (conn.phase == .reading and !conn.stream_started and conn.raw_len == 0) {
+                    out[n].quiet = &conn.read_quiet;
+                }
                 n += 1;
             }
         }
@@ -1444,6 +1588,7 @@ pub const Scheduler = struct {
             job.admission = admission;
             lane.occupied.set(index);
             lane.waiting.set(index);
+            if (prior != null) lane.retry(index) else lane.insertBefore(index, Lane.none);
             return;
         }
         return error.QueueFull;
@@ -1506,7 +1651,8 @@ pub const Scheduler = struct {
                 }
                 // Retire any unfinished dial before releasing the lane. No
                 // stream was granted, so the downstream body is still intact.
-                for (&lane.conns) |*conn| {
+                for (0..conns_per_lane + lane.extra) |ci| {
+                    const conn = lane.at(ci);
                     if (conn.active != i) continue;
                     conn.close();
                     conn.active = null;
@@ -1516,7 +1662,8 @@ pub const Scheduler = struct {
                 count += 1;
                 lane.clearJob(i);
             }
-            for (&lane.conns) |*conn| {
+            for (0..conns_per_lane + lane.extra) |ci| {
+                const conn = lane.at(ci);
                 if (conn.active == null and conn.fd != null and !std.mem.eql(u8, &conn.generation, &generation)) conn.close();
             }
         }
@@ -1539,6 +1686,7 @@ pub const Scheduler = struct {
 
     fn tickWith(self: *Scheduler, now: i64, generation: [34]u8, driver: anytype, handoff: anytype) void {
         self.preparePublication(now, generation, handoff);
+        self.rebalance(now);
         for (&self.lanes) |*lane| {
             if (!lane.assigned) continue;
             var live = lane.occupied.iterator(.{});
@@ -1551,14 +1699,16 @@ pub const Scheduler = struct {
                 }
             }
             // A lane may still be serving several generations at one endpoint.
-            for (&lane.conns) |*conn| {
+            for (0..conns_per_lane + lane.extra) |ci| {
+                const conn = lane.at(ci);
                 if (conn.active != null or conn.fd == null) continue;
                 if (now - conn.last_use >= idle_timeout_ns or !std.mem.eql(u8, &conn.generation, &generation) or conn.revoked()) conn.close();
             }
             // Assign pending jobs to available upstream connection slots.
-            while (lane.findIdleConn()) |conn| {
-                const index = lane.oldestUnassigned() orelse break;
+            while (lane.oldestUnassigned()) |index| {
+                const conn = lane.findIdleConn(lane.pending[index].?.ws_upgrade) orelse break;
                 lane.waiting.unset(index);
+                lane.unlink(index);
                 const pending = &lane.pending[index].?;
                 if (conn.fd != null and (pending.ws_upgrade or !std.mem.eql(u8, &conn.generation, &pending.generation))) conn.close();
                 conn.generation = pending.generation;
@@ -1567,7 +1717,8 @@ pub const Scheduler = struct {
                     continue;
                 };
             }
-            for (&lane.conns) |*conn| {
+            for (0..conns_per_lane + lane.extra) |ci| {
+                const conn = lane.at(ci);
                 const i = conn.active orelse continue;
                 const job = &lane.pending[i].?;
                 // Retirement drains only work already assigned a data stream.
@@ -1577,11 +1728,16 @@ pub const Scheduler = struct {
                     lane.abandon(i, handoff, .{ .failed = 502 });
                     continue;
                 }
+                if (conn.read_quiet) {
+                    conn.read_quiet = false;
+                    continue;
+                }
                 const done = conn.advanceStreaming(lane, job, now, driver, handoff) catch |err| {
                     if (conn.reused and job.retry_safe and !conn.stream_started and conn.raw_len == 0 and staleConnection(err) and !retired and !conn.revoked()) {
                         job.retry_safe = false;
                         job.retried = true;
                         lane.waiting.set(i);
+                        lane.retry(i);
                         conn.close();
                         conn.active = null;
                         continue;
@@ -4443,4 +4599,182 @@ test "origin_queue upstream_h2c handles early response during streaming body, EO
         try std.testing.expectEqual(@as(u32, 0), handoff.finished);
         try std.testing.expectEqual(@as(u32, 1), handoff.aborted);
     }
+}
+
+test "warm loans yield to current demand when a hot origin cools" {
+    const t = std.testing;
+    const s = try t.allocator.create(Scheduler);
+    defer t.allocator.destroy(s);
+    s.* = .{};
+    defer for (&s.lanes) |*lane| lane.close();
+    const a = &s.lanes[0];
+    const b = &s.lanes[1];
+    const c = &s.lanes[2];
+    for (s.lanes[0..3]) |*lane| lane.assigned = true;
+    for (0..32) |i| a.occupied.set(i);
+    s.rebalance(0);
+    s.rebalance(borrow_after_ns);
+    try t.expectEqual(16, a.extra);
+    for (17..32) |i| a.occupied.unset(i);
+    s.rebalance(borrow_after_ns + 1);
+    try t.expectEqual(16, a.extra);
+    for (0..32) |i| {
+        b.occupied.set(i);
+        c.occupied.set(i);
+    }
+    s.rebalance(borrow_after_ns + 2);
+    s.rebalance(2 * borrow_after_ns + 2);
+    try t.expectEqual(1, a.extra);
+    try t.expectEqual(16, b.extra);
+    try t.expectEqual(15, c.extra);
+    a.occupied.unset(16);
+    s.rebalance(2 * borrow_after_ns + 3);
+    try t.expectEqual(0, a.extra);
+    try t.expectEqual(16, c.extra);
+}
+
+test "borrowed slots obey a pump-wide limit and retire without moving live work" {
+    const t = std.testing;
+    const s = try t.allocator.create(Scheduler);
+    defer t.allocator.destroy(s);
+    s.* = .{};
+    var h = TestReceipts{};
+    defer s.deinit(&h);
+    const raw = "GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+    const admission: Admission = .{ .started = .{ .nanoseconds = 1 }, .epoch_ns = 0 };
+    var route = http.proxy.ProxyRoute{ .upstream_port = 8000 };
+    try route.upstream_host.set("127.0.0.1");
+    try route.path_prefix.set("/");
+    var lanes: [lanes_max]*Lane = undefined;
+    for (0..lanes_max) |i| {
+        route.upstream_port = @intCast(8000 + i);
+        for (0..32) |j| {
+            const ev: Event = .{ .conn_id = @intCast(32 * i + j), .slot_idx = 0, .raw_len = raw.len, .now_ns = 1 };
+            try s.submit(&route, @splat(0), ev, .GET, raw, null, false, admission);
+        }
+        lanes[i] = for (&s.lanes) |*lane| {
+            if (lane.assigned and lane.destination.tcp.port == route.upstream_port) break lane;
+        } else return error.MissingLane;
+        const now: i64 = @intCast(1 + 2 * borrow_after_ns * i);
+        s.rebalance(now);
+        try t.expectEqual(0, lanes[i].extra);
+        s.rebalance(now + borrow_after_ns);
+        if (i == 0) {
+            try t.expectEqual(extra_max, lanes[0].extra);
+            for (lanes[0].borrowed, 0..) |conn, j| {
+                conn.active = j;
+                lanes[0].waiting.unset(j);
+                lanes[0].unlink(j);
+            }
+        } else if (i == 1) {
+            try t.expectEqual(extra_max, lanes[0].extra);
+            try t.expectEqual(extra_max, lanes[1].extra);
+        } else if (i == 2) {
+            // Existing live loans stay pinned while the third lane waits.
+            try t.expectEqual(extra_max, lanes[0].extra);
+            try t.expectEqual(pump_extra_max, lanes[0].extra + lanes[1].extra + lanes[2].extra);
+            for (lanes[0].borrowed, 0..) |conn, j| {
+                try t.expectEqual(j, conn.active.?);
+                conn.active = null;
+                lanes[0].waiting.set(j);
+                lanes[0].retry(j);
+            }
+            s.rebalance(now + borrow_after_ns + 1);
+            // Lane assignment selects the last free slot. Check max-min fairness
+            // independently of physical slot order.
+            var shares = [_]usize{ lanes[0].extra, lanes[1].extra, lanes[2].extra };
+            std.mem.sort(usize, &shares, {}, std.sort.asc(usize));
+            try t.expectEqualSlices(usize, &.{ 10, 11, 11 }, &shares);
+        }
+    }
+    for (&s.lanes) |*lane| {
+        try t.expectEqual(4, lane.extra);
+        try t.expectEqual(16, lane.conns.len);
+    }
+    for (0..32 * lanes_max) |id| s.cancel(@intCast(id), &h);
+    s.rebalance(std.time.ns_per_s);
+    for (&s.lanes) |*lane| try t.expectEqual(0, lane.extra);
+    for (0..32 * lanes_max) |id| try t.expectEqual(1, h.cancellations[id]);
+}
+
+test "origin FIFO preserves arrival order across cancellation, slot reuse and reverse-order stale retries" {
+    const Driver = struct {
+        started: [queue_depth + conns_per_lane]u32 = undefined,
+        count: usize = 0,
+        fail: bool = false,
+
+        fn start(self: *@This(), lane: *Lane, conn: *UpstreamConn, index: usize, now: i64) !void {
+            conn.resetTransfer(index, now);
+            conn.phase = .reading;
+            conn.reused = true;
+            const id = lane.pending[index].?.ev.conn_id;
+            self.started[self.count] = id;
+            self.count += 1;
+            if (self.fail and id >= conns_per_lane + 2) return error.ConnectFailed;
+        }
+
+        fn prepareRead(_: *@This(), _: *Lane, _: *UpstreamConn, _: *const Job) !bool {
+            unreachable;
+        }
+
+        fn send(_: *@This(), _: *Lane, _: *UpstreamConn, _: []const u8) SendOutcome {
+            unreachable;
+        }
+
+        fn recv(self: *@This(), _: *Lane, _: *UpstreamConn, _: []u8) RecvOutcome {
+            return if (self.fail) .eof else .would_block;
+        }
+    };
+    const t = std.testing;
+    const scheduler = try t.allocator.create(Scheduler);
+    defer t.allocator.destroy(scheduler);
+    scheduler.* = .{};
+    var receipts: TestReceipts = .{};
+    defer scheduler.deinit(&receipts);
+    var driver = Driver{};
+    var route = http.proxy.ProxyRoute{ .upstream_port = 8001 };
+    try route.upstream_host.set("127.0.0.1");
+    try route.path_prefix.set("/");
+    const generation: [34]u8 = @splat('a');
+    const admission: Admission = .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 };
+    const raw = "GET / HTTP/1.1\r\nHost: fixture\r\n\r\n";
+    for (1..queue_depth + 4) |id| {
+        if (id == queue_depth + 1) {
+            scheduler.cancel(1, &receipts);
+            scheduler.cancel(queue_depth / 2, &receipts);
+            scheduler.cancel(queue_depth, &receipts);
+        }
+        const ev = Event{ .conn_id = @intCast(id), .slot_idx = 0, .raw_len = raw.len, .now_ns = 0 };
+        try scheduler.submit(&route, generation, ev, .GET, raw, null, false, admission);
+    }
+    scheduler.tickWith(1, generation, &driver, &receipts);
+    try t.expectEqual(conns_per_lane, driver.count);
+    for (0..conns_per_lane) |i| try t.expectEqual(i + 2, driver.started[i]);
+
+    // Simulate stale connections discovered in reverse assignment order.
+    for (&scheduler.lanes) |*lane| {
+        if (!lane.assigned) continue;
+        for (0..conns_per_lane / 2) |i| {
+            std.mem.swap(?usize, &lane.conns[i].active, &lane.conns[conns_per_lane - i - 1].active);
+        }
+    }
+    driver.fail = true;
+    scheduler.tickWith(2, generation, &driver, &receipts);
+    scheduler.cancel(3, &receipts);
+    // All fresh starts fail synchronously. Stale requests fail on their
+    // second EOF and must not be put back on the queue a second time.
+    scheduler.tickWith(3, generation, &driver, &receipts);
+    try t.expect(!scheduler.busy() and scheduler.pool.empty());
+    var pos: usize = conns_per_lane;
+    for (1..queue_depth + 4) |id| {
+        try t.expectEqual(1, receipts.count[id]);
+        if (id == 1 or id == 3 or id == queue_depth / 2 or id == queue_depth) {
+            try t.expectEqual(1, receipts.cancellations[id]);
+            continue;
+        }
+        try t.expectEqual(id, driver.started[pos]);
+        try t.expectEqual(502, receipts.status[id]);
+        pos += 1;
+    }
+    try t.expectEqual(pos, driver.count);
 }

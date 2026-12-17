@@ -105,17 +105,18 @@ def run(binary):
         return head.split(b" ", 2)[1]
 
     def swap_under_load():
-        # Fill the 16 grants before sending a second wave. Keep every response
-        # outstanding through the admin GET and conditional publication.
+        # Hold every private and borrowed grant through publication. Reading
+        # each head is the barrier that proves even the last loan is live.
+        granted = 32
         clients = []
         old = []
-        paths = [f"/swap/{i}" for i in range(32)]
+        paths = [f"/swap/{i}" for i in range(granted + 16)]
         for path in paths:
             conn = HTTPSConnection("127.0.0.1", port, context=tls, timeout=5)
             stack.callback(conn.close)
             conn.request("GET", path, headers={"Host": "app.test"})
             clients.append(conn)
-            if len(clients) <= 16:
+            if len(clients) <= granted:
                 control, peer = grant(first)
                 old.append((control, peer))
                 assert read_head(peer) == path.encode()
@@ -125,13 +126,13 @@ def run(binary):
         for control, peer in old:
             assert peer.recv(1) == control.recv(1) == b""
         new = [grant(second) for _ in range(16)]
-        assert {read_head(peer) for _, peer in new} == {p.encode() for p in paths[16:]}
+        assert {read_head(peer) for _, peer in new} == {p.encode() for p in paths[granted:]}
         for _, peer in new:
             peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew")
         for index, conn in enumerate(clients):
             response = conn.getresponse()
             result = response.status, response.read()
-            assert result == (200, b"old" if index < 16 else b"new"), (index, result)
+            assert result == (200, b"old" if index < granted else b"new"), (index, result)
 
     def finish(peer, future):
         peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
