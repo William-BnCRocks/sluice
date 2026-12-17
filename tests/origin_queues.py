@@ -160,6 +160,33 @@ def check_framed_completion(origin, request):
             release.set()
 
 
+def check_close_delimited(origin, port, tls):
+    # Without a length or chunk terminator, only TLS distinguishes a complete
+    # response from an interrupted one. Python suppresses ragged EOF by default.
+    for complete in (True, False):
+        release = Event()
+        if complete:
+            release.set()
+        origin.held_response = b"HTTP/1.0 200 OK\r\n\r\nfirst", release
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as tcp:
+                with tls.wrap_socket(tcp, server_hostname="localhost", suppress_ragged_eofs=False) as sock:
+                    sock.sendall(b"GET /delayed-close HTTP/1.0\r\nHost: limited.test\r\n\r\n")
+                    received = bytearray()
+                    try:
+                        while data := sock.recv(4096):
+                            received.extend(data)
+                    except ssl.SSLEOFError:
+                        assert not complete, "complete response missing close_notify"
+                    else:
+                        assert complete, "timed-out response received close_notify"
+                    head, body = received.split(b"\r\n\r\n", 1)
+                    assert b" 200 " in head and body == b"first", received
+                    assert b"content-length:" not in head.lower() and b"transfer-encoding:" not in head.lower()
+        finally:
+            release.set()
+
+
 def h2_events(sock, peer):
     from h2.events import StreamReset
 
@@ -553,6 +580,7 @@ def run(binary, rounds, http2):
         assert request("fast.test", "/stale-once")[:2] == (200, b"fast")
         assert fast.accepts == accepts + 1
         check_framed_completion(fast, request)
+        check_close_delimited(slow, port, tls)
         # The proxy has already committed 200 when the total budget expires.
         try:
             request("limited.test", "/trickle")

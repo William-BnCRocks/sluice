@@ -2656,8 +2656,14 @@ fn checkOriginReuse(fast_listener: *core_io.os_driver.TcpListener, first_host: [
             var buf: [2048]u8 = undefined;
             var served: u32 = 0;
             while (!args.stop.load(.acquire) and served < 2) {
-                const n = srv.read(args.io, &buf) catch break;
-                if (n == 0) break;
+                // The second GET is submitted only after the first response.
+                var used: usize = 0;
+                while (std.mem.indexOf(u8, buf[0..used], "\r\n\r\n") == null) {
+                    if (used == buf.len) return;
+                    const n = srv.read(args.io, buf[used..]) catch return;
+                    if (n == 0) return;
+                    used += n;
+                }
                 srv.writeAll(args.io, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfast") catch break;
                 served += 1;
             }

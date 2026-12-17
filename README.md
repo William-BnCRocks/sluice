@@ -284,7 +284,7 @@ Each managed proxy binding can override these limits with integer milliseconds. 
 
 The earliest applicable deadline wins. Before the response starts, an expired request receives 504. After headers, the server ends the stream. A successful TCP WebSocket upgrade uses the configured `idle_timeout_ms` or a 60-second tunnel idle timeout by default.
 
-The synchronous proxy relay has been removed. Remove `--disable-origin-queue` from launch scripts and leave `Config.disable_origin_queue` false when embedding. Opting out fails startup with `OriginQueueRequired`. Clients can receive headers before the response body finishes. A timeout after that point ends the stream.
+The synchronous proxy relay has been removed. Remove `--disable-origin-queue` from launch scripts and leave `Config.disable_origin_queue` false when embedding. Opting out fails startup with `OriginQueueRequired`. Clients can receive headers before the response body finishes. A timeout after that point ends the stream. For close-delimited HTTP/1 responses, check for a clean TLS shutdown to distinguish completion from interruption.
 
 Run `python3 tests/origin_queues.py zig-out/bin/sluice-server --http2` with Python's `h2` package for scheduling, route replacement, cancellation and duplex coverage. This fixture sets a 1500 ms timeout.
 
@@ -293,6 +293,8 @@ Run `python3 tests/origin_queues.py zig-out/bin/sluice-server --http2` with Pyth
 Use `--https-bind ::1 --port 8443 --upstream [::1]:9000` for an IPv6 loopback frontend and origin. The default HTTPS bind remains `127.0.0.1`. Use one numeric address per listener. An explicit HTTPS bind cannot be combined with an inherited HTTPS listener, HTTP/3 or STUN. Inherited IPv6 HTTPS sockets also work without a bind flag.
 
 Use bare addresses in separate JSON fields, such as `"upstream_host":"::1","upstream_port":9000`. Brackets are required for IPv6 in a combined `--upstream` argument. Scoped addresses and DNS names are rejected. `localhost` selects `127.0.0.1`. With `preserve_host: false`, the outgoing Host for that IPv6 example is `[::1]:9000`. IPv4 and IPv6 origins on the same port have distinct connection pools.
+
+Before publishing an IPv6 origin, verify that every rollback binary can load the entire route document. An older IPv4-only process rejects the whole table. Keep a compatible seed and a working IPv4 destination for rollback, or retain an IPv6-capable binary for recovery.
 
 Run `python3 tests/ipv6_proxy.py zig-out/bin/sluice-server` on Linux with IPv6 loopback, OpenSSL and Python h2.
 
