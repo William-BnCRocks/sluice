@@ -546,6 +546,10 @@ pub fn serveH3WithSource(
     options: H3ServerOptions,
 ) !void {
     if (!build_options.enable_quic) return error.CryptoDisabled;
+    // Retry tokens and ngtcp2 paths use sockaddr_in. Reject other families
+    // before allocating slots or attempting address validation.
+    if (srv_sock.bound_addr.ip_v6 != null or srv_sock.socket.address == .ip6)
+        return error.AddressFamilyUnsupported;
     const peer_cap = std.math.clamp(options.max_peers, 1, h3_server_max_peers_cap);
 
     var rx_buf: [2048]u8 = undefined;
@@ -680,6 +684,8 @@ pub fn serveH3WithSource(
             error.Timeout => continue,
             else => return err,
         };
+        // Also guard inherited descriptors whose supplied metadata was incomplete.
+        if (pkt.peer.ip_v6 != null) continue;
         options.latchDrain(dispatch_ctx, &draining);
         const stop_now = quota_reached or draining;
 

@@ -798,6 +798,20 @@ pub const Tls13BioFilter = struct {
             }
         }
 
+        /// Reserve one complete TLS record before calling SSL_write. Once called,
+        /// WANT_* would require replaying the identical buffer. The pump cannot
+        /// retain the caller's scratch, so any ambiguous result is terminal.
+        pub fn tryWriteRecord(self: *ConnState, plain: []const u8) error{TlsWriteFailed}!bool {
+            if (comptime !build_options.enable_tls) return error.TlsWriteFailed;
+            if (plain.len > 16 * 1024 or self.pipe.sslPtr() == null) return error.TlsWriteFailed;
+            if (self.pipe.pendingCiphertext() + plain.len + 256 > bio_buf_bytes) return false;
+            switch (self.pipe.writePlain(plain)) {
+                .wrote => |n| if (n == plain.len) return true,
+                .want_read, .want_write, .failed => {},
+            }
+            return error.TlsWriteFailed;
+        }
+
         pub fn writePlainPartial(self: *ConnState, plain: []const u8) error{TlsWriteFailed}!usize {
             if (comptime !build_options.enable_tls) return 0;
             if (plain.len == 0) return 0;
@@ -1751,4 +1765,41 @@ test "Tls13BioFilter.ConnState.availableFeedBytes tracks BioPipe write guarantee
     }
     try std.testing.expectEqual(bio_buf_bytes, fed_total);
     try std.testing.expectEqual(@as(usize, 0), srv.availableFeedBytes());
+}
+
+test "TLS whole realtime records reserve overhead and reject pressure before SSL_write" {
+    if (comptime !build_options.enable_tls) return;
+    var pair = try pki.x509.issueLeaf(null, "localhost", "DNS:localhost,IP:127.0.0.1", .server_auth, 1, 3600);
+    defer pair.deinit();
+    const srv_ssl_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(srv_ssl_ctx);
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(srv_ssl_ctx, @ptrCast(pair.cert)));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_PrivateKey(srv_ssl_ctx, @ptrCast(pair.pkey)));
+
+    var ctx = Tls13BioFilter.Context{ .ssl_ctx = srv_ssl_ctx, .enable_h2 = false };
+    var srv = try Tls13BioFilter.ConnState.init(&ctx);
+    defer srv.deinit();
+
+    const cli_ctx_raw = try tls.ctx.createClientCtx(.{ .verify_peer = false, .insecure_skip_verify = true });
+    defer tls.ctx.freeCtx(cli_ctx_raw);
+    const cli_ssl = c.SSL_new(@ptrCast(@alignCast(cli_ctx_raw))) orelse return error.SslInitFailed;
+    defer c.SSL_free(cli_ssl);
+    var cli_int: ?*c.BIO = null;
+    var cli_net: ?*c.BIO = null;
+    if (c.BIO_new_bio_pair(&cli_int, 16384, &cli_net, 16384) != 1) return error.BioInitFailed;
+    defer _ = c.BIO_free(cli_net);
+    c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+    c.SSL_set_connect_state(cli_ssl);
+    try std.testing.expect(runMemoryBioHandshake(&srv, cli_ssl, cli_net.?));
+    const frame: [4100]u8 = @splat('x');
+    for (0..7) |_| try std.testing.expect(try srv.tryWriteRecord(&frame));
+    const before = srv.pendingRawBytes();
+    // Plaintext would fit exactly, but the TLS record also needs space.
+    const remaining = bio_buf_bytes - before;
+    try std.testing.expect(!try srv.tryWriteRecord(frame[0..remaining]));
+    try std.testing.expect(!try srv.tryWriteRecord(&frame));
+    try std.testing.expectEqual(before, srv.pendingRawBytes());
+    var out: [bio_buf_bytes]u8 = undefined;
+    try std.testing.expectEqual(before, srv.drainRaw(&out));
+    try std.testing.expect(try srv.tryWriteRecord(&frame));
 }

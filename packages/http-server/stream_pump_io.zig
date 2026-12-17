@@ -1423,7 +1423,7 @@ pub fn Ops(comptime Self: type) type {
                                     .accepted => |peer| {
                                         made_progress = true;
                                         self.clearAcceptError();
-                                        _ = self.openConnWithFdAndPeer(peer.handle, .{ .ip_v4 = peer.ip_v4, .port = peer.port }, now_ns) catch {
+                                        _ = self.openConnWithFdAndPeer(peer.handle, core_io.Address.fromPeer(peer.peer_ip), now_ns) catch {
                                             core_io.poller.closeSocket(peer.handle);
                                         };
                                     },

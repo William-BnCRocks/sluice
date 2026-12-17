@@ -34,8 +34,48 @@ pub const Address = struct {
     ip_v4: [4]u8,
     port: u16,
 
+    /// Present for native IPv6. ip_v4 remains the compatibility projection
+    /// (127.0.0.1 for ::1, zero otherwise). Mapped peers normalize to IPv4.
+    ip_v6: ?[16]u8 = null,
+    /// The local interface for scoped IPv6 sockets. Never part of a forwarded IP literal.
+    scope_id: u32 = 0,
+
+    pub const IpBuffer = [39]u8;
+
+    pub fn fromPeer(ip: std.Io.net.IpAddress) Address {
+        return switch (poller.unwrapIpv4MappedIpAddress(ip)) {
+            .ip4 => |v4| .{ .ip_v4 = v4.bytes, .port = v4.port },
+            .ip6 => |v6| .{
+                .ip_v4 = if (isV6Loopback(v6.bytes)) .{ 127, 0, 0, 1 } else @splat(0),
+                .ip_v6 = v6.bytes,
+                .scope_id = v6.interface.index,
+                .port = v6.port,
+            },
+        };
+    }
+
+    fn isV6Loopback(bytes: [16]u8) bool {
+        return std.mem.allEqual(u8, bytes[0..15], 0) and bytes[15] == 1;
+    }
+
+    pub fn isLoopback(self: Address) bool {
+        return if (self.ip_v6) |bytes| isV6Loopback(bytes) else self.ip_v4[0] == 127;
+    }
+
+    /// Bare IP literal for forwarding headers, without a port or scope.
+    pub fn formatIp(self: Address, buf: *IpBuffer) []const u8 {
+        if (self.ip_v6) |bytes| {
+            const ip = std.Io.net.Ip6Address.Unresolved{ .bytes = bytes, .interface_name = null };
+            return std.fmt.bufPrint(buf, "{f}", .{ip}) catch unreachable;
+        }
+        const v = self.ip_v4;
+        return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ v[0], v[1], v[2], v[3] }) catch unreachable;
+    }
+
     pub fn eql(a: Address, b: Address) bool {
-        return a.port == b.port and std.mem.eql(u8, &a.ip_v4, &b.ip_v4);
+        if (a.port != b.port) return false;
+        if (a.ip_v6) |ip| return b.ip_v6 != null and a.scope_id == b.scope_id and std.mem.eql(u8, &ip, &b.ip_v6.?);
+        return b.ip_v6 == null and std.mem.eql(u8, &a.ip_v4, &b.ip_v4);
     }
 };
 

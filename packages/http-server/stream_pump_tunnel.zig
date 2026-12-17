@@ -92,9 +92,8 @@ pub fn Ops(comptime Self: type) type {
             }
             // Stage the rewritten head separately. The client buffer can
             // already contain frames starting at the original head boundary.
-            const bytes = ev.peer_addr.ip_v4;
-            var ip: [16]u8 = undefined;
-            const peer = try std.fmt.bufPrint(&ip, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
+            var ip: core_io.Address.IpBuffer = undefined;
+            const peer = ev.peer_addr.formatIp(&ip);
             const head = proxy.formatUpstreamWebSocketRequest(raw, opts.route, peer, &storage.buf) catch return error.InvalidUpgrade;
             const result = connect.startConnectNonBlocking(opts.address);
             const fd = switch (result) {

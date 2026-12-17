@@ -1421,3 +1421,18 @@ test "serveH3WithSource sends stateless CONNECTION_CLOSE INVALID_TOKEN on invali
     try std.testing.expectEqualStrings("ok-h3", resp.body[0..resp.body_len]);
     try server_task.await(io);
 }
+
+test "HTTP/3 rejects IPv6 sockets before IPv4-only Retry or peer admission" {
+    if (!build_options.enable_quic) return error.SkipZigTest;
+    const core_io = @import("core_io");
+    const io = std.testing.io;
+    const addr = core_io.Address.fromPeer(.{ .ip6 = std.Io.net.Ip6Address.loopback(0) });
+    var sock = core_io.os_driver.UdpSocket.bind(io, addr) catch |err| switch (@as(anyerror, err)) {
+        error.AddressUnavailable, error.AddressNotAvailable, error.NetworkUnreachable, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    defer sock.close(io);
+    const ctx = try initH3ServerContext();
+    defer deinitH3ServerContext(ctx);
+    try std.testing.expectError(error.AddressFamilyUnsupported, serveH3WithSource(io, &sock, .{ .fixed = ctx }, .health, null, .{ .max_exchanges = 1, .exchange_timeout_ns = 100 * std.time.ns_per_ms }));
+}

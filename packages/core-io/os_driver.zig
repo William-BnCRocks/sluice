@@ -31,30 +31,15 @@ fn setTcpNoDelay(fd: net.Socket.Handle) void {
 }
 
 pub fn toIpAddress(addr: core_io.Address) net.IpAddress {
+    if (addr.ip_v6) |bytes| return .{ .ip6 = .{ .bytes = bytes, .port = addr.port, .interface = .{ .index = addr.scope_id } } };
     return .{ .ip4 = .{ .bytes = addr.ip_v4, .port = addr.port } };
 }
 
 pub fn fromIpAddress(ip: net.IpAddress) core_io.Address {
     return switch (ip) {
         .ip4 => |v4| .{ .ip_v4 = v4.bytes, .port = v4.port },
-        .ip6 => |v6| .{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = v6.port },
-    };
-}
-
-fn peerAddressFromIp(ip: net.IpAddress) core_io.Address {
-    return switch (ip) {
-        .ip4 => |v4| .{ .ip_v4 = v4.bytes, .port = v4.port },
-        .ip6 => |v6| blk: {
-            const is_loopback = std.mem.allEqual(u8, v6.bytes[0..15], 0) and v6.bytes[15] == 1;
-            if (is_loopback) break :blk .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = v6.port };
-            const is_v4_mapped = std.mem.allEqual(u8, v6.bytes[0..10], 0) and
-                v6.bytes[10] == 0xff and v6.bytes[11] == 0xff;
-            if (is_v4_mapped) break :blk .{
-                .ip_v4 = .{ v6.bytes[12], v6.bytes[13], v6.bytes[14], v6.bytes[15] },
-                .port = v6.port,
-            };
-            break :blk .{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = v6.port };
-        },
+        // Keep IPv4-mapped sources in the socket's own family for UDP replies.
+        .ip6 => |v6| .{ .ip_v4 = @splat(0), .ip_v6 = v6.bytes, .scope_id = v6.interface.index, .port = v6.port },
     };
 }
 
@@ -197,7 +182,7 @@ pub const TcpListener = struct {
                         .address = accepted.peer_ip,
                     },
                 },
-                .peer_addr = peerAddressFromIp(accepted.peer_ip),
+                .peer_addr = core_io.Address.fromPeer(accepted.peer_ip),
                 .owns_wsa = true,
             };
         }
@@ -206,7 +191,7 @@ pub const TcpListener = struct {
         core_io.poller.setCloseOnExec(stream.socket.handle);
         return .{
             .stream = stream,
-            .peer_addr = peerAddressFromIp(stream.socket.address),
+            .peer_addr = core_io.Address.fromPeer(stream.socket.address),
             .owns_wsa = false,
         };
     }
@@ -237,10 +222,6 @@ pub const TcpListener = struct {
                         return error.SystemResources;
                     };
                 }
-                const peer_addr = core_io.Address{
-                    .ip_v4 = peer.ip_v4,
-                    .port = peer.port,
-                };
                 return .{
                     .stream = .{
                         .socket = .{
@@ -248,7 +229,7 @@ pub const TcpListener = struct {
                             .address = peer.peer_ip,
                         },
                     },
-                    .peer_addr = peer_addr,
+                    .peer_addr = core_io.Address.fromPeer(peer.peer_ip),
                     .owns_wsa = is_windows,
                 };
             },
@@ -325,7 +306,7 @@ pub const TcpStream = struct {
                         .address = connected.local_ip,
                     },
                 },
-                .peer_addr = peerAddressFromIp(ip),
+                .peer_addr = core_io.Address.fromPeer(ip),
                 .owns_wsa = true,
             };
         }
@@ -334,7 +315,7 @@ pub const TcpStream = struct {
         core_io.poller.setCloseOnExec(stream.socket.handle);
         return .{
             .stream = stream,
-            .peer_addr = peerAddressFromIp(ip),
+            .peer_addr = core_io.Address.fromPeer(ip),
             .owns_wsa = false,
         };
     }
@@ -356,7 +337,7 @@ pub const TcpStream = struct {
                         .address = connected.local_ip,
                     },
                 },
-                .peer_addr = peerAddressFromIp(ip),
+                .peer_addr = core_io.Address.fromPeer(ip),
                 .owns_wsa = true,
             };
         }
@@ -368,7 +349,7 @@ pub const TcpStream = struct {
                     .address = connected.local_ip,
                 },
             },
-            .peer_addr = peerAddressFromIp(ip),
+            .peer_addr = core_io.Address.fromPeer(ip),
             .owns_wsa = false,
         };
     }
@@ -1065,6 +1046,30 @@ test "os_driver live UDP loopback batched sendBatch and receiveOne" {
     try std.testing.expectEqualStrings("quic-pkt-2", rx2[0..p2.len]);
 }
 
+test "acceptIfReady preserves native IPv6 and formats the full address without a port" {
+    var buf: core_io.Address.IpBuffer = undefined;
+    const full = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+    const peer = core_io.Address.fromPeer(.{ .ip6 = try net.Ip6Address.parse(full, 443) });
+    try std.testing.expectEqualStrings(full, peer.formatIp(&buf));
+    try std.testing.expect(!peer.eql(.{ .ip_v4 = @splat(0), .port = 443 }));
+
+    const io = std.testing.io;
+    var listener = TcpListener.bindIp(io, .{ .ip6 = net.Ip6Address.loopback(0) }, 8) catch |err| switch (@as(anyerror, err)) {
+        error.AddressUnavailable, error.AddressNotAvailable, error.NetworkUnreachable, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    defer listener.close(io);
+    var client = try TcpStream.connectIp(io, listener.boundIp());
+    defer client.close(io);
+    var poll = core_io.poller.Poller(4){};
+    try std.testing.expect(poll.add(listener.handle(), 1, true, false));
+    try std.testing.expect(poll.wait(1000) >= 1);
+    var stream = (try listener.acceptIfReady()) orelse return error.ExpectedAcceptedPeer;
+    defer stream.close(io);
+    try std.testing.expectEqualStrings("::1", stream.peer_addr.formatIp(&buf));
+    try std.testing.expectEqual(stream.stream.socket.address.ip6.port, stream.peer_addr.port);
+}
+
 test "acceptIfReady captures client peer_addr, full socket address, and ephemeral port" {
     const io = std.testing.io;
     var listener = try TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
@@ -1197,4 +1202,41 @@ test "acceptIfReady and acceptNonBlocking recover from EMFILE on the same listen
     var stale_listener = listener;
     stale_listener.server.socket.handle = core_io.poller.invalid_socket;
     try std.testing.expectError(error.AcceptFailed, stale_listener.acceptIfReady());
+}
+
+test "UDP IPv6 retains the bound address and sender for replies" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const loop = core_io.Address.fromPeer(.{ .ip6 = net.Ip6Address.loopback(0) });
+    var srv = UdpSocket.bind(io, loop) catch |err| switch (@as(anyerror, err)) {
+        error.AddressUnavailable, error.AddressNotAvailable, error.NetworkUnreachable, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    defer srv.close(io);
+    try std.testing.expect(srv.bound_addr.ip_v6 != null);
+    try std.testing.expectEqual(loop.ip_v6.?, srv.bound_addr.ip_v6.?);
+    var cli = try UdpSocket.bind(io, loop);
+    defer cli.close(io);
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(1000), .clock = .awake } };
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqual(@as(u32, 1), try cli.sendBatch(io, &.{.{ .peer = srv.bound_addr, .data = "ping" }}));
+    const ping = try srv.receiveListener(io, &buf, timeout);
+    try std.testing.expectEqualStrings("ping", buf[0..ping.len]);
+    try std.testing.expect(ping.peer.eql(cli.bound_addr));
+    try std.testing.expectEqual(@as(u32, 1), try srv.sendBatch(io, &.{.{ .peer = ping.peer, .data = "pong" }}));
+    const pong = try cli.receiveListener(io, &buf, timeout);
+    try std.testing.expectEqualStrings("pong", buf[0..pong.len]);
+    try std.testing.expect(pong.peer.eql(srv.bound_addr));
+}
+
+test "IPv6 socket conversion retains link-local interface without exporting it in headers" {
+    var ip = try net.Ip6Address.parse("fe80::42", 1234);
+    ip.interface.index = 7;
+    const addr = fromIpAddress(.{ .ip6 = ip });
+    try std.testing.expectEqual(ip, toIpAddress(addr).ip6);
+    var other = addr;
+    other.scope_id = 8;
+    try std.testing.expect(!addr.eql(other));
+    var buf: core_io.Address.IpBuffer = undefined;
+    try std.testing.expectEqualStrings("fe80::42", addr.formatIp(&buf));
 }

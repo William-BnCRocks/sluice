@@ -506,13 +506,13 @@ pub fn dispatchPumpRequestWithOptions(
                         return;
                     };
                     var up_wire_buf: [32768]u8 = undefined;
-                    const res = proxy_relay.handleReverseProxyAdmitted(
+                    const res = proxy_relay.handleReverseProxyAdmittedPeer(
                         traffic,
                         io,
                         proxy_route,
                         req_slice,
                         parsed_head.method,
-                        ev.peer_addr.ip_v4,
+                        ev.peer_addr,
                         &up_wire_buf,
                         proxy_relay.default_connect_timeout_ms,
                         io_timeout_ms,
@@ -591,10 +591,10 @@ pub fn dispatchPumpRequestWithOptions(
             _ = resp.addHeader("Cache-Control", "no-cache");
             observation.respond(pump, ev, &resp) catch {};
         } else {
-            pump.beginSse(ev.conn_id) catch return;
+            pump.beginSse(ev.conn_id) catch return pump.closeConn(ev.conn_id);
             observation.status = 200;
-            pump.sendSseEvent(ev.conn_id, "1", "tick", "hello-sse", null) catch {};
-            pump.sendSseEvent(ev.conn_id, "2", "tick", "world-sse", null) catch {};
+            pump.sendSseEvent(ev.conn_id, "1", "tick", "hello-sse", null) catch return pump.closeConn(ev.conn_id);
+            pump.sendSseEvent(ev.conn_id, "2", "tick", "world-sse", null) catch return pump.closeConn(ev.conn_id);
         }
         return;
     }
@@ -607,7 +607,7 @@ pub fn dispatchPumpRequestWithOptions(
             return;
         }
         if (endpoints.findHeaderValue(req_slice, "Sec-WebSocket-Key")) |ws_key| {
-            pump.upgradeWebSocket(ev.conn_id, ws_key) catch return;
+            pump.upgradeWebSocket(ev.conn_id, ws_key) catch return pump.closeConn(ev.conn_id);
             observation.status = 101;
         } else {
             const bad = http_server.Response{ .status = 400, .body = .{ .slice = "missing key" } };
