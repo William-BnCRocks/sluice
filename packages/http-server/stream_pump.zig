@@ -49,6 +49,9 @@ const h2_stream_timeouts_max = wire.h2_stream_timeouts_max;
 const BodyStreamState = wire.BodyStreamState;
 const proxyClientAddress = wire.proxyClientAddress;
 
+/// Realtime filters must provide tryWriteRecord(bytes) !bool, with false
+/// meaning no bytes were consumed, or writePlainPartial(bytes) !usize.
+/// A partial record cannot be retried safely and closes that connection.
 pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime max_events: u32) type {
     comptime {
         assert(max_conns > 0 and max_conns <= conns_max_cap);

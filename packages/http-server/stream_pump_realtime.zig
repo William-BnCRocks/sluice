@@ -21,6 +21,8 @@ pub fn Ops(comptime Self: type) type {
         // reports a short prefix cannot safely accept another message.
         fn tryRecord(slot: *ConnSlot, bytes: []const u8) !bool {
             const Filter = @TypeOf(slot.filter);
+            if (comptime !@hasDecl(Filter, "tryWriteRecord") and !@hasDecl(Filter, "writePlainPartial"))
+                @compileError("StreamPump realtime filters must implement tryWriteRecord or writePlainPartial to report complete record acceptance");
             if (comptime @hasDecl(Filter, "tryWriteRecord")) return slot.filter.tryWriteRecord(bytes);
             if (comptime @hasDecl(Filter, "writePlainPartial")) {
                 const n = try slot.filter.writePlainPartial(bytes);
