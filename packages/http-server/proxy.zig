@@ -328,7 +328,7 @@ pub fn formatUpstreamRequest(
     return formatUpstreamRequestWithPersistence(raw_req, route, client_ip, out, false);
 }
 
-const UpstreamFraming = union(enum) {
+pub const UpstreamFraming = union(enum) {
     buffered: struct { body_len: usize },
     streamed: struct { content_length: ?u64, chunked: bool },
     websocket_upgrade,
@@ -350,6 +350,10 @@ pub fn isWebSocketUpgradeRequest(raw_head: []const u8) ?[]const u8 {
     const line_end = std.mem.indexOf(u8, head_slice, "\r\n") orelse return null;
     if (!std.mem.endsWith(u8, head_slice[0..line_end], " HTTP/1.1")) return null;
     const parsed = http_wire.parseHttp1Head(head_slice) catch return null;
+    return webSocketKey(&parsed);
+}
+
+pub fn webSocketKey(parsed: *const http_wire.ParsedRequest) ?[]const u8 {
     if (parsed.method != .GET) return null;
     if (parsed.chunked or (parsed.content_length orelse 0) != 0) return null;
 
@@ -441,19 +445,28 @@ fn formatUpstreamHeadImpl(
     persistent: bool,
     framing: UpstreamFraming,
 ) ![]const u8 {
+    const parsed = http_wire.parseHttp1Head(raw_head) catch return error.InvalidRequest;
+    return formatValidatedHead(&parsed, route, client_ip, out, persistent, framing);
+}
+
+pub fn connectionNames(head: *const http_wire.ParsedRequest, name: []const u8) bool {
+    for (head.headers[0..head.header_count]) |field| {
+        if (std.ascii.eqlIgnoreCase(field.name, "connection") and headerListContainsToken(field.value, name)) return true;
+    }
+    return false;
+}
+
+pub fn formatValidatedHead(
+    parsed_head: *const http_wire.ParsedRequest,
+    route: *const ProxyRoute,
+    client_ip: []const u8,
+    out: []u8,
+    persistent: bool,
+    framing: UpstreamFraming,
+) ![]const u8 {
     const is_ws = framing == .websocket_upgrade;
     const connection = if (is_ws) "Upgrade" else if (persistent) "keep-alive" else "close";
-    const head_end = std.mem.indexOf(u8, raw_head, "\r\n\r\n") orelse return error.InvalidRequest;
-    const head = raw_head[0..head_end];
-    const parsed_head = http_wire.parseHttp1Head(raw_head[0 .. head_end + 4]) catch return error.InvalidRequest;
-
-    var lines = std.mem.splitSequence(u8, head, "\r\n");
-    const req_line = lines.next() orelse return error.InvalidRequest;
-
-    var rl_parts = std.mem.splitScalar(u8, req_line, ' ');
-    const method = rl_parts.next() orelse return error.InvalidRequest;
-    _ = rl_parts.next() orelse return error.InvalidRequest;
-
+    const method = parsed_head.methodToken();
     const origin_target = parsed_head.originPath();
     const clean_target = if (origin_target.len > 0 and origin_target[0] == '?')
         "/"
@@ -479,7 +492,7 @@ fn formatUpstreamHeadImpl(
 
     for (parsed_head.headers[0..parsed_head.header_count]) |hdr| {
         if (std.ascii.eqlIgnoreCase(hdr.name, "x-forwarded-for")) {
-            if (!isNamedInAnyConnectionHeader(head, hdr.name)) {
+            if (!connectionNames(parsed_head, hdr.name)) {
                 existing_xff = hdr.value;
             }
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "content-length") or std.ascii.eqlIgnoreCase(hdr.name, "transfer-encoding")) {
@@ -506,17 +519,28 @@ fn formatUpstreamHeadImpl(
         });
     pos += line0.len;
 
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-
+    var sent_cookie = false;
+    for (parsed_head.headers[0..parsed_head.header_count], 0..) |field, idx| {
+        const name = field.name;
+        const val = field.value;
         if (std.ascii.eqlIgnoreCase(name, "host")) continue;
         if (std.ascii.eqlIgnoreCase(name, "content-length") or std.ascii.eqlIgnoreCase(name, "transfer-encoding")) continue;
-        if (isHopByHopHeader(name) or isNamedInAnyConnectionHeader(head, name)) continue;
+        if (isHopByHopHeader(name) or connectionNames(parsed_head, name)) continue;
         if (isSpoofableForwardedHeader(name)) continue;
 
+        if (std.ascii.eqlIgnoreCase(name, "cookie")) {
+            if (sent_cookie) continue;
+            sent_cookie = true;
+            pos += (try std.fmt.bufPrint(out[pos..], "{s}: {s}", .{ name, val })).len;
+            for (parsed_head.headers[idx + 1 .. parsed_head.header_count]) |next| {
+                if (std.ascii.eqlIgnoreCase(next.name, "cookie"))
+                    pos += (try std.fmt.bufPrint(out[pos..], "; {s}", .{next.value})).len;
+            }
+            if (out.len - pos < 2) return error.BufferTooSmall;
+            out[pos..][0..2].* = "\r\n".*;
+            pos += 2;
+            continue;
+        }
         const copied = try std.fmt.bufPrint(out[pos..], "{s}: {s}\r\n", .{ name, val });
         pos += copied.len;
     }
@@ -1061,4 +1085,17 @@ test "WebSocket upgrade detection, upstream forwarding, and 101 validation obey 
     try std.testing.expect(std.mem.indexOf(u8, down_head, "Sec-WebSocket-Accept: ") != null);
     try std.testing.expect(std.mem.indexOf(u8, down_head, "Sec-WebSocket-Protocol: chat\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, down_head, "X-Hop:") == null);
+}
+
+test "validated forwarding joins cookies at the first crumb and honors late nominations" {
+    const raw = "GET /api/a?q=1 HTTP/1.1\r\nHost: fixture\r\nCookie: one=1\r\nX-Test: keep\r\ncookie: two=2\r\nX-Late: drop\r\nConnection: x-late\r\n\r\n";
+    const head = try http_wire.parseHttp1Head(raw);
+    var route = ProxyRoute{ .strip_prefix = true };
+    try route.path_prefix.set("/api");
+    var out: [1024]u8 = undefined;
+    const first = try formatValidatedHead(&head, &route, "127.0.0.1", &out, true, .{ .buffered = .{ .body_len = 0 } });
+    try std.testing.expect(std.mem.startsWith(u8, first, "GET /a?q=1 HTTP/1.1\r\nHost: fixture\r\nCookie: one=1; two=2\r\nX-Test: keep\r\nX-Forwarded-For:"));
+    route.strip_prefix = false;
+    const second = try formatValidatedHead(&head, &route, "127.0.0.1", &out, true, .{ .buffered = .{ .body_len = 0 } });
+    try std.testing.expect(std.mem.startsWith(u8, second, "GET /api/a?q=1 HTTP/1.1\r\nHost: fixture\r\n"));
 }

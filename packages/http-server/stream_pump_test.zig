@@ -2025,6 +2025,8 @@ test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB uplo
 
     try bridge.step(pump, cid, client_sess, 20);
 
+    try std.testing.expectEqual(stream_pump.h2_list_bytes, c.nghttp2_session_get_remote_settings(client_sess, c.NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE));
+
     const nvs = [_]c.nghttp2_nv{
         .{ .name = @constCast(":method"), .value = @constCast("POST"), .namelen = 7, .valuelen = 4, .flags = c.NGHTTP2_NV_FLAG_NONE },
         .{ .name = @constCast(":scheme"), .value = @constCast("https"), .namelen = 7, .valuelen = 5, .flags = c.NGHTTP2_NV_FLAG_NONE },
@@ -2052,6 +2054,12 @@ test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB uplo
     const ev1 = ev1_opt orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(sid1, ev1.stream_id);
     try std.testing.expect(!ev1.body_streaming);
+    const original = pump.requestView(ev1) orelse return error.MissingView;
+    try std.testing.expectEqualStrings("/upload", original.head.path);
+    try std.testing.expectEqualSlices(u8, &exact_body, original.body);
+    try std.testing.expect(!pump.slots[ev1.slot_idx].findH2Stream(sid1).?.rendered);
+    const adapted = pump.requestBytes(ev1) orelse return error.MissingBytes;
+    try std.testing.expectEqualSlices(u8, &exact_body, adapted[original.head.body_offset..]);
     const r200 = http_server.Response{ .status = 200, .body = .{ .slice = "ok" } };
     try pump.respondStream(cid, sid1, &r200);
     try bridge.step(pump, cid, client_sess, 35);
@@ -2076,6 +2084,9 @@ test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB uplo
                 if (ev == .http_request) {
                     ev2_opt = ev.http_request;
                     try std.testing.expectEqual(sid2, ev.http_request.stream_id);
+                    try std.testing.expect(pump.requestView(ev1) == null);
+                    try std.testing.expect(pump.requestBytes(ev1) == null);
+                    try std.testing.expect(pump.requestView(ev.http_request) != null);
                     // Leave the upload full. A second stream must still be
                     // dispatched and answered without releasing upload credit.
                     try bridge.step(pump, cid, client_sess, 40);
@@ -2099,6 +2110,7 @@ test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB uplo
             try std.testing.expectEqual(@as(?u64, null), ev2.content_length);
             switch (pump.readRequestBody(cid, sid2, &rx_buf)) {
                 .bytes => |n| {
+                    try std.testing.expect(pump.requestView(ev2) == null);
                     got_hasher.update(rx_buf[0..n]);
                     got_len += n;
                 },

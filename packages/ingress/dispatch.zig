@@ -3,7 +3,6 @@
 const std = @import("std");
 const core_io = @import("core_io");
 const tls = @import("tls");
-const http_wire = @import("http_wire");
 const http_middleware = @import("http_middleware");
 const http_server = @import("http_server");
 const telemetry = @import("telemetry");
@@ -26,6 +25,15 @@ pub fn streamH2AtHeaders(table: *const state.Routing, host: []const u8, path: []
     }
     const route = table.proxy_config.matchRoute(host, path) orelse return false;
     return route.upstream_h2c;
+}
+
+// A streaming upload can be refused without losing its static conditional
+// fields. Borrow first: abort changes the streaming generation and makes
+// a subsequent requestBytes lookup invalid. No response slot is held here.
+fn staticRequestBytes(pump: anytype, ev: http_server.stream_pump.HttpRequestEvent) ?[]const u8 {
+    const bytes = pump.requestBytes(ev) orelse return null;
+    if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+    return bytes;
 }
 
 fn respondWithStaticBufSlot(
@@ -114,7 +122,8 @@ pub fn dispatchPumpRequestWithOptions(
     const admin_token = opts.admin_token;
     const require_client_cert = opts.require_client_cert;
     const io_timeout_ms = opts.io_timeout_ms;
-    const req_slice = pump.requestBytes(ev) orelse return;
+    const request = pump.requestView(ev) orelse return;
+    const parsed_head = &request.head;
     var observation = state.Observation.start(io, traffic, opts.control);
     var queued = false;
     defer if (!queued) observation.finish(io);
@@ -133,17 +142,14 @@ pub fn dispatchPumpRequestWithOptions(
         if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
         // Recover tracing where possible without letting route resolution,
         // operator authorization, or any handler run for this client.
-        const rejected_head = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
-        if (http_wire.parseHttp1Head(rejected_head)) |parsed| {
-            observation.method = parsed.method;
-            var saw_traceparent = false;
-            for (parsed.headers[0..parsed.header_count]) |header| {
-                if (std.ascii.eqlIgnoreCase(header.name, "traceparent")) {
-                    observation.admission.parent = if (saw_traceparent) null else telemetry.TraceContext.parseTraceparent(header.value);
-                    saw_traceparent = true;
-                }
+        observation.method = parsed_head.method;
+        var saw_traceparent = false;
+        for (parsed_head.headers[0..parsed_head.header_count]) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "traceparent")) {
+                observation.admission.parent = if (saw_traceparent) null else telemetry.TraceContext.parseTraceparent(header.value);
+                saw_traceparent = true;
             }
-        } else |_| {}
+        }
         const resp = http_server.Response{
             .status = 403,
             .body = .{ .slice = if (missing_peer) "client certificate unavailable" else "client certificate revoked" },
@@ -151,14 +157,6 @@ pub fn dispatchPumpRequestWithOptions(
         observation.respond(pump, ev, &resp) catch {};
         return;
     }
-
-    const head_check = req_slice[0..@min(req_slice.len, http_wire.header_bytes_max)];
-    const parsed_head = http_wire.parseHttp1Head(head_check) catch {
-        if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
-        const resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
-        observation.respond(pump, ev, &resp) catch {};
-        return;
-    };
 
     observation.method = parsed_head.method;
     const request_path = http_server.route_preview.pathWithoutQuery(parsed_head.path);
@@ -258,7 +256,7 @@ pub fn dispatchPumpRequestWithOptions(
 
     if (operation == .sni_control) {
         if (!pump.isLocalControlPeer(ev.conn_id) or
-            !http_middleware.checkCsrf(parsed_head.method, endpoints.findHeaderValue(req_slice, "Sec-Fetch-Site")))
+            !http_middleware.checkCsrf(parsed_head.method, parsed_head.getHeader("Sec-Fetch-Site")))
         {
             observation.respond(pump, ev, &.{ .status = 403 }) catch {};
             return;
@@ -275,7 +273,7 @@ pub fn dispatchPumpRequestWithOptions(
             parsed_head.method,
             request_path,
             parsed_head.getHeader("Content-Type"),
-            req_slice[parsed_head.body_offset..],
+            request.body,
             &reply_buf,
         );
         var response = http_server.Response{
@@ -293,7 +291,7 @@ pub fn dispatchPumpRequestWithOptions(
     if (table.managed_routes) |*control| {
         if (operation == .route_control) {
             if (!pump.isLocalControlPeer(ev.conn_id) or
-                !http_middleware.checkCsrf(parsed_head.method, endpoints.findHeaderValue(req_slice, "Sec-Fetch-Site")))
+                !http_middleware.checkCsrf(parsed_head.method, parsed_head.getHeader("Sec-Fetch-Site")))
             {
                 observation.respond(pump, ev, &.{ .status = 403 }) catch {};
                 return;
@@ -325,10 +323,10 @@ pub fn dispatchPumpRequestWithOptions(
                 null;
             observation.admission.route = .{ .local = .routes };
             const prior_tag = control.tag;
-            const reply = control.handle(io, @tagName(parsed_head.method), request_path, req_slice[parsed_head.body_offset..], .{
-                .file_digest = endpoints.findHeaderValue(req_slice, "Sluice-Route-File-SHA256"),
-                .base = endpoints.findHeaderValue(req_slice, "If-Match"),
-                .operation_id = endpoints.findHeaderValue(req_slice, "Idempotency-Key"),
+            const reply = control.handle(io, @tagName(parsed_head.method), request_path, request.body, .{
+                .file_digest = parsed_head.getHeader("Sluice-Route-File-SHA256"),
+                .base = parsed_head.getHeader("If-Match"),
+                .operation_id = parsed_head.getHeader("Idempotency-Key"),
             }, &diagnostic);
             if (!std.mem.eql(u8, &prior_tag, &control.tag)) table.installRouteMeters(traffic);
             var response = http_server.Response{
@@ -396,7 +394,7 @@ pub fn dispatchPumpRequestWithOptions(
             const vary_proxy_origin = cors_origin != null;
             switch (matched.*) {
                 .static => |*static_route| {
-                    if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                    const static_bytes = staticRequestBytes(pump, ev) orelse return;
                     const sroot = static_root orelse {
                         var nf = http_server.Response{ .status = 404, .body = .{ .slice = "static root not configured" } };
                         endpoints.addCorsResponseHeaders(&nf, allow_origin, vary_proxy_origin);
@@ -419,7 +417,7 @@ pub fn dispatchPumpRequestWithOptions(
                         static_route.spa_fallback,
                         parsed_head.method,
                         parsed_head.path,
-                        req_slice,
+                        static_bytes,
                         &slot.data,
                         &etag_buf,
                         &range_buf,
@@ -479,10 +477,10 @@ pub fn dispatchPumpRequestWithOptions(
                         const gen_tag: [34]u8 = if (table.managed_routes) |*ctrl| ctrl.tag else @splat(0);
                         scheduler.preparePublication(@intCast(observation.admission.started.nanoseconds), gen_tag, proxy_relay.QueuedProxyHandoff{ .io = io, .pump = pump, .traffic = traffic, .routing = table });
                         // A successful CORS match is either the configured origin or the configured wildcard.
-                        scheduler.submit(proxy_route, gen_tag, ev, parsed_head.method, req_slice, if (allow_origin != null) cors_origin else null, vary_proxy_origin, observation.admission) catch |err| {
+                        scheduler.submitView(proxy_route, gen_tag, ev, &request, if (allow_origin != null) cors_origin else null, vary_proxy_origin, observation.admission) catch |err| {
                             if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
-                            const status: u16 = if (err == error.QueueFull) 503 else if (err == error.InvalidUpstream or err == error.H2Disabled) 502 else 400;
-                            const msg: []const u8 = if (status == 503) "origin queue full" else if (status == 502) "bad gateway" else "invalid proxy request";
+                            const status: u16 = if (err == error.QueueFull) 503 else if (err == error.RequestTooLarge) 413 else if (err == error.HeadersTooLarge) 431 else if (err == error.InvalidUpstream or err == error.H2Disabled) 502 else 400;
+                            const msg: []const u8 = if (status == 503) "origin queue full" else if (status == 413) "payload too large" else if (status == 431) "headers too large" else if (status == 502) "bad gateway" else "invalid proxy request";
                             proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, status, msg);
                             return;
                         };
@@ -500,6 +498,7 @@ pub fn dispatchPumpRequestWithOptions(
                         proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 413, "payload too large");
                         return;
                     }
+                    const proxy_bytes = pump.requestBytes(ev) orelse return;
                     const slot = opts.responses.acquire() orelse {
                         const busy = http_server.Response{ .status = 503, .body = .{ .slice = "proxy buffers busy" } };
                         observation.respond(pump, ev, &busy) catch {};
@@ -510,7 +509,7 @@ pub fn dispatchPumpRequestWithOptions(
                         traffic,
                         io,
                         proxy_route,
-                        req_slice,
+                        proxy_bytes,
                         parsed_head.method,
                         ev.peer_addr,
                         &up_wire_buf,
@@ -530,13 +529,14 @@ pub fn dispatchPumpRequestWithOptions(
     }
 
     // CSRF Sec-Fetch-Site guard on Sluice's own mutating endpoints (/admin/*, /whip, /upload, app routes).
-    if (!http_middleware.checkCsrf(parsed_head.method, endpoints.findHeaderValue(req_slice, "Sec-Fetch-Site"))) {
+    if (!http_middleware.checkCsrf(parsed_head.method, parsed_head.getHeader("Sec-Fetch-Site"))) {
         var resp = http_server.Response{ .status = 403, .body = .{ .slice = "csrf blocked" } };
         if (vary_static_origin) endpoints.addCorsResponseHeaders(&resp, allow_origin, true);
         observation.respond(pump, ev, &resp) catch {};
         return;
     }
 
+    const req_slice = pump.requestBytes(ev) orelse return;
     if (parsed_head.method == .POST and std.mem.eql(u8, parsed_head.path, "/upload")) {
         observation.admission.route = .{ .local = .multipart };
         var json_buf: [endpoints.upload_json_bytes_max]u8 = undefined;
@@ -606,7 +606,7 @@ pub fn dispatchPumpRequestWithOptions(
             observation.respond(pump, ev, &bad) catch {};
             return;
         }
-        if (endpoints.findHeaderValue(req_slice, "Sec-WebSocket-Key")) |ws_key| {
+        if (parsed_head.getHeader("Sec-WebSocket-Key")) |ws_key| {
             pump.upgradeWebSocket(ev.conn_id, ws_key) catch return pump.closeConn(ev.conn_id);
             observation.status = 101;
         } else {
@@ -652,4 +652,29 @@ pub fn dispatchPumpRequestWithOptions(
 
 test {
     _ = @import("route_control_dispatch_test.zig");
+}
+
+test "managed static streaming upload keeps its head through abort and returns method refusal" {
+    const raw = "POST /docs HTTP/1.1\r\nHost: example.test\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const Pump = struct {
+        aborted: bool = false,
+
+        fn requestBytes(self: *@This(), _: http_server.stream_pump.HttpRequestEvent) ?[]const u8 {
+            return if (self.aborted) null else raw;
+        }
+
+        fn abortRequestBody(self: *@This(), _: u32, _: i32) void {
+            self.aborted = true;
+        }
+    };
+    var pump: Pump = .{};
+    const ev: http_server.stream_pump.HttpRequestEvent = .{ .conn_id = 1, .slot_idx = 0, .stream_id = 1, .raw_len = raw.len, .now_ns = 1, .body_streaming = true };
+    const bytes = staticRequestBytes(&pump, ev) orelse return error.MissingStaticHeaders;
+    try std.testing.expect(pump.aborted and pump.requestBytes(ev) == null);
+    try std.testing.expectEqualStrings(raw, bytes);
+    var file: [64]u8 = undefined;
+    var etag: [64]u8 = undefined;
+    var range: [64]u8 = undefined;
+    const resp = endpoints.handleStaticRoute(std.testing.io, ".", ".", "/docs", false, .POST, "/docs", bytes, &file, &etag, &range);
+    try std.testing.expectEqual(405, resp.status);
 }

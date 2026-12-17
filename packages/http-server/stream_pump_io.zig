@@ -185,9 +185,10 @@ pub fn Ops(comptime Self: type) type {
             if (!slot.handshake_done) return error.HandshakeIncomplete;
 
             var head_buf: [h1_resp_head_bytes]u8 = undefined;
+            const is_head_req = if (slot.req_spans) |*parsed| parsed.method == .HEAD else isHeadRequestBytes(slot.req_buf[0..slot.req_len]);
             const head = formatResponseHead(resp, &head_buf) catch {
                 releaseResponseBodyIfStream(resp);
-                const err_500_wire = if (isHeadRequestBytes(slot.req_buf[0..slot.req_len]))
+                const err_500_wire = if (is_head_req)
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\n"
                 else
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\ninternal error";
@@ -196,7 +197,6 @@ pub fn Ops(comptime Self: type) type {
             };
 
             slot.body_stream.clear();
-            const is_head_req = isHeadRequestBytes(slot.req_buf[0..slot.req_len]);
             if (resp.status >= 100 and resp.status < 200) {
                 releaseResponseBodyIfStream(resp);
                 const err_500_wire = if (is_head_req)
@@ -260,6 +260,7 @@ pub fn Ops(comptime Self: type) type {
                 std.crypto.secureZero(u8, &slot.req_buf);
                 slot.req_len = 0;
                 slot.expected_req_len = null;
+                slot.req_spans = null;
                 slot.head_scanner.reset();
                 slot.req_chunked = false;
                 slot.clearReqBodyStream();
@@ -316,6 +317,7 @@ pub fn Ops(comptime Self: type) type {
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.req_spans = null;
             slot.head_scanner.reset();
             slot.req_chunked = false;
             slot.clearReqBodyStream();
@@ -375,6 +377,7 @@ pub fn Ops(comptime Self: type) type {
                 std.crypto.secureZero(u8, &slot.req_buf);
                 slot.req_len = 0;
                 slot.expected_req_len = null;
+                slot.req_spans = null;
                 slot.head_scanner.reset();
                 slot.req_chunked = false;
                 slot.clearReqBodyStream();
@@ -576,6 +579,7 @@ pub fn Ops(comptime Self: type) type {
                         slot.req_body_err = true;
                         return .err;
                     };
+                    if (step.consumed != 0) slot.req_body_started = true;
                     slot.req_body_off += @intCast(step.consumed);
                     if (slot.req_body_off == slot.req_len) {
                         slot.req_head_consumed = true;
@@ -628,6 +632,7 @@ pub fn Ops(comptime Self: type) type {
                 const max_copy: usize = @intCast(@min(slot.req_body_remaining, @as(u64, dst.len)));
                 const n = @min(avail, max_copy);
                 @memcpy(dst[0..n], slot.req_buf[slot.req_body_off .. slot.req_body_off + n]);
+                if (n != 0) slot.req_body_started = true;
                 slot.req_body_off += @intCast(n);
                 slot.req_body_remaining -= n;
                 if (slot.req_body_off == slot.req_len) {
@@ -710,6 +715,7 @@ pub fn Ops(comptime Self: type) type {
             slot.req_len = trailing_len;
             slot.req_body_off = 0;
             slot.expected_req_len = null;
+            slot.req_spans = null;
             slot.head_scanner.reset();
             slot.req_chunked = false;
             slot.request_ready = false;
@@ -731,6 +737,7 @@ pub fn Ops(comptime Self: type) type {
                 const avail: usize = slot.req_len - slot.req_body_off;
                 const n = @min(avail, dst.len);
                 @memcpy(dst[0..n], slot.req_buf[slot.req_body_off .. slot.req_body_off + n]);
+                if (n != 0) slot.req_body_started = true;
                 slot.req_body_off += @intCast(n);
                 if (slot.req_body_off == slot.req_len) {
                     slot.req_body_off = 0;
@@ -799,6 +806,7 @@ pub fn Ops(comptime Self: type) type {
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.req_spans = null;
             slot.head_scanner.reset();
             slot.req_chunked = false;
             slot.clearReqBodyStream();
@@ -946,6 +954,7 @@ pub fn Ops(comptime Self: type) type {
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
+            slot.req_spans = null;
             slot.head_scanner.reset();
             slot.req_chunked = false;
             slot.clearReqBodyStream();
@@ -1063,6 +1072,15 @@ pub fn Ops(comptime Self: type) type {
                                 return;
                             },
                             .too_large => {
+                                const target_too_long = if (std.mem.indexOfScalar(u8, head_slice, ' ')) |sep| blk: {
+                                    const remaining = head_slice[sep + 1 ..];
+                                    const target_len = std.mem.indexOfScalar(u8, remaining, ' ') orelse remaining.len;
+                                    break :blk target_len > wire.h2_path_bytes;
+                                } else false;
+                                if (target_too_long) {
+                                    sendImmediateError(self, slot, "HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .bad_request);
+                                    return;
+                                }
                                 sendImmediateError(
                                     self,
                                     slot,
@@ -1073,7 +1091,7 @@ pub fn Ops(comptime Self: type) type {
                             },
                             .ready => {},
                         }
-                        const parsed = http_wire.parseHttp1Head(head_slice) catch |err| switch (err) {
+                        slot.req_spans = http_wire.parseHttp1HeadSpans(head_slice) catch |err| switch (err) {
                             error.Incomplete => {
                                 drainFilterIntoTx(self, slot);
                                 return;
@@ -1098,6 +1116,7 @@ pub fn Ops(comptime Self: type) type {
                             },
                         };
 
+                        const parsed = slot.req_spans.?.materialize(head_slice);
                         const expect_continue = if (parsed.getHeader("Expect")) |exp_val|
                             std.ascii.eqlIgnoreCase(std.mem.trim(u8, exp_val, " \t"), "100-continue")
                         else
@@ -1256,6 +1275,11 @@ pub fn Ops(comptime Self: type) type {
                                     "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request",
                                     .bad_request,
                                 );
+                                return;
+                            };
+                            // Normalization replaced TE and moved fields. Re-index only this rewritten head.
+                            slot.req_spans = http_wire.parseHttp1HeadSpans(slot.req_buf[0..final_len]) catch {
+                                sendImmediateError(self, slot, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .bad_request);
                                 return;
                             };
                             slot.req_len = final_len;

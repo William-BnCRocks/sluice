@@ -21,6 +21,7 @@ const origin_storage = @import("origin_storage.zig");
 const ForwardPool = origin_storage.Pool(lanes_max);
 const Slots = std.bit_set.ArrayBitSet(usize, queue_depth);
 const Event = http.stream_pump.HttpRequestEvent;
+const RequestView = http.stream_pump.RequestView;
 const Endpoint = std.Io.net.Ip4Address;
 const Destination = union(enum) {
     tcp: Endpoint,
@@ -57,7 +58,7 @@ pub const FormattedHead = struct {
 
 pub const Replacement = struct {
     route: http.proxy.ProxyRoute,
-    raw: []const u8,
+    request: RequestView,
 };
 
 pub const Job = struct {
@@ -1503,11 +1504,18 @@ pub const Scheduler = struct {
     }
 
     pub fn submit(self: *Scheduler, route: *const http.proxy.ProxyRoute, generation: [34]u8, ev: Event, method: wire.Method, raw: []const u8, allow_origin: ?[]const u8, vary_origin: bool, admission: Admission) !void {
-        return self.enqueue(route, generation, ev, method, raw, allow_origin, vary_origin, admission, null);
+        const request = try RequestView.parse(raw);
+        if (request.head.method != method) return error.InvalidRequest;
+        return self.submitView(route, generation, ev, &request, allow_origin, vary_origin, admission);
     }
 
-    fn enqueue(self: *Scheduler, route: *const http.proxy.ProxyRoute, generation: [34]u8, ev: Event, method: wire.Method, raw: []const u8, allow_origin: ?[]const u8, vary_origin: bool, admission: Admission, prior: ?*const Job) !void {
-        if (raw.len > origin_storage.request_max) return error.RequestTooLarge;
+    pub fn submitView(self: *Scheduler, route: *const http.proxy.ProxyRoute, generation: [34]u8, ev: Event, request: *const RequestView, allow_origin: ?[]const u8, vary_origin: bool, admission: Admission) !void {
+        return self.enqueue(route, generation, ev, request, allow_origin, vary_origin, admission, null);
+    }
+
+    fn enqueue(self: *Scheduler, route: *const http.proxy.ProxyRoute, generation: [34]u8, ev: Event, request: *const RequestView, allow_origin: ?[]const u8, vary_origin: bool, admission: Admission, prior: ?*const Job) !void {
+        const head = &request.head;
+        const method = head.method;
         const host = route.upstream_host.slice();
         const destination: Destination = if (route.admission_target) |target| blk: {
             if (self.admission_dir == null) return error.InvalidUpstream;
@@ -1542,24 +1550,21 @@ pub const Scheduler = struct {
             job.allow_origin = allow_origin;
             job.vary_origin = vary_origin;
             job.method = method;
-            const first_crlf = std.mem.indexOf(u8, raw, "\r\n") orelse raw.len;
-            job.downstream_http11 = ev.stream_id > 0 or std.mem.endsWith(u8, raw[0..first_crlf], " HTTP/1.1");
+            job.downstream_http11 = ev.stream_id > 0 or request.http11;
             job.req_body_streaming = ev.body_streaming;
             job.req_body_chunked = ev.body_streaming and ev.content_length == null;
             job.response_status = 0;
-            const head = try wire.parseHttp1Head(raw[0..@min(raw.len, wire.header_bytes_max)]);
-            const request_head = raw[0..head.body_offset];
             // An h2c origin can send the full Content-Length before END_STREAM.
             // A sequential HTTP/1.1 request could then arrive during the active push.
             job.downstream_keep_alive = !route.upstream_h2c and ev.stream_id == 0 and job.downstream_http11 and
                 head.getHeader("upgrade") == null and !std.mem.eql(u8, head.methodToken(), "CONNECT") and
-                http.proxy.isNamedInAnyConnectionHeader(request_head, "keep-alive") and
-                !http.proxy.isNamedInAnyConnectionHeader(request_head, "close") and
-                !http.proxy.isNamedInAnyConnectionHeader(request_head, "upgrade");
+                http.proxy.connectionNames(head, "keep-alive") and
+                !http.proxy.connectionNames(head, "close") and
+                !http.proxy.connectionNames(head, "upgrade");
             job.ws_upgrade = false;
             job.upstream_h2c = false;
             job.ws_key_len = 0;
-            const ws_key_opt: ?[]const u8 = if (route.allow_websocket and job.downstream_http11) http.proxy.isWebSocketUpgradeRequest(raw) else null;
+            const ws_key_opt: ?[]const u8 = if (route.allow_websocket and job.downstream_http11) http.proxy.webSocketKey(head) else null;
             if (ws_key_opt) |ws_key| {
                 if (ev.stream_id > 0) return error.InvalidRequest;
                 var ws_jobs: usize = 0;
@@ -1577,7 +1582,7 @@ pub const Scheduler = struct {
                 job.upstream_h2c = true;
             }
             job.retry_safe = !job.ws_upgrade and !ev.body_streaming and (method == .GET or method == .HEAD) and
-                !head.chunked and (head.content_length orelse 0) == 0 and head.body_offset == raw.len;
+                !head.chunked and (head.content_length orelse 0) == 0 and request.body.len == 0;
             const admitted_ns: i64 = if (admission.started.nanoseconds > 0)
                 @intCast(admission.started.nanoseconds)
             else
@@ -1589,13 +1594,20 @@ pub const Scheduler = struct {
             const peer = ev.peer_addr.formatIp(&ip);
             var scratch: [origin_storage.request_max]u8 = undefined;
             defer std.crypto.secureZero(u8, &scratch);
-            const formatted = if (job.ws_upgrade)
-                try http.proxy.formatUpstreamWebSocketRequest(raw, route, peer, &scratch)
+            const framing: http.proxy.UpstreamFraming = if (job.ws_upgrade)
+                .websocket_upgrade
             else if (ev.body_streaming)
-                try http.proxy.formatUpstreamRequestHead(raw, route, peer, &scratch, true, ev.content_length, job.req_body_chunked)
+                .{ .streamed = .{ .content_length = ev.content_length, .chunked = job.req_body_chunked } }
             else
-                try http.proxy.formatUpstreamRequestWithPersistence(raw, route, peer, &scratch, true);
-            job.forwarded = try self.pool.store(lane_index, formatted);
+                .{ .buffered = .{ .body_len = request.body.len } };
+            const formatted = http.proxy.formatValidatedHead(head, route, peer, &scratch, true, framing) catch |err| switch (err) {
+                error.NoSpaceLeft, error.BufferTooSmall => return error.HeadersTooLarge,
+                else => return err,
+            };
+            const body = if (ev.body_streaming or job.ws_upgrade) "" else request.body;
+            if (body.len > scratch.len - formatted.len) return error.RequestTooLarge;
+            @memcpy(scratch[formatted.len..][0..body.len], body);
+            job.forwarded = try self.pool.store(lane_index, scratch[0 .. formatted.len + body.len]);
             lane.pool = &self.pool;
             if (prior) |old| {
                 job.sequence = old.sequence;
@@ -1694,7 +1706,7 @@ pub const Scheduler = struct {
                 handoff.complete(prior, .{ .failed = 503 });
                 continue;
             };
-            self.enqueue(&replacement.route, generation, prior.ev, prior.method, replacement.raw, prior.allow_origin, prior.vary_origin, prior.admission, prior) catch {
+            self.enqueue(&replacement.route, generation, prior.ev, &replacement.request, prior.allow_origin, prior.vary_origin, prior.admission, prior) catch {
                 handoff.complete(prior, .{ .failed = 503 });
             };
         }
@@ -1996,7 +2008,7 @@ test "repeated publications preserve queue order, original budget and original r
     route.timeout_ms = 200;
     for ([_]u8{ 2, 2, 3 }, 0..) |target, n| {
         route.admission_target = @as([16]u8, @splat(target));
-        h.next_route = .{ .route = route, .raw = raw };
+        h.next_route = .{ .route = route, .request = try RequestView.parse(raw) };
         const tag: [34]u8 = @splat(@intCast(n + 1));
         sched.preparePublication(1, tag, &h);
         var count: usize = 0;
@@ -2032,7 +2044,7 @@ test "publication vacates all eight lanes before rematching their pending jobs" 
         const ev: Event = .{ .conn_id = @intCast(id), .slot_idx = 0, .raw_len = raw.len, .now_ns = 1 };
         try sched.submit(&route, @splat('a'), ev, .GET, raw, null, false, admission);
     }
-    h.next_route = .{ .route = route, .raw = raw };
+    h.next_route = .{ .route = route, .request = try RequestView.parse(raw) };
     sched.preparePublication(1, @splat('b'), &h);
     for (&sched.lanes) |*lane| {
         try t.expectEqual(2, lane.waiting.count());

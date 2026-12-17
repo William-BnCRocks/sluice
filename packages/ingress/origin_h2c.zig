@@ -10,7 +10,10 @@ const c = if (build_options.enable_h2) wire.c_cores.c else struct {};
 
 pub const rx_data_cap: usize = 16384;
 pub const tx_buf_cap: usize = 32768;
-pub const req_buf_cap: usize = 20480;
+pub const req_buf_cap: usize = @import("origin_storage.zig").request_max;
+// The formatter may add Host, framing and seven forwarding/connection fields.
+// These limits apply only to its already-admitted output.
+const forwarded_fields_max = wire.headers_max + 2 + 7;
 pub const trailers_buf_cap: usize = 2048;
 pub const trailers_max_count: usize = 64;
 pub const trailer_name_max: usize = 64;
@@ -222,26 +225,14 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
         if (self.session_closed) return error.H2SessionClosed;
         self.resetStream();
 
-        const head = wire.parseHttp1Head(raw_forwarded[0..@min(raw_forwarded.len, wire.header_bytes_max)]) catch return error.InvalidRequest;
-        const first_crlf = std.mem.indexOf(u8, raw_forwarded, "\r\n") orelse return error.InvalidRequest;
-        const req_line = raw_forwarded[0..first_crlf];
-        const sp1 = std.mem.indexOfScalar(u8, req_line, ' ') orelse return error.InvalidRequest;
-        const rest = req_line[sp1 + 1 ..];
-        const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse return error.InvalidRequest;
-        const method_str = req_line[0..sp1];
-        const path_str = if (sp2 > 0) rest[0..sp2] else "/";
+        if (raw_forwarded.len > req_buf_cap) return error.RequestTooLarge;
+        const head = wire.framing.parseHttp1HeadWithLimits(raw_forwarded, req_buf_cap, forwarded_fields_max) catch return error.InvalidRequest;
+        const method_str = head.methodToken();
+        const path_str = head.path;
+        const authority = head.authority orelse return error.InvalidRequest;
 
-        var authority: []const u8 = "";
-        for (head.headers[0..head.header_count]) |h| {
-            if (std.ascii.eqlIgnoreCase(h.name, "host")) {
-                authority = h.value;
-                break;
-            }
-        }
-        if (authority.len == 0) return error.InvalidRequest;
-
-        var nvs: [wire.headers_max + 5]c.nghttp2_nv = undefined;
-        var lower_names: [wire.headers_max][64]u8 = undefined;
+        var nvs: [forwarded_fields_max + 5]c.nghttp2_nv = undefined;
+        var lower_names: [req_buf_cap]u8 = undefined;
         var nv_count: usize = 0;
 
         nvs[nv_count] = makeNv(":method", method_str);
@@ -258,7 +249,6 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
         var lower_idx: usize = 0;
         for (head.headers[0..head.header_count]) |h| {
             if (h.name.len == 0 or h.name[0] == ':') continue;
-            if (h.name.len > 64) return error.InvalidRequest;
             if (std.ascii.eqlIgnoreCase(h.name, "host") or
                 std.ascii.eqlIgnoreCase(h.name, "connection") or
                 std.ascii.eqlIgnoreCase(h.name, "keep-alive") or
@@ -270,13 +260,12 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
                 continue;
             }
             if (req_body_chunked and std.ascii.eqlIgnoreCase(h.name, "content-length")) continue;
-            if (lower_idx >= lower_names.len or nv_count >= nvs.len) return error.InvalidRequest;
-            for (h.name, 0..) |ch, ci| {
-                lower_names[lower_idx][ci] = std.ascii.toLower(ch);
-            }
-            nvs[nv_count] = makeNv(lower_names[lower_idx][0..h.name.len], h.value);
+            if (h.name.len > lower_names.len - lower_idx or nv_count >= nvs.len) return error.InvalidRequest;
+            const name = lower_names[lower_idx..][0..h.name.len];
+            for (h.name, name) |ch, *dst| dst.* = std.ascii.toLower(ch);
+            nvs[nv_count] = makeNv(name, h.value);
             nv_count += 1;
-            lower_idx += 1;
+            lower_idx += name.len;
         }
 
         const initial_body = if (head.body_offset <= raw_forwarded.len) raw_forwarded[head.body_offset..] else "";
@@ -946,10 +935,18 @@ test "origin_h2c exchanges gRPC DATA + trailers, Trailers-Only, and reuses persi
     try std.testing.expect(std.mem.indexOf(u8, head2.raw_head, "grpc-message: unimplemented\r\n") != null);
 }
 
-test "origin_h2c surfaces 100 Continue, accurate reason phrases, rejects oversized header names, and zeroes buffers" {
+test "origin_h2c surfaces 100 Continue, accurate reason phrases, preserves long header names, and zeroes buffers" {
     if (comptime !build_options.enable_h2) return;
 
     const SrvState = struct {
+        var saw_long_name = false;
+
+        fn onHeader(_: ?*c.nghttp2_session, _: [*c]const c.nghttp2_frame, name: [*c]const u8, namelen: usize, value: [*c]const u8, valuelen: usize, _: u8, _: ?*anyopaque) callconv(.c) c_int {
+            const expected: [65]u8 = @splat('x');
+            if (std.mem.eql(u8, name[0..namelen], &expected) and std.mem.eql(u8, value[0..valuelen], "val")) saw_long_name = true;
+            return 0;
+        }
+
         fn onFrameRecv(
             session: ?*c.nghttp2_session,
             frame: [*c]const c.nghttp2_frame,
@@ -974,6 +971,8 @@ test "origin_h2c surfaces 100 Continue, accurate reason phrases, rejects oversiz
     try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&srv_cbs));
     defer c.nghttp2_session_callbacks_del(srv_cbs);
     c.nghttp2_session_callbacks_set_on_frame_recv_callback(srv_cbs, SrvState.onFrameRecv);
+    SrvState.saw_long_name = false;
+    c.nghttp2_session_callbacks_set_on_header_callback(srv_cbs, SrvState.onHeader);
 
     var srv_sess: ?*c.nghttp2_session = null;
     try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_server_new(&srv_sess, srv_cbs, null));
@@ -983,12 +982,9 @@ test "origin_h2c surfaces 100 Continue, accurate reason phrases, rejects oversiz
     var client: H2cClient = .{};
     try client.initSession();
 
-    // Header name > 64 bytes is rejected with error.InvalidRequest rather than silently dropped.
-    const long_name_req = "GET /test HTTP/1.1\r\nHost: h2c.local\r\n" ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++ ": val\r\n\r\n";
-    try std.testing.expectError(error.InvalidRequest, client.submitRequest(long_name_req, false, false));
-
-    // Normal request receives interim 100 Continue followed by 404 Not Found.
-    const ok_req = "GET /missing HTTP/1.1\r\nHost: h2c.local\r\nAuthorization: Bearer secret-tok\r\n\r\n";
+    // The origin must receive the complete, lowercased 65-byte field name.
+    const ok_req = "GET /missing HTTP/1.1\r\nHost: h2c.local\r\nAuthorization: Bearer secret-tok\r\n" ++
+        "Xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: val\r\n\r\n";
     try client.submitRequest(ok_req, false, false);
 
     var rounds: usize = 0;
@@ -1011,6 +1007,7 @@ test "origin_h2c surfaces 100 Continue, accurate reason phrases, rejects oversiz
         if (!moved) break;
     }
 
+    try std.testing.expect(SrvState.saw_long_name);
     try std.testing.expect(client.takeContinuePending());
     try std.testing.expect(!client.takeContinuePending());
     try std.testing.expect(client.resp_headers_done);
@@ -1022,4 +1019,36 @@ test "origin_h2c surfaces 100 Continue, accurate reason phrases, rejects oversiz
     client.deinit();
     for (client.resp_head_buf[0..32]) |b| try std.testing.expectEqual(@as(u8, 0), b);
     for (client.req_buf[0..32]) |b| try std.testing.expectEqual(@as(u8, 0), b);
+}
+
+test "h2c accepts the generated fields beyond both downstream limits" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    for ([_]usize{ 58, 64 }) |fields| {
+        var request: [wire.header_bytes_max]u8 = undefined;
+        var w = std.Io.Writer.fixed(&request);
+        try w.writeAll("GET /signed?key=ok HTTP/1.1\r\nHost: example.test\r\n");
+        for (2..fields) |_| try w.writeAll("X-Small: ok\r\n");
+        try w.writeAll("X-Last: ");
+        const pad: [wire.header_bytes_max]u8 = @splat('v');
+        if (fields == 64) try w.writeAll(pad[0 .. request.len - w.buffered().len - 4]);
+        try w.writeAll("\r\n\r\n");
+        const head = try wire.parseHttp1Head(w.buffered());
+        try t.expectEqual(fields, head.header_count);
+        var buf: [req_buf_cap]u8 = undefined;
+        const route = http.proxy.ProxyRoute{};
+        const forwarded = try http.proxy.formatValidatedHead(&head, &route, "127.0.0.1", &buf, true, .{ .buffered = .{ .body_len = 0 } });
+        if (fields == 64) try t.expect(forwarded.len > wire.header_bytes_max);
+        const generated = try wire.framing.parseHttp1HeadWithLimits(forwarded, req_buf_cap, forwarded_fields_max);
+        try t.expectEqual(fields + 7, generated.header_count);
+        try t.expectEqualStrings("1.1 sluice", generated.getHeader("Via").?);
+        try t.expectEqualStrings(head.getHeader("X-Last").?, generated.getHeader("X-Last").?);
+        var client: H2cClient = .{};
+        try client.initSession();
+        defer client.deinit();
+        try client.submitRequest(forwarded, false, false);
+        try t.expectEqual(1, client.stream_id);
+        const oversized: [req_buf_cap + 1]u8 = @splat('x');
+        try t.expectError(error.RequestTooLarge, client.submitRequest(&oversized, false, false));
+    }
 }
