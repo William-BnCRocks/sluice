@@ -122,13 +122,15 @@ pub const Status = struct {
 
     /// Builds activation preconditions pinned to every inspected generation,
     /// identity digest, and revocation version in this status snapshot.
-    pub fn preconditions(self: Status, min_sni_hosts: usize) error{MissingRoutesGeneration}!Preconditions {
+    /// Fails explicitly rather than leaving identity unchecked when unavailable.
+    pub fn preconditions(self: Status, min_sni_hosts: usize) error{ MissingRoutesGeneration, MissingIdentityDigest }!Preconditions {
         const gen = self.routes_generation orelse return error.MissingRoutesGeneration;
+        const identity = self.identity_sha256 orelse return error.MissingIdentityDigest;
         return .{
             .routes_generation = gen,
             .sni_generation = self.sni_generation,
             .min_sni_hosts = min_sni_hosts,
-            .identity_sha256 = self.identity_sha256,
+            .identity_sha256 = identity,
             .revocation_version = self.revocation_version,
         };
     }

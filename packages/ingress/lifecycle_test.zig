@@ -103,6 +103,41 @@ test "embedded lifecycle exports shared preconditions and typed StartupHook adap
     const plain = lifecycle.StartupHook.init(Stateless.onStart);
     try testing.expect(bound.ctx != null);
     try testing.expect(plain.ctx == null);
+
+    // Status.preconditions fails explicitly when routes generation or identity digest is absent.
+    const no_routes = lifecycle.Status{
+        .paused = true,
+        .draining = false,
+        .routes_generation = null,
+        .routes_applied = false,
+        .route_count = 0,
+        .sni_generation = 1,
+        .sni_host_count = 1,
+        .identity_sha256 = @splat(0xaa),
+        .revocation_version = 0,
+        .revoked_count = 0,
+    };
+    try testing.expectError(error.MissingRoutesGeneration, no_routes.preconditions(1));
+
+    const no_identity = lifecycle.Status{
+        .paused = true,
+        .draining = false,
+        .routes_generation = "0123456789abcdef0123456789abcdef".*,
+        .routes_applied = true,
+        .route_count = 1,
+        .sni_generation = 2,
+        .sni_host_count = 1,
+        .identity_sha256 = null,
+        .revocation_version = 3,
+        .revoked_count = 1,
+    };
+    try testing.expectError(error.MissingIdentityDigest, no_identity.preconditions(1));
+
+    var complete = no_identity;
+    complete.identity_sha256 = @splat(0xbb);
+    const pinned = try complete.preconditions(1);
+    try testing.expectEqual(@as([32]u8, @splat(0xbb)), pinned.identity_sha256.?);
+    try testing.expectEqual(@as(u64, 3), pinned.revocation_version.?);
 }
 
 test "embedded startup configuration enforces paused guards without weakening CLI restrictions" {
@@ -502,6 +537,40 @@ test "Server.run never serves traffic on startup callback failure or omitted act
         try testing.expectEqual(@as(u16, 0), port.load(.acquire));
     }
 
+    // 3. Callback activates successfully and then returns an error: never serves traffic and re-pauses.
+    {
+        var ca = try pki.x509.generateCa("Post-Activate Abort CA", null, 1, 86400);
+        defer ca.deinit();
+        var cert = try TestCert.issue(io, &ca, "abort.embed.test", "DNS:abort.embed.test", 31);
+        defer cert.deinit();
+
+        const AbortAfterActivate = struct {
+            cert: *const TestCert,
+            fn onStart(self: *@This(), cand: *lifecycle.Candidate) anyerror!void {
+                const init_snap = cand.snapshot();
+                const doc = "{\"routes\":[{\"host\":\"abort.embed.test\",\"path_prefix\":\"/\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":9001}]}";
+                _ = try cand.applyRoutes(init_snap.routes_generation.?, "abort-op", .{ .document = doc });
+                _ = try cand.installSniPem("abort.embed.test", self.cert.certPem(), self.cert.keyPem());
+                const activated = try cand.activate(try cand.snapshot().preconditions(1));
+                if (activated.paused) return error.ExpectedActivated;
+                return error.PostActivationAbort;
+            }
+        };
+        var ctx = AbortAfterActivate{ .cert = &cert };
+        var port = std.atomic.Value(u16).init(0);
+        const dup_fd = try core_io.listen_fds.dupFdPosix(@intCast(supervisor.handle()));
+        const set = try core_io.listen_fds.ActivationSet.fromSlice(&.{.{ .fd = dup_fd, .name = "https" }});
+        try testing.expectError(error.PostActivationAbort, server.run(testing.allocator, io, .{
+            .start_paused = true,
+            .routes_path = routes_path,
+            .inherited_fds = set,
+            .bound_port = &port,
+            .startup_lifecycle = lifecycle.StartupHook.bind(AbortAfterActivate, &ctx, AbortAfterActivate.onStart),
+        }));
+        try testing.expectEqual(@as(u16, 0), port.load(.acquire));
+        try testing.expect(server.control.isPaused());
+    }
+
     // The queued client must still be untouched in the supervisor's accept queue.
     var accepted = try supervisor.acceptIfReady() orelse return error.QueuedClientLost;
     defer accepted.close(io);
@@ -738,11 +807,6 @@ test "Server.run embedded startup enforces identity and revocation version fence
     const ok_cert_pem = try pki.x509.exportCertPem(cli_allowed.cert, &ok_cert_buf);
     const ok_key_pem = try pki.x509.exportKeyPem(cli_allowed.pkey, &ok_key_buf);
 
-    const now_epoch = std.Io.Clock.real.now(io).toSeconds();
-    var expected_server_id = try pki.x509.initServerIdentity(srv_cert_pem, srv_key_pem, now_epoch);
-    defer expected_server_id.deinit();
-    const expected_leaf_sha256 = expected_server_id.leaf_sha256;
-
     var prov_dir = try tmp.dir.openDir(io, "prov", .{ .iterate = true });
     defer prov_dir.close(io);
     try prov_dir.setPermissions(io, .fromMode(0o755));
@@ -788,7 +852,6 @@ test "Server.run embedded startup enforces identity and revocation version fence
         static_root: []const u8,
         routes_path: []const u8,
         sni_cert: *const TestCert,
-        expected_leaf: [32]u8,
         set: core_io.listen_fds.ActivationSet,
         bound_port: std.atomic.Value(u16) = .init(0),
         done: std.atomic.Value(bool) = .init(false),
@@ -797,12 +860,15 @@ test "Server.run embedded startup enforces identity and revocation version fence
 
         fn onStartup(self: *@This(), cand: *lifecycle.Candidate) anyerror!void {
             const init_snap = cand.snapshot();
-            if (init_snap.identity_sha256 == null or !std.mem.eql(u8, &init_snap.identity_sha256.?, &self.expected_leaf)) {
-                return error.UnexpectedIdentityDigest;
-            }
+            const pre_sni_identity = init_snap.identity_sha256 orelse return error.MissingIdentityDigest;
             const doc = "{\"routes\":[{\"host\":\"mtls.embed.test\",\"path_prefix\":\"/\",\"static_dir\":\"app\"}]}";
             const pub_res = try cand.applyRoutes(init_snap.routes_generation.?, "mtls-boot", .{ .document = doc });
             const sni_res = try cand.installSniPem("mtls.embed.test", self.sni_cert.certPem(), self.sni_cert.keyPem());
+
+            // Complete public identity covers the SNI table too, so SNI insertion changes the measured digest.
+            const post_sni_snap = cand.snapshot();
+            const post_sni_identity = post_sni_snap.identity_sha256 orelse return error.MissingIdentityDigest;
+            if (std.mem.eql(u8, &pre_sni_identity, &post_sni_identity)) return error.IdentityUnchangedAfterSniInsert;
 
             // Replay ordered revocations (serial 200 revoked in v1, serial 999 in v2) plus idempotent replay of v1.
             const replay = try cand.replayRevocations(&.{
@@ -812,32 +878,41 @@ test "Server.run embedded startup enforces identity and revocation version fence
             });
             if (replay.applied_version != 2 or replay.revoked_count != 2) return error.UnexpectedRevocationState;
 
-            // Mismatched revocation version or identity digest must fail closed and leave server paused.
+            // Stale pre-insertion identity digest must fail with StaleGeneration even with current generations and version.
+            const stale_pre_sni: lifecycle.Preconditions = .{
+                .routes_generation = pub_res.generation,
+                .sni_generation = sni_res.generation,
+                .min_sni_hosts = 1,
+                .identity_sha256 = pre_sni_identity,
+                .revocation_version = 2,
+            };
+            if (cand.activate(stale_pre_sni)) |_| return error.ExpectedStaleGeneration else |err| {
+                if (err != error.StaleGeneration) return err;
+            }
+            if (!cand.snapshot().paused) return error.UnexpectedUnpaused;
+
+            // Mismatched revocation version with current post-insertion identity must fail closed and stay paused.
             const wrong_rev: lifecycle.Preconditions = .{
                 .routes_generation = pub_res.generation,
                 .sni_generation = sni_res.generation,
                 .min_sni_hosts = 1,
-                .identity_sha256 = self.expected_leaf,
+                .identity_sha256 = post_sni_identity,
                 .revocation_version = 1,
             };
             if (cand.activate(wrong_rev)) |_| return error.ExpectedStaleGeneration else |err| {
                 if (err != error.StaleGeneration) return err;
             }
-            var wrong_id = wrong_rev;
-            wrong_id.revocation_version = 2;
-            wrong_id.identity_sha256.?[0] ^= 0xff;
-            if (cand.activate(wrong_id)) |_| return error.ExpectedStaleGeneration else |err| {
-                if (err != error.StaleGeneration) return err;
-            }
+            if (!cand.snapshot().paused) return error.UnexpectedUnpaused;
 
-            // Matching identity + revocation version + routes + SNI activates cleanly.
-            _ = try cand.activate(.{
+            // Matching post-insertion identity + revocation version + routes + SNI activates cleanly.
+            const activated = try cand.activate(.{
                 .routes_generation = pub_res.generation,
                 .sni_generation = sni_res.generation,
                 .min_sni_hosts = 1,
-                .identity_sha256 = self.expected_leaf,
+                .identity_sha256 = post_sni_identity,
                 .revocation_version = 2,
             });
+            if (activated.paused) return error.StillPaused;
         }
 
         fn serve(self: *@This()) void {
@@ -873,7 +948,6 @@ test "Server.run embedded startup enforces identity and revocation version fence
         .static_root = static_root,
         .routes_path = routes_path,
         .sni_cert = &sni_cert,
-        .expected_leaf = expected_leaf_sha256,
         .set = set,
     };
     runner.thread = try std.Thread.spawn(.{}, MtlsRunner.serve, .{&runner});

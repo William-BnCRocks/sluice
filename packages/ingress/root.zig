@@ -865,7 +865,11 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
             if (stop.load(.acquire)) control.draining.store(true, .release);
         }
         var candidate = lifecycle.Candidate.init(io, control, traffic, routing, pump, config.stop_requested);
-        try hook.run(&candidate);
+        hook.run(&candidate) catch |err| {
+            control.setPaused(true);
+            pump.stopAccepting();
+            return err;
+        };
         if (control.isPaused()) return error.StartupNotActivated;
     }
 
