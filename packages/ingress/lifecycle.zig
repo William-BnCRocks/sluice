@@ -16,7 +16,7 @@ const handover = @import("handover.zig");
 const state = @import("server_state.zig");
 
 pub const route_document_bytes_max: usize = http_server.route_preview.document_bytes_max;
-pub const operation_id_bytes_max: usize = 64;
+pub const operation_id_bytes_max: usize = state.routes.operation_id_bytes_max;
 pub const sni_chain_pem_bytes_max: usize = 16 * 1024;
 pub const sni_key_pem_bytes_max: usize = 8 * 1024;
 pub const sni_hosts_max: usize = http_server.tls_filter.sni_hosts_max;
@@ -65,13 +65,7 @@ pub const RevocationReplayError = error{
 };
 
 /// Input source for route validation or publication.
-pub const RouteSource = union(enum) {
-    /// Inline JSON route table document.
-    document: []const u8,
-    /// Expected SHA-256 digest of the configured startup routes file
-    /// (`Config.routes_path`), verified atomically before compilation.
-    staged_file_sha256: [32]u8,
-};
+pub const RouteSource = state.routes.Source;
 
 pub const RoutePublication = struct {
     /// Unquoted 32-byte lowercase hex route generation identifier.
@@ -230,21 +224,15 @@ pub const Candidate = struct {
     /// into caller-owned storage via `route_control`.
     pub fn readRoutes(self: *Candidate, out: []u8) error{ ManagedRoutesNotEnabled, BufferTooSmall }!RouteReadback {
         const routes_control = if (self.routing.managed_routes) |*ctrl| ctrl else return error.ManagedRoutesNotEnabled;
-        var scratch: [256]u8 = undefined;
-        const reply = routes_control.handle(self.io, "GET", "/admin/routes", "", .{
-            .file_digest = null,
-            .base = null,
-            .operation_id = null,
-        }, &scratch);
-        std.debug.assert(reply.status == 200);
-        if (reply.body.len > out.len) return error.BufferTooSmall;
-        @memcpy(out[0..reply.body.len], reply.body);
+        const raw = routes_control.activeDocument();
+        if (raw.len > out.len) return error.BufferTooSmall;
+        @memcpy(out[0..raw.len], raw);
 
         var readback = RouteReadback{
-            .generation = routes_control.tag[1..33].*,
+            .generation = routes_control.generation(),
             .applied = routes_control.operation_len != 0,
-            .route_count = activeRouteCount(routes_control),
-            .document = out[0..reply.body.len],
+            .route_count = routes_control.routeCount(),
+            .document = out[0..raw.len],
             .last_operation = @splat(0),
             .last_operation_len = routes_control.operation_len,
         };
@@ -256,16 +244,7 @@ pub const Candidate = struct {
     /// modifying the active table or generation tag.
     pub fn validateRoutes(self: *Candidate, source: RouteSource) RouteValidationError!void {
         const routes_control = if (self.routing.managed_routes) |*ctrl| ctrl else return error.ManagedRoutesNotEnabled;
-        var digest_hex: [64]u8 = undefined;
-        const body, const file_digest = prepareRouteSource(source, &digest_hex) catch |err| return err;
-        var scratch: [256]u8 = undefined;
-        const reply = routes_control.handle(self.io, "POST", "/admin/routes/validate", body, .{
-            .file_digest = file_digest,
-            .base = null,
-            .operation_id = null,
-        }, &scratch);
-        if (reply.status == 200) return;
-        return mapRouteValidationError(reply);
+        try routes_control.validate(self.io, source, null);
     }
 
     /// Validates and atomically publishes a managed route table through
@@ -280,27 +259,13 @@ pub const Candidate = struct {
     ) RoutePublicationError!RoutePublication {
         if (!self.control.isPaused()) return error.AlreadyActive;
         const routes_control = if (self.routing.managed_routes) |*ctrl| ctrl else return error.ManagedRoutesNotEnabled;
-        var digest_hex: [64]u8 = undefined;
-        const body, const file_digest = prepareRouteSource(source, &digest_hex) catch |err| return err;
-        var base_tag: [34]u8 = undefined;
-        base_tag[0] = '"';
-        base_tag[1..33].* = expected_generation;
-        base_tag[33] = '"';
-
-        const prior_tag = routes_control.tag;
-        var scratch: [256]u8 = undefined;
-        const reply = routes_control.handle(self.io, "POST", "/admin/routes/apply", body, .{
-            .file_digest = file_digest,
-            .base = &base_tag,
-            .operation_id = operation_id,
-        }, &scratch);
-        if (reply.status != 200) return mapRoutePublicationError(reply);
-        if (!std.mem.eql(u8, &prior_tag, &routes_control.tag)) {
+        const result = try routes_control.apply(self.io, expected_generation, operation_id, source, null);
+        if (result.changed) {
             self.routing.installRouteMeters(self.traffic);
         }
         return .{
-            .generation = routes_control.tag[1..33].*,
-            .route_count = activeRouteCount(routes_control),
+            .generation = result.generation,
+            .route_count = result.route_count,
         };
     }
 
@@ -407,59 +372,135 @@ pub const Candidate = struct {
     }
 };
 
-fn activeRouteCount(routes_control: *const state.routes.Control) u32 {
-    const active = routes_control.active.table;
-    return active.exact_count + @as(u32, @intFromBool(active.has_wildcard));
+test {
+    _ = state.routes;
 }
 
-fn prepareRouteSource(
-    source: RouteSource,
-    digest_hex: *[64]u8,
-) error{DocumentTooLarge}!struct { []const u8, ?[]const u8 } {
-    return switch (source) {
-        .document => |doc| blk: {
-            if (doc.len > route_document_bytes_max) return error.DocumentTooLarge;
-            break :blk .{ doc, null };
-        },
-        .staged_file_sha256 => |digest| blk: {
-            digest_hex.* = std.fmt.bytesToHex(digest, .lower);
-            break :blk .{ "", digest_hex[0..] };
-        },
-    };
-}
+test "Candidate route operations propagate precise typed errors and preserve generation" {
+    const t = std.testing;
+    const io = t.io;
+    const initial = "{\"routes\":[]}";
+    const candidate_doc = "{\"routes\":[{\"host\":\"life.example\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":8091}]}";
+    const staged_doc = "{\"routes\":[{\"host\":\"staged.example\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":8092}]}";
 
-fn mapRouteValidationError(reply: state.routes.Reply) RouteValidationError {
-    return switch (reply.status) {
-        400 => blk: {
-            if (std.mem.eql(u8, reply.body, "{\"error\":\"invalid_staged_digest\"}")) break :blk error.InvalidStagedDigest;
-            if (std.mem.eql(u8, reply.body, "{\"error\":\"cannot_read_staged_table\"}")) break :blk error.CannotReadStagedTable;
-            if (std.mem.eql(u8, reply.body, "{\"error\":\"DocumentTooLarge\"}")) break :blk error.DocumentTooLarge;
-            break :blk error.InvalidRoute;
-        },
-        409 => error.StagedContentChanged,
-        503 => error.OutOfMemory,
-        else => error.InvalidRoute,
-    };
-}
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "routes.json", .data = staged_doc });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const staged_path = path_buf[0..try tmp.dir.realPathFile(io, "routes.json", &path_buf)];
 
-fn mapRoutePublicationError(reply: state.routes.Reply) RoutePublicationError {
-    return switch (reply.status) {
-        400 => blk: {
-            if (std.mem.eql(u8, reply.body, "{\"error\":\"invalid_staged_digest\"}")) break :blk error.InvalidStagedDigest;
-            if (std.mem.eql(u8, reply.body, "{\"error\":\"invalid_idempotency_key\"}")) break :blk error.InvalidOperationId;
-            if (std.mem.eql(u8, reply.body, "{\"error\":\"cannot_read_staged_table\"}")) break :blk error.CannotReadStagedTable;
-            if (std.mem.eql(u8, reply.body, "{\"error\":\"DocumentTooLarge\"}")) break :blk error.DocumentTooLarge;
-            break :blk error.InvalidRoute;
-        },
-        409 => if (std.mem.eql(u8, reply.body, "{\"error\":\"staged_content_changed\"}"))
-            error.StagedContentChanged
-        else
-            error.OperationConflict,
-        412, 428 => error.StaleGeneration,
-        503 => if (std.mem.eql(u8, reply.body, "{\"error\":\"generation_unavailable\"}"))
-            error.GenerationUnavailable
-        else
-            error.OutOfMemory,
-        else => error.InvalidRoute,
-    };
+    var ctrl_state = state.Control{};
+    ctrl_state.reset();
+    ctrl_state.setPaused(true);
+    const traffic = try t.allocator.create(state.Traffic);
+    defer t.allocator.destroy(traffic);
+    traffic.* = .{};
+    var routing = state.Routing{};
+    const pump = try t.allocator.create(state.ServerPump);
+    defer t.allocator.destroy(pump);
+
+    var cand = Candidate.init(io, &ctrl_state, traffic, &routing, pump, null);
+    var read_buf: [256]u8 = undefined;
+    const zero_gen: [32]u8 = @splat('0');
+
+    // Without managed routes configured, all route operations return ManagedRoutesNotEnabled.
+    try t.expectError(error.ManagedRoutesNotEnabled, cand.readRoutes(&read_buf));
+    try t.expectError(error.ManagedRoutesNotEnabled, cand.validateRoutes(.{ .document = candidate_doc }));
+    try t.expectError(error.ManagedRoutesNotEnabled, cand.applyRoutes(zero_gen, "op-1", .{ .document = candidate_doc }));
+
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var why: ?http_server.route_preview.Diagnostic = null;
+    routing.managed_routes = try state.routes.Control.init(failing.allocator(), io, staged_path, initial, &why);
+    defer routing.managed_routes.?.deinit();
+
+    var small_buf: [4]u8 = undefined;
+    try t.expectError(error.BufferTooSmall, cand.readRoutes(&small_buf));
+    const rb0 = try cand.readRoutes(&read_buf);
+    try t.expectEqualStrings(initial, rb0.document);
+    try t.expect(!rb0.applied);
+    try t.expectEqual(@as(u32, 0), rb0.route_count);
+    try t.expectEqualStrings("", rb0.operation());
+
+    // DocumentTooLarge for oversized inline documents, and bounded staged-file rejection.
+    const oversized = try t.allocator.alloc(u8, route_document_bytes_max + 1);
+    defer t.allocator.free(oversized);
+    @memset(oversized, ' ');
+    try t.expectError(error.DocumentTooLarge, cand.validateRoutes(.{ .document = oversized }));
+    try t.expectError(error.DocumentTooLarge, cand.applyRoutes(rb0.generation, "op-big", .{ .document = oversized }));
+
+    var oversized_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(oversized, &oversized_digest, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "routes.json", .data = oversized });
+    try t.expectError(error.CannotReadStagedTable, cand.validateRoutes(.{ .staged_file_sha256 = oversized_digest }));
+    try t.expectError(error.CannotReadStagedTable, cand.applyRoutes(rb0.generation, "op-big-staged", .{ .staged_file_sha256 = oversized_digest }));
+    try tmp.dir.writeFile(io, .{ .sub_path = "routes.json", .data = staged_doc });
+
+    // InvalidRoute, InvalidOperationId, StaleGeneration, StagedContentChanged, CannotReadStagedTable.
+    try t.expectError(error.InvalidRoute, cand.validateRoutes(.{ .document = "{}" }));
+    try t.expectError(error.InvalidRoute, cand.applyRoutes(rb0.generation, "op-bad-doc", .{ .document = "{}" }));
+    try t.expectError(error.InvalidOperationId, cand.applyRoutes(rb0.generation, "", .{ .document = candidate_doc }));
+    try t.expectError(error.InvalidOperationId, cand.applyRoutes(rb0.generation, "bad/op", .{ .document = candidate_doc }));
+    try t.expectError(error.StaleGeneration, cand.applyRoutes(zero_gen, "op-stale", .{ .document = candidate_doc }));
+
+    var staged_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(staged_doc, &staged_digest, .{});
+    var bad_digest = staged_digest;
+    bad_digest[0] ^= 0xff;
+    try t.expectError(error.StagedContentChanged, cand.validateRoutes(.{ .staged_file_sha256 = bad_digest }));
+    try t.expectError(error.StagedContentChanged, cand.applyRoutes(rb0.generation, "op-bad-digest", .{ .staged_file_sha256 = bad_digest }));
+
+    const saved_path = routing.managed_routes.?.startup_path;
+    routing.managed_routes.?.startup_path = "/nonexistent-sluice-lifecycle-routes.json";
+    try t.expectError(error.CannotReadStagedTable, cand.validateRoutes(.{ .staged_file_sha256 = staged_digest }));
+    try t.expectError(error.CannotReadStagedTable, cand.applyRoutes(rb0.generation, "op-missing", .{ .staged_file_sha256 = staged_digest }));
+    routing.managed_routes.?.startup_path = saved_path;
+
+    // OutOfMemory and GenerationUnavailable preserve generation and active document.
+    failing.fail_index = failing.alloc_index;
+    try t.expectError(error.OutOfMemory, cand.validateRoutes(.{ .document = candidate_doc }));
+    failing.fail_index = failing.alloc_index;
+    try t.expectError(error.OutOfMemory, cand.applyRoutes(rb0.generation, "op-oom", .{ .document = candidate_doc }));
+    failing.fail_index = std.math.maxInt(usize);
+
+    var bad_vtable = io.vtable.*;
+    bad_vtable.randomSecure = struct {
+        fn fail(_: ?*anyopaque, _: []u8) std.Io.RandomSecureError!void {
+            return error.EntropyUnavailable;
+        }
+    }.fail;
+    cand.io = .{ .userdata = io.userdata, .vtable = &bad_vtable };
+    try t.expectError(error.GenerationUnavailable, cand.applyRoutes(rb0.generation, "op-entropy", .{ .document = candidate_doc }));
+    cand.io = io;
+
+    const rb_unchanged = try cand.readRoutes(&read_buf);
+    try t.expectEqual(rb0.generation, rb_unchanged.generation);
+    try t.expectEqualStrings(initial, rb_unchanged.document);
+    try t.expect(!rb_unchanged.applied);
+    try t.expectEqual(@as(u32, 0), rb_unchanged.route_count);
+
+    // Inline apply, idempotent replay, conflict, and staged apply + replay.
+    const pub1 = try cand.applyRoutes(rb0.generation, "op-1", .{ .document = candidate_doc });
+    try t.expect(!std.mem.eql(u8, &rb0.generation, &pub1.generation));
+    try t.expectEqual(@as(u32, 1), pub1.route_count);
+    const replay1 = try cand.applyRoutes(rb0.generation, "op-1", .{ .document = candidate_doc });
+    try t.expectEqual(pub1.generation, replay1.generation);
+    try t.expectError(error.OperationConflict, cand.applyRoutes(rb0.generation, "op-1", .{ .document = initial }));
+
+    try cand.validateRoutes(.{ .staged_file_sha256 = staged_digest });
+    const pub2 = try cand.applyRoutes(pub1.generation, "op-2", .{ .staged_file_sha256 = staged_digest });
+    try t.expect(!std.mem.eql(u8, &pub1.generation, &pub2.generation));
+    try tmp.dir.writeFile(io, .{ .sub_path = "routes.json", .data = initial });
+    const replay2 = try cand.applyRoutes(pub1.generation, "op-2", .{ .staged_file_sha256 = staged_digest });
+    try t.expectEqual(pub2.generation, replay2.generation);
+
+    const rb2 = try cand.readRoutes(&read_buf);
+    try t.expectEqual(pub2.generation, rb2.generation);
+    try t.expectEqualStrings(staged_doc, rb2.document);
+    try t.expect(rb2.applied);
+    try t.expectEqualStrings("op-2", rb2.operation());
+
+    // Once active, applyRoutes fails closed with AlreadyActive without touching generation.
+    ctrl_state.setPaused(false);
+    try t.expectError(error.AlreadyActive, cand.applyRoutes(pub2.generation, "op-late", .{ .document = candidate_doc }));
+    try t.expectEqual(pub2.generation, (try cand.readRoutes(&read_buf)).generation);
 }
