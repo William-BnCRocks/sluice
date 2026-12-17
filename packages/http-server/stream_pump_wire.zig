@@ -309,6 +309,14 @@ pub const PassThroughFilter = struct {
             _ = self.writePlainPartial(plain) catch {};
         }
 
+        /// False means no bytes were accepted. Partial writes compact on demand.
+        pub fn tryWriteRecord(self: *ConnState, plain: []const u8) error{TlsWriteFailed}!bool {
+            if (plain.len > self.tx_buf.len - self.pendingRawBytes()) return false;
+            const n = try self.writePlainPartial(plain);
+            assert(n == plain.len);
+            return true;
+        }
+
         pub fn writePlainPartial(self: *ConnState, plain: []const u8) error{TlsWriteFailed}!usize {
             if (self.tx_off == self.tx_len) {
                 self.tx_off = 0;
@@ -541,21 +549,11 @@ test "StreamPump formatResponseHead omits Content-Length on 304 and 204 for none
     try std.testing.expect(std.mem.indexOf(u8, h405, "Allow: GET, POST\r\n") != null);
 }
 
-// The pump exposes an IPv4 peer address. Preserve representable client
-// addresses and use the unspecified address for other PROXY sources.
-pub fn proxyClientAddress(endpoint: core_io.proxy_v2.Endpoint) core_io.Address {
+pub fn proxyClientAddress(endpoint: core_io.proxy_v2.Endpoint) ?core_io.Address {
     return switch (endpoint) {
-        .unspec => .{ .ip_v4 = @splat(0), .port = 0 },
+        .unspec => null,
         .inet4 => |ep| .{ .ip_v4 = ep.src_ip, .port = ep.src_port },
-        .inet6 => |ep| .{
-            .ip_v4 = if (std.mem.allEqual(u8, ep.src_ip[0..15], 0) and ep.src_ip[15] == 1)
-                .{ 127, 0, 0, 1 }
-            else if (std.mem.allEqual(u8, ep.src_ip[0..10], 0) and std.mem.eql(u8, ep.src_ip[10..12], &.{ 0xff, 0xff }))
-                ep.src_ip[12..16].*
-            else
-                @splat(0),
-            .port = ep.src_port,
-        },
+        .inet6 => |ep| core_io.Address.fromPeer(.{ .ip6 = .{ .bytes = ep.src_ip, .port = ep.src_port } }),
     };
 }
 

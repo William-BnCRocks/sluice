@@ -11,13 +11,34 @@ const CloseReason = wire.CloseReason;
 const WsFrameEvent = wire.WsFrameEvent;
 const ws_payload_bytes_max = wire.ws_payload_bytes_max;
 const sse_event_bytes_max = wire.sse_event_bytes_max;
-const tx_buf_bytes = wire.tx_buf_bytes;
 
 pub fn Ops(comptime Self: type) type {
     const ConnSlot = Self.ConnSlot;
     const max_events = Self.max_events_count;
 
     return struct {
+        // Only an untouched record can be retried. A custom filter that
+        // reports a short prefix cannot safely accept another message.
+        fn tryRecord(slot: *ConnSlot, bytes: []const u8) !bool {
+            const Filter = @TypeOf(slot.filter);
+            if (comptime @hasDecl(Filter, "tryWriteRecord")) return slot.filter.tryWriteRecord(bytes);
+            if (comptime @hasDecl(Filter, "writePlainPartial")) {
+                const n = try slot.filter.writePlainPartial(bytes);
+                if (n == 0) return false;
+                if (n == bytes.len) return true;
+            }
+            return error.TlsWriteFailed;
+        }
+
+        fn queueRecord(self: *Self, slot: *ConnSlot, bytes: []const u8) !void {
+            if (slot.close_after_flush) return error.ConnectionClosing;
+            const accepted = tryRecord(slot, bytes) catch {
+                self.releaseSlot(slot, true, .tls_error);
+                return error.TlsWriteFailed;
+            };
+            if (!accepted) return error.WouldBlock;
+        }
+
         pub fn upgradeWebSocket(self: *Self, conn_id: ConnId, ws_key: []const u8) !void {
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
@@ -35,8 +56,8 @@ pub fn Ops(comptime Self: type) type {
                 .{accept_key},
             ) catch return error.BufferTooSmall;
 
+            try queueRecord(self, slot, resp);
             slot.body_stream.clear();
-            slot.filter.writePlain(resp);
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
@@ -87,7 +108,7 @@ pub fn Ops(comptime Self: type) type {
 
             var frame_buf: [ws_payload_bytes_max + 16]u8 = undefined;
             const enc = try realtime.encodeServerFrame(opcode, fin, payload, &frame_buf);
-            slot.filter.writePlain(enc);
+            try queueRecord(self, slot, enc);
             switch (opcode) {
                 .text, .binary => slot.ws_tx_frag_open = !fin,
                 .continuation => if (fin) {
@@ -128,8 +149,8 @@ pub fn Ops(comptime Self: type) type {
                 "Content-Type: text/event-stream\r\n" ++
                 "Cache-Control: no-cache\r\n" ++
                 "Connection: keep-alive\r\n\r\n";
+            try queueRecord(self, slot, hdr);
             slot.body_stream.clear();
-            slot.filter.writePlain(hdr);
             std.crypto.secureZero(u8, &slot.req_buf);
             slot.req_len = 0;
             slot.expected_req_len = null;
@@ -160,10 +181,10 @@ pub fn Ops(comptime Self: type) type {
 
             var ev_buf: [sse_event_bytes_max]u8 = undefined;
             const ev = try realtime.formatSseEvent(&ev_buf, id, event_name, data, retry_ms);
-            writeSse(self, slot, ev);
+            try writeSse(self, slot, ev);
         }
 
-        /// Sends one event to every SSE connection and returns how many received it.
+        /// Counts subscribers that queued the entire event.
         /// The event is formatted once up front, so an invalid or oversized event returns
         /// its formatting error (e.g. NoSpaceLeft) even with no subscribers, and never
         /// reaches only some of them.
@@ -179,15 +200,15 @@ pub fn Ops(comptime Self: type) type {
             var sent: u32 = 0;
             for (&self.slots) |*slot| {
                 if (!slot.active or slot.mode != .sse) continue;
-                writeSse(self, slot, ev);
+                writeSse(self, slot, ev) catch continue;
                 sent += 1;
             }
             return sent;
         }
 
-        pub fn writeSse(self: *Self, slot: *ConnSlot, ev: []const u8) void {
+        fn writeSse(self: *Self, slot: *ConnSlot, ev: []const u8) !void {
             assert(slot.mode == .sse);
-            slot.filter.writePlain(ev);
+            try queueRecord(self, slot, ev);
             Self.io_ops.drainFilterIntoTx(self, slot);
         }
 
@@ -317,16 +338,20 @@ pub fn Ops(comptime Self: type) type {
                     },
                     .ping => {
                         var pong_buf: [140]u8 = undefined;
-                        if (realtime.encodeServerFrame(.pong, true, payload, &pong_buf)) |enc| {
-                            slot.filter.writePlain(enc);
-                        } else |_| {}
+                        const enc = realtime.encodeServerFrame(.pong, true, payload, &pong_buf) catch unreachable;
+                        queueRecord(self, slot, enc) catch {
+                            if (slot.active) self.releaseSlot(slot, true, .ws_closed);
+                            return;
+                        };
                     },
                     .pong => {},
                     .close => {
                         var close_buf: [8]u8 = undefined;
-                        if (realtime.encodeServerFrame(.close, true, &.{}, &close_buf)) |enc| {
-                            slot.filter.writePlain(enc);
-                        } else |_| {}
+                        const enc = realtime.encodeServerFrame(.close, true, &.{}, &close_buf) catch unreachable;
+                        queueRecord(self, slot, enc) catch {
+                            if (slot.active) self.releaseSlot(slot, true, .ws_closed);
+                            return;
+                        };
                         slot.filter.shutdown();
                         slot.close_after_flush = true;
                         slot.close_reason = .ws_closed;

@@ -149,10 +149,11 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             h2_stream_timeouts: u8 = 0,
 
             pub fn applyProxyIdentity(self: *ConnSlot, command: core_io.proxy_v2.Command, endpoint: core_io.proxy_v2.Endpoint) void {
-                const client = proxyClientAddress(endpoint);
-                self.client_is_loopback = command == .proxy and client.ip_v4[0] == 127;
-                // LOCAL describes the transport connection and reports no original client.
-                if (command == .proxy) self.peer_addr = client;
+                // LOCAL and UNSPEC supply no client identity. Keep the transport
+                // address for forwarding without granting local-client privileges.
+                const client = if (command == .proxy) proxyClientAddress(endpoint) else null;
+                self.client_is_loopback = if (client) |addr| addr.isLoopback() else false;
+                if (client) |addr| self.peer_addr = addr;
                 self.proxy_v2_done = true;
             }
 
@@ -512,6 +513,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         pub fn isTrustedProxyPeer(self: *const Self, peer_addr: core_io.Address) bool {
+            // A native IPv6 peer cannot match an IPv4 CIDR via 0.0.0.0.
+            if (peer_addr.ip_v6 != null and !peer_addr.isLoopback()) return false;
             return self.trusted_proxies.isTrusted(.{
                 .inet4 = .{
                     .src_ip = peer_addr.ip_v4,
@@ -939,8 +942,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     .mode = .http1,
                     .conn_id = cid,
                     .fd = fd,
-                    .transport_is_loopback = peer_addr.ip_v4[0] == 127,
-                    .client_is_loopback = peer_addr.ip_v4[0] == 127,
+                    .transport_is_loopback = peer_addr.isLoopback(),
+                    .client_is_loopback = peer_addr.isLoopback(),
                     .peer_addr = peer_addr,
                     .proxy_v2_done = (self.proxy_v2_mode == .off) or (self.proxy_v2_mode == .optional and !peer_trusted),
                     .proxy_v2_len = 0,
@@ -1271,14 +1274,17 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return io_ops.closeTunnel(self, conn_id);
         }
 
+        /// WouldBlock leaves the entire message unqueued. Retry after draining output.
         pub fn sendWsFrame(self: *Self, conn_id: ConnId, opcode: realtime.WsOpcode, payload: []const u8) !void {
             return rt_ops.sendWsFrame(self, conn_id, opcode, payload);
         }
 
+        /// WouldBlock leaves the entire message unqueued. Retry after draining output.
         pub fn sendWsFrameFin(self: *Self, conn_id: ConnId, opcode: realtime.WsOpcode, fin: bool, payload: []const u8) !void {
             return rt_ops.sendWsFrameFin(self, conn_id, opcode, fin, payload);
         }
 
+        /// Counts only connections that accepted the entire message.
         pub fn broadcastWs(self: *Self, opcode: realtime.WsOpcode, payload: []const u8, except_conn_id: ?ConnId) u32 {
             return rt_ops.broadcastWs(self, opcode, payload, except_conn_id);
         }
@@ -1287,10 +1293,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return rt_ops.beginSse(self, conn_id);
         }
 
+        /// WouldBlock leaves the entire message unqueued. Retry after draining output.
         pub fn sendSseEvent(self: *Self, conn_id: ConnId, id: ?[]const u8, event_name: ?[]const u8, data: []const u8, retry_ms: ?u32) !void {
             return rt_ops.sendSseEvent(self, conn_id, id, event_name, data, retry_ms);
         }
 
+        /// Counts only connections that accepted the entire message.
         pub fn broadcastSse(self: *Self, id: ?[]const u8, event_name: ?[]const u8, data: []const u8, retry_ms: ?u32) !u32 {
             return rt_ops.broadcastSse(self, id, event_name, data, retry_ms);
         }
@@ -1510,6 +1518,31 @@ test "StreamPump stepPoll clears listener_invalid when given a valid replacement
     try std.testing.expectEqual(@as(?core_io.poller.AcceptError, null), pump.lastAcceptError());
 }
 
+test "PROXY UNSPEC and LOCAL retain the IPv6 transport without local control privileges" {
+    var pump = try HttpPump(2, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+    pump.setProxyV2Mode(.required);
+    try pump.allowTrustedProxyIpv4(.{ 127, 0, 0, 1 }, 32);
+    try pump.allowTrustedProxyIpv4(@splat(0), 32);
+    const remote = core_io.Address.fromPeer(.{ .ip6 = try std.Io.net.Ip6Address.parse("2001:db8::1", 8080) });
+    try std.testing.expectError(error.UntrustedProxyPeer, pump.openConnWithPeer(remote, 1));
+    const transport = core_io.Address.fromPeer(.{ .ip6 = std.Io.net.Ip6Address.loopback(8080) });
+    for ([_]core_io.proxy_v2.Command{ .proxy, .local }) |command| {
+        const id = try pump.openConnWithPeer(transport, 2);
+        var buf: [core_io.proxy_v2.header_fixed_bytes]u8 = undefined;
+        const header = try core_io.proxy_v2.encode(command, .stream, .unspec, &buf);
+        _ = try pump.feedRaw(id, header, 3);
+        _ = try pump.feedRaw(id, "GET / HTTP/1.1\r\nHost: local\r\n\r\n", 4);
+        try std.testing.expect(!pump.isLocalControlPeer(id));
+        while (pump.pollEvent()) |event| {
+            if (event == .http_request and event.http_request.conn_id == id) {
+                try std.testing.expect(transport.eql(event.http_request.peer_addr));
+                break;
+            }
+        } else return error.MissingRequest;
+    }
+}
+
 test "PROXY client address projection distinguishes loopback, mapped, remote and unspecified sources" {
     const cases = .{
         .{ "::1", [4]u8{ 127, 0, 0, 1 } },
@@ -1523,6 +1556,8 @@ test "PROXY client address projection distinguishes loopback, mapped, remote and
         const source = try std.Io.net.Ip6Address.parse(case[0], 1234);
         slot.applyProxyIdentity(.proxy, .{ .inet6 = .{ .src_ip = source.bytes, .src_port = 1234, .dst_ip = @splat(0), .dst_port = 443 } });
         try std.testing.expectEqual(case[1], slot.peer_addr.ip_v4);
+        var buf: core_io.Address.IpBuffer = undefined;
+        try std.testing.expectEqualStrings(if (comptime std.mem.startsWith(u8, case[0], "::ffff:")) case[0][7..] else case[0], slot.peer_addr.formatIp(&buf));
         try std.testing.expectEqual(@as(u16, 1234), slot.peer_addr.port);
         try std.testing.expectEqual(case[1][0] == 127, slot.client_is_loopback);
     }
@@ -1533,7 +1568,8 @@ test "PROXY client address projection distinguishes loopback, mapped, remote and
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 2 }, slot.peer_addr.ip_v4);
     slot.applyProxyIdentity(.proxy, .unspec);
     try std.testing.expect(!slot.client_is_loopback);
-    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, slot.peer_addr.ip_v4);
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 2 }, slot.peer_addr.ip_v4);
+    try std.testing.expectEqual(@as(u16, 1234), slot.peer_addr.port);
 }
 
 test "StreamPump supports more than 256 concurrent connections up to 1024" {

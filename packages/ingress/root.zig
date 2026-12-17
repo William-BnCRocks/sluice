@@ -946,7 +946,11 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
                     }
                 },
                 .ws_frame => |ws_ev| {
-                    pump.sendWsFrame(ws_ev.conn_id, ws_ev.opcode, ws_ev.slice()) catch {};
+                    // Echoes have no retry queue. Preserve an already queued Close.
+                    pump.sendWsFrame(ws_ev.conn_id, ws_ev.opcode, ws_ev.slice()) catch |err| switch (err) {
+                        error.ConnectionClosing => {},
+                        else => pump.closeConn(ws_ev.conn_id),
+                    };
                 },
                 .closed => |closed| if (routing.queued_origins) |scheduler| scheduler.cancel(closed.conn_id, handoff),
                 else => {},

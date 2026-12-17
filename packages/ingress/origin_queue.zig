@@ -1585,9 +1585,8 @@ pub const Scheduler = struct {
             job.timeouts = route.ioTimeouts(self.connect_timeout_ns, self.timeout_ns);
             job.deadline = admitted_ns + job.timeouts.idle_ns;
             job.total_deadline = route.deadlineNs(admitted_ns);
-            var ip: [16]u8 = undefined;
-            const bytes = ev.peer_addr.ip_v4;
-            const peer = try std.fmt.bufPrint(&ip, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
+            var ip: core_io.Address.IpBuffer = undefined;
+            const peer = ev.peer_addr.formatIp(&ip);
             var scratch: [origin_storage.request_max]u8 = undefined;
             defer std.crypto.secureZero(u8, &scratch);
             const formatted = if (job.ws_upgrade)
@@ -3850,7 +3849,8 @@ test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirect
         const sched = try std.testing.allocator.create(Scheduler);
         defer std.testing.allocator.destroy(sched);
         sched.* = .{};
-        const ev = Event{ .conn_id = 2, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
+        const peer = core_io.Address.fromPeer(.{ .ip6 = try std.Io.net.Ip6Address.parse("2001:db8::9", 51515) });
+        const ev = Event{ .conn_id = 2, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000, .peer_addr = peer };
         try sched.submit(&route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
 
         var up_resp: [256]u8 = undefined;
@@ -3864,6 +3864,9 @@ test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirect
         handoff.client_in_len = 10;
 
         sched.tickWith(2_000, gen, &driver, &handoff);
+        inline for (.{ "X-Forwarded-For", "X-Real-IP", "Fly-Client-IP" }) |name| {
+            try std.testing.expect(std.mem.indexOf(u8, driver.captured_req[0..driver.captured_len], name ++ ": 2001:db8::9\r\n") != null);
+        }
         try std.testing.expect(std.mem.indexOf(u8, driver.captured_req[0..driver.captured_len], "Upgrade: websocket\r\n") != null);
         try std.testing.expect(handoff.tunnel_started);
         try std.testing.expectEqualStrings("COALESCED-UP", handoff.down_bytes[0..handoff.down_len]);
@@ -3926,10 +3929,14 @@ test "origin_queue upgrades allow_websocket routes on valid 101, relays bidirect
         const sched = try std.testing.allocator.create(Scheduler);
         defer std.testing.allocator.destroy(sched);
         sched.* = .{};
-        const ev = Event{ .conn_id = 5, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000 };
+        const peer = core_io.Address.fromPeer(.{ .ip6 = try std.Io.net.Ip6Address.parse("2001:db8::9", 51515) });
+        const ev = Event{ .conn_id = 5, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(req.len), .now_ns = 1_000, .peer_addr = peer };
         try sched.submit(&no_ws_route, gen, ev, .GET, req, null, false, .{ .started = .{ .nanoseconds = 0 }, .epoch_ns = 0 });
         _ = try pair.endpoint(.b).write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
         sched.tickWith(2_000, gen, &driver, &handoff);
+        inline for (.{ "X-Forwarded-For", "X-Real-IP", "Fly-Client-IP" }) |name| {
+            try std.testing.expect(std.mem.indexOf(u8, driver.captured_req[0..driver.captured_len], name ++ ": 2001:db8::9\r\n") != null);
+        }
         try std.testing.expect(std.mem.indexOf(u8, driver.captured_req[0..driver.captured_len], "Upgrade:") == null);
         try std.testing.expect(!handoff.tunnel_started);
         try std.testing.expectEqual(@as(u16, 502), handoff.failed_status);

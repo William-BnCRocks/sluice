@@ -233,12 +233,23 @@ pub fn handleReverseProxyAdmitted(
     io_timeout_ms: u32,
     admitted_ns: i64,
 ) ProxyResult {
-    var client_ip_buf: [24]u8 = undefined;
-    const client_ip_str = std.fmt.bufPrint(
-        &client_ip_buf,
-        "{d}.{d}.{d}.{d}",
-        .{ client_ip_v4[0], client_ip_v4[1], client_ip_v4[2], client_ip_v4[3] },
-    ) catch "127.0.0.1";
+    return handleReverseProxyAdmittedPeer(traffic, io, route, req_slice, req_method, .{ .ip_v4 = client_ip_v4, .port = 0 }, raw_out, connect_timeout_ms, io_timeout_ms, admitted_ns);
+}
+
+pub fn handleReverseProxyAdmittedPeer(
+    traffic: *state.Traffic,
+    io: std.Io,
+    route: *const http_server.proxy.ProxyRoute,
+    req_slice: []const u8,
+    req_method: http_wire.Method,
+    client: core_io.Address,
+    raw_out: []u8,
+    connect_timeout_ms: u32,
+    io_timeout_ms: u32,
+    admitted_ns: i64,
+) ProxyResult {
+    var client_ip_buf: core_io.Address.IpBuffer = undefined;
+    const client_ip_str = client.formatIp(&client_ip_buf);
 
     var fwd_buf: [20480]u8 = undefined;
     const wire = http_server.proxy.formatUpstreamRequest(req_slice, route, client_ip_str, &fwd_buf) catch {

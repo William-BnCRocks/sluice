@@ -891,7 +891,7 @@ test "StreamPump accepts PROXY v2 headers carrying TLVs up to 1040 bytes across 
     }
 
     // 2. IPv6 PROXY v2 header + 64 bytes of TLVs (total payload = 100, total frame = 116 bytes > 52)
-    //    fed 1 byte at a time, verifying native IPv6 peer address maps to 0.0.0.0:src_port.
+    //    fed 1 byte at a time, verifying the native IPv6 peer survives fragmentation.
     {
         var frame6: [core_io.proxy_v2.inet6_header_bytes + 64]u8 = @splat(0xAA);
         var base6: [core_io.proxy_v2.inet6_header_bytes]u8 = undefined;
@@ -916,6 +916,7 @@ test "StreamPump accepts PROXY v2 headers carrying TLVs up to 1040 bytes across 
             if (ev == .http_request and ev.http_request.conn_id == c2) {
                 matched = true;
                 try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, ev.http_request.peer_addr.ip_v4);
+                try std.testing.expectEqual(src6, ev.http_request.peer_addr.ip_v6.?);
                 try std.testing.expectEqual(@as(u16, 60001), ev.http_request.peer_addr.port);
                 try pump.dispatchApp(EchoApp, &app, null, ev.http_request, &scratch);
             }
@@ -940,7 +941,7 @@ test "StreamPump accepts PROXY v2 headers carrying TLVs up to 1040 bytes across 
         while (pump.pollEvent()) |ev| {
             if (ev == .http_request and ev.http_request.conn_id == c3) {
                 matched = true;
-                try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, ev.http_request.peer_addr.ip_v4);
+                try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, ev.http_request.peer_addr.ip_v4);
                 try std.testing.expectEqual(@as(u16, 0), ev.http_request.peer_addr.port);
                 try pump.dispatchApp(EchoApp, &app, null, ev.http_request, &scratch);
             }
@@ -2642,5 +2643,85 @@ test "StreamPump HTTP/1.1 finishPushResponseWithTrailers emits chunked trailers 
 
         const long_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ ": v\r\n";
         try std.testing.expect(!wire.validateH2Trailers(long_name));
+    }
+}
+
+fn openRealtimeForTest(pump: anytype, mode: ConnMode) !ConnId {
+    const conn = try pump.openConn(0);
+    _ = try pump.feedRaw(conn, "GET / HTTP/1.1\r\nHost: local\r\n\r\n", 1);
+    while (pump.pollEvent()) |_| {}
+    switch (mode) {
+        .websocket => try pump.upgradeWebSocket(conn, "dGhlIHNhbXBsZSBub25jZQ=="),
+        .sse => try pump.beginSse(conn),
+        else => unreachable,
+    }
+    var head: [256]u8 = undefined;
+    try std.testing.expect(pump.drainRaw(conn, &head) > 0);
+    return conn;
+}
+
+// Fill both bounded queues through public APIs, leaving room for just one byte.
+fn fillRealtimeForTest(pump: anytype, conn: ConnId, mode: ConnMode) !void {
+    const block: [4096]u8 = @splat('a');
+    const blocks = (2 * tx_buf_bytes) / block.len;
+    for (0..blocks) |i| {
+        const len: usize = if (i + 1 == blocks) block.len - 1 else block.len;
+        switch (mode) {
+            .websocket => try pump.sendWsFrame(conn, .binary, block[0 .. len - 4]),
+            .sse => try pump.sendSseEvent(conn, null, null, block[0 .. len - 8], null),
+            else => unreachable,
+        }
+    }
+}
+
+test "WS pressure rejects entire frames without committing fragment or close state" {
+    var pump = try HttpPump(2, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+    const slow = try openRealtimeForTest(&pump, .websocket);
+    _ = try openRealtimeForTest(&pump, .websocket);
+    try fillRealtimeForTest(&pump, slow, .websocket);
+    try std.testing.expectEqual(@as(u32, 1), pump.broadcastWs(.binary, "abc", null));
+    try std.testing.expectError(error.WouldBlock, pump.sendWsFrameFin(slow, .text, false, "a"));
+    try std.testing.expectError(error.UnexpectedContinuation, pump.sendWsFrame(slow, .continuation, "b"));
+    try std.testing.expectError(error.WouldBlock, pump.sendWsFrame(slow, .close, ""));
+    var out: [tx_buf_bytes]u8 = undefined;
+    try std.testing.expectEqual(tx_buf_bytes, pump.drainRaw(slow, &out));
+    try std.testing.expectEqual(tx_buf_bytes - 1, pump.drainRaw(slow, &out));
+    try pump.sendWsFrame(slow, .text, "abc");
+    try std.testing.expectEqualStrings("\x81\x03abc", out[0..pump.drainRaw(slow, &out)]);
+}
+
+test "SSE pressure counts complete events and leaves no prefix on retry" {
+    var pump = try HttpPump(2, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+    const slow = try openRealtimeForTest(&pump, .sse);
+    _ = try openRealtimeForTest(&pump, .sse);
+    try fillRealtimeForTest(&pump, slow, .sse);
+    try std.testing.expectEqual(@as(u32, 1), try pump.broadcastSse(null, null, "abc", null));
+    try std.testing.expectError(error.WouldBlock, pump.sendSseEvent(slow, null, null, "abc", null));
+    var out: [tx_buf_bytes]u8 = undefined;
+    try std.testing.expectEqual(tx_buf_bytes, pump.drainRaw(slow, &out));
+    try std.testing.expectEqual(tx_buf_bytes - 1, pump.drainRaw(slow, &out));
+    try pump.sendSseEvent(slow, null, null, "abc", null);
+    try std.testing.expectEqualStrings("data: abc\n\n", out[0..pump.drainRaw(slow, &out)]);
+    try pump.sendSseEvent(slow, null, null, "last", null);
+    pump.beginDrain();
+    try std.testing.expectError(error.ConnectionClosing, pump.sendSseEvent(slow, null, null, "late", null));
+    try std.testing.expectEqual(0, try pump.broadcastSse(null, null, "late", null));
+    try std.testing.expectEqualStrings("data: last\n\n", out[0..pump.drainRaw(slow, &out)]);
+}
+
+test "WS automatic controls abort when no complete reply can be queued" {
+    var pump = try HttpPump(1, 8).init(std.testing.io, .{});
+    defer pump.deinit();
+    for ([_]realtime.WsOpcode{ .ping, .close }) |opcode| {
+        const conn = try openRealtimeForTest(&pump, .websocket);
+        try fillRealtimeForTest(&pump, conn, .websocket);
+        var buf: [32]u8 = undefined;
+        const frame = encodeMaskedClientFrameForTest(opcode, true, .{ 1, 2, 3, 4 }, "", &buf);
+        _ = try pump.feedRaw(conn, frame, 2);
+        const ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ev == .closed and ev.closed.conn_id == conn and ev.closed.reason == .ws_closed);
+        try std.testing.expectEqual(0, pump.drainRaw(conn, &buf));
     }
 }
