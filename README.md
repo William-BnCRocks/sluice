@@ -240,7 +240,18 @@ The authenticated `/metrics` scrape then includes `sluice_otlp_export_spans_tota
 
 ### Queued proxy scheduling
 
-All HTTP proxy routes use the TCP origin scheduler. Each pump supports eight origins. Each origin has 16 private upstream connection slots and up to 512 request descriptors, including active transfers. Waiting requests keep their FIFO order across retries and route changes.
+All HTTP proxy routes use the TCP origin scheduler. Each pump supports eight origins. Each origin has 16 private upstream connection slots and up to 512 request descriptors, including active transfers. Waiting requests keep FIFO order within their class across retries and route changes.
+
+On managed routes, set `streaming: true` for long-lived requests that share an origin with ordinary traffic. The default is false. Only the route configuration selects this class. An ordinary route can still stream a response. A streaming route can occupy 14 private connections and borrow up to 16 more. Two private connections, two request descriptors and 8 KiB of private forwarding storage remain available to ordinary requests. Ordinary traffic can use the full lane. Existing responses are never evicted to free a slot. An ordinary request can pass a queued stream when the stream cannot use an available slot.
+
+For example, these routes let an event subscription wait up to 30 seconds for a slot and then stay open as long as it makes progress. Other requests have a 15-second total budget.
+
+```json
+{"routes":[
+  {"host":"app.example.test","path_prefix":"/events","upstream_host":"127.0.0.1","upstream_port":9001,"streaming":true,"queue_timeout_ms":30000,"idle_timeout_ms":5000},
+  {"host":"app.example.test","upstream_host":"127.0.0.1","upstream_port":9001,"timeout_ms":15000}
+]}
+```
 
 After 12 ms of demand above the private capacity, an origin can borrow up to 16 more slots from a pool of 32 shared across the pump. That raises the limit to 32 connections per origin and 160 per pump. The scheduler divides loans among competing origins according to current demand. Active transfers keep their slots until they finish. Idle loans can stay warm for 250 ms after pressure subsides and yield to competing demand sooner. Borrowed slots allocate memory on demand beyond the fixed scheduler budget. If allocation fails, the scheduler continues with the slots it already has.
 
@@ -274,12 +285,13 @@ Before a client acknowledges HTTP/2 SETTINGS, it can send up to 65,535 bytes acr
 
 Once SETTINGS is acknowledged and the extra pages have drained, the reservation is available to another connection. A disconnect releases it immediately. A connection holding a reservation has at most five seconds from the first reservation to acknowledge SETTINGS. Shorter idle or request limits still apply. When the pool is full the pump increments `h2_early_rejections` and returns `REFUSED_STREAM` for the unprocessed upload. The client can retry after acknowledging SETTINGS. Other streams on the same connection continue normally.
 
-Each managed proxy binding can override these limits with integer milliseconds. Omitted fields keep the existing behavior. Static routes reject all three fields.
+Each managed proxy binding can override these limits with integer milliseconds. Omitted fields keep the existing behavior. Static routes reject timeout settings and streaming admission.
 
 | Field | Range in ms | What it limits |
 | --- | --- | --- |
 | `connect_timeout_ms` | 50–60,000 | Opening a new connection to the origin |
-| `idle_timeout_ms` | 1,000–3,600,000 | Inactivity, including time waiting in the queue. Progress such as partial response headers refreshes this timer. |
+| `queue_timeout_ms` | 1,000–300,000 | Time from admission until first dispatch to an upstream slot. When supplied, the idle timer starts at dispatch. A retry cannot renew the queue budget. |
+| `idle_timeout_ms` | 1,000–3,600,000 | Inactivity, including the initial wait when `queue_timeout_ms` is omitted. Progress such as partial response headers refreshes this timer. |
 | `timeout_ms` | 1,000–300,000 | Total time from admission through the upstream response, including queueing, connecting and streaming. Progress never extends this deadline. |
 
 The earliest applicable deadline wins. Before the response starts, an expired request receives 504. After headers, the server ends the stream. A successful TCP WebSocket upgrade uses the configured `idle_timeout_ms` or a 60-second tunnel idle timeout by default.

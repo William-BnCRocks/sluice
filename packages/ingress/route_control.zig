@@ -134,6 +134,8 @@ pub const Control = struct {
             .preserve_host = route.preserve_host,
             .allow_websocket = route.allow_websocket,
             .upstream_h2c = route.upstream_h2c,
+            .streaming = route.streaming,
+            .queue_timeout_ms = route.queue_timeout_ms,
             .timeout_ms = if (route.enforce_route_timeout) route.route_timeout_ms else null,
             .connect_timeout_ms = if (route.override_connect_timeout) route.connect_timeout_ms else null,
             .idle_timeout_ms = if (route.override_idle_timeout) route.idle_timeout_ms else null,
@@ -282,7 +284,7 @@ test "admission opt-in survives publication and matching copies only the opaque 
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     const candidate =
-        \\{"routes":[{"host":"*.example.test","path_prefix":"/api","admission_target":"00112233445566778899aabbccddeeff","strip_prefix":true,"timeout_ms":2000}]}
+        \\{"routes":[{"host":"*.example.test","path_prefix":"/api","admission_target":"00112233445566778899aabbccddeeff","strip_prefix":true,"timeout_ms":2000,"streaming":true,"queue_timeout_ms":1000}]}
     ;
     const empty = "{\"routes\":[]}";
     var why: ?preview.Diagnostic = null;
@@ -310,6 +312,8 @@ test "admission opt-in survives publication and matching copies only the opaque 
         try std.testing.expectEqualStrings("", route.upstream_host.slice());
         try std.testing.expectEqual(@as(u16, 0), route.upstream_port);
         try std.testing.expectEqual(@as(u32, 2000), route.timeout_ms.?);
+        try std.testing.expect(route.streaming);
+        try std.testing.expectEqual(1000, route.queue_timeout_ms.?);
         var output: [1024]u8 = undefined;
         const request = "GET /api/path HTTP/1.1\r\nHost: app.example.test:443\r\n\r\n";
         const forwarded = try http.proxy.formatUpstreamRequest(request, &route, "127.0.0.1", &output);

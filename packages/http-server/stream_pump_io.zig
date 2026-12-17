@@ -13,6 +13,7 @@ pub const WakeInterest = struct {
     fd: core_io.poller.SocketHandle,
     read: bool = false,
     write: bool = false,
+    /// Reports no readiness on this wait, including timeout or interruption.
     quiet: ?*bool = null,
 };
 
@@ -1446,6 +1447,11 @@ pub fn Ops(comptime Self: type) type {
             }
             if (p.len > 0) {
                 const ready = p.wait(effective_timeout_ms);
+                if (ready == 0) {
+                    for (wakes) |wake| {
+                        if (wake.quiet) |result| result.* = true;
+                    }
+                }
                 if (ready > 0) {
                     // Wake sources never enter slot dispatch or the no-progress sleep.
                     for (pump_fds..p.len) |fi| {
