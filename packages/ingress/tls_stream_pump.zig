@@ -42,15 +42,15 @@ pub const Timeouts = struct {
     handshake_ms: u32 = 10000,
     connect_ms: u32 = 1000,
     idle_ms: u32 = 300000,
-    /// After queued writes drain, wait for peer close_notify or, on a
-    /// TLS 1.2 client-first close, for origin EOF.
+    /// After queued writes drain, wait for peer close_notify or, when
+    /// discarding the response, for origin EOF.
     shutdown_ms: u32 = 10000,
 };
 
 /// Saturating counts for one listener generation. Each accepted socket has
 /// exactly one terminal outcome once drained. Accept backoffs count attempts
-/// that produced no socket. After a verified TLS 1.2 client-first close,
-/// client output failures replace completion only if the origin drains cleanly.
+/// that produced no socket. After a verified client close_notify, client
+/// and TLS failures replace completion only if the origin drains cleanly.
 pub const Stats = struct {
     accepted: u64 = 0,
     completed: u64 = 0,
@@ -206,17 +206,23 @@ const Session = struct {
         return self.up_off < self.up_len;
     }
 
+    /// TLS 1.2 ends output at a client-first close. TLS 1.3 can still
+    /// deliver the response unless client I/O has failed.
+    fn discardResponse(self: *const Session) bool {
+        return self.client_close == .tls12_first or !poller.isValid(self.client);
+    }
+
     /// Discards need only scratch space. Otherwise reserve room to seal the
     /// entire read without risking a WANT_* replay.
     fn originReadRoom(self: *const Session) usize {
-        if (self.client_close == .tls12_first) return record_plain_bytes_max;
+        if (self.discardResponse()) return record_plain_bytes_max;
         const used = self.tls.pendingRawBytes() + record_overhead_bytes;
         if (used >= tls_filter.bio_buf_bytes) return 0;
         return @min(tls_filter.bio_buf_bytes - used, record_plain_bytes_max);
     }
 
     fn clientWantRead(self: *const Session) bool {
-        return self.client_close != .tls12_first and !self.client_tcp_eof and self.tls.availableFeedBytes() > 0;
+        return !self.discardResponse() and !self.client_tcp_eof and self.tls.availableFeedBytes() > 0;
     }
 
     fn originWantRead(self: *const Session) bool {
@@ -271,8 +277,10 @@ const Session = struct {
                         self.client_want_rd = false;
                         self.client_rd = false;
                         self.shutdown_start_ns = now_ns;
-                        self.answerCloseNotify();
                     }
+                    // Origin-first may already have queued our alert. Check
+                    // it once the peer close is verified, in either order.
+                    if (self.responseEnded()) self.answerCloseNotify(now_ns);
                     return true;
                 },
                 .want_read, .want_write => break,
@@ -283,31 +291,37 @@ const Session = struct {
     }
 
     fn responseEnded(self: *const Session) bool {
-        return self.origin_eof or self.client_close == .tls12_first;
+        return self.origin_eof or self.discardResponse();
     }
 
     /// Retry only after making room in the BIO. Without queued ciphertext
     /// there is no write progress that could unblock a WANT_WRITE.
-    fn answerCloseNotify(self: *Session) void {
+    fn answerCloseNotify(self: *Session, now_ns: i64) void {
         switch (self.tls.shutdownChecked()) {
             .sent => self.client_io = .normal,
             .want_write => {
-                if (self.tls.pendingRawBytes() == 0) return self.releaseClient(.tls_failed);
+                if (self.tls.pendingRawBytes() == 0) return self.releaseClient(.tls_failed, now_ns);
                 self.client_io = .retry_close;
             },
-            .failed => self.releaseClient(.tls_failed),
+            .failed => self.releaseClient(.tls_failed, now_ns),
         }
     }
 
-    fn clientFailed(self: *Session) SessionError!void {
-        if (self.client_close != .tls12_first) return error.ClientFailed;
-        self.releaseClient(.client_failed);
+    /// Abort unverified uploads. After verification, retiring the client
+    /// counts as progress and the origin can still fail or time out.
+    fn clientFailed(self: *Session, err: error{ ClientFailed, TlsFailed }, now_ns: i64) SessionError!bool {
+        if (self.client_close == .none) return err;
+        self.releaseClient(switch (err) {
+            error.ClientFailed => .client_failed,
+            error.TlsFailed => .tls_failed,
+        }, now_ns);
+        return true;
     }
 
     /// The upload is already verified. Drop both ciphertext queues and any
     /// stale readiness, leaving origin delivery, FIN and discard independent.
-    fn releaseClient(self: *Session, outcome: ClientIo) void {
-        assert(self.client_close == .tls12_first);
+    fn releaseClient(self: *Session, outcome: ClientIo, now_ns: i64) void {
+        assert(self.client_close != .none and poller.isValid(self.client));
         poller.closeSocket(self.client);
         self.client = poller.invalid_socket;
         self.client_rd = false;
@@ -317,6 +331,9 @@ const Session = struct {
         self.down_off = 0;
         self.down_len = 0;
         self.tls.deinit();
+        // Dropping pending output can start the quiet wait. Idle still
+        // runs from the last activity, and queued upload defers shutdown.
+        self.shutdown_start_ns = now_ns;
     }
 
     // Only delivered bytes restart the shutdown wait.
@@ -345,8 +362,8 @@ const Session = struct {
         if (self.client_close != .none and !self.upPending() and !self.origin_wr_shut) {
             if (!poller.shutdownWriteChecked(self.origin)) return error.OriginFailed;
             self.origin_wr_shut = true;
-            // The reciprocal alert may have drained while still connecting.
-            if (self.client_close == .tls12_first) self.shutdown_start_ns = now_ns;
+            // The client may have been released while still connecting.
+            if (self.discardResponse()) self.shutdown_start_ns = now_ns;
             moved = true;
         }
         return moved;
@@ -356,12 +373,13 @@ const Session = struct {
     fn sendClient(self: *Session, now_ns: i64) SessionError!bool {
         if (!poller.isValid(self.client)) return false;
         var moved = false;
-        if (self.down_off == self.down_len) {
+        if (self.down_off == self.down_len and self.tls.pendingRawBytes() > 0) {
             self.down_off = 0;
             self.down_len = self.tls.drainRaw(&self.down);
-            moved = self.down_len > 0;
-            if (moved and self.client_io == .retry_close) {
-                self.answerCloseNotify();
+            if (self.down_len == 0) return self.clientFailed(error.TlsFailed, now_ns);
+            moved = true;
+            if (self.client_io == .retry_close) {
+                self.answerCloseNotify(now_ns);
                 if (!poller.isValid(self.client)) return true;
             }
         }
@@ -373,13 +391,10 @@ const Session = struct {
                     moved = true;
                 },
                 .would_block => self.client_wr_blocked = true,
-                .err => {
-                    try self.clientFailed();
-                    return true;
-                },
+                .err => return self.clientFailed(error.ClientFailed, now_ns),
             }
         }
-        if (self.client_close == .tls12_first and !self.downPending()) self.releaseClient(.normal);
+        if (self.client_close == .tls12_first and !self.downPending()) self.releaseClient(.normal, now_ns);
         return moved;
     }
 
@@ -656,7 +671,7 @@ pub fn Pump(comptime capacity: usize) type {
         /// Moves bounded work for one session. Returns true once both directions completed.
         fn drive(self: *Self, s: *Session, upstream: std.Io.net.IpAddress, batch: *const BatchTime) (SessionError || error{DrainDue})!bool {
             var now_ns = try self.sessionSample(s, batch) orelse return false;
-            if (s.client_io == .poll_error) try s.clientFailed();
+            if (s.client_io == .poll_error) _ = try s.clientFailed(error.ClientFailed, now_ns);
             if (s.phase == .connecting) {
                 if (s.origin_wr or s.origin_err) switch (nb_connect.pollConnectNonBlocking(s.origin)) {
                     .connected => s.openOrigin(now_ns),
@@ -707,8 +722,9 @@ pub fn Pump(comptime capacity: usize) type {
             const buf = self.scratch[0..@min(room, self.scratch.len)];
             switch (poller.recvNonBlocking(s.client, buf)) {
                 .bytes => |n| {
-                    if (s.tls.feedRaw(buf[0..n]) != n) return error.TlsFailed;
-                    s.last_activity_ns = now_ns;
+                    if (s.tls.feedRaw(buf[0..n]) != n) return s.clientFailed(error.TlsFailed, now_ns);
+                    // No input after close_notify can advance the upload.
+                    if (s.client_close == .none) s.last_activity_ns = now_ns;
                     return true;
                 },
                 .would_block => {
@@ -721,24 +737,24 @@ pub fn Pump(comptime capacity: usize) type {
                     s.tls.pipe.eofCiphertext();
                     return true;
                 },
-                .err => return error.ClientFailed,
+                .err => return s.clientFailed(error.ClientFailed, now_ns),
             }
         }
 
-        /// Read at most one record per round. After a TLS 1.2 client close,
-        /// drain without sealing or refreshing deadlines. Closing with unread
-        /// data could reset the origin while the upload is still in flight.
+        /// Read at most one record per round. If delivery has ended, drain
+        /// without sealing or refreshing deadlines. Closing with unread data
+        /// could reset the origin while the upload is still in flight.
         fn readOrigin(self: *Self, s: *Session, now_ns: i64) SessionError!bool {
             if (!s.origin_rd or s.origin_eof) return false;
             const room = s.originReadRoom();
             if (room == 0) return false;
             const buf = self.scratch[0..room];
-            const discard = s.client_close == .tls12_first;
+            const discard = s.discardResponse();
             switch (poller.recvNonBlocking(s.origin, buf)) {
                 .bytes => |n| {
                     if (discard) return true;
-                    const sealed = s.tls.tryWriteRecord(buf[0..n]) catch return error.TlsFailed;
-                    if (!sealed) return error.TlsFailed;
+                    const sealed = s.tls.tryWriteRecord(buf[0..n]) catch false;
+                    if (!sealed) return s.clientFailed(error.TlsFailed, now_ns);
                     s.last_activity_ns = now_ns;
                     return true;
                 },
@@ -749,9 +765,12 @@ pub fn Pump(comptime capacity: usize) type {
                 .eof => {
                     s.origin_rd = false;
                     s.origin_eof = true;
-                    if (!discard) {
-                        s.shutdown_start_ns = now_ns;
+                    if (discard) return true;
+                    s.shutdown_start_ns = now_ns;
+                    if (s.client_close == .none) {
                         s.tls.shutdown();
+                    } else {
+                        s.answerCloseNotify(now_ns);
                     }
                     return true;
                 },
