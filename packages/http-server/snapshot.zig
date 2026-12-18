@@ -86,6 +86,7 @@ pub const RouteSpec = struct {
     strip_prefix: bool = false,
     /// Preserves the client's original Host header by default; set false to rewrite to upstream.
     preserve_host: bool = true,
+    drop_underscore_headers: bool = false,
     connect_timeout_ms: u32 = 1_000,
     route_timeout_ms: u32 = 15_000,
     idle_timeout_ms: u32 = 60_000,
@@ -142,6 +143,7 @@ pub const IngressRoute = struct {
     spa_fallback: bool = false,
     strip_prefix: bool = false,
     preserve_host: bool = true,
+    drop_underscore_headers: bool = false,
     connect_timeout_ms: u32 = 1_000,
     route_timeout_ms: u32 = 15_000,
     idle_timeout_ms: u32 = 60_000,
@@ -349,7 +351,8 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
     if (spec.l4_passthrough and !std.mem.eql(u8, spec.path_prefix, "/")) return .invalid_path_prefix;
 
     const has_static = spec.static_dir != null;
-    if ((has_static or spec.l4_passthrough) and (spec.streaming or spec.queue_timeout_ms != null or spec.max_body_bytes != null))
+    if ((has_static or spec.l4_passthrough) and
+        (spec.drop_underscore_headers or spec.streaming or spec.queue_timeout_ms != null or spec.max_body_bytes != null))
         return .conflicting_route_target;
     const has_upstream = spec.upstream_host.len != 0 or spec.upstream_port != 0;
     if (spec.admission_target != null) {
@@ -468,6 +471,7 @@ pub const IngressSnapshot = struct {
                 .spa_fallback = spec.spa_fallback,
                 .strip_prefix = spec.strip_prefix,
                 .preserve_host = spec.preserve_host,
+                .drop_underscore_headers = spec.drop_underscore_headers,
                 .connect_timeout_ms = spec.connect_timeout_ms,
                 .route_timeout_ms = spec.route_timeout_ms,
                 .enforce_route_timeout = spec.enforce_route_timeout,
@@ -1435,9 +1439,12 @@ test "IngressSnapshot validates and matches per-route static_dir targets" {
     }
 }
 
-test "L4 passthrough has no HTTP scheduling policy" {
+test "L4 passthrough has no HTTP request or scheduling policy" {
     var spec = RouteSpec{ .host = "app.test", .upstream_host = "127.0.0.1", .upstream_port = 443, .l4_passthrough = true };
     try std.testing.expect(validateRouteSpec(spec) == null);
+    spec.drop_underscore_headers = true;
+    try std.testing.expectEqual(RefuseReason.conflicting_route_target, validateRouteSpec(spec).?);
+    spec.drop_underscore_headers = false;
     spec.streaming = true;
     try std.testing.expectEqual(RefuseReason.conflicting_route_target, validateRouteSpec(spec).?);
     spec.streaming = false;

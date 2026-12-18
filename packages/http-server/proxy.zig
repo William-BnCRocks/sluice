@@ -37,6 +37,8 @@ pub const ProxyRoute = struct {
     strip_prefix: bool = false,
     /// Preserves the incoming `Host` header by default; set false to rewrite `Host` to `{upstream_host}:{upstream_port}`.
     preserve_host: bool = true,
+    /// Omit client request fields whose names contain an underscore.
+    drop_underscore_headers: bool = false,
     /// Overwrites `X-Forwarded-For`, `X-Real-IP`, and `Fly-Client-IP` with the verified peer IP
     /// and strips client-spoofed `Forwarded` / `X-Forwarded-*` headers by default.
     overwrite_forwarded: bool = true,
@@ -209,6 +211,7 @@ pub const ProxyConfig = struct {
         upstream_port: u16,
         strip_prefix: bool = false,
         preserve_host: bool = true,
+        drop_underscore_headers: bool = false,
         overwrite_forwarded: bool = true,
         allow_websocket: bool = false,
         upstream_h2c: bool = false,
@@ -255,6 +258,7 @@ pub const ProxyConfig = struct {
                 r.preserve_host,
                 r.overwrite_forwarded,
             );
+            cfg.routes[cfg.route_count - 1].drop_underscore_headers = r.drop_underscore_headers;
             cfg.routes[cfg.route_count - 1].allow_websocket = r.allow_websocket;
             cfg.routes[cfg.route_count - 1].upstream_h2c = r.upstream_h2c;
         }
@@ -534,6 +538,7 @@ pub fn formatValidatedHead(
         const val = field.value;
         if (std.ascii.eqlIgnoreCase(name, "host")) continue;
         if (std.ascii.eqlIgnoreCase(name, "content-length") or std.ascii.eqlIgnoreCase(name, "transfer-encoding")) continue;
+        if (route.drop_underscore_headers and std.mem.indexOfScalar(u8, name, '_') != null) continue;
         if (isHopByHopHeader(name) or connectionNames(parsed_head, name)) continue;
         if (isSpoofableForwardedHeader(name)) continue;
 
@@ -970,6 +975,36 @@ test "parseIpv4OrLocalhost and ProxyConfig reject unparsable or DNS upstreams fa
     try std.testing.expectError(error.InvalidUpstream, parseHostPort("127.0.0.1"));
 }
 
+test "drop_underscore_headers filters only request names for buffered and streaming uploads" {
+    const head =
+        "POST /a_b HTTP/1.1\r\nHost: example.test\r\n" ++
+        "X_Mixed: first\r\nx_mixed: second\r\nX-Mixed: a_b\r\n" ++
+        "X-Hop: hidden\r\nConnection: x-hop, Content-Length\r\nContent-Length: 3\r\n\r\n";
+    var out: [1024]u8 = undefined;
+    const original = try formatUpstreamRequest(head ++ "a_b", &.{}, "127.0.0.1", &out);
+    try std.testing.expect(std.mem.indexOf(u8, original, "X_Mixed: first\r\nx_mixed: second\r\n") != null);
+
+    const route = ProxyRoute{ .drop_underscore_headers = true };
+    for ([_]bool{ false, true }) |streamed| {
+        const request = if (streamed)
+            try formatUpstreamRequestHead(head, &route, "127.0.0.1", &out, true, null, true)
+        else
+            try formatUpstreamRequest(head ++ "a_b", &route, "127.0.0.1", &out);
+        try std.testing.expect(std.mem.startsWith(u8, request, "POST /a_b HTTP/1.1\r\nHost: example.test\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, request, "X_Mixed:") == null);
+        try std.testing.expect(std.mem.indexOf(u8, request, "x_mixed:") == null);
+        try std.testing.expect(std.mem.indexOf(u8, request, "X-Mixed: a_b\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, request, "X-Hop:") == null);
+        if (streamed) {
+            try std.testing.expect(std.mem.indexOf(u8, request, "Transfer-Encoding: chunked\r\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, request, "Content-Length:") == null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, request, "Content-Length: 3\r\n") != null);
+            try std.testing.expect(std.mem.endsWith(u8, request, "\r\n\r\na_b"));
+        }
+    }
+}
+
 test "formatUpstreamRequestHead writes Content-Length or Transfer-Encoding chunked for streamed uploads" {
     var cfg = ProxyConfig{};
     try cfg.addRoute("upload.example.com", "/v1", "127.0.0.1", 9002, true);
@@ -1018,7 +1053,7 @@ test "WebSocket upgrade detection, upstream forwarding, and 101 validation obey 
     const json =
         \\{
         \\  "routes": [
-        \\    { "host": "ws.example.com", "path_prefix": "/chat", "upstream_host": "127.0.0.1", "upstream_port": 9010, "strip_prefix": true, "allow_websocket": true },
+        \\    { "host": "ws.example.com", "path_prefix": "/chat", "upstream_host": "127.0.0.1", "upstream_port": 9010, "strip_prefix": true, "allow_websocket": true, "drop_underscore_headers": true },
         \\    { "host": "no-ws.example.com", "path_prefix": "/", "upstream_host": "127.0.0.1", "upstream_port": 9011 }
         \\  ]
         \\}
@@ -1038,6 +1073,7 @@ test "WebSocket upgrade detection, upstream forwarding, and 101 validation obey 
         "Sec-WebSocket-Key: " ++ ws_key ++ "\r\n" ++
         "Sec-WebSocket-Version: 13\r\n" ++
         "Sec-WebSocket-Protocol: chat, superchat\r\n" ++
+        "X_Client: test\r\n" ++
         "X-Forwarded-For: 1.2.3.4\r\n\r\n";
 
     try std.testing.expectEqualStrings(ws_key, isWebSocketUpgradeRequest(raw_ws).?);
@@ -1068,9 +1104,11 @@ test "WebSocket upgrade detection, upstream forwarding, and 101 validation obey 
     try std.testing.expectError(error.UpgradeNotAllowed, formatUpstreamWebSocketRequest(raw_ws, no_ws_route, "198.51.100.4", &out));
     const normal_wire = try formatUpstreamRequest(raw_ws, no_ws_route, "198.51.100.4", &out);
     try std.testing.expect(std.mem.indexOf(u8, normal_wire, "Upgrade:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, normal_wire, "X_Client: test\r\n") != null);
 
     // Route with allow_websocket=true preserves Upgrade, Connection: Upgrade, Sec-WebSocket-*, and overwrites XFF.
     const ws_wire = try formatUpstreamWebSocketRequest(raw_ws, ws_route, "198.51.100.4", &out);
+    try std.testing.expect(std.mem.indexOf(u8, ws_wire, "X_Client:") == null);
     try std.testing.expect(std.mem.startsWith(u8, ws_wire, "GET /room1?token=abc HTTP/1.1\r\nHost: ws.example.com\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, ws_wire, "Upgrade: websocket\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, ws_wire, "Connection: Upgrade\r\n") != null);

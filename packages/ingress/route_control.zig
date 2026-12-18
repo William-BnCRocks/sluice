@@ -185,6 +185,7 @@ pub const Control = struct {
             .admission_target = route.admission_target,
             .strip_prefix = route.strip_prefix,
             .preserve_host = route.preserve_host,
+            .drop_underscore_headers = route.drop_underscore_headers,
             .allow_websocket = route.allow_websocket,
             .upstream_h2c = route.upstream_h2c,
             .streaming = route.streaming,
@@ -453,7 +454,7 @@ test "admission opt-in survives publication and matching copies only the opaque 
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     const candidate =
-        \\{"routes":[{"host":"*.example.test","path_prefix":"/api","admission_target":"00112233445566778899aabbccddeeff","strip_prefix":true,"timeout_ms":2000,"streaming":true,"queue_timeout_ms":1000,"max_body_bytes":8589934592}]}
+        \\{"routes":[{"host":"*.example.test","path_prefix":"/api","admission_target":"00112233445566778899aabbccddeeff","strip_prefix":true,"drop_underscore_headers":true,"timeout_ms":2000,"streaming":true,"queue_timeout_ms":1000,"max_body_bytes":8589934592}]}
     ;
     const empty = "{\"routes\":[]}";
     var why: ?preview.Diagnostic = null;
@@ -482,11 +483,13 @@ test "admission opt-in survives publication and matching copies only the opaque 
         try std.testing.expectEqual(@as(u16, 0), route.upstream_port);
         try std.testing.expectEqual(@as(u32, 2000), route.timeout_ms.?);
         try std.testing.expect(route.streaming);
+        try std.testing.expect(route.drop_underscore_headers);
         try std.testing.expectEqual(1000, route.queue_timeout_ms.?);
         try std.testing.expectEqual(8589934592, route.max_body_bytes.?);
         var output: [1024]u8 = undefined;
-        const request = "GET /api/path HTTP/1.1\r\nHost: app.example.test:443\r\n\r\n";
+        const request = "GET /api/path HTTP/1.1\r\nHost: app.example.test:443\r\nX_Client: test\r\n\r\n";
         const forwarded = try http.proxy.formatUpstreamRequest(request, &route, "127.0.0.1", &output);
+        try std.testing.expect(std.mem.indexOf(u8, forwarded, "X_Client:") == null);
         try std.testing.expect(std.mem.startsWith(u8, forwarded, "GET /path HTTP/1.1\r\nHost: app.example.test:443\r\n"));
         var invalid = route;
         invalid.preserve_host = false;
@@ -497,7 +500,9 @@ test "admission opt-in survives publication and matching copies only the opaque 
 test "control fails closed on static_dir without static_root and allows it when enabled" {
     const io = std.testing.io;
     const empty = "{\"routes\":[]}";
-    const static_candidate = "{\"routes\":[{\"host\":\"docs.example\",\"path_prefix\":\"/docs\",\"static_dir\":\"sites/docs\",\"spa_fallback\":true}]}";
+    const static_candidate =
+        \\{"routes":[{"host":"docs.example","path_prefix":"/docs","static_dir":"sites/docs","spa_fallback":true,"drop_underscore_headers":false}]}
+    ;
 
     // Default Control.init fails closed on static_dir.
     var why: ?preview.Diagnostic = null;
@@ -518,6 +523,14 @@ test "control fails closed on static_dir without static_root and allows it when 
     defer open.deinit();
     const base_open = open.tag;
     const hdrs_open: PublicationHeaders = .{ .file_digest = null, .base = &base_open, .operation_id = "op-static-ok" };
+    const conflicting =
+        \\{"routes":[{"host":"docs.example","static_dir":"sites/docs","drop_underscore_headers":true}]}
+    ;
+    const rejected = open.handle(io, "POST", "/admin/routes/apply", conflicting, hdrs_open, &scratch);
+    try std.testing.expectEqual(@as(u16, 400), rejected.status);
+    try std.testing.expect(std.mem.indexOf(u8, rejected.body, "conflicting_route_target") != null);
+    try std.testing.expectEqual(base_open, open.tag);
+    try std.testing.expectEqualStrings(empty, open.activeDocument());
     const applied = open.handle(io, "POST", "/admin/routes/apply", static_candidate, hdrs_open, &scratch);
     try std.testing.expectEqual(@as(u16, 200), applied.status);
 
