@@ -159,6 +159,7 @@ jobs:
           (cd examples/hello-server && zig build)
           (cd examples/blocking-handler && zig build)
           (cd examples/tls-stream && zig build)
+          python3 tests/tls_stream_consumer.py examples/tls-stream/zig-out/bin/tls-stream
 
       - name: Verify core-profile HTTPS consumer against loopback fixture
         run: |

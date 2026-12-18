@@ -237,6 +237,13 @@ connections retain their original upstream until they finish or
 
 Run `zig build tls-stream-test -Dprofile=tls` on Linux with Python 3 and
 OpenSSL. Add `-Dstream-test-rounds=100` to repeat the live handover.
+After building the example, run the following from the repository root to
+check saturation, 10,000 duplex exchanges with seeded fragments, and shutdown
+with an active connection.
+
+```sh
+python3 tests/tls_stream_consumer.py examples/tls-stream/zig-out/bin/tls-stream --batches 10
+```
 
 ### Certificate issuance and rotation
 
