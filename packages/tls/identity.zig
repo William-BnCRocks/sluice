@@ -80,8 +80,10 @@ fn hashX509Name(name: *const c.X509_NAME) Error![32]u8 {
 ///   verification is enabled)
 ///
 /// Fails closed with `error.IdentityUnavailable` when TLS is disabled, no leaf
-/// is installed, unrecognized verify flags or unmeasurable callbacks are set,
-/// an unknown or null store object is present, or bounded limits are exceeded.
+/// is installed, unrecognized verify flags, explicit check-time verification
+/// (`X509_V_FLAG_USE_CHECK_TIME`), or unmeasurable callbacks are set, an
+/// unknown or null store object is present, or bounded limits are exceeded.
+/// Readback does not mutate the live `X509_STORE` stack.
 pub fn serverCtxDigest(ctx_raw: *const anyopaque) Error![32]u8 {
     if (comptime !build_options.enable_tls) return error.IdentityUnavailable;
     const ctx: *const c.SSL_CTX = @ptrCast(@alignCast(ctx_raw));
@@ -134,7 +136,9 @@ pub fn serverCtxDigest(ctx_raw: *const anyopaque) Error![32]u8 {
     updateI32(&hasher, verify_depth);
 
     const ctx_param = c.SSL_CTX_get0_param(@constCast(ctx)) orelse return error.IdentityUnavailable;
-    updateU64(&hasher, @intCast(c.X509_VERIFY_PARAM_get_flags(ctx_param)));
+    const ctx_param_flags = c.X509_VERIFY_PARAM_get_flags(ctx_param);
+    if ((ctx_param_flags & c.X509_V_FLAG_USE_CHECK_TIME) != 0) return error.IdentityUnavailable;
+    updateU64(&hasher, @intCast(ctx_param_flags));
     const ctx_param_depth: i32 = std.math.cast(i32, c.X509_VERIFY_PARAM_get_depth(ctx_param)) orelse return error.IdentityUnavailable;
     updateI32(&hasher, ctx_param_depth);
     updateU32(&hasher, @intCast(c.X509_VERIFY_PARAM_get_hostflags(ctx_param)));
@@ -144,7 +148,9 @@ pub fn serverCtxDigest(ctx_raw: *const anyopaque) Error![32]u8 {
     if (c.X509_STORE_get_lookup_crls(store) != null) return error.IdentityUnavailable;
 
     const store_param = c.X509_STORE_get0_param(store) orelse return error.IdentityUnavailable;
-    updateU64(&hasher, @intCast(c.X509_VERIFY_PARAM_get_flags(store_param)));
+    const store_param_flags = c.X509_VERIFY_PARAM_get_flags(store_param);
+    if ((store_param_flags & c.X509_V_FLAG_USE_CHECK_TIME) != 0) return error.IdentityUnavailable;
+    updateU64(&hasher, @intCast(store_param_flags));
     const store_param_depth: i32 = std.math.cast(i32, c.X509_VERIFY_PARAM_get_depth(store_param)) orelse return error.IdentityUnavailable;
     updateI32(&hasher, store_param_depth);
     updateU32(&hasher, @intCast(c.X509_VERIFY_PARAM_get_hostflags(store_param)));
@@ -158,7 +164,7 @@ pub fn serverCtxDigest(ctx_raw: *const anyopaque) Error![32]u8 {
         if (raw_count > max_trust_store_objects) return error.IdentityUnavailable;
 
         // Validate every entry before sorting so unrecognized or null objects
-        // fail closed without mutating the store stack.
+        // fail closed cleanly.
         for (0..raw_count) |i| {
             const obj = c.sk_X509_OBJECT_value(objs, i) orelse return error.IdentityUnavailable;
             switch (c.X509_OBJECT_get_type(obj)) {
@@ -169,16 +175,24 @@ pub fn serverCtxDigest(ctx_raw: *const anyopaque) Error![32]u8 {
         }
 
         // AWS-LC lazily sorts X509_STORE.objs by (type, subject/issuer name) on
-        // first lookup; sorting here under the store lock materializes the exact
-        // effective lookup sequence so the digest is stable before and after use
-        // while preserving priority and duplicates among same-subject entries.
-        c.sk_X509_OBJECT_sort(objs);
-        if (c.sk_X509_OBJECT_is_sorted(objs) != 1) return error.IdentityUnavailable;
+        // first lookup. When unsorted, sort a shallow duplicate under the store
+        // lock using AWS-LC's comparator so readback never mutates the live store
+        // while still matching the exact effective post-lookup sequence.
+        var dup_objs: ?*c.struct_stack_st_X509_OBJECT = null;
+        defer if (dup_objs) |dup| c.sk_X509_OBJECT_free(dup);
+
+        const effective_objs = if (c.sk_X509_OBJECT_is_sorted(objs) == 1) objs else blk: {
+            const dup = c.sk_X509_OBJECT_dup(objs) orelse return error.IdentityUnavailable;
+            dup_objs = dup;
+            c.sk_X509_OBJECT_sort(dup);
+            if (c.sk_X509_OBJECT_is_sorted(dup) != 1) return error.IdentityUnavailable;
+            break :blk dup;
+        };
 
         hasher.update("trust_objects\x00");
         updateU32(&hasher, @intCast(raw_count));
         for (0..raw_count) |i| {
-            const obj = c.sk_X509_OBJECT_value(objs, i) orelse return error.IdentityUnavailable;
+            const obj = c.sk_X509_OBJECT_value(effective_objs, i) orelse return error.IdentityUnavailable;
             switch (c.X509_OBJECT_get_type(obj)) {
                 c.X509_LU_X509 => {
                     const cert = c.X509_OBJECT_get0_X509(obj) orelse return error.IdentityUnavailable;
@@ -388,6 +402,19 @@ test "serverCtxDigest fails closed without a leaf and detects leaf, chain, clien
     c.X509_STORE_set_verify_cb(c.SSL_CTX_get_cert_store(ctx_a), null);
     try std.testing.expectEqual(d_mtls_a, try serverCtxDigest(ctx_a));
 
+    // Explicit check_time on SSL_CTX or X509_STORE params fails closed, and clearing restores the digest.
+    const ctx_a_param = c.SSL_CTX_get0_param(ctx_a) orelse return error.TestUnexpectedResult;
+    c.X509_VERIFY_PARAM_set_time_posix(ctx_a_param, 1_700_000_000);
+    try std.testing.expectError(error.IdentityUnavailable, serverCtxDigest(ctx_a));
+    try std.testing.expectEqual(@as(c_int, 1), c.X509_VERIFY_PARAM_clear_flags(ctx_a_param, c.X509_V_FLAG_USE_CHECK_TIME));
+    try std.testing.expectEqual(d_mtls_a, try serverCtxDigest(ctx_a));
+
+    const store_a_param = c.X509_STORE_get0_param(c.SSL_CTX_get_cert_store(ctx_a).?) orelse return error.TestUnexpectedResult;
+    c.X509_VERIFY_PARAM_set_time_posix(store_a_param, 1_700_000_000);
+    try std.testing.expectError(error.IdentityUnavailable, serverCtxDigest(ctx_a));
+    try std.testing.expectEqual(@as(c_int, 1), c.X509_VERIFY_PARAM_clear_flags(store_a_param, c.X509_V_FLAG_USE_CHECK_TIME));
+    try std.testing.expectEqual(d_mtls_a, try serverCtxDigest(ctx_a));
+
     // Extra chain cert changes digest.
     try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_extra_chain_cert(ctx_a, c.X509_dup(ca1)));
     try std.testing.expect(!std.mem.eql(u8, &d_mtls_a, &try serverCtxDigest(ctx_a)));
@@ -440,15 +467,32 @@ test "serverCtxDigest distinguishes reordered same-subject anchors, preserves du
     const ctx_ba_used_first = try makeMtlsCtx(server_leaf, &.{ shared_ca_b.cert, shared_ca_a.cert, other_ca.cert });
     defer c.SSL_CTX_free(ctx_ba_used_first);
 
+    // Readback must not mutate the live X509_STORE stack when unsorted.
+    const ab_store = c.SSL_CTX_get_cert_store(ctx_ab).?;
+    const ab_objs = c.X509_STORE_get0_objects(ab_store).?;
+    try std.testing.expectEqual(@as(c_int, 0), c.sk_X509_OBJECT_is_sorted(ab_objs));
+    const pre_order = [_]?*c.X509_OBJECT{
+        c.sk_X509_OBJECT_value(ab_objs, 0),
+        c.sk_X509_OBJECT_value(ab_objs, 1),
+        c.sk_X509_OBJECT_value(ab_objs, 2),
+    };
+
     const d_ab_before = try serverCtxDigest(ctx_ab);
     const d_ba_before = try serverCtxDigest(ctx_ba);
     try std.testing.expect(!std.mem.eql(u8, &d_ab_before, &d_ba_before));
 
-    // Actual X.509 verification observes anchor priority among same-subject CAs.
-    const ab_check_a = try TestHelpers.verifyAgainstStore(c.SSL_CTX_get_cert_store(ctx_ab).?, client_a);
-    const ab_check_b = try TestHelpers.verifyAgainstStore(c.SSL_CTX_get_cert_store(ctx_ab).?, client_b);
+    try std.testing.expectEqual(@as(c_int, 0), c.sk_X509_OBJECT_is_sorted(ab_objs));
+    try std.testing.expectEqual(pre_order[0], c.sk_X509_OBJECT_value(ab_objs, 0));
+    try std.testing.expectEqual(pre_order[1], c.sk_X509_OBJECT_value(ab_objs, 1));
+    try std.testing.expectEqual(pre_order[2], c.sk_X509_OBJECT_value(ab_objs, 2));
+
+    // Actual X.509 verification observes anchor priority among same-subject CAs
+    // and triggers AWS-LC's lazy in-place sort on the live store.
+    const ab_check_a = try TestHelpers.verifyAgainstStore(ab_store, client_a);
+    const ab_check_b = try TestHelpers.verifyAgainstStore(ab_store, client_b);
     const ba_check_a = try TestHelpers.verifyAgainstStore(c.SSL_CTX_get_cert_store(ctx_ba).?, client_a);
     const ba_check_b = try TestHelpers.verifyAgainstStore(c.SSL_CTX_get_cert_store(ctx_ba).?, client_b);
+    try std.testing.expectEqual(@as(c_int, 1), c.sk_X509_OBJECT_is_sorted(ab_objs));
     try std.testing.expect(ab_check_a.ok);
     try std.testing.expect(!ab_check_b.ok);
     try std.testing.expectEqual(@as(c_int, c.X509_V_ERR_CERT_SIGNATURE_FAILURE), ab_check_b.err);
