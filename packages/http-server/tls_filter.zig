@@ -258,6 +258,27 @@ fn computeSessionIdCtx(hostname: []const u8, generation: u64, out: *[32]u8) void
     h.final(out);
 }
 
+/// Domain separator for `Tls13BioFilter.Context.measurePublicIdentity`.
+pub const public_identity_domain: []const u8 = "sluice.tls.public_identity.v1\x00";
+
+fn canonicalSniHostOrder(a_raw: []const u8, b_raw: []const u8) std.math.Order {
+    const a = stripTrailingDot(a_raw);
+    const b = stripTrailingDot(b_raw);
+    const min_len = @min(a.len, b.len);
+    for (0..min_len) |i| {
+        const ca = std.ascii.toLower(a[i]);
+        const cb = std.ascii.toLower(b[i]);
+        if (ca != cb) return std.math.order(ca, cb);
+    }
+    return std.math.order(a.len, b.len);
+}
+
+fn updateHashU32(hasher: *std.crypto.hash.sha2.Sha256, value: u32) void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, value, .big);
+    hasher.update(&buf);
+}
+
 pub const SniEntry = struct {
     occupied: bool = false,
     host_buf: [sni_name_bytes_max]u8 = @splat(0),
@@ -517,6 +538,80 @@ pub const Tls13BioFilter = struct {
             var count: usize = 0;
             for (&self.sni_entries) |*entry| count += @intFromBool(entry.occupied);
             return count;
+        }
+
+        /// Measures the actual installed public TLS identity of this context on
+        /// the cold admin path, returning a deterministic domain-separated SHA-256
+        /// digest covering:
+        /// - `unknown_sni` policy tag
+        /// - Default `SSL_CTX` public identity (`tls.identity.serverCtxDigest`)
+        /// - Canonical sorted (ASCII-lowercase, trailing-dot-stripped) SNI host
+        ///   mappings and each entry's `SSL_CTX` public identity
+        ///
+        /// Never reads private keys or session secrets, adds zero hot-path cost,
+        /// and fails closed with `error.IdentityUnavailable` whenever any relevant
+        /// context, host mapping, or client-auth/trust policy cannot be measured.
+        pub fn measurePublicIdentity(self: *const Context) tls.identity.Error![32]u8 {
+            if (comptime !build_options.enable_tls) return error.IdentityUnavailable;
+            const default_ctx = self.ssl_ctx orelse return error.IdentityUnavailable;
+            const default_digest = try tls.identity.serverCtxDigest(default_ctx);
+
+            var indices: [sni_hosts_max]u16 = undefined;
+            var count: usize = 0;
+            for (&self.sni_entries, 0..) |*entry, idx| {
+                if (!entry.occupied) continue;
+                if (entry.host_len == 0 or entry.host_len > sni_name_bytes_max) return error.IdentityUnavailable;
+                _ = validateSniHost(entry.hostSlice()) catch return error.IdentityUnavailable;
+                if (entry.ssl_ctx == null) return error.IdentityUnavailable;
+                indices[count] = @intCast(idx);
+                count += 1;
+            }
+
+            const SortCtx = struct {
+                entries: *const [sni_hosts_max]SniEntry,
+
+                fn lessThan(ctx: @This(), a: u16, b: u16) bool {
+                    return canonicalSniHostOrder(ctx.entries[a].hostSlice(), ctx.entries[b].hostSlice()) == .lt;
+                }
+            };
+            std.mem.sort(u16, indices[0..count], SortCtx{ .entries = &self.sni_entries }, SortCtx.lessThan);
+            if (count > 1) {
+                for (1..count) |i| {
+                    const prev = self.sni_entries[indices[i - 1]].hostSlice();
+                    const curr = self.sni_entries[indices[i]].hostSlice();
+                    if (canonicalSniHostOrder(prev, curr) != .lt) return error.IdentityUnavailable;
+                }
+            }
+
+            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            hasher.update(public_identity_domain);
+
+            const unknown_sni_tag: u8 = switch (self.unknown_sni) {
+                .default_certificate => 0,
+                .reject_uncovered => 1,
+                .reject => 2,
+            };
+            hasher.update("unknown_sni\x00");
+            hasher.update(&.{unknown_sni_tag});
+
+            hasher.update("default_ctx\x00");
+            hasher.update(&default_digest);
+
+            hasher.update("sni_hosts\x00");
+            updateHashU32(&hasher, @intCast(count));
+            var host_lower: [sni_name_bytes_max]u8 = undefined;
+            for (indices[0..count]) |idx| {
+                const entry = &self.sni_entries[idx];
+                const clean_host = validateSniHost(entry.hostSlice()) catch return error.IdentityUnavailable;
+                for (clean_host, 0..) |ch, j| host_lower[j] = std.ascii.toLower(ch);
+                const entry_ctx = entry.ssl_ctx orelse return error.IdentityUnavailable;
+                const entry_digest = try tls.identity.serverCtxDigest(entry_ctx);
+                updateHashU32(&hasher, @intCast(clean_host.len));
+                hasher.update(host_lower[0..clean_host.len]);
+                hasher.update(&entry_digest);
+            }
+
+            return hasher.finalResult();
         }
 
         fn findSniEntry(self: *const Context, clean_host: []const u8) ?*const SniEntry {
@@ -1816,4 +1911,145 @@ test "TLS whole realtime records reserve overhead and reject pressure before SSL
     var out: [bio_buf_bytes]u8 = undefined;
     try std.testing.expectEqual(before, srv.drainRaw(&out));
     try std.testing.expect(try srv.tryWriteRecord(&frame));
+}
+
+test "measurePublicIdentity is canonical across SNI insertion order, detects cert/policy/trust changes, and fails closed" {
+    if (comptime !build_options.enable_tls) {
+        const ctx = Tls13BioFilter.Context{};
+        try std.testing.expectError(error.IdentityUnavailable, ctx.measurePublicIdentity());
+        return;
+    }
+    const io = std.testing.io;
+    const now = std.Io.Clock.real.now(io).toSeconds();
+
+    // Uninitialized default context fails closed.
+    const empty_ctx = Tls13BioFilter.Context{};
+    try std.testing.expectError(error.IdentityUnavailable, empty_ctx.measurePublicIdentity());
+
+    var default_a: PemFixture = .{};
+    defer default_a.wipe();
+    try default_a.issue("localhost", "DNS:localhost", 10);
+    var default_b: PemFixture = .{};
+    defer default_b.wipe();
+    try default_b.issue("localhost", "DNS:localhost", 11);
+
+    var alpha_v1: PemFixture = .{};
+    defer alpha_v1.wipe();
+    try alpha_v1.issue("alpha.test", "DNS:alpha.test", 20);
+    var alpha_v2: PemFixture = .{};
+    defer alpha_v2.wipe();
+    try alpha_v2.issue("alpha.test", "DNS:alpha.test", 21);
+    var beta: PemFixture = .{};
+    defer beta.wipe();
+    try beta.issue("beta.test", "DNS:beta.test", 30);
+    var wild: PemFixture = .{};
+    defer wild.wipe();
+    try wild.issue("wild.test", "DNS:*.wild.test", 40);
+
+    var def_id_a = try pki.x509.initServerIdentity(default_a.cert, default_a.key, now);
+    defer def_id_a.deinit();
+    var def_id_b = try pki.x509.initServerIdentity(default_b.cert, default_b.key, now);
+    defer def_id_b.deinit();
+
+    var ctx1 = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = false, .unknown_sni = .reject_uncovered });
+    defer ctx1.deinit();
+    _ = try ctx1.reloadServerCredentials(def_id_a.ctx);
+
+    var ctx2 = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = false, .unknown_sni = .reject_uncovered });
+    defer ctx2.deinit();
+    _ = try ctx2.reloadServerCredentials(def_id_a.ctx);
+
+    // Same default leaf and empty SNI table produce identical digests.
+    const base_digest = try ctx1.measurePublicIdentity();
+    try std.testing.expectEqual(base_digest, try ctx2.measurePublicIdentity());
+
+    // Insertion order, casing, trailing dot, and slot placement do not alter the digest.
+    _ = try ctx1.setSniPem("Alpha.Test.", alpha_v1.cert, alpha_v1.key, now);
+    _ = try ctx1.setSniPem("*.wild.test", wild.cert, wild.key, now);
+    _ = try ctx1.setSniPem("beta.test", beta.cert, beta.key, now);
+
+    _ = try ctx2.setSniPem("BETA.TEST", beta.cert, beta.key, now);
+    _ = try ctx2.setSniPem("alpha.test", alpha_v1.cert, alpha_v1.key, now);
+    _ = try ctx2.setSniPem("*.WILD.TEST.", wild.cert, wild.key, now);
+
+    const d1 = try ctx1.measurePublicIdentity();
+    const d2 = try ctx2.measurePublicIdentity();
+    try std.testing.expect(!std.mem.eql(u8, &base_digest, &d1));
+    try std.testing.expectEqual(d1, d2);
+
+    // Removing and re-adding the same cert in another slot keeps the exact same digest.
+    try std.testing.expect(ctx2.removeSniHost("alpha.test"));
+    const d_without_alpha = try ctx2.measurePublicIdentity();
+    try std.testing.expect(!std.mem.eql(u8, &d1, &d_without_alpha));
+    _ = try ctx2.setSniPem("alpha.test", alpha_v1.cert, alpha_v1.key, now);
+    try std.testing.expectEqual(d1, try ctx2.measurePublicIdentity());
+
+    // Changing certificate with the same host changes the digest.
+    _ = try ctx1.setSniPem("alpha.test", alpha_v2.cert, alpha_v2.key, now);
+    const d_alpha_v2 = try ctx1.measurePublicIdentity();
+    try std.testing.expect(!std.mem.eql(u8, &d1, &d_alpha_v2));
+    _ = try ctx1.setSniPem("alpha.test", alpha_v1.cert, alpha_v1.key, now);
+    try std.testing.expectEqual(d1, try ctx1.measurePublicIdentity());
+
+    // Changing default leaf changes the digest.
+    _ = try ctx1.reloadServerCredentials(def_id_b.ctx);
+    const d_def_b = try ctx1.measurePublicIdentity();
+    try std.testing.expect(!std.mem.eql(u8, &d1, &d_def_b));
+    _ = try ctx1.reloadServerCredentials(def_id_a.ctx);
+    try std.testing.expectEqual(d1, try ctx1.measurePublicIdentity());
+
+    // Changing unknown_sni mode changes the digest across all three modes.
+    ctx1.unknown_sni = .default_certificate;
+    const d_mode_default = try ctx1.measurePublicIdentity();
+    ctx1.unknown_sni = .reject;
+    const d_mode_reject = try ctx1.measurePublicIdentity();
+    try std.testing.expect(!std.mem.eql(u8, &d1, &d_mode_default));
+    try std.testing.expect(!std.mem.eql(u8, &d1, &d_mode_reject));
+    try std.testing.expect(!std.mem.eql(u8, &d_mode_default, &d_mode_reject));
+    ctx1.unknown_sni = .reject_uncovered;
+    try std.testing.expectEqual(d1, try ctx1.measurePublicIdentity());
+
+    // Changing client auth / trust anchors changes the digest, and CA rotation changes it again.
+    var harness_a = try pki.x509.LoopbackMtlsHarness.init("localhost", "DNS:localhost", "c1", "URI:spiffe://t/c1");
+    defer harness_a.deinit();
+    var harness_b = try pki.x509.LoopbackMtlsHarness.init("localhost", "DNS:localhost", "c2", "URI:spiffe://t/c2");
+    defer harness_b.deinit();
+
+    const mtls_a = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(mtls_a);
+    try harness_a.configureServerSslCtx(mtls_a, true);
+    _ = try ctx1.reloadServerCredentials(mtls_a);
+    const d_mtls_a = try ctx1.measurePublicIdentity();
+    try std.testing.expect(!std.mem.eql(u8, &d1, &d_mtls_a));
+
+    // Keeping the exact same leaf on default, but swapping client trust anchor from CA A to CA B changes digest.
+    const mtls_b = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(mtls_b);
+    try pki.x509.copyServerCredentials(mtls_a, mtls_b);
+    const store_b = c.X509_STORE_new() orelse return error.StoreInitFailed;
+    if (c.X509_STORE_add_cert(store_b, @ptrCast(harness_b.root_ca.cert)) != 1) {
+        c.X509_STORE_free(store_b);
+        return error.CaLoadFailed;
+    }
+    c.SSL_CTX_set_cert_store(mtls_b, store_b);
+    _ = try ctx1.reloadServerCredentials(mtls_b);
+    const d_mtls_b = try ctx1.measurePublicIdentity();
+    try std.testing.expect(!std.mem.eql(u8, &d_mtls_a, &d_mtls_b));
+
+    // Incomplete or corrupted SNI entries fail closed rather than returning a partial proof.
+    ctx2.sni_entries[10].occupied = true;
+    try std.testing.expectError(error.IdentityUnavailable, ctx2.measurePublicIdentity());
+    ctx2.sni_entries[10].occupied = false;
+    try std.testing.expectEqual(d1, try ctx2.measurePublicIdentity());
+
+    // Duplicate canonical SNI hosts fail closed.
+    const dup_ctx = try ctx2.buildBaseSslCtx();
+    try pki.x509.copyServerCredentials(def_id_a.ctx, dup_ctx);
+    ctx2.sni_entries[11].occupied = true;
+    @memcpy(ctx2.sni_entries[11].host_buf[0.."ALPHA.TEST".len], "ALPHA.TEST");
+    ctx2.sni_entries[11].host_len = "ALPHA.TEST".len;
+    ctx2.sni_entries[11].ssl_ctx = dup_ctx;
+    try std.testing.expectError(error.IdentityUnavailable, ctx2.measurePublicIdentity());
+    ctx2.sni_entries[11].deinit();
+    try std.testing.expectEqual(d1, try ctx2.measurePublicIdentity());
 }
