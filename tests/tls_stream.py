@@ -269,12 +269,19 @@ def check_truncated(endpoint, version):
 
 def check_origin_fin(endpoint, version):
     with endpoint.session(version) as (client, peer):
+        payload = b"\x00upload-12" if version == TLS12 else b"\x00upload-13"
+        client.sendall(payload)
         peer.sendall(b"221 closing\r\n")
         peer.shutdown(socket.SHUT_WR)
         expect(client, b"221 closing\r\n")
-        # unwrap requires a real close_notify and sends one back. A bare
-        # TCP EOF cannot satisfy an orderly TLS shutdown.
+        # With ragged EOFs disabled, a bare TCP FIN raises instead.
+        assert client.recv(1) == b"", "expected server close_notify"
+        if version == TLS13:
+            marker = b"\xfftail"
+            client.sendall(marker)
+            payload += marker
         with client.unwrap() as raw:
+            expect(peer, payload)
             assert peer.recv(1) == b""
             assert raw.recv(1) == b""
 

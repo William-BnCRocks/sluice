@@ -246,7 +246,13 @@ several listeners, call `step(io, 0)` on each in turn or use short bounded waits
 five minutes without activity. A client's TLS `close_notify` half-closes
 the upstream after the last request byte. If the client disappears before
 then, the relay requests a TCP reset so the service can detect incomplete
-input. When the upstream finishes first, the client can keep uploading.
+input. On upstream EOF, the relay sends `close_notify` and keeps accepting
+application bytes from the client, including bytes already in flight.
+With TLS 1.2, applications must not rely on continuing an upload after
+receiving `close_notify`. [RFC 5246 §7.2.1](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.2.1)
+requires the client to reply immediately with `close_notify` and discard
+pending writes. TLS 1.3 permits the client to keep sending
+([RFC 8446 §6.1](https://www.rfc-editor.org/rfc/rfc8446.html#section-6.1)).
 Once queued writes drain, `shutdown_ms` allows 10 seconds of quiet for the
 client to send `close_notify`. Further writes restart that wait. The idle
 limit and the hard drain deadline still apply. Use `stats()` to distinguish
