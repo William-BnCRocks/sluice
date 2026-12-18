@@ -109,6 +109,24 @@ fn endpointEql(a: net.IpAddress, b: net.IpAddress) bool {
     };
 }
 
+/// Whether `a` and `b` name the same TCP destination. Only link-local scope
+/// tells otherwise-equal addresses apart (a ::1 listener with scope 0 accepts
+/// ::1%N). An unspecified scope on a link-local address may match any
+/// interface, so it is treated as the same destination.
+fn sameDestination(a: net.IpAddress, b: net.IpAddress) bool {
+    return switch (a) {
+        .ip4 => |x| switch (b) {
+            .ip4 => |y| x.eql(y),
+            .ip6 => false,
+        },
+        .ip6 => |x| switch (b) {
+            .ip4 => false,
+            .ip6 => |y| x.eql(y) and (!x.isLinkLocal() or x.interface.isNone() or
+                y.interface.isNone() or x.interface.index == y.interface.index),
+        },
+    };
+}
+
 const Coverage = enum { no, yes, if_local };
 
 /// A wildcard also owns loopback and every local address in each family the
@@ -117,7 +135,7 @@ fn listenerCoverage(listen: net.IpAddress, upstream: net.IpAddress, dual_stack: 
     if (listen.getPort() != upstream.getPort()) return .no;
     const local = core_io.poller.unwrapIpv4MappedIpAddress(listen);
     const target = core_io.poller.unwrapIpv4MappedIpAddress(upstream);
-    if (endpointEql(local, target)) return .yes;
+    if (sameDestination(local, target)) return .yes;
     if (!isUnspecified(local) or !(dual_stack or std.meta.activeTag(local) == std.meta.activeTag(target))) return .no;
     return if (core_io.Address.fromPeer(target).isLoopback()) .yes else .if_local;
 }
@@ -478,6 +496,52 @@ test "same-port non-loopback targets under a wildcard depend on local ownership"
         try std.testing.expect(!try coveredWhen(.no, owned));
         try std.testing.expect(try coveredWhen(.yes, owned));
     }
+}
+
+test "concrete IPv6 listeners compare scope only for link-local destinations" {
+    const ll: [16]u8 = .{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    // Documentation prefix standing in for a global unicast address.
+    const global: [16]u8 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const loop = net.Ip6Address.loopback(443).bytes;
+    const At = struct {
+        fn at(bytes: [16]u8, port: u16, scope: u32) net.IpAddress {
+            return .{ .ip6 = .{ .bytes = bytes, .port = port, .interface = .{ .index = scope } } };
+        }
+    };
+    const at = At.at;
+    const Case = struct { listen: net.IpAddress, target: net.IpAddress, want: Coverage };
+    const cases = [_]Case{
+        // Scope never distinguishes loopback or global destinations.
+        .{ .listen = at(loop, 443, 0), .target = at(loop, 443, 3), .want = .yes },
+        .{ .listen = at(loop, 443, 3), .target = at(loop, 443, 0), .want = .yes },
+        .{ .listen = at(loop, 443, 2), .target = at(loop, 443, 3), .want = .yes },
+        .{ .listen = at(global, 443, 0), .target = at(global, 443, 7), .want = .yes },
+        .{ .listen = at(global, 443, 5), .target = at(global, 443, 7), .want = .yes },
+        // Link-local: distinct nonzero scopes are distinct links.
+        .{ .listen = at(ll, 443, 2), .target = at(ll, 443, 3), .want = .no },
+        .{ .listen = at(ll, 443, 2), .target = at(ll, 443, 2), .want = .yes },
+        // Link-local with an unspecified scope may be any link: refuse.
+        .{ .listen = at(ll, 443, 0), .target = at(ll, 443, 3), .want = .yes },
+        .{ .listen = at(ll, 443, 3), .target = at(ll, 443, 0), .want = .yes },
+        .{ .listen = at(ll, 443, 0), .target = at(ll, 443, 0), .want = .yes },
+        // Other ports and other addresses stay remote whatever the scope.
+        .{ .listen = at(loop, 443, 0), .target = at(loop, 444, 3), .want = .no },
+        .{ .listen = at(global, 443, 0), .target = at(global, 444, 7), .want = .no },
+        .{ .listen = at(ll, 443, 0), .target = at(ll, 444, 3), .want = .no },
+        .{ .listen = at(global, 443, 0), .target = at(ll, 443, 0), .want = .no },
+        .{ .listen = at(loop, 443, 0), .target = .{ .ip4 = .loopback(443) }, .want = .no },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |dual_stack| {
+            try std.testing.expectEqual(case.want, listenerCoverage(case.listen, case.target, dual_stack));
+            // Concrete listeners never probe ownership.
+            try std.testing.expectEqual(case.want == .yes, try targetsListener(case.listen, case.target, dual_stack));
+        }
+    }
+    // Inherited descriptors still match exactly, scope included.
+    try std.testing.expect(!endpointEql(at(loop, 443, 0), at(loop, 443, 3)));
+    try std.testing.expect(!endpointEql(at(ll, 443, 0), at(ll, 443, 3)));
+    try std.testing.expect(endpointEql(at(ll, 443, 3), at(ll, 443, 3)));
 }
 
 test {

@@ -133,7 +133,7 @@ test "configuration is validated before any socket or TLS state exists" {
 
     const Case = struct { cfg: tls_stream.Config, err: anyerror };
     const base = config("edge", loopback(0));
-    var cases: [19]Case = undefined;
+    var cases: [20]Case = undefined;
     for (&cases) |*case| case.* = .{ .cfg = base, .err = error.Unset };
     cases[0].cfg.name = "";
     cases[0].err = error.InvalidName;
@@ -179,6 +179,10 @@ test "configuration is validated before any socket or TLS state exists" {
         .port = 995,
     } };
     cases[18].err = error.UpstreamIsListener;
+    // A ::1 listener with scope 0 also accepts ::1 addressed with a scope.
+    cases[19].cfg.listen = .{ .ip6 = .loopback(993) };
+    cases[19].cfg.upstream = .{ .ip6 = .{ .bytes = net.Ip6Address.loopback(0).bytes, .port = 993, .interface = .{ .index = 1 } } };
+    cases[19].err = error.UpstreamIsListener;
     for (cases) |case| {
         try t.expectError(case.err, l.initInPlace(io, case.cfg, null, pem.cert, pem.key));
     }
