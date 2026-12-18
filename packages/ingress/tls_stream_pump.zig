@@ -492,6 +492,10 @@ pub fn Pump(comptime capacity: usize) type {
                 self.service(s, upstream, &batch) catch return self.forceDrain();
             }
 
+            // The last service can cross the drain deadline while other slots sleep.
+            if (time.drain_deadline_ns != null and self.active != 0) {
+                _ = batch.checkedSample() catch return self.forceDrain();
+            }
             if (listener_ready and accepting) try self.acceptReady(listener.?, ctx, &batch);
         }
 
@@ -620,11 +624,12 @@ pub fn Pump(comptime capacity: usize) type {
                     if (try self.readOrigin(s, now_ns)) moved = true;
                 }
                 if (try s.sendClient(now_ns)) moved = true;
+                if (s.finished()) return true;
                 if (!moved) break;
             } else {
                 s.again = true;
             }
-            return s.finished();
+            return false;
         }
 
         /// Client socket -> BIO pair, never more than the pair accepts at once.

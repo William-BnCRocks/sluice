@@ -956,6 +956,53 @@ test "a further round observes the shutdown deadline started by origin EOF" {
     }
 }
 
+test "a final close_notify completes before the next shutdown or drain deadline sample" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |draining| {
+        var h: Harness(2) = undefined;
+        try h.init();
+        defer h.deinit();
+        var client = try h.connect();
+        defer client.deinit();
+        var origin: Origin = .{};
+        defer origin.close();
+        try h.establish(&client, &origin);
+        const s = &h.pump.sessions[0];
+        try waitReady(s.origin, .write);
+        var silent = try h.connect();
+        defer silent.deinit();
+        h.timeouts.handshake_ms = h.timeouts.shutdown_ms;
+        try h.step(0);
+        try std.testing.expect(s.phase == .open and h.pump.sessions[1].phase == .handshake);
+        h.accepting = false;
+
+        poller.shutdownWrite(origin.sock);
+        try waitReady(s.origin, .read);
+        try h.step(0);
+        try std.testing.expect(s.origin_eof and s.down_off == s.down_len and s.tls.pendingRawBytes() == 0);
+        try std.testing.expectEqual(h.now_ns, s.shutdown_start_ns);
+
+        // Stage the full reply so the last viable round can finish both directions.
+        client.pipe.shutdownBestEffort();
+        const n = client.pipe.drainCiphertext(&client.wire);
+        try std.testing.expect(n > 0);
+        try std.testing.expectEqual(n, s.tls.feedRaw(client.wire[0..n]));
+        s.again = true;
+
+        // The next sample belongs to the second handshake or, if it stays
+        // asleep, to the final drain check. Only that slot is still live.
+        h.pump.sessions[1].again = !draining;
+        const deadline = h.now_ns + @as(i64, h.timeouts.shutdown_ms) * std.time.ns_per_ms;
+        try h.stepWithClock(&.{ h.now_ns, deadline - 1, deadline }, if (draining) deadline else null);
+        const expected: driver.Stats = if (draining)
+            .{ .accepted = 2, .completed = 1, .forced_drain = 1 }
+        else
+            .{ .accepted = 2, .completed = 1, .handshake_timeouts = 1 };
+        try std.testing.expectEqualDeep(expected, h.pump.stats());
+        try std.testing.expectEqual(@as(usize, 0), h.pump.activeCount());
+    }
+}
+
 test "idle deadline between ready sessions permits only the earlier write" {
     if (comptime !build_options.enable_tls) return error.SkipZigTest;
     var h: Harness(2) = undefined;
