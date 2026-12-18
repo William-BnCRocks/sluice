@@ -2038,7 +2038,7 @@ test "ConnState.shutdownChecked answers only a verified TLS 1.2 close_notify and
     const Result = tls.bio_pipe.ShutdownResult;
     var ctx = try Tls13BioFilter.Context.init(std.testing.io, .{ .enable_h2 = false, .min_version = .tls1_2 });
     defer ctx.deinit();
-    const cli_ctx_raw = try tls.ctx.createClientCtx(.{ .verify_peer = false, .insecure_skip_verify = true });
+    const cli_ctx_raw = try tls.ctx.createClientCtx(.{ .min_version = .tls1_2, .verify_peer = false, .insecure_skip_verify = true });
     defer tls.ctx.freeCtx(cli_ctx_raw);
     const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(cli_ctx_raw));
     try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_set_max_proto_version(cli_ctx, c.TLS1_2_VERSION));
