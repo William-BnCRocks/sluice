@@ -76,11 +76,12 @@ pub const StepTime = struct {
     }
 };
 
-/// Each active round shares one sample for progress and the hard drain check.
+/// Each active round shares one sample for progress and deadline checks.
 /// The poll wake time is only for expiring existing deadlines.
 const BatchTime = struct {
     io: std.Io,
     step: StepTime,
+    timeouts: Timeouts,
 
     fn checkedSample(self: *const BatchTime) error{DrainDue}!i64 {
         const now_ns = self.step.sample(self.io);
@@ -457,7 +458,7 @@ pub fn Pump(comptime capacity: usize) type {
             }
 
             // Even a zero-budget poll can cross a deadline. Drain wins over readiness.
-            const batch: BatchTime = .{ .io = io, .step = time };
+            const batch: BatchTime = .{ .io = io, .step = time, .timeouts = timeouts };
             const ready_ns = batch.checkedSample() catch return self.forceDrain();
             if (ready_ns > now_ns) self.expire(timeouts, ready_ns);
             var listener_ready = false;
@@ -537,16 +538,28 @@ pub fn Pump(comptime capacity: usize) type {
         fn expire(self: *Self, timeouts: Timeouts, now_ns: i64) void {
             for (&self.sessions) |*s| {
                 if (s.phase == .free) continue;
-                const limit = s.deadline(timeouts);
-                if (now_ns < limit.ns) continue;
-                switch (limit.kind) {
-                    .handshake => self.totals.handshake_timeouts +|= 1,
-                    .connect => self.totals.connect_timeouts +|= 1,
-                    .idle => self.totals.idle_timeouts +|= 1,
-                    .shutdown => self.totals.shutdown_timeouts +|= 1,
-                }
-                self.closeSession(s);
+                _ = self.expireSession(s, timeouts, now_ns);
             }
+        }
+
+        fn expireSession(self: *Self, s: *Session, timeouts: Timeouts, now_ns: i64) bool {
+            const limit = s.deadline(timeouts);
+            if (now_ns < limit.ns) return false;
+            switch (limit.kind) {
+                .handshake => self.totals.handshake_timeouts +|= 1,
+                .connect => self.totals.connect_timeouts +|= 1,
+                .idle => self.totals.idle_timeouts +|= 1,
+                .shutdown => self.totals.shutdown_timeouts +|= 1,
+            }
+            self.closeSession(s);
+            return true;
+        }
+
+        /// Drain wins ties. A null sample means the session was already closed.
+        fn sessionSample(self: *Self, s: *Session, batch: *const BatchTime) error{DrainDue}!?i64 {
+            const now_ns = try batch.checkedSample();
+            if (self.expireSession(s, batch.timeouts, now_ns)) return null;
+            return now_ns;
         }
 
         fn service(self: *Self, s: *Session, upstream: std.Io.net.IpAddress, batch: *const BatchTime) error{DrainDue}!void {
@@ -572,7 +585,7 @@ pub fn Pump(comptime capacity: usize) type {
 
         /// Moves bounded work for one session. Returns true once both directions completed.
         fn drive(self: *Self, s: *Session, upstream: std.Io.net.IpAddress, batch: *const BatchTime) (SessionError || error{DrainDue})!bool {
-            var now_ns = try batch.checkedSample();
+            var now_ns = try self.sessionSample(s, batch) orelse return false;
             if (s.client_err) return error.ClientFailed;
             if (s.phase == .connecting) {
                 if (s.origin_wr or s.origin_err) switch (nb_connect.pollConnectNonBlocking(s.origin)) {
@@ -584,14 +597,14 @@ pub fn Pump(comptime capacity: usize) type {
 
             var round: u8 = 0;
             while (round < rounds_per_step_max) : (round += 1) {
-                if (round != 0) now_ns = try batch.checkedSample();
+                if (round != 0) now_ns = try self.sessionSample(s, batch) orelse return false;
                 var moved = try self.readClient(s, now_ns);
                 if (s.phase == .handshake) {
                     switch (s.tls.stepHandshake()) {
                         .ready => {
-                            // Handshaking can cross the drain deadline. Keep the
+                            // Handshaking can cross a deadline. Keep the
                             // dial sample for all subsequent work in this round.
-                            now_ns = try batch.checkedSample();
+                            now_ns = try self.sessionSample(s, batch) orelse return false;
                             try s.dial(upstream, now_ns);
                             moved = true;
                         },

@@ -798,6 +798,57 @@ test "a busy step starts connect at dial and idle at connect completion" {
     try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .idle_timeouts = 1 }, h.pump.stats());
 }
 
+test "writable connect expires between poll and service" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(1) = undefined;
+    try h.init();
+    defer h.deinit();
+    var client = try h.connect();
+    defer client.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&client, &origin);
+
+    // Replay a pending dial even if loopback connected synchronously.
+    const s = &h.pump.sessions[0];
+    try waitReady(s.origin, .write);
+    s.phase = .connecting;
+    s.phase_start_ns = h.now_ns;
+    const deadline = h.now_ns + @as(i64, h.timeouts.connect_ms) * std.time.ns_per_ms;
+    try h.stepWithClock(&.{ deadline - 1, deadline }, null);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .connect_timeouts = 1 }, h.pump.stats());
+}
+
+test "handshake deadline still applies at dial and yields to a simultaneous drain" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    for ([_]enum { before, due, drain }{ .before, .due, .drain }) |when| {
+        var h: Harness(1) = undefined;
+        try h.init();
+        defer h.deinit();
+        var client = try h.connect();
+        defer client.deinit();
+        try h.stageClientFinished(&client);
+        h.accepting = false;
+        const deadline = h.now_ns + @as(i64, h.timeouts.handshake_ms) * std.time.ns_per_ms;
+        if (when == .before) {
+            try h.stepWithClock(&.{ h.now_ns, deadline - 2, deadline - 1, deadline }, null);
+            const phase = h.pump.sessions[0].phase;
+            try std.testing.expect(phase == .connecting or phase == .open);
+            continue;
+        }
+
+        try h.stepWithClock(&.{ h.now_ns, deadline - 1, deadline }, if (when == .drain) deadline else null);
+        const expected: driver.Stats = if (when == .drain)
+            .{ .accepted = 1, .forced_drain = 1 }
+        else
+            .{ .accepted = 1, .handshake_timeouts = 1 };
+        try std.testing.expectEqualDeep(expected, h.pump.stats());
+        var origin: Origin = .{};
+        defer origin.close();
+        try std.testing.expect(!origin.accept(&h.origin_listener));
+    }
+}
+
 test "drain reached during the final handshake round prevents dialing" {
     if (comptime !build_options.enable_tls) return error.SkipZigTest;
     var h: Harness(1) = undefined;
@@ -867,6 +918,77 @@ test "FIN and delivered writes start fresh shutdown waits while raw input refres
     h.now_ns += 1;
     try h.step(0);
     try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .shutdown_timeouts = 1 }, h.pump.stats());
+}
+
+test "a further round observes the shutdown deadline started by origin EOF" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    for ([_]i64{ -1, 0 }) |offset| {
+        var h: Harness(1) = undefined;
+        try h.init();
+        defer h.deinit();
+        var client = try h.connect();
+        defer client.deinit();
+        var origin: Origin = .{};
+        defer origin.close();
+        try h.establish(&client, &origin);
+        const s = &h.pump.sessions[0];
+        try waitReady(s.origin, .write);
+        try h.step(0);
+        try std.testing.expect(s.phase == .open);
+
+        poller.shutdownWrite(origin.sock);
+        try waitReady(s.origin, .read);
+        const fin = h.now_ns + 1;
+        const deadline = fin + @as(i64, h.timeouts.shutdown_ms) * std.time.ns_per_ms;
+        try h.stepWithClock(&.{ h.now_ns, fin, deadline + offset }, null);
+        if (offset < 0) {
+            try std.testing.expect(s.phase == .open and s.origin_eof);
+            try std.testing.expectEqual(fin, s.shutdown_start_ns);
+        } else {
+            try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .shutdown_timeouts = 1 }, h.pump.stats());
+        }
+    }
+}
+
+test "idle deadline between ready sessions permits only the earlier write" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(2) = undefined;
+    try h.init();
+    defer h.deinit();
+    var first = try h.connect();
+    defer first.deinit();
+    var first_origin: Origin = .{};
+    defer first_origin.close();
+    try h.establish(&first, &first_origin);
+    var second = try h.connect();
+    defer second.deinit();
+    var second_origin: Origin = .{};
+    defer second_origin.close();
+    try h.establish(&second, &second_origin);
+    try waitReady(h.pump.sessions[1].origin, .write);
+    try h.step(0);
+
+    // Both origins are writable. The first write refreshes only its own idle timer.
+    for (&h.pump.sessions) |*s| {
+        try std.testing.expect(s.phase == .open);
+        s.up[0] = 'x';
+        s.up_len = 1;
+        try waitReady(s.origin, .write);
+    }
+    const deadline = h.now_ns + @as(i64, h.timeouts.idle_ms) * std.time.ns_per_ms;
+    try h.stepWithClock(&.{ h.now_ns, deadline - 1, deadline, deadline }, null);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 2, .idle_timeouts = 1 }, h.pump.stats());
+    try std.testing.expectEqual(deadline - 1, h.pump.sessions[0].last_activity_ns);
+    try std.testing.expect(h.pump.sessions[1].phase == .free);
+    var buf: [1]u8 = undefined;
+    try waitReady(first_origin.sock, .read);
+    const n = first_origin.recv(&buf);
+    try std.testing.expectEqualStrings("x", buf[0..n]);
+    for (0..ticks_max) |_| {
+        try std.testing.expectEqual(@as(usize, 0), second_origin.recv(&buf));
+        if (second_origin.eof) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    } else return error.Stalled;
 }
 
 test "idle expiry wins over readable client data on a zero-budget poll" {
