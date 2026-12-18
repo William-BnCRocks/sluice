@@ -27,19 +27,41 @@ const OptionalNumber = union(enum) {
     }
 };
 
+// Require an actual JSON string token; std.json's `[]const u8` decoder also accepts byte arrays.
+fn parseJsonString(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) ![]const u8 {
+    if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+    return switch (try source.nextAllocMax(
+        allocator,
+        options.allocate orelse .alloc_if_needed,
+        options.max_value_len orelse std.json.default_max_value_len,
+    )) {
+        inline .string, .allocated_string => |slice| slice,
+        else => unreachable,
+    };
+}
+
+// Required JSON string precondition that rejects numeric byte arrays and non-string tokens.
+const JsonString = struct {
+    value: []const u8,
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !JsonString {
+        return .{ .value = try parseJsonString(allocator, source, options) };
+    }
+};
+
 // Optional JSON 64-char lowercase hex SHA-256 precondition that rejects explicit `null`.
 const OptionalHexDigest = union(enum) {
     omitted,
     present: [32]u8,
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !OptionalHexDigest {
-        const raw = try std.json.innerParse([]const u8, allocator, source, options);
+        const raw = try parseJsonString(allocator, source, options);
         return .{ .present = parseLowerHexDigest(raw) catch return error.UnexpectedToken };
     }
 };
 
 const Expected = struct {
-    routes_generation: []const u8,
+    routes_generation: JsonString,
     sni_generation: Number,
     min_sni_hosts: Number,
     identity_sha256: OptionalHexDigest = .omitted,
@@ -148,10 +170,10 @@ pub const Snapshot = struct {
             var memory: [2048]u8 = undefined;
             var fba = std.heap.FixedBufferAllocator.init(&memory);
             const expected = std.json.parseFromSliceLeaky(Expected, fba.allocator(), body, .{}) catch return invalid;
-            if (expected.routes_generation.len != 32) return invalid;
+            if (expected.routes_generation.value.len != 32) return invalid;
             const min_sni_hosts = std.math.cast(usize, expected.min_sni_hosts.value) orelse return invalid;
             var routes_gen: [32]u8 = undefined;
-            @memcpy(&routes_gen, expected.routes_generation);
+            @memcpy(&routes_gen, expected.routes_generation.value);
             const preconditions = Preconditions{
                 .routes_generation = routes_gen,
                 .sni_generation = expected.sni_generation.value,
@@ -404,13 +426,19 @@ test "HTTP adapter reports identity_sha256 and revocation_version, rejects malfo
     // Strictly reject malformed optional fields with 400 and unchanged paused state.
     const prefix = "{\"routes_generation\":" ++ tag ++ ",\"sni_generation\":11,\"min_sni_hosts\":2,";
     const bad_requests = [_][]const u8{
+        "{\"routes_generation\":null,\"sni_generation\":11,\"min_sni_hosts\":2}",
+        "{\"routes_generation\":123,\"sni_generation\":11,\"min_sni_hosts\":2}",
+        "{\"routes_generation\":[],\"sni_generation\":11,\"min_sni_hosts\":2}",
+        "{\"routes_generation\":\"\\u0041123456789abcdef0123456789abcdef\",\"sni_generation\":11,\"min_sni_hosts\":2}",
         prefix ++ "\"identity_sha256\":null}",
         prefix ++ "\"revocation_version\":null}",
+        prefix ++ "\"identity_sha256\":null,\"revocation_version\":null}",
         prefix ++ "\"identity_sha256\":123}",
         prefix ++ "\"identity_sha256\":\"\"}",
         prefix ++ "\"identity_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\"}",
         prefix ++ "\"identity_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0\"}",
         prefix ++ "\"identity_sha256\":\"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\"}",
+        prefix ++ "\"identity_sha256\":\"\\u0041123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
         prefix ++ "\"identity_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg\"}",
         prefix ++ "\"identity_sha256\":\"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
         prefix ++ "\"revocation_version\":\"1\"}",
@@ -425,6 +453,55 @@ test "HTTP adapter reports identity_sha256 and revocation_version, rejects malfo
         try t.expectEqual(@as(u16, 400), snapshot.handle(&control, true, .POST, bad, &scratch).status);
         try t.expect(control.isPaused());
     }
+
+    // Matching ASCII byte arrays must be rejected as non-string tokens with 400 and unchanged paused state.
+    const AsciiArray = struct {
+        fn format(buf: []u8, text: []const u8) ![]const u8 {
+            var pos: usize = 0;
+            buf[pos] = '[';
+            pos += 1;
+            for (text, 0..) |ch, i| {
+                if (i != 0) {
+                    buf[pos] = ',';
+                    pos += 1;
+                }
+                const num = try std.fmt.bufPrint(buf[pos..], "{d}", .{ch});
+                pos += num.len;
+            }
+            buf[pos] = ']';
+            pos += 1;
+            return buf[0..pos];
+        }
+    };
+    var routes_arr_buf: [256]u8 = undefined;
+    const routes_ascii_arr = try AsciiArray.format(&routes_arr_buf, routes_gen);
+    var id_arr_buf: [512]u8 = undefined;
+    const id_ascii_arr = try AsciiArray.format(&id_arr_buf, &id_hex);
+    var arr_req_buf: [1024]u8 = undefined;
+
+    const routes_arr_req = try std.fmt.bufPrint(
+        &arr_req_buf,
+        "{{\"routes_generation\":{s},\"sni_generation\":11,\"min_sni_hosts\":2,\"identity_sha256\":\"{s}\",\"revocation_version\":1}}",
+        .{ routes_ascii_arr, &id_hex },
+    );
+    try t.expectEqual(@as(u16, 400), snapshot.handle(&control, true, .POST, routes_arr_req, &scratch).status);
+    try t.expect(control.isPaused());
+
+    const id_arr_req = try std.fmt.bufPrint(
+        &arr_req_buf,
+        "{{\"routes_generation\":{s},\"sni_generation\":11,\"min_sni_hosts\":2,\"identity_sha256\":{s},\"revocation_version\":1}}",
+        .{ tag, id_ascii_arr },
+    );
+    try t.expectEqual(@as(u16, 400), snapshot.handle(&control, true, .POST, id_arr_req, &scratch).status);
+    try t.expect(control.isPaused());
+
+    const both_arr_req = try std.fmt.bufPrint(
+        &arr_req_buf,
+        "{{\"routes_generation\":{s},\"sni_generation\":11,\"min_sni_hosts\":2,\"identity_sha256\":{s},\"revocation_version\":1}}",
+        .{ routes_ascii_arr, id_ascii_arr },
+    );
+    try t.expectEqual(@as(u16, 400), snapshot.handle(&control, true, .POST, both_arr_req, &scratch).status);
+    try t.expect(control.isPaused());
 
     // Mismatched identity_sha256 or revocation_version rejected with 412 and unchanged paused state.
     const mismatch_id = try std.fmt.bufPrint(
@@ -458,6 +535,19 @@ test "HTTP adapter reports identity_sha256 and revocation_version, rejects malfo
 
     // Replay returns 409.
     try t.expectEqual(@as(u16, 409), snapshot.handle(&control, true, .POST, exact_req, &scratch).status);
+
+    // Valid JSON string escapes remain accepted for both routes_generation and identity_sha256.
+    control.setPaused(true);
+    const escaped_req = try std.fmt.bufPrint(
+        &req_buf,
+        "{{\"routes_generation\":\"\\u0030123456789\\u0061bcdef0123456789abcdef\",\"sni_generation\":11,\"min_sni_hosts\":2,\"identity_sha256\":\"\\u0030{s}\\u0066\",\"revocation_version\":1}}",
+        .{id_hex[1 .. id_hex.len - 1]},
+    );
+    const escaped_ok = snapshot.handle(&control, true, .POST, escaped_req, &scratch);
+    try t.expectEqual(@as(u16, 200), escaped_ok.status);
+    try t.expect(std.mem.indexOf(u8, escaped_ok.body, "\"paused\":false") != null);
+    try t.expect(!control.isPaused());
+    try t.expectEqual(@as(u16, 409), snapshot.handle(&control, true, .POST, escaped_req, &scratch).status);
 
     // Legacy request (omitting identity_sha256 and revocation_version) still succeeds when paused.
     control.setPaused(true);

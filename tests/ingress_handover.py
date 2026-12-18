@@ -502,11 +502,23 @@ def run(binary, reuse):
                 b.activate(replay, min_sni_hosts="1", expected=400)
                 b.activate(replay, sni_generation=str(replay["sni_generation"]), expected=400)
                 b.activate(replay, routes_generation="A" * 32, expected=400)
+                routes_ascii_array = list(replay["routes_generation"].encode("ascii"))
+                identity_ascii_array = list(active["identity_sha256"].encode("ascii"))
+                b.activate(replay, routes_generation=routes_ascii_array, expected=400)
+                b.activate(replay, routes_generation=routes_ascii_array,
+                           identity_sha256=active["identity_sha256"],
+                           revocation_version=active["revocation_version"], expected=400)
+                b.activate(replay, identity_sha256=identity_ascii_array,
+                           revocation_version=active["revocation_version"], expected=400)
+                b.activate(replay, routes_generation=routes_ascii_array,
+                           identity_sha256=identity_ascii_array,
+                           revocation_version=active["revocation_version"], expected=400)
                 b.activate(replay, extra=1, expected=400)
-                for bad_identity in ("", "0" * 63, "0" * 65, "g" * 64, "A" * 64, 123, True, []):
+                for bad_identity in ("", "0" * 63, "0" * 65, "g" * 64, "A" * 64, 123, True, [], None, identity_ascii_array):
                     b.activate(replay, identity_sha256=bad_identity, expected=400)
-                for bad_version in ("2", -1, 1.5, 1 << 64, True, []):
+                for bad_version in ("2", -1, 1.5, 1 << 64, True, [], None):
                     b.activate(replay, revocation_version=bad_version, expected=400)
+                b.activate(replay, identity_sha256=None, revocation_version=None, expected=400)
                 base_body = (
                     f'{{"routes_generation":"{replay["routes_generation"]}",'
                     f'"sni_generation":{replay["sni_generation"]},"min_sni_hosts":1'
@@ -521,6 +533,15 @@ def run(binary, reuse):
                     (base_body + ',"revocation_version":2,"revocation_version":2}').encode(),
                 ):
                     b.activate_raw(raw_bad, expected=400)
+                # Valid JSON string escapes remain accepted (reaching precondition check -> 412, not 400).
+                esc_routes = f'\\u{ord(replay["routes_generation"][0]):04x}' + replay["routes_generation"][1:]
+                esc_identity = f'\\u{ord(active["identity_sha256"][0]):04x}' + active["identity_sha256"][1:]
+                b.activate_raw((
+                    f'{{"routes_generation":"{esc_routes}",'
+                    f'"sni_generation":{replay["sni_generation"]},"min_sni_hosts":1,'
+                    f'"identity_sha256":"{esc_identity}",'
+                    f'"revocation_version":{active["revocation_version"] + 1}}}'
+                ).encode(), expected=412)
                 b.activate(replay, min_sni_hosts=2, expected=412)
                 b.activate(replay, routes_generation=active["routes_generation"], expected=412)
                 b.activate(replay, sni_generation=replay["sni_generation"] + 1, expected=412)
