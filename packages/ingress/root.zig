@@ -1,5 +1,5 @@
-//! ingress: Embeddable direct-TLS 1.3 HTTP/1.1, HTTP/2, HTTP/3, WebSocket/SSE,
-//! and reverse-proxy server runtime.
+//! ingress: Embeddable HTTPS, WebSocket/SSE, reverse proxy and independent
+//! TLS-terminating TCP listeners.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -30,6 +30,7 @@ pub const origin_queue = @import("origin_queue.zig");
 pub const request_metrics = @import("request_metrics.zig");
 pub const route_control = @import("route_control.zig");
 pub const sni_control = @import("sni_control.zig");
+pub const tls_stream = @import("tls_stream.zig");
 
 pub const otlp_resolve_subcommand = state.otlp_resolve_subcommand;
 pub const workers_max = state.workers_max;
@@ -1439,6 +1440,7 @@ test "ingress.run serves ACME HTTP-01 and HTTPS redirects on companion http_list
 }
 
 test {
+    _ = tls_stream;
     _ = @import("ownership_test.zig");
     _ = @import("instance_test.zig");
     _ = @import("admin_listener.zig");

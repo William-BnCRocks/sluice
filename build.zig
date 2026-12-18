@@ -671,6 +671,31 @@ pub fn build(b: *std.Build) !void {
     run_otlp_tls.has_side_effects = true;
     const otlp_tls_step = b.step("otlp-tls-test", "Export spans to a loopback HTTPS collector with a private test CA (needs python3 and openssl)");
     otlp_tls_step.dependOn(&run_otlp_tls.step);
+    const stream_step = b.step("tls-stream-test", "Exercise TLS stream relay and shared-listener handover on Linux");
+    if (target.result.os.tag == .linux and enable_tls) {
+        const stream_fixture = b.addExecutable(.{
+            .name = "tls-stream-fixture",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/tls_stream_fixture.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "ingress", .module = ingress_mod },
+                    .{ .name = "core_io", .module = core_io_mod },
+                },
+            }),
+        });
+        const run_stream = b.addSystemCommand(&.{"python3"});
+        run_stream.addFileArg(b.path("tests/tls_stream.py"));
+        run_stream.addArtifactArg(stream_fixture);
+        if (b.option(u32, "stream-test-rounds", "Shared TLS listener handovers in the loopback test")) |rounds| {
+            run_stream.addArgs(&.{ "--rounds", b.fmt("{d}", .{rounds}) });
+        }
+        run_stream.has_side_effects = true;
+        stream_step.dependOn(&run_stream.step);
+    } else {
+        stream_step.dependOn(&b.addFail("tls-stream-test requires Linux and an enabled TLS profile").step);
+    }
     const otlp_test_options = b.addOptions();
     otlp_test_options.addOptionPath("resolver_fixture", otlp_resolve_fixture.getEmittedBin());
     const otlp_test_import: std.Build.Module.Import = .{ .name = "otlp_test_options", .module = otlp_test_options.createModule() };
