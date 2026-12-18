@@ -674,8 +674,7 @@ pub fn Pump(comptime capacity: usize) type {
 
         fn openSession(self: *Self, client: SocketHandle, ctx: *Context, now_ns: i64) void {
             self.totals.accepted +|= 1;
-            // An accepted socket can inherit a linger timeout that blocks the pump on close.
-            if (!poller.disableLinger(client)) {
+            if (!poller.restoreStreamDefaults(client)) {
                 self.totals.client_errors +|= 1;
                 poller.closeSocket(client);
                 return;

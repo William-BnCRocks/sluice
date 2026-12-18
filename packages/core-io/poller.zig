@@ -235,15 +235,32 @@ fn getWindowsSocketU32Option(sock: SocketHandle, optname: i32) u32 {
 }
 
 fn getSocketU32Option(sock: SocketHandle, optname: if (is_windows) i32 else u32) ?u32 {
+    return getU32Option(sock, if (is_windows) win_sol_socket else std.posix.SOL.SOCKET, optname);
+}
+
+fn getU32Option(sock: SocketHandle, level: i32, optname: if (is_windows) i32 else u32) ?u32 {
     var val: u32 = 0;
     var len: if (is_windows) i32 else std.posix.socklen_t = @sizeOf(u32);
     if (comptime is_windows) {
-        if (ws2.getsockopt(sock, win_sol_socket, optname, @ptrCast(&val), &len) != 0) return null;
+        if (ws2.getsockopt(sock, level, optname, @ptrCast(&val), &len) != 0) return null;
     } else {
-        const rc = std.posix.system.getsockopt(sock, std.posix.SOL.SOCKET, optname, std.mem.asBytes(&val), &len);
+        const rc = std.posix.system.getsockopt(sock, level, optname, std.mem.asBytes(&val), &len);
         if (std.posix.errno(rc) != .SUCCESS) return null;
     }
     return if (len == @sizeOf(u32)) val else null;
+}
+
+/// Read the socket's effective IPV6_V6ONLY policy. Unknown is distinct from dual-stack.
+pub fn socketIpv6Only(sock: SocketHandle) ?bool {
+    if (!isValid(sock)) return null;
+    if (comptime !is_windows and std.posix.IPV6 == void) return null;
+    const level = if (is_windows) win_ipproto_ipv6 else std.posix.IPPROTO.IPV6;
+    const opt = if (is_windows) win_ipv6_v6only else std.posix.IPV6.V6ONLY;
+    return switch (getU32Option(sock, level, opt) orelse return null) {
+        0 => false,
+        1 => true,
+        else => null,
+    };
 }
 
 pub fn setNonBlocking(sock: SocketHandle) bool {
@@ -1358,6 +1375,15 @@ pub fn disableLinger(sock: SocketHandle) bool {
     return setLingerMode(sock, .disabled);
 }
 
+/// Undo inherited linger and receive thresholds on an accepted stream.
+pub fn restoreStreamDefaults(sock: SocketHandle) bool {
+    if (!disableLinger(sock)) return false;
+    if (comptime is_windows) return true; // Winsock does not support SO_RCVLOWAT.
+    const one = std.mem.toBytes(@as(c_int, 1));
+    const rc = std.posix.system.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVLOWAT, &one, one.len);
+    return std.posix.errno(rc) == .SUCCESS;
+}
+
 /// Best effort: request a TCP reset on the next close. The caller still owns the socket.
 pub fn setResetOnClose(sock: SocketHandle) void {
     _ = setLingerMode(sock, .reset);
@@ -1530,6 +1556,20 @@ pub fn Poller(comptime max_fds: usize) type {
             }
         }
     };
+}
+
+test "socketIpv6Only reads both policies on an unbound IPv6 socket" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const rc = std.posix.system.socket(std.posix.AF.INET6, std.posix.SOCK.STREAM, 0);
+    if (std.posix.errno(rc) == .AFNOSUPPORT) return error.SkipZigTest;
+    try std.testing.expect(std.posix.errno(rc) == .SUCCESS);
+    const sock: SocketHandle = @intCast(rc);
+    defer closeSocket(sock);
+    for ([_]u32{ 0, 1 }) |value| {
+        try std.posix.setsockopt(sock, std.posix.IPPROTO.IPV6, std.posix.IPV6.V6ONLY, &std.mem.toBytes(value));
+        try std.testing.expectEqual(@as(?bool, value == 1), socketIpv6Only(sock));
+    }
+    try std.testing.expect(socketIpv6Only(invalid_socket) == null);
 }
 
 test "Windows write-only HUP preserves a backpressured half-closed reply" {

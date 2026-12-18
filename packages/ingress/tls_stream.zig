@@ -108,15 +108,13 @@ fn endpointEql(a: net.IpAddress, b: net.IpAddress) bool {
     };
 }
 
-/// Compare dial targets after IPv4-mapped address normalization. A wildcard
-/// listener also owns the loopback endpoint in its family. A remote service
-/// on the same port is valid.
-fn targetsListener(listen: net.IpAddress, upstream: net.IpAddress) bool {
+/// A wildcard also owns loopback in each family the socket accepts.
+fn targetsListener(listen: net.IpAddress, upstream: net.IpAddress, dual_stack: bool) bool {
     if (listen.getPort() != upstream.getPort()) return false;
     const local = core_io.poller.unwrapIpv4MappedIpAddress(listen);
     const target = core_io.poller.unwrapIpv4MappedIpAddress(upstream);
     if (endpointEql(local, target)) return true;
-    return isUnspecified(local) and std.meta.activeTag(local) == std.meta.activeTag(target) and
+    return isUnspecified(local) and (dual_stack or std.meta.activeTag(local) == std.meta.activeTag(target)) and
         core_io.Address.fromPeer(target).isLoopback();
 }
 
@@ -127,7 +125,8 @@ fn validateConfig(config: Config) ConfigError![]const u8 {
     if (std.mem.startsWith(u8, host, "*.")) return error.InvalidSniHost;
     if (config.upstream.getPort() == 0 or isUnspecified(core_io.poller.unwrapIpv4MappedIpAddress(config.upstream)))
         return error.InvalidUpstream;
-    if (targetsListener(config.listen, config.upstream)) return error.UpstreamIsListener;
+    // Cross-family coverage is only known once we have the actual socket.
+    if (targetsListener(config.listen, config.upstream, false)) return error.UpstreamIsListener;
     const t = config.timeouts;
     if (!validateTimeout(t.handshake_ms) or !validateTimeout(t.connect_ms) or
         !validateTimeout(t.idle_ms) or !validateTimeout(t.shutdown_ms))
@@ -215,6 +214,7 @@ pub fn Listener(comptime capacity: usize) type {
         pump: driver.Pump(capacity),
         listener: TcpListener,
         listener_open: bool,
+        dual_stack: bool,
         bound_ip: net.IpAddress,
         upstream: net.IpAddress,
         tls_min_version: tls_filter.TlsMinVersion,
@@ -265,19 +265,27 @@ pub fn Listener(comptime capacity: usize) type {
             if (activation) |set| {
                 if (comptime !posix_activation) return error.ActivationUnsupported;
                 const inherited = try findInherited(set, config.name, config.listen);
+                try self.checkBoundListener(inherited.fd, inherited.bound);
+                // Finish fallible setup before fromInheritedFd changes descriptor flags.
+                if (!core_io.poller.setNonBlocking(inherited.fd)) return error.ListenerSetupFailed;
                 self.listener = TcpListener.fromInheritedFd(inherited.fd, core_io.os_driver.fromIpAddress(inherited.bound));
-                if (!self.listener.setListenerNonBlocking()) return error.ListenerSetupFailed;
-                // Adoption is the last step that can fail; afterwards the descriptor is ours.
+                self.listener.non_blocking = true;
                 set.markAdopted(inherited.index);
             } else {
                 self.listener = try TcpListener.bindIp(io, config.listen, listen_backlog);
                 errdefer self.listener.close(io);
-                if (targetsListener(self.listener.boundIp(), config.upstream)) return error.UpstreamIsListener;
+                try self.checkBoundListener(self.listener.handle(), self.listener.boundIp());
                 if (!self.listener.setListenerNonBlocking()) return error.ListenerSetupFailed;
             }
             self.listener_open = true;
             self.bound_ip = self.listener.boundIp();
             self.pump.initInPlace();
+        }
+
+        fn checkBoundListener(self: *Self, sock: core_io.poller.SocketHandle, bound: net.IpAddress) !void {
+            self.dual_stack = bound == .ip6 and isUnspecified(bound) and
+                !(core_io.poller.socketIpv6Only(sock) orelse return error.ListenerSetupFailed);
+            if (targetsListener(bound, self.upstream, self.dual_stack)) return error.UpstreamIsListener;
         }
 
         /// Installs the configured chain as the only SNI entry and as the
@@ -308,7 +316,7 @@ pub fn Listener(comptime capacity: usize) type {
             return self.bound_ip;
         }
 
-        /// Measures the live identity: name, bound endpoint, upstream, SNI name,
+        /// Measures the live identity: name, bound endpoint and families, upstream, SNI name,
         /// public chain and TLS policy, deadlines and session capacity.
         pub fn stamp(self: *const Self) !Stamp {
             const identity = try self.ctx.measurePublicIdentity();
@@ -318,6 +326,7 @@ pub fn Listener(comptime capacity: usize) type {
             hashBytes(&h, self.name_buf[0..self.name_len]);
             h.update("listen\x00");
             hashEndpoint(&h, self.bound_ip);
+            if (self.dual_stack) h.update("dual-stack\x00");
             h.update("upstream\x00");
             hashEndpoint(&h, self.upstream);
             h.update("sni\x00");
@@ -390,6 +399,20 @@ pub fn Listener(comptime capacity: usize) type {
             }, wait_ms);
         }
     };
+}
+
+test "IPv6 wildcard covers IPv4 loopback only when dual-stack" {
+    const listen: net.IpAddress = .{ .ip6 = .unspecified(443) };
+    const v4: net.IpAddress = .{ .ip4 = .loopback(443) };
+    const mapped: net.IpAddress = .{ .ip6 = .fromIp4(v4.ip4) };
+    const remote: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 443 } };
+    for ([_]bool{ false, true }) |dual_stack| {
+        try std.testing.expectEqual(dual_stack, targetsListener(listen, v4, dual_stack));
+        try std.testing.expectEqual(dual_stack, targetsListener(listen, mapped, dual_stack));
+        try std.testing.expect(targetsListener(listen, .{ .ip6 = .loopback(443) }, dual_stack));
+        try std.testing.expect(!targetsListener(listen, .{ .ip4 = .loopback(444) }, dual_stack));
+        try std.testing.expect(!targetsListener(listen, remote, dual_stack));
+    }
 }
 
 test {
