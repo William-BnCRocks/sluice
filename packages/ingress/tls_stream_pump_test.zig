@@ -502,6 +502,36 @@ test "poll wait precedes a new handshake budget and counts against an existing o
     try std.testing.expectEqual(@as(usize, 0), h.pump.activeCount());
 }
 
+test "a poll that wakes at the drain deadline forwards no new bytes" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(1) = undefined;
+    try h.init();
+    defer h.deinit();
+    var client = try h.connect();
+    defer client.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&client, &origin);
+    try h.step(1);
+
+    try std.testing.expectEqual(@as(usize, 4), client.write("late"));
+    client.io();
+    const stop = h.now_ns + 150 * std.time.ns_per_ms;
+    try h.pump.step(std.testing.io, null, &h.ctx, h.upstream, h.timeouts, .{
+        .before_ns = h.now_ns,
+        .after_ns = stop,
+        .drain_deadline_ns = stop,
+    }, -1);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .forced_drain = 1 }, h.pump.stats());
+    var buf: [8]u8 = undefined;
+    for (0..ticks_max) |_| {
+        try std.testing.expectEqual(@as(usize, 0), origin.recv(&buf));
+        if (origin.eof) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expect(origin.eof);
+}
+
 test "handshake and idle deadlines expire only their own sessions" {
     if (comptime !build_options.enable_tls) return error.SkipZigTest;
     var h: Harness(4) = undefined;

@@ -69,9 +69,10 @@ pub const Stats = struct {
 pub const StepTime = struct {
     before_ns: i64,
     after_ns: ?i64 = null,
+    drain_deadline_ns: ?i64 = null,
 
     fn afterWait(self: StepTime, io: std.Io, timeout: i32) i64 {
-        if (timeout == 0) return self.before_ns;
+        if (timeout == 0 and self.drain_deadline_ns == null) return self.before_ns;
         return self.after_ns orelse @intCast(std.Io.Clock.awake.now(io).nanoseconds);
     }
 };
@@ -408,7 +409,12 @@ pub fn Pump(comptime capacity: usize) type {
             wait_ms: i32,
         ) StepError!void {
             const now_ns = time.before_ns;
+            if (time.drain_deadline_ns) |stop| {
+                assert(listener == null);
+                if (now_ns >= stop) return self.forceDrain();
+            }
             self.expire(timeouts, now_ns);
+            if (time.drain_deadline_ns != null and self.active == 0) return;
             if (self.accept_resume_ns) |resume_ns| {
                 if (now_ns >= resume_ns) self.accept_resume_ns = null;
             }
@@ -421,7 +427,7 @@ pub fn Pump(comptime capacity: usize) type {
                 self.register(s, i);
             }
 
-            const timeout = self.waitBudget(timeouts, now_ns, wait_ms);
+            const timeout = self.waitBudget(timeouts, time, wait_ms);
             var ready: usize = 0;
             if (self.poll.len == 0) {
                 if (timeout > 0) io.sleep(std.Io.Duration.fromMilliseconds(timeout), .awake) catch {};
@@ -432,6 +438,11 @@ pub fn Pump(comptime capacity: usize) type {
             // A client that just arrived has not spent the poll wait handshaking.
             // Existing deadlines, on the other hand, run throughout the wait.
             const ready_ns = time.afterWait(io, timeout);
+            // Readiness and the drain deadline can arrive together. Never let
+            // a late wake deliver another chunk to either socket.
+            if (time.drain_deadline_ns) |stop| {
+                if (ready_ns >= stop) return self.forceDrain();
+            }
             if (ready_ns > now_ns) self.expire(timeouts, ready_ns);
             var listener_ready = false;
             if (ready > 0) {
@@ -492,8 +503,10 @@ pub fn Pump(comptime capacity: usize) type {
             }
         }
 
-        fn waitBudget(self: *const Self, timeouts: Timeouts, now_ns: i64, wait_ms: i32) i32 {
+        fn waitBudget(self: *const Self, timeouts: Timeouts, time: StepTime, wait_ms: i32) i32 {
+            const now_ns = time.before_ns;
             var budget: i64 = if (wait_ms < 0) std.math.maxInt(i64) else wait_ms;
+            if (time.drain_deadline_ns) |stop| budget = @min(budget, nsToWaitMs(stop - now_ns));
             for (&self.sessions) |*s| {
                 if (s.phase == .free) continue;
                 // Sessions that hit the round limit continue without waiting.

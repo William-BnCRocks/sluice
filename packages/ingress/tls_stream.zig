@@ -370,18 +370,11 @@ pub fn Listener(comptime capacity: usize) type {
 
         /// Services sessions for up to `wait_ms`, accepting only while active.
         pub fn step(self: *Self, io: std.Io, wait_ms: i32) !void {
-            const now_ns = monotonicNs(io);
-            var wait = wait_ms;
-            if (self.phase == .draining) {
-                if (self.pump.activeCount() == 0) return;
-                if (now_ns >= self.drain_deadline_ns) return self.pump.forceDrain();
-                const left_ms = std.math.divCeil(i64, self.drain_deadline_ns - now_ns, std.time.ns_per_ms) catch unreachable;
-                const left: i32 = @intCast(@min(left_ms, std.math.maxInt(i32)));
-                wait = if (wait < 0) left else @min(wait, left);
-            }
             const accepting: ?*TcpListener = if (self.phase == .active) &self.listener else null;
-            try self.pump.step(io, accepting, &self.ctx, self.upstream, self.timeouts, .{ .before_ns = now_ns }, wait);
-            if (self.phase == .draining and monotonicNs(io) >= self.drain_deadline_ns) self.pump.forceDrain();
+            try self.pump.step(io, accepting, &self.ctx, self.upstream, self.timeouts, .{
+                .before_ns = monotonicNs(io),
+                .drain_deadline_ns = if (self.phase == .draining) self.drain_deadline_ns else null,
+            }, wait_ms);
         }
     };
 }
