@@ -505,9 +505,10 @@ def check_direct(binary, base, leaves):
         print("PASS backpressure, reset recovery, bounded drain and descriptor cleanup", flush=True)
 
 
-def check_interruptions(binary, base, leaves):
+def check_interruptions(binary, base, leaves, *, ipv6=False):
     with ExitStack() as stack:
-        server = Generation(stack, binary, base, leaves, (listener(stack), listener(stack)))
+        origins = listener(stack, ipv6=ipv6), listener(stack, ipv6=ipv6)
+        server = Generation(stack, binary, base, leaves, origins)
         server.activate()
         for endpoint, version in ((server.pop, TLS13), (server.smtp, TLS12)):
             check_truncated(endpoint, version)
@@ -528,24 +529,28 @@ def check_interruptions(binary, base, leaves):
         print("PASS TLS truncation and origin reset after FIN recorded separately", flush=True)
 
 
-def check_inherited_linger(binary, base, leaves):
+def check_inherited_options(binary, base, leaves, *, ipv6=False):
     with ExitStack() as stack:
-        shared = listener(stack), listener(stack)
+        shared = listener(stack, ipv6=ipv6), listener(stack, ipv6=ipv6)
+        origins = listener(stack, ipv6=ipv6), listener(stack, ipv6=ipv6)
         linger = struct.pack("ii", 1, 2)
         shared[0].setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
-        server = Generation(stack, binary, base, leaves, (listener(stack), listener(stack)),
-                            shared=shared, drain_ms=300)
+        shared[1].setsockopt(socket.SOL_SOCKET, socket.SO_RCVLOWAT, 64)
+        server = Generation(stack, binary, base, leaves, origins, shared=shared, drain_ms=300)
         server.activate()
         with server.pop.session(small_window=True) as (blocked, peer), server.smtp.session(TLS12) as other:
             peer.sendall(bytes(range(256)) * 2048)
             assert select.select([blocked], [], [], TIMEOUT)[0]
+            # The one-byte command fragment is smaller than the shared socket's
+            # receive threshold, even after TLS framing. Wait for it before sending more.
             exchange(*other)
             server.drain()
             # Closing a socket with a full send queue must not hold up its sibling.
             counts = server.stopped(forced=(1, 1))
             assert counts == (Counts(1, forced_drain=1),) * 2, counts
             assert shared[0].getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, len(linger)) == linger
-        print("PASS inherited linger cannot delay another listener's drain", flush=True)
+            assert shared[1].getsockopt(socket.SOL_SOCKET, socket.SO_RCVLOWAT) == 64
+        print("PASS inherited socket settings preserve short writes and independent drain", flush=True)
 
 
 def check_expiry(binary, base, leaves):
@@ -621,7 +626,7 @@ def run(binary, rounds):
         assert all(old != new for old, new in zip(leaves, rotated))
         check_direct(binary, base, leaves)
         check_interruptions(binary, base, leaves)
-        check_inherited_linger(binary, base, leaves)
+        check_inherited_options(binary, base, leaves)
         check_expiry(binary, base, leaves)
         before = len(os.listdir("/proc/self/fd"))
         for _ in range(rounds):
@@ -637,6 +642,8 @@ def run(binary, rounds):
                     raise
                 print("SKIP no IPv6 loopback")
             else:
+                check_interruptions(binary, base, leaves, ipv6=True)
+                check_inherited_options(binary, base, leaves, ipv6=True)
                 handover(binary, base, leaves, replacement, rotated, ipv6=True)
                 assert len(os.listdir("/proc/self/fd")) == before, "IPv6 supervisor descriptor leak"
                 print("PASS IPv6 named listener handover", flush=True)
