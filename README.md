@@ -243,10 +243,15 @@ several listeners, call `step(io, 0)` on each in turn or use short bounded waits
 
 `Config.timeouts` applies independently to each session. The defaults allow
 10 seconds for the handshake, one second to connect to the upstream and
-five minutes without activity. A client's TLS `close_notify` half-closes
-the upstream after the last request byte. If the client disappears before
-then, the relay requests a TCP reset so the service can detect incomplete
-input. On upstream EOF, the relay sends `close_notify` and keeps accepting
+five minutes without activity. If the client sends `close_notify` first,
+the relay forwards all request bytes already received to a healthy upstream
+before half-closing its write side. With TLS 1.2 the relay promptly returns
+`close_notify` without waiting for the upstream reply. TLS 1.3 allows the
+relay to keep the response direction open. If the client disappears without
+`close_notify`, the relay requests a TCP reset so the service can detect
+incomplete input.
+
+On upstream EOF, the relay sends `close_notify` and keeps accepting
 application bytes from the client, including bytes already in flight.
 With TLS 1.2, applications must not rely on continuing an upload after
 receiving `close_notify`. [RFC 5246 §7.2.1](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.2.1)
@@ -261,17 +266,25 @@ counters cover one generation and remain available until `deinit`.
 
 For a Linux handover, give each process a copy of the same listening socket.
 Pass the parsed `LISTEN_FDS` activation set to `initInPlace` with the exact
-`LISTEN_FDNAMES` name and bound address. Prepare the candidate while the old
-listener is active. Pause the old listener, then activate the candidate with
-the stamp you verified.
+`LISTEN_FDNAMES` name and bound address. Your controller must allow at most
+one acceptor per named listener. Prepare the candidate while the predecessor
+is active. Confirm the predecessor has paused that listener before activating
+the candidate with the verified stamp. Leave other listeners serving.
 
-- On success, call `beginDrain` on the old listener. A draining generation
-  cannot resume.
-- If activation fails, the candidate stays paused. Try to resume the old
-  listener with its saved stamp. If it resumes, retire the unused candidate.
-- If neither can activate, keep stepping established sessions. Prepare and
-  activate a new generation with a valid identity before draining both
-  paused generations.
+- On confirmed success, call `beginDrain` on the predecessor's listener.
+  A draining generation cannot resume.
+- If the candidate was known to be paused and explicitly rejects activation,
+  it stays paused. Try to resume the predecessor with its saved stamp.
+  If it resumes, retire the unused candidate.
+- If the result is unknown, including when another process's reply is lost,
+  keep the predecessor paused. A stamp, a timeout or a failed retry cannot
+  prove the candidate stopped accepting. If the controller confirms that
+  the exact candidate is active, it can proceed with the handover. To roll
+  back, first confirm that the same candidate is paused, has drained or is
+  gone with all accepting copies of its listening socket closed.
+- If both generations are confirmed paused and neither can activate, keep
+  stepping established sessions. Prepare and activate a new generation
+  with a valid identity before draining both paused generations.
 
 Keep stepping each draining generation until `isDrained()` before calling
 `deinit`. Existing connections retain their original upstream until they

@@ -626,6 +626,50 @@ def handover(binary, base, leaves, replacement, rotated, *, ipv6=False):
         b.stopped(clean=(2, 1))
 
 
+def check_lost_activation_reply(binary, base, leaves, replacement, rotated):
+    with ExitStack() as stack:
+        shared = listener(stack), listener(stack)
+        old = listener(stack), listener(stack)
+        new = listener(stack), listener(stack)
+        a = Generation(stack, binary, base, leaves, old, shared=shared)
+        b = Generation(stack, binary, replacement, rotated, new, shared=shared)
+        a.activate()
+        b.baseline = len(os.listdir(f"/proc/{b.proc.pid}/fd"))
+        with a.pop.orderly() as existing, a.smtp.orderly(TLS12) as sibling:
+            a.command(b"o", "pop paused")
+            b.proc.stdin.write(b"r")
+            b.line()  # Discard the activation reply to simulate its loss.
+            with b.pop.orderly() as candidate:
+                b.command(b"x", "stale")
+                # A rejected retry leaves an active candidate accepting.
+                with b.pop.orderly() as fresh:
+                    exchange(*fresh)
+                exchange(*existing)
+                with a.smtp.orderly() as fresh:
+                    exchange(*fresh, b"EHLO test", b"250")
+                b.command(b"o", "pop paused")
+                held = sockets(b.proc.pid)
+                with a.pop.connect() as queued, context(TLS13).wrap_socket(
+                        queued, server_hostname=POP, do_handshake_on_connect=False, suppress_ragged_eofs=False) as client:
+                    # Drive the candidate while the next client waits in the backlog.
+                    exchange(*candidate, b"STAT")
+                    assert sockets(b.proc.pid) == held, "paused candidate accepted TCP"
+                    a.command(b"r", "pop active")
+                    client.do_handshake()
+                    assert client.getpeercert(binary_form=True) == a.pop.leaf
+                    with a.pop.accept() as peer:
+                        exchange(client, peer)
+                        finish(client, peer)
+                exchange(*candidate)
+                exchange(*existing, b"STAT")
+                exchange(*sibling, b"NOOP", b"250")
+                quiet(*old, *new)
+        for server, clean in ((b, (2, 0)), (a, (2, 2))):
+            server.settled()
+            server.drain()
+            server.stopped(clean=clean)
+
+
 def run(binary, rounds):
     with TemporaryDirectory() as directory:
         base = Path(directory)
@@ -639,6 +683,9 @@ def run(binary, rounds):
         check_inherited_options(binary, base, leaves)
         check_expiry(binary, base, leaves)
         before = len(os.listdir("/proc/self/fd"))
+        check_lost_activation_reply(binary, base, leaves, replacement, rotated)
+        assert len(os.listdir("/proc/self/fd")) == before, "supervisor descriptor leak"
+        print("PASS lost activation reply and per-listener rollback", flush=True)
         for _ in range(rounds):
             handover(binary, base, leaves, replacement, rotated)
             assert len(os.listdir("/proc/self/fd")) == before, "supervisor descriptor leak"
