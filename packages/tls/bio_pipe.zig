@@ -47,6 +47,16 @@ pub const ReadResult = union(enum) {
     failed,
 };
 
+/// Outcome of `BioPipe.shutdownChecked`.
+pub const ShutdownResult = enum(u8) {
+    /// close_notify is written to the outbound memory BIO (now or earlier).
+    sent = 0,
+    /// The outbound memory BIO is full; drain ciphertext, then call again.
+    want_write = 1,
+    /// No close_notify can follow; the write direction is unusable.
+    failed = 2,
+};
+
 pub const BioPipe = if (build_options.enable_tls) struct {
     role: Role,
     state: State = .handshaking,
@@ -228,6 +238,30 @@ pub const BioPipe = if (build_options.enable_tls) struct {
         if (self.ssl) |ssl| {
             _ = c.SSL_shutdown(ssl);
         }
+    }
+
+    /// Answers a close_notify the peer already sent by writing ours into the
+    /// outbound memory BIO. One `SSL_shutdown` call per invocation; it never
+    /// reads records, so it needs a close_notify that `readPlain` reported as
+    /// `.eof`. AWS-LC returns 1 without sending mid-handshake, under quiet
+    /// shutdown, and records a fatal alert as a received shutdown too, so each
+    /// of those fails here instead. `.sent` repeats once sent, also after
+    /// `shutdownBestEffort` queued the alert.
+    pub fn shutdownChecked(self: *BioPipe) ShutdownResult {
+        if (self.state != .established or self.read_failed or self.write_failed) return .failed;
+        const ssl = self.ssl orelse return .failed;
+        if (c.SSL_get_quiet_shutdown(ssl) != 0) return .failed;
+        if ((c.SSL_get_shutdown(ssl) & c.SSL_RECEIVED_SHUTDOWN) == 0) return .failed;
+
+        const rc = c.SSL_shutdown(ssl);
+        if (rc == 1) {
+            assert((c.SSL_get_shutdown(ssl) & c.SSL_SENT_SHUTDOWN) != 0);
+            return .sent;
+        }
+        // 0 is a one-way shutdown, impossible once the peer's close is in.
+        if (rc < 0 and c.SSL_get_error(ssl, rc) == c.SSL_ERROR_WANT_WRITE) return .want_write;
+        self.write_failed = true;
+        return .failed;
     }
 
     /// Returns the peer X.509 verification result code from `SSL_get_verify_result`.
