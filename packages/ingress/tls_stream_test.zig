@@ -329,16 +329,20 @@ test "independent preparations on one inherited socket share a stamp and hand ov
     try stepBoth(io, old, new, 5);
     try t.expectEqual(@as(usize, 0), new.activeCount());
 
-    // Hand over: the candidate is activated with the stamp measured on the old
-    // generation, then the old one drains; new sessions reach only the candidate.
+    // Both generations must leave the next connection in the backlog until
+    // the candidate takes ownership with the predecessor's stamp.
+    old.pause();
+    var second = try core_io.os_driver.TcpStream.connectIp(io, shared.ip());
+    defer second.close(io);
+    try stepBoth(io, old, new, 5);
+    try t.expectEqual(@as(usize, 1), old.activeCount());
+    try t.expectEqual(@as(usize, 0), new.activeCount());
     try new.activate(io, try old.stamp());
     old.beginDrain(io);
     try t.expect(!core_io.listen_fds.isFdOpenPosix(old_fd) or old_fd == new_fd);
     try t.expect(!old.isDrained());
     try t.expectError(error.Draining, old.activate(io, try old.stamp()));
     old.pause();
-    var second = try core_io.os_driver.TcpStream.connectIp(io, shared.ip());
-    defer second.close(io);
     try stepUntilActive(io, new, 1);
     try stepBoth(io, old, new, 5);
     try t.expectEqual(@as(usize, 1), old.activeCount());

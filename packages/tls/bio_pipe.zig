@@ -51,9 +51,10 @@ pub const ReadResult = union(enum) {
 pub const ShutdownResult = enum(u8) {
     /// close_notify is written to the outbound memory BIO (now or earlier).
     sent = 0,
-    /// The outbound memory BIO is full; drain ciphertext, then call again.
+    /// Drain ciphertext from the outbound BIO before retrying.
     want_write = 1,
-    /// No close_notify can follow; the write direction is unusable.
+    /// The peer close was not verified or the reply failed. A failed TLS
+    /// write latches write_failed. A premature call leaves the pipe intact.
     failed = 2,
 };
 
@@ -240,13 +241,10 @@ pub const BioPipe = if (build_options.enable_tls) struct {
         }
     }
 
-    /// Answers a close_notify the peer already sent by writing ours into the
-    /// outbound memory BIO. One `SSL_shutdown` call per invocation; it never
-    /// reads records, so it needs a close_notify that `readPlain` reported as
-    /// `.eof`. AWS-LC returns 1 without sending mid-handshake, under quiet
-    /// shutdown, and records a fatal alert as a received shutdown too, so each
-    /// of those fails here instead. `.sent` repeats once sent, also after
-    /// `shutdownBestEffort` queued the alert.
+    /// Call after `readPlain` reports `.eof` to queue a reciprocal close_notify.
+    /// AWS-LC can report success without sending during the handshake or
+    /// quiet shutdown. A fatal alert also sets SSL_RECEIVED_SHUTDOWN.
+    /// Check those states before asking TLS to send or resume the reply.
     pub fn shutdownChecked(self: *BioPipe) ShutdownResult {
         if (self.state != .established or self.read_failed or self.write_failed) return .failed;
         const ssl = self.ssl orelse return .failed;
