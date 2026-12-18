@@ -563,7 +563,10 @@ def check_expiry(binary, base, leaves):
             eof(client)
         origins[0].listen(32)
         with server.pop.session() as (client, peer):
+            marker = b"NOOP\r\n"
             start = time.monotonic()
+            client.sendall(marker)
+            expect(peer, marker)
             eof(client)
             eof(peer)
             elapsed = time.monotonic() - start

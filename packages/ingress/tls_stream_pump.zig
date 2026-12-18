@@ -65,14 +65,27 @@ pub const Stats = struct {
 };
 
 /// The caller supplies the sample used for calculating the poll deadline.
-/// Replay can also supply the wake time. Live polling refreshes it after waiting.
+/// Replay fixes all samples after the wait at `after_ns`.
 pub const StepTime = struct {
     before_ns: i64,
     after_ns: ?i64 = null,
     drain_deadline_ns: ?i64 = null,
 
-    fn afterWait(self: StepTime, io: std.Io) i64 {
+    fn sample(self: StepTime, io: std.Io) i64 {
         return self.after_ns orelse @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+    }
+};
+
+/// Ordinary transfers share the wake time. Only a hard drain needs a fresh
+/// sample before each session and between transfer rounds.
+const BatchTime = struct {
+    io: std.Io,
+    step: StepTime,
+    ready_ns: i64,
+
+    fn drainDue(self: *const BatchTime) bool {
+        const stop = self.step.drain_deadline_ns orelse return false;
+        return self.step.sample(self.io) >= stop;
     }
 };
 
@@ -441,9 +454,8 @@ pub fn Pump(comptime capacity: usize) type {
                 ready = self.poll.wait(timeout);
             }
 
-            // A client that just arrived has not spent the poll wait handshaking.
-            // Existing deadlines, on the other hand, run throughout the wait.
-            const ready_ns = time.afterWait(io);
+            // Even a zero-budget poll can cross a deadline.
+            const ready_ns = time.sample(io);
             // Readiness and the drain deadline can arrive together. Never let
             // a late wake deliver another chunk to either socket.
             if (time.drain_deadline_ns) |stop| {
@@ -476,12 +488,13 @@ pub fn Pump(comptime capacity: usize) type {
                 }
             }
 
+            const batch: BatchTime = .{ .io = io, .step = time, .ready_ns = ready_ns };
             for (&self.sessions) |*s| {
                 if (s.phase == .free or !s.wake) continue;
-                self.service(s, upstream, ready_ns);
+                self.service(s, upstream, &batch) catch return self.forceDrain();
             }
 
-            if (listener_ready and accepting) try self.acceptReady(listener.?, ctx, ready_ns);
+            if (listener_ready and accepting) try self.acceptReady(listener.?, ctx, &batch);
         }
 
         fn register(self: *Self, s: *Session, index: usize) void {
@@ -539,9 +552,11 @@ pub fn Pump(comptime capacity: usize) type {
             }
         }
 
-        fn service(self: *Self, s: *Session, upstream: std.Io.net.IpAddress, now_ns: i64) void {
-            const done = self.drive(s, upstream, now_ns) catch |err| {
+        fn service(self: *Self, s: *Session, upstream: std.Io.net.IpAddress, batch: *const BatchTime) error{DrainDue}!void {
+            if (batch.drainDue()) return error.DrainDue;
+            const done = self.drive(s, upstream, batch) catch |err| {
                 switch (err) {
+                    error.DrainDue => return error.DrainDue,
                     error.TlsFailed => {
                         self.totals.tls_failures +|= 1;
                         s.flushBestEffort();
@@ -560,7 +575,8 @@ pub fn Pump(comptime capacity: usize) type {
         }
 
         /// Moves bounded work for one session. Returns true once both directions completed.
-        fn drive(self: *Self, s: *Session, upstream: std.Io.net.IpAddress, now_ns: i64) SessionError!bool {
+        fn drive(self: *Self, s: *Session, upstream: std.Io.net.IpAddress, batch: *const BatchTime) (SessionError || error{DrainDue})!bool {
+            const now_ns = batch.ready_ns;
             if (s.client_err) return error.ClientFailed;
             if (s.phase == .connecting) {
                 if (s.origin_wr or s.origin_err) switch (nb_connect.pollConnectNonBlocking(s.origin)) {
@@ -572,6 +588,7 @@ pub fn Pump(comptime capacity: usize) type {
 
             var round: u8 = 0;
             while (round < rounds_per_step_max) : (round += 1) {
+                if (round != 0 and batch.drainDue()) return error.DrainDue;
                 var moved = try self.readClient(s, now_ns);
                 if (s.phase == .handshake) {
                     switch (s.tls.stepHandshake()) {
@@ -654,16 +671,16 @@ pub fn Pump(comptime capacity: usize) type {
             }
         }
 
-        fn acceptReady(self: *Self, listener: *core_io.os_driver.TcpListener, ctx: *Context, now_ns: i64) StepError!void {
+        fn acceptReady(self: *Self, listener: *core_io.os_driver.TcpListener, ctx: *Context, batch: *const BatchTime) StepError!void {
             var accepted: usize = 0;
             while (accepted < accepts_per_step_max and self.active < capacity) : (accepted += 1) {
                 switch (poller.acceptPeerNonBlocking(listener.handle())) {
-                    .accepted => |peer| self.openSession(peer.handle, ctx, now_ns),
+                    .accepted => |peer| self.openSession(peer.handle, ctx, batch.step.sample(batch.io)),
                     .would_block => return,
                     .err => |kind| switch (kind) {
                         .resource_exhausted => {
                             self.totals.accept_backoffs +|= 1;
-                            self.accept_resume_ns = now_ns +| msToNs(accept_backoff_ms);
+                            self.accept_resume_ns = batch.step.sample(batch.io) +| msToNs(accept_backoff_ms);
                             return;
                         },
                         .listener_invalid => return error.ListenerInvalid,

@@ -158,6 +158,18 @@ const Origin = struct {
     }
 };
 
+const StepClock = struct {
+    samples: []const i64,
+
+    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        std.debug.assert(clock == .awake);
+        const self: *StepClock = @ptrCast(@alignCast(userdata.?));
+        const ns = self.samples[0];
+        self.samples = self.samples[1..];
+        return .fromNanoseconds(ns);
+    }
+};
+
 fn Harness(comptime capacity: usize) type {
     return struct {
         const Self = @This();
@@ -216,8 +228,21 @@ fn Harness(comptime capacity: usize) type {
         }
 
         fn stepAt(self: *Self, time: driver.StepTime, wait_ms: i32) !void {
+            try self.stepIo(std.testing.io, time, wait_ms);
+        }
+
+        fn stepWithClock(self: *Self, samples: []const i64, stop: ?i64) !void {
+            var clock: StepClock = .{ .samples = samples };
+            var vtable = std.Io.failing.vtable.*;
+            vtable.now = StepClock.now;
+            const io: std.Io = .{ .userdata = &clock, .vtable = &vtable };
+            try self.stepIo(io, .{ .before_ns = self.now_ns, .drain_deadline_ns = stop }, 0);
+            try std.testing.expectEqual(@as(usize, 0), clock.samples.len);
+        }
+
+        fn stepIo(self: *Self, io: std.Io, time: driver.StepTime, wait_ms: i32) !void {
             const listener = if (self.accepting) &self.front else null;
-            try self.pump.step(std.testing.io, listener, &self.ctx, self.upstream, self.timeouts, time, wait_ms);
+            try self.pump.step(io, listener, &self.ctx, self.upstream, self.timeouts, time, wait_ms);
             try self.assertInvariants();
         }
 
@@ -672,6 +697,37 @@ test "poll wait precedes a new handshake budget and counts against an existing o
     try std.testing.expectEqual(@as(usize, 0), h.pump.activeCount());
 }
 
+test "each handshake starts at its own accept within a busy step" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(2) = undefined;
+    try h.init();
+    defer h.deinit();
+    h.timeouts.handshake_ms = 200;
+    var first = try h.connect();
+    defer first.deinit();
+    var second = try h.connect();
+    defer second.deinit();
+
+    const a = h.now_ns + 250 * std.time.ns_per_ms;
+    const b = a + 50 * std.time.ns_per_ms;
+    try h.stepWithClock(&.{ h.now_ns, a, b }, null);
+    try std.testing.expectEqual(a, h.pump.sessions[0].phase_start_ns);
+    try std.testing.expectEqual(b, h.pump.sessions[1].phase_start_ns);
+
+    // A normal continuation only samples at wake. A stale start would
+    // already have expired both handshakes here.
+    h.now_ns = b;
+    h.pump.sessions[0].again = true;
+    try h.stepWithClock(&.{b}, null);
+    try std.testing.expectEqual(@as(usize, 2), h.pump.activeCount());
+    h.now_ns = a + 200 * std.time.ns_per_ms;
+    try h.step(0);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 2, .handshake_timeouts = 1 }, h.pump.stats());
+    h.now_ns = b + 200 * std.time.ns_per_ms;
+    try h.step(0);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 2, .handshake_timeouts = 2 }, h.pump.stats());
+}
+
 test "idle expiry wins over readable client data on a zero-budget poll" {
     if (comptime !build_options.enable_tls) return error.SkipZigTest;
     for ([_]i32{ 0, 100 }) |wait_ms| {
@@ -748,6 +804,72 @@ test "a poll that wakes at the drain deadline forwards no new bytes" {
         std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
     }
     try std.testing.expect(origin.eof);
+}
+
+test "drain deadline between ready sessions also closes sleeping slots" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(3) = undefined;
+    try h.init();
+    defer h.deinit();
+    var first = try h.connect();
+    defer first.deinit();
+    var second = try h.connect();
+    defer second.deinit();
+    var silent = try h.connect();
+    defer silent.deinit();
+    try h.step(0);
+    try std.testing.expectEqual(@as(usize, 3), h.pump.activeCount());
+
+    // Both ready handshakes would fail immediately. Only the first may run.
+    for (h.pump.sessions[0..2]) |*s| {
+        const bad = "EHLO not-tls\r\n\r\n";
+        try std.testing.expectEqual(bad.len, s.tls.feedRaw(bad));
+        s.again = true;
+    }
+    h.accepting = false;
+    const stop = h.now_ns + 2;
+    try h.stepWithClock(&.{ h.now_ns, stop - 1, stop }, stop);
+    const expected: driver.Stats = .{ .accepted = 3, .tls_failures = 1, .forced_drain = 2 };
+    try std.testing.expectEqualDeep(expected, h.pump.stats());
+    h.pump.forceDrain();
+    try std.testing.expectEqualDeep(expected, h.pump.stats());
+}
+
+test "drain deadline between transfer rounds leaves the next TLS record unsent" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(1) = undefined;
+    try h.init();
+    defer h.deinit();
+    var client = try h.connect();
+    defer client.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&client, &origin);
+    const s = &h.pump.sessions[0];
+
+    // The first round sends the staged record. The next would drain the BIO.
+    try std.testing.expect(try s.tls.tryWriteRecord("first"));
+    s.down_off = 0;
+    s.down_len = s.tls.drainRaw(&s.down);
+    try std.testing.expect(s.down_len > 0);
+    try std.testing.expect(try s.tls.tryWriteRecord("late"));
+    s.again = true;
+    h.accepting = false;
+    const stop = h.now_ns + 2;
+    try h.stepWithClock(&.{ h.now_ns, stop - 1, stop }, stop);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .forced_drain = 1 }, h.pump.stats());
+
+    for (0..ticks_max) |_| {
+        client.io();
+        if (client.tcp_eof) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    } else return error.Stalled;
+    var got: [16]u8 = undefined;
+    switch (client.pipe.readPlain(&got)) {
+        .bytes => |n| try std.testing.expectEqualStrings("first", got[0..n]),
+        else => return error.MissingFirstRecord,
+    }
+    try std.testing.expect(client.pipe.readPlain(&got) == .failed);
 }
 
 test "handshake and idle deadlines expire only their own sessions" {

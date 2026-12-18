@@ -201,6 +201,13 @@ or PROXY header and negotiates no HTTP ALPN. Keep the plaintext hop on a
 trusted network. Protocols that upgrade a plaintext connection with STARTTLS
 need a different endpoint.
 
+Sluice checks for a route back to the listener during setup. For a wildcard
+listener with a same-port upstream, it checks whether the OS can bind the
+upstream address locally on an ephemeral port. The check never listens or
+connects. If the host allows binding nonlocal addresses, use a specific
+listen address or a different upstream port. Prepare a new generation
+when the host's interface addresses change.
+
 The [Linux loopback example](examples/tls-stream/main.zig) takes a PEM chain
 and private key in the same bundle. With a TCP service on port 2525 and a
 certificate covering `mail.example.com`, run
