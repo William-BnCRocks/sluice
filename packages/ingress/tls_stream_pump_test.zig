@@ -278,22 +278,23 @@ fn Harness(comptime capacity: usize) type {
                 const active = s.phase != .free;
                 if (active) live += 1;
                 const has_client = poller.isValid(s.client);
+                try std.testing.expectEqual(has_client, s.tls.pipe.ssl != null);
+                try std.testing.expectEqual(has_client, s.tls.pipe.net_bio != null);
                 if (has_client) {
+                    try std.testing.expect(active);
                     try std.testing.expect(s.tls.pipe.role == .server);
                     const state: tls.bio_pipe.State = if (s.phase == .handshake) .handshaking else .established;
                     try std.testing.expectEqual(state, s.tls.pipe.state);
-                }
-                // Only a verified close_notify lets an active session retire its client early.
-                // A TLS 1.2 client-first close must retire it once client output drains.
-                const drained = s.down_off == s.down_len and s.tls.pendingRawBytes() == 0;
-                if (!active or (s.client_close == .tls12_first and drained)) try std.testing.expect(!has_client);
-                if (active and !has_client) {
+                    // A TLS 1.2 client-first close must retire the client once output drains.
+                    if (s.client_close == .tls12_first and s.down_off == s.down_len)
+                        try std.testing.expect(s.tls.pendingRawBytes() > 0);
+                } else if (active) {
                     try std.testing.expect(s.client_close != .none and s.down_off == s.down_len);
+                    if (s.client_close == .received)
+                        try std.testing.expect(s.client_io == .client_failed or s.client_io == .tls_failed);
                     try std.testing.expect(!s.client_rd and !s.client_want_rd and !s.client_wr_blocked);
                 }
                 try std.testing.expectEqual(s.phase == .connecting or s.phase == .open, poller.isValid(s.origin));
-                try std.testing.expectEqual(has_client, s.tls.pipe.ssl != null);
-                try std.testing.expectEqual(has_client, s.tls.pipe.net_bio != null);
                 for ([_]SocketHandle{ s.client, s.origin }) |sock| {
                     if (!poller.isValid(sock)) continue;
                     try std.testing.expect(sock != self.front.handle() and sock != self.origin_listener.handle());

@@ -312,12 +312,14 @@ test "independent preparations on one inherited socket share a stamp and hand ov
     defer t.allocator.destroy(new);
     const old_fd = try shared.dup();
     var old_set = try listen_fds.ActivationSet.fromSlice(&.{.{ .fd = old_fd, .name = "edge" }});
+    defer _ = old_set.closeUnusedPosix();
     try old.initInPlace(io, cfg, &old_set, pem.cert, pem.key);
     defer old.deinit(io);
     try t.expect(old_set.isAdopted(0));
     try t.expectEqual(@as(u32, 0), old_set.closeUnusedPosix());
     const new_fd = try shared.dup();
     var new_set = try listen_fds.ActivationSet.fromSlice(&.{.{ .fd = new_fd, .name = "edge" }});
+    defer _ = new_set.closeUnusedPosix();
     try new.initInPlace(io, cfg, &new_set, pem.cert, pem.key);
     defer new.deinit(io);
     try t.expectEqual(try old.stamp(), try new.stamp());
@@ -375,6 +377,7 @@ test "stamp changes with every identity input and activation refuses a changed i
     const candidate = try t.allocator.create(Listener);
     defer t.allocator.destroy(candidate);
     var cand_set = try listen_fds.ActivationSet.fromSlice(&.{.{ .fd = try shared.dup(), .name = "edge" }});
+    defer _ = cand_set.closeUnusedPosix();
     try candidate.initInPlace(io, base, &cand_set, pem.cert, pem.key);
     defer candidate.deinit(io);
     const expected = try candidate.stamp();
