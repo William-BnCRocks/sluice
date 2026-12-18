@@ -283,9 +283,14 @@ fn Harness(comptime capacity: usize) type {
                     const state: tls.bio_pipe.State = if (s.phase == .handshake) .handshaking else .established;
                     try std.testing.expectEqual(state, s.tls.pipe.state);
                 }
-                const released = s.client_close == .tls12_first and s.down_off == s.down_len and s.tls.pendingRawBytes() == 0;
-                try std.testing.expectEqual(active and !released, has_client);
-                if (released) try std.testing.expect(!s.client_rd and !s.client_want_rd and !s.client_wr_blocked);
+                // Only a verified close_notify lets an active session retire its client early.
+                // A TLS 1.2 client-first close must retire it once client output drains.
+                const drained = s.down_off == s.down_len and s.tls.pendingRawBytes() == 0;
+                if (!active or (s.client_close == .tls12_first and drained)) try std.testing.expect(!has_client);
+                if (active and !has_client) {
+                    try std.testing.expect(s.client_close != .none and s.down_off == s.down_len);
+                    try std.testing.expect(!s.client_rd and !s.client_want_rd and !s.client_wr_blocked);
+                }
                 try std.testing.expectEqual(s.phase == .connecting or s.phase == .open, poller.isValid(s.origin));
                 try std.testing.expectEqual(has_client, s.tls.pipe.ssl != null);
                 try std.testing.expectEqual(has_client, s.tls.pipe.net_bio != null);
@@ -454,29 +459,59 @@ test "server-first greeting, fragmented duplex transfer, and client close_notify
 
 test "TLS 1.2 answers a client close while the verified upload waits and drains the origin to EOF" {
     if (comptime !build_options.enable_tls) return error.SkipZigTest;
-    try checkVerifiedUpload(.none, .eof);
+    try checkVerifiedUpload(.tls1_2, .client_first, .none, .eof);
 }
 
 test "TLS 1.2 client send failure preserves verified upload and yields to later terminal failures" {
     if (comptime !build_options.enable_tls) return error.SkipZigTest;
-    try checkVerifiedUpload(.send, .eof);
-    try checkVerifiedUpload(.send, .origin_error);
-    try checkVerifiedUpload(.send, .timeout);
+    try checkVerifiedUpload(.tls1_2, .client_first, .send, .eof);
+    try checkVerifiedUpload(.tls1_2, .client_first, .send, .origin_error);
+    try checkVerifiedUpload(.tls1_2, .client_first, .send, .timeout);
 }
 
 test "TLS 1.2 poll error on a blocked reciprocal alert preserves the verified upload" {
     if (comptime !build_options.enable_tls or @import("builtin").os.tag != .linux) return error.SkipZigTest;
-    try checkVerifiedUpload(.poll, .eof);
+    try checkVerifiedUpload(.tls1_2, .client_first, .poll, .eof);
 }
 
 test "TLS 1.2 failed reciprocal alert generation preserves the verified upload" {
     if (comptime !build_options.enable_tls) return error.SkipZigTest;
-    try checkVerifiedUpload(.shutdown, .eof);
+    try checkVerifiedUpload(.tls1_2, .client_first, .shutdown, .eof);
 }
 
-fn checkVerifiedUpload(failure: enum { none, send, poll, shutdown }, end: enum { eof, origin_error, timeout }) !void {
+test "TLS 1.3 client failure after a verified close_notify delivers the upload and discards the response" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    try checkVerifiedUpload(.tls1_3, .client_first, .send, .eof);
+    try checkVerifiedUpload(.tls1_3, .client_first, .send, .origin_error);
+    try checkVerifiedUpload(.tls1_3, .client_first, .send, .timeout);
+    if (@import("builtin").os.tag != .linux) return;
+    try checkVerifiedUpload(.tls1_3, .client_first, .poll, .eof);
+    try checkVerifiedUpload(.tls1_3, .client_first, .poll, .timeout);
+}
+
+test "client failure after origin EOF and a verified client close_notify still delivers the upload" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    for ([_]tls.ctx.MinVersion{ .tls1_2, .tls1_3 }) |version| {
+        try checkVerifiedUpload(version, .origin_first, .send, .eof);
+        try checkVerifiedUpload(version, .origin_first, .send, .origin_error);
+        if (@import("builtin").os.tag == .linux) try checkVerifiedUpload(version, .origin_first, .poll, .eof);
+    }
+}
+
+/// A verified close_notify obliges delivery of the buffered upload with FIN
+/// even when client output fails. Only a TLS 1.2 client-first close is
+/// answered at once; otherwise the close is `.received`.
+fn checkVerifiedUpload(
+    version: tls.ctx.MinVersion,
+    close: enum { client_first, origin_first },
+    failure: enum { none, send, poll, shutdown },
+    end: enum { eof, origin_error, timeout },
+) !void {
+    const answered = version == .tls1_2 and close == .client_first;
+    std.debug.assert(answered or failure == .send or failure == .poll);
+    std.debug.assert(close == .client_first or end != .timeout);
     var h: Harness(1) = undefined;
-    try h.initVersion(.tls1_2);
+    try h.initVersion(version);
     defer h.deinit();
     h.timeouts.shutdown_ms = 5;
     var client = try h.connect();
@@ -487,10 +522,20 @@ fn checkVerifiedUpload(failure: enum { none, send, poll, shutdown }, end: enum {
     const s = &h.pump.sessions[0];
     try waitReady(s.origin, .write);
     try h.step(0);
-    try std.testing.expect(s.phase == .open and s.tls.mustAnswerCloseNotify());
+    try std.testing.expect(s.phase == .open);
+    try std.testing.expectEqual(version == .tls1_2, s.tls.mustAnswerCloseNotify());
+    if (close == .origin_first) {
+        // Hold the pump's close_notify so the client alert arrives with output queued.
+        s.client_wr_blocked = true;
+        poller.shutdownWrite(origin.sock);
+        try waitReady(s.origin, .read);
+        try h.step(0);
+        try std.testing.expect(s.origin_eof and s.client_close == .none and s.down_off < s.down_len);
+    }
 
-    // Stage upload and alert together, with an already readable response.
-    // Replay would_block until the next poll instead of relying on TCP buffer sizes.
+    // Stage upload and alert together, with an already readable response or
+    // an earlier origin EOF. Replay would_block until the next poll instead
+    // of relying on TCP buffer sizes.
     var upload: [15000]u8 = undefined;
     for (&upload, 0..) |*b, i| b.* = pattern(6, i);
     var chunks = std.mem.window(u8, &upload, 4096, 4096);
@@ -499,7 +544,7 @@ fn checkVerifiedUpload(failure: enum { none, send, poll, shutdown }, end: enum {
     while (client.pipe.pendingCiphertext() > 0) {
         const n = client.pipe.drainCiphertext(&client.wire);
         try std.testing.expect(n > 0);
-        if (failure == .send and client.pipe.pendingCiphertext() == 0) {
+        if (failure == .send and close == .client_first and client.pipe.pendingCiphertext() == 0) {
             // Complete the alert on a readable socket. The same readiness
             // must not drive another read after the failed write releases it.
             try std.testing.expectEqual(n - 1, s.tls.feedRaw(client.wire[0 .. n - 1]));
@@ -515,11 +560,14 @@ fn checkVerifiedUpload(failure: enum { none, send, poll, shutdown }, end: enum {
         .send, .shutdown => {
             // Leave ciphertext in both queues. Break only the output side
             // so the staged upload and close_notify can still be verified.
-            try std.testing.expect(try s.tls.tryWriteRecord("sealed"));
-            s.down_off = 0;
-            s.down_len = s.tls.drainRaw(&s.down);
-            try std.testing.expect(s.down_len > 0);
-            try std.testing.expect(try s.tls.tryWriteRecord("queued"));
+            // After origin EOF the pump's own close_notify is already queued.
+            if (close == .client_first) {
+                try std.testing.expect(try s.tls.tryWriteRecord("sealed"));
+                s.down_off = 0;
+                s.down_len = s.tls.drainRaw(&s.down);
+                try std.testing.expect(s.down_len > 0);
+                try std.testing.expect(try s.tls.tryWriteRecord("queued"));
+            }
             if (failure == .send) {
                 try std.testing.expect(poller.shutdownWriteChecked(s.client));
             } else {
@@ -531,15 +579,27 @@ fn checkVerifiedUpload(failure: enum { none, send, poll, shutdown }, end: enum {
     }
     s.origin_wr_blocked = true;
     const reply = "queued response bytes";
-    try std.testing.expectEqual(reply.len, origin.send(reply));
-    try waitReady(s.origin, .read);
+    if (close == .client_first) {
+        try std.testing.expectEqual(reply.len, origin.send(reply));
+        try waitReady(s.origin, .read);
+    } else {
+        // A writable client takes the pump's close_notify unless output was broken.
+        s.again = true;
+    }
     try h.step(0);
-    try std.testing.expect(s.client_close == .tls12_first and !s.origin_eof and !s.origin_wr_shut);
+    const verified: @TypeOf(s.client_close) = if (answered) .tls12_first else .received;
+    try std.testing.expectEqual(verified, s.client_close);
+    try std.testing.expect(s.origin_eof == (close == .origin_first) and !s.origin_wr_shut);
     try std.testing.expectEqualSlices(u8, &upload, s.up[s.up_off..s.up_len]);
     try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1 }, h.pump.stats());
     if (failure == .poll) {
-        // Linux reports a reset as POLLERR even with only write interest.
-        try std.testing.expect(s.client_wr_blocked and s.down_off < s.down_len);
+        if (close == .client_first) {
+            // Linux reports a reset as POLLERR even with only write interest.
+            try std.testing.expect(s.client_wr_blocked and s.down_off < s.down_len);
+        } else {
+            // Client output is complete. Only the upload is still pending.
+            try std.testing.expect(poller.isValid(s.client) and s.down_off == s.down_len and s.tls.pendingRawBytes() == 0);
+        }
         poller.setResetOnClose(client.sock);
         client.close();
         try waitReady(s.client, .read);
@@ -569,10 +629,16 @@ fn checkVerifiedUpload(failure: enum { none, send, poll, shutdown }, end: enum {
         try std.testing.expect(h.pump.poll.entry(0).err and !poller.isValid(s.client));
         try h.step(0);
     }
-    try std.testing.expectEqual(@as(usize, 1), h.pump.poll.len);
-    try std.testing.expectEqual(s.origin, h.pump.poll.entry(0).sock);
-    try std.testing.expect(s.origin_wr_shut and !s.origin_eof);
-    try std.testing.expectEqual(h.now_ns, s.shutdown_start_ns);
+    if (close == .origin_first) {
+        // The shutdown wait from origin EOF yields to the pending upload,
+        // and delivering it with FIN finishes the session.
+        try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .client_errors = 1 }, h.pump.stats());
+    } else {
+        try std.testing.expectEqual(@as(usize, 1), h.pump.poll.len);
+        try std.testing.expectEqual(s.origin, h.pump.poll.entry(0).sock);
+        try std.testing.expect(s.origin_wr_shut and !s.origin_eof);
+        try std.testing.expectEqual(h.now_ns, s.shutdown_start_ns);
+    }
     var received: usize = 0;
     for (0..ticks_max) |_| {
         try waitReady(origin.sock, .read);
@@ -588,7 +654,9 @@ fn checkVerifiedUpload(failure: enum { none, send, poll, shutdown }, end: enum {
         }
     } else return error.Stalled;
     try std.testing.expectEqual(upload.len, received);
+    if (close == .origin_first) return;
     try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1 }, h.pump.stats());
+    // The response after a released client is discarded, never sealed.
     try std.testing.expectEqual(reply.len, origin.send(reply));
     if (end == .timeout) {
         const deadline = h.now_ns + 5 * std.time.ns_per_ms;
@@ -612,6 +680,63 @@ fn checkVerifiedUpload(failure: enum { none, send, poll, shutdown }, end: enum {
         .shutdown => .{ .accepted = 1, .tls_failures = 1 },
     };
     try std.testing.expectEqualDeep(expected, h.pump.stats());
+}
+
+test "client failure before a complete close_notify still aborts the upload" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    for ([_]tls.ctx.MinVersion{ .tls1_2, .tls1_3 }) |version| {
+        try checkUnverifiedUpload(version, .send);
+        if (@import("builtin").os.tag == .linux) try checkUnverifiedUpload(version, .poll);
+    }
+}
+
+fn checkUnverifiedUpload(version: tls.ctx.MinVersion, failure: enum { send, poll }) !void {
+    var h: Harness(1) = undefined;
+    try h.initVersion(version);
+    defer h.deinit();
+    var client = try h.connect();
+    defer client.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&client, &origin);
+    const s = &h.pump.sessions[0];
+    try waitReady(s.origin, .write);
+    try h.step(0);
+    try std.testing.expect(s.phase == .open);
+
+    // Withhold the last byte of close_notify. The upload is buffered but unverified.
+    const upload = "unverified upload";
+    try std.testing.expectEqual(upload.len, client.write(upload));
+    client.pipe.shutdownBestEffort();
+    const n = client.pipe.drainCiphertext(&client.wire);
+    try std.testing.expect(n > 1 and client.pipe.pendingCiphertext() == 0);
+    try std.testing.expectEqual(n - 1, s.tls.feedRaw(client.wire[0 .. n - 1]));
+    s.origin_wr_blocked = true;
+    s.again = true;
+    if (failure == .send) {
+        try std.testing.expect(try s.tls.tryWriteRecord("sealed"));
+        try std.testing.expect(poller.shutdownWriteChecked(s.client));
+    }
+    try h.step(0);
+    if (failure == .poll) {
+        try std.testing.expect(s.client_close == .none);
+        try std.testing.expectEqualStrings(upload, s.up[s.up_off..s.up_len]);
+        poller.setResetOnClose(client.sock);
+        client.close();
+        try waitReady(s.client, .read);
+        try h.step(0);
+    }
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .client_errors = 1 }, h.pump.stats());
+    // The origin sees a reset, never the upload or FIN.
+    var buf: [64]u8 = undefined;
+    for (0..ticks_max) |_| {
+        switch (poller.recvNonBlocking(origin.sock, &buf)) {
+            .err => break,
+            .would_block => try waitReady(origin.sock, .read),
+            .eof => return error.UnexpectedEof,
+            .bytes => return error.UnexpectedBytes,
+        }
+    } else return error.Stalled;
 }
 
 test "TLS 1.2 reciprocal alert retries after draining a full output BIO" {
