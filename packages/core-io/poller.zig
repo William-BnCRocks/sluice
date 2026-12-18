@@ -60,6 +60,12 @@ const WsaLinger = extern struct {
     l_onoff: u16,
     l_linger: u16,
 };
+// Zig's Darwin std.c.SOCK defines shim CLOEXEC/NONBLOCK bits (1<<15, 1<<16)
+// that the Darwin kernel socket(2) syscall rejects with EINVAL.
+const kernel_has_socket_flags = !is_windows and !builtin.os.tag.isDarwin() and
+    builtin.os.tag != .haiku and
+    @hasDecl(std.posix.SOCK, "CLOEXEC") and
+    @hasDecl(std.posix.SOCK, "NONBLOCK");
 const native_endian = builtin.cpu.arch.endian();
 const native_af_inet: u16 = if (is_windows) @intCast(win_af_inet) else @intCast(std.posix.AF.INET);
 const native_af_inet6: u16 = if (is_windows) @intCast(win_af_inet6) else @intCast(std.posix.AF.INET6);
@@ -231,12 +237,94 @@ pub fn setWindowsTimeouts(sock: SocketHandle, recv_ms: u32, send_ms: u32) void {
 
 fn getWindowsSocketU32Option(sock: SocketHandle, optname: i32) u32 {
     if (comptime !is_windows) return 0;
+    return getSocketU32Option(sock, optname) orelse 0;
+}
+
+fn getSocketU32Option(sock: SocketHandle, optname: if (is_windows) i32 else u32) ?u32 {
+    return getU32Option(sock, if (is_windows) win_sol_socket else std.posix.SOL.SOCKET, optname);
+}
+
+fn getU32Option(sock: SocketHandle, level: i32, optname: if (is_windows) i32 else u32) ?u32 {
     var val: u32 = 0;
-    var len: i32 = @sizeOf(u32);
-    if (ws2.getsockopt(sock, win_sol_socket, optname, @ptrCast(&val), &len) == 0 and len == @sizeOf(u32)) {
-        return val;
+    var len: if (is_windows) i32 else std.posix.socklen_t = @sizeOf(u32);
+    if (comptime is_windows) {
+        if (ws2.getsockopt(sock, level, optname, @ptrCast(&val), &len) != 0) return null;
+    } else {
+        const rc = std.posix.system.getsockopt(sock, level, optname, std.mem.asBytes(&val), &len);
+        if (std.posix.errno(rc) != .SUCCESS) return null;
     }
-    return 0;
+    return if (len == @sizeOf(u32)) val else null;
+}
+
+/// Read the socket's effective IPV6_V6ONLY policy. Unknown is distinct from dual-stack.
+pub fn socketIpv6Only(sock: SocketHandle) ?bool {
+    if (!isValid(sock)) return null;
+    if (comptime !is_windows and std.posix.IPV6 == void) return null;
+    const level = if (is_windows) win_ipproto_ipv6 else std.posix.IPPROTO.IPV6;
+    const opt = if (is_windows) win_ipv6_v6only else std.posix.IPV6.V6ONLY;
+    return switch (getU32Option(sock, level, opt) orelse return null) {
+        0 => false,
+        1 => true,
+        else => null,
+    };
+}
+
+/// Whether this host owns an address, as reported by `probeLocalAddress`.
+pub const AddressOwnership = enum { local, not_local, unknown };
+
+/// Asks the OS whether `raw_ip` is assigned to this host by binding a transient
+/// TCP socket to it on port 0; the port in `raw_ip` is ignored. The socket sets
+/// no reuse option, never listens or connects, and is closed before returning.
+/// Only "address not available" is `not_local`; every other failure is `unknown`.
+/// For setup paths only.
+pub fn probeLocalAddress(raw_ip: std.Io.net.IpAddress) AddressOwnership {
+    var ip = unwrapIpv4MappedIpAddress(raw_ip);
+    ip.setPort(0);
+    if (comptime is_windows) {
+        wsaEnsureInitialized() catch return .unknown;
+        const sock = openWindowsTcpSocket(if (ip == .ip4) win_af_inet else win_af_inet6);
+        if (!isValid(sock)) return .unknown;
+        defer closeSocket(sock);
+        var addr_buf: [128]u8 align(8) = undefined;
+        const addr_len = encodeSockaddrWindows(ip, &addr_buf);
+        if (ws2.bind(sock, @ptrCast(&addr_buf), addr_len) == 0) return .local;
+        return if (ws2.WSAGetLastError() == win_wsaeaddrnotavail) .not_local else .unknown;
+    }
+    const af: u32 = if (ip == .ip4) std.posix.AF.INET else std.posix.AF.INET6;
+    const sock_type: u32 = if (kernel_has_socket_flags)
+        std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC
+    else
+        std.posix.SOCK.STREAM;
+    const sock_rc = std.posix.system.socket(af, sock_type, std.posix.IPPROTO.TCP);
+    if (std.posix.errno(sock_rc) != .SUCCESS) return .unknown;
+    const fd: SocketHandle = @intCast(sock_rc);
+    defer closeSocket(fd);
+    if (!kernel_has_socket_flags and !setCloseOnExecChecked(fd)) return .unknown;
+    const rc = switch (ip) {
+        .ip4 => |v4| blk: {
+            const sa: std.posix.sockaddr.in = .{ .family = std.posix.AF.INET, .port = 0, .addr = @bitCast(v4.bytes) };
+            break :blk std.posix.system.bind(fd, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in));
+        },
+        .ip6 => |v6| blk: {
+            const sa: std.posix.sockaddr.in6 = .{
+                .family = std.posix.AF.INET6,
+                .port = 0,
+                .flowinfo = 0,
+                .addr = v6.bytes,
+                .scope_id = v6.interface.index,
+            };
+            break :blk std.posix.system.bind(fd, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in6));
+        },
+    };
+    return ownershipFromBindErrno(std.posix.errno(rc));
+}
+
+fn ownershipFromBindErrno(err: std.posix.E) AddressOwnership {
+    return switch (err) {
+        .SUCCESS => .local,
+        .ADDRNOTAVAIL => .not_local,
+        else => .unknown,
+    };
 }
 
 pub fn setNonBlocking(sock: SocketHandle) bool {
@@ -712,12 +800,6 @@ pub fn posixConnectTcpBounded(
         .ip4 => std.posix.AF.INET,
         .ip6 => std.posix.AF.INET6,
     };
-    // Zig's Darwin std.c.SOCK defines shim CLOEXEC/NONBLOCK bits (1<<15, 1<<16)
-    // that the Darwin kernel socket(2) syscall rejects with EINVAL.
-    const kernel_has_socket_flags = comptime (!builtin.os.tag.isDarwin() and
-        builtin.os.tag != .haiku and
-        @hasDecl(std.posix.SOCK, "CLOEXEC") and
-        @hasDecl(std.posix.SOCK, "NONBLOCK"));
     const sock_type: u32 = if (kernel_has_socket_flags)
         std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC | std.posix.SOCK.NONBLOCK
     else
@@ -1334,13 +1416,42 @@ pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutc
     }
 }
 
+fn setLingerMode(sock: SocketHandle, mode: enum { disabled, reset }) bool {
+    if (!isValid(sock)) return false;
+    const on = @intFromBool(mode == .reset);
+    if (comptime is_windows) {
+        const val = std.mem.toBytes(WsaLinger{ .l_onoff = on, .l_linger = 0 });
+        return ws2.setsockopt(sock, win_sol_socket, win_so_linger, &val, @intCast(val.len)) == 0;
+    }
+    const val = std.mem.toBytes(std.posix.linger{ .onoff = on, .linger = 0 });
+    const rc = std.posix.system.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.LINGER, &val, val.len);
+    return std.posix.errno(rc) == .SUCCESS;
+}
+
+/// Restore normal background delivery of queued output on close.
+pub fn disableLinger(sock: SocketHandle) bool {
+    return setLingerMode(sock, .disabled);
+}
+
+/// Undo inherited linger and receive thresholds on an accepted stream.
+pub fn restoreStreamDefaults(sock: SocketHandle) bool {
+    if (!disableLinger(sock)) return false;
+    if (comptime is_windows) return true; // Winsock does not support SO_RCVLOWAT.
+    const one = std.mem.toBytes(@as(c_int, 1));
+    const rc = std.posix.system.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVLOWAT, &one, one.len);
+    return std.posix.errno(rc) == .SUCCESS;
+}
+
+/// Best effort: request a TCP reset on the next close. The caller still owns the socket.
+pub fn setResetOnClose(sock: SocketHandle) void {
+    _ = setLingerMode(sock, .reset);
+}
+
 pub fn closeSocket(sock: SocketHandle) void {
     if (!isValid(sock)) return;
     if (comptime is_windows) {
         if (ws2.closesocket(sock) != 0 and ws2.WSAGetLastError() == win_wsaewouldblock) {
-            const no_linger = WsaLinger{ .l_onoff = 0, .l_linger = 0 };
-            const linger_bytes = std.mem.toBytes(no_linger);
-            _ = ws2.setsockopt(sock, win_sol_socket, win_so_linger, &linger_bytes, @intCast(linger_bytes.len));
+            _ = disableLinger(sock);
             _ = ws2.closesocket(sock);
         }
     } else {
@@ -1348,13 +1459,21 @@ pub fn closeSocket(sock: SocketHandle) void {
     }
 }
 
+fn shutdownWriteRaw(sock: SocketHandle) bool {
+    if (comptime is_windows) return ws2.shutdown(sock, win_sd_send) == 0;
+    return std.posix.errno(std.posix.system.shutdown(sock, std.posix.SHUT.WR)) == .SUCCESS;
+}
+
 pub fn shutdownWrite(sock: SocketHandle) void {
-    if (!isValid(sock)) return;
-    if (comptime is_windows) {
-        _ = ws2.shutdown(sock, win_sd_send);
-    } else {
-        _ = std.posix.system.shutdown(sock, std.posix.SHUT.WR);
-    }
+    if (isValid(sock)) _ = shutdownWriteRaw(sock);
+}
+
+/// Check for a pending reset even after peer FIN. Reading SO_ERROR consumes it.
+pub fn shutdownWriteChecked(sock: SocketHandle) bool {
+    if (!isValid(sock)) return false;
+    const opt = if (is_windows) win_so_error else std.posix.SO.ERROR;
+    const pending = getSocketU32Option(sock, opt) orelse return false;
+    return pending == 0 and shutdownWriteRaw(sock);
 }
 
 pub const ReadOutcome = union(enum) {
@@ -1495,6 +1614,59 @@ pub fn Poller(comptime max_fds: usize) type {
             }
         }
     };
+}
+
+test "socketIpv6Only reads both policies on an unbound IPv6 socket" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const rc = std.posix.system.socket(std.posix.AF.INET6, std.posix.SOCK.STREAM, 0);
+    if (std.posix.errno(rc) == .AFNOSUPPORT) return error.SkipZigTest;
+    try std.testing.expect(std.posix.errno(rc) == .SUCCESS);
+    const sock: SocketHandle = @intCast(rc);
+    defer closeSocket(sock);
+    for ([_]u32{ 0, 1 }) |value| {
+        try std.posix.setsockopt(sock, std.posix.IPPROTO.IPV6, std.posix.IPV6.V6ONLY, &std.mem.toBytes(value));
+        try std.testing.expectEqual(@as(?bool, value == 1), socketIpv6Only(sock));
+    }
+    try std.testing.expect(socketIpv6Only(invalid_socket) == null);
+}
+
+test "probeLocalAddress maps only address-not-available to not_local" {
+    if (comptime is_windows) return error.SkipZigTest;
+    try std.testing.expectEqual(AddressOwnership.local, ownershipFromBindErrno(.SUCCESS));
+    try std.testing.expectEqual(AddressOwnership.not_local, ownershipFromBindErrno(.ADDRNOTAVAIL));
+    for ([_]std.posix.E{ .AFNOSUPPORT, .ACCES, .ADDRINUSE, .INVAL, .NOBUFS, .MFILE }) |err| {
+        try std.testing.expectEqual(AddressOwnership.unknown, ownershipFromBindErrno(err));
+    }
+}
+
+test "probeLocalAddress owns loopback, ignores the port and leaves no socket behind" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    // A loopback listener on the probed port: a port-0 probe never collides with it.
+    const lis_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    try std.testing.expect(std.posix.errno(lis_rc) == .SUCCESS);
+    const lis: SocketHandle = @intCast(lis_rc);
+    defer closeSocket(lis);
+    var sa: std.posix.sockaddr.in = .{ .family = std.posix.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    try std.testing.expect(std.posix.errno(std.posix.system.bind(lis, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in))) == .SUCCESS);
+    try std.testing.expect(std.posix.errno(std.posix.system.listen(lis, 1)) == .SUCCESS);
+    var sa_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    try std.testing.expect(std.posix.errno(std.posix.system.getsockname(lis, @ptrCast(&sa), &sa_len)) == .SUCCESS);
+    const port = std.mem.bigToNative(u16, sa.port);
+
+    // The lowest free descriptor is the same before and after, so the probe closed its socket.
+    const before_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    try std.testing.expect(std.posix.errno(before_rc) == .SUCCESS);
+    closeSocket(@intCast(before_rc));
+    const v4: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
+    try std.testing.expectEqual(AddressOwnership.local, probeLocalAddress(v4));
+    try std.testing.expectEqual(AddressOwnership.local, probeLocalAddress(.{ .ip6 = .fromIp4(v4.ip4) }));
+    const after_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    try std.testing.expect(std.posix.errno(after_rc) == .SUCCESS);
+    closeSocket(@intCast(after_rc));
+    try std.testing.expectEqual(before_rc, after_rc);
+    // The listener is untouched.
+    try std.testing.expect(std.posix.errno(std.posix.system.getsockname(lis, @ptrCast(&sa), &sa_len)) == .SUCCESS);
+    try std.testing.expectEqual(port, std.mem.bigToNative(u16, sa.port));
 }
 
 test "Windows write-only HUP preserves a backpressured half-closed reply" {

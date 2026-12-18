@@ -83,6 +83,7 @@ jobs:
         run: |
           python3 tests/static_cors.py zig-out/bin/sluice-server --http1-only
           python3 tests/tls_min_version.py zig-out/bin/sluice-server --tls-only
+          zig build tls-stream-test -Dprofile=tls
 
       - name: Exercise QUIC with an explicit protocol override
         if: matrix.profile == 'tls' || matrix.profile == 'h2'
@@ -150,10 +151,15 @@ jobs:
       - name: Verify OTLP export to a loopback HTTPS collector with a private test CA
         run: zig build otlp-tls-test
 
-      - name: Build standalone HTTP server examples
+      - name: Verify TLS stream greetings, backpressure and shared listener handover
+        run: zig build tls-stream-test
+
+      - name: Build standalone server examples
         run: |
           (cd examples/hello-server && zig build)
           (cd examples/blocking-handler && zig build)
+          (cd examples/tls-stream && zig build)
+          python3 tests/tls_stream_consumer.py examples/tls-stream/zig-out/bin/tls-stream
 
       - name: Verify core-profile HTTPS consumer against loopback fixture
         run: |

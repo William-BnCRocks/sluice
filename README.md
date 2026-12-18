@@ -190,6 +190,128 @@ Use `--tls-min-version 1.3` or `.tls1_3` to require TLS 1.3 explicitly.
 Changing the minimum changes the TLS identity checked during handover.
 If you pin the candidate identity, calculate it with the intended minimum.
 
+### TLS termination for TCP services
+
+Use [`sluice.ingress.tls_stream.Listener(capacity)`](packages/ingress/tls_stream.zig)
+for a protocol that runs directly over TLS. Each named listener maps one exact
+SNI hostname to a fixed plaintext TCP endpoint. After the handshake Sluice
+immediately connects to that endpoint, so the service can send a greeting
+before the client sends any application data. The relay adds no HTTP framing
+or PROXY header and negotiates no HTTP ALPN. Keep the plaintext hop on a
+trusted network. Protocols that upgrade a plaintext connection with STARTTLS
+need a different endpoint.
+
+Sluice checks for a route back to the listener during setup. For a wildcard
+listener with a same-port upstream, it checks whether the OS can bind the
+upstream address locally on an ephemeral port. The check never listens or
+connects. If the host allows binding nonlocal addresses, use a specific
+listen address or a different upstream port. Prepare a new generation
+when the host's interface addresses change.
+
+The [Linux loopback example](examples/tls-stream/main.zig) takes a PEM chain
+and private key in the same bundle. With a TCP service on port 2525 and a
+certificate covering `mail.example.com`, run
+
+```sh
+cd examples/tls-stream
+zig build run -- --port 8465 --upstream-port 2525 \
+  --sni-host mail.example.com --bundle /path/to/bundle.pem
+```
+
+Connect with `openssl s_client -connect 127.0.0.1:8465 -servername mail.example.com -quiet`.
+TLS 1.3 is the default. To also accept TLS 1.2, pass `--tls-min-version 1.2`
+to the example or set `Config.tls_min_version = .tls1_2`. A missing or
+mismatched identity fails setup. Clients with absent or unknown SNI are
+refused before an upstream connection is opened.
+
+For embedded use, allocate each listener at a stable address and drive it
+from one owner. The owner selects the certificate and key, calls
+`initInPlace`, and keeps calling `step` for the lifetime of the listener.
+The listener starts paused. Use `activate(io, expected_stamp)` after checking
+the generation. Its stamp covers the name, bound and upstream endpoints,
+SNI, public certificate chain, TLS policy, deadlines and capacity. The stamp
+does not depend on time. On activation and resume, Sluice also checks the
+current time against the validity period of each installed certificate.
+An expired or not-yet-valid certificate returns `error.CertNotCurrentlyValid`.
+Any failed activation leaves the listener in its previous state. The owner
+remains responsible for rotating certificates before they expire.
+
+Choose a capacity from 1 to 2,047 sessions. Each slot reserves two 16 KiB
+relay buffers in addition to its TLS state. At capacity, the listener leaves
+new clients in the kernel backlog until a slot opens. When one owner drives
+several listeners, call `step(io, 0)` on each in turn or use short bounded waits.
+
+`Config.timeouts` applies independently to each session. The defaults allow
+10 seconds for the handshake, one second to connect to the upstream and
+five minutes without activity. If the client disappears without a verified
+`close_notify`, the relay requests a TCP reset so the service can detect
+incomplete input.
+
+If the client sends `close_notify` first, TLS 1.3 lets the relay continue
+forwarding the upstream response. With TLS 1.2 the relay promptly attempts
+to return `close_notify`, closes the client connection and discards the rest
+of the response.
+
+If the upstream reaches EOF first, the relay sends `close_notify` and keeps
+accepting uploads, including bytes already in flight. TLS 1.3 permits the
+client to keep sending ([RFC 8446 §6.1](https://www.rfc-editor.org/rfc/rfc8446.html#section-6.1)).
+TLS 1.2 requires the client to reply immediately with `close_notify` and
+discard pending writes ([RFC 5246 §7.2.1](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.2.1)).
+
+Once the relay verifies the client's `close_notify`, it preserves the upload
+even if delivery to the client fails. This holds for both TLS versions and
+either close order. Subject to session deadlines, the relay forwards all
+verified bytes to a healthy upstream, sends FIN and discards any
+undeliverable response until upstream EOF.
+
+In open sessions, `idle_ms` and any hard drain deadline apply throughout.
+After the response ends or the relay retires client output, `shutdown_ms`
+limits the final wait for the client's `close_notify` or upstream EOF
+(10 seconds by default). This limit applies only while both write queues
+are empty. Successful writes restart the wait. Discarded bytes never
+refresh it.
+
+If the upstream finishes cleanly, `stats()` counts alert generation failures
+under `tls_failures` and client delivery failures under `client_errors`.
+An upstream failure, timeout or forced drain takes precedence. The counters
+cover one generation and remain available until `deinit`.
+
+For a Linux handover, give each process a copy of the same listening socket.
+Pass the parsed `LISTEN_FDS` activation set to `initInPlace` with the exact
+`LISTEN_FDNAMES` name and bound address. Your controller must allow at most
+one acceptor per named listener. Prepare the candidate while the predecessor
+is active. Confirm the predecessor has paused that listener before activating
+the candidate with the verified stamp. Leave other listeners serving.
+
+- On confirmed success, call `beginDrain` on the predecessor's listener.
+  A draining generation cannot resume.
+- If the candidate was known to be paused and explicitly rejects activation,
+  it stays paused. Try to resume the predecessor with its saved stamp.
+  If it resumes, retire the unused candidate.
+- If the result is unknown, including when another process's reply is lost,
+  keep the predecessor paused. A stamp, a timeout or a failed retry cannot
+  prove the candidate stopped accepting. If the controller confirms that
+  the exact candidate is active, it can proceed with the handover. To roll
+  back, first confirm that the same candidate is paused, has drained or is
+  gone with all accepting copies of its listening socket closed.
+- If both generations are confirmed paused and neither can activate, keep
+  stepping established sessions. Prepare and activate a new generation
+  with a valid identity before draining both paused generations.
+
+Keep stepping each draining generation until `isDrained()` before calling
+`deinit`. Existing connections retain their original upstream until they
+finish or `drain_timeout_ms` expires. Other listeners remain independent.
+
+Run `zig build tls-stream-test -Dprofile=tls` on Linux with Python 3 and
+OpenSSL. Add `-Dstream-test-rounds=100` to repeat the live handover.
+After building the example, run the following from the repository root to
+check saturation, 10,000 duplex exchanges with seeded fragments, and shutdown
+with an active connection.
+
+```sh
+python3 tests/tls_stream_consumer.py examples/tls-stream/zig-out/bin/tls-stream --batches 10
+```
+
 ### Certificate issuance and rotation
 
 `--acme-server <host:port>` manages one `--acme-domain <name>` using HTTP-01. The issuer must serve `https://<host:port>/directory` and all order URLs on that same authority. The server accepts IPv4 addresses and `localhost`. Use `--acme-ca-file <pem>` for a private issuer. Forward HTTP-01 requests for the domain to `--http-listen` or an inherited HTTP socket. The account key and certificate generations persist in `--cert-dir` (default `.sluice-acme` when issuing).

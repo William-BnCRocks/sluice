@@ -862,6 +862,15 @@ pub const Tls13BioFilter = struct {
             return if (id == 0) null else id;
         }
 
+        /// True when the negotiated protocol predates TLS 1.3 half-close, so a
+        /// received close_notify must be answered at once (RFC 5246 §7.2.1).
+        pub fn mustAnswerCloseNotify(self: *const ConnState) bool {
+            if (comptime !build_options.enable_tls) return false;
+            if (self.pipe.state != .established) return false;
+            const ssl: *const c.SSL = @ptrCast(@alignCast(self.pipe.sslPtr() orelse return false));
+            return c.SSL_version(ssl) < c.TLS1_3_VERSION;
+        }
+
         /// Extracts verified mTLS client certificate identity (`PeerCert`) into caller-owned
         /// `cn_buf` and `san_buf` after a successful handshake. Fails closed (`null`) if no
         /// verified peer certificate was presented or if CN/SAN exceeds the caller's buffers.
@@ -937,6 +946,13 @@ pub const Tls13BioFilter = struct {
         pub fn shutdown(self: *ConnState) void {
             if (comptime !build_options.enable_tls) return;
             self.pipe.shutdownBestEffort();
+        }
+
+        /// Answers a verified peer close_notify; see `BioPipe.shutdownChecked`.
+        /// On `.want_write`, drain raw bytes and call again.
+        pub fn shutdownChecked(self: *ConnState) tls.bio_pipe.ShutdownResult {
+            if (comptime !build_options.enable_tls) return .failed;
+            return self.pipe.shutdownChecked();
         }
 
         pub fn drainRaw(self: *ConnState, out: []u8) usize {
@@ -1911,6 +1927,210 @@ test "TLS whole realtime records reserve overhead and reject pressure before SSL
     var out: [bio_buf_bytes]u8 = undefined;
     try std.testing.expectEqual(before, srv.drainRaw(&out));
     try std.testing.expect(try srv.tryWriteRecord(&frame));
+}
+
+/// A TLS 1.2 server `ConnState` and a raw client `SSL` over memory BIOs.
+const CloseNotifyFixture = if (build_options.enable_tls) struct {
+    srv: Tls13BioFilter.ConnState,
+    cli_ssl: *c.SSL,
+    cli_net: *c.BIO,
+
+    fn init(ctx: *Tls13BioFilter.Context, cli_ctx: *c.SSL_CTX) !CloseNotifyFixture {
+        var srv = try Tls13BioFilter.ConnState.init(ctx);
+        errdefer srv.deinit();
+        const cli_ssl = c.SSL_new(cli_ctx) orelse return error.SslInitFailed;
+        errdefer c.SSL_free(cli_ssl);
+        var cli_int: ?*c.BIO = null;
+        var cli_net: ?*c.BIO = null;
+        // Room for a full server BIO of records plus the alert.
+        if (c.BIO_new_bio_pair(&cli_int, 2 * bio_buf_bytes, &cli_net, 2 * bio_buf_bytes) != 1) return error.BioInitFailed;
+        c.SSL_set_bio(cli_ssl, cli_int, cli_int);
+        c.SSL_set_connect_state(cli_ssl);
+        return .{ .srv = srv, .cli_ssl = cli_ssl, .cli_net = cli_net.? };
+    }
+
+    fn deinit(fx: *CloseNotifyFixture) void {
+        _ = c.BIO_free(fx.cli_net);
+        c.SSL_free(fx.cli_ssl);
+        fx.srv.deinit();
+    }
+
+    fn handshake(fx: *CloseNotifyFixture) !void {
+        try std.testing.expect(runMemoryBioHandshake(&fx.srv, fx.cli_ssl, fx.cli_net));
+        try std.testing.expectEqual(@as(c_int, c.TLS1_2_VERSION), c.SSL_version(fx.cli_ssl));
+        try std.testing.expect(fx.srv.mustAnswerCloseNotify());
+        try std.testing.expectEqual(@as(usize, 0), fx.srv.pendingRawBytes());
+    }
+
+    fn toServer(fx: *CloseNotifyFixture) !void {
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = c.BIO_read(fx.cli_net, &buf, buf.len);
+            if (n <= 0) break;
+            try std.testing.expectEqual(@as(usize, @intCast(n)), fx.srv.feedRaw(buf[0..@intCast(n)]));
+        }
+    }
+
+    fn toClient(fx: *CloseNotifyFixture) !usize {
+        var buf: [4096]u8 = undefined;
+        var moved: usize = 0;
+        while (true) {
+            const n = fx.srv.drainRaw(&buf);
+            if (n == 0) break;
+            try std.testing.expectEqual(@as(c_int, @intCast(n)), c.BIO_write(fx.cli_net, &buf, @intCast(n)));
+            moved += n;
+        }
+        return moved;
+    }
+
+    /// The client sends close_notify and the server reads a clean EOF.
+    fn peerClose(fx: *CloseNotifyFixture) !void {
+        try std.testing.expectEqual(@as(c_int, 0), c.SSL_shutdown(fx.cli_ssl));
+        try fx.toServer();
+        var out: [64]u8 = undefined;
+        try std.testing.expect(fx.srv.readPlain(&out) == .eof);
+        try std.testing.expect(!fx.srv.pipe.read_failed);
+    }
+
+    /// Leaves exactly `room` bytes free in the server's outbound BIO using
+    /// whole records and returns the plaintext bytes written.
+    fn fillOutbound(fx: *CloseNotifyFixture, room: usize) !usize {
+        try std.testing.expectEqual(tls.bio_pipe.WriteResult{ .wrote = 1 }, fx.srv.pipe.writePlain("x"));
+        const overhead = fx.srv.pendingRawBytes() - 1;
+        const chunk: [16 * 1024]u8 = @splat('y');
+        var plain: usize = 1;
+        for (0..16) |_| {
+            const fit = bio_buf_bytes - fx.srv.pendingRawBytes() - room - overhead;
+            const n = if (fit <= chunk.len) fit else chunk.len / 2;
+            try std.testing.expectEqual(tls.bio_pipe.WriteResult{ .wrote = n }, fx.srv.pipe.writePlain(chunk[0..n]));
+            plain += n;
+            if (n == fit) break;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expectEqual(bio_buf_bytes - room, fx.srv.pendingRawBytes());
+        try std.testing.expect(room < overhead + 2);
+        return plain;
+    }
+
+    /// The client reads `plain_len` bytes, then the server's close_notify.
+    fn expectClientSeesClose(fx: *CloseNotifyFixture, plain_len: usize) !void {
+        var buf: [4096]u8 = undefined;
+        var got: usize = 0;
+        for (0..64) |_| {
+            const n = c.SSL_read(fx.cli_ssl, &buf, buf.len);
+            if (n <= 0) {
+                try std.testing.expectEqual(@as(c_int, c.SSL_ERROR_ZERO_RETURN), c.SSL_get_error(fx.cli_ssl, n));
+                break;
+            }
+            got += @intCast(n);
+        } else return error.TestUnexpectedResult;
+        try std.testing.expectEqual(plain_len, got);
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_shutdown(fx.cli_ssl));
+    }
+} else void;
+
+test "ConnState.shutdownChecked fails without a TLS session" {
+    var conn: Tls13BioFilter.ConnState = .{};
+    try std.testing.expectEqual(tls.bio_pipe.ShutdownResult.failed, conn.shutdownChecked());
+}
+
+test "ConnState.shutdownChecked answers only a verified TLS 1.2 close_notify and resumes after a drain" {
+    if (comptime !build_options.enable_tls) return;
+    const Result = tls.bio_pipe.ShutdownResult;
+    var ctx = try Tls13BioFilter.Context.init(std.testing.io, .{ .enable_h2 = false, .min_version = .tls1_2 });
+    defer ctx.deinit();
+    const cli_ctx_raw = try tls.ctx.createClientCtx(.{ .min_version = .tls1_2, .verify_peer = false, .insecure_skip_verify = true });
+    defer tls.ctx.freeCtx(cli_ctx_raw);
+    const cli_ctx: *c.SSL_CTX = @ptrCast(@alignCast(cli_ctx_raw));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_set_max_proto_version(cli_ctx, c.TLS1_2_VERSION));
+
+    // Mid-handshake SSL_shutdown returns 1 without sending anything.
+    {
+        var fx = try CloseNotifyFixture.init(&ctx, cli_ctx);
+        defer fx.deinit();
+        try std.testing.expectEqual(Result.failed, fx.srv.shutdownChecked());
+        try std.testing.expectEqual(@as(usize, 0), fx.srv.pendingRawBytes());
+    }
+
+    // Before the peer closes nothing is written or latched; after, one alert.
+    {
+        var fx = try CloseNotifyFixture.init(&ctx, cli_ctx);
+        defer fx.deinit();
+        try fx.handshake();
+        try std.testing.expectEqual(Result.failed, fx.srv.shutdownChecked());
+        try std.testing.expectEqual(@as(usize, 0), fx.srv.pendingRawBytes());
+        try fx.peerClose();
+        try std.testing.expectEqual(Result.sent, fx.srv.shutdownChecked());
+        const alert = fx.srv.pendingRawBytes();
+        try std.testing.expect(alert > 0);
+        try std.testing.expectEqual(Result.sent, fx.srv.shutdownChecked());
+        try std.testing.expectEqual(alert, fx.srv.pendingRawBytes());
+        try std.testing.expectEqual(alert, try fx.toClient());
+        try fx.expectClientSeesClose(0);
+    }
+
+    // A full outbound BIO takes part of the alert; the rest follows a drain.
+    {
+        var fx = try CloseNotifyFixture.init(&ctx, cli_ctx);
+        defer fx.deinit();
+        try fx.handshake();
+        const plain = try fx.fillOutbound(10);
+        try fx.peerClose();
+        try std.testing.expectEqual(Result.want_write, fx.srv.shutdownChecked());
+        try std.testing.expectEqual(bio_buf_bytes, fx.srv.pendingRawBytes());
+        try std.testing.expectEqual(Result.want_write, fx.srv.shutdownChecked());
+        try std.testing.expectEqual(bio_buf_bytes, try fx.toClient());
+        try std.testing.expectEqual(Result.sent, fx.srv.shutdownChecked());
+        try std.testing.expect(try fx.toClient() > 0);
+        try std.testing.expectEqual(Result.sent, fx.srv.shutdownChecked());
+        try std.testing.expectEqual(@as(usize, 0), fx.srv.pendingRawBytes());
+        try fx.expectClientSeesClose(plain);
+    }
+
+    // A fatal alert also sets SSL_RECEIVED_SHUTDOWN but is not a close.
+    {
+        var fx = try CloseNotifyFixture.init(&ctx, cli_ctx);
+        defer fx.deinit();
+        try fx.handshake();
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_send_fatal_alert(fx.cli_ssl, c.SSL_AD_INTERNAL_ERROR));
+        try fx.toServer();
+        var out: [64]u8 = undefined;
+        try std.testing.expect(fx.srv.readPlain(&out) == .eof);
+        try std.testing.expect(fx.srv.pipe.read_failed);
+        const srv_ssl: *c.SSL = @ptrCast(@alignCast(fx.srv.pipe.sslPtr().?));
+        try std.testing.expect((c.SSL_get_shutdown(srv_ssl) & c.SSL_RECEIVED_SHUTDOWN) != 0);
+        try std.testing.expectEqual(Result.failed, fx.srv.shutdownChecked());
+        try std.testing.expectEqual(@as(usize, 0), fx.srv.pendingRawBytes());
+    }
+
+    // A close_notify queued earlier by `shutdown` counts and adds no bytes.
+    {
+        var fx = try CloseNotifyFixture.init(&ctx, cli_ctx);
+        defer fx.deinit();
+        try fx.handshake();
+        fx.srv.shutdown();
+        const alert = fx.srv.pendingRawBytes();
+        try std.testing.expect(alert > 0);
+        try fx.peerClose();
+        try std.testing.expectEqual(Result.sent, fx.srv.shutdownChecked());
+        try std.testing.expectEqual(alert, fx.srv.pendingRawBytes());
+        try std.testing.expectEqual(alert, try fx.toClient());
+        try fx.expectClientSeesClose(0);
+    }
+
+    // An application record left half-written blocks the alert for good.
+    {
+        var fx = try CloseNotifyFixture.init(&ctx, cli_ctx);
+        defer fx.deinit();
+        try fx.handshake();
+        _ = try fx.fillOutbound(10);
+        const stuck: [64]u8 = @splat('z');
+        try std.testing.expectEqual(tls.bio_pipe.WriteResult.want_write, fx.srv.pipe.writePlain(&stuck));
+        try fx.peerClose();
+        try std.testing.expectEqual(Result.failed, fx.srv.shutdownChecked());
+        _ = try fx.toClient();
+        try std.testing.expectEqual(Result.failed, fx.srv.shutdownChecked());
+        try std.testing.expectEqual(@as(usize, 0), fx.srv.pendingRawBytes());
+    }
 }
 
 test "measurePublicIdentity is canonical across SNI insertion order, detects cert/policy/trust changes, and fails closed" {

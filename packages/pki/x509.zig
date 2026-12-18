@@ -722,6 +722,25 @@ pub fn serverIdentityLeafSha256(identity: *anyopaque) ![32]u8 {
     return computeCertSha256(leaf);
 }
 
+/// True when the installed leaf and every installed chain certificate of a
+/// server context lie within their validity periods at `now_epoch`, under the
+/// same rule `initServerIdentity` applies. Reads only public certificates.
+pub fn serverCredentialsValidAt(ctx_raw: *anyopaque, now_epoch: i64) error{ CryptoDisabled, CertLoadFailed }!bool {
+    if (!build_options.enable_tls) return error.CryptoDisabled;
+    defer c.ERR_clear_error();
+    const ctx: *c.SSL_CTX = @ptrCast(@alignCast(ctx_raw));
+    const leaf = c.SSL_CTX_get0_certificate(ctx) orelse return error.CertLoadFailed;
+    if (!isValidAt(leaf, now_epoch)) return false;
+    var chain: ?*c.struct_stack_st_X509 = null;
+    if (c.SSL_CTX_get0_chain_certs(ctx, &chain) != 1) return error.CertLoadFailed;
+    const sk = chain orelse return true;
+    for (0..c.sk_X509_num(sk)) |i| {
+        const cert = c.sk_X509_value(sk, i) orelse return error.CertLoadFailed;
+        if (!isValidAt(cert, now_epoch)) return false;
+    }
+    return true;
+}
+
 /// True when the leaf in an identity context from `initServerIdentity` or
 /// `initMtlsServerIdentity` is valid for `host`. A one-label wildcard host
 /// such as `*.example.com` is covered only by a certificate name that matches
@@ -1313,6 +1332,43 @@ test "initServerIdentity loads a chain and key without client authentication and
     try std.testing.expectError(error.KeyLoadFailed, initServerIdentity(chain, chain, now));
     try std.testing.expectError(error.KeyCertMismatch, initServerIdentity(chain, client_key, now));
     try std.testing.expectError(error.CertNotCurrentlyValid, initServerIdentity(chain, key, now + 2 * 86400));
+    try std.testing.expectEqual(@as(u32, 0), c.ERR_peek_error());
+}
+
+test "serverCredentialsValidAt checks the installed leaf and every chain certificate" {
+    if (!build_options.enable_tls) return;
+    var root = try generateCa("short root", null, 1, 600);
+    defer root.deinit();
+    var leaf = try issueLeaf(&root, "site.example", "DNS:site.example", .server_auth, 2, 3600);
+    defer leaf.deinit();
+    var leaf_buf: [4096]u8 = undefined;
+    var root_buf: [4096]u8 = undefined;
+    var chain_buf: [8192]u8 = undefined;
+    var key_buf: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key_buf);
+    const chain = try std.fmt.bufPrint(&chain_buf, "{s}{s}", .{
+        try exportCertPem(leaf.cert, &leaf_buf),
+        try exportCertPem(root.cert, &root_buf),
+    });
+    const key = try exportKeyPem(leaf.pkey, &key_buf);
+    const now = std.Io.Clock.real.now(std.testing.io).toSeconds();
+
+    var identity = try initServerIdentity(chain, key, now);
+    defer identity.deinit();
+    try std.testing.expect(try serverCredentialsValidAt(identity.ctx, now));
+    // Only the issuer has expired here; the leaf alone is still current.
+    try std.testing.expect(!try serverCredentialsValidAt(identity.ctx, now + 1800));
+    try std.testing.expect(!try serverCredentialsValidAt(identity.ctx, now + 7200));
+    try std.testing.expect(!try serverCredentialsValidAt(identity.ctx, now - 3600));
+
+    var lone = try initServerIdentity(try exportCertPem(leaf.cert, &leaf_buf), key, now);
+    defer lone.deinit();
+    try std.testing.expect(try serverCredentialsValidAt(lone.ctx, now + 1800));
+    try std.testing.expect(!try serverCredentialsValidAt(lone.ctx, now + 7200));
+
+    const empty = c.SSL_CTX_new(c.TLS_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(empty);
+    try std.testing.expectError(error.CertLoadFailed, serverCredentialsValidAt(empty, now));
     try std.testing.expectEqual(@as(u32, 0), c.ERR_peek_error());
 }
 

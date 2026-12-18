@@ -47,6 +47,17 @@ pub const ReadResult = union(enum) {
     failed,
 };
 
+/// Outcome of `BioPipe.shutdownChecked`.
+pub const ShutdownResult = enum(u8) {
+    /// close_notify is written to the outbound memory BIO (now or earlier).
+    sent = 0,
+    /// Drain ciphertext from the outbound BIO before retrying.
+    want_write = 1,
+    /// The peer close was not verified or the reply failed. A failed TLS
+    /// write latches write_failed. A premature call leaves the pipe intact.
+    failed = 2,
+};
+
 pub const BioPipe = if (build_options.enable_tls) struct {
     role: Role,
     state: State = .handshaking,
@@ -228,6 +239,27 @@ pub const BioPipe = if (build_options.enable_tls) struct {
         if (self.ssl) |ssl| {
             _ = c.SSL_shutdown(ssl);
         }
+    }
+
+    /// Call after `readPlain` reports `.eof` to queue a reciprocal close_notify.
+    /// AWS-LC can report success without sending during the handshake or
+    /// quiet shutdown. A fatal alert also sets SSL_RECEIVED_SHUTDOWN.
+    /// Check those states before asking TLS to send or resume the reply.
+    pub fn shutdownChecked(self: *BioPipe) ShutdownResult {
+        if (self.state != .established or self.read_failed or self.write_failed) return .failed;
+        const ssl = self.ssl orelse return .failed;
+        if (c.SSL_get_quiet_shutdown(ssl) != 0) return .failed;
+        if ((c.SSL_get_shutdown(ssl) & c.SSL_RECEIVED_SHUTDOWN) == 0) return .failed;
+
+        const rc = c.SSL_shutdown(ssl);
+        if (rc == 1) {
+            assert((c.SSL_get_shutdown(ssl) & c.SSL_SENT_SHUTDOWN) != 0);
+            return .sent;
+        }
+        // 0 is a one-way shutdown, impossible once the peer's close is in.
+        if (rc < 0 and c.SSL_get_error(ssl, rc) == c.SSL_ERROR_WANT_WRITE) return .want_write;
+        self.write_failed = true;
+        return .failed;
     }
 
     /// Returns the peer X.509 verification result code from `SSL_get_verify_result`.
