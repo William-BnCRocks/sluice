@@ -108,13 +108,26 @@ fn endpointEql(a: net.IpAddress, b: net.IpAddress) bool {
     };
 }
 
+/// Compare dial targets after IPv4-mapped address normalization. A wildcard
+/// listener also owns the loopback endpoint in its family. A remote service
+/// on the same port is valid.
+fn targetsListener(listen: net.IpAddress, upstream: net.IpAddress) bool {
+    if (listen.getPort() != upstream.getPort()) return false;
+    const local = core_io.poller.unwrapIpv4MappedIpAddress(listen);
+    const target = core_io.poller.unwrapIpv4MappedIpAddress(upstream);
+    if (endpointEql(local, target)) return true;
+    return isUnspecified(local) and std.meta.activeTag(local) == std.meta.activeTag(target) and
+        core_io.Address.fromPeer(target).isLoopback();
+}
+
 /// Validates `config` and returns the canonical SNI name (no trailing dot).
 fn validateConfig(config: Config) ConfigError![]const u8 {
     try validateName(config.name);
     const host = tls_filter.validateSniHost(config.sni_host) catch return error.InvalidSniHost;
     if (std.mem.startsWith(u8, host, "*.")) return error.InvalidSniHost;
-    if (config.upstream.getPort() == 0 or isUnspecified(config.upstream)) return error.InvalidUpstream;
-    if (config.listen.getPort() != 0 and endpointEql(config.listen, config.upstream)) return error.UpstreamIsListener;
+    if (config.upstream.getPort() == 0 or isUnspecified(core_io.poller.unwrapIpv4MappedIpAddress(config.upstream)))
+        return error.InvalidUpstream;
+    if (targetsListener(config.listen, config.upstream)) return error.UpstreamIsListener;
     const t = config.timeouts;
     if (!validateTimeout(t.handshake_ms) or !validateTimeout(t.connect_ms) or
         !validateTimeout(t.idle_ms) or !validateTimeout(t.shutdown_ms))
@@ -259,7 +272,7 @@ pub fn Listener(comptime capacity: usize) type {
             } else {
                 self.listener = try TcpListener.bindIp(io, config.listen, listen_backlog);
                 errdefer self.listener.close(io);
-                if (endpointEql(self.listener.boundIp(), config.upstream)) return error.UpstreamIsListener;
+                if (targetsListener(self.listener.boundIp(), config.upstream)) return error.UpstreamIsListener;
                 if (!self.listener.setListenerNonBlocking()) return error.ListenerSetupFailed;
             }
             self.listener_open = true;

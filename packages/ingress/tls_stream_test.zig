@@ -133,7 +133,7 @@ test "configuration is validated before any socket or TLS state exists" {
 
     const Case = struct { cfg: tls_stream.Config, err: anyerror };
     const base = config("edge", loopback(0));
-    var cases: [16]Case = undefined;
+    var cases: [19]Case = undefined;
     for (&cases) |*case| case.* = .{ .cfg = base, .err = error.Unset };
     cases[0].cfg.name = "";
     cases[0].err = error.InvalidName;
@@ -168,6 +168,17 @@ test "configuration is validated before any socket or TLS state exists" {
     cases[14].err = error.InvalidSniHost;
     cases[15].cfg.timeouts.shutdown_ms = 0;
     cases[15].err = error.InvalidTimeouts;
+    cases[16].cfg.listen = .{ .ip4 = .{ .bytes = @splat(0), .port = upstream.getPort() } };
+    cases[16].err = error.UpstreamIsListener;
+    cases[17].cfg.listen = .{ .ip6 = .{ .bytes = @splat(0), .port = 465 } };
+    cases[17].cfg.upstream = .{ .ip6 = .loopback(465) };
+    cases[17].err = error.UpstreamIsListener;
+    cases[18].cfg.listen = loopback(995);
+    cases[18].cfg.upstream = .{ .ip6 = .{
+        .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1 },
+        .port = 995,
+    } };
+    cases[18].err = error.UpstreamIsListener;
     for (cases) |case| {
         try t.expectError(case.err, l.initInPlace(io, case.cfg, null, pem.cert, pem.key));
     }
