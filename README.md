@@ -178,6 +178,18 @@ For HTTP/1, `sluice-client` prints the final status line and decoded body. The f
 
 After the TLS handshake, each HTTP/1 exchange has a 30-second deadline and a five-second limit on waiting for progress. The number of TLS records is unrestricted. If a complete response ends the session, `sluice-client -n` reconnects to the selected endpoint for the next request. It never replays an incomplete exchange.
 
+### Accepting TLS 1.2 clients
+
+HTTPS over TCP requires TLS 1.3 by default. For clients limited to TLS 1.2,
+start `sluice-server` with `--tls-min-version 1.2` or set
+`ingress.Config.tls_min_version` to `.tls1_2`. Clients that support TLS 1.3
+can still negotiate it. The minimum applies to every SNI name on the listener
+and survives certificate rotation. HTTP/3 always uses TLS 1.3.
+
+Use `--tls-min-version 1.3` or `.tls1_3` to require TLS 1.3 explicitly.
+Changing the minimum changes the TLS identity checked during handover.
+If you pin the candidate identity, calculate it with the intended minimum.
+
 ### Certificate issuance and rotation
 
 `--acme-server <host:port>` manages one `--acme-domain <name>` using HTTP-01. The issuer must serve `https://<host:port>/directory` and all order URLs on that same authority. The server accepts IPv4 addresses and `localhost`. Use `--acme-ca-file <pem>` for a private issuer. Forward HTTP-01 requests for the domain to `--http-listen` or an inherited HTTP socket. The account key and certificate generations persist in `--cert-dir` (default `.sluice-acme` when issuing).
@@ -307,6 +319,15 @@ The earliest applicable deadline wins. Before the response starts, an expired re
 The synchronous proxy relay has been removed. Remove `--disable-origin-queue` from launch scripts and leave `Config.disable_origin_queue` false when embedding. Opting out fails startup with `OriginQueueRequired`. Clients can receive headers before the response body finishes. A timeout after that point ends the stream. For close-delimited HTTP/1 responses, check for a clean TLS shutdown to distinguish completion from interruption.
 
 Run `python3 tests/origin_queues.py zig-out/bin/sluice-server --http2` with Python's `h2` package for scheduling, route replacement, cancellation and duplex coverage. This fixture sets a 1500 ms timeout.
+
+### Request headers with underscores
+
+Proxy routes forward request headers with underscores in their names by
+default. If an origin treats `X_User` and `X-User` as the same field, set
+`"drop_underscore_headers": true` on that route. Sluice omits `X_User`
+before forwarding the request and preserves `X-User: a_b`. The option
+leaves response headers and other routes unchanged. Embedded callers can
+set `ProxyRoute.drop_underscore_headers`. Static routes reject `true`.
 
 ### IPv4 and IPv6 proxying
 
@@ -555,7 +576,7 @@ On POSIX targets, `sluice-server` (and `ingress.run`) adopts all pre-bound liste
 
 | `LISTEN_FDNAMES` token (case-insensitive) | Adopted listener | Notes |
 | --- | --- | --- |
-| `https`, `tls`, `public`, `sluice-https`, `sluice-tls` | Primary TLS 1.3 / H1 / H2 TCP listener | Falls back to the first unnamed TCP descriptor when `LISTEN_FDNAMES` is absent. |
+| `https`, `tls`, `public`, `sluice-https`, `sluice-tls` | Primary HTTPS (H1 / H2) TCP listener | Falls back to the first unnamed TCP descriptor when `LISTEN_FDNAMES` is absent. |
 | `http`, `companion`, `redirect`, `sluice-http` | Companion plain-HTTP (`:80`) ACME HTTP-01 & `308` redirect listener | Uses the inherited bound port and redirects to the active HTTPS port (or `--http-redirect-port`). |
 | `admin`, `control`, `sluice-admin` | Isolated HTTP/1.1 admin listener (`AF_UNIX` stream or loopback TCP) | Non-loopback TCP descriptors are rejected fail-closed (`AdminListenMustBeLoopback`). |
 | `quic`, `h3`, `udp`, `sluice-quic`, `sluice-h3` | QUIC / HTTP/3 UDP listener | Falls back to the first unnamed UDP descriptor when `LISTEN_FDNAMES` is absent. |

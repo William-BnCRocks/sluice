@@ -135,6 +135,8 @@ jobs:
           "$RUNNER_TEMP/route-tests/bin/pip" install h2==4.3.0 aioquic==1.9.2
           "$RUNNER_TEMP/route-tests/bin/python" tests/head_parity.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/ingress_handover.py zig-out/bin/sluice-server
+          "$RUNNER_TEMP/route-tests/bin/python" tests/tls_min_version.py zig-out/bin/sluice-server
+          "$RUNNER_TEMP/route-tests/bin/python" tests/upstream_header_policy.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/acme_issuance.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/ipv6_proxy.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --rounds 3 --http2
