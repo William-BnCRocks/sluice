@@ -223,12 +223,22 @@ from one owner. The owner selects the certificate and key, calls
 The listener starts paused. Use `activate(expected_stamp)` after checking
 the generation. Its stamp covers the name, bound and upstream endpoints,
 SNI, public certificate chain, TLS policy, deadlines and capacity.
-Each session has its own `Config.timeouts`. The defaults allow 10 seconds
-to handshake, one second to connect to the upstream, and five minutes
-without progress. After upstream EOF, `shutdown_ms` gives the other half
-up to 10 seconds to finish. The idle limit still applies. Use `stats()`
-to distinguish clean completions, connection failures, timeouts and forced
-drains. The counters cover one generation and remain available until `deinit`.
+Choose a capacity from 1 to 2,047 sessions. Each slot reserves two 16 KiB
+relay buffers in addition to its TLS state. At capacity, the listener leaves
+new clients in the kernel backlog until a slot opens. When one owner drives
+several listeners, call `step(io, 0)` on each in turn or use short bounded waits.
+
+`Config.timeouts` applies independently to each session. The defaults allow
+10 seconds for the handshake, one second to connect to the upstream and
+five minutes without activity. A client's TLS `close_notify` half-closes
+the upstream after the last request byte. If the client disappears before
+then, the relay requests a TCP reset so the service can detect incomplete
+input. When the upstream finishes first, the client can keep uploading.
+Once queued writes drain, `shutdown_ms` allows 10 seconds of quiet for the
+client to send `close_notify`. Further writes restart that wait. The idle
+limit and the hard drain deadline still apply. Use `stats()` to distinguish
+clean completions, connection failures, timeouts and forced drains. The
+counters cover one generation and remain available until `deinit`.
 
 For a Linux handover, give each process a copy of the same listening socket.
 Pass the parsed `LISTEN_FDS` activation set to `initInPlace` with the exact
