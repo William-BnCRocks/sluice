@@ -212,15 +212,46 @@ fn Harness(comptime capacity: usize) type {
         }
 
         fn step(self: *Self, wait_ms: i32) !void {
-            try self.pump.step(
-                std.testing.io,
-                if (self.accepting) &self.front else null,
-                &self.ctx,
-                self.upstream,
-                self.timeouts,
-                .{ .before_ns = self.now_ns, .after_ns = self.now_ns },
-                wait_ms,
-            );
+            try self.stepAt(.{ .before_ns = self.now_ns, .after_ns = self.now_ns }, wait_ms);
+        }
+
+        fn stepAt(self: *Self, time: driver.StepTime, wait_ms: i32) !void {
+            const listener = if (self.accepting) &self.front else null;
+            try self.pump.step(std.testing.io, listener, &self.ctx, self.upstream, self.timeouts, time, wait_ms);
+            try self.assertInvariants();
+        }
+
+        fn assertInvariants(self: *const Self) !void {
+            var live: usize = 0;
+            var storage: [capacity * 2]SocketHandle = undefined;
+            var owned: std.ArrayList(SocketHandle) = .initBuffer(&storage);
+            for (&self.pump.sessions) |*s| {
+                const active = s.phase != .free;
+                if (active) {
+                    live += 1;
+                    try std.testing.expect(s.tls.pipe.role == .server);
+                    const state: tls.bio_pipe.State = if (s.phase == .handshake) .handshaking else .established;
+                    try std.testing.expectEqual(state, s.tls.pipe.state);
+                }
+                try std.testing.expectEqual(active, poller.isValid(s.client));
+                try std.testing.expectEqual(s.phase == .connecting or s.phase == .open, poller.isValid(s.origin));
+                try std.testing.expectEqual(active, s.tls.pipe.ssl != null);
+                try std.testing.expectEqual(active, s.tls.pipe.net_bio != null);
+                for ([_]SocketHandle{ s.client, s.origin }) |sock| {
+                    if (!poller.isValid(sock)) continue;
+                    try std.testing.expect(sock != self.front.handle() and sock != self.origin_listener.handle());
+                    try std.testing.expect(std.mem.findScalar(SocketHandle, owned.items, sock) == null);
+                    owned.appendAssumeCapacity(sock);
+                }
+                try std.testing.expect(s.up_off <= s.up_len and s.up_len <= s.up.len);
+                try std.testing.expect(s.down_off <= s.down_len and s.down_len <= s.down.len);
+                if (s.origin_wr_shut) try std.testing.expect(s.phase == .open and s.client_tls_eof and s.up_off == s.up_len);
+            }
+            try std.testing.expectEqual(live, self.pump.activeCount());
+            const t = self.pump.stats();
+            const terminal = t.completed + t.tls_failures + t.client_errors + t.origin_errors + t.connect_failures +
+                t.handshake_timeouts + t.connect_timeouts + t.idle_timeouts + t.shutdown_timeouts + t.forced_drain;
+            try std.testing.expectEqual(t.accepted, terminal + live);
         }
 
         fn connect(self: *Self) !TestClient {
@@ -352,6 +383,66 @@ test "server-first greeting, fragmented duplex transfer, and client close_notify
     try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .completed = 1 }, h.pump.stats());
 }
 
+test "seeded fragmented uploads reuse one slot across half-close, expiry and completion" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(1) = undefined;
+    try h.init();
+    defer h.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x5EED_0002);
+    const rand = prng.random();
+    var expected: driver.Stats = .{};
+    for (0..6) |i| {
+        h.accepting = false;
+        var client = try h.connect();
+        defer client.deinit();
+        var origin: Origin = .{};
+        defer origin.close();
+        try h.step(0);
+        try std.testing.expectEqualDeep(expected, h.pump.stats());
+        h.accepting = true;
+        try h.establish(&client, &origin);
+        expected.accepted += 1;
+
+        // Draw actions only while writing, independent of how many polls delivery takes.
+        const upload = rand.array(u8, 257);
+        const size = rand.intRangeAtMost(usize, 8, 64);
+        var fragments = std.mem.window(u8, &upload, size, size);
+        while (fragments.next()) |fragment| {
+            try std.testing.expectEqual(fragment.len, client.write(fragment));
+            if (rand.boolean()) client.io();
+            if (rand.boolean()) try h.step(0);
+        }
+        client.pipe.shutdownBestEffort();
+        var got: [upload.len + 1]u8 = undefined;
+        var received: usize = 0;
+        for (0..ticks_max) |_| {
+            client.io();
+            try h.step(1);
+            received += origin.recv(got[received..]);
+            try std.testing.expect(received <= upload.len);
+            if (origin.eof) break;
+        } else return error.Stalled;
+        try std.testing.expectEqualSlices(u8, &upload, got[0..received]);
+        try std.testing.expect(h.pump.sessions[0].origin_wr_shut);
+        try std.testing.expectEqualDeep(expected, h.pump.stats());
+
+        if (i % 2 == 0) {
+            h.now_ns += @as(i64, h.timeouts.idle_ms) * std.time.ns_per_ms;
+            try h.step(0);
+            expected.idle_timeouts += 1;
+        } else {
+            origin.close();
+            for (0..ticks_max) |_| {
+                try h.step(1);
+                if (h.pump.activeCount() == 0) break;
+            } else return error.Stalled;
+            expected.completed += 1;
+        }
+        try std.testing.expectEqualDeep(expected, h.pump.stats());
+    }
+}
+
 test "stalled origin reader bounds buffering without blocking the reverse direction" {
     if (comptime !build_options.enable_tls) return error.SkipZigTest;
     var h: Harness(4) = undefined;
@@ -473,7 +564,7 @@ test "origin EOF delivers the tail and close_notify while an active upload outli
     }
     try std.testing.expectEqual(h.now_ns, h.pump.sessions[0].last_activity_ns);
     try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
-    try h.pump.step(std.testing.io, &h.front, &h.ctx, h.upstream, h.timeouts, .{
+    try h.stepAt(.{
         .before_ns = h.now_ns,
         .after_ns = h.now_ns + 1,
     }, 1);
@@ -566,7 +657,7 @@ test "poll wait precedes a new handshake budget and counts against an existing o
     defer silent.deinit();
 
     const arrival = h.now_ns + 550 * std.time.ns_per_ms;
-    try h.pump.step(std.testing.io, &h.front, &h.ctx, h.upstream, h.timeouts, .{
+    try h.stepAt(.{
         .before_ns = h.now_ns,
         .after_ns = arrival,
     }, 1500);
@@ -574,7 +665,7 @@ test "poll wait precedes a new handshake budget and counts against an existing o
     h.now_ns = arrival + 199 * std.time.ns_per_ms;
     try h.step(0);
     try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
-    try h.pump.step(std.testing.io, &h.front, &h.ctx, h.upstream, h.timeouts, .{
+    try h.stepAt(.{
         .before_ns = h.now_ns,
         .after_ns = arrival + 200 * std.time.ns_per_ms,
     }, 1500);
@@ -610,7 +701,7 @@ test "idle expiry wins over readable client data on a zero-budget poll" {
         // Replay a round-limit continuation to force the positive wait budget to zero.
         session.again = wait_ms != 0;
         const deadline = session.last_activity_ns + @as(i64, h.timeouts.idle_ms) * std.time.ns_per_ms;
-        try h.pump.step(std.testing.io, &h.front, &h.ctx, h.upstream, h.timeouts, .{
+        try h.stepAt(.{
             .before_ns = deadline - 1,
             .after_ns = deadline,
         }, wait_ms);
@@ -643,7 +734,8 @@ test "a poll that wakes at the drain deadline forwards no new bytes" {
     try std.testing.expectEqual(@as(usize, 4), client.write("late"));
     client.io();
     const stop = h.now_ns + 150 * std.time.ns_per_ms;
-    try h.pump.step(std.testing.io, null, &h.ctx, h.upstream, h.timeouts, .{
+    h.accepting = false;
+    try h.stepAt(.{
         .before_ns = h.now_ns,
         .after_ns = stop,
         .drain_deadline_ns = stop,
@@ -783,6 +875,7 @@ test "failed handshakes and refused origins stay isolated; null listener and dei
 
     // deinit closes every live socket exactly once: both clients and the origins see EOF.
     h.pump.deinit();
+    try h.assertInvariants();
     h.pump.initInPlace();
     for (0..ticks_max) |_| {
         live.io();
