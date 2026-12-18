@@ -2053,3 +2053,72 @@ test "measurePublicIdentity is canonical across SNI insertion order, detects cer
     ctx2.sni_entries[11].deinit();
     try std.testing.expectEqual(d1, try ctx2.measurePublicIdentity());
 }
+
+test "TLS 1.2 floor survives SNI, reload, rotation and client-auth rebuilds and is part of the public identity" {
+    if (comptime !build_options.enable_tls) return;
+    const io = std.testing.io;
+    const now = std.Io.Clock.real.now(io).toSeconds();
+
+    var default_leaf: PemFixture = .{};
+    defer default_leaf.wipe();
+    try default_leaf.issue("localhost", "DNS:localhost", 50);
+    var alpha: PemFixture = .{};
+    defer alpha.wipe();
+    try alpha.issue("alpha.test", "DNS:alpha.test", 51);
+    var default_id = try pki.x509.initServerIdentity(default_leaf.cert, default_leaf.key, now);
+    defer default_id.deinit();
+
+    var ctx12 = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = false, .min_version = .tls1_2 });
+    defer ctx12.deinit();
+    var ctx13 = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = false });
+    defer ctx13.deinit();
+
+    const Floor = struct {
+        fn expect(owner: *const Tls13BioFilter.Context, version: u16) !void {
+            try std.testing.expectEqual(version, c.SSL_CTX_get_min_proto_version(owner.ssl_ctx.?));
+            for (&owner.sni_entries) |*entry| {
+                if (entry.occupied) try std.testing.expectEqual(version, c.SSL_CTX_get_min_proto_version(entry.ssl_ctx.?));
+            }
+        }
+    };
+
+    _ = try ctx12.reloadServerCredentials(default_id.ctx);
+    _ = try ctx13.reloadServerCredentials(default_id.ctx);
+    _ = try ctx12.setSniPem("alpha.test", alpha.cert, alpha.key, now);
+    _ = try ctx13.setSniPem("alpha.test", alpha.cert, alpha.key, now);
+    _ = try ctx12.setSniEphemeralLeaf("beta.test", "beta.test", "DNS:beta.test", 52);
+    try Floor.expect(&ctx12, c.TLS1_2_VERSION);
+    try Floor.expect(&ctx13, c.TLS1_3_VERSION);
+    try std.testing.expect(ctx13.removeSniHost("alpha.test") and !ctx13.removeSniHost("beta.test"));
+    try std.testing.expect(ctx12.removeSniHost("beta.test"));
+    _ = try ctx13.setSniPem("alpha.test", alpha.cert, alpha.key, now);
+
+    // Identical credentials and SNI table under different floors never share a digest.
+    const id12 = try ctx12.measurePublicIdentity();
+    const id13 = try ctx13.measurePublicIdentity();
+    try std.testing.expect(!std.mem.eql(u8, &id12, &id13));
+
+    // A second context with the same floor and credentials measures identically.
+    var peer12 = try Tls13BioFilter.Context.init(io, .{ .enable_h2 = false, .min_version = .tls1_2 });
+    defer peer12.deinit();
+    _ = try peer12.reloadServerCredentials(default_id.ctx);
+    _ = try peer12.setSniPem("alpha.test", alpha.cert, alpha.key, now);
+    try std.testing.expectEqual(id12, try peer12.measurePublicIdentity());
+
+    // Client-auth reload propagates to SNI entries without lowering or raising their floor.
+    var harness = try pki.x509.LoopbackMtlsHarness.init("localhost", "DNS:localhost", "c1", "URI:spiffe://t/c1");
+    defer harness.deinit();
+    const mtls_src = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
+    defer c.SSL_CTX_free(mtls_src);
+    try harness.configureServerSslCtx(mtls_src, true);
+    _ = try ctx12.reloadServerCredentials(mtls_src);
+    _ = try ctx12.setSniPem("alpha.test", alpha.cert, alpha.key, now);
+    try Floor.expect(&ctx12, c.TLS1_2_VERSION);
+    try std.testing.expect(c.SSL_CTX_get_verify_mode(ctx12.findSniEntry("alpha.test").?.ssl_ctx.?) != 0);
+
+    // Ephemeral default rotation keeps the floor.
+    _ = try ctx12.rotateEphemeralLeaf("localhost", "DNS:localhost", 53);
+    _ = try ctx13.rotateEphemeralLeaf("localhost", "DNS:localhost", 53);
+    try Floor.expect(&ctx12, c.TLS1_2_VERSION);
+    try Floor.expect(&ctx13, c.TLS1_3_VERSION);
+}

@@ -37,7 +37,22 @@ pub const cors_origin_bytes_max = endpoints.cors_origin_bytes_max;
 pub const checkConfiguredCorsOrigin = endpoints.checkConfiguredCorsOrigin;
 pub const offlineRoutesDiff = route_control.offlineDiff;
 pub const parseUnknownSniPolicy = sni_control.parseUnknownSniPolicy;
+pub const TlsMinVersion = http_server.tls_filter.TlsMinVersion;
 pub const validateUnknownSniStartup = sni_control.validateUnknownSniStartup;
+
+/// Parses the `--tls-min-version` operand: exactly `1.2` or `1.3`.
+pub fn parseTlsMinVersion(value: []const u8) error{InvalidTlsMinVersion}!TlsMinVersion {
+    if (std.mem.eql(u8, value, "1.2")) return .tls1_2;
+    if (std.mem.eql(u8, value, "1.3")) return .tls1_3;
+    return error.InvalidTlsMinVersion;
+}
+
+pub fn formatTlsMinVersion(version: TlsMinVersion) []const u8 {
+    return switch (version) {
+        .tls1_2 => "1.2",
+        .tls1_3 => "1.3",
+    };
+}
 
 pub fn validateAdminTokenConflict(admin_token: ?[]const u8, admin_token_path: ?[]const u8) error{ConflictingAdminCredentials}!void {
     if (admin_token != null and admin_token_path != null) return error.ConflictingAdminCredentials;
@@ -118,6 +133,10 @@ pub const Config = struct {
     otlp_endpoint: ?[]const u8 = null,
     otlp_timeout_ms: u32 = 2_000,
     unknown_sni: http_server.tls_filter.UnknownSniPolicy = .default_certificate,
+    /// Lowest TCP TLS version accepted on the HTTPS listener, kept by every
+    /// per-name, reloaded and client-auth context. `.tls1_2` adds only the
+    /// curated ECDHE AEAD suites. HTTP/3 always requires TLS 1.3.
+    tls_min_version: TlsMinVersion = .tls1_3,
     /// Default run only. Install process-wide SIGTERM/SIGINT handlers that invoke `beginDrain`.
     /// Embedders managing their own signal loop can set this to `false` and
     /// call `beginDrain()` directly.
@@ -626,6 +645,7 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
         .idle_timeout_ns = @as(i64, io_timeout_ms) * std.time.ns_per_ms,
         .max_body_bytes = effective_max_body_bytes,
         .enable_h2 = build_options.enable_h2,
+        .min_version = config.tls_min_version,
         .unknown_sni = unknown_sni,
     });
     defer pump.deinit();
@@ -893,8 +913,8 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
 
     const sock_mode: []const u8 = if (adopted_any_fd) "listen_fds" else "bind";
     std.debug.print(
-        "sluice-server listening on https://{f} (pump=TlsPump, socket={s}, proxy_v2={any}, TCP {s}h1+ws+sse+whip+multipart, UDP h3_port={?d} h3_max={d} stun_max={d}@{d}, cert={s}, rate_limit={d})\n",
-        .{ listener.boundIp(), sock_mode, proxy_v2, if (build_options.enable_h2) "h2+" else "", if (h3_udp) |u| u.bound_addr.port else null, h3_max, stun_max, if (stun_udp) |u| u.bound_addr.port else 0, cert_status, rate_limit_burst },
+        "sluice-server listening on https://{f} (pump=TlsPump, socket={s}, proxy_v2={any}, TCP {s}h1+ws+sse+whip+multipart, UDP h3_port={?d} h3_max={d} stun_max={d}@{d}, cert={s}, tls_min={s}, rate_limit={d})\n",
+        .{ listener.boundIp(), sock_mode, proxy_v2, if (build_options.enable_h2) "h2+" else "", if (h3_udp) |u| u.bound_addr.port else null, h3_max, stun_max, if (stun_udp) |u| u.bound_addr.port else 0, cert_status, formatTlsMinVersion(config.tls_min_version), rate_limit_burst },
     );
 
     var app = admin_handlers.AppServer{};
@@ -2087,5 +2107,18 @@ test "inherited activation rejects mismatched socket transport and closes unused
         // Unused QUIC fd must already be closed while the server is running.
         try std.testing.expect(!core_io.listen_fds.isFdOpenPosix(quic_fd));
         beginDrain();
+    }
+}
+
+test "TLS minimum version parses only 1.2 and 1.3 and defaults to TLS 1.3" {
+    const t = std.testing;
+    try t.expectEqual(TlsMinVersion.tls1_3, (Config{}).tls_min_version);
+    try t.expectEqual(TlsMinVersion.tls1_2, try parseTlsMinVersion("1.2"));
+    try t.expectEqual(TlsMinVersion.tls1_3, try parseTlsMinVersion("1.3"));
+    for ([_][]const u8{ "", "1.1", "1.0", "1.4", "1", "tls1.2", "TLS1.3", "1.2 ", " 1.3", "1.20", "12", "1,2" }) |bad| {
+        try t.expectError(error.InvalidTlsMinVersion, parseTlsMinVersion(bad));
+    }
+    for ([_]TlsMinVersion{ .tls1_2, .tls1_3 }) |version| {
+        try t.expectEqual(version, try parseTlsMinVersion(formatTlsMinVersion(version)));
     }
 }

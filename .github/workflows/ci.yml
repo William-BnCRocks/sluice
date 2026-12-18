@@ -78,9 +78,11 @@ jobs:
         run: |
           zig build -Dprofile=${{ matrix.profile }}
           python3 tests/cli_framing.py zig-out/bin/sluice-client zig-out/bin/sluice-load
-      - name: Verify static CORS in the HTTP/1-only TLS profile
+      - name: Verify static CORS and TLS negotiation in the HTTP/1-only TLS profile
         if: matrix.profile == 'tls'
-        run: python3 tests/static_cors.py zig-out/bin/sluice-server --http1-only
+        run: |
+          python3 tests/static_cors.py zig-out/bin/sluice-server --http1-only
+          python3 tests/tls_min_version.py zig-out/bin/sluice-server --tls-only
 
       - name: Exercise QUIC with an explicit protocol override
         if: matrix.profile == 'tls' || matrix.profile == 'h2'
@@ -135,6 +137,8 @@ jobs:
           "$RUNNER_TEMP/route-tests/bin/pip" install h2==4.3.0 aioquic==1.9.2
           "$RUNNER_TEMP/route-tests/bin/python" tests/head_parity.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/ingress_handover.py zig-out/bin/sluice-server
+          "$RUNNER_TEMP/route-tests/bin/python" tests/tls_min_version.py zig-out/bin/sluice-server
+          "$RUNNER_TEMP/route-tests/bin/python" tests/upstream_header_policy.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/acme_issuance.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/ipv6_proxy.py zig-out/bin/sluice-server
           "$RUNNER_TEMP/route-tests/bin/python" tests/origin_queues.py zig-out/bin/sluice-server --rounds 3 --http2

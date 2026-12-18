@@ -178,6 +178,18 @@ For HTTP/1, `sluice-client` prints the final status line and decoded body. The f
 
 After the TLS handshake, each HTTP/1 exchange has a 30-second deadline and a five-second limit on waiting for progress. The number of TLS records is unrestricted. If a complete response ends the session, `sluice-client -n` reconnects to the selected endpoint for the next request. It never replays an incomplete exchange.
 
+### Accepting TLS 1.2 clients
+
+HTTPS over TCP requires TLS 1.3 by default. For clients limited to TLS 1.2,
+start `sluice-server` with `--tls-min-version 1.2` or set
+`ingress.Config.tls_min_version` to `.tls1_2`. Clients that support TLS 1.3
+can still negotiate it. The minimum applies to every SNI name on the listener
+and survives certificate rotation. HTTP/3 always uses TLS 1.3.
+
+Use `--tls-min-version 1.3` or `.tls1_3` to require TLS 1.3 explicitly.
+Changing the minimum changes the TLS identity checked during handover.
+If you pin the candidate identity, calculate it with the intended minimum.
+
 ### Certificate issuance and rotation
 
 `--acme-server <host:port>` manages one `--acme-domain <name>` using HTTP-01. The issuer must serve `https://<host:port>/directory` and all order URLs on that same authority. The server accepts IPv4 addresses and `localhost`. Use `--acme-ca-file <pem>` for a private issuer. Forward HTTP-01 requests for the domain to `--http-listen` or an inherited HTTP socket. The account key and certificate generations persist in `--cert-dir` (default `.sluice-acme` when issuing).
@@ -308,6 +320,15 @@ The synchronous proxy relay has been removed. Remove `--disable-origin-queue` fr
 
 Run `python3 tests/origin_queues.py zig-out/bin/sluice-server --http2` with Python's `h2` package for scheduling, route replacement, cancellation and duplex coverage. This fixture sets a 1500 ms timeout.
 
+### Request headers with underscores
+
+Proxy routes forward request headers with underscores in their names by
+default. If an origin treats `X_User` and `X-User` as the same field, set
+`"drop_underscore_headers": true` on that route. Sluice omits `X_User`
+before forwarding the request and preserves `X-User: a_b`. The option
+leaves response headers and other routes unchanged. Embedded callers can
+set `ProxyRoute.drop_underscore_headers`. Static routes reject `true`.
+
 ### IPv4 and IPv6 proxying
 
 Use `--https-bind ::1 --port 8443 --upstream [::1]:9000` for an IPv6 loopback frontend and origin. The default HTTPS bind remains `127.0.0.1`. Use one numeric address per listener. An explicit HTTPS bind cannot be combined with an inherited HTTPS listener, HTTP/3 or STUN. Inherited IPv6 HTTPS sockets also work without a bind flag.
@@ -392,7 +413,15 @@ Keep one listening TCP socket open in the supervisor. Pass a duplicate as fd 3 t
 
 Before publishing a route with `max_body_bytes`, run each candidate and rollback binary's `sluice-server routes diff confirmed.json candidate.json` against the exact intended files. Older strict parsers reject the entire document even when the limit is zero. Upgrade serving and recovery binaries first, leaving the field absent until every target accepts and enforces it. Verify an oversized upload receives 413 on a private test instance. Keep a compatible rollback binary with the confirmed document.
 
-If bootstrap or replay fails, leave A serving and replace B with a compatible build. Never strip the limit to make rollback succeed. If A is unavailable, keep the affected routes offline until a compatible build can enforce the confirmed policy.
+Apply the same preflight to `drop_underscore_headers`. Older binaries reject
+the whole document even when the field is `false`. A running process keeps
+its previous table after a rejected update, but a restart with that document
+fails. Leave the field absent until every serving and recovery binary passes
+`routes diff` and can restart from the exact candidate document. On a private
+instance with filtering enabled, verify that the origin receives `X-User: a_b`
+and never receives `X_User`. Retain a tested binary with the confirmed document.
+
+If bootstrap or replay fails, leave A serving and replace B with a compatible build. Never strip a body limit or disable header filtering to make rollback succeed. If A is unavailable, keep the affected routes offline until a compatible build can enforce the confirmed policy.
 
 1. Leave A serving. Start B with `--start-paused`. B handles private admin calls while its health endpoint returns 503 and it accepts no public connections.
 2. Serialize writes. Apply the intended routes to B through `/admin/routes/apply` with B's ETag and an idempotency key, even for an identical seed. PUT each PEM bundle to `/admin/sni/<host>` from the application's certificate source. Replay **all** revocations before activation. Start `POST /admin/cluster/revoke-sync/:version/:serial` at version 1 and replay in order. Direct additions through `POST /admin/revocations/add` do not advance that version. Reapply those serials separately or include them in the authoritative stream. If you cannot account for every revocation, keep A serving and B paused. Repeat the full replay after a cold restart.
@@ -555,7 +584,7 @@ On POSIX targets, `sluice-server` (and `ingress.run`) adopts all pre-bound liste
 
 | `LISTEN_FDNAMES` token (case-insensitive) | Adopted listener | Notes |
 | --- | --- | --- |
-| `https`, `tls`, `public`, `sluice-https`, `sluice-tls` | Primary TLS 1.3 / H1 / H2 TCP listener | Falls back to the first unnamed TCP descriptor when `LISTEN_FDNAMES` is absent. |
+| `https`, `tls`, `public`, `sluice-https`, `sluice-tls` | Primary HTTPS (H1 / H2) TCP listener | Falls back to the first unnamed TCP descriptor when `LISTEN_FDNAMES` is absent. |
 | `http`, `companion`, `redirect`, `sluice-http` | Companion plain-HTTP (`:80`) ACME HTTP-01 & `308` redirect listener | Uses the inherited bound port and redirects to the active HTTPS port (or `--http-redirect-port`). |
 | `admin`, `control`, `sluice-admin` | Isolated HTTP/1.1 admin listener (`AF_UNIX` stream or loopback TCP) | Non-loopback TCP descriptors are rejected fail-closed (`AdminListenMustBeLoopback`). |
 | `quic`, `h3`, `udp`, `sluice-quic`, `sluice-h3` | QUIC / HTTP/3 UDP listener | Falls back to the first unnamed UDP descriptor when `LISTEN_FDNAMES` is absent. |
