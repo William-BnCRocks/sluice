@@ -1,0 +1,699 @@
+//! Loopback tests for `tls_stream_pump`: real TLS clients over core_io
+//! sockets, an in-test origin, and a caller-driven clock so every deadline
+//! expiry is deterministic.
+
+const std = @import("std");
+const build_options = @import("build_options");
+const core_io = @import("core_io");
+const tls = @import("tls");
+const driver = @import("tls_stream_pump.zig");
+
+const poller = core_io.poller;
+const nb_connect = core_io.nb_connect;
+const TcpListener = core_io.os_driver.TcpListener;
+const SocketHandle = poller.SocketHandle;
+const BioPipe = tls.bio_pipe.BioPipe;
+
+const ticks_max: usize = 20_000;
+
+fn pattern(seed: u8, index: usize) u8 {
+    return @truncate(index *% 131 +% (index >> 7) *% 7 +% seed);
+}
+
+fn acceptAny(_: void, _: *anyopaque) anyerror!void {}
+
+const TestClient = struct {
+    sock: SocketHandle,
+    pipe: BioPipe,
+    wire: [8192]u8 = undefined,
+    wire_off: usize = 0,
+    wire_len: usize = 0,
+    tcp_eof: bool = false,
+    failed: bool = false,
+
+    fn init(cli_ctx: *anyopaque, addr: std.Io.net.IpAddress) !TestClient {
+        const sock = switch (nb_connect.startConnectNonBlocking(addr)) {
+            .connected, .in_progress => |s| s,
+            .err => return error.ConnectFailed,
+        };
+        errdefer nb_connect.closeNonBlockingSocket(sock);
+        // Loopback completes in the kernel without the pump accepting.
+        var tries: usize = 0;
+        while (nb_connect.pollConnectNonBlocking(sock) == .in_progress) : (tries += 1) {
+            if (tries > 1000) return error.ConnectTimedOut;
+            std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        }
+        return .{ .sock = sock, .pipe = try BioPipe.init(.client, cli_ctx) };
+    }
+
+    fn deinit(self: *TestClient) void {
+        self.pipe.deinit();
+        self.close();
+    }
+
+    fn close(self: *TestClient) void {
+        nb_connect.closeNonBlockingSocket(self.sock);
+        self.sock = poller.invalid_socket;
+    }
+
+    fn established(self: *const TestClient) bool {
+        return self.pipe.state == .established;
+    }
+
+    /// Moves ciphertext both ways without blocking and advances the handshake.
+    fn io(self: *TestClient) void {
+        if (!poller.isValid(self.sock)) return;
+        if (self.pipe.state == .handshaking) _ = self.pipe.stepHandshake({}, acceptAny) catch {
+            self.failed = true;
+        };
+        while (true) {
+            if (self.wire_off == self.wire_len) {
+                self.wire_off = 0;
+                self.wire_len = self.pipe.drainCiphertext(&self.wire);
+                if (self.wire_len == 0) break;
+            }
+            switch (poller.sendNonBlocking(self.sock, self.wire[self.wire_off..self.wire_len])) {
+                .bytes => |n| self.wire_off += n,
+                .would_block => break,
+                .err => {
+                    self.failed = true;
+                    break;
+                },
+            }
+        }
+        var buf: [8192]u8 = undefined;
+        var reads: usize = 0;
+        while (!self.tcp_eof and reads < 8) : (reads += 1) {
+            const room = self.pipe.netWriteGuarantee();
+            if (room == 0) break;
+            switch (poller.recvNonBlocking(self.sock, buf[0..@min(room, buf.len)])) {
+                .bytes => |n| _ = self.pipe.feedCiphertext(buf[0..n]) catch {
+                    self.failed = true;
+                },
+                .would_block => break,
+                .eof => {
+                    self.tcp_eof = true;
+                    self.pipe.eofCiphertext();
+                },
+                .err => {
+                    self.tcp_eof = true;
+                    self.failed = true;
+                },
+            }
+        }
+        if (self.pipe.state == .handshaking) _ = self.pipe.stepHandshake({}, acceptAny) catch {
+            self.failed = true;
+        };
+    }
+
+    /// Writes at most one record that is guaranteed to fit, so SSL_write never asks for a replay.
+    fn write(self: *TestClient, data: []const u8) usize {
+        const n = @min(data.len, 4096);
+        if (n == 0 or self.pipe.pendingCiphertext() + n + 256 > tls.bio_pipe.bio_buf_bytes) return 0;
+        return switch (self.pipe.writePlain(data[0..n])) {
+            .wrote => |w| w,
+            else => 0,
+        };
+    }
+};
+
+const Origin = struct {
+    sock: SocketHandle = poller.invalid_socket,
+    eof: bool = false,
+
+    fn accept(self: *Origin, listener: *TcpListener) bool {
+        if (poller.isValid(self.sock)) return true;
+        switch (poller.acceptPeerNonBlocking(listener.handle())) {
+            .accepted => |peer| {
+                self.sock = peer.handle;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn send(self: *Origin, data: []const u8) usize {
+        if (data.len == 0) return 0;
+        return switch (poller.sendNonBlocking(self.sock, data)) {
+            .bytes => |n| n,
+            else => 0,
+        };
+    }
+
+    fn recv(self: *Origin, out: []u8) usize {
+        if (self.eof) return 0;
+        return switch (poller.recvNonBlocking(self.sock, out)) {
+            .bytes => |n| n,
+            .eof, .err => blk: {
+                self.eof = true;
+                break :blk 0;
+            },
+            .would_block => 0,
+        };
+    }
+
+    fn close(self: *Origin) void {
+        poller.closeSocket(self.sock);
+        self.sock = poller.invalid_socket;
+    }
+};
+
+fn Harness(comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+        const P = driver.Pump(capacity);
+
+        ctx: driver.Context,
+        front: TcpListener,
+        origin_listener: TcpListener,
+        upstream: std.Io.net.IpAddress,
+        cli_ctx: *anyopaque,
+        pump: *P,
+        timeouts: driver.Timeouts = .{},
+        now_ns: i64 = 1_000_000_000,
+        accepting: bool = true,
+
+        fn init(self: *Self) !void {
+            const io = std.testing.io;
+            self.* = .{
+                .ctx = try driver.Context.init(io, .{ .enable_h2 = false }),
+                .front = undefined,
+                .origin_listener = undefined,
+                .upstream = undefined,
+                .cli_ctx = undefined,
+                .pump = undefined,
+            };
+            errdefer self.ctx.deinit();
+            self.front = try TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
+            errdefer self.front.close(io);
+            if (!self.front.setListenerNonBlocking()) return error.ListenerSetupFailed;
+            self.origin_listener = try TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
+            errdefer self.origin_listener.close(io);
+            if (!self.origin_listener.setListenerNonBlocking()) return error.ListenerSetupFailed;
+            self.upstream = self.origin_listener.boundIp();
+            self.cli_ctx = try tls.ctx.createClientCtx(.{
+                .verify_peer = false,
+                .use_default_verify_paths = false,
+                .insecure_skip_verify = true,
+            });
+            errdefer tls.ctx.freeCtx(self.cli_ctx);
+            self.pump = try std.testing.allocator.create(P);
+            self.pump.initInPlace();
+        }
+
+        fn deinit(self: *Self) void {
+            const io = std.testing.io;
+            self.pump.deinit();
+            std.testing.allocator.destroy(self.pump);
+            tls.ctx.freeCtx(self.cli_ctx);
+            self.origin_listener.close(io);
+            self.front.close(io);
+            self.ctx.deinit();
+        }
+
+        fn step(self: *Self, wait_ms: i32) !void {
+            try self.pump.step(
+                std.testing.io,
+                if (self.accepting) &self.front else null,
+                &self.ctx,
+                self.upstream,
+                self.timeouts,
+                .{ .before_ns = self.now_ns, .after_ns = self.now_ns },
+                wait_ms,
+            );
+        }
+
+        fn connect(self: *Self) !TestClient {
+            return TestClient.init(self.cli_ctx, self.front.boundIp());
+        }
+
+        /// Steps until the client is established and the origin accepted the dial.
+        fn establish(self: *Self, client: *TestClient, origin: *Origin) !void {
+            for (0..ticks_max) |_| {
+                try self.step(1);
+                client.io();
+                if (client.failed) return error.ClientFailed;
+                if (client.established() and origin.accept(&self.origin_listener)) return;
+            }
+            return error.Stalled;
+        }
+    };
+}
+
+const PlainState = enum { open, eof };
+
+/// Reads all plaintext currently available, verifying it against `seed`.
+fn drainPlain(client: *TestClient, seed: u8, received: *usize) !PlainState {
+    var buf: [8192]u8 = undefined;
+    for (0..64) |_| {
+        switch (client.pipe.readPlain(&buf)) {
+            .bytes => |n| {
+                for (buf[0..n], 0..) |b, i| try std.testing.expectEqual(pattern(seed, received.* + i), b);
+                received.* += n;
+            },
+            .eof => return .eof,
+            .want_read, .want_write => return .open,
+            .failed => return error.ClientStreamFailed,
+        }
+    }
+    return .open;
+}
+
+test "server-first greeting, fragmented duplex transfer, and client close_notify half-close" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(4) = undefined;
+    try h.init();
+    defer h.deinit();
+
+    var client = try h.connect();
+    defer client.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+
+    // The origin speaks first; the client sends nothing until the greeting arrives.
+    try h.establish(&client, &origin);
+    const greeting = "220 origin ready\r\n";
+    try std.testing.expectEqual(greeting.len, origin.send(greeting));
+    var got: [64]u8 = undefined;
+    var got_len: usize = 0;
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        client.io();
+        switch (client.pipe.readPlain(got[got_len..])) {
+            .bytes => |n| got_len += n,
+            else => {},
+        }
+        if (got_len >= greeting.len) break;
+    }
+    try std.testing.expectEqualStrings(greeting, got[0..got_len]);
+
+    // Both directions stream concurrently with irregular write and read sizes.
+    const total: usize = 300 * 1024;
+    var prng = std.Random.DefaultPrng.init(0x5EED_0001);
+    const rand = prng.random();
+    var up_sent: usize = 0;
+    var up_recv: usize = 0;
+    var down_sent: usize = 0;
+    var down_recv: usize = 0;
+    var chunk: [4096]u8 = undefined;
+    var tick: usize = 0;
+    while (up_recv < total or down_recv < total) : (tick += 1) {
+        if (tick >= ticks_max) return error.Stalled;
+        if (up_sent < total) {
+            const n = @min(total - up_sent, rand.intRangeAtMost(usize, 1, chunk.len));
+            for (chunk[0..n], 0..) |*b, i| b.* = pattern(1, up_sent + i);
+            up_sent += client.write(chunk[0..n]);
+        }
+        if (down_sent < total) {
+            const n = @min(total - down_sent, rand.intRangeAtMost(usize, 1, chunk.len));
+            for (chunk[0..n], 0..) |*b, i| b.* = pattern(2, down_sent + i);
+            down_sent += origin.send(chunk[0..n]);
+        }
+        try h.step(1);
+        client.io();
+        try std.testing.expect(!client.failed);
+        const want = rand.intRangeAtMost(usize, 1, 777);
+        const n = origin.recv(chunk[0..want]);
+        for (chunk[0..n], 0..) |b, i| try std.testing.expectEqual(pattern(1, up_recv + i), b);
+        up_recv += n;
+        try std.testing.expectEqual(PlainState.open, try drainPlain(&client, 2, &down_recv));
+    }
+    try std.testing.expectEqual(total, up_recv);
+    try std.testing.expectEqual(total, down_recv);
+
+    // Client close_notify becomes an origin write shutdown; the reverse direction stays alive.
+    client.pipe.shutdownBestEffort();
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        client.io();
+        if (origin.recv(&chunk) != 0) return error.UnexpectedBytes;
+        if (origin.eof) break;
+    }
+    try std.testing.expect(origin.eof);
+    try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+    const reply = "221 bye\r\n";
+    try std.testing.expectEqual(reply.len, origin.send(reply));
+    origin.close();
+    got_len = 0;
+    var saw_eof = false;
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        client.io();
+        switch (client.pipe.readPlain(got[got_len..])) {
+            .bytes => |n| got_len += n,
+            .eof => saw_eof = true,
+            else => {},
+        }
+        if (saw_eof and h.pump.activeCount() == 0) break;
+    }
+    try std.testing.expectEqualStrings(reply, got[0..got_len]);
+    try std.testing.expect(saw_eof);
+    try std.testing.expectEqual(@as(usize, 0), h.pump.activeCount());
+}
+
+test "stalled origin reader bounds buffering without blocking the reverse direction" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(4) = undefined;
+    try h.init();
+    defer h.deinit();
+
+    var client = try h.connect();
+    defer client.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&client, &origin);
+
+    // The origin does not read: the client must eventually stop making progress.
+    const cap: usize = 64 * 1024 * 1024;
+    var up_sent: usize = 0;
+    var idle_ticks: usize = 0;
+    var chunk: [4096]u8 = undefined;
+    var down_sent: usize = 0;
+    var down_recv: usize = 0;
+    const down_total: usize = 96 * 1024;
+    var tick: usize = 0;
+    while (idle_ticks < 200 and up_sent < cap) : (tick += 1) {
+        if (tick >= 200_000) return error.Stalled;
+        for (chunk[0..], 0..) |*b, i| b.* = pattern(3, up_sent + i);
+        const n = client.write(&chunk);
+        up_sent += n;
+        idle_ticks = if (n == 0) idle_ticks + 1 else 0;
+        if (down_sent < down_total) {
+            const m = @min(down_total - down_sent, chunk.len);
+            for (chunk[0..m], 0..) |*b, i| b.* = pattern(4, down_sent + i);
+            down_sent += origin.send(chunk[0..m]);
+        }
+        try h.step(0);
+        client.io();
+        try std.testing.expect(!client.failed);
+        _ = try drainPlain(&client, 4, &down_recv);
+    }
+    try std.testing.expect(up_sent < cap);
+    // Origin-to-client traffic kept flowing while client-to-origin was backpressured.
+    for (0..ticks_max) |_| {
+        if (down_recv == down_total) break;
+        try h.step(1);
+        client.io();
+        _ = try drainPlain(&client, 4, &down_recv);
+    }
+    try std.testing.expectEqual(down_total, down_recv);
+
+    // Once the origin reads again, every accepted byte arrives exactly once, in order.
+    var up_recv: usize = 0;
+    for (0..200_000) |_| {
+        if (up_recv == up_sent) break;
+        try h.step(0);
+        client.io();
+        while (true) {
+            const n = origin.recv(&chunk);
+            if (n == 0) break;
+            for (chunk[0..n], 0..) |b, i| try std.testing.expectEqual(pattern(3, up_recv + i), b);
+            up_recv += n;
+        }
+    }
+    try std.testing.expectEqual(up_sent, up_recv);
+}
+
+test "origin EOF delivers the tail and close_notify, then the drain bound closes a silent client" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(4) = undefined;
+    try h.init();
+    defer h.deinit();
+
+    var client = try h.connect();
+    defer client.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&client, &origin);
+
+    var tail: [20000]u8 = undefined;
+    for (&tail, 0..) |*b, i| b.* = pattern(5, i);
+    var sent: usize = 0;
+    var received: usize = 0;
+    var state: PlainState = .open;
+    for (0..ticks_max) |_| {
+        if (sent < tail.len) {
+            sent += origin.send(tail[sent..]);
+            if (sent == tail.len) poller.shutdownWrite(origin.sock);
+        }
+        try h.step(1);
+        client.io();
+        state = try drainPlain(&client, 5, &received);
+        if (state == .eof) break;
+    }
+    try std.testing.expectEqual(PlainState.eof, state);
+    try std.testing.expectEqual(tail.len, received);
+
+    // The client keeps its side open; after close_notify the reverse direction still forwards.
+    try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+    try std.testing.expectEqual(@as(usize, 5), client.write("late\n"));
+    var got: [16]u8 = undefined;
+    var got_len: usize = 0;
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        client.io();
+        got_len += origin.recv(got[got_len..]);
+        if (got_len == 5) break;
+    }
+    try std.testing.expectEqualStrings("late\n", got[0..got_len]);
+
+    // A silent client is cut off once the drain bound passes, measured from origin EOF.
+    h.now_ns += @as(i64, h.timeouts.handshake_ms) * std.time.ns_per_ms - 1;
+    try h.step(0);
+    try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+    h.now_ns += 1;
+    try h.step(0);
+    try std.testing.expectEqual(@as(usize, 0), h.pump.activeCount());
+    for (0..ticks_max) |_| {
+        client.io();
+        _ = origin.recv(&got);
+        if (client.tcp_eof and origin.eof) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expect(client.tcp_eof);
+    try std.testing.expect(origin.eof);
+}
+
+test "poll wait precedes a new handshake budget and counts against an existing one" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(1) = undefined;
+    try h.init();
+    defer h.deinit();
+    h.timeouts.handshake_ms = 200;
+    var silent = try h.connect();
+    defer silent.deinit();
+
+    const arrival = h.now_ns + 550 * std.time.ns_per_ms;
+    try h.pump.step(std.testing.io, &h.front, &h.ctx, h.upstream, h.timeouts, .{
+        .before_ns = h.now_ns,
+        .after_ns = arrival,
+    }, 1500);
+    try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+    h.now_ns = arrival + 199 * std.time.ns_per_ms;
+    try h.step(0);
+    try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+    try h.pump.step(std.testing.io, &h.front, &h.ctx, h.upstream, h.timeouts, .{
+        .before_ns = h.now_ns,
+        .after_ns = arrival + 200 * std.time.ns_per_ms,
+    }, 1500);
+    try std.testing.expectEqual(@as(usize, 0), h.pump.activeCount());
+}
+
+test "handshake and idle deadlines expire only their own sessions" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(4) = undefined;
+    try h.init();
+    defer h.deinit();
+
+    var live = try h.connect();
+    defer live.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&live, &origin);
+    const established_ns = h.now_ns;
+
+    // A TCP client that never starts TLS is accepted, then expires at the handshake deadline.
+    var silent = try h.connect();
+    defer silent.deinit();
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        if (h.pump.activeCount() == 2) break;
+    }
+    try std.testing.expectEqual(@as(usize, 2), h.pump.activeCount());
+    h.now_ns += @as(i64, h.timeouts.handshake_ms) * std.time.ns_per_ms;
+    try h.step(0);
+    try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+    for (0..ticks_max) |_| {
+        if (silent.tcp_eof) break;
+        silent.io();
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expect(silent.tcp_eof);
+
+    // The surviving session still forwards; traffic refreshes its idle deadline.
+    try std.testing.expectEqual(@as(usize, 3), live.write("abc"));
+    var got: [8]u8 = undefined;
+    var got_len: usize = 0;
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        live.io();
+        got_len += origin.recv(got[got_len..]);
+        if (got_len == 3) break;
+    }
+    try std.testing.expectEqualStrings("abc", got[0..got_len]);
+    const active_ns = h.now_ns;
+    try std.testing.expect(active_ns > established_ns);
+
+    h.now_ns = active_ns + @as(i64, h.timeouts.idle_ms) * std.time.ns_per_ms - 1;
+    try h.step(0);
+    try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+    h.now_ns += 1;
+    try h.step(0);
+    try std.testing.expectEqual(@as(usize, 0), h.pump.activeCount());
+    for (0..ticks_max) |_| {
+        live.io();
+        _ = origin.recv(&got);
+        if (live.tcp_eof and origin.eof) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expect(live.tcp_eof and origin.eof);
+    // An idle expiry is an abort, not a clean close_notify.
+    var buf: [8]u8 = undefined;
+    try std.testing.expect(live.pipe.readPlain(&buf) == .failed);
+}
+
+test "failed handshakes and refused origins stay isolated; null listener and deinit" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(2) = undefined;
+    try h.init();
+    defer h.deinit();
+
+    var live = try h.connect();
+    defer live.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&live, &origin);
+
+    // Plaintext garbage fails its own handshake; the established session is unaffected.
+    var garbage = try h.connect();
+    defer garbage.deinit();
+    try std.testing.expect(poller.sendNonBlocking(garbage.sock, "EHLO not-tls\r\n\r\n") != .err);
+    var garbage_closed = false;
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        garbage.io();
+        if (garbage.tcp_eof) {
+            garbage_closed = true;
+            break;
+        }
+    }
+    try std.testing.expect(garbage_closed);
+    try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+
+    // With no listener, new clients wait in the backlog while live traffic continues.
+    h.accepting = false;
+    var queued = try h.connect();
+    defer queued.deinit();
+    try std.testing.expectEqual(@as(usize, 4), live.write("ping"));
+    var got: [8]u8 = undefined;
+    var got_len: usize = 0;
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        live.io();
+        queued.io();
+        got_len += origin.recv(got[got_len..]);
+        if (got_len == 4) break;
+    }
+    try std.testing.expectEqualStrings("ping", got[0..got_len]);
+    try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+    try std.testing.expect(!queued.established());
+
+    // Capacity: once accepting resumes, the second slot fills and a third client waits.
+    h.accepting = true;
+    var third = try h.connect();
+    defer third.deinit();
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        queued.io();
+        third.io();
+        if (queued.established() or third.established()) break;
+    }
+    try std.testing.expectEqual(@as(usize, 2), h.pump.activeCount());
+    try std.testing.expect(queued.established() != third.established());
+
+    // deinit closes every live socket exactly once: both clients and the origins see EOF.
+    h.pump.deinit();
+    h.pump.initInPlace();
+    for (0..ticks_max) |_| {
+        live.io();
+        _ = origin.recv(&got);
+        if (live.tcp_eof and origin.eof) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expect(live.tcp_eof and origin.eof);
+}
+
+test "refused origin closes the session after the handshake" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(2) = undefined;
+    try h.init();
+    defer h.deinit();
+    // Nothing listens on the upstream port once its listener is closed.
+    h.origin_listener.close(std.testing.io);
+    h.origin_listener = try TcpListener.bind(std.testing.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 1);
+
+    var client = try h.connect();
+    defer client.deinit();
+    var closed = false;
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        client.io();
+        if (client.tcp_eof and h.pump.activeCount() == 0) {
+            closed = true;
+            break;
+        }
+    }
+    try std.testing.expect(closed);
+    try std.testing.expect(client.established());
+}
+
+test "slow client reader backpressures the origin and resumes on client writability alone" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(4) = undefined;
+    try h.init();
+    defer h.deinit();
+
+    var client = try h.connect();
+    defer client.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&client, &origin);
+
+    // The client neither reads nor writes until the origin can no longer send.
+    const cap: usize = 64 * 1024 * 1024;
+    var chunk: [4096]u8 = undefined;
+    var sent: usize = 0;
+    var idle_ticks: usize = 0;
+    var tick: usize = 0;
+    while (idle_ticks < 200 and sent < cap) : (tick += 1) {
+        if (tick >= 200_000) return error.Stalled;
+        for (chunk[0..], 0..) |*b, i| b.* = pattern(6, sent + i);
+        const n = origin.send(&chunk);
+        sent += n;
+        idle_ticks = if (n == 0) idle_ticks + 1 else 0;
+        try h.step(0);
+    }
+    try std.testing.expect(sent < cap);
+
+    // Only the client socket becoming writable can move the queued records now.
+    var received: usize = 0;
+    for (0..200_000) |_| {
+        if (received == sent) break;
+        try h.step(1);
+        client.io();
+        try std.testing.expect(!client.failed);
+        _ = try drainPlain(&client, 6, &received);
+    }
+    try std.testing.expectEqual(sent, received);
+    try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+}

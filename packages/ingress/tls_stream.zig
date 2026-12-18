@@ -372,7 +372,7 @@ pub fn Listener(comptime capacity: usize) type {
                 wait = if (wait < 0) left else @min(wait, left);
             }
             const accepting: ?*TcpListener = if (self.phase == .active) &self.listener else null;
-            try self.pump.step(io, accepting, &self.ctx, self.upstream, self.timeouts, now_ns, wait);
+            try self.pump.step(io, accepting, &self.ctx, self.upstream, self.timeouts, .{ .before_ns = now_ns }, wait);
             if (self.phase == .draining and monotonicNs(io) >= self.drain_deadline_ns) self.closeSessions();
         }
 
