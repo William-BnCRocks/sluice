@@ -1,0 +1,486 @@
+"""Linux loopback tests for raw, server-first TLS streams.
+
+Run python3 tests/tls_stream.py <fixture> [--rounds N]. Requires openssl.
+The test owns both ends of each relay. No origin worker can accidentally
+consume a premature connection, a prefixed command or a duplicate reply.
+"""
+import argparse
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import select
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+from tls_min_version import issue
+
+
+IP = "127.0.0.1"
+POP = "pop.example.test"
+SMTP = "smtp.example.test"
+TLS12 = ssl.TLSVersion.TLSv1_2
+TLS13 = ssl.TLSVersion.TLSv1_3
+TIMEOUT = 4
+
+
+def listener(stack, *, listening=True):
+    sock = stack.enter_context(socket.socket())
+    sock.settimeout(TIMEOUT)
+    sock.bind((IP, 0))
+    if listening:
+        sock.listen(32)
+    return sock
+
+
+def context(version):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    # Compare the exact DER leaf ourselves. Negative probes must fail at
+    # the server, even if a default certificate would satisfy this client.
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.minimum_version = ctx.maximum_version = version
+    return ctx
+
+
+def expect(sock, data):
+    offset = 0
+    while offset < len(data):
+        part = sock.recv(len(data) - offset)
+        assert part and part == data[offset:offset + len(part)], (offset, data[offset:offset + 48], part[:48])
+        offset += len(part)
+
+
+def eof(sock):
+    try:
+        extra = sock.recv(1)
+    except (ConnectionResetError, ssl.SSLEOFError):
+        return
+    assert extra == b"", extra
+
+
+def quiet(*sockets, timeout=0):
+    ready, _, _ = select.select(sockets, [], [], timeout)
+    assert not ready, ("unexpected traffic", ready)
+
+
+@dataclass
+class Endpoint:
+    port: int
+    host: str
+    leaf: bytes
+    origin: socket.socket
+
+    def connect(self, *, small_window=False):
+        sock = socket.socket()
+        try:
+            if small_window:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(TIMEOUT)
+            sock.connect((IP, self.port))
+            return sock
+        except BaseException:
+            sock.close()
+            raise
+
+    def client(self, version=TLS13, *, small_window=False):
+        with self.connect(small_window=small_window) as raw:
+            tls = context(version).wrap_socket(raw, server_hostname=self.host)
+        assert tls.version() == {TLS12: "TLSv1.2", TLS13: "TLSv1.3"}[version]
+        assert tls.getpeercert(binary_form=True) == self.leaf, self.host
+        return tls
+
+    def reject(self, host, version=TLS13):
+        with self.connect() as raw:
+            try:
+                with context(version).wrap_socket(raw, server_hostname=host):
+                    raise AssertionError(("unexpected handshake", self.host, host, version))
+            except (ssl.SSLError, ConnectionResetError, BrokenPipeError):
+                pass
+        quiet(self.origin)
+
+    def accept(self):
+        peer, address = self.origin.accept()
+        peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        peer.settimeout(TIMEOUT)
+        assert address[0] == IP, address
+        return peer
+
+    @contextmanager
+    def session(self, version=TLS13, *, small_window=False):
+        with self.client(version, small_window=small_window) as client, self.accept() as peer:
+            # Both greetings must arrive before any application write by the client.
+            greeting = b"+OK ready\r\n" if self.host == POP else b"220 ready\r\n"
+            quiet(peer)
+            peer.sendall(greeting)
+            expect(client, greeting)
+            yield client, peer
+
+
+def exchange(client, peer, command=b"NOOP", reply=b"+OK"):
+    # Wait for each fragment independently, forcing the relay to forward
+    # partial lines. Compare from byte zero to catch HTTP and PROXY prefixes.
+    for part in (command[:1], command[1:], b"\r", b"\n"):
+        client.sendall(part)
+        expect(peer, part)
+    for part in (reply, b" done\r", b"\n"):
+        peer.sendall(part)
+        expect(client, part)
+
+
+def check_paused(server):
+    # With no competing acceptor, a bad stamp must leave a real ClientHello
+    # queued. Finish that same connection after activation.
+    server.command(b"x", "stale")
+    pop = server.pop
+    with pop.connect() as raw, context(TLS13).wrap_socket(
+            raw, server_hostname=pop.host, do_handshake_on_connect=False) as client:
+        client.setblocking(False)
+        try:
+            client.do_handshake()
+        except ssl.SSLWantReadError:
+            pass
+        else:
+            raise AssertionError("paused listener completed TLS")
+        quiet(client, pop.origin, server.smtp.origin, timeout=.08)
+        assert sockets(server.proc.pid) == server.listeners, "paused listener accepted TCP"
+        server.activate()
+        client.settimeout(TIMEOUT)
+        client.do_handshake()
+        assert client.getpeercert(binary_form=True) == pop.leaf
+        with pop.accept() as peer:
+            peer.sendall(b"+OK ready\r\n")
+            expect(client, b"+OK ready\r\n")
+    server.settled()
+
+
+def check_handshake_and_fin(endpoint):
+    """Hold back Finished, then send close_notify without closing TCP."""
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = context(TLS13).wrap_bio(incoming, outgoing, server_hostname=endpoint.host)
+    with endpoint.connect() as wire:
+        def flush():
+            wire.sendall(outgoing.read())
+
+        def receive():
+            packet = wire.recv(32768)
+            assert packet, "premature TCP EOF"
+            incoming.write(packet)
+
+        def read_exact(data):
+            while data:
+                try:
+                    part = tls.read(len(data))
+                except ssl.SSLWantReadError:
+                    receive()
+                    continue
+                assert part and data.startswith(part), (part, data)
+                data = data[len(part):]
+
+        while True:
+            try:
+                tls.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                flush()
+                receive()
+        assert tls.getpeercert(binary_form=True) == endpoint.leaf
+        assert outgoing.pending, "client Finished already sent"
+        quiet(endpoint.origin, timeout=.1)
+        flush()
+        with endpoint.accept() as peer:
+            peer.sendall(b"+OK ready\r\n")
+            read_exact(b"+OK ready\r\n")
+            assert tls.write(b"QUIT\r\n") == 6
+            try:
+                tls.unwrap()
+            except ssl.SSLWantReadError:
+                pass
+            else:
+                raise AssertionError("server closed before the last reply")
+            flush()
+            expect(peer, b"QUIT\r\n")
+            assert peer.recv(1) == b"", "close_notify must half-close the origin write side"
+            peer.sendall(b"+OK bye\r\n")
+            peer.shutdown(socket.SHUT_WR)
+            read_exact(b"+OK bye\r\n")
+
+
+def check_backpressure(endpoint):
+    # Limit the windows before filling the path. A transient short write
+    # doesn't prove backpressure. Require sustained non-writability, then
+    # verify every byte already accepted and a distinct trailing marker.
+    block = bytes(range(256)) * 64
+
+    def payload(index):
+        return struct.pack("!I", index) + block[4:]
+
+    with endpoint.session(small_window=True) as (client, peer):
+        peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+        peer.setblocking(False)
+        sent = 0
+        deadline = time.monotonic() + TIMEOUT
+        while select.select([], [peer], [], .1)[1]:
+            assert sent < 16 * 1024 * 1024 and time.monotonic() < deadline, "reader never applied backpressure"
+            index, offset = divmod(sent, len(block))
+            try:
+                sent += peer.send(payload(index)[offset:])
+            except BlockingIOError:
+                continue
+        assert sent, "origin could not send any data"
+        peer.settimeout(TIMEOUT)
+        with endpoint.session() as other:
+            exchange(*other)
+        deadline = time.monotonic() + TIMEOUT
+        for offset in range(0, sent, len(block)):
+            assert time.monotonic() < deadline, ("stalled after releasing reader", offset, sent)
+            expect(client, payload(offset // len(block))[:sent - offset])
+        exchange(client, peer, b"\x00\xff\x80", b"end")
+
+
+# Install the two descriptors in reverse configuration order. Duplicate
+# both sources first in case one already occupies the other's destination.
+LAUNCH = """
+import fcntl, os, sys
+fds = [fcntl.fcntl(int(fd), fcntl.F_DUPFD_CLOEXEC, 5) for fd in sys.argv[1:3]]
+for dest, fd in enumerate(fds, 3):
+    os.dup2(fd, dest, inheritable=True)
+for fd in map(int, sys.argv[1:3]):
+    if fd > 4:
+        os.close(fd)
+os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS="2", LISTEN_FDNAMES=sys.argv[3])
+os.execv(sys.argv[4], sys.argv[4:])
+"""
+
+
+def sockets(pid):
+    found = []
+    for path in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            target = os.readlink(path)
+        except FileNotFoundError:
+            continue
+        if target.startswith("socket:"):
+            found.append(target)
+    return sorted(found)
+
+
+class Generation:
+    def __init__(self, stack, binary, base, leaves, origins, *, shared=(), wrong_mapping=False,
+                 idle_ms=10000, drain_ms=1500):
+        ports = [sock.getsockname()[1] for sock in shared] if shared else [0, 0]
+        cmd = [binary, *map(str, ports), *(str(s.getsockname()[1]) for s in origins),
+               str(idle_ms), str(drain_ms)]
+        fds = tuple(sock.fileno() for sock in reversed(shared))
+        if shared:
+            names = "pop:smtp" if wrong_mapping else "smtp:pop"
+            cmd = [sys.executable, "-c", LAUNCH, *map(str, fds), names, *cmd]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("LISTEN_")}
+        self.proc = subprocess.Popen(cmd, cwd=base, env=env, pass_fds=fds, bufsize=0,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        stack.callback(self.cleanup)
+        self.drain_ms = drain_ms
+        if wrong_mapping:
+            self.expect_line("rejected ListenerMismatch")
+            assert self.proc.wait(timeout=TIMEOUT) == 0
+            return
+        state, pop, smtp = self.line().split()
+        assert state == "prepared" and int(pop) != int(smtp), (state, pop, smtp)
+        assert 0 < int(pop) <= 65535 and 0 < int(smtp) <= 65535
+        self.pop = Endpoint(int(pop), POP, leaves[0], origins[0])
+        self.smtp = Endpoint(int(smtp), SMTP, leaves[1], origins[1])
+        self.listeners = sockets(self.proc.pid)
+        assert len(self.listeners) == 2, self.listeners
+        if shared:
+            assert [int(pop), int(smtp)] == ports
+            assert self.listeners == sorted(os.readlink(f"/proc/self/fd/{fd}") for fd in fds)
+
+    def cleanup(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=TIMEOUT)
+        self.proc.stdin.close()
+        self.proc.stdout.close()
+
+    def line(self, timeout=TIMEOUT):
+        # Single owner, unbuffered pipes. Bound both partial lines and stalls.
+        deadline = time.monotonic() + timeout
+        line = bytearray()
+        while len(line) < 128:
+            if not select.select([self.proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                raise AssertionError(("fixture timeout", self.proc.pid, line))
+            byte = self.proc.stdout.read(1)
+            assert byte, ("fixture exited", self.proc.poll(), line)
+            if byte == b"\n":
+                return line.decode("ascii")
+            line.extend(byte)
+        raise AssertionError(("overlong fixture reply", line))
+
+    def expect_line(self, expected, timeout=TIMEOUT):
+        line = self.line(timeout)
+        assert line == expected, (expected, line)
+
+    def command(self, command, expected):
+        self.proc.stdin.write(command)
+        self.expect_line(expected)
+
+    def activate(self):
+        self.baseline = len(os.listdir(f"/proc/{self.proc.pid}/fd"))
+        self.command(b"a", "active")
+
+    def settled(self):
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            assert self.proc.poll() is None, self.proc.returncode
+            found = sockets(self.proc.pid)
+            count = len(os.listdir(f"/proc/{self.proc.pid}/fd"))
+            if found == self.listeners and count == self.baseline:
+                return
+            assert time.monotonic() < deadline, ("leaked descriptors", self.baseline, count, found)
+            time.sleep(.01)
+
+    def drain(self):
+        self.started = time.monotonic()
+        self.command(b"d", "draining")
+        deadline = self.started + 1
+        while set(sockets(self.proc.pid)).intersection(self.listeners):
+            assert time.monotonic() < deadline, "listener retained during drain"
+            time.sleep(.005)
+
+    def stopped(self, *, forced=False):
+        limit = self.drain_ms / 1000
+        self.expect_line("stopped", max(0, self.started + limit + 1 - time.monotonic()))
+        elapsed = time.monotonic() - self.started
+        if forced:
+            assert elapsed >= limit * .75, ("premature drain", elapsed)
+        assert elapsed <= limit + 1, ("unbounded drain", elapsed)
+        # The child is still alive. Process exit cannot mask leaked sockets.
+        assert not sockets(self.proc.pid)
+        count = len(os.listdir(f"/proc/{self.proc.pid}/fd"))
+        assert count <= self.baseline - len(self.listeners), ("leaked descriptors", self.baseline, count)
+        self.proc.stdin.write(b"q")
+        assert self.proc.wait(timeout=TIMEOUT) == 0
+
+
+def check_direct(binary, base, leaves):
+    with ExitStack() as stack:
+        origins = listener(stack), listener(stack)
+        server = Generation(stack, binary, base, leaves, origins, drain_ms=350)
+        check_paused(server)
+        pop, smtp = server.pop, server.smtp
+        for host in (None, "unknown.example.test", "sub." + POP, SMTP):
+            pop.reject(host)
+        pop.reject(POP, TLS12)
+        smtp.reject(POP)
+        smtp.reject(None, TLS12)
+        quiet(*origins, timeout=.05)
+        check_handshake_and_fin(pop)
+        with pop.session() as first, smtp.session(TLS12) as second:
+            exchange(*first)
+            exchange(*second, b"EHLO test", b"250")
+            exchange(*first, b"STAT")
+        with smtp.session() as pair:
+            exchange(*pair, b"NOOP", b"250")
+        server.settled()
+        print("PASS TLS floors, exact SNI, handshake gating, server-first streams and half-close", flush=True)
+
+        check_backpressure(pop)
+        with pop.session() as (client, peer):
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            peer.close()
+            eof(client)
+        with pop.session() as pair:
+            exchange(*pair)
+        server.settled()
+        # Idle expiry is ten seconds away. It cannot satisfy the drain deadline.
+        with smtp.session() as (client, peer):
+            server.drain()
+            server.stopped(forced=True)
+            eof(client)
+            eof(peer)
+        print("PASS backpressure, reset recovery, bounded drain and descriptor cleanup", flush=True)
+
+
+def check_expiry(binary, base, leaves):
+    with ExitStack() as stack:
+        # Reserve the port without listening. No race with a free-port scan.
+        origins = listener(stack, listening=False), listener(stack)
+        server = Generation(stack, binary, base, leaves, origins, idle_ms=500)
+        server.activate()
+        with server.pop.client() as client:
+            eof(client)
+        origins[0].listen(32)
+        with server.pop.session() as (client, peer):
+            start = time.monotonic()
+            eof(client)
+            eof(peer)
+            elapsed = time.monotonic() - start
+            assert .3 <= elapsed <= 2, ("idle expiry", elapsed)
+        server.settled()
+        server.drain()
+        server.stopped()
+        print("PASS refused origin and idle expiry", flush=True)
+
+
+def handover(binary, base, leaves):
+    with ExitStack() as stack:
+        shared = listener(stack), listener(stack)
+        old = listener(stack), listener(stack)
+        new = listener(stack), listener(stack)
+        a = Generation(stack, binary, base, leaves, old, shared=shared)
+        a.activate()
+        with a.pop.session() as existing, a.smtp.session(TLS12) as existing12:
+            Generation(stack, binary, base, leaves, new, shared=shared, wrong_mapping=True)
+            with a.pop.session() as pair:
+                exchange(*pair)
+            b = Generation(stack, binary, base, leaves, new, shared=shared)
+            b.command(b"x", "stale")
+            with a.smtp.session() as pair:
+                exchange(*pair, b"EHLO test", b"250")
+            quiet(*new)
+            assert sockets(b.proc.pid) == b.listeners
+            b.activate()
+            a.drain()
+            with b.pop.session() as fresh, b.smtp.session(TLS12) as fresh12:
+                exchange(*existing, b"STAT")
+                exchange(*fresh)
+                exchange(*existing12, b"NOOP", b"250")
+                exchange(*fresh12, b"EHLO test", b"250")
+                quiet(*old, *new)
+        a.stopped()
+        with b.pop.session() as pair:
+            exchange(*pair)
+        b.settled()
+        b.drain()
+        b.stopped()
+
+
+def run(binary, rounds):
+    with TemporaryDirectory() as directory:
+        base = Path(directory)
+        leaves = [issue(base / host, host)[0] for host in (POP, SMTP)]
+        check_direct(binary, base, leaves)
+        check_expiry(binary, base, leaves)
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(rounds):
+            handover(binary, base, leaves)
+            assert len(os.listdir("/proc/self/fd")) == before, "supervisor descriptor leak"
+        print(f"PASS named listener isolation and guarded handover ({rounds} rounds)", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--rounds", type=int, default=1, help="repeat the full process handover")
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("--rounds must be positive")
+    if not sys.platform.startswith("linux") or not __debug__:
+        parser.error("requires Linux and enabled Python assertions")
+    run(str(args.binary.resolve()), args.rounds)
