@@ -42,7 +42,8 @@ pub const Timeouts = struct {
     handshake_ms: u32 = 10000,
     connect_ms: u32 = 1000,
     idle_ms: u32 = 300000,
-    /// Quiet time to wait for peer close_notify after origin EOF and queued writes drain.
+    /// After queued writes drain, wait for peer close_notify or, on a
+    /// TLS 1.2 client-first close, for origin EOF.
     shutdown_ms: u32 = 10000,
 };
 
@@ -135,9 +136,9 @@ const Session = struct {
     client_wr_blocked: bool,
     origin_wr_blocked: bool,
     client_tcp_eof: bool,
-    client_tls_eof: bool,
+    /// A verified close_notify. Only TLS 1.2 client-first ends output early.
+    client_close: enum(u8) { none, received, tls12_first },
     origin_wr_shut: bool,
-    /// The response direction ended: origin EOF, or a TLS 1.2 client close_notify.
     origin_eof: bool,
 
     up_off: usize,
@@ -167,7 +168,7 @@ const Session = struct {
         self.client_wr_blocked = false;
         self.origin_wr_blocked = false;
         self.client_tcp_eof = false;
-        self.client_tls_eof = false;
+        self.client_close = .none;
         self.origin_wr_shut = false;
         self.origin_eof = false;
         self.up_off = 0;
@@ -183,7 +184,7 @@ const Session = struct {
             .connecting => .{ .ns = self.phase_start_ns +| msToNs(t.connect_ms), .kind = .connect },
             .open => blk: {
                 const idle = self.last_activity_ns +| msToNs(t.idle_ms);
-                if (self.origin_eof and !self.upPending() and !self.downPending()) {
+                if (self.responseEnded() and !self.upPending() and !self.downPending()) {
                     const shutdown = self.shutdown_start_ns +| msToNs(t.shutdown_ms);
                     if (shutdown < idle) break :blk .{ .ns = shutdown, .kind = .shutdown };
                 }
@@ -200,19 +201,21 @@ const Session = struct {
         return self.up_off < self.up_len;
     }
 
-    /// Plaintext the TLS write side can seal now without risking a WANT_* replay.
-    fn sealRoom(self: *const Session) usize {
+    /// Discards need only scratch space. Otherwise reserve room to seal the
+    /// entire read without risking a WANT_* replay.
+    fn originReadRoom(self: *const Session) usize {
+        if (self.client_close == .tls12_first) return record_plain_bytes_max;
         const used = self.tls.pendingRawBytes() + record_overhead_bytes;
         if (used >= tls_filter.bio_buf_bytes) return 0;
         return @min(tls_filter.bio_buf_bytes - used, record_plain_bytes_max);
     }
 
     fn clientWantRead(self: *const Session) bool {
-        return !self.client_tcp_eof and self.tls.availableFeedBytes() > 0;
+        return self.client_close != .tls12_first and !self.client_tcp_eof and self.tls.availableFeedBytes() > 0;
     }
 
     fn originWantRead(self: *const Session) bool {
-        return self.phase == .open and !self.origin_eof and self.sealRoom() > 0;
+        return self.phase == .open and !self.origin_eof and self.originReadRoom() > 0;
     }
 
     fn originWantWrite(self: *const Session) bool {
@@ -245,7 +248,7 @@ const Session = struct {
     /// client stream; `.eof` is a verified close_notify.
     fn decrypt(self: *Session, now_ns: i64) SessionError!bool {
         if (comptime !build_options.enable_tls) return error.TlsFailed;
-        if (self.client_tls_eof) return false;
+        if (self.client_close != .none) return false;
         var moved = false;
         var reads: u8 = 0;
         while (reads < decrypt_reads_max) : (reads += 1) {
@@ -258,10 +261,13 @@ const Session = struct {
                     moved = true;
                 },
                 .eof => {
-                    self.client_tls_eof = true;
-                    // TLS 1.2 has no half-close. Answer now and drop the rest
-                    // of the response, while the upload still drains.
-                    if (!self.origin_eof and self.tls.mustAnswerCloseNotify()) self.endResponse(now_ns);
+                    self.client_close = .received;
+                    if (!self.origin_eof and self.tls.mustAnswerCloseNotify()) {
+                        self.client_close = .tls12_first;
+                        self.client_want_rd = false;
+                        self.client_rd = false;
+                        self.endResponse(now_ns);
+                    }
                     return true;
                 },
                 .want_read, .want_write => break,
@@ -271,18 +277,20 @@ const Session = struct {
         return moved;
     }
 
-    /// Queues close_notify behind every sealed record and stops reading the origin.
+    fn responseEnded(self: *const Session) bool {
+        return self.origin_eof or self.client_close == .tls12_first;
+    }
+
+    /// Queues close_notify behind every sealed record.
     fn endResponse(self: *Session, now_ns: i64) void {
-        self.origin_eof = true;
         self.shutdown_start_ns = now_ns;
         self.tls.shutdown();
     }
 
-    // Raw client input counts as activity, but only delivered bytes restart
-    // the wait for close_notify after origin EOF.
+    // Only delivered bytes restart the shutdown wait.
     fn wroteBytes(self: *Session, now_ns: i64) void {
         self.last_activity_ns = now_ns;
-        if (self.origin_eof) self.shutdown_start_ns = now_ns;
+        if (self.responseEnded()) self.shutdown_start_ns = now_ns;
     }
 
     fn sendOrigin(self: *Session, now_ns: i64) SessionError!bool {
@@ -302,9 +310,11 @@ const Session = struct {
                 self.up_len = 0;
             }
         }
-        if (self.client_tls_eof and !self.upPending() and !self.origin_wr_shut) {
+        if (self.client_close != .none and !self.upPending() and !self.origin_wr_shut) {
             if (!poller.shutdownWriteChecked(self.origin)) return error.OriginFailed;
             self.origin_wr_shut = true;
+            // The reciprocal alert may have drained while still connecting.
+            if (self.client_close == .tls12_first) self.shutdown_start_ns = now_ns;
             moved = true;
         }
         return moved;
@@ -312,6 +322,7 @@ const Session = struct {
 
     /// BIO pair -> `down` -> client socket.
     fn sendClient(self: *Session, now_ns: i64) SessionError!bool {
+        if (!poller.isValid(self.client)) return false;
         var moved = false;
         if (self.down_off == self.down_len) {
             self.down_off = 0;
@@ -328,6 +339,10 @@ const Session = struct {
                 .would_block => self.client_wr_blocked = true,
                 .err => return error.ClientFailed,
             }
+        }
+        if (self.client_close == .tls12_first and !self.downPending()) {
+            poller.closeSocket(self.client);
+            self.client = poller.invalid_socket;
         }
         return moved;
     }
@@ -375,8 +390,8 @@ fn nsToWaitMs(ns: i64) i64 {
     return @divFloor(ns + ns_per_ms - 1, ns_per_ms);
 }
 
-/// Fixed-capacity pump. `capacity` sessions each hold one client and at most
-/// one origin socket. Single-thread owned; not movable after `initInPlace`.
+/// Fixed-capacity pump. Each session holds at most one client and one
+/// origin socket. Single-thread owned; not movable after `initInPlace`.
 pub fn Pump(comptime capacity: usize) type {
     comptime {
         assert(capacity > 0 and capacity * 2 + 1 <= poller.max_fds_cap);
@@ -520,7 +535,7 @@ pub fn Pump(comptime capacity: usize) type {
             s.origin_err = false;
 
             s.client_want_rd = s.clientWantRead();
-            const client_want_wr = s.downPending();
+            const client_want_wr = poller.isValid(s.client) and s.downPending();
             if (s.client_want_rd or client_want_wr) {
                 _ = self.poll.add(s.client, index * 2, s.client_want_rd, client_want_wr);
             }
@@ -670,15 +685,18 @@ pub fn Pump(comptime capacity: usize) type {
             }
         }
 
-        /// Origin socket -> one sealed TLS record. On origin EOF the close_notify
-        /// is queued behind every sealed byte.
+        /// Read at most one record per round. After a TLS 1.2 client close,
+        /// drain without sealing or refreshing deadlines. Closing with unread
+        /// data could reset the origin while the upload is still in flight.
         fn readOrigin(self: *Self, s: *Session, now_ns: i64) SessionError!bool {
             if (!s.origin_rd or s.origin_eof) return false;
-            const room = s.sealRoom();
+            const room = s.originReadRoom();
             if (room == 0) return false;
-            const buf = self.scratch[0..@min(room, self.scratch.len)];
+            const buf = self.scratch[0..room];
+            const discard = s.client_close == .tls12_first;
             switch (poller.recvNonBlocking(s.origin, buf)) {
                 .bytes => |n| {
+                    if (discard) return true;
                     const sealed = s.tls.tryWriteRecord(buf[0..n]) catch return error.TlsFailed;
                     if (!sealed) return error.TlsFailed;
                     s.last_activity_ns = now_ns;
@@ -690,7 +708,8 @@ pub fn Pump(comptime capacity: usize) type {
                 },
                 .eof => {
                     s.origin_rd = false;
-                    s.endResponse(now_ns);
+                    s.origin_eof = true;
+                    if (!discard) s.endResponse(now_ns);
                     return true;
                 },
                 .err => return error.OriginFailed,
@@ -741,7 +760,7 @@ pub fn Pump(comptime capacity: usize) type {
 
         fn closeSession(self: *Self, s: *Session) void {
             assert(s.phase != .free);
-            poller.closeSocket(s.client);
+            if (poller.isValid(s.client)) poller.closeSocket(s.client);
             if (poller.isValid(s.origin)) {
                 // Only a forwarded close_notify makes EOF safe for the plaintext origin.
                 if (!s.origin_wr_shut) poller.setResetOnClose(s.origin);

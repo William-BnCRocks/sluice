@@ -198,9 +198,13 @@ fn Harness(comptime capacity: usize) type {
         accepting: bool = true,
 
         fn init(self: *Self) !void {
+            try self.initVersion(.tls1_3);
+        }
+
+        fn initVersion(self: *Self, version: tls.ctx.MinVersion) !void {
             const io = std.testing.io;
             self.* = .{
-                .ctx = try driver.Context.init(io, .{ .enable_h2 = false }),
+                .ctx = try driver.Context.init(io, .{ .enable_h2 = false, .min_version = version }),
                 .front = undefined,
                 .origin_listener = undefined,
                 .upstream = undefined,
@@ -208,6 +212,10 @@ fn Harness(comptime capacity: usize) type {
                 .pump = undefined,
             };
             errdefer self.ctx.deinit();
+            if (version == .tls1_2) {
+                const c = @import("http_wire").c_cores.c;
+                try std.testing.expect(c.SSL_CTX_set_max_proto_version(self.ctx.ssl_ctx.?, c.TLS1_2_VERSION) == 1);
+            }
             self.front = try TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 16);
             errdefer self.front.close(io);
             if (!self.front.setListenerNonBlocking()) return error.ListenerSetupFailed;
@@ -216,6 +224,7 @@ fn Harness(comptime capacity: usize) type {
             if (!self.origin_listener.setListenerNonBlocking()) return error.ListenerSetupFailed;
             self.upstream = self.origin_listener.boundIp();
             self.cli_ctx = try tls.ctx.createClientCtx(.{
+                .min_version = version,
                 .verify_peer = false,
                 .use_default_verify_paths = false,
                 .insecure_skip_verify = true,
@@ -273,7 +282,9 @@ fn Harness(comptime capacity: usize) type {
                     const state: tls.bio_pipe.State = if (s.phase == .handshake) .handshaking else .established;
                     try std.testing.expectEqual(state, s.tls.pipe.state);
                 }
-                try std.testing.expectEqual(active, poller.isValid(s.client));
+                const replied = s.client_close == .tls12_first and s.down_off == s.down_len and s.tls.pendingRawBytes() == 0;
+                try std.testing.expectEqual(active and !replied, poller.isValid(s.client));
+                if (replied) try std.testing.expect(!s.client_rd and !s.client_want_rd);
                 try std.testing.expectEqual(s.phase == .connecting or s.phase == .open, poller.isValid(s.origin));
                 try std.testing.expectEqual(active, s.tls.pipe.ssl != null);
                 try std.testing.expectEqual(active, s.tls.pipe.net_bio != null);
@@ -285,7 +296,7 @@ fn Harness(comptime capacity: usize) type {
                 }
                 try std.testing.expect(s.up_off <= s.up_len and s.up_len <= s.up.len);
                 try std.testing.expect(s.down_off <= s.down_len and s.down_len <= s.down.len);
-                if (s.origin_wr_shut) try std.testing.expect(s.phase == .open and s.client_tls_eof and s.up_off == s.up_len);
+                if (s.origin_wr_shut) try std.testing.expect(s.phase == .open and s.client_close != .none and s.up_off == s.up_len);
             }
             try std.testing.expectEqual(live, self.pump.activeCount());
             const t = self.pump.stats();
@@ -438,6 +449,154 @@ test "server-first greeting, fragmented duplex transfer, and client close_notify
     try std.testing.expect(saw_eof);
     try std.testing.expectEqual(@as(usize, 0), h.pump.activeCount());
     try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .completed = 1 }, h.pump.stats());
+}
+
+test "TLS 1.2 answers a client close while the verified upload waits and drains the origin to EOF" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(1) = undefined;
+    try h.initVersion(.tls1_2);
+    defer h.deinit();
+    h.timeouts.shutdown_ms = 5;
+    var client = try h.connect();
+    defer client.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&client, &origin);
+    const s = &h.pump.sessions[0];
+    try waitReady(s.origin, .write);
+    try h.step(0);
+    try std.testing.expect(s.phase == .open and s.tls.mustAnswerCloseNotify());
+
+    // Stage upload and alert together, with an already readable response.
+    // Replay would_block until the next poll instead of relying on TCP buffer sizes.
+    var upload: [15000]u8 = undefined;
+    for (&upload, 0..) |*b, i| b.* = pattern(6, i);
+    var chunks = std.mem.window(u8, &upload, 4096, 4096);
+    while (chunks.next()) |chunk| try std.testing.expectEqual(chunk.len, client.write(chunk));
+    client.pipe.shutdownBestEffort();
+    while (client.pipe.pendingCiphertext() > 0) {
+        const n = client.pipe.drainCiphertext(&client.wire);
+        try std.testing.expect(n > 0);
+        try std.testing.expectEqual(n, s.tls.feedRaw(client.wire[0..n]));
+    }
+    s.origin_wr_blocked = true;
+    const reply = "queued response bytes";
+    try std.testing.expectEqual(reply.len, origin.send(reply));
+    try waitReady(s.origin, .read);
+    try h.step(0);
+    try std.testing.expect(!poller.isValid(s.client) and !s.origin_eof and !s.origin_wr_shut);
+    try std.testing.expectEqualSlices(u8, &upload, s.up[s.up_off..s.up_len]);
+    for (0..ticks_max) |_| {
+        try waitReady(client.sock, .read);
+        client.io();
+        if (client.tcp_eof) break;
+    } else return error.Stalled;
+    try std.testing.expect(!client.failed and client.pipe.readPlain(&client.wire) == .eof);
+
+    h.now_ns += 6 * std.time.ns_per_ms;
+    try waitReady(s.origin, .write);
+    try h.step(0);
+    try std.testing.expectEqual(@as(usize, 1), h.pump.poll.len);
+    try std.testing.expectEqual(s.origin, h.pump.poll.entry(0).sock);
+    try std.testing.expect(s.origin_wr_shut and !s.origin_eof);
+    try std.testing.expectEqual(h.now_ns, s.shutdown_start_ns);
+    var received: usize = 0;
+    for (0..ticks_max) |_| {
+        try waitReady(origin.sock, .read);
+        switch (poller.recvNonBlocking(origin.sock, &client.wire)) {
+            .bytes => |n| {
+                try std.testing.expect(received + n <= upload.len);
+                try std.testing.expectEqualSlices(u8, upload[received..][0..n], client.wire[0..n]);
+                received += n;
+            },
+            .eof => break,
+            .err => return error.OriginReset,
+            .would_block => continue,
+        }
+    } else return error.Stalled;
+    try std.testing.expectEqual(upload.len, received);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1 }, h.pump.stats());
+    try std.testing.expectEqual(reply.len, origin.send(reply));
+    poller.shutdownWrite(origin.sock);
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        if (h.pump.activeCount() == 0) break;
+    } else return error.Stalled;
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .completed = 1 }, h.pump.stats());
+}
+
+test "TLS 1.2 origin discard ends on shutdown or hard drain even with readable data" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    const Mode = enum { held_open, sending, draining };
+    for ([_]Mode{ .held_open, .sending, .draining }) |mode| {
+        var h: Harness(1) = undefined;
+        try h.initVersion(.tls1_2);
+        defer h.deinit();
+        h.timeouts.shutdown_ms = 5;
+        var client = try h.connect();
+        defer client.deinit();
+        var origin: Origin = .{};
+        defer origin.close();
+        try h.establish(&client, &origin);
+        h.accepting = false;
+        const s = &h.pump.sessions[0];
+        if (mode == .held_open) {
+            // Replay an empty upload whose alert drained during a slow dial.
+            // The origin gets a fresh shutdown wait when the dial completes.
+            s.phase = .connecting;
+            s.phase_start_ns = h.now_ns;
+            s.client_close = .tls12_first;
+            s.shutdown_start_ns = h.now_ns;
+            poller.closeSocket(s.client);
+            s.client = poller.invalid_socket;
+            try waitReady(s.origin, .write);
+            h.now_ns += 6 * std.time.ns_per_ms;
+        } else {
+            s.client_wr_blocked = mode == .sending;
+            client.pipe.shutdownBestEffort();
+            client.io();
+        }
+        for (0..ticks_max) |_| {
+            try h.step(1);
+            try std.testing.expect(s.phase != .free);
+            if (s.origin_wr_shut and !poller.isValid(s.client)) break;
+            if (s.client_close == .tls12_first and s.client_wr_blocked) {
+                // A blocked reciprocal alert still owns the client socket.
+                try std.testing.expect(poller.isValid(s.client) and s.down_off < s.down_len);
+                try waitReady(s.client, .write);
+                h.now_ns += 6 * std.time.ns_per_ms;
+            }
+        } else return error.Stalled;
+        const start = h.now_ns;
+        const deadline = start + 5 * std.time.ns_per_ms;
+        h.now_ns = deadline - 1;
+        if (mode != .held_open) {
+            try std.testing.expectEqual(@as(usize, 1), origin.send("x"));
+            try waitReady(s.origin, .read);
+        }
+        try h.step(0);
+        try std.testing.expectEqual(@as(usize, 1), h.pump.poll.len);
+        try std.testing.expectEqual(s.origin, h.pump.poll.entry(0).sock);
+        try std.testing.expectEqual(start, s.last_activity_ns);
+        try std.testing.expectEqual(start, s.shutdown_start_ns);
+        try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1 }, h.pump.stats());
+
+        if (mode == .held_open) {
+            try h.stepAt(.{ .before_ns = h.now_ns, .after_ns = deadline }, 0);
+        } else {
+            // Cross the deadline between discard rounds. Hard drain wins a tie.
+            try std.testing.expectEqual(@as(usize, 1), origin.send("y"));
+            try waitReady(s.origin, .read);
+            try h.stepWithClock(&.{ h.now_ns, h.now_ns, deadline }, if (mode == .draining) deadline else null);
+        }
+        const expected: driver.Stats = if (mode == .draining)
+            .{ .accepted = 1, .forced_drain = 1 }
+        else
+            .{ .accepted = 1, .shutdown_timeouts = 1 };
+        try std.testing.expectEqualDeep(expected, h.pump.stats());
+        h.pump.forceDrain();
+        try std.testing.expectEqualDeep(expected, h.pump.stats());
+    }
 }
 
 test "seeded fragmented uploads reuse one slot across half-close, expiry and completion" {
