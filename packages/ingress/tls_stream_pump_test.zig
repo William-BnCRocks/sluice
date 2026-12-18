@@ -415,7 +415,7 @@ test "stalled origin reader bounds buffering without blocking the reverse direct
     try std.testing.expectEqual(up_sent, up_recv);
 }
 
-test "origin EOF delivers the tail and close_notify, then the drain bound closes a silent client" {
+test "origin EOF delivers the tail and close_notify while an active upload outlives shutdown_ms" {
     if (comptime !build_options.enable_tls) return error.SkipZigTest;
     var h: Harness(4) = undefined;
     try h.init();
@@ -427,7 +427,7 @@ test "origin EOF delivers the tail and close_notify, then the drain bound closes
     defer origin.close();
     try h.establish(&client, &origin);
 
-    h.timeouts.shutdown_ms = 15000;
+    h.timeouts = .{ .idle_ms = 30000, .shutdown_ms = 10000 };
     var tail: [20000]u8 = undefined;
     for (&tail, 0..) |*b, i| b.* = pattern(5, i);
     var sent: usize = 0;
@@ -446,25 +446,37 @@ test "origin EOF delivers the tail and close_notify, then the drain bound closes
     try std.testing.expectEqual(PlainState.eof, state);
     try std.testing.expectEqual(tail.len, received);
 
-    // The client keeps its side open; after close_notify the reverse direction still forwards.
-    try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
-    try std.testing.expectEqual(@as(usize, 5), client.write("late\n"));
-    var got: [16]u8 = undefined;
-    var got_len: usize = 0;
+    // Cross the original shutdown deadline with a valid TLS upload.
+    var got: [1024]u8 = undefined;
+    for (0..24) |i| {
+        h.now_ns += 450 * std.time.ns_per_ms;
+        const chunk: [got.len]u8 = @splat(@intCast(i));
+        try std.testing.expectEqual(chunk.len, client.write(&chunk));
+        client.io();
+        var got_len: usize = 0;
+        for (0..ticks_max) |_| {
+            try h.step(1);
+            try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+            got_len += origin.recv(got[got_len..]);
+            if (got_len == got.len) break;
+        }
+        try std.testing.expectEqualSlices(u8, &chunk, got[0..got_len]);
+    }
+
+    // An incomplete record updates idle activity but cannot postpone close_notify.
+    h.now_ns += @as(i64, h.timeouts.shutdown_ms) * std.time.ns_per_ms - 1;
+    try std.testing.expect(poller.sendNonBlocking(client.sock, "\x17") == .bytes);
     for (0..ticks_max) |_| {
         try h.step(1);
-        client.io();
-        got_len += origin.recv(got[got_len..]);
-        if (got_len == 5) break;
+        try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+        if (h.pump.sessions[0].last_activity_ns == h.now_ns) break;
     }
-    try std.testing.expectEqualStrings("late\n", got[0..got_len]);
-
-    // A silent client is cut off once the drain bound passes, measured from origin EOF.
-    h.now_ns += @as(i64, h.timeouts.shutdown_ms) * std.time.ns_per_ms - 1;
-    try h.step(0);
+    try std.testing.expectEqual(h.now_ns, h.pump.sessions[0].last_activity_ns);
     try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
-    h.now_ns += 1;
-    try h.step(0);
+    try h.pump.step(std.testing.io, &h.front, &h.ctx, h.upstream, h.timeouts, .{
+        .before_ns = h.now_ns,
+        .after_ns = h.now_ns + 1,
+    }, 1);
     try std.testing.expectEqual(@as(usize, 0), h.pump.activeCount());
     for (0..ticks_max) |_| {
         client.io();
@@ -475,6 +487,73 @@ test "origin EOF delivers the tail and close_notify, then the drain bound closes
     try std.testing.expect(client.tcp_eof);
     try std.testing.expect(origin.eof);
     try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .shutdown_timeouts = 1 }, h.pump.stats());
+}
+
+test "queued writes in either direction survive shutdown_ms after origin EOF" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(1) = undefined;
+    try h.init();
+    defer h.deinit();
+    h.timeouts = .{ .idle_ms = 30000, .shutdown_ms = 10000 };
+    var client = try h.connect();
+    defer client.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&client, &origin);
+    try h.step(1);
+
+    // Replay would_block before each queue fills. The next writable poll
+    // releases it, so the stall duration is independent of kernel buffers.
+    const session = &h.pump.sessions[0];
+    session.client_wr_blocked = true;
+    poller.shutdownWrite(origin.sock);
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        if (session.origin_eof) break;
+    }
+    try std.testing.expect(session.origin_eof and session.down_off < session.down_len);
+    h.now_ns += 11000 * std.time.ns_per_ms;
+    var received: usize = 0;
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+        client.io();
+        if (try drainPlain(&client, 0, &received) == .eof) break;
+    } else return error.Stalled;
+    try std.testing.expectEqual(@as(usize, 0), received);
+
+    h.now_ns += 9000 * std.time.ns_per_ms;
+    session.origin_wr_blocked = true;
+    const upload = "still uploading";
+    try std.testing.expectEqual(upload.len, client.write(upload));
+    client.io();
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+        if (session.up_len > session.up_off) break;
+    }
+    try std.testing.expectEqualStrings(upload, session.up[session.up_off..session.up_len]);
+    h.now_ns += 11000 * std.time.ns_per_ms;
+    var got: [64]u8 = undefined;
+    var len: usize = 0;
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+        len += origin.recv(got[len..]);
+        if (len == upload.len) break;
+    }
+    try std.testing.expectEqualStrings(upload, got[0..len]);
+
+    h.now_ns += 9000 * std.time.ns_per_ms;
+    client.pipe.shutdownBestEffort();
+    client.io();
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        try std.testing.expectEqual(@as(usize, 0), origin.recv(&got));
+        if (origin.eof) break;
+    }
+    try std.testing.expect(origin.eof);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .completed = 1 }, h.pump.stats());
 }
 
 test "poll wait precedes a new handshake budget and counts against an existing one" {

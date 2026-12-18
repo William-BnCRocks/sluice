@@ -42,7 +42,7 @@ pub const Timeouts = struct {
     handshake_ms: u32 = 10000,
     connect_ms: u32 = 1000,
     idle_ms: u32 = 300000,
-    /// Time to finish the other half after the origin ends its response.
+    /// Quiet time to wait for peer close_notify after origin EOF and queued writes drain.
     shutdown_ms: u32 = 10000,
 };
 
@@ -87,8 +87,8 @@ const Phase = enum(u8) {
     handshake,
     /// Origin dial in progress; bounded by `connect_ms` from handshake completion.
     connecting,
-    /// Forwarding; bounded by `idle_ms` of inactivity and, once the origin
-    /// reaches EOF, by `shutdown_ms` to deliver the tail and close_notify.
+    /// Forwarding is bounded by `idle_ms`. Only a quiet half-close also
+    /// observes `shutdown_ms`.
     open,
 };
 
@@ -104,7 +104,7 @@ const Session = struct {
     origin: SocketHandle,
     phase_start_ns: i64,
     last_activity_ns: i64,
-    drain_start_ns: i64,
+    shutdown_start_ns: i64,
 
     // Readiness for the current step.
     wake: bool,
@@ -138,7 +138,7 @@ const Session = struct {
         self.origin = poller.invalid_socket;
         self.phase_start_ns = 0;
         self.last_activity_ns = 0;
-        self.drain_start_ns = 0;
+        self.shutdown_start_ns = 0;
         self.wake = false;
         self.again = false;
         self.client_want_rd = false;
@@ -167,8 +167,8 @@ const Session = struct {
             .connecting => .{ .ns = self.phase_start_ns +| msToNs(t.connect_ms), .kind = .connect },
             .open => blk: {
                 const idle = self.last_activity_ns +| msToNs(t.idle_ms);
-                if (self.origin_eof) {
-                    const shutdown = self.drain_start_ns +| msToNs(t.shutdown_ms);
+                if (self.origin_eof and !self.upPending() and !self.downPending()) {
+                    const shutdown = self.shutdown_start_ns +| msToNs(t.shutdown_ms);
                     if (shutdown < idle) break :blk .{ .ns = shutdown, .kind = .shutdown };
                 }
                 break :blk .{ .ns = idle, .kind = .idle };
@@ -252,13 +252,20 @@ const Session = struct {
         return moved;
     }
 
+    // Raw client input counts as activity, but only delivered bytes restart
+    // the wait for close_notify after origin EOF.
+    fn wroteBytes(self: *Session, now_ns: i64) void {
+        self.last_activity_ns = now_ns;
+        if (self.origin_eof) self.shutdown_start_ns = now_ns;
+    }
+
     fn sendOrigin(self: *Session, now_ns: i64) SessionError!bool {
         var moved = false;
         if (self.upPending() and !self.origin_wr_blocked) {
             switch (poller.sendNonBlocking(self.origin, self.up[self.up_off..self.up_len])) {
                 .bytes => |n| {
                     self.up_off += n;
-                    self.last_activity_ns = now_ns;
+                    self.wroteBytes(now_ns);
                     moved = true;
                 },
                 .would_block => self.origin_wr_blocked = true,
@@ -289,7 +296,7 @@ const Session = struct {
             switch (poller.sendNonBlocking(self.client, self.down[self.down_off..self.down_len])) {
                 .bytes => |n| {
                     self.down_off += n;
-                    self.last_activity_ns = now_ns;
+                    self.wroteBytes(now_ns);
                     moved = true;
                 },
                 .would_block => self.client_wr_blocked = true,
@@ -640,7 +647,7 @@ pub fn Pump(comptime capacity: usize) type {
                 .eof => {
                     s.origin_eof = true;
                     s.origin_rd = false;
-                    s.drain_start_ns = now_ns;
+                    s.shutdown_start_ns = now_ns;
                     s.tls.shutdown();
                     return true;
                 },
