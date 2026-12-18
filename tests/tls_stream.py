@@ -62,6 +62,8 @@ def eof(sock):
         extra = sock.recv(1)
     except (ConnectionResetError, ssl.SSLEOFError):
         return
+    if isinstance(sock, ssl.SSLSocket):
+        raise AssertionError(("expected an interrupted TLS connection", extra))
     assert extra == b"", extra
 
 
@@ -92,7 +94,7 @@ class Endpoint:
 
     def client(self, version=TLS13, *, small_window=False):
         with self.connect(small_window=small_window) as raw:
-            tls = context(version).wrap_socket(raw, server_hostname=self.host)
+            tls = context(version).wrap_socket(raw, server_hostname=self.host, suppress_ragged_eofs=False)
         assert tls.version() == {TLS12: "TLSv1.2", TLS13: "TLSv1.3"}[version]
         assert tls.getpeercert(binary_form=True) == self.leaf, self.host
         assert tls.selected_alpn_protocol() is None, "opaque stream negotiated HTTP"
@@ -450,7 +452,7 @@ def check_expiry(binary, base, leaves):
         print("PASS refused origin and idle expiry", flush=True)
 
 
-def handover(binary, base, leaves):
+def handover(binary, base, leaves, replacement, rotated):
     with ExitStack() as stack:
         shared = listener(stack), listener(stack)
         old = listener(stack), listener(stack)
@@ -458,18 +460,20 @@ def handover(binary, base, leaves):
         a = Generation(stack, binary, base, leaves, old, shared=shared)
         a.activate()
         with a.pop.session() as existing, a.smtp.session(TLS12) as existing12:
-            Generation(stack, binary, base, leaves, new, shared=shared, wrong_mapping=True)
+            Generation(stack, binary, replacement, rotated, new, shared=shared, wrong_mapping=True)
             with a.pop.session() as pair:
                 exchange(*pair)
-            b = Generation(stack, binary, base, leaves, new, shared=shared)
-            a.command(b"p", "paused")
+            b = Generation(stack, binary, replacement, rotated, new, shared=shared)
+            a.command(b"o", "pop paused")
             b.command(b"x", "stale")
-            # A failed replacement can roll back without losing the active
-            # connections. Resume on the original stamp before retrying.
+            # A failed replacement of one listener leaves both an established
+            # session and the other listener accepting on the old generation.
             exchange(*existing, b"NOOP")
-            a.command(b"a", "active")
             with a.smtp.session() as pair:
                 exchange(*pair, b"EHLO test", b"250")
+            a.command(b"r", "pop active")
+            with a.pop.session() as pair:
+                exchange(*pair)
             quiet(*new)
             assert sockets(b.proc.pid) == b.listeners
             a.command(b"p", "paused")
@@ -493,11 +497,15 @@ def run(binary, rounds):
     with TemporaryDirectory() as directory:
         base = Path(directory)
         leaves = [issue(base / host, host)[0] for host in (POP, SMTP)]
+        replacement = base / "replacement"
+        replacement.mkdir()
+        rotated = [issue(replacement / host, host)[0] for host in (POP, SMTP)]
+        assert all(old != new for old, new in zip(leaves, rotated))
         check_direct(binary, base, leaves)
         check_expiry(binary, base, leaves)
         before = len(os.listdir("/proc/self/fd"))
         for _ in range(rounds):
-            handover(binary, base, leaves)
+            handover(binary, base, leaves, replacement, rotated)
             assert len(os.listdir("/proc/self/fd")) == before, "supervisor descriptor leak"
         print(f"PASS named listener isolation and guarded handover ({rounds} rounds)", flush=True)
 

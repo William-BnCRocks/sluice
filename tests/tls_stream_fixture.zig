@@ -96,6 +96,14 @@ fn serve(init: std.process.Init, ports: [4]u16, idle: u32, drain: u32) !bool {
                     for (listeners) |*listener| listener.pause();
                     try reply(io, "paused", .{});
                 },
+                'o' => {
+                    listeners[0].pause();
+                    try reply(io, "pop paused", .{});
+                },
+                'r' => {
+                    try listeners[0].activate(stamps[0]);
+                    try reply(io, "pop active", .{});
+                },
                 'd' => {
                     for (listeners) |*listener| listener.beginDrain(io);
                     try reply(io, "draining", .{});
