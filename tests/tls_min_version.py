@@ -2,9 +2,12 @@
 
 The default and an explicit 1.3 floor refuse TLS 1.2 from a real OpenSSL
 client. An opt-in 1.2 floor accepts TLS 1.2 with only curated ECDHE AEAD
-suites and ALPN, keeps TLS 1.3, and keeps the floor through SNI installation,
+suites, keeps TLS 1.3, and keeps the floor through SNI installation,
 certificate rotation, client certificates and a managed handover. Handover
 identity separates generations whose floors differ.
+
+By default both h2 and http/1.1 must negotiate ALPN. Use --tls-only for
+-Dprofile=tls builds that serve HTTP/1.1 without ALPN.
 
 Run with a TLS-enabled sluice-server and openssl. Standard library only.
 """
@@ -63,7 +66,7 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def tls_connect(port, version, *, host=HOST, alpn="http/1.1", client_cert=None, ciphers=None):
+def tls_connect(port, version, *, host=HOST, alpn="http/1.1", tls_only=False, client_cert=None, ciphers=None):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE  # Leaves are compared byte for byte by callers.
@@ -76,7 +79,8 @@ def tls_connect(port, version, *, host=HOST, alpn="http/1.1", client_cert=None, 
     with socket.create_connection((IP, port), timeout=4) as tcp:
         sock = ctx.wrap_socket(tcp, server_hostname=host)
     assert sock.version() == "TLSv" + version, sock.version()
-    assert sock.selected_alpn_protocol() == alpn, sock.selected_alpn_protocol()
+    selected = sock.selected_alpn_protocol()
+    assert selected == alpn or (tls_only and alpn == "http/1.1" and selected is None), (alpn, selected)
     if version == "1.2":
         assert sock.cipher()[0] in CURATED, sock.cipher()
     return sock
@@ -229,8 +233,9 @@ def check_cli(binary):
     print("PASS invalid --tls-min-version values are refused before listening", flush=True)
 
 
-def check_floors(stack, binary, base, bundles, document):
+def check_floors(stack, binary, base, bundles, document, tls_only):
     """Default and explicit 1.3 refuse TLS 1.2; opt-in 1.2 accepts it and keeps TLS 1.3."""
+    protocols = ("http/1.1",) if tls_only else ("h2", "http/1.1")
     (cert_a, bundle_a), (cert_b, bundle_b) = bundles
     servers = {floor: Server(stack, binary, base, "floor-" + (floor or "default"), floor,
                              extra=("--cert-dir", str(base / "tls")))
@@ -240,23 +245,23 @@ def check_floors(stack, binary, base, bundles, document):
         states[floor] = server.state()["identity_sha256"]
         server.install(bundle_a)
         server.publish(document)
-        for alpn in ("h2", "http/1.1"):
-            assert leaf(server.port, "1.3", alpn=alpn) == cert_a
-        fetch(server.port, "1.3")
+        for alpn in protocols:
+            assert leaf(server.port, "1.3", alpn=alpn, tls_only=tls_only) == cert_a
+        fetch(server.port, "1.3", tls_only=tls_only)
         if floor == "1.2":
             assert openssl_accepts_tls12(server.port)
-            for alpn in ("h2", "http/1.1"):
-                assert leaf(server.port, "1.2", alpn=alpn) == cert_a
-            assert fetch(server.port, "1.2") == cert_a
+            for alpn in protocols:
+                assert leaf(server.port, "1.2", alpn=alpn, tls_only=tls_only) == cert_a
+            assert fetch(server.port, "1.2", tls_only=tls_only) == cert_a
             assert openssl_accepts_tls12(server.port, "ECDHE-ECDSA-CHACHA20-POLY1305")
             for weak in ("ECDHE-ECDSA-AES128-SHA", "ECDHE-ECDSA-AES128-SHA256", "ECDHE-ECDSA-AES256-SHA384"):
                 assert not openssl_accepts_tls12(server.port, weak), weak
-                assert refused(server.port, "1.2", ciphers=weak), weak
+                assert refused(server.port, "1.2", ciphers=weak, tls_only=tls_only), weak
         else:
             assert not openssl_accepts_tls12(server.port)
-            assert refused(server.port, "1.2")
-            assert refused(server.port, "1.2", host="other.example.test")
-    print("PASS default and explicit 1.3 refuse TLS 1.2; opt-in 1.2 accepts TLS 1.2 and 1.3 with ALPN", flush=True)
+            assert refused(server.port, "1.2", tls_only=tls_only)
+            assert refused(server.port, "1.2", host="other.example.test", tls_only=tls_only)
+    print("PASS default and explicit 1.3 refuse TLS 1.2; opt-in 1.2 accepts TLS 1.2 and 1.3", flush=True)
 
     # Identity: default and explicit 1.3 match exactly; a 1.2 floor never does.
     assert states[None] == states["1.3"] != states["1.2"], states
@@ -266,12 +271,12 @@ def check_floors(stack, binary, base, bundles, document):
     # SNI rotation keeps each floor.
     for floor, server in servers.items():
         server.install(bundle_b)
-        assert leaf(server.port, "1.3") == cert_b
+        assert leaf(server.port, "1.3", tls_only=tls_only) == cert_b
         if floor == "1.2":
-            assert fetch(server.port, "1.2") == cert_b
+            assert fetch(server.port, "1.2", tls_only=tls_only) == cert_b
             assert openssl_accepts_tls12(server.port)
         else:
-            assert refused(server.port, "1.2") and not openssl_accepts_tls12(server.port)
+            assert refused(server.port, "1.2", tls_only=tls_only) and not openssl_accepts_tls12(server.port)
     rotated = {floor: server.state()["identity_sha256"] for floor, server in servers.items()}
     assert rotated[None] == rotated["1.3"] != rotated["1.2"] and rotated["1.2"] != after["1.2"], rotated
     for server in servers.values():
@@ -279,27 +284,27 @@ def check_floors(stack, binary, base, bundles, document):
     print("PASS SNI install and rotation keep the floor; identity separates floors only", flush=True)
 
 
-def check_mtls(stack, binary, base):
+def check_mtls(stack, binary, base, tls_only):
     for floor in (None, "1.2"):
         chain = base / ("mtls-" + (floor or "default"))
         chain.mkdir(mode=0o700)
         server = Server(stack, binary, base, chain.name, floor, extra=("--mtls-dir", str(chain)))
         client = (chain / "client.crt", chain / "client.key")
-        fetch(server.port, "1.3", b"seed", host="localhost", client_cert=client)
-        assert refused(server.port, "1.3", host="localhost")
+        fetch(server.port, "1.3", b"seed", host="localhost", client_cert=client, tls_only=tls_only)
+        assert refused(server.port, "1.3", host="localhost", tls_only=tls_only)
         if floor == "1.2":
-            fetch(server.port, "1.2", b"seed", host="localhost", client_cert=client)
-            assert refused(server.port, "1.2", host="localhost")
+            fetch(server.port, "1.2", b"seed", host="localhost", client_cert=client, tls_only=tls_only)
+            assert refused(server.port, "1.2", host="localhost", tls_only=tls_only)
             code, out = s_client(server.port, "-tls1_2", "-cert", str(client[0]), "-cert_chain", str(client[0]),
                                  "-key", str(client[1]), host="localhost")
             assert code == 0 and "Protocol version: TLSv1.2" in out, out
         else:
-            assert refused(server.port, "1.2", host="localhost", client_cert=client)
+            assert refused(server.port, "1.2", host="localhost", client_cert=client, tls_only=tls_only)
         server.drain()
     print("PASS client certificates keep the floor", flush=True)
 
 
-def check_handover(stack, binary, base, bundle, document):
+def check_handover(stack, binary, base, bundle, document, tls_only):
     shared = socket.socket()
     stack.callback(shared.close)
     shared.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -311,7 +316,7 @@ def check_handover(stack, binary, base, bundle, document):
     a = Server(stack, binary, base, "A", "1.2", sock=shared, extra=tls)
     a.install(bundle)
     active = a.publish(document)
-    fetch(port, "1.2")
+    fetch(port, "1.2", tls_only=tls_only)
 
     b = Server(stack, binary, base, "B", "1.2", sock=shared, paused=True, extra=tls)
     b.install(bundle)
@@ -331,15 +336,15 @@ def check_handover(stack, binary, base, bundle, document):
     assert result["paused"] is False and result["identity_sha256"] == active["identity_sha256"], result
     a.drain()
     for _ in range(3):
-        fetch(port, "1.2")
-        fetch(port, "1.3")
+        fetch(port, "1.2", tls_only=tls_only)
+        fetch(port, "1.3", tls_only=tls_only)
     code, out = s_client(port, "-tls1_2")
     assert code == 0 and "Protocol version: TLSv1.2" in out, out
     b.drain()
     print("PASS managed handover keeps a 1.2 floor and rejects a candidate with another floor", flush=True)
 
 
-def run(binary):
+def run(binary, tls_only=False):
     check_cli(binary)
     with ExitStack() as stack:
         base = Path(stack.enter_context(TemporaryDirectory()))
@@ -353,9 +358,9 @@ def run(binary):
         (base / "token").write_text(TOKEN + "\n")
         (base / "token").chmod(0o600)
         tls_before = sorted((p.name, p.read_bytes()) for p in (base / "tls").iterdir())
-        check_floors(stack, binary, base, bundles, document)
-        check_mtls(stack, binary, base)
-        check_handover(stack, binary, base, bundles[0][1], document)
+        check_floors(stack, binary, base, bundles, document, tls_only)
+        check_mtls(stack, binary, base, tls_only)
+        check_handover(stack, binary, base, bundles[0][1], document, tls_only)
         assert sorted((p.name, p.read_bytes()) for p in (base / "tls").iterdir()) == tls_before
     print("PASS TLS minimum version", flush=True)
 
@@ -363,5 +368,6 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--tls-only", action="store_true", help="skip h2 probes and allow HTTP/1.1 without ALPN")
     args = parser.parse_args()
-    run(str(args.binary.resolve()))
+    run(str(args.binary.resolve()), args.tls_only)
