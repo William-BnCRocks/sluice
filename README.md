@@ -190,6 +190,54 @@ Use `--tls-min-version 1.3` or `.tls1_3` to require TLS 1.3 explicitly.
 Changing the minimum changes the TLS identity checked during handover.
 If you pin the candidate identity, calculate it with the intended minimum.
 
+### TLS termination for TCP services
+
+Use [`sluice.ingress.tls_stream.Listener(capacity)`](packages/ingress/tls_stream.zig)
+for a protocol that runs directly over TLS. Each named listener maps one exact
+SNI hostname to a fixed plaintext TCP endpoint. After the handshake Sluice
+immediately connects to that endpoint, so the service can send a greeting
+before the client sends any application data. The relay adds no HTTP framing
+or PROXY header and negotiates no HTTP ALPN. Keep the plaintext hop on a
+trusted network. Protocols that upgrade a plaintext connection with STARTTLS
+need a different endpoint.
+
+The [Linux loopback example](examples/tls-stream/main.zig) takes a PEM chain
+and private key in the same bundle. With a TCP service on port 2525 and a
+certificate covering `mail.example.com`, run
+
+```sh
+cd examples/tls-stream
+zig build run -- --port 8465 --upstream-port 2525 \
+  --sni-host mail.example.com --bundle /path/to/bundle.pem
+```
+
+Connect with `openssl s_client -connect 127.0.0.1:8465 -servername mail.example.com -quiet`.
+TLS 1.3 is the default. To also accept TLS 1.2, pass `--tls-min-version 1.2`
+to the example or set `Config.tls_min_version = .tls1_2`. A missing or
+mismatched identity fails setup. Clients with absent or unknown SNI are
+refused before an upstream connection is opened.
+
+For embedded use, allocate each listener at a stable address and drive it
+from one owner. The owner selects the certificate and key, calls
+`initInPlace`, and keeps calling `step` for the lifetime of the listener.
+The listener starts paused. Use `activate(expected_stamp)` after checking
+the generation. Its stamp covers the name, bound and upstream endpoints,
+SNI, public certificate chain, TLS policy, deadlines and capacity.
+Configure handshake, connect and idle limits in `Config.timeouts`.
+
+For a Linux handover, give each process a copy of the same listening socket.
+Pass the parsed `LISTEN_FDS` activation set to `initInPlace` with the exact
+`LISTEN_FDNAMES` name and bound address. Prepare the candidate while the old
+listener is active. Pause the old listener, then activate the candidate with
+the stamp you verified. If activation fails, reactivate the old listener
+with its saved stamp. On success call `beginDrain` on the old listener and
+keep stepping it until `isDrained()` before calling `deinit`. Existing
+connections retain their original upstream until they finish or
+`drain_timeout_ms` expires. Other listeners have independent lifecycles.
+
+Run `zig build tls-stream-test -Dprofile=tls` on Linux with Python 3 and
+OpenSSL. Add `-Dstream-test-rounds=100` to repeat the live handover.
+
 ### Certificate issuance and rotation
 
 `--acme-server <host:port>` manages one `--acme-domain <name>` using HTTP-01. The issuer must serve `https://<host:port>/directory` and all order URLs on that same authority. The server accepts IPv4 addresses and `localhost`. Use `--acme-ca-file <pem>` for a private issuer. Forward HTTP-01 requests for the domain to `--http-listen` or an inherited HTTP socket. The account key and certificate generations persist in `--cert-dir` (default `.sluice-acme` when issuing).

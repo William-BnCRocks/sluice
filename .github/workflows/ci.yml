@@ -154,10 +154,11 @@ jobs:
       - name: Verify TLS stream greetings, backpressure and shared listener handover
         run: zig build tls-stream-test
 
-      - name: Build standalone HTTP server examples
+      - name: Build standalone server examples
         run: |
           (cd examples/hello-server && zig build)
           (cd examples/blocking-handler && zig build)
+          (cd examples/tls-stream && zig build)
 
       - name: Verify core-profile HTTPS consumer against loopback fixture
         run: |
