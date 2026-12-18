@@ -244,14 +244,18 @@ several listeners, call `step(io, 0)` on each in turn or use short bounded waits
 `Config.timeouts` applies independently to each session. The defaults allow
 10 seconds for the handshake, one second to connect to the upstream and
 five minutes without activity. If the client sends `close_notify` first,
-the relay forwards all request bytes already received to a healthy upstream
-before half-closing its write side. With TLS 1.2 the relay promptly returns
-`close_notify` and closes the client connection. To preserve upload bytes
-still in flight, it reads and discards any remaining upstream response
-until upstream EOF or until `shutdown_ms` elapses after the last write.
-TLS 1.3 allows the relay to keep the response direction open. If the client
-disappears without `close_notify`, the relay requests a TCP reset so the
-service can detect incomplete input.
+the relay forwards all verified request bytes to a healthy upstream before
+half-closing its write side. If the client disappears without `close_notify`,
+the relay requests a TCP reset so the service can detect incomplete input.
+
+TLS 1.3 allows the response direction to stay open. With TLS 1.2 the relay
+promptly attempts to return `close_notify` and closes the client connection.
+Once it has verified the client's alert, even a failed reply leaves the
+upload intact, subject to the upstream and drain deadlines. The relay
+discards remaining responses until upstream EOF or until `shutdown_ms`
+elapses after the last write. If the upstream finishes cleanly, a failed
+reply counts as `tls_failures` for alert generation or `client_errors` for
+delivery. An upstream failure, timeout or forced drain takes precedence.
 
 On upstream EOF, the relay sends `close_notify` and keeps accepting
 application bytes from the client, including bytes already in flight.
