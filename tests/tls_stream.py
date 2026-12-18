@@ -178,18 +178,35 @@ def check_paused(server):
     server.settled()
 
 
-def check_handshake_and_fin(endpoint):
-    """Hold back Finished, then send close_notify without closing TCP."""
+def bio_handshake(endpoint, wire, version):
+    """Leave record boundaries and the TCP write half under test control."""
     incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
-    tls = context(TLS13).wrap_bio(incoming, outgoing, server_hostname=endpoint.host)
-    with endpoint.connect() as wire:
-        def flush():
-            wire.sendall(outgoing.read())
+    tls = context(version).wrap_bio(incoming, outgoing, server_hostname=endpoint.host)
 
-        def receive():
-            packet = wire.recv(32768)
-            assert packet, "premature TCP EOF"
-            incoming.write(packet)
+    def receive():
+        packet = wire.recv(32768)
+        assert packet, "premature TCP EOF"
+        incoming.write(packet)
+
+    while True:
+        try:
+            tls.do_handshake()
+            break
+        except ssl.SSLWantReadError:
+            wire.sendall(outgoing.read())
+            receive()
+    assert tls.getpeercert(binary_form=True) == endpoint.leaf
+    if version == TLS13:
+        assert outgoing.pending, "client Finished already sent"
+        quiet(endpoint.origin, timeout=.1)
+    wire.sendall(outgoing.read())
+    return tls, outgoing, receive
+
+
+def check_handshake_and_fin(endpoint):
+    """A burst larger than one step must drain without another socket wake."""
+    with endpoint.connect() as wire:
+        tls, outgoing, receive = bio_handshake(endpoint, wire, TLS13)
 
         def read_exact(data):
             while data:
@@ -198,42 +215,56 @@ def check_handshake_and_fin(endpoint):
                 except ssl.SSLWantReadError:
                     receive()
                     continue
-                assert part and data.startswith(part), (part, data)
+                assert part and data.startswith(part), (part, data[:48])
                 data = data[len(part):]
 
-        while True:
-            try:
-                tls.do_handshake()
-                break
-            except ssl.SSLWantReadError:
-                flush()
-                receive()
-        assert tls.getpeercert(binary_form=True) == endpoint.leaf
-        assert outgoing.pending, "client Finished already sent"
-        quiet(endpoint.origin, timeout=.1)
-        flush()
         with endpoint.accept() as peer:
             peer.sendall(b"+OK ready\r\n")
             read_exact(b"+OK ready\r\n")
-            assert tls.write(b"QUIT\r\n") == 6
+            # Coalesce 513 records and close_notify in a single TCP write.
+            # No FIN or later input will wake a stalled decrypt loop.
+            request = bytes(range(256)) * 2 + b"!"
+            for byte in request:
+                assert tls.write(bytes([byte])) == 1
             try:
                 tls.unwrap()
             except ssl.SSLWantReadError:
                 pass
             else:
                 raise AssertionError("server closed before the last reply")
-            flush()
-            expect(peer, b"QUIT\r\n")
+            wire.sendall(outgoing.read())
+            expect(peer, request)
             assert peer.recv(1) == b"", "close_notify must half-close the origin write side"
-            peer.sendall(b"+OK bye\r\n")
+            reply = bytes(range(100)) * 1000 + b"bye"
+            peer.sendall(reply)
             peer.shutdown(socket.SHUT_WR)
-            read_exact(b"+OK bye\r\n")
+            read_exact(reply)
             while True:
                 try:
                     tls.unwrap()
                     break
                 except ssl.SSLWantReadError:
                     receive()
+
+
+def check_truncated(endpoint, version):
+    """A verified prefix followed by a bare FIN cannot commit a request."""
+    for partial_record in (False, True):
+        with endpoint.connect() as wire:
+            tls, outgoing, _ = bio_handshake(endpoint, wire, version)
+            with endpoint.accept() as peer:
+                assert tls.write(b"prefix") == 6
+                wire.sendall(outgoing.read())
+                expect(peer, b"prefix")
+                if partial_record:
+                    assert tls.write(b"tail") == 4
+                    wire.sendall(outgoing.read()[:-1])
+                wire.shutdown(socket.SHUT_WR)
+                try:
+                    extra = peer.recv(1)
+                except ConnectionResetError:
+                    continue
+                raise AssertionError(("expected upstream reset on truncated TLS", version, partial_record, extra))
 
 
 def check_origin_fin(endpoint, version):
@@ -431,6 +462,8 @@ def check_direct(binary, base, leaves):
         smtp.reject(None, TLS12)
         quiet(*origins, timeout=.05)
         check_handshake_and_fin(pop)
+        check_truncated(pop, TLS13)
+        check_truncated(smtp, TLS12)
         check_origin_fin(pop, TLS13)
         check_origin_fin(smtp, TLS12)
         with pop.session() as first, smtp.session(TLS12) as second:
@@ -440,7 +473,7 @@ def check_direct(binary, base, leaves):
         with smtp.session() as pair:
             exchange(*pair, b"NOOP", b"250")
         server.settled()
-        print("PASS TLS floors, exact SNI, handshake gating, server-first streams and half-close", flush=True)
+        print("PASS TLS floors, exact SNI, handshake gating, server-first streams, record burst, half-close and truncation", flush=True)
 
         check_backpressure(pop)
         with pop.session() as (client, peer):
