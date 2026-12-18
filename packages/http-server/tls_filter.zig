@@ -862,6 +862,15 @@ pub const Tls13BioFilter = struct {
             return if (id == 0) null else id;
         }
 
+        /// True when the negotiated protocol predates TLS 1.3 half-close, so a
+        /// received close_notify must be answered at once (RFC 5246 §7.2.1).
+        pub fn mustAnswerCloseNotify(self: *const ConnState) bool {
+            if (comptime !build_options.enable_tls) return false;
+            if (self.pipe.state != .established) return false;
+            const ssl: *const c.SSL = @ptrCast(@alignCast(self.pipe.sslPtr() orelse return false));
+            return c.SSL_version(ssl) < c.TLS1_3_VERSION;
+        }
+
         /// Extracts verified mTLS client certificate identity (`PeerCert`) into caller-owned
         /// `cn_buf` and `san_buf` after a successful handshake. Fails closed (`null`) if no
         /// verified peer certificate was presented or if CN/SAN exceeds the caller's buffers.

@@ -247,6 +247,55 @@ def check_handshake_and_fin(endpoint):
                     receive()
 
 
+def check_client_close(endpoint):
+    """TLS 1.2 answers close_notify while the origin stays open. TLS 1.3 still replies."""
+    for version in (TLS12, TLS13):
+        with endpoint.connect() as wire:
+            tls, outgoing, receive = bio_handshake(endpoint, wire, version)
+
+            def read_exact(data):
+                while data:
+                    try:
+                        part = tls.read(len(data))
+                    except ssl.SSLWantReadError:
+                        receive()
+                        continue
+                    assert part and data.startswith(part), (part, data[:48])
+                    data = data[len(part):]
+
+            def unwrap():
+                while True:
+                    try:
+                        return tls.unwrap()
+                    except ssl.SSLWantReadError:
+                        receive()
+
+            with endpoint.accept() as peer:
+                peer.sendall(b"220 ready\r\n")
+                read_exact(b"220 ready\r\n")
+                # More than the relay buffers hold, coalesced with close_notify.
+                upload = bytes(range(256)) * 192 + bytes([version & 0xff])
+                assert tls.write(upload) == len(upload)
+                try:
+                    tls.unwrap()
+                except ssl.SSLWantReadError:
+                    pass
+                wire.sendall(outgoing.read())
+                if version == TLS12:
+                    # The origin has read nothing and stays open.
+                    unwrap()
+                expect(peer, upload)
+                assert peer.recv(1) == b"", "close_notify must half-close the origin write side"
+                if version == TLS12:
+                    peer.sendall(b"late")
+                    assert wire.recv(1) == b"", "response continued after close_notify"
+                else:
+                    peer.sendall(b"221 bye\r\n")
+                    peer.shutdown(socket.SHUT_WR)
+                    read_exact(b"221 bye\r\n")
+                    unwrap()
+
+
 def check_truncated(endpoint, version):
     """A verified prefix followed by a bare FIN cannot commit a request."""
     for partial_record in (False, True):
@@ -510,6 +559,16 @@ def check_direct(binary, base, leaves):
             eof(client)
             eof(peer)
         print("PASS backpressure, reset recovery, bounded drain and descriptor cleanup", flush=True)
+
+    with ExitStack() as stack:
+        origins = listener(stack), listener(stack)
+        server = Generation(stack, binary, base, leaves, origins, drain_ms=350)
+        server.activate()
+        check_client_close(server.smtp)
+        server.settled()
+        server.drain()
+        server.stopped(clean=(0, 2))
+        print("PASS client-first close_notify by negotiated version", flush=True)
 
 
 def check_interruptions(binary, base, leaves, *, ipv6=False):

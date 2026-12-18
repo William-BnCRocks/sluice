@@ -137,6 +137,7 @@ const Session = struct {
     client_tcp_eof: bool,
     client_tls_eof: bool,
     origin_wr_shut: bool,
+    /// The response direction ended: origin EOF, or a TLS 1.2 client close_notify.
     origin_eof: bool,
 
     up_off: usize,
@@ -242,7 +243,7 @@ const Session = struct {
 
     /// BIO pair -> plaintext toward origin. `.failed` is a broken or truncated
     /// client stream; `.eof` is a verified close_notify.
-    fn decrypt(self: *Session) SessionError!bool {
+    fn decrypt(self: *Session, now_ns: i64) SessionError!bool {
         if (comptime !build_options.enable_tls) return error.TlsFailed;
         if (self.client_tls_eof) return false;
         var moved = false;
@@ -258,6 +259,9 @@ const Session = struct {
                 },
                 .eof => {
                     self.client_tls_eof = true;
+                    // TLS 1.2 has no half-close. Answer now and drop the rest
+                    // of the response, while the upload still drains.
+                    if (!self.origin_eof and self.tls.mustAnswerCloseNotify()) self.endResponse(now_ns);
                     return true;
                 },
                 .want_read, .want_write => break,
@@ -265,6 +269,13 @@ const Session = struct {
             }
         }
         return moved;
+    }
+
+    /// Queues close_notify behind every sealed record and stops reading the origin.
+    fn endResponse(self: *Session, now_ns: i64) void {
+        self.origin_eof = true;
+        self.shutdown_start_ns = now_ns;
+        self.tls.shutdown();
     }
 
     // Raw client input counts as activity, but only delivered bytes restart
@@ -617,7 +628,7 @@ pub fn Pump(comptime capacity: usize) type {
                     }
                 }
                 if (s.phase != .handshake) {
-                    if (try s.decrypt()) moved = true;
+                    if (try s.decrypt(now_ns)) moved = true;
                 }
                 if (s.phase == .open) {
                     if (try s.sendOrigin(now_ns)) moved = true;
@@ -678,10 +689,8 @@ pub fn Pump(comptime capacity: usize) type {
                     return false;
                 },
                 .eof => {
-                    s.origin_eof = true;
                     s.origin_rd = false;
-                    s.shutdown_start_ns = now_ns;
-                    s.tls.shutdown();
+                    s.endResponse(now_ns);
                     return true;
                 },
                 .err => return error.OriginFailed,
