@@ -38,8 +38,9 @@ fn report(io: std.Io, listener: *const Listener) !void {
     const failures = s.tls_failures + s.client_errors + s.origin_errors + s.connect_failures;
     const expired = s.handshake_timeouts + s.connect_timeouts + s.idle_timeouts + s.shutdown_timeouts;
     if (s.accepted != s.completed + failures + expired + s.forced_drain) return error.UnaccountedSession;
-    try reply(io, "counts {d} {d} {d} {d} {d}", .{
-        s.accepted, s.completed, s.connect_failures, s.idle_timeouts, s.forced_drain,
+    try reply(io, "counts {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}", .{
+        s.accepted,           s.completed,        s.tls_failures,  s.client_errors,     s.origin_errors, s.connect_failures,
+        s.handshake_timeouts, s.connect_timeouts, s.idle_timeouts, s.shutdown_timeouts, s.forced_drain,
     });
 }
 

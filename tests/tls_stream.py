@@ -338,6 +338,21 @@ def sockets(pid):
     return sorted(found)
 
 
+@dataclass(frozen=True)
+class Counts:
+    accepted: int = 0
+    completed: int = 0
+    tls_failures: int = 0
+    client_errors: int = 0
+    origin_errors: int = 0
+    connect_failures: int = 0
+    handshake_timeouts: int = 0
+    connect_timeouts: int = 0
+    idle_timeouts: int = 0
+    shutdown_timeouts: int = 0
+    forced_drain: int = 0
+
+
 class Generation:
     def __init__(self, stack, binary, base, leaves, origins, *, shared=(), wrong_mapping=False,
                  idle_ms=10000, drain_ms=1500):
@@ -422,23 +437,22 @@ class Generation:
             assert time.monotonic() < deadline, "listener retained during drain"
             time.sleep(.005)
 
-    def stopped(self, *, forced=False, clean=None, refused_and_idle=False):
+    def stopped(self, *, forced=(0, 0), clean=None):
         limit = self.drain_ms / 1000
         deadline = self.started + limit + 1
+        results = []
         for i in range(2):
             line = self.line(max(0, deadline - time.monotonic()))
             tag, *values = line.split()
-            assert tag == "counts", line
-            accepted, completed, refused, idle, forced_count = map(int, values)
-            assert forced_count == int(forced and i == 1), line
+            assert tag == "counts" and len(values) == 11, line
+            counts = Counts(*map(int, values))
+            results.append(counts)
+            assert counts.forced_drain == forced[i], line
             if clean is not None:
-                assert accepted == completed == clean[i], (line, clean)
-            if refused_and_idle:
-                expected = (2, 0, 1, 1) if i == 0 else (0, 0, 0, 0)
-                assert (accepted, completed, refused, idle) == expected, line
+                assert counts == Counts(clean[i], clean[i]), (line, clean)
         self.expect_line("stopped", max(0, deadline - time.monotonic()))
         elapsed = time.monotonic() - self.started
-        if forced:
+        if any(forced):
             assert elapsed >= limit * .75, ("premature drain", elapsed)
         assert elapsed <= limit + 1, ("unbounded drain", elapsed)
         # The child is still alive. Process exit cannot mask leaked sockets.
@@ -447,6 +461,7 @@ class Generation:
         assert count <= self.baseline - len(self.listeners), ("leaked descriptors", self.baseline, count)
         self.proc.stdin.write(b"q")
         assert self.proc.wait(timeout=TIMEOUT) == 0
+        return tuple(results)
 
 
 def check_direct(binary, base, leaves):
@@ -462,8 +477,6 @@ def check_direct(binary, base, leaves):
         smtp.reject(None, TLS12)
         quiet(*origins, timeout=.05)
         check_handshake_and_fin(pop)
-        check_truncated(pop, TLS13)
-        check_truncated(smtp, TLS12)
         check_origin_fin(pop, TLS13)
         check_origin_fin(smtp, TLS12)
         with pop.session() as first, smtp.session(TLS12) as second:
@@ -473,7 +486,7 @@ def check_direct(binary, base, leaves):
         with smtp.session() as pair:
             exchange(*pair, b"NOOP", b"250")
         server.settled()
-        print("PASS TLS floors, exact SNI, handshake gating, server-first streams, record burst, half-close and truncation", flush=True)
+        print("PASS TLS floors, exact SNI, handshake gating, server-first streams, record burst and half-close", flush=True)
 
         check_backpressure(pop)
         with pop.session() as (client, peer):
@@ -486,10 +499,53 @@ def check_direct(binary, base, leaves):
         # Idle expiry is ten seconds away. It cannot satisfy the drain deadline.
         with smtp.session() as (client, peer):
             server.drain()
-            server.stopped(forced=True)
+            server.stopped(forced=(0, 1))
             eof(client)
             eof(peer)
         print("PASS backpressure, reset recovery, bounded drain and descriptor cleanup", flush=True)
+
+
+def check_interruptions(binary, base, leaves):
+    with ExitStack() as stack:
+        server = Generation(stack, binary, base, leaves, (listener(stack), listener(stack)))
+        server.activate()
+        for endpoint, version in ((server.pop, TLS13), (server.smtp, TLS12)):
+            check_truncated(endpoint, version)
+            with endpoint.session(version) as (client, peer):
+                # An origin can finish sending and then discard the upload.
+                # Close with unread data so TCP reports a reset after the FIN.
+                peer.shutdown(socket.SHUT_WR)
+                assert client.recv(1) == b""
+                client.sendall(b"x")
+                assert peer.recv(1, socket.MSG_PEEK) == b"x"
+                peer.close()
+                with client.unwrap():
+                    pass
+        server.settled()
+        server.drain()
+        counts = server.stopped()
+        assert counts == (Counts(3, tls_failures=2, origin_errors=1),) * 2, counts
+        print("PASS TLS truncation and origin reset after FIN recorded separately", flush=True)
+
+
+def check_inherited_linger(binary, base, leaves):
+    with ExitStack() as stack:
+        shared = listener(stack), listener(stack)
+        linger = struct.pack("ii", 1, 2)
+        shared[0].setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+        server = Generation(stack, binary, base, leaves, (listener(stack), listener(stack)),
+                            shared=shared, drain_ms=300)
+        server.activate()
+        with server.pop.session(small_window=True) as (blocked, peer), server.smtp.session(TLS12) as other:
+            peer.sendall(bytes(range(256)) * 2048)
+            assert select.select([blocked], [], [], TIMEOUT)[0]
+            exchange(*other)
+            server.drain()
+            # Closing a socket with a full send queue must not hold up its sibling.
+            counts = server.stopped(forced=(1, 1))
+            assert counts == (Counts(1, forced_drain=1),) * 2, counts
+            assert shared[0].getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, len(linger)) == linger
+        print("PASS inherited linger cannot delay another listener's drain", flush=True)
 
 
 def check_expiry(binary, base, leaves):
@@ -509,7 +565,8 @@ def check_expiry(binary, base, leaves):
             assert .3 <= elapsed <= 2, ("idle expiry", elapsed)
         server.settled()
         server.drain()
-        server.stopped(refused_and_idle=True)
+        counts = server.stopped()
+        assert counts == (Counts(2, connect_failures=1, idle_timeouts=1), Counts()), counts
         print("PASS refused origin and idle expiry", flush=True)
 
 
@@ -563,6 +620,8 @@ def run(binary, rounds):
         rotated = [issue(replacement / host, host)[0] for host in (POP, SMTP)]
         assert all(old != new for old, new in zip(leaves, rotated))
         check_direct(binary, base, leaves)
+        check_interruptions(binary, base, leaves)
+        check_inherited_linger(binary, base, leaves)
         check_expiry(binary, base, leaves)
         before = len(os.listdir("/proc/self/fd"))
         for _ in range(rounds):
