@@ -49,7 +49,8 @@ pub const Timeouts = struct {
 
 /// Saturating counts for one listener generation. Each accepted socket has
 /// exactly one terminal outcome once drained. Accept backoffs count attempts
-/// that produced no socket.
+/// that produced no socket. After a verified TLS 1.2 client-first close,
+/// client output failures replace completion only if the origin drains cleanly.
 pub const Stats = struct {
     accepted: u64 = 0,
     completed: u64 = 0,
@@ -97,6 +98,10 @@ pub const StepError = error{ListenerInvalid};
 
 const SessionError = error{ ClientFailed, OriginFailed, TlsFailed, ConnectFailed };
 
+/// Poll errors supersede a pending alert retry. After client release, retain
+/// only the outcome to charge if the origin finishes cleanly.
+const ClientIo = enum(u8) { normal, poll_error, retry_close, client_failed, tls_failed };
+
 const Phase = enum(u8) {
     free,
     /// TLS handshake with the client; bounded by `handshake_ms` from accept.
@@ -127,7 +132,6 @@ const Session = struct {
     again: bool,
     client_want_rd: bool,
     client_rd: bool,
-    client_err: bool,
     origin_want_rd: bool,
     origin_rd: bool,
     origin_wr: bool,
@@ -138,6 +142,7 @@ const Session = struct {
     client_tcp_eof: bool,
     /// A verified close_notify. Only TLS 1.2 client-first ends output early.
     client_close: enum(u8) { none, received, tls12_first },
+    client_io: ClientIo,
     origin_wr_shut: bool,
     origin_eof: bool,
 
@@ -160,7 +165,6 @@ const Session = struct {
         self.again = false;
         self.client_want_rd = false;
         self.client_rd = false;
-        self.client_err = false;
         self.origin_want_rd = false;
         self.origin_rd = false;
         self.origin_wr = false;
@@ -169,6 +173,7 @@ const Session = struct {
         self.origin_wr_blocked = false;
         self.client_tcp_eof = false;
         self.client_close = .none;
+        self.client_io = .normal;
         self.origin_wr_shut = false;
         self.origin_eof = false;
         self.up_off = 0;
@@ -194,7 +199,7 @@ const Session = struct {
     }
 
     fn downPending(self: *const Session) bool {
-        return self.down_off < self.down_len or self.tls.pendingRawBytes() > 0;
+        return poller.isValid(self.client) and (self.down_off < self.down_len or self.tls.pendingRawBytes() > 0);
     }
 
     fn upPending(self: *const Session) bool {
@@ -226,8 +231,7 @@ const Session = struct {
         };
     }
 
-    /// Both directions completed: origin EOF and close_notify delivered, and
-    /// the client close_notify forwarded as an origin write shutdown.
+    /// Origin EOF and write shutdown, with client output delivered or retired.
     fn finished(self: *const Session) bool {
         return self.origin_eof and self.origin_wr_shut and !self.downPending();
     }
@@ -266,7 +270,8 @@ const Session = struct {
                         self.client_close = .tls12_first;
                         self.client_want_rd = false;
                         self.client_rd = false;
-                        self.endResponse(now_ns);
+                        self.shutdown_start_ns = now_ns;
+                        self.answerCloseNotify();
                     }
                     return true;
                 },
@@ -281,10 +286,37 @@ const Session = struct {
         return self.origin_eof or self.client_close == .tls12_first;
     }
 
-    /// Queues close_notify behind every sealed record.
-    fn endResponse(self: *Session, now_ns: i64) void {
-        self.shutdown_start_ns = now_ns;
-        self.tls.shutdown();
+    /// Retry only after making room in the BIO. Without queued ciphertext
+    /// there is no write progress that could unblock a WANT_WRITE.
+    fn answerCloseNotify(self: *Session) void {
+        switch (self.tls.shutdownChecked()) {
+            .sent => self.client_io = .normal,
+            .want_write => {
+                if (self.tls.pendingRawBytes() == 0) return self.releaseClient(.tls_failed);
+                self.client_io = .retry_close;
+            },
+            .failed => self.releaseClient(.tls_failed),
+        }
+    }
+
+    fn clientFailed(self: *Session) SessionError!void {
+        if (self.client_close != .tls12_first) return error.ClientFailed;
+        self.releaseClient(.client_failed);
+    }
+
+    /// The upload is already verified. Drop both ciphertext queues and any
+    /// stale readiness, leaving origin delivery, FIN and discard independent.
+    fn releaseClient(self: *Session, outcome: ClientIo) void {
+        assert(self.client_close == .tls12_first);
+        poller.closeSocket(self.client);
+        self.client = poller.invalid_socket;
+        self.client_rd = false;
+        self.client_want_rd = false;
+        self.client_wr_blocked = false;
+        self.client_io = outcome;
+        self.down_off = 0;
+        self.down_len = 0;
+        self.tls.deinit();
     }
 
     // Only delivered bytes restart the shutdown wait.
@@ -328,6 +360,10 @@ const Session = struct {
             self.down_off = 0;
             self.down_len = self.tls.drainRaw(&self.down);
             moved = self.down_len > 0;
+            if (moved and self.client_io == .retry_close) {
+                self.answerCloseNotify();
+                if (!poller.isValid(self.client)) return true;
+            }
         }
         if (self.down_off < self.down_len and !self.client_wr_blocked) {
             switch (poller.sendNonBlocking(self.client, self.down[self.down_off..self.down_len])) {
@@ -337,13 +373,13 @@ const Session = struct {
                     moved = true;
                 },
                 .would_block => self.client_wr_blocked = true,
-                .err => return error.ClientFailed,
+                .err => {
+                    try self.clientFailed();
+                    return true;
+                },
             }
         }
-        if (self.client_close == .tls12_first and !self.downPending()) {
-            poller.closeSocket(self.client);
-            self.client = poller.invalid_socket;
-        }
+        if (self.client_close == .tls12_first and !self.downPending()) self.releaseClient(.normal);
         return moved;
     }
 
@@ -503,7 +539,7 @@ pub fn Pump(comptime capacity: usize) type {
                         s.client_rd = ev.readable and s.client_want_rd;
                         // Readable without read interest is a hangup: let the pending write surface it.
                         if (ev.writable or (ev.readable and !s.client_want_rd)) s.client_wr_blocked = false;
-                        s.client_err = ev.err;
+                        if (ev.err) s.client_io = .poll_error;
                     } else {
                         s.origin_rd = ev.readable and s.origin_want_rd;
                         s.origin_wr = ev.writable;
@@ -529,13 +565,12 @@ pub fn Pump(comptime capacity: usize) type {
             s.wake = s.again;
             s.again = false;
             s.client_rd = false;
-            s.client_err = false;
             s.origin_rd = false;
             s.origin_wr = false;
             s.origin_err = false;
 
             s.client_want_rd = s.clientWantRead();
-            const client_want_wr = poller.isValid(s.client) and s.downPending();
+            const client_want_wr = s.downPending();
             if (s.client_want_rd or client_want_wr) {
                 _ = self.poll.add(s.client, index * 2, s.client_want_rd, client_want_wr);
             }
@@ -608,7 +643,12 @@ pub fn Pump(comptime capacity: usize) type {
                 return;
             };
             if (done) {
-                self.totals.completed +|= 1;
+                switch (s.client_io) {
+                    .normal => self.totals.completed +|= 1,
+                    .client_failed => self.totals.client_errors +|= 1,
+                    .tls_failed => self.totals.tls_failures +|= 1,
+                    .poll_error, .retry_close => unreachable,
+                }
                 self.closeSession(s);
             }
         }
@@ -616,7 +656,7 @@ pub fn Pump(comptime capacity: usize) type {
         /// Moves bounded work for one session. Returns true once both directions completed.
         fn drive(self: *Self, s: *Session, upstream: std.Io.net.IpAddress, batch: *const BatchTime) (SessionError || error{DrainDue})!bool {
             var now_ns = try self.sessionSample(s, batch) orelse return false;
-            if (s.client_err) return error.ClientFailed;
+            if (s.client_io == .poll_error) try s.clientFailed();
             if (s.phase == .connecting) {
                 if (s.origin_wr or s.origin_err) switch (nb_connect.pollConnectNonBlocking(s.origin)) {
                     .connected => s.openOrigin(now_ns),
@@ -709,7 +749,10 @@ pub fn Pump(comptime capacity: usize) type {
                 .eof => {
                     s.origin_rd = false;
                     s.origin_eof = true;
-                    if (!discard) s.endResponse(now_ns);
+                    if (!discard) {
+                        s.shutdown_start_ns = now_ns;
+                        s.tls.shutdown();
+                    }
                     return true;
                 },
                 .err => return error.OriginFailed,
@@ -760,13 +803,15 @@ pub fn Pump(comptime capacity: usize) type {
 
         fn closeSession(self: *Self, s: *Session) void {
             assert(s.phase != .free);
-            if (poller.isValid(s.client)) poller.closeSocket(s.client);
+            if (poller.isValid(s.client)) {
+                poller.closeSocket(s.client);
+                s.tls.deinit();
+            }
             if (poller.isValid(s.origin)) {
                 // Only a forwarded close_notify makes EOF safe for the plaintext origin.
                 if (!s.origin_wr_shut) poller.setResetOnClose(s.origin);
                 nb_connect.closeNonBlockingSocket(s.origin);
             }
-            s.tls.deinit();
             std.crypto.secureZero(u8, &s.up);
             s.reset();
             self.active -= 1;
