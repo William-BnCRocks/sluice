@@ -806,10 +806,17 @@ test "a missing client close_notify cannot count as a completed stream" {
     defer origin.close();
     try h.establish(&client, &origin);
     poller.shutdownWrite(client.sock);
+    var buf: [1]u8 = undefined;
     for (0..ticks_max) |_| {
         try h.step(1);
-        if (h.pump.activeCount() == 0) break;
-    }
+        if (h.pump.activeCount() != 0) continue;
+        switch (poller.recvNonBlocking(origin.sock, &buf)) {
+            .would_block => continue,
+            .err => break,
+            .eof => return error.UnexpectedEof,
+            .bytes => return error.UnexpectedBytes,
+        }
+    } else return error.Stalled;
     try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .tls_failures = 1 }, h.pump.stats());
 }
 

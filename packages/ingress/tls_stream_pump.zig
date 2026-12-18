@@ -695,7 +695,11 @@ pub fn Pump(comptime capacity: usize) type {
         fn closeSession(self: *Self, s: *Session) void {
             assert(s.phase != .free);
             poller.closeSocket(s.client);
-            if (poller.isValid(s.origin)) nb_connect.closeNonBlockingSocket(s.origin);
+            if (poller.isValid(s.origin)) {
+                // Only a forwarded close_notify makes EOF safe for the plaintext origin.
+                if (!s.origin_wr_shut) poller.setResetOnClose(s.origin);
+                nb_connect.closeNonBlockingSocket(s.origin);
+            }
             s.tls.deinit();
             std.crypto.secureZero(u8, &s.up);
             s.reset();

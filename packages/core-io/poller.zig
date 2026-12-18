@@ -1334,6 +1334,18 @@ pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutc
     }
 }
 
+/// Best effort: request a TCP reset on the next close. The caller still owns the socket.
+pub fn setResetOnClose(sock: SocketHandle) void {
+    if (!isValid(sock)) return;
+    if (comptime is_windows) {
+        const val = std.mem.toBytes(WsaLinger{ .l_onoff = 1, .l_linger = 0 });
+        _ = ws2.setsockopt(sock, win_sol_socket, win_so_linger, &val, @intCast(val.len));
+    } else {
+        const val = std.mem.toBytes(std.posix.linger{ .onoff = 1, .linger = 0 });
+        std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.LINGER, &val) catch {};
+    }
+}
+
 pub fn closeSocket(sock: SocketHandle) void {
     if (!isValid(sock)) return;
     if (comptime is_windows) {
