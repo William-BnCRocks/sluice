@@ -395,7 +395,7 @@ Before publishing a route with `max_body_bytes`, run each candidate and rollback
 If bootstrap or replay fails, leave A serving and replace B with a compatible build. Never strip the limit to make rollback succeed. If A is unavailable, keep the affected routes offline until a compatible build can enforce the confirmed policy.
 
 1. Leave A serving. Start B with `--start-paused`. B handles private admin calls while its health endpoint returns 503 and it accepts no public connections.
-2. Serialize controller writes across the cutover. Replay the intended routes to B through `/admin/routes/apply` using B's ETag and an idempotency key, even for an identical seed. PUT each desired PEM bundle to `/admin/sni/<host>` from the controller's certificate source. A never exports private keys. If mTLS revocations are in use, before activating B the controller MUST reconcile **all** active revocations onto B from an authoritative complete source: replay the contiguous ordered history (`POST /admin/cluster/revoke-sync/:version/:serial`, starting at version 1) **and** reconcile any serials added directly via `POST /admin/revocations/add`, which are not tracked or counted by `revoke-sync` or `revocation_version` (re-apply direct entries via `/admin/revocations/add` or include them in the authoritative ordered stream). If the authoritative source is incomplete or cannot account for direct `/admin/revocations/add` entries, do not activate B—keep A serving and leave B paused. Keep live publications and the complete revocation set in the controller and repeat full replay after a cold restart.
+2. Serialize writes. Apply the intended routes to B through `/admin/routes/apply` with B's ETag and an idempotency key, even for an identical seed. PUT each PEM bundle to `/admin/sni/<host>` from the application's certificate source. Replay **all** revocations before activation. Start `POST /admin/cluster/revoke-sync/:version/:serial` at version 1 and replay in order. Direct additions through `POST /admin/revocations/add` do not advance that version. Reapply those serials separately or include them in the authoritative stream. If you cannot account for every revocation, keep A serving and B paused. Repeat the full replay after a cold restart.
 3. Authenticate `GET /admin/handover` on B. Check that it is paused, has applied routes and is not draining. Compare `GET /admin/routes` and the intended hostnames with the desired state. Send `POST /admin/activate` with B's own route and SNI generations, for example `{"routes_generation":"0123456789abcdef0123456789abcdef","sni_generation":7,"min_sni_hosts":2}`. Both calls require a bearer token.
 4. If preparation fails, discard B and keep A serving. If the activation reply is lost, read B's state again. Confirm B is active, healthy and serving the intended configuration before switching the admin target and draining A via `POST /admin/drain`. If B fails verification, drain B and keep A. Resume writes on the active process. The retiring process releases its listener and gives accepted work, including WebSockets, up to the drain deadline to finish.
 
@@ -406,7 +406,7 @@ If bootstrap or replay fails, leave A serving and replace B with a compatible bu
 
 Use expectations from an independently verified identical incumbent or from the desired configuration. Echoing B's own values only checks for changes since readback. For a planned rotation, pin the new identity. An ephemeral default certificate changes across restarts.
 
-For urgent revocations, draining a stale generation alone is not sufficient: `POST /admin/drain` stops new accepts, but held connections (already-open HTTP/1.1 keep-alive, HTTP/2, upgraded WebSocket connections, and in-flight requests) may continue on the stale generation until its drain deadline expires. Apply urgent revocations in place to every serving generation or isolate every stale generation immediately rather than relying on drain alone.
+For urgent revocations, update every serving generation in place or isolate stale generations immediately. Draining stops new accepts. Existing sessions can continue until the drain deadline.
 
 A malformed request, including explicit `null`, returns 400. An incomplete publication, missing required identity measurement or mismatched precondition returns 412 and leaves B paused. A repeated activation returns 409. A draining candidate cannot activate.
 
@@ -469,48 +469,23 @@ public listener isolates `/admin/*` as `404`. Existing guards still apply
 (`drain_timeout_ms` must be positive when set. `unknown_sni = .reject` returns
 `error.UnsupportedUnknownSniBootstrap`).
 
-`StartupHook.bind` (or `StartupHook.init`) runs synchronously once on the
-server's dispatch owner thread while the adopted listener is paused, before the
-event loop starts or `bound_port` is published, and never on the request hot
-path. Never store or pass `*Candidate` across threads. `Candidate` provides
-bounded, atomic `readRoutes`, `validateRoutes`, `applyRoutes` (`.document` up
-to `route_document_bytes_max` or `.staged_file_sha256` matching `routes_path`,
-idempotent on identical `(expected_generation, operation_id, source)` for the
-latest publication only; retrying a superseded operation returns
-`error.StaleGeneration`),
-`installSniPem`, `removeSniHost`, `hasSniHost`, `applyRevocationDelta`,
-`replayRevocations` (atomic multi-delta batch), `revocationVersion`, `snapshot`
-and one-shot `activate`. Failed mutations leave state unchanged. After
-`activate` succeeds, further mutations and repeated activation return
-`error.AlreadyActive`. `activate` enforces the same `handover.Preconditions`
-contract (`InvalidActivation`, `AlreadyActive`, `PublicationIncomplete`,
-`StaleGeneration`, `Draining`) and checks `Config.stop_requested`. Returning an
-error from the hook, or returning without activating
-(`error.StartupNotActivated`), aborts `run` with `bound_port` still `0` and
-without accepting any connection on the shared socket.
+The hook runs once on the dispatch thread before the event loop starts. Use the
+borrowed `*Candidate` only during the callback. Read, validate and publish routes,
+install SNI certificates, replay revocations and call `activate` once. Each failed
+mutation leaves the previous state intact. Retrying the same route operation is
+idempotent only while it is the latest publication. After a later update, use
+`readRoutes` to reconcile a lost reply.
 
-`Status.preconditions(min_sni_hosts)` builds `Preconditions` from a captured
-`Status` and returns an error when `routes_generation` or `identity_sha256` is
-unavailable. Do not rely on a candidate's self-reported digest or revocation
-version alone. Pin `identity_sha256` from an independently trusted source (such
-as the verified `Status.identity_sha256` recorded from an identical known-good
-incumbent, or a digest computed independently from the desired TLS configuration
-with `sluice.Tls13BioFilter.Context.measurePublicIdentity`) and pin
-`revocation_version` from the application's authoritative complete revocation
-history (the same version number is not content or freshness proof, and does not
-account for any direct `/admin/revocations/add` serials from an admin-managed
-incumbent; if the revocation source is incomplete, return an error without
-activating so the incumbent keeps serving).
+`Status.preconditions` requires a route generation and a measurable TLS identity.
+Replace the candidate's observed values with trusted expectations before activation.
+Include any directly added serials in the authoritative revocation history. Return
+an error if the history is incomplete. Returning without activation raises
+`error.StartupNotActivated`. If the hook fails, even after calling `activate`,
+startup aborts before accepting connections.
 
-Because the startup-only embedded hook forbids an admin listener, an activated
-generation has no live revocation path after `activate`. Applications that
-require immediate in-place revocation should retain managed admin mode
-(`--admin-unix` / `admin_listen` with a bearer token). When handling an urgent
-revocation under startup-only handover, start a replacement generation with the
-complete authoritative revocation set and isolate every stale generation:
-calling `beginDrain()` alone stops new accepts, but held connections (such as
-open HTTP/1.1 keep-alive, HTTP/2, upgraded WebSocket connections, and in-flight
-requests) may continue on a stale generation until its drain deadline expires.
+This hook is for startup only. For live, in-place revocation, use the managed
+admin listener. With embedded startup, replace and isolate stale instances when
+an urgent revocation arrives. Draining alone leaves held connections open.
 
 ```zig
 const lifecycle = sluice.ingress.lifecycle;
@@ -562,8 +537,9 @@ try candidate.run(allocator, io, .{
 });
 ```
 
-Wait until `candidate_port` becomes nonzero (or the candidate's `run` returns
-an error) before draining the incumbent with `incumbent.beginDrain()`. If
+Wait for a nonzero `candidate_port` or a startup error. A port signals startup,
+not continued health. Confirm the replacement is still running and ready, and
+serialize cancellation with cutover before calling `incumbent.beginDrain()`. If
 startup or activation fails, the incumbent stays active and queued clients on
 the shared socket remain untouched. To roll back before draining the incumbent,
 drain the candidate with `candidate.beginDrain()` (or set `candidate_stop`
