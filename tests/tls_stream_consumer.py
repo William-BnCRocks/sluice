@@ -11,26 +11,18 @@ import random
 import re
 import select
 import signal
-import socket
 import ssl
 import subprocess
 from tempfile import TemporaryDirectory
 import time
 
 from tls_min_version import issue
-from tls_stream import Endpoint, TIMEOUT, TLS12, TLS13, context, expect, listener, quiet, sockets
+from tls_stream import Endpoint, TIMEOUT, TLS12, TLS13, context, expect, finish, listener, quiet, sockets
 
 
 HOST = "stream.example.test"
 CAPACITY = 32
 BOUNDARIES = (1, 2, 64, 511, 513, 1025, 4095, 8192, 16383, 16384, 16385, 20003)
-
-
-def finish(client, peer):
-    peer.shutdown(socket.SHUT_WR)
-    with client.unwrap() as raw:
-        assert peer.recv(1) == b""
-        assert raw.recv(1) == b""
 
 
 def check_capacity(endpoint):

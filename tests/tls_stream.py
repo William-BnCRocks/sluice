@@ -7,6 +7,7 @@ consume a premature connection, a prefixed command or a duplicate reply.
 import argparse
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import errno
 import os
 from pathlib import Path
 import select
@@ -29,10 +30,10 @@ TLS13 = ssl.TLSVersion.TLSv1_3
 TIMEOUT = 4
 
 
-def listener(stack, *, listening=True):
-    sock = stack.enter_context(socket.socket())
+def listener(stack, *, listening=True, ipv6=False):
+    sock = stack.enter_context(socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET))
     sock.settimeout(TIMEOUT)
-    sock.bind((IP, 0))
+    sock.bind(("::1" if ipv6 else IP, 0))
     if listening:
         sock.listen(32)
     return sock
@@ -72,6 +73,13 @@ def quiet(*sockets, timeout=0):
     assert not ready, ("unexpected traffic", ready)
 
 
+def finish(client, peer):
+    peer.shutdown(socket.SHUT_WR)
+    with client.unwrap() as raw:
+        assert peer.recv(1) == b""
+        assert raw.recv(1) == b""
+
+
 @dataclass
 class Endpoint:
     port: int
@@ -80,13 +88,13 @@ class Endpoint:
     origin: socket.socket
 
     def connect(self, *, small_window=False):
-        sock = socket.socket()
+        sock = socket.socket(self.origin.family)
         try:
             if small_window:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.settimeout(TIMEOUT)
-            sock.connect((IP, self.port))
+            sock.connect((self.origin.getsockname()[0], self.port))
             return sock
         except BaseException:
             sock.close()
@@ -113,7 +121,7 @@ class Endpoint:
         peer, address = self.origin.accept()
         peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         peer.settimeout(TIMEOUT)
-        assert address[0] == IP, address
+        assert address[0] == self.origin.getsockname()[0], address
         return peer
 
     @contextmanager
@@ -125,6 +133,12 @@ class Endpoint:
             peer.sendall(greeting)
             expect(client, greeting)
             yield client, peer
+
+    @contextmanager
+    def orderly(self, version=TLS13):
+        with self.session(version) as pair:
+            yield pair
+            finish(*pair)
 
 
 def exchange(client, peer, command=b"NOOP", reply=b"+OK"):
@@ -299,6 +313,8 @@ class Generation:
         ports = [sock.getsockname()[1] for sock in shared] if shared else [0, 0]
         cmd = [binary, *map(str, ports), *(str(s.getsockname()[1]) for s in origins),
                str(idle_ms), str(drain_ms)]
+        if origins[0].family == socket.AF_INET6:
+            cmd.append("--ipv6")
         fds = tuple(sock.fileno() for sock in reversed(shared))
         if shared:
             names = "pop:smtp" if wrong_mapping else "smtp:pop"
@@ -375,9 +391,21 @@ class Generation:
             assert time.monotonic() < deadline, "listener retained during drain"
             time.sleep(.005)
 
-    def stopped(self, *, forced=False):
+    def stopped(self, *, forced=False, clean=None, refused_and_idle=False):
         limit = self.drain_ms / 1000
-        self.expect_line("stopped", max(0, self.started + limit + 1 - time.monotonic()))
+        deadline = self.started + limit + 1
+        for i in range(2):
+            line = self.line(max(0, deadline - time.monotonic()))
+            tag, *values = line.split()
+            assert tag == "counts", line
+            accepted, completed, refused, idle, forced_count = map(int, values)
+            assert forced_count == int(forced and i == 1), line
+            if clean is not None:
+                assert accepted == completed == clean[i], (line, clean)
+            if refused_and_idle:
+                expected = (2, 0, 1, 1) if i == 0 else (0, 0, 0, 0)
+                assert (accepted, completed, refused, idle) == expected, line
+        self.expect_line("stopped", max(0, deadline - time.monotonic()))
         elapsed = time.monotonic() - self.started
         if forced:
             assert elapsed >= limit * .75, ("premature drain", elapsed)
@@ -448,20 +476,20 @@ def check_expiry(binary, base, leaves):
             assert .3 <= elapsed <= 2, ("idle expiry", elapsed)
         server.settled()
         server.drain()
-        server.stopped()
+        server.stopped(refused_and_idle=True)
         print("PASS refused origin and idle expiry", flush=True)
 
 
-def handover(binary, base, leaves, replacement, rotated):
+def handover(binary, base, leaves, replacement, rotated, *, ipv6=False):
     with ExitStack() as stack:
-        shared = listener(stack), listener(stack)
-        old = listener(stack), listener(stack)
-        new = listener(stack), listener(stack)
+        shared = listener(stack, ipv6=ipv6), listener(stack, ipv6=ipv6)
+        old = listener(stack, ipv6=ipv6), listener(stack, ipv6=ipv6)
+        new = listener(stack, ipv6=ipv6), listener(stack, ipv6=ipv6)
         a = Generation(stack, binary, base, leaves, old, shared=shared)
         a.activate()
-        with a.pop.session() as existing, a.smtp.session(TLS12) as existing12:
+        with a.pop.orderly() as existing, a.smtp.orderly(TLS12) as existing12:
             Generation(stack, binary, replacement, rotated, new, shared=shared, wrong_mapping=True)
-            with a.pop.session() as pair:
+            with a.pop.orderly() as pair:
                 exchange(*pair)
             b = Generation(stack, binary, replacement, rotated, new, shared=shared)
             a.command(b"o", "pop paused")
@@ -469,28 +497,28 @@ def handover(binary, base, leaves, replacement, rotated):
             # A failed replacement of one listener leaves both an established
             # session and the other listener accepting on the old generation.
             exchange(*existing, b"NOOP")
-            with a.smtp.session() as pair:
+            with a.smtp.orderly() as pair:
                 exchange(*pair, b"EHLO test", b"250")
             a.command(b"r", "pop active")
-            with a.pop.session() as pair:
+            with a.pop.orderly() as pair:
                 exchange(*pair)
             quiet(*new)
             assert sockets(b.proc.pid) == b.listeners
             a.command(b"p", "paused")
             b.activate()
             a.drain()
-            with b.pop.session() as fresh, b.smtp.session(TLS12) as fresh12:
+            with b.pop.orderly() as fresh, b.smtp.orderly(TLS12) as fresh12:
                 exchange(*existing, b"STAT")
                 exchange(*fresh)
                 exchange(*existing12, b"NOOP", b"250")
                 exchange(*fresh12, b"EHLO test", b"250")
                 quiet(*old, *new)
-        a.stopped()
-        with b.pop.session() as pair:
+        a.stopped(clean=(3, 2))
+        with b.pop.orderly() as pair:
             exchange(*pair)
         b.settled()
         b.drain()
-        b.stopped()
+        b.stopped(clean=(2, 1))
 
 
 def run(binary, rounds):
@@ -508,6 +536,18 @@ def run(binary, rounds):
             handover(binary, base, leaves, replacement, rotated)
             assert len(os.listdir("/proc/self/fd")) == before, "supervisor descriptor leak"
         print(f"PASS named listener isolation and guarded handover ({rounds} rounds)", flush=True)
+        if socket.has_ipv6:
+            try:
+                with ExitStack() as stack:
+                    listener(stack, ipv6=True)
+            except OSError as exc:
+                if exc.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+                    raise
+                print("SKIP no IPv6 loopback")
+            else:
+                handover(binary, base, leaves, replacement, rotated, ipv6=True)
+                assert len(os.listdir("/proc/self/fd")) == before, "IPv6 supervisor descriptor leak"
+                print("PASS IPv6 named listener handover", flush=True)
 
 
 if __name__ == "__main__":

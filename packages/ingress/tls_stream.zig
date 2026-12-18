@@ -30,6 +30,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const posix_activation = builtin.os.tag != .windows and builtin.os.tag != .freestanding;
 
 pub const Timeouts = driver.Timeouts;
+pub const Stats = driver.Stats;
 
 /// Domain-separated SHA-256 over everything that decides what a generation serves.
 pub const Stamp = [32]u8;
@@ -115,7 +116,8 @@ fn validateConfig(config: Config) ConfigError![]const u8 {
     if (config.upstream.getPort() == 0 or isUnspecified(config.upstream)) return error.InvalidUpstream;
     if (config.listen.getPort() != 0 and endpointEql(config.listen, config.upstream)) return error.UpstreamIsListener;
     const t = config.timeouts;
-    if (!validateTimeout(t.handshake_ms) or !validateTimeout(t.connect_ms) or !validateTimeout(t.idle_ms))
+    if (!validateTimeout(t.handshake_ms) or !validateTimeout(t.connect_ms) or
+        !validateTimeout(t.idle_ms) or !validateTimeout(t.shutdown_ms))
         return error.InvalidTimeouts;
     if (!validateTimeout(config.drain_timeout_ms)) return error.InvalidDrainTimeout;
     return host;
@@ -320,6 +322,7 @@ pub fn Listener(comptime capacity: usize) type {
             hashU32(&h, self.timeouts.handshake_ms);
             hashU32(&h, self.timeouts.connect_ms);
             hashU32(&h, self.timeouts.idle_ms);
+            hashU32(&h, self.timeouts.shutdown_ms);
             hashU32(&h, self.drain_timeout_ms);
             h.update("capacity\x00");
             hashU32(&h, @intCast(capacity));
@@ -360,25 +363,25 @@ pub fn Listener(comptime capacity: usize) type {
             return self.pump.activeCount();
         }
 
+        /// Cumulative for this generation, including after the last session drains.
+        pub fn stats(self: *const Self) Stats {
+            return self.pump.stats();
+        }
+
         /// Services sessions for up to `wait_ms`, accepting only while active.
         pub fn step(self: *Self, io: std.Io, wait_ms: i32) !void {
             const now_ns = monotonicNs(io);
             var wait = wait_ms;
             if (self.phase == .draining) {
                 if (self.pump.activeCount() == 0) return;
-                if (now_ns >= self.drain_deadline_ns) return self.closeSessions();
+                if (now_ns >= self.drain_deadline_ns) return self.pump.forceDrain();
                 const left_ms = std.math.divCeil(i64, self.drain_deadline_ns - now_ns, std.time.ns_per_ms) catch unreachable;
                 const left: i32 = @intCast(@min(left_ms, std.math.maxInt(i32)));
                 wait = if (wait < 0) left else @min(wait, left);
             }
             const accepting: ?*TcpListener = if (self.phase == .active) &self.listener else null;
             try self.pump.step(io, accepting, &self.ctx, self.upstream, self.timeouts, .{ .before_ns = now_ns }, wait);
-            if (self.phase == .draining and monotonicNs(io) >= self.drain_deadline_ns) self.closeSessions();
-        }
-
-        fn closeSessions(self: *Self) void {
-            self.pump.deinit();
-            self.pump.initInPlace();
+            if (self.phase == .draining and monotonicNs(io) >= self.drain_deadline_ns) self.pump.forceDrain();
         }
     };
 }

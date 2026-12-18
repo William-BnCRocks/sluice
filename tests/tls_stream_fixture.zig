@@ -8,7 +8,8 @@ const stream = @import("ingress").tls_stream;
 
 const Listener = stream.Listener(8);
 
-fn loopback(port: u16) std.Io.net.IpAddress {
+fn loopback(port: u16, ipv6: bool) std.Io.net.IpAddress {
+    if (ipv6) return .{ .ip6 = .loopback(port) };
     return .{ .ip4 = .loopback(port) };
 }
 
@@ -32,7 +33,17 @@ fn reply(io: std.Io, comptime format: []const u8, args: anytype) !void {
     try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.bufPrint(&buffer, format ++ "\n", args));
 }
 
-fn serve(init: std.process.Init, ports: [4]u16, idle: u32, drain: u32) !bool {
+fn report(io: std.Io, listener: *const Listener) !void {
+    const s = listener.stats();
+    const failures = s.tls_failures + s.client_errors + s.origin_errors + s.connect_failures;
+    const expired = s.handshake_timeouts + s.connect_timeouts + s.idle_timeouts + s.shutdown_timeouts;
+    if (s.accepted != s.completed + failures + expired + s.forced_drain) return error.UnaccountedSession;
+    try reply(io, "counts {d} {d} {d} {d} {d}", .{
+        s.accepted, s.completed, s.connect_failures, s.idle_timeouts, s.forced_drain,
+    });
+}
+
+fn serve(init: std.process.Init, ports: [4]u16, idle: u32, drain: u32, ipv6: bool) !bool {
     const io = init.io;
     var descriptors = if (ports[0] != 0) try inherited(init.environ_map) else null;
     const activation = if (descriptors) |*set| set else null;
@@ -48,8 +59,8 @@ fn serve(init: std.process.Init, ports: [4]u16, idle: u32, drain: u32) !bool {
         const host = name ++ ".example.test";
         var config = stream.Config{
             .name = name,
-            .listen = loopback(ports[i]),
-            .upstream = loopback(ports[i + 2]),
+            .listen = loopback(ports[i], ipv6),
+            .upstream = loopback(ports[i + 2], ipv6),
             .sni_host = host,
             .timeouts = .{ .idle_ms = idle },
             .drain_timeout_ms = drain,
@@ -112,7 +123,10 @@ fn serve(init: std.process.Init, ports: [4]u16, idle: u32, drain: u32) !bool {
             }
         }
         for (listeners) |*listener| try listener.step(io, 1);
-        if (listeners[0].isDrained() and listeners[1].isDrained()) return true;
+        if (listeners[0].isDrained() and listeners[1].isDrained()) {
+            for (listeners) |*listener| try report(io, listener);
+            return true;
+        }
     }
 }
 
@@ -126,9 +140,13 @@ pub fn main(init: std.process.Init) !void {
     if ((ports[0] == 0) != (ports[1] == 0) or ports[2] == 0 or ports[3] == 0) return error.InvalidPort;
     const idle = try std.fmt.parseInt(u32, args.next() orelse return error.MissingIdleTimeout, 10);
     const drain = try std.fmt.parseInt(u32, args.next() orelse return error.MissingDrainTimeout, 10);
+    const ipv6 = if (args.next()) |arg| blk: {
+        if (!std.mem.eql(u8, arg, "--ipv6")) return error.UnexpectedArgument;
+        break :blk true;
+    } else false;
     if (args.next() != null) return error.UnexpectedArgument;
 
-    if (!try serve(init, ports, idle, drain)) return;
+    if (!try serve(init, ports, idle, drain, ipv6)) return;
     try reply(init.io, "stopped", .{});
     if (try command() != 'q') return error.UnexpectedCommand;
 }

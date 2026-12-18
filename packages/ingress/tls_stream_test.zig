@@ -133,7 +133,7 @@ test "configuration is validated before any socket or TLS state exists" {
 
     const Case = struct { cfg: tls_stream.Config, err: anyerror };
     const base = config("edge", loopback(0));
-    var cases: [15]Case = undefined;
+    var cases: [16]Case = undefined;
     for (&cases) |*case| case.* = .{ .cfg = base, .err = error.Unset };
     cases[0].cfg.name = "";
     cases[0].err = error.InvalidName;
@@ -166,6 +166,8 @@ test "configuration is validated before any socket or TLS state exists" {
     cases[13].err = error.CertHostMismatch;
     cases[14].cfg.sni_host = "";
     cases[14].err = error.InvalidSniHost;
+    cases[15].cfg.timeouts.shutdown_ms = 0;
+    cases[15].err = error.InvalidTimeouts;
     for (cases) |case| {
         try t.expectError(case.err, l.initInPlace(io, case.cfg, null, pem.cert, pem.key));
     }
@@ -341,7 +343,7 @@ test "stamp changes with every identity input and activation refuses a changed i
     const expected = try candidate.stamp();
 
     const Variant = struct { cfg: tls_stream.Config, rotated: bool = false };
-    var variants: [10]Variant = undefined;
+    var variants: [11]Variant = undefined;
     for (&variants) |*v| v.* = .{ .cfg = base };
     variants[0].cfg.name = "edge2";
     variants[1].cfg.upstream = loopback(10);
@@ -353,6 +355,7 @@ test "stamp changes with every identity input and activation refuses a changed i
     variants[7].cfg.drain_timeout_ms += 1;
     variants[8].rotated = true;
     variants[9].cfg.listen = loopback(0);
+    variants[10].cfg.timeouts.shutdown_ms += 1;
 
     const other = try t.allocator.create(Listener);
     defer t.allocator.destroy(other);
@@ -475,6 +478,7 @@ test "drain is irreversible and closes remaining sessions at the hard deadline" 
     idle.beginDrain(io);
     try t.expect(idle.isDrained());
     try idle.step(io, 5);
+    try t.expectEqualDeep(tls_stream.Stats{}, idle.stats());
 
     try l.activate(try l.stamp());
     var client = try core_io.os_driver.TcpStream.connectIp(io, l.boundIp());
@@ -487,6 +491,9 @@ test "drain is irreversible and closes remaining sessions at the hard deadline" 
     // A negative wait still returns by the hard deadline.
     try l.step(io, -1);
     try t.expect(l.isDrained());
+    try t.expectEqualDeep(tls_stream.Stats{ .accepted = 1, .forced_drain = 1 }, l.stats());
+    try l.step(io, 0);
+    try t.expectEqual(@as(u64, 1), l.stats().forced_drain);
     const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start, std.time.ns_per_ms);
     try t.expect(elapsed_ms < 2000);
     try t.expectError(error.Draining, l.activate(try l.stamp()));

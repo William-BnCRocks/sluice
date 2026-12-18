@@ -223,7 +223,12 @@ from one owner. The owner selects the certificate and key, calls
 The listener starts paused. Use `activate(expected_stamp)` after checking
 the generation. Its stamp covers the name, bound and upstream endpoints,
 SNI, public certificate chain, TLS policy, deadlines and capacity.
-Configure handshake, connect and idle limits in `Config.timeouts`.
+Each session has its own `Config.timeouts`. The defaults allow 10 seconds
+to handshake, one second to connect to the upstream, and five minutes
+without progress. After upstream EOF, `shutdown_ms` gives the other half
+up to 10 seconds to finish. The idle limit still applies. Use `stats()`
+to distinguish clean completions, connection failures, timeouts and forced
+drains. The counters cover one generation and remain available until `deinit`.
 
 For a Linux handover, give each process a copy of the same listening socket.
 Pass the parsed `LISTEN_FDS` activation set to `initInPlace` with the exact
