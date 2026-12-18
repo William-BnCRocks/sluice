@@ -1172,3 +1172,289 @@ test "Server.run embedded startup enforces identity and revocation version fence
     server.beginDrain();
     try runner.join();
 }
+
+test "Server.run aborts before readiness if stop_requested or beginDrain wins after activate inside startup_lifecycle" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/incumbent");
+    try tmp.dir.createDirPath(io, "root/candidate");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/incumbent/index.html", .data = "incumbent" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/candidate/index.html", .data = "candidate" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "routes.json", .data = "{\"routes\":[]}" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const static_root = root_buf[0..try tmp.dir.realPathFile(io, "root", &root_buf)];
+    var routes_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const routes_path = routes_buf[0..try tmp.dir.realPathFile(io, "routes.json", &routes_buf)];
+
+    var ca = try pki.x509.generateCa("Post-Activate Cancel CA", null, 1, 86400);
+    defer ca.deinit();
+    var sni_cert = try TestCert.issue(io, &ca, "app.embed.test", "DNS:app.embed.test", 40);
+    defer sni_cert.deinit();
+
+    var supervisor = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 32);
+    defer supervisor.close(io);
+    const port = supervisor.bound_addr.port;
+
+    const IncumbentRunner = struct {
+        server: *ingress.Server,
+        routes_path: []const u8,
+        static_root: []const u8,
+        cert: *const TestCert,
+        set: core_io.listen_fds.ActivationSet,
+        bound_port: std.atomic.Value(u16) = .init(0),
+        stop_requested: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        started: bool = false,
+        result: anyerror!void = {},
+        thread: ?std.Thread = null,
+
+        fn onStartup(self: *@This(), cand: *lifecycle.Candidate) anyerror!void {
+            const init_snap = cand.snapshot();
+            const doc = "{\"routes\":[{\"host\":\"app.embed.test\",\"path_prefix\":\"/\",\"static_dir\":\"incumbent\"}]}";
+            _ = try cand.applyRoutes(init_snap.routes_generation.?, "incumbent-boot", .{ .document = doc });
+            _ = try cand.installSniPem("app.embed.test", self.cert.certPem(), self.cert.keyPem());
+            _ = try cand.activate(try cand.snapshot().preconditions(1));
+        }
+
+        fn serve(self: *@This()) void {
+            self.result = self.server.run(testing.allocator, testing.io, .{
+                .start_paused = true,
+                .drain_timeout_ms = 2_000,
+                .routes_path = self.routes_path,
+                .static_root = self.static_root,
+                .unknown_sni = .reject_uncovered,
+                .inherited_fds = self.set,
+                .bound_port = &self.bound_port,
+                .stop_requested = &self.stop_requested,
+                .startup_lifecycle = lifecycle.StartupHook.bind(@This(), self, onStartup),
+            });
+            self.done.store(true, .release);
+        }
+
+        fn stop(self: *@This()) void {
+            self.stop_requested.store(true, .release);
+            self.server.beginDrain();
+        }
+
+        fn joinThread(self: *@This()) void {
+            if (self.thread) |thr| {
+                self.thread = null;
+                thr.join();
+            }
+        }
+
+        fn start(self: *@This()) !void {
+            if (self.started) return error.AlreadyRunning;
+            self.thread = std.Thread.spawn(.{}, serve, .{self}) catch |err| {
+                _ = self.set.closeUnusedPosix();
+                return err;
+            };
+            self.started = true;
+            errdefer self.deinit();
+            try waitUntilPortOrDone(testing.io, &self.bound_port, &self.done);
+            if (self.done.load(.acquire)) {
+                try self.join();
+                return error.ServerExitedEarly;
+            }
+        }
+
+        fn join(self: *@This()) !void {
+            if (!self.started) return error.ServerNotStarted;
+            if (self.thread == null) return self.result;
+            waitUntilDone(testing.io, &self.done) catch |err| {
+                self.stop();
+                self.joinThread();
+                return err;
+            };
+            self.joinThread();
+            return self.result;
+        }
+
+        fn deinit(self: *@This()) void {
+            if (!self.started) {
+                _ = self.set.closeUnusedPosix();
+                return;
+            }
+            if (self.thread == null) return;
+            self.stop();
+            self.joinThread();
+        }
+    };
+
+    const CancelCandidateRunner = struct {
+        server: *ingress.Server,
+        routes_path: []const u8,
+        static_root: []const u8,
+        cert: *const TestCert,
+        set: core_io.listen_fds.ActivationSet,
+        bound_port: std.atomic.Value(u16) = .init(0),
+        stop_requested: std.atomic.Value(bool) = .init(false),
+        activated: std.atomic.Value(bool) = .init(false),
+        release_hook: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        started: bool = false,
+        result: anyerror!void = {},
+        thread: ?std.Thread = null,
+
+        fn onStartup(self: *@This(), cand: *lifecycle.Candidate) anyerror!void {
+            const init_snap = cand.snapshot();
+            const doc = "{\"routes\":[{\"host\":\"app.embed.test\",\"path_prefix\":\"/\",\"static_dir\":\"candidate\"}]}";
+            _ = try cand.applyRoutes(init_snap.routes_generation.?, "cand-boot", .{ .document = doc });
+            _ = try cand.installSniPem("app.embed.test", self.cert.certPem(), self.cert.keyPem());
+            const active = try cand.activate(try cand.snapshot().preconditions(1));
+            if (active.paused) return error.StillPaused;
+            self.activated.store(true, .release);
+            while (!self.release_hook.load(.acquire)) {
+                testing.io.sleep(.fromMilliseconds(1), .awake) catch std.atomic.spinLoopHint();
+            }
+        }
+
+        fn serve(self: *@This()) void {
+            self.result = self.server.run(testing.allocator, testing.io, .{
+                .start_paused = true,
+                .drain_timeout_ms = 2_000,
+                .routes_path = self.routes_path,
+                .static_root = self.static_root,
+                .unknown_sni = .reject_uncovered,
+                .inherited_fds = self.set,
+                .bound_port = &self.bound_port,
+                .stop_requested = &self.stop_requested,
+                .startup_lifecycle = lifecycle.StartupHook.bind(@This(), self, onStartup),
+            });
+            self.done.store(true, .release);
+        }
+
+        fn stop(self: *@This()) void {
+            self.stop_requested.store(true, .release);
+            self.server.beginDrain();
+            self.release_hook.store(true, .release);
+        }
+
+        fn joinThread(self: *@This()) void {
+            if (self.thread) |thr| {
+                self.thread = null;
+                thr.join();
+            }
+        }
+
+        fn spawn(self: *@This()) !void {
+            if (self.started) return error.AlreadyRunning;
+            self.thread = std.Thread.spawn(.{}, serve, .{self}) catch |err| {
+                _ = self.set.closeUnusedPosix();
+                return err;
+            };
+            self.started = true;
+        }
+
+        fn waitActivated(self: *@This()) !void {
+            for (0..400) |_| {
+                if (self.activated.load(.acquire) or self.done.load(.acquire)) return;
+                try testing.io.sleep(.fromMilliseconds(5), .awake);
+            }
+            return error.ServerStartTimeout;
+        }
+
+        fn join(self: *@This()) !void {
+            if (!self.started) return error.ServerNotStarted;
+            if (self.thread == null) return self.result;
+            waitUntilDone(testing.io, &self.done) catch |err| {
+                self.stop();
+                self.joinThread();
+                return err;
+            };
+            self.joinThread();
+            return self.result;
+        }
+
+        fn deinit(self: *@This()) void {
+            if (!self.started) {
+                _ = self.set.closeUnusedPosix();
+                return;
+            }
+            if (self.thread == null) return;
+            self.stop();
+            self.joinThread();
+        }
+    };
+
+    // Start a healthy incumbent serving live TLS traffic on the shared supervisor socket.
+    const incumbent_server = try testing.allocator.create(ingress.Server);
+    defer testing.allocator.destroy(incumbent_server);
+    incumbent_server.init();
+
+    const inc_set = try core_io.listen_fds.ActivationSet.fromSlice(&.{
+        .{ .fd = try core_io.listen_fds.dupFdPosix(@intCast(supervisor.handle())), .name = "https" },
+    });
+    var incumbent = IncumbentRunner{
+        .server = incumbent_server,
+        .routes_path = routes_path,
+        .static_root = static_root,
+        .cert = &sni_cert,
+        .set = inc_set,
+    };
+    defer incumbent.deinit();
+    try incumbent.start();
+
+    const addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port };
+    const allow_local = client.SsrfPolicy{ .allow_loopback = true };
+    var wire_scratch: [16384]u8 = undefined;
+    var resp_buf: [4096]u8 = undefined;
+
+    const r0 = try client.requestTls13(io, addr, .{
+        .request = .{ .host = "app.embed.test", .path = "/index.html", .ssrf_policy = allow_local, .read_timeout_ms = 2_000 },
+        .server_name = "app.embed.test",
+        .verify_peer = false,
+    }, &wire_scratch, &resp_buf);
+    try testing.expectEqual(@as(u16, 200), r0.status);
+    try testing.expectEqualStrings("incumbent", r0.body);
+
+    const cand_server = try testing.allocator.create(ingress.Server);
+    defer testing.allocator.destroy(cand_server);
+    cand_server.init();
+
+    const CancelMode = enum { stop_flag, begin_drain };
+    for ([_]CancelMode{ .stop_flag, .begin_drain }) |mode| {
+        const cand_set = try core_io.listen_fds.ActivationSet.fromSlice(&.{
+            .{ .fd = try core_io.listen_fds.dupFdPosix(@intCast(supervisor.handle())), .name = "https" },
+        });
+        var cand = CancelCandidateRunner{
+            .server = cand_server,
+            .routes_path = routes_path,
+            .static_root = static_root,
+            .cert = &sni_cert,
+            .set = cand_set,
+        };
+        defer cand.deinit();
+        try cand.spawn();
+        try cand.waitActivated();
+        try testing.expect(cand.activated.load(.acquire));
+        try testing.expect(!cand.done.load(.acquire));
+        try testing.expectEqual(@as(u16, 0), cand.bound_port.load(.acquire));
+
+        switch (mode) {
+            .stop_flag => cand.stop_requested.store(true, .release),
+            .begin_drain => cand_server.beginDrain(),
+        }
+        cand.release_hook.store(true, .release);
+
+        try testing.expectError(error.Draining, cand.join());
+        try testing.expectEqual(@as(u16, 0), cand.bound_port.load(.acquire));
+        try testing.expect(cand_server.control.isPaused());
+
+        // The healthy incumbent remains unaffected and continues serving traffic.
+        const r_inc = try client.requestTls13(io, addr, .{
+            .request = .{ .host = "app.embed.test", .path = "/index.html", .ssrf_policy = allow_local, .read_timeout_ms = 2_000 },
+            .server_name = "app.embed.test",
+            .verify_peer = false,
+        }, &wire_scratch, &resp_buf);
+        try testing.expectEqual(@as(u16, 200), r_inc.status);
+        try testing.expectEqualStrings("incumbent", r_inc.body);
+    }
+
+    incumbent_server.beginDrain();
+    try incumbent.join();
+}

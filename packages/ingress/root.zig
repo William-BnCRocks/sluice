@@ -869,6 +869,14 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
             pump.stopAccepting();
             return err;
         };
+        if (config.stop_requested) |stop| {
+            if (stop.load(.acquire)) control.draining.store(true, .release);
+        }
+        if (control.isDraining()) {
+            control.setPaused(true);
+            pump.stopAccepting();
+            return error.Draining;
+        }
         if (control.isPaused()) return error.StartupNotActivated;
     }
 
