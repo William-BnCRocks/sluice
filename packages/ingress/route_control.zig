@@ -209,6 +209,10 @@ pub const Control = struct {
         next.deinit(self.gpa);
     }
 
+    /// Validates and atomically publishes a managed route table. Idempotent
+    /// replay on matching `(expected_generation, operation_id, source)` works
+    /// only for the latest publication; once a newer publication succeeds,
+    /// retrying an earlier operation returns `error.StaleGeneration`.
     pub fn apply(
         self: *Control,
         io: std.Io,
@@ -234,6 +238,13 @@ pub const Control = struct {
         if (!std.mem.eql(u8, &expected_generation, self.tag[1..33]))
             return error.StaleGeneration;
 
+        // Stage the bounded operation ID before freeing `self.active` or
+        // writing `self.last_operation`, so callers may borrow it from
+        // `activeDocument()` or an overlapping slice of `operation()`.
+        var staged_operation: [operation_id_bytes_max]u8 = undefined;
+        const staged_operation_len = operation_id.len;
+        @memcpy(staged_operation[0..staged_operation_len], operation_id);
+
         const next = try self.prepareSource(io, source, diagnostic);
         const tag = freshTag(io) catch {
             next.deinit(self.gpa);
@@ -243,8 +254,8 @@ pub const Control = struct {
         self.active = next;
         self.previous = self.tag;
         self.tag = tag;
-        @memcpy(self.last_operation[0..operation_id.len], operation_id);
-        self.operation_len = operation_id.len;
+        @memcpy(self.last_operation[0..staged_operation_len], staged_operation[0..staged_operation_len]);
+        self.operation_len = staged_operation_len;
         return .{
             .generation = self.generation(),
             .route_count = self.routeCount(),
@@ -772,4 +783,54 @@ test "Control.handle preserves exact HTTP status codes and response bodies acros
     try t.expectEqual(@as(u16, 409), conflict.status);
     try t.expectEqualStrings("{\"error\":\"operation_conflict\"}", conflict.body);
     try t.expectEqual(confirmed, control.tag);
+}
+
+test "Control.apply stages borrowed operation_id before freeing active document or mutating operation buffer" {
+    const t = std.testing;
+    const io = t.io;
+    const initial = "{\"routes\":[{\"host\":\"op-borrowed.example\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":8041}]}";
+    const next_doc = "{\"routes\":[{\"host\":\"next-op.example\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":8042}]}";
+    const final_doc = "{\"routes\":[{\"host\":\"final.example\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":8043}]}";
+
+    var why: ?preview.Diagnostic = null;
+    var control = try Control.init(t.allocator, io, "", initial, &why);
+    defer control.deinit();
+
+    // 1. Borrow operation_id directly from activeDocument(), which apply frees.
+    const gen0 = control.generation();
+    const active0 = control.activeDocument();
+    const id1_start = std.mem.indexOf(u8, active0, "op-borrowed.example").?;
+    const borrowed_from_doc = active0[id1_start .. id1_start + "op-borrowed.example".len];
+    const pub1 = try control.apply(io, gen0, borrowed_from_doc, .{ .document = next_doc }, null);
+    try t.expect(pub1.changed);
+    try t.expectEqualStrings("op-borrowed.example", control.operation());
+    try t.expectEqualStrings(next_doc, control.activeDocument());
+
+    const replay1 = try control.apply(io, gen0, "op-borrowed.example", .{ .document = next_doc }, null);
+    try t.expect(!replay1.changed);
+    try t.expectEqual(pub1.generation, replay1.generation);
+
+    // 2. Borrow operation_id as an overlapping subslice of control.operation().
+    const overlapping_id = control.operation()[3..]; // "borrowed.example"
+    const pub2 = try control.apply(io, pub1.generation, overlapping_id, .{ .document = final_doc }, null);
+    try t.expect(pub2.changed);
+    try t.expectEqualStrings("borrowed.example", control.operation());
+    try t.expectEqualStrings(final_doc, control.activeDocument());
+
+    // 3. Borrow both source.document and operation_id from activeDocument().
+    const active2 = control.activeDocument();
+    const id3_start = std.mem.indexOf(u8, active2, "final.example").?;
+    const borrowed_id3 = active2[id3_start .. id3_start + "final.example".len];
+    const pub3 = try control.apply(io, pub2.generation, borrowed_id3, .{ .document = active2 }, null);
+    try t.expect(pub3.changed);
+    try t.expectEqualStrings("final.example", control.operation());
+    try t.expectEqualStrings(final_doc, control.activeDocument());
+
+    // Latest publication replays idempotently; superseded operations return StaleGeneration.
+    const replay3 = try control.apply(io, pub2.generation, "final.example", .{ .document = final_doc }, null);
+    try t.expect(!replay3.changed);
+    try t.expectEqual(pub3.generation, replay3.generation);
+    try t.expectError(error.StaleGeneration, control.apply(io, gen0, "op-borrowed.example", .{ .document = next_doc }, null));
+    try t.expectError(error.StaleGeneration, control.apply(io, pub1.generation, "borrowed.example", .{ .document = final_doc }, null));
+    try t.expectEqual(pub3.generation, control.generation());
 }

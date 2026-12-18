@@ -376,7 +376,7 @@ curl --fail -H "$auth" -H "If-Match: $(cat generation)" -H "Idempotency-Key: cha
   --data-binary @candidate.json "$base/apply"
 ```
 
-Readback returns the exact serving document with an opaque `ETag` and the last confirmed `Idempotency-Key` when present. Validation leaves the generation intact. Apply publishes the complete table in the HTTP dispatcher. After losing an acknowledgment, read back the operation and generation or retry the same key, base tag and bytes. A stale tag returns 412. Reusing the current operation key with different inputs returns 409. On restart, the server reloads `--routes-file` with a fresh generation. A controller owns durable storage of its intended table.
+Readback returns the exact serving document with an opaque `ETag` and the last confirmed `Idempotency-Key` when present. Validation leaves the generation intact. Apply publishes the complete table in the HTTP dispatcher. After losing an acknowledgment, read back the operation and generation or retry the same key, base tag and bytes. Idempotent replay works only for the latest publication; once a newer publication succeeds, retrying an earlier operation returns 412 (`stale_generation`). A stale tag returns 412. Reusing the current operation key with different inputs returns 409. On restart, the server reloads `--routes-file` with a fresh generation. A controller owns durable storage of its intended table.
 
 Sluice reserves every path under `/admin/` and `/.well-known/acme-challenge/`. Managed tables reject prefixes inside those subtrees. The bare `/admin` and `/.well-known/acme-challenge` paths remain eligible for proxying. Only the exact `/healthz`, `/readyz` and `/metrics` paths are reserved, so their descendants remain eligible.
 
@@ -395,16 +395,18 @@ Before publishing a route with `max_body_bytes`, run each candidate and rollback
 If bootstrap or replay fails, leave A serving and replace B with a compatible build. Never strip the limit to make rollback succeed. If A is unavailable, keep the affected routes offline until a compatible build can enforce the confirmed policy.
 
 1. Leave A serving. Start B with `--start-paused`. B handles private admin calls while its health endpoint returns 503 and it accepts no public connections.
-2. Serialize controller writes across the cutover. Replay the intended routes to B through `/admin/routes/apply` using B's ETag and an idempotency key, even for an identical seed. PUT each desired PEM bundle to `/admin/sni/<host>` from the controller's certificate source. A never exports private keys. If mTLS revocations are in use, replay the controller's ordered revocation history (`POST /admin/cluster/revoke-sync/:version/:serial`, contiguous from version 1) onto B. Keep live publications and revocation history in the controller and repeat replay after a cold restart.
+2. Serialize controller writes across the cutover. Replay the intended routes to B through `/admin/routes/apply` using B's ETag and an idempotency key, even for an identical seed. PUT each desired PEM bundle to `/admin/sni/<host>` from the controller's certificate source. A never exports private keys. If mTLS revocations are in use, before activating B the controller MUST reconcile **all** active revocations onto B from an authoritative complete source: replay the contiguous ordered history (`POST /admin/cluster/revoke-sync/:version/:serial`, starting at version 1) **and** reconcile any serials added directly via `POST /admin/revocations/add`, which are not tracked or counted by `revoke-sync` or `revocation_version` (re-apply direct entries via `/admin/revocations/add` or include them in the authoritative ordered stream). If the authoritative source is incomplete or cannot account for direct `/admin/revocations/add` entries, do not activate B—keep A serving and leave B paused. Keep live publications and the complete revocation set in the controller and repeat full replay after a cold restart.
 3. Authenticate `GET /admin/handover` on B. Check that it is paused, has applied routes and is not draining. Compare `GET /admin/routes` and the intended hostnames with the desired state. Send `POST /admin/activate` with B's own route and SNI generations, for example `{"routes_generation":"0123456789abcdef0123456789abcdef","sni_generation":7,"min_sni_hosts":2}`. Both calls require a bearer token.
 4. If preparation fails, discard B and keep A serving. If the activation reply is lost, read B's state again. Confirm B is active, healthy and serving the intended configuration before switching the admin target and draining A via `POST /admin/drain`. If B fails verification, drain B and keep A. Resume writes on the active process. The retiring process releases its listener and gives accepted work, including WebSockets, up to the drain deadline to finish.
 
 **Optional activation checks.** Add either or both fields to the activation request. Omitting a field skips its check.
 
 - `identity_sha256` takes 64 lowercase hex characters. It covers the default TLS identity, sorted hostname mappings, public certificate chains, unknown-host policy and supported client authentication and trust settings. Private keys and session secrets are excluded. Handover readback reports `null` when measurement is unavailable.
-- `revocation_version` takes an unsigned 64-bit JSON integer. Readback starts at zero. A matching version alone cannot establish the contents or freshness of the log. Replay contiguous versions from the authoritative source.
+- `revocation_version` takes an unsigned 64-bit JSON integer. Readback starts at zero and counts only `revoke-sync` deltas, not direct `/admin/revocations/add` serials. A matching version alone cannot establish the contents, completeness, or freshness of the revocation list. Require authoritative complete replay (including direct `/admin/revocations/add` entries) before activating, and keep A serving with B paused if the source is incomplete.
 
 Use expectations from an independently verified identical incumbent or from the desired configuration. Echoing B's own values only checks for changes since readback. For a planned rotation, pin the new identity. An ephemeral default certificate changes across restarts.
+
+For urgent revocations, draining a stale generation alone is not sufficient: `POST /admin/drain` stops new accepts, but held connections (already-open HTTP/1.1 keep-alive, HTTP/2, upgraded WebSocket connections, and in-flight requests) may continue on the stale generation until its drain deadline expires. Apply urgent revocations in place to every serving generation or isolate every stale generation immediately rather than relying on drain alone.
 
 A malformed request, including explicit `null`, returns 400. An incomplete publication, missing required identity measurement or mismatched precondition returns 412 and leaves B paused. A repeated activation returns 409. A draining candidate cannot activate.
 
@@ -473,7 +475,9 @@ event loop starts or `bound_port` is published, and never on the request hot
 path. Never store or pass `*Candidate` across threads. `Candidate` provides
 bounded, atomic `readRoutes`, `validateRoutes`, `applyRoutes` (`.document` up
 to `route_document_bytes_max` or `.staged_file_sha256` matching `routes_path`,
-idempotent on identical `(expected_generation, operation_id, source)`),
+idempotent on identical `(expected_generation, operation_id, source)` for the
+latest publication only; retrying a superseded operation returns
+`error.StaleGeneration`),
 `installSniPem`, `removeSniHost`, `hasSniHost`, `applyRevocationDelta`,
 `replayRevocations` (atomic multi-delta batch), `revocationVersion`, `snapshot`
 and one-shot `activate`. Failed mutations leave state unchanged. After
@@ -492,8 +496,21 @@ version alone. Pin `identity_sha256` from an independently trusted source (such
 as the verified `Status.identity_sha256` recorded from an identical known-good
 incumbent, or a digest computed independently from the desired TLS configuration
 with `sluice.Tls13BioFilter.Context.measurePublicIdentity`) and pin
-`revocation_version` from the application's authoritative ordered revocation
-history (the same version number is not content or freshness proof).
+`revocation_version` from the application's authoritative complete revocation
+history (the same version number is not content or freshness proof, and does not
+account for any direct `/admin/revocations/add` serials from an admin-managed
+incumbent; if the revocation source is incomplete, return an error without
+activating so the incumbent keeps serving).
+
+Because the startup-only embedded hook forbids an admin listener, an activated
+generation has no live revocation path after `activate`. Applications that
+require immediate in-place revocation should retain managed admin mode
+(`--admin-unix` / `admin_listen` with a bearer token). When handling an urgent
+revocation under startup-only handover, start a replacement generation with the
+complete authoritative revocation set and isolate every stale generation:
+calling `beginDrain()` alone stops new accepts, but held connections (such as
+open HTTP/1.1 keep-alive, HTTP/2, upgraded WebSocket connections, and in-flight
+requests) may continue on a stale generation until its drain deadline expires.
 
 ```zig
 const lifecycle = sluice.ingress.lifecycle;
