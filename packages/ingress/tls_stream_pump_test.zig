@@ -581,6 +581,53 @@ test "poll wait precedes a new handshake budget and counts against an existing o
     try std.testing.expectEqual(@as(usize, 0), h.pump.activeCount());
 }
 
+test "idle expiry wins over readable client data on a zero-budget poll" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    for ([_]i32{ 0, 100 }) |wait_ms| {
+        var h: Harness(1) = undefined;
+        try h.init();
+        defer h.deinit();
+        var client = try h.connect();
+        defer client.deinit();
+        var origin: Origin = .{};
+        defer origin.close();
+        try h.establish(&client, &origin);
+        const session = &h.pump.sessions[0];
+        for (0..ticks_max) |_| {
+            if (session.phase == .open) break;
+            try h.step(1);
+        } else return error.Stalled;
+
+        try std.testing.expectEqual(@as(usize, 4), client.write("late"));
+        client.io();
+        var readable: poller.Poller(1) = .{};
+        try std.testing.expect(readable.add(session.client, 0, true, false));
+        for (0..ticks_max) |_| {
+            if (readable.wait(1) != 0) break;
+        } else return error.Stalled;
+        try std.testing.expect(readable.entry(0).readable);
+
+        // Replay a round-limit continuation to force the positive wait budget to zero.
+        session.again = wait_ms != 0;
+        const deadline = session.last_activity_ns + @as(i64, h.timeouts.idle_ms) * std.time.ns_per_ms;
+        try h.pump.step(std.testing.io, &h.front, &h.ctx, h.upstream, h.timeouts, .{
+            .before_ns = deadline - 1,
+            .after_ns = deadline,
+        }, wait_ms);
+        try std.testing.expectEqual(@as(usize, 0), h.pump.activeCount());
+        h.now_ns = deadline;
+        try h.step(0);
+        try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .idle_timeouts = 1 }, h.pump.stats());
+        var buf: [8]u8 = undefined;
+        for (0..ticks_max) |_| {
+            try std.testing.expectEqual(@as(usize, 0), origin.recv(&buf));
+            if (origin.eof) break;
+            std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        }
+        try std.testing.expect(origin.eof);
+    }
+}
+
 test "a poll that wakes at the drain deadline forwards no new bytes" {
     if (comptime !build_options.enable_tls) return error.SkipZigTest;
     var h: Harness(1) = undefined;

@@ -71,8 +71,7 @@ pub const StepTime = struct {
     after_ns: ?i64 = null,
     drain_deadline_ns: ?i64 = null,
 
-    fn afterWait(self: StepTime, io: std.Io, timeout: i32) i64 {
-        if (timeout == 0 and self.drain_deadline_ns == null) return self.before_ns;
+    fn afterWait(self: StepTime, io: std.Io) i64 {
         return self.after_ns orelse @intCast(std.Io.Clock.awake.now(io).nanoseconds);
     }
 };
@@ -444,7 +443,7 @@ pub fn Pump(comptime capacity: usize) type {
 
             // A client that just arrived has not spent the poll wait handshaking.
             // Existing deadlines, on the other hand, run throughout the wait.
-            const ready_ns = time.afterWait(io, timeout);
+            const ready_ns = time.afterWait(io);
             // Readiness and the drain deadline can arrive together. Never let
             // a late wake deliver another chunk to either socket.
             if (time.drain_deadline_ns) |stop| {
