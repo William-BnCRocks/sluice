@@ -42,6 +42,26 @@ pub const Timeouts = struct {
     handshake_ms: u32 = 10000,
     connect_ms: u32 = 1000,
     idle_ms: u32 = 300000,
+    /// Time to finish the other half after the origin ends its response.
+    shutdown_ms: u32 = 10000,
+};
+
+/// Saturating counts for one listener generation. Each accepted socket has
+/// exactly one terminal outcome once drained. Accept backoffs count attempts
+/// that produced no socket.
+pub const Stats = struct {
+    accepted: u64 = 0,
+    completed: u64 = 0,
+    tls_failures: u64 = 0,
+    client_errors: u64 = 0,
+    origin_errors: u64 = 0,
+    connect_failures: u64 = 0,
+    handshake_timeouts: u64 = 0,
+    connect_timeouts: u64 = 0,
+    idle_timeouts: u64 = 0,
+    shutdown_timeouts: u64 = 0,
+    forced_drain: u64 = 0,
+    accept_backoffs: u64 = 0,
 };
 
 /// The caller supplies the sample used for calculating the poll deadline.
@@ -67,8 +87,13 @@ const Phase = enum(u8) {
     /// Origin dial in progress; bounded by `connect_ms` from handshake completion.
     connecting,
     /// Forwarding; bounded by `idle_ms` of inactivity and, once the origin
-    /// reaches EOF, by `handshake_ms` to deliver the tail and close_notify.
+    /// reaches EOF, by `shutdown_ms` to deliver the tail and close_notify.
     open,
+};
+
+const Deadline = struct {
+    ns: i64,
+    kind: enum { handshake, connect, idle, shutdown },
 };
 
 const Session = struct {
@@ -134,15 +159,18 @@ const Session = struct {
         self.down_len = 0;
     }
 
-    fn deadlineNs(self: *const Session, t: Timeouts) i64 {
+    fn deadline(self: *const Session, t: Timeouts) Deadline {
         return switch (self.phase) {
-            .free => std.math.maxInt(i64),
-            .handshake => self.phase_start_ns +| msToNs(t.handshake_ms),
-            .connecting => self.phase_start_ns +| msToNs(t.connect_ms),
+            .free => unreachable,
+            .handshake => .{ .ns = self.phase_start_ns +| msToNs(t.handshake_ms), .kind = .handshake },
+            .connecting => .{ .ns = self.phase_start_ns +| msToNs(t.connect_ms), .kind = .connect },
             .open => blk: {
                 const idle = self.last_activity_ns +| msToNs(t.idle_ms);
-                if (!self.origin_eof) break :blk idle;
-                break :blk @min(idle, self.drain_start_ns +| msToNs(t.handshake_ms));
+                if (self.origin_eof) {
+                    const shutdown = self.drain_start_ns +| msToNs(t.shutdown_ms);
+                    if (shutdown < idle) break :blk .{ .ns = shutdown, .kind = .shutdown };
+                }
+                break :blk .{ .ns = idle, .kind = .idle };
             },
         };
     }
@@ -327,6 +355,7 @@ pub fn Pump(comptime capacity: usize) type {
 
         sessions: [capacity]Session,
         active: usize,
+        totals: Stats,
         accept_resume_ns: ?i64,
         poll: PollSet,
         scratch: [record_plain_bytes_max]u8,
@@ -334,12 +363,19 @@ pub fn Pump(comptime capacity: usize) type {
         pub fn initInPlace(self: *Self) void {
             for (&self.sessions) |*s| s.reset();
             self.active = 0;
+            self.totals = .{};
             self.accept_resume_ns = null;
             self.poll = .{};
         }
 
         /// Closes every live session (both sockets and TLS state).
         pub fn deinit(self: *Self) void {
+            self.forceDrain();
+        }
+
+        /// The owner can still inspect final counts before destroying the listener.
+        pub fn forceDrain(self: *Self) void {
+            self.totals.forced_drain +|= self.active;
             for (&self.sessions) |*s| {
                 if (s.phase != .free) self.closeSession(s);
             }
@@ -349,6 +385,10 @@ pub fn Pump(comptime capacity: usize) type {
 
         pub fn activeCount(self: *const Self) usize {
             return self.active;
+        }
+
+        pub fn stats(self: *const Self) Stats {
+            return self.totals;
         }
 
         /// Expires sessions past their deadline, waits up to
@@ -458,7 +498,7 @@ pub fn Pump(comptime capacity: usize) type {
                 if (s.phase == .free) continue;
                 // Sessions that hit the round limit continue without waiting.
                 if (s.wake) budget = 0;
-                budget = @min(budget, nsToWaitMs(s.deadlineNs(timeouts) - now_ns));
+                budget = @min(budget, nsToWaitMs(s.deadline(timeouts).ns - now_ns));
             }
             if (self.accept_resume_ns) |resume_ns| budget = @min(budget, nsToWaitMs(resume_ns - now_ns));
             if (budget == std.math.maxInt(i64)) return -1;
@@ -468,17 +508,36 @@ pub fn Pump(comptime capacity: usize) type {
         fn expire(self: *Self, timeouts: Timeouts, now_ns: i64) void {
             for (&self.sessions) |*s| {
                 if (s.phase == .free) continue;
-                if (now_ns >= s.deadlineNs(timeouts)) self.closeSession(s);
+                const limit = s.deadline(timeouts);
+                if (now_ns < limit.ns) continue;
+                switch (limit.kind) {
+                    .handshake => self.totals.handshake_timeouts +|= 1,
+                    .connect => self.totals.connect_timeouts +|= 1,
+                    .idle => self.totals.idle_timeouts +|= 1,
+                    .shutdown => self.totals.shutdown_timeouts +|= 1,
+                }
+                self.closeSession(s);
             }
         }
 
         fn service(self: *Self, s: *Session, upstream: std.Io.net.IpAddress, now_ns: i64) void {
             const done = self.drive(s, upstream, now_ns) catch |err| {
-                if (err == error.TlsFailed) s.flushBestEffort();
+                switch (err) {
+                    error.TlsFailed => {
+                        self.totals.tls_failures +|= 1;
+                        s.flushBestEffort();
+                    },
+                    error.ClientFailed => self.totals.client_errors +|= 1,
+                    error.OriginFailed => self.totals.origin_errors +|= 1,
+                    error.ConnectFailed => self.totals.connect_failures +|= 1,
+                }
                 self.closeSession(s);
                 return;
             };
-            if (done) self.closeSession(s);
+            if (done) {
+                self.totals.completed +|= 1;
+                self.closeSession(s);
+            }
         }
 
         /// Moves bounded work for one session. Returns true once both directions completed.
@@ -584,6 +643,7 @@ pub fn Pump(comptime capacity: usize) type {
                     .would_block => return,
                     .err => |kind| switch (kind) {
                         .resource_exhausted => {
+                            self.totals.accept_backoffs +|= 1;
                             self.accept_resume_ns = now_ns +| msToNs(accept_backoff_ms);
                             return;
                         },
@@ -594,13 +654,12 @@ pub fn Pump(comptime capacity: usize) type {
         }
 
         fn openSession(self: *Self, client: SocketHandle, ctx: *Context, now_ns: i64) void {
+            self.totals.accepted +|= 1;
             const s = for (&self.sessions) |*slot| {
                 if (slot.phase == .free) break slot;
-            } else {
-                poller.closeSocket(client);
-                return;
-            };
+            } else unreachable; // acceptReady checks capacity before every accept.
             const tls = ConnState.init(ctx) catch {
+                self.totals.tls_failures +|= 1;
                 poller.closeSocket(client);
                 return;
             };

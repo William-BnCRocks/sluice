@@ -349,6 +349,7 @@ test "server-first greeting, fragmented duplex transfer, and client close_notify
     try std.testing.expectEqualStrings(reply, got[0..got_len]);
     try std.testing.expect(saw_eof);
     try std.testing.expectEqual(@as(usize, 0), h.pump.activeCount());
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .completed = 1 }, h.pump.stats());
 }
 
 test "stalled origin reader bounds buffering without blocking the reverse direction" {
@@ -426,6 +427,7 @@ test "origin EOF delivers the tail and close_notify, then the drain bound closes
     defer origin.close();
     try h.establish(&client, &origin);
 
+    h.timeouts.shutdown_ms = 15000;
     var tail: [20000]u8 = undefined;
     for (&tail, 0..) |*b, i| b.* = pattern(5, i);
     var sent: usize = 0;
@@ -458,7 +460,7 @@ test "origin EOF delivers the tail and close_notify, then the drain bound closes
     try std.testing.expectEqualStrings("late\n", got[0..got_len]);
 
     // A silent client is cut off once the drain bound passes, measured from origin EOF.
-    h.now_ns += @as(i64, h.timeouts.handshake_ms) * std.time.ns_per_ms - 1;
+    h.now_ns += @as(i64, h.timeouts.shutdown_ms) * std.time.ns_per_ms - 1;
     try h.step(0);
     try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
     h.now_ns += 1;
@@ -472,6 +474,7 @@ test "origin EOF delivers the tail and close_notify, then the drain bound closes
     }
     try std.testing.expect(client.tcp_eof);
     try std.testing.expect(origin.eof);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .shutdown_timeouts = 1 }, h.pump.stats());
 }
 
 test "poll wait precedes a new handshake budget and counts against an existing one" {
@@ -560,6 +563,7 @@ test "handshake and idle deadlines expire only their own sessions" {
     // An idle expiry is an abort, not a clean close_notify.
     var buf: [8]u8 = undefined;
     try std.testing.expect(live.pipe.readPlain(&buf) == .failed);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 2, .handshake_timeouts = 1, .idle_timeouts = 1 }, h.pump.stats());
 }
 
 test "failed handshakes and refused origins stay isolated; null listener and deinit" {
@@ -638,9 +642,11 @@ test "refused origin closes the session after the handshake" {
     var h: Harness(2) = undefined;
     try h.init();
     defer h.deinit();
-    // Nothing listens on the upstream port once its listener is closed.
+    // Choose the replacement before closing the original, so the system
+    // cannot immediately give this test its old port back.
+    const replacement = try TcpListener.bind(std.testing.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 1);
     h.origin_listener.close(std.testing.io);
-    h.origin_listener = try TcpListener.bind(std.testing.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 1);
+    h.origin_listener = replacement;
 
     var client = try h.connect();
     defer client.deinit();
@@ -655,6 +661,47 @@ test "refused origin closes the session after the handshake" {
     }
     try std.testing.expect(closed);
     try std.testing.expect(client.established());
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .connect_failures = 1 }, h.pump.stats());
+}
+
+test "a connect deadline reached before writable readiness wins exactly once" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(1) = undefined;
+    try h.init();
+    defer h.deinit();
+    var client = try h.connect();
+    defer client.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&client, &origin);
+
+    // Replay an unfinished dial with real owned sockets. Loopback connects
+    // can otherwise finish immediately, before a test can advance its clock.
+    const session = &h.pump.sessions[0];
+    session.phase = .connecting;
+    session.phase_start_ns = h.now_ns;
+    h.now_ns += @as(i64, h.timeouts.connect_ms) * std.time.ns_per_ms;
+    try h.step(0);
+    try h.step(0);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .connect_timeouts = 1 }, h.pump.stats());
+}
+
+test "a missing client close_notify cannot count as a completed stream" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(1) = undefined;
+    try h.init();
+    defer h.deinit();
+    var client = try h.connect();
+    defer client.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&client, &origin);
+    poller.shutdownWrite(client.sock);
+    for (0..ticks_max) |_| {
+        try h.step(1);
+        if (h.pump.activeCount() == 0) break;
+    }
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .tls_failures = 1 }, h.pump.stats());
 }
 
 test "slow client reader backpressures the origin and resumes on client writability alone" {
