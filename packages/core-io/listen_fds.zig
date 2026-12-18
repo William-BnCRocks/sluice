@@ -384,6 +384,24 @@ pub fn classifySocketPosix(fd: i32) SocketKind {
     return .unknown;
 }
 
+/// Returns true iff `fd` is a socket in the listening state (`SO_ACCEPTCONN`).
+pub fn isListeningSocketPosix(fd: i32) bool {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .freestanding) return false;
+    if (fd < 0) return false;
+    var listening: c_int = 0;
+    var len: std.posix.socklen_t = @sizeOf(c_int);
+    if (std.posix.errno(std.posix.system.getsockopt(
+        fd,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.ACCEPTCONN,
+        std.mem.asBytes(&listening).ptr,
+        &len,
+    )) != .SUCCESS) {
+        return false;
+    }
+    return listening != 0;
+}
+
 /// Returns true iff `fd` is an IPv4 (`127.0.0.0/8`) or IPv6 (`::1`) loopback socket.
 pub fn isLoopbackSocketPosix(fd: i32) bool {
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .freestanding) return false;
@@ -541,6 +559,10 @@ test "POSIX socket classification, loopback verification, cloexec, and unused fd
         std.posix.errno(std.posix.system.bind(tcp_fd, @ptrCast(&sin), @sizeOf(std.posix.sockaddr.in))),
     );
     try std.testing.expectEqual(SocketKind.tcp_inet, classifySocketPosix(tcp_fd));
+    try std.testing.expect(!isListeningSocketPosix(tcp_fd));
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.listen(tcp_fd, 1)));
+    try std.testing.expect(isListeningSocketPosix(tcp_fd));
+    try std.testing.expect(!isListeningSocketPosix(-1));
     try std.testing.expect(isLoopbackSocketPosix(tcp_fd));
     try std.testing.expect(queryBoundPortPosix(tcp_fd, 0) > 0);
     try std.testing.expect(setCloexecPosix(tcp_fd));
