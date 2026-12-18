@@ -1,8 +1,9 @@
 //! identity: Deterministic, domain-separated public identity digests for AWS-LC
 //! server TLS contexts. Measures only installed public material (leaf and extra
 //! chain DER digests, effective client-auth verify policy, verification params,
-//! trust store anchors/CRLs, and client CA hints); never touches private keys
-//! or session secrets, and fails closed when relevant policy cannot be measured.
+//! effective trust store object sequence, and client CA hint wire order); never
+//! touches private keys or session secrets, and fails closed when relevant
+//! policy cannot be measured.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -22,24 +23,6 @@ pub const max_trust_store_objects: usize = 512;
 
 /// Maximum distinguished names hashed from `SSL_CTX_get_client_CA_list`.
 pub const max_client_ca_names: usize = 512;
-
-const TrustObject = struct {
-    kind: u8,
-    sha256: [32]u8,
-
-    fn lessThan(_: void, a: TrustObject, b: TrustObject) bool {
-        if (a.kind != b.kind) return a.kind < b.kind;
-        return std.mem.order(u8, &a.sha256, &b.sha256) == .lt;
-    }
-
-    fn eql(a: TrustObject, b: TrustObject) bool {
-        return a.kind == b.kind and std.mem.eql(u8, &a.sha256, &b.sha256);
-    }
-};
-
-fn digestLessThan(_: void, a: [32]u8, b: [32]u8) bool {
-    return std.mem.order(u8, &a, &b) == .lt;
-}
 
 fn updateU32(hasher: *std.crypto.hash.sha2.Sha256, value: u32) void {
     var buf: [4]u8 = undefined;
@@ -89,13 +72,16 @@ fn hashX509Name(name: *const c.X509_NAME) Error![32]u8 {
 /// - Leaf certificate DER SHA-256
 /// - Extra chain certificate DER SHA-256s in wire presentation order
 /// - Effective client verification mode, verify depth, `SSL_CTX` & `X509_STORE`
-///   verification parameters, canonical sorted deduplicated trust store objects
-///   (X.509 certificates and CRLs), and canonical sorted deduplicated client CA
-///   list distinguished-name DER SHA-256s (when peer verification is enabled)
+///   verification parameters, trust store objects (X.509 certificates and CRLs)
+///   in AWS-LC's effective sorted lookup order (preserving priority and
+///   duplicates among same-subject entries and remaining stable before and
+///   after lookups), and client CA list distinguished-name DER SHA-256s in
+///   configured wire presentation order including duplicates (when peer
+///   verification is enabled)
 ///
 /// Fails closed with `error.IdentityUnavailable` when TLS is disabled, no leaf
 /// is installed, unrecognized verify flags or unmeasurable callbacks are set,
-/// an unknown store object type is present, or bounded limits are exceeded.
+/// an unknown or null store object is present, or bounded limits are exceeded.
 pub fn serverCtxDigest(ctx_raw: *const anyopaque) Error![32]u8 {
     if (comptime !build_options.enable_tls) return error.IdentityUnavailable;
     const ctx: *const c.SSL_CTX = @ptrCast(@alignCast(ctx_raw));
@@ -163,8 +149,6 @@ pub fn serverCtxDigest(ctx_raw: *const anyopaque) Error![32]u8 {
     updateI32(&hasher, store_param_depth);
     updateU32(&hasher, @intCast(c.X509_VERIFY_PARAM_get_hostflags(store_param)));
 
-    var trust_objects: [max_trust_store_objects]TrustObject = undefined;
-    var trust_count: usize = 0;
     {
         if (c.X509_STORE_lock(store) != 1) return error.IdentityUnavailable;
         defer _ = c.X509_STORE_unlock(store);
@@ -173,66 +157,156 @@ pub fn serverCtxDigest(ctx_raw: *const anyopaque) Error![32]u8 {
         const raw_count = c.sk_X509_OBJECT_num(objs);
         if (raw_count > max_trust_store_objects) return error.IdentityUnavailable;
 
+        // Validate every entry before sorting so unrecognized or null objects
+        // fail closed without mutating the store stack.
+        for (0..raw_count) |i| {
+            const obj = c.sk_X509_OBJECT_value(objs, i) orelse return error.IdentityUnavailable;
+            switch (c.X509_OBJECT_get_type(obj)) {
+                c.X509_LU_X509 => if (c.X509_OBJECT_get0_X509(obj) == null) return error.IdentityUnavailable,
+                c.X509_LU_CRL => if (c.X509_OBJECT_get0_X509_CRL(obj) == null) return error.IdentityUnavailable,
+                else => return error.IdentityUnavailable,
+            }
+        }
+
+        // AWS-LC lazily sorts X509_STORE.objs by (type, subject/issuer name) on
+        // first lookup; sorting here under the store lock materializes the exact
+        // effective lookup sequence so the digest is stable before and after use
+        // while preserving priority and duplicates among same-subject entries.
+        c.sk_X509_OBJECT_sort(objs);
+        if (c.sk_X509_OBJECT_is_sorted(objs) != 1) return error.IdentityUnavailable;
+
+        hasher.update("trust_objects\x00");
+        updateU32(&hasher, @intCast(raw_count));
         for (0..raw_count) |i| {
             const obj = c.sk_X509_OBJECT_value(objs, i) orelse return error.IdentityUnavailable;
             switch (c.X509_OBJECT_get_type(obj)) {
                 c.X509_LU_X509 => {
                     const cert = c.X509_OBJECT_get0_X509(obj) orelse return error.IdentityUnavailable;
-                    trust_objects[trust_count] = .{ .kind = 1, .sha256 = try hashX509(cert) };
-                    trust_count += 1;
+                    const digest = try hashX509(cert);
+                    hasher.update(&.{1});
+                    hasher.update(&digest);
                 },
                 c.X509_LU_CRL => {
                     const crl = c.X509_OBJECT_get0_X509_CRL(obj) orelse return error.IdentityUnavailable;
-                    trust_objects[trust_count] = .{ .kind = 2, .sha256 = try hashX509Crl(crl) };
-                    trust_count += 1;
+                    const digest = try hashX509Crl(crl);
+                    hasher.update(&.{2});
+                    hasher.update(&digest);
                 },
                 else => return error.IdentityUnavailable,
             }
         }
     }
 
-    std.mem.sort(TrustObject, trust_objects[0..trust_count], {}, TrustObject.lessThan);
-    var unique_trust: usize = 0;
-    for (trust_objects[0..trust_count]) |item| {
-        if (unique_trust == 0 or !TrustObject.eql(trust_objects[unique_trust - 1], item)) {
-            trust_objects[unique_trust] = item;
-            unique_trust += 1;
-        }
-    }
-    hasher.update("trust_objects\x00");
-    updateU32(&hasher, @intCast(unique_trust));
-    for (trust_objects[0..unique_trust]) |item| {
-        hasher.update(&.{item.kind});
-        hasher.update(&item.sha256);
-    }
-
-    var client_ca_digests: [max_client_ca_names][32]u8 = undefined;
-    var client_ca_count: usize = 0;
+    hasher.update("client_ca_names\x00");
     if (c.SSL_CTX_get_client_CA_list(ctx)) |ca_list| {
         const raw_names = c.sk_X509_NAME_num(ca_list);
         if (raw_names > max_client_ca_names) return error.IdentityUnavailable;
+        updateU32(&hasher, @intCast(raw_names));
         for (0..raw_names) |i| {
             const name = c.sk_X509_NAME_value(ca_list, i) orelse return error.IdentityUnavailable;
-            client_ca_digests[client_ca_count] = try hashX509Name(name);
-            client_ca_count += 1;
+            const name_digest = try hashX509Name(name);
+            hasher.update(&name_digest);
         }
-    }
-    std.mem.sort([32]u8, client_ca_digests[0..client_ca_count], {}, digestLessThan);
-    var unique_ca_names: usize = 0;
-    for (client_ca_digests[0..client_ca_count]) |item| {
-        if (unique_ca_names == 0 or !std.mem.eql(u8, &client_ca_digests[unique_ca_names - 1], &item)) {
-            client_ca_digests[unique_ca_names] = item;
-            unique_ca_names += 1;
-        }
-    }
-    hasher.update("client_ca_names\x00");
-    updateU32(&hasher, @intCast(unique_ca_names));
-    for (client_ca_digests[0..unique_ca_names]) |item| {
-        hasher.update(&item);
+    } else {
+        updateU32(&hasher, 0);
     }
 
     return hasher.finalResult();
 }
+
+const TestHelpers = if (build_options.enable_tls) struct {
+    const CertAndKey = struct {
+        cert: *c.X509,
+        pkey: *c.EVP_PKEY,
+
+        fn deinit(self: CertAndKey) void {
+            c.X509_free(self.cert);
+            c.EVP_PKEY_free(self.pkey);
+        }
+    };
+
+    fn generateEcKey() !*c.EVP_PKEY {
+        const ec = c.EC_KEY_new_by_curve_name(c.NID_X9_62_prime256v1) orelse return error.TestUnexpectedResult;
+        if (c.EC_KEY_generate_key(ec) != 1) {
+            c.EC_KEY_free(ec);
+            return error.TestUnexpectedResult;
+        }
+        const pkey = c.EVP_PKEY_new() orelse {
+            c.EC_KEY_free(ec);
+            return error.TestUnexpectedResult;
+        };
+        if (c.EVP_PKEY_assign_EC_KEY(pkey, ec) != 1) {
+            c.EC_KEY_free(ec);
+            c.EVP_PKEY_free(pkey);
+            return error.TestUnexpectedResult;
+        }
+        return pkey;
+    }
+
+    fn createCa(serial: c_long, cn: [:0]const u8) !CertAndKey {
+        const pkey = try generateEcKey();
+        errdefer c.EVP_PKEY_free(pkey);
+
+        const cert = c.X509_new() orelse return error.TestUnexpectedResult;
+        errdefer c.X509_free(cert);
+        if (c.X509_set_version(cert, 2) != 1) return error.TestUnexpectedResult;
+        if (c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), serial) != 1) return error.TestUnexpectedResult;
+        if (c.X509_gmtime_adj(c.X509_get_notBefore(cert), -60) == null) return error.TestUnexpectedResult;
+        if (c.X509_gmtime_adj(c.X509_get_notAfter(cert), 3600) == null) return error.TestUnexpectedResult;
+        if (c.X509_set_pubkey(cert, pkey) != 1) return error.TestUnexpectedResult;
+        const subject = c.X509_get_subject_name(cert) orelse return error.TestUnexpectedResult;
+        if (c.X509_NAME_add_entry_by_txt(subject, "CN", c.MBSTRING_ASC, cn.ptr, -1, -1, 0) != 1) return error.TestUnexpectedResult;
+        if (c.X509_set_issuer_name(cert, subject) != 1) return error.TestUnexpectedResult;
+
+        // Mark as CA without SKI so same-subject CA issuer lookup depends on store order.
+        const bc = c.X509V3_EXT_nconf_nid(null, null, c.NID_basic_constraints, "critical,CA:TRUE") orelse return error.TestUnexpectedResult;
+        defer c.X509_EXTENSION_free(bc);
+        if (c.X509_add_ext(cert, bc, -1) != 1) return error.TestUnexpectedResult;
+
+        if (c.X509_sign(cert, pkey, c.EVP_sha256()) == 0) return error.TestUnexpectedResult;
+        return .{ .cert = cert, .pkey = pkey };
+    }
+
+    fn createSelfSigned(serial: c_long, cn: [:0]const u8) !*c.X509 {
+        const pair = try createCa(serial, cn);
+        c.EVP_PKEY_free(pair.pkey);
+        return pair.cert;
+    }
+
+    fn createSignedLeaf(serial: c_long, cn: [:0]const u8, issuer: CertAndKey) !*c.X509 {
+        const pkey = try generateEcKey();
+        defer c.EVP_PKEY_free(pkey);
+
+        const cert = c.X509_new() orelse return error.TestUnexpectedResult;
+        errdefer c.X509_free(cert);
+        if (c.X509_set_version(cert, 2) != 1) return error.TestUnexpectedResult;
+        if (c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), serial) != 1) return error.TestUnexpectedResult;
+        if (c.X509_gmtime_adj(c.X509_get_notBefore(cert), -60) == null) return error.TestUnexpectedResult;
+        if (c.X509_gmtime_adj(c.X509_get_notAfter(cert), 3600) == null) return error.TestUnexpectedResult;
+        if (c.X509_set_pubkey(cert, pkey) != 1) return error.TestUnexpectedResult;
+        const subject = c.X509_get_subject_name(cert) orelse return error.TestUnexpectedResult;
+        if (c.X509_NAME_add_entry_by_txt(subject, "CN", c.MBSTRING_ASC, cn.ptr, -1, -1, 0) != 1) return error.TestUnexpectedResult;
+        const issuer_name = c.X509_get_subject_name(issuer.cert) orelse return error.TestUnexpectedResult;
+        if (c.X509_set_issuer_name(cert, issuer_name) != 1) return error.TestUnexpectedResult;
+        if (c.X509_sign(cert, issuer.pkey, c.EVP_sha256()) == 0) return error.TestUnexpectedResult;
+        return cert;
+    }
+
+    fn verifyAgainstStore(store: *c.X509_STORE, leaf: *c.X509) !struct { ok: bool, err: c_int } {
+        const sctx = c.X509_STORE_CTX_new() orelse return error.TestUnexpectedResult;
+        defer c.X509_STORE_CTX_free(sctx);
+        if (c.X509_STORE_CTX_init(sctx, store, leaf, null) != 1) return error.TestUnexpectedResult;
+        const rc = c.X509_verify_cert(sctx);
+        return .{
+            .ok = rc == 1,
+            .err = c.X509_STORE_CTX_get_error(sctx),
+        };
+    }
+
+    fn dummyVerifyCb(_: c_int, _: ?*c.X509_STORE_CTX) callconv(.c) c_int {
+        return 1;
+    }
+} else struct {};
 
 test "serverCtxDigest fails closed without a leaf and detects leaf, chain, client auth, trust anchor, and callback changes" {
     const ctx_mod = @import("ctx.zig");
@@ -242,41 +316,6 @@ test "serverCtxDigest fails closed without a leaf and detects leaf, chain, clien
         return;
     }
 
-    const Helpers = struct {
-        fn createSelfSigned(serial: c_long, cn: [:0]const u8) !*c.X509 {
-            const ec = c.EC_KEY_new_by_curve_name(c.NID_X9_62_prime256v1) orelse return error.TestUnexpectedResult;
-            if (c.EC_KEY_generate_key(ec) != 1) {
-                c.EC_KEY_free(ec);
-                return error.TestUnexpectedResult;
-            }
-            const pkey = c.EVP_PKEY_new() orelse {
-                c.EC_KEY_free(ec);
-                return error.TestUnexpectedResult;
-            };
-            defer c.EVP_PKEY_free(pkey);
-            if (c.EVP_PKEY_assign_EC_KEY(pkey, ec) != 1) {
-                c.EC_KEY_free(ec);
-                return error.TestUnexpectedResult;
-            }
-            const cert = c.X509_new() orelse return error.TestUnexpectedResult;
-            errdefer c.X509_free(cert);
-            if (c.X509_set_version(cert, 2) != 1) return error.TestUnexpectedResult;
-            if (c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), serial) != 1) return error.TestUnexpectedResult;
-            if (c.X509_gmtime_adj(c.X509_get_notBefore(cert), -60) == null) return error.TestUnexpectedResult;
-            if (c.X509_gmtime_adj(c.X509_get_notAfter(cert), 3600) == null) return error.TestUnexpectedResult;
-            if (c.X509_set_pubkey(cert, pkey) != 1) return error.TestUnexpectedResult;
-            const subject = c.X509_get_subject_name(cert) orelse return error.TestUnexpectedResult;
-            if (c.X509_NAME_add_entry_by_txt(subject, "CN", c.MBSTRING_ASC, cn.ptr, -1, -1, 0) != 1) return error.TestUnexpectedResult;
-            if (c.X509_set_issuer_name(cert, subject) != 1) return error.TestUnexpectedResult;
-            if (c.X509_sign(cert, pkey, c.EVP_sha256()) == 0) return error.TestUnexpectedResult;
-            return cert;
-        }
-
-        fn dummyVerifyCb(_: c_int, _: ?*c.X509_STORE_CTX) callconv(.c) c_int {
-            return 1;
-        }
-    };
-
     const raw_a = try ctx_mod.createServerCtx(.{});
     defer ctx_mod.freeCtx(raw_a);
     const ctx_a: *c.SSL_CTX = @ptrCast(@alignCast(raw_a));
@@ -284,13 +323,13 @@ test "serverCtxDigest fails closed without a leaf and detects leaf, chain, clien
     // Missing leaf fails closed.
     try std.testing.expectError(error.IdentityUnavailable, serverCtxDigest(ctx_a));
 
-    const leaf1 = try Helpers.createSelfSigned(1, "leaf-1.example");
+    const leaf1 = try TestHelpers.createSelfSigned(1, "leaf-1.example");
     defer c.X509_free(leaf1);
-    const leaf2 = try Helpers.createSelfSigned(2, "leaf-2.example");
+    const leaf2 = try TestHelpers.createSelfSigned(2, "leaf-2.example");
     defer c.X509_free(leaf2);
-    const ca1 = try Helpers.createSelfSigned(10, "ca-1.example");
+    const ca1 = try TestHelpers.createSelfSigned(10, "ca-1.example");
     defer c.X509_free(ca1);
-    const ca2 = try Helpers.createSelfSigned(11, "ca-2.example");
+    const ca2 = try TestHelpers.createSelfSigned(11, "ca-2.example");
     defer c.X509_free(ca2);
 
     try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(ctx_a, leaf1));
@@ -304,7 +343,7 @@ test "serverCtxDigest fails closed without a leaf and detects leaf, chain, clien
     try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(ctx_a, leaf1));
     try std.testing.expectEqual(d_leaf1, try serverCtxDigest(ctx_a));
 
-    // Enabling client auth changes digest, and anchor insertion order does not matter.
+    // Enabling client auth changes digest, and identical mTLS configuration repeats identically.
     const raw_b = try ctx_mod.createServerCtx(.{});
     defer ctx_mod.freeCtx(raw_b);
     const ctx_b: *c.SSL_CTX = @ptrCast(@alignCast(raw_b));
@@ -314,8 +353,8 @@ test "serverCtxDigest fails closed without a leaf and detects leaf, chain, clien
     c.SSL_CTX_set_verify(ctx_b, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
     try std.testing.expectEqual(@as(c_int, 1), c.X509_STORE_add_cert(c.SSL_CTX_get_cert_store(ctx_a), ca1));
     try std.testing.expectEqual(@as(c_int, 1), c.X509_STORE_add_cert(c.SSL_CTX_get_cert_store(ctx_a), ca2));
-    try std.testing.expectEqual(@as(c_int, 1), c.X509_STORE_add_cert(c.SSL_CTX_get_cert_store(ctx_b), ca2));
     try std.testing.expectEqual(@as(c_int, 1), c.X509_STORE_add_cert(c.SSL_CTX_get_cert_store(ctx_b), ca1));
+    try std.testing.expectEqual(@as(c_int, 1), c.X509_STORE_add_cert(c.SSL_CTX_get_cert_store(ctx_b), ca2));
 
     const d_mtls_a = try serverCtxDigest(ctx_a);
     const d_mtls_b = try serverCtxDigest(ctx_b);
@@ -338,13 +377,13 @@ test "serverCtxDigest fails closed without a leaf and detects leaf, chain, clien
     try std.testing.expect(!std.mem.eql(u8, &d_mtls_a, &try serverCtxDigest(ctx_b)));
 
     // Custom SSL_CTX verify callback fails closed.
-    c.SSL_CTX_set_verify(ctx_a, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, Helpers.dummyVerifyCb);
+    c.SSL_CTX_set_verify(ctx_a, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, TestHelpers.dummyVerifyCb);
     try std.testing.expectError(error.IdentityUnavailable, serverCtxDigest(ctx_a));
     c.SSL_CTX_set_verify(ctx_a, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
     try std.testing.expectEqual(d_mtls_a, try serverCtxDigest(ctx_a));
 
     // Custom X509_STORE verify callback fails closed.
-    c.X509_STORE_set_verify_cb(c.SSL_CTX_get_cert_store(ctx_a), Helpers.dummyVerifyCb);
+    c.X509_STORE_set_verify_cb(c.SSL_CTX_get_cert_store(ctx_a), TestHelpers.dummyVerifyCb);
     try std.testing.expectError(error.IdentityUnavailable, serverCtxDigest(ctx_a));
     c.X509_STORE_set_verify_cb(c.SSL_CTX_get_cert_store(ctx_a), null);
     try std.testing.expectEqual(d_mtls_a, try serverCtxDigest(ctx_a));
@@ -352,4 +391,163 @@ test "serverCtxDigest fails closed without a leaf and detects leaf, chain, clien
     // Extra chain cert changes digest.
     try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_extra_chain_cert(ctx_a, c.X509_dup(ca1)));
     try std.testing.expect(!std.mem.eql(u8, &d_mtls_a, &try serverCtxDigest(ctx_a)));
+}
+
+test "serverCtxDigest distinguishes reordered same-subject anchors, preserves duplicates and client CA hint order, and stays stable across verification" {
+    const ctx_mod = @import("ctx.zig");
+    if (comptime !build_options.enable_tls) return;
+
+    const server_leaf = try TestHelpers.createSelfSigned(100, "srv.example");
+    defer c.X509_free(server_leaf);
+
+    // Two CA certs with identical subject CN but distinct public keys.
+    const shared_ca_a = try TestHelpers.createCa(201, "shared-client-ca.example");
+    defer shared_ca_a.deinit();
+    const shared_ca_b = try TestHelpers.createCa(202, "shared-client-ca.example");
+    defer shared_ca_b.deinit();
+    // Lexicographically earlier distinct subject so adding it last leaves the
+    // X509_STORE stack unsorted prior to first lookup.
+    const other_ca = try TestHelpers.createCa(203, "aaa-other-ca.example");
+    defer other_ca.deinit();
+
+    const client_a = try TestHelpers.createSignedLeaf(301, "client-a.example", shared_ca_a);
+    defer c.X509_free(client_a);
+    const client_b = try TestHelpers.createSignedLeaf(302, "client-b.example", shared_ca_b);
+    defer c.X509_free(client_b);
+
+    const makeMtlsCtx = struct {
+        fn build(leaf: *c.X509, anchors: []const *c.X509) !*c.SSL_CTX {
+            const raw = try ctx_mod.createServerCtx(.{});
+            errdefer ctx_mod.freeCtx(raw);
+            const ctx: *c.SSL_CTX = @ptrCast(@alignCast(raw));
+            if (c.SSL_CTX_use_certificate(ctx, leaf) != 1) return error.TestUnexpectedResult;
+            c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
+            const store = c.SSL_CTX_get_cert_store(ctx) orelse return error.TestUnexpectedResult;
+            for (anchors) |anchor| {
+                if (c.X509_STORE_add_cert(store, anchor) != 1) return error.TestUnexpectedResult;
+            }
+            return ctx;
+        }
+    }.build;
+
+    // 1. Reordered same-subject anchors produce distinct digests and diverge in verification.
+    const ctx_ab = try makeMtlsCtx(server_leaf, &.{ shared_ca_a.cert, shared_ca_b.cert, other_ca.cert });
+    defer c.SSL_CTX_free(ctx_ab);
+    const ctx_ba = try makeMtlsCtx(server_leaf, &.{ shared_ca_b.cert, shared_ca_a.cert, other_ca.cert });
+    defer c.SSL_CTX_free(ctx_ba);
+    const ctx_ab_used_first = try makeMtlsCtx(server_leaf, &.{ shared_ca_a.cert, shared_ca_b.cert, other_ca.cert });
+    defer c.SSL_CTX_free(ctx_ab_used_first);
+    const ctx_ba_used_first = try makeMtlsCtx(server_leaf, &.{ shared_ca_b.cert, shared_ca_a.cert, other_ca.cert });
+    defer c.SSL_CTX_free(ctx_ba_used_first);
+
+    const d_ab_before = try serverCtxDigest(ctx_ab);
+    const d_ba_before = try serverCtxDigest(ctx_ba);
+    try std.testing.expect(!std.mem.eql(u8, &d_ab_before, &d_ba_before));
+
+    // Actual X.509 verification observes anchor priority among same-subject CAs.
+    const ab_check_a = try TestHelpers.verifyAgainstStore(c.SSL_CTX_get_cert_store(ctx_ab).?, client_a);
+    const ab_check_b = try TestHelpers.verifyAgainstStore(c.SSL_CTX_get_cert_store(ctx_ab).?, client_b);
+    const ba_check_a = try TestHelpers.verifyAgainstStore(c.SSL_CTX_get_cert_store(ctx_ba).?, client_a);
+    const ba_check_b = try TestHelpers.verifyAgainstStore(c.SSL_CTX_get_cert_store(ctx_ba).?, client_b);
+    try std.testing.expect(ab_check_a.ok);
+    try std.testing.expect(!ab_check_b.ok);
+    try std.testing.expectEqual(@as(c_int, c.X509_V_ERR_CERT_SIGNATURE_FAILURE), ab_check_b.err);
+    try std.testing.expect(!ba_check_a.ok);
+    try std.testing.expectEqual(@as(c_int, c.X509_V_ERR_CERT_SIGNATURE_FAILURE), ba_check_a.err);
+    try std.testing.expect(ba_check_b.ok);
+
+    // Digest stays identical after verification and matches contexts used before first measurement.
+    const used_first_ab = try TestHelpers.verifyAgainstStore(c.SSL_CTX_get_cert_store(ctx_ab_used_first).?, client_a);
+    const used_first_ba = try TestHelpers.verifyAgainstStore(c.SSL_CTX_get_cert_store(ctx_ba_used_first).?, client_b);
+    try std.testing.expect(used_first_ab.ok);
+    try std.testing.expect(used_first_ba.ok);
+
+    try std.testing.expectEqual(d_ab_before, try serverCtxDigest(ctx_ab));
+    try std.testing.expectEqual(d_ab_before, try serverCtxDigest(ctx_ab_used_first));
+    try std.testing.expectEqual(d_ba_before, try serverCtxDigest(ctx_ba));
+    try std.testing.expectEqual(d_ba_before, try serverCtxDigest(ctx_ba_used_first));
+
+    // Pure two-anchor same-subject stores repeat identically for same order and differ for opposite order.
+    const ctx_ab_only_1 = try makeMtlsCtx(server_leaf, &.{ shared_ca_a.cert, shared_ca_b.cert });
+    defer c.SSL_CTX_free(ctx_ab_only_1);
+    const ctx_ab_only_2 = try makeMtlsCtx(server_leaf, &.{ shared_ca_a.cert, shared_ca_b.cert });
+    defer c.SSL_CTX_free(ctx_ab_only_2);
+    const ctx_ba_only = try makeMtlsCtx(server_leaf, &.{ shared_ca_b.cert, shared_ca_a.cert });
+    defer c.SSL_CTX_free(ctx_ba_only);
+
+    const d_ab_only = try serverCtxDigest(ctx_ab_only_1);
+    try std.testing.expectEqual(d_ab_only, try serverCtxDigest(ctx_ab_only_2));
+    try std.testing.expect(!std.mem.eql(u8, &d_ab_only, &try serverCtxDigest(ctx_ba_only)));
+
+    // 2. Trust store duplicates (when present in the store stack) are preserved, not collapsed.
+    {
+        const store_dup = c.SSL_CTX_get_cert_store(ctx_ab_only_2).?;
+        const dup_obj = c.X509_OBJECT_new() orelse return error.TestUnexpectedResult;
+        var dup_owned = true;
+        errdefer if (dup_owned) c.X509_OBJECT_free(dup_obj);
+        try std.testing.expectEqual(@as(c_int, 1), c.X509_OBJECT_set1_X509(dup_obj, shared_ca_a.cert));
+        try std.testing.expectEqual(@as(c_int, 1), c.X509_STORE_lock(store_dup));
+        const pushed = c.sk_X509_OBJECT_push(c.X509_STORE_get0_objects(store_dup).?, dup_obj);
+        _ = c.X509_STORE_unlock(store_dup);
+        if (pushed == 0) return error.TestUnexpectedResult;
+        dup_owned = false;
+        try std.testing.expect(!std.mem.eql(u8, &d_ab_only, &try serverCtxDigest(ctx_ab_only_2)));
+    }
+
+    // 3. Client CA hint order and duplicates are observable on the wire and change the digest.
+    const ctx_hint_1 = try makeMtlsCtx(server_leaf, &.{ shared_ca_a.cert, other_ca.cert });
+    defer c.SSL_CTX_free(ctx_hint_1);
+    const ctx_hint_1_rep = try makeMtlsCtx(server_leaf, &.{ shared_ca_a.cert, other_ca.cert });
+    defer c.SSL_CTX_free(ctx_hint_1_rep);
+    const ctx_hint_2 = try makeMtlsCtx(server_leaf, &.{ shared_ca_a.cert, other_ca.cert });
+    defer c.SSL_CTX_free(ctx_hint_2);
+    const ctx_hint_dup = try makeMtlsCtx(server_leaf, &.{ shared_ca_a.cert, other_ca.cert });
+    defer c.SSL_CTX_free(ctx_hint_dup);
+
+    const d_no_hints = try serverCtxDigest(ctx_hint_1);
+
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_client_CA(ctx_hint_1, other_ca.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_client_CA(ctx_hint_1, shared_ca_a.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_client_CA(ctx_hint_1_rep, other_ca.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_client_CA(ctx_hint_1_rep, shared_ca_a.cert));
+
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_client_CA(ctx_hint_2, shared_ca_a.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_client_CA(ctx_hint_2, other_ca.cert));
+
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_client_CA(ctx_hint_dup, other_ca.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_client_CA(ctx_hint_dup, shared_ca_a.cert));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_client_CA(ctx_hint_dup, other_ca.cert));
+
+    const d_hint_1 = try serverCtxDigest(ctx_hint_1);
+    const d_hint_2 = try serverCtxDigest(ctx_hint_2);
+    const d_hint_dup = try serverCtxDigest(ctx_hint_dup);
+    try std.testing.expect(!std.mem.eql(u8, &d_no_hints, &d_hint_1));
+    try std.testing.expectEqual(d_hint_1, try serverCtxDigest(ctx_hint_1_rep));
+    try std.testing.expect(!std.mem.eql(u8, &d_hint_1, &d_hint_2));
+    try std.testing.expect(!std.mem.eql(u8, &d_hint_1, &d_hint_dup));
+
+    // 4. Unmeasurable store object type and client CA hint bound overflow fail closed.
+    const ctx_bad_obj = try makeMtlsCtx(server_leaf, &.{shared_ca_a.cert});
+    defer c.SSL_CTX_free(ctx_bad_obj);
+    {
+        const bad_store = c.SSL_CTX_get_cert_store(ctx_bad_obj).?;
+        const bad_obj = c.X509_OBJECT_new() orelse return error.TestUnexpectedResult; // X509_LU_NONE
+        var bad_owned = true;
+        errdefer if (bad_owned) c.X509_OBJECT_free(bad_obj);
+        try std.testing.expectEqual(@as(c_int, 1), c.X509_STORE_lock(bad_store));
+        const pushed = c.sk_X509_OBJECT_push(c.X509_STORE_get0_objects(bad_store).?, bad_obj);
+        _ = c.X509_STORE_unlock(bad_store);
+        if (pushed == 0) return error.TestUnexpectedResult;
+        bad_owned = false;
+        try std.testing.expectError(error.IdentityUnavailable, serverCtxDigest(ctx_bad_obj));
+    }
+
+    const ctx_many_hints = try makeMtlsCtx(server_leaf, &.{shared_ca_a.cert});
+    defer c.SSL_CTX_free(ctx_many_hints);
+    for (0..max_client_ca_names) |_| {
+        try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_client_CA(ctx_many_hints, shared_ca_a.cert));
+    }
+    _ = try serverCtxDigest(ctx_many_hints);
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_client_CA(ctx_many_hints, shared_ca_a.cert));
+    try std.testing.expectError(error.IdentityUnavailable, serverCtxDigest(ctx_many_hints));
 }
