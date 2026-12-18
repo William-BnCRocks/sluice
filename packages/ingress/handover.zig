@@ -619,7 +619,17 @@ test "Snapshot.capture measures live TLS identity and rejects stale activation a
     try t.expect(snap2.identity_sha256 != null);
     try t.expect(!std.mem.eql(u8, &snap1.identity_sha256.?, &snap2.identity_sha256.?));
 
-    // Replaying snap1's identity_sha256 against snap2 (even with updated sni_generation) fails with 412.
+    // Replaying snap1's identity_sha256 against snap2 (even with updated sni_generation)
+    // fails both typed activate() and HTTP handle() without unpausing.
+    try t.expectError(error.StaleGeneration, snap2.activate(&control, .{
+        .routes_generation = snap2.tag.?[1..33].*,
+        .sni_generation = snap2.sni_generation,
+        .min_sni_hosts = 1,
+        .identity_sha256 = snap1.identity_sha256.?,
+        .revocation_version = 0,
+    }));
+    try t.expect(control.isPaused());
+
     var scratch: [512]u8 = undefined;
     var req_buf: [512]u8 = undefined;
     const stale_id_hex = std.fmt.bytesToHex(snap1.identity_sha256.?, .lower);
@@ -687,23 +697,27 @@ test "activate serializes concurrent callers, revocation updates, and drain tran
             }
         };
 
-        var thr = try std.Thread.spawn(.{}, Worker.run, .{ &snapshot, &control, &start, &worker_ok, &worker_already });
-        start.store(true, .release);
+        const main_res = blk: {
+            var thr = try std.Thread.spawn(.{}, Worker.run, .{ &snapshot, &control, &start, &worker_ok, &worker_already });
+            defer thr.join();
+            defer start.store(true, .release);
+            start.store(true, .release);
+            break :blk snapshot.activate(&control, .{
+                .routes_generation = routes_gen,
+                .sni_generation = 3,
+                .min_sni_hosts = 1,
+                .identity_sha256 = id_a,
+                .revocation_version = 0,
+            });
+        };
         var main_ok: u32 = 0;
         var main_already: u32 = 0;
-        if (snapshot.activate(&control, .{
-            .routes_generation = routes_gen,
-            .sni_generation = 3,
-            .min_sni_hosts = 1,
-            .identity_sha256 = id_a,
-            .revocation_version = 0,
-        })) |_| {
+        if (main_res) |_| {
             main_ok = 1;
         } else |err| {
             try t.expectEqual(error.AlreadyActive, err);
             main_already = 1;
         }
-        thr.join();
         try t.expectEqual(@as(u32, 1), main_ok + worker_ok.load(.acquire));
         try t.expectEqual(@as(u32, 1), main_already + worker_already.load(.acquire));
         try t.expect(!control.isPaused());
@@ -728,19 +742,23 @@ test "activate serializes concurrent callers, revocation updates, and drain tran
             }
         };
 
-        var thr = try std.Thread.spawn(.{}, RevWorker.run, .{ &control, &start, &saw_paused_before_rev1 });
-        start.store(true, .release);
-        const activated = if (snapshot.activate(&control, .{
-            .routes_generation = routes_gen,
-            .sni_generation = 3,
-            .min_sni_hosts = 1,
-            .identity_sha256 = id_a,
-            .revocation_version = 0,
-        })) |_| true else |err| blk: {
+        const main_res = blk: {
+            var thr = try std.Thread.spawn(.{}, RevWorker.run, .{ &control, &start, &saw_paused_before_rev1 });
+            defer thr.join();
+            defer start.store(true, .release);
+            start.store(true, .release);
+            break :blk snapshot.activate(&control, .{
+                .routes_generation = routes_gen,
+                .sni_generation = 3,
+                .min_sni_hosts = 1,
+                .identity_sha256 = id_a,
+                .revocation_version = 0,
+            });
+        };
+        const activated = if (main_res) |_| true else |err| blk: {
             try t.expectEqual(error.StaleGeneration, err);
             break :blk false;
         };
-        thr.join();
         if (activated) {
             try t.expect(!saw_paused_before_rev1.load(.acquire));
             try t.expect(!control.isPaused());
@@ -756,6 +774,7 @@ test "activate serializes concurrent callers, revocation updates, and drain tran
         var control = state.Control{};
         control.setPaused(true);
         try control.lifecycle.enter();
+        defer control.lifecycle.leave();
         var start = std.atomic.Value(bool).init(false);
 
         const DrainWorker = struct {
@@ -765,22 +784,24 @@ test "activate serializes concurrent callers, revocation updates, and drain tran
             }
         };
 
-        var thr = try std.Thread.spawn(.{}, DrainWorker.run, .{ &control, &start });
-        start.store(true, .release);
-        const res = snapshot.activate(&control, .{
-            .routes_generation = routes_gen,
-            .sni_generation = 3,
-            .min_sni_hosts = 1,
-            .identity_sha256 = id_a,
-            .revocation_version = 0,
-        });
-        thr.join();
+        const res = blk: {
+            var thr = try std.Thread.spawn(.{}, DrainWorker.run, .{ &control, &start });
+            defer thr.join();
+            defer start.store(true, .release);
+            start.store(true, .release);
+            break :blk snapshot.activate(&control, .{
+                .routes_generation = routes_gen,
+                .sni_generation = 3,
+                .min_sni_hosts = 1,
+                .identity_sha256 = id_a,
+                .revocation_version = 0,
+            });
+        };
         if (res) |_| {
             try t.expect(!control.isPaused());
         } else |err| {
             try t.expectEqual(error.Draining, err);
             try t.expect(control.isPaused());
         }
-        control.lifecycle.leave();
     }
 }

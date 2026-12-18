@@ -21,7 +21,6 @@ pub const admin_listener = @import("admin_listener.zig");
 pub const admin_policy = @import("admin_policy.zig");
 pub const dispatch = @import("dispatch.zig");
 pub const endpoints = @import("endpoints.zig");
-pub const handover = @import("handover.zig");
 pub const http_companion = @import("http_companion.zig");
 const issuance = @import("issuance.zig");
 pub const lifecycle = @import("lifecycle.zig");
@@ -1415,6 +1414,7 @@ test {
     _ = @import("ownership_test.zig");
     _ = @import("instance_test.zig");
     _ = @import("admin_listener.zig");
+    _ = @import("handover.zig");
     _ = @import("http_companion.zig");
     _ = @import("lifecycle.zig");
     _ = @import("lifecycle_test.zig");

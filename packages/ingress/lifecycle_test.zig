@@ -8,7 +8,7 @@ const client = @import("client");
 const http_server = @import("http_server");
 const ingress = @import("root.zig");
 const lifecycle = ingress.lifecycle;
-const handover = ingress.handover;
+const handover = @import("handover.zig");
 const state = @import("server_state.zig");
 const testing = std.testing;
 
@@ -85,7 +85,8 @@ test "embedded lifecycle exports shared preconditions and typed StartupHook adap
     comptime {
         std.debug.assert(lifecycle.Preconditions == handover.Preconditions);
         std.debug.assert(@hasDecl(ingress, "lifecycle"));
-        std.debug.assert(@hasDecl(ingress, "handover"));
+        std.debug.assert(!@hasDecl(ingress, "handover"));
+        std.debug.assert(!@hasDecl(lifecycle.Status, "activate"));
     }
 
     const State = struct {
@@ -476,6 +477,87 @@ test "Candidate exercises route validation, publication, replay, SNI, revocation
     try testing.expectError(error.AlreadyActive, cand.applyRevocationDelta(.{ .version = 4, .serials = &.{400} }));
 }
 
+test "Candidate rejects prior snapshot and stale identity with fresh generations after same-host cert swap" {
+    if (!build_options.enable_tls or builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const initial_doc = "{\"routes\":[]}";
+    const route_doc = "{\"routes\":[{\"host\":\"svc.embed.test\",\"path_prefix\":\"/\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":9010}]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "routes.json", .data = initial_doc });
+    var routes_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const routes_len = try tmp.dir.realPathFile(io, "routes.json", &routes_path_buf);
+    const routes_path = routes_path_buf[0..routes_len];
+
+    var control = state.Control{};
+    control.reset();
+    control.setPaused(true);
+    const traffic = try testing.allocator.create(state.Traffic);
+    defer testing.allocator.destroy(traffic);
+    traffic.* = .{};
+    var routing = state.Routing{};
+    var why: ?http_server.route_preview.Diagnostic = null;
+    routing.managed_routes = try state.routes.Control.initWithOptions(
+        testing.allocator,
+        io,
+        routes_path,
+        initial_doc,
+        &why,
+        .{ .allow_static_routes = false, .allow_admission_routes = false },
+    );
+    defer routing.managed_routes.?.deinit();
+    routing.installRouteMeters(traffic);
+
+    const pump = try testing.allocator.create(state.ServerPump);
+    defer testing.allocator.destroy(pump);
+    try pump.initInPlace(io, .{ .unknown_sni = .reject_uncovered });
+    defer pump.deinit();
+
+    var cand = lifecycle.Candidate.init(io, &control, traffic, &routing, pump, null);
+
+    var ca = try pki.x509.generateCa("Same-Host Swap CA", null, 1, 86400);
+    defer ca.deinit();
+    var cert_v1 = try TestCert.issue(io, &ca, "svc.embed.test", "DNS:svc.embed.test", 601);
+    defer cert_v1.deinit();
+    var cert_v2 = try TestCert.issue(io, &ca, "svc.embed.test", "DNS:svc.embed.test", 602);
+    defer cert_v2.deinit();
+
+    const init_gen = cand.snapshot().routes_generation.?;
+    _ = try cand.applyRoutes(init_gen, "swap-op", .{ .document = route_doc });
+    _ = try cand.installSniPem("svc.embed.test", cert_v1.certPem(), cert_v1.keyPem());
+    _ = try cand.applyRevocationDelta(.{ .version = 1, .serials = &.{701} });
+
+    const before_swap = cand.snapshot();
+    try testing.expect(before_swap.identity_sha256 != null);
+    const prior_preconditions = try before_swap.preconditions(1);
+
+    // Replace certificate for the same hostname; host count stays 1, generation increments, identity changes.
+    _ = try cand.installSniPem("svc.embed.test", cert_v2.certPem(), cert_v2.keyPem());
+    const after_swap = cand.snapshot();
+    try testing.expectEqual(before_swap.sni_host_count, after_swap.sni_host_count);
+    try testing.expectEqual(before_swap.sni_generation + 1, after_swap.sni_generation);
+    try testing.expect(after_swap.identity_sha256 != null);
+    try testing.expect(!std.mem.eql(u8, &before_swap.identity_sha256.?, &after_swap.identity_sha256.?));
+
+    // Prior snapshot preconditions cannot activate through Candidate after the swap.
+    try testing.expectError(error.StaleGeneration, cand.activate(prior_preconditions));
+    try testing.expect(control.isPaused());
+
+    // Combining the prior snapshot's stale identity with fresh routes/SNI/revocation generations still fails closed.
+    var stale_identity_fresh_gens = try after_swap.preconditions(1);
+    stale_identity_fresh_gens.identity_sha256 = before_swap.identity_sha256.?;
+    try testing.expectError(error.StaleGeneration, cand.activate(stale_identity_fresh_gens));
+    try testing.expect(control.isPaused());
+
+    // Current measured identity and generations activate cleanly once; replay returns AlreadyActive.
+    const current_preconditions = try after_swap.preconditions(1);
+    const active = try cand.activate(current_preconditions);
+    try testing.expect(!active.paused);
+    try testing.expect(!control.isPaused());
+    try testing.expectError(error.AlreadyActive, cand.activate(current_preconditions));
+}
+
 test "Server.run never serves traffic on startup callback failure or omitted activation" {
     if (!build_options.enable_tls or builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
@@ -571,6 +653,40 @@ test "Server.run never serves traffic on startup callback failure or omitted act
         try testing.expect(server.control.isPaused());
     }
 
+    // 4. stop_requested set before run aborts paused activation cleanly with Draining.
+    {
+        var ca = try pki.x509.generateCa("Pre-Stop CA", null, 1, 86400);
+        defer ca.deinit();
+        var cert = try TestCert.issue(io, &ca, "stop.embed.test", "DNS:stop.embed.test", 32);
+        defer cert.deinit();
+
+        const ActivateOnStart = struct {
+            cert: *const TestCert,
+            fn onStart(self: *@This(), cand: *lifecycle.Candidate) anyerror!void {
+                const init_snap = cand.snapshot();
+                const doc = "{\"routes\":[{\"host\":\"stop.embed.test\",\"path_prefix\":\"/\",\"upstream_host\":\"127.0.0.1\",\"upstream_port\":9001}]}";
+                _ = try cand.applyRoutes(init_snap.routes_generation.?, "stop-op", .{ .document = doc });
+                _ = try cand.installSniPem("stop.embed.test", self.cert.certPem(), self.cert.keyPem());
+                _ = try cand.activate(try cand.snapshot().preconditions(1));
+            }
+        };
+        var ctx = ActivateOnStart{ .cert = &cert };
+        var port = std.atomic.Value(u16).init(0);
+        const stop = std.atomic.Value(bool).init(true);
+        const dup_fd = try core_io.listen_fds.dupFdPosix(@intCast(supervisor.handle()));
+        const set = try core_io.listen_fds.ActivationSet.fromSlice(&.{.{ .fd = dup_fd, .name = "https" }});
+        try testing.expectError(error.Draining, server.run(testing.allocator, io, .{
+            .start_paused = true,
+            .routes_path = routes_path,
+            .inherited_fds = set,
+            .bound_port = &port,
+            .stop_requested = &stop,
+            .startup_lifecycle = lifecycle.StartupHook.bind(ActivateOnStart, &ctx, ActivateOnStart.onStart),
+        }));
+        try testing.expectEqual(@as(u16, 0), port.load(.acquire));
+        try testing.expect(server.control.isPaused());
+    }
+
     // The queued client must still be untouched in the supervisor's accept queue.
     var accepted = try supervisor.acceptIfReady() orelse return error.QueuedClientLost;
     defer accepted.close(io);
@@ -617,11 +733,13 @@ test "Server.run supports embedded paused startup, zero-downtime handover, and b
         cert: *const TestCert,
         set: core_io.listen_fds.ActivationSet,
         bound_port: std.atomic.Value(u16) = .init(0),
+        stop_requested: std.atomic.Value(bool) = .init(false),
         done: std.atomic.Value(bool) = .init(false),
         hook_calls: std.atomic.Value(u32) = .init(0),
         run_thread_id: std.atomic.Value(u64) = .init(0),
         hook_thread_id: std.atomic.Value(u64) = .init(0),
-        result: anyerror!void = undefined,
+        started: bool = false,
+        result: anyerror!void = {},
         thread: ?std.Thread = null,
 
         fn onStartup(self: *@This(), cand: *lifecycle.Candidate) anyerror!void {
@@ -653,13 +771,31 @@ test "Server.run supports embedded paused startup, zero-downtime handover, and b
                 .unknown_sni = .reject_uncovered,
                 .inherited_fds = self.set,
                 .bound_port = &self.bound_port,
+                .stop_requested = &self.stop_requested,
                 .startup_lifecycle = lifecycle.StartupHook.bind(@This(), self, onStartup),
             });
             self.done.store(true, .release);
         }
 
+        fn stop(self: *@This()) void {
+            self.stop_requested.store(true, .release);
+            self.server.beginDrain();
+        }
+
+        fn joinThread(self: *@This()) void {
+            if (self.thread) |thr| {
+                self.thread = null;
+                thr.join();
+            }
+        }
+
         fn start(self: *@This()) !void {
-            self.thread = try std.Thread.spawn(.{}, serve, .{self});
+            if (self.started) return error.AlreadyRunning;
+            self.thread = std.Thread.spawn(.{}, serve, .{self}) catch |err| {
+                _ = self.set.closeUnusedPosix();
+                return err;
+            };
+            self.started = true;
             errdefer self.deinit();
             try waitUntilPortOrDone(testing.io, &self.bound_port, &self.done);
             if (self.done.load(.acquire)) {
@@ -669,16 +805,25 @@ test "Server.run supports embedded paused startup, zero-downtime handover, and b
         }
 
         fn join(self: *@This()) !void {
-            try waitUntilDone(testing.io, &self.done);
-            self.thread.?.join();
-            self.thread = null;
+            if (!self.started) return error.ServerNotStarted;
+            if (self.thread == null) return self.result;
+            waitUntilDone(testing.io, &self.done) catch |err| {
+                self.stop();
+                self.joinThread();
+                return err;
+            };
+            self.joinThread();
             return self.result;
         }
 
         fn deinit(self: *@This()) void {
+            if (!self.started) {
+                _ = self.set.closeUnusedPosix();
+                return;
+            }
             if (self.thread == null) return;
-            self.server.beginDrain();
-            self.join() catch {};
+            self.stop();
+            self.joinThread();
         }
     };
 
@@ -701,8 +846,8 @@ test "Server.run supports embedded paused startup, zero-downtime handover, and b
         .cert = &sni_cert,
         .set = set_a,
     };
-    try gen_a.start();
     defer gen_a.deinit();
+    try gen_a.start();
 
     try testing.expectEqual(port, gen_a.bound_port.load(.acquire));
     try testing.expectEqual(gen_a.run_thread_id.load(.acquire), gen_a.hook_thread_id.load(.acquire));
@@ -747,8 +892,8 @@ test "Server.run supports embedded paused startup, zero-downtime handover, and b
         .cert = &sni_cert,
         .set = set_b,
     };
-    try gen_b.start();
     defer gen_b.deinit();
+    try gen_b.start();
 
     server_a.beginDrain();
     try gen_a.join();
@@ -854,8 +999,10 @@ test "Server.run embedded startup enforces identity and revocation version fence
         sni_cert: *const TestCert,
         set: core_io.listen_fds.ActivationSet,
         bound_port: std.atomic.Value(u16) = .init(0),
+        stop_requested: std.atomic.Value(bool) = .init(false),
         done: std.atomic.Value(bool) = .init(false),
-        result: anyerror!void = undefined,
+        started: bool = false,
+        result: anyerror!void = {},
         thread: ?std.Thread = null,
 
         fn onStartup(self: *@This(), cand: *lifecycle.Candidate) anyerror!void {
@@ -925,17 +1072,59 @@ test "Server.run embedded startup enforces identity and revocation version fence
                 .unknown_sni = .reject_uncovered,
                 .inherited_fds = self.set,
                 .bound_port = &self.bound_port,
+                .stop_requested = &self.stop_requested,
                 .startup_lifecycle = lifecycle.StartupHook.bind(@This(), self, onStartup),
             });
             self.done.store(true, .release);
         }
 
-        fn deinit(self: *@This()) void {
-            if (self.thread == null) return;
+        fn stop(self: *@This()) void {
+            self.stop_requested.store(true, .release);
             self.server.beginDrain();
-            waitUntilDone(testing.io, &self.done) catch {};
-            self.thread.?.join();
-            self.thread = null;
+        }
+
+        fn joinThread(self: *@This()) void {
+            if (self.thread) |thr| {
+                self.thread = null;
+                thr.join();
+            }
+        }
+
+        fn start(self: *@This()) !void {
+            if (self.started) return error.AlreadyRunning;
+            self.thread = std.Thread.spawn(.{}, serve, .{self}) catch |err| {
+                _ = self.set.closeUnusedPosix();
+                return err;
+            };
+            self.started = true;
+            errdefer self.deinit();
+            try waitUntilPortOrDone(testing.io, &self.bound_port, &self.done);
+            if (self.done.load(.acquire)) {
+                try self.join();
+                return error.ServerExitedEarly;
+            }
+        }
+
+        fn join(self: *@This()) !void {
+            if (!self.started) return error.ServerNotStarted;
+            if (self.thread == null) return self.result;
+            waitUntilDone(testing.io, &self.done) catch |err| {
+                self.stop();
+                self.joinThread();
+                return err;
+            };
+            self.joinThread();
+            return self.result;
+        }
+
+        fn deinit(self: *@This()) void {
+            if (!self.started) {
+                _ = self.set.closeUnusedPosix();
+                return;
+            }
+            if (self.thread == null) return;
+            self.stop();
+            self.joinThread();
         }
     };
 
@@ -950,16 +1139,8 @@ test "Server.run embedded startup enforces identity and revocation version fence
         .sni_cert = &sni_cert,
         .set = set,
     };
-    runner.thread = try std.Thread.spawn(.{}, MtlsRunner.serve, .{&runner});
     defer runner.deinit();
-
-    try waitUntilPortOrDone(io, &runner.bound_port, &runner.done);
-    if (runner.done.load(.acquire)) {
-        runner.thread.?.join();
-        runner.thread = null;
-        try runner.result;
-        return error.ServerExitedEarly;
-    }
+    try runner.start();
 
     const addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = supervisor.bound_addr.port };
     const allow_local = client.SsrfPolicy{ .allow_loopback = true };
@@ -989,8 +1170,5 @@ test "Server.run embedded startup enforces identity and revocation version fence
     try testing.expectEqualStrings("mtls-ok", r_allowed.body);
 
     server.beginDrain();
-    try waitUntilDone(io, &runner.done);
-    runner.thread.?.join();
-    runner.thread = null;
-    try runner.result;
+    try runner.join();
 }
