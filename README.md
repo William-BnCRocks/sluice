@@ -243,32 +243,38 @@ several listeners, call `step(io, 0)` on each in turn or use short bounded waits
 
 `Config.timeouts` applies independently to each session. The defaults allow
 10 seconds for the handshake, one second to connect to the upstream and
-five minutes without activity. If the client sends `close_notify` first,
-the relay forwards all verified request bytes to a healthy upstream before
-half-closing its write side. If the client disappears without `close_notify`,
-the relay requests a TCP reset so the service can detect incomplete input.
+five minutes without activity. If the client disappears without a verified
+`close_notify`, the relay requests a TCP reset so the service can detect
+incomplete input.
 
-TLS 1.3 allows the response direction to stay open. With TLS 1.2 the relay
-promptly attempts to return `close_notify` and closes the client connection.
-Once it has verified the client's alert, even a failed reply leaves the
-upload intact, subject to the upstream and drain deadlines. The relay
-discards remaining responses until upstream EOF or until `shutdown_ms`
-elapses after the last write. If the upstream finishes cleanly, a failed
-reply counts as `tls_failures` for alert generation or `client_errors` for
-delivery. An upstream failure, timeout or forced drain takes precedence.
+If the client sends `close_notify` first, TLS 1.3 lets the relay continue
+forwarding the upstream response. With TLS 1.2 the relay promptly attempts
+to return `close_notify`, closes the client connection and discards the rest
+of the response.
 
-On upstream EOF, the relay sends `close_notify` and keeps accepting
-application bytes from the client, including bytes already in flight.
-With TLS 1.2, applications must not rely on continuing an upload after
-receiving `close_notify`. [RFC 5246 §7.2.1](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.2.1)
-requires the client to reply immediately with `close_notify` and discard
-pending writes. TLS 1.3 permits the client to keep sending
-([RFC 8446 §6.1](https://www.rfc-editor.org/rfc/rfc8446.html#section-6.1)).
-Once queued writes drain, `shutdown_ms` allows 10 seconds of quiet for the
-client to send `close_notify`. Further writes restart that wait. The idle
-limit and the hard drain deadline still apply. Use `stats()` to distinguish
-clean completions, connection failures, timeouts and forced drains. The
-counters cover one generation and remain available until `deinit`.
+If the upstream reaches EOF first, the relay sends `close_notify` and keeps
+accepting uploads, including bytes already in flight. TLS 1.3 permits the
+client to keep sending ([RFC 8446 §6.1](https://www.rfc-editor.org/rfc/rfc8446.html#section-6.1)).
+TLS 1.2 requires the client to reply immediately with `close_notify` and
+discard pending writes ([RFC 5246 §7.2.1](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.2.1)).
+
+Once the relay verifies the client's `close_notify`, it preserves the upload
+even if delivery to the client fails. This holds for both TLS versions and
+either close order. Subject to session deadlines, the relay forwards all
+verified bytes to a healthy upstream, sends FIN and discards any
+undeliverable response until upstream EOF.
+
+In open sessions, `idle_ms` and any hard drain deadline apply throughout.
+After the response ends or the relay retires client output, `shutdown_ms`
+limits the final wait for the client's `close_notify` or upstream EOF
+(10 seconds by default). This limit applies only while both write queues
+are empty. Successful writes restart the wait. Discarded bytes never
+refresh it.
+
+If the upstream finishes cleanly, `stats()` counts alert generation failures
+under `tls_failures` and client delivery failures under `client_errors`.
+An upstream failure, timeout or forced drain takes precedence. The counters
+cover one generation and remain available until `deinit`.
 
 For a Linux handover, give each process a copy of the same listening socket.
 Pass the parsed `LISTEN_FDS` activation set to `initInPlace` with the exact

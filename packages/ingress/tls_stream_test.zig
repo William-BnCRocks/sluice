@@ -325,6 +325,8 @@ test "independent preparations on one inherited socket share a stamp and hand ov
 
     try old.activate(io, try old.stamp());
     var first = try core_io.os_driver.TcpStream.connectIp(io, shared.ip());
+    var first_open = true;
+    defer if (first_open) first.close(io);
     try stepUntilActive(io, old, 1);
     try stepBoth(io, old, new, 5);
     try t.expectEqual(@as(usize, 0), new.activeCount());
@@ -348,6 +350,7 @@ test "independent preparations on one inherited socket share a stamp and hand ov
     try t.expectEqual(@as(usize, 1), old.activeCount());
     try t.expectEqual(@as(usize, 1), new.activeCount());
     first.close(io);
+    first_open = false;
     for (0..400) |_| {
         if (old.isDrained()) break;
         try old.step(io, 5);
