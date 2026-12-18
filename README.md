@@ -413,7 +413,15 @@ Keep one listening TCP socket open in the supervisor. Pass a duplicate as fd 3 t
 
 Before publishing a route with `max_body_bytes`, run each candidate and rollback binary's `sluice-server routes diff confirmed.json candidate.json` against the exact intended files. Older strict parsers reject the entire document even when the limit is zero. Upgrade serving and recovery binaries first, leaving the field absent until every target accepts and enforces it. Verify an oversized upload receives 413 on a private test instance. Keep a compatible rollback binary with the confirmed document.
 
-If bootstrap or replay fails, leave A serving and replace B with a compatible build. Never strip the limit to make rollback succeed. If A is unavailable, keep the affected routes offline until a compatible build can enforce the confirmed policy.
+Apply the same preflight to `drop_underscore_headers`. Older binaries reject
+the whole document even when the field is `false`. A running process keeps
+its previous table after a rejected update, but a restart with that document
+fails. Leave the field absent until every serving and recovery binary passes
+`routes diff` and can restart from the exact candidate document. On a private
+instance with filtering enabled, verify that the origin receives `X-User: a_b`
+and never receives `X_User`. Retain a tested binary with the confirmed document.
+
+If bootstrap or replay fails, leave A serving and replace B with a compatible build. Never strip a body limit or disable header filtering to make rollback succeed. If A is unavailable, keep the affected routes offline until a compatible build can enforce the confirmed policy.
 
 1. Leave A serving. Start B with `--start-paused`. B handles private admin calls while its health endpoint returns 503 and it accepts no public connections.
 2. Serialize writes. Apply the intended routes to B through `/admin/routes/apply` with B's ETag and an idempotency key, even for an identical seed. PUT each PEM bundle to `/admin/sni/<host>` from the application's certificate source. Replay **all** revocations before activation. Start `POST /admin/cluster/revoke-sync/:version/:serial` at version 1 and replay in order. Direct additions through `POST /admin/revocations/add` do not advance that version. Reapply those serials separately or include them in the authoritative stream. If you cannot account for every revocation, keep A serving and B paused. Repeat the full replay after a cold restart.
