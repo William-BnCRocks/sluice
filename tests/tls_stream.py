@@ -203,48 +203,56 @@ def bio_handshake(endpoint, wire, version):
     return tls, outgoing, receive
 
 
+def bio_expect(tls, receive, data):
+    while data:
+        try:
+            part = tls.read(len(data))
+        except ssl.SSLWantReadError:
+            receive()
+            continue
+        assert part and data.startswith(part), (part, data[:48])
+        data = data[len(part):]
+
+
+def bio_unwrap(tls, receive):
+    while True:
+        try:
+            return tls.unwrap()
+        except ssl.SSLWantReadError:
+            receive()
+
+
+def bio_send_close(wire, tls, outgoing):
+    """Send the pending upload and close_notify in one write."""
+    try:
+        tls.unwrap()
+    except ssl.SSLWantReadError:
+        pass
+    else:
+        raise AssertionError("server closed before the last reply")
+    wire.sendall(outgoing.read())
+
+
 def check_handshake_and_fin(endpoint):
     """A burst larger than one step must drain without another socket wake."""
     with endpoint.connect() as wire:
         tls, outgoing, receive = bio_handshake(endpoint, wire, TLS13)
-
-        def read_exact(data):
-            while data:
-                try:
-                    part = tls.read(len(data))
-                except ssl.SSLWantReadError:
-                    receive()
-                    continue
-                assert part and data.startswith(part), (part, data[:48])
-                data = data[len(part):]
-
         with endpoint.accept() as peer:
             peer.sendall(b"+OK ready\r\n")
-            read_exact(b"+OK ready\r\n")
+            bio_expect(tls, receive, b"+OK ready\r\n")
             # Coalesce 513 records and close_notify in a single TCP write.
             # No FIN or later input will wake a stalled decrypt loop.
             request = bytes(range(256)) * 2 + b"!"
             for byte in request:
                 assert tls.write(bytes([byte])) == 1
-            try:
-                tls.unwrap()
-            except ssl.SSLWantReadError:
-                pass
-            else:
-                raise AssertionError("server closed before the last reply")
-            wire.sendall(outgoing.read())
+            bio_send_close(wire, tls, outgoing)
             expect(peer, request)
             assert peer.recv(1) == b"", "close_notify must half-close the origin write side"
             reply = bytes(range(100)) * 1000 + b"bye"
             peer.sendall(reply)
             peer.shutdown(socket.SHUT_WR)
-            read_exact(reply)
-            while True:
-                try:
-                    tls.unwrap()
-                    break
-                except ssl.SSLWantReadError:
-                    receive()
+            bio_expect(tls, receive, reply)
+            bio_unwrap(tls, receive)
 
 
 def check_client_close(endpoint):
@@ -252,38 +260,16 @@ def check_client_close(endpoint):
     for version in (TLS12, TLS13):
         with endpoint.connect() as wire:
             tls, outgoing, receive = bio_handshake(endpoint, wire, version)
-
-            def read_exact(data):
-                while data:
-                    try:
-                        part = tls.read(len(data))
-                    except ssl.SSLWantReadError:
-                        receive()
-                        continue
-                    assert part and data.startswith(part), (part, data[:48])
-                    data = data[len(part):]
-
-            def unwrap():
-                while True:
-                    try:
-                        return tls.unwrap()
-                    except ssl.SSLWantReadError:
-                        receive()
-
             with endpoint.accept() as peer:
                 peer.sendall(b"220 ready\r\n")
-                read_exact(b"220 ready\r\n")
+                bio_expect(tls, receive, b"220 ready\r\n")
                 # More than the relay buffers hold, coalesced with close_notify.
                 upload = bytes(range(256)) * 192 + bytes([version & 0xff])
                 assert tls.write(upload) == len(upload)
-                try:
-                    tls.unwrap()
-                except ssl.SSLWantReadError:
-                    pass
-                wire.sendall(outgoing.read())
+                bio_send_close(wire, tls, outgoing)
                 if version == TLS12:
                     # The origin has read nothing and stays open.
-                    unwrap()
+                    bio_unwrap(tls, receive)
                 expect(peer, upload)
                 assert peer.recv(1) == b"", "close_notify must half-close the origin write side"
                 if version == TLS12:
@@ -292,8 +278,8 @@ def check_client_close(endpoint):
                 else:
                     peer.sendall(b"221 bye\r\n")
                     peer.shutdown(socket.SHUT_WR)
-                    read_exact(b"221 bye\r\n")
-                    unwrap()
+                    bio_expect(tls, receive, b"221 bye\r\n")
+                    bio_unwrap(tls, receive)
 
 
 def check_truncated(endpoint, version):
@@ -571,6 +557,38 @@ def check_direct(binary, base, leaves):
         print("PASS client-first close_notify by negotiated version", flush=True)
 
 
+def check_queued_response(binary, base, leaves):
+    """Closing with unread response bytes can reset an upload still in flight."""
+    with ExitStack() as stack:
+        origins = listener(stack), listener(stack)
+        origins[1].setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+        server = Generation(stack, binary, base, leaves, origins)
+        server.activate()
+        smtp = server.smtp
+        with smtp.connect() as wire:
+            tls, outgoing, receive = bio_handshake(smtp, wire, TLS12)
+            with smtp.accept() as peer:
+                peer.sendall(b"220 ready\r\n")
+                bio_expect(tls, receive, b"220 ready\r\n")
+                # Make both directions readable before the next service step.
+                upload = bytes(range(100)) * 150
+                server.command(b"h", "held")
+                assert tls.write(upload) == len(upload)
+                bio_send_close(wire, tls, outgoing)
+                peer.sendall(b"250 queued response\r\n")
+                server.proc.stdin.write(b"g")
+
+                # The client must finish before the origin reads or closes.
+                bio_unwrap(tls, receive)
+                assert wire.recv(1) == b"", "response continued after close_notify"
+                expect(peer, upload)
+                assert peer.recv(1) == b"", "expected FIN after the complete upload"
+        server.settled()
+        server.drain()
+        server.stopped(clean=(0, 1))
+        print("PASS TLS 1.2 client-first close preserves upload with queued response", flush=True)
+
+
 def check_interruptions(binary, base, leaves, *, ipv6=False):
     with ExitStack() as stack:
         origins = listener(stack, ipv6=ipv6), listener(stack, ipv6=ipv6)
@@ -738,6 +756,7 @@ def run(binary, rounds):
         rotated = [issue(replacement / host, host)[0] for host in (POP, SMTP)]
         assert all(old != new for old, new in zip(leaves, rotated))
         check_direct(binary, base, leaves)
+        check_queued_response(binary, base, leaves)
         check_interruptions(binary, base, leaves)
         check_inherited_options(binary, base, leaves)
         check_expiry(binary, base, leaves)

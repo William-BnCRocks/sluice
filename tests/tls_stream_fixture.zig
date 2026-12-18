@@ -90,6 +90,10 @@ fn serve(init: std.process.Init, ports: [4]u16, idle: u32, drain: u32, ipv6: boo
     while (true) {
         if (try std.posix.poll(&input, 0) != 0) {
             switch (try command()) {
+                'h' => {
+                    try reply(io, "held", .{});
+                    if (try command() != 'g') return error.UnexpectedCommand;
+                },
                 'x' => {
                     var stale = stamps[0];
                     stale[0] ^= 1;

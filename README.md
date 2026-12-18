@@ -246,10 +246,12 @@ several listeners, call `step(io, 0)` on each in turn or use short bounded waits
 five minutes without activity. If the client sends `close_notify` first,
 the relay forwards all request bytes already received to a healthy upstream
 before half-closing its write side. With TLS 1.2 the relay promptly returns
-`close_notify` without waiting for the upstream reply. TLS 1.3 allows the
-relay to keep the response direction open. If the client disappears without
-`close_notify`, the relay requests a TCP reset so the service can detect
-incomplete input.
+`close_notify` and closes the client connection. To preserve upload bytes
+still in flight, it reads and discards any remaining upstream response
+until upstream EOF or until `shutdown_ms` elapses after the last write.
+TLS 1.3 allows the relay to keep the response direction open. If the client
+disappears without `close_notify`, the relay requests a TCP reset so the
+service can detect incomplete input.
 
 On upstream EOF, the relay sends `close_notify` and keeps accepting
 application bytes from the client, including bytes already in flight.
