@@ -178,6 +178,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--unknown-sni")) {
             const policy_str = (try nextOperand(&args)) orelse return error.MissingUnknownSniPolicy;
             cfg.unknown_sni = try ingress.parseUnknownSniPolicy(policy_str);
+        } else if (std.mem.eql(u8, arg, "--tls-min-version")) {
+            const version_str = (try nextOperand(&args)) orelse return error.MissingTlsMinVersion;
+            cfg.tls_min_version = try ingress.parseTlsMinVersion(version_str);
         }
     }
 
@@ -199,7 +202,7 @@ pub fn main(init: std.process.Init) !void {
                 "                     [--start-paused] [--drain-timeout-ms <n>]\n" ++
                 "                     [--http-redirect-port <port>] [--h3-probe <port> <path>]\n" ++
                 "                     [--otlp-endpoint http[s]://<host>[:port][/path]] [--otlp-timeout-ms <n>]\n" ++
-                "                     [--unknown-sni <default|reject-uncovered>]\n" ++
+                "                     [--unknown-sni <default|reject-uncovered>] [--tls-min-version <1.2|1.3>]\n" ++
                 "  --workers          worker count for the /admin/io/offload simulation (one TCP pump)\n" ++
                 "  --h3-max           HTTP/3 request limit (0 disables UDP for HTTP/3, --h3-once sets 1)\n" ++
                 "  --io-timeout-ms    proxy I/O timeout in ms (default 5000, connect capped at 1000)\n" ++
@@ -210,6 +213,7 @@ pub fn main(init: std.process.Init) !void {
                 "  --acme-server      HTTPS issuer at localhost or IPv4 host:port, directory path /directory\n" ++
                 "  --acme-ca-file     PEM trust roots for the issuer connection\n" ++
                 "  --unknown-sni      TCP TLS unknown-SNI policy (cannot combine non-default with --h3-max > 0)\n" ++
+                "  --tls-min-version  lowest TCP TLS version (default 1.3; 1.2 adds ECDHE AEAD suites, HTTP/3 stays 1.3)\n" ++
                 "  --cors-origin      one exact origin or *, printable ASCII without spaces, at most {d} bytes\n" ++
                 "  --mtls-dir              generate a loopback test CA, server identity and client identity into <dir>\n" ++
                 "  --mtls-provisioned-dir  read ca.pem (client CA), server.crt (leaf and issuers) and server.key from <dir>;\n" ++

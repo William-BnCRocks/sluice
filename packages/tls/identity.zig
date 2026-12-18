@@ -1,6 +1,7 @@
 //! identity: Deterministic, domain-separated public identity digests for AWS-LC
 //! server TLS contexts. Measures only installed public material (leaf and extra
-//! chain DER digests, effective client-auth verify policy, verification params,
+//! chain DER digests, a protocol version floor below TLS 1.3 with its cipher
+//! suites, effective client-auth verify policy, verification params,
 //! effective trust store object sequence, and client CA hint wire order); never
 //! touches private keys or session secrets, and fails closed when relevant
 //! policy cannot be measured.
@@ -23,6 +24,9 @@ pub const max_trust_store_objects: usize = 512;
 
 /// Maximum distinguished names hashed from `SSL_CTX_get_client_CA_list`.
 pub const max_client_ca_names: usize = 512;
+
+/// Maximum cipher suites hashed for a context that accepts versions below TLS 1.3.
+pub const max_cipher_suites: usize = 64;
 
 fn updateU32(hasher: *std.crypto.hash.sha2.Sha256, value: u32) void {
     var buf: [4]u8 = undefined;
@@ -71,6 +75,10 @@ fn hashX509Name(name: *const c.X509_NAME) Error![32]u8 {
 /// public identity and effective client-auth/trust policy of a server `SSL_CTX`:
 /// - Leaf certificate DER SHA-256
 /// - Extra chain certificate DER SHA-256s in wire presentation order
+/// - Protocol version range and configured cipher suite IDs in preference
+///   order, only when the context is not pinned to TLS 1.3 alone, so a
+///   TLS 1.3-only context keeps the same digest it had before the range was
+///   measured while contexts with different floors never share a digest
 /// - Effective client verification mode, verify depth, `SSL_CTX` & `X509_STORE`
 ///   verification parameters, trust store objects (X.509 certificates and CRLs)
 ///   in AWS-LC's effective sorted lookup order (preserving priority and
@@ -80,7 +88,8 @@ fn hashX509Name(name: *const c.X509_NAME) Error![32]u8 {
 ///   verification is enabled)
 ///
 /// Fails closed with `error.IdentityUnavailable` when TLS is disabled, no leaf
-/// is installed, unrecognized verify flags, explicit check-time verification
+/// is installed, the cipher suite list cannot be read or exceeds its bound,
+/// unrecognized verify flags, explicit check-time verification
 /// (`X509_V_FLAG_USE_CHECK_TIME`), or unmeasurable callbacks are set, an
 /// unknown or null store object is present, or bounded limits are exceeded.
 /// Readback does not mutate the live `X509_STORE` stack.
@@ -112,7 +121,10 @@ pub fn serverCtxDigest(ctx_raw: *const anyopaque) Error![32]u8 {
         }
     }
 
-    // 3. Effective client authentication mode and trust policy.
+    // 3. Protocol version range, measured only when it differs from TLS 1.3 alone.
+    try updateProtocolPolicy(&hasher, ctx);
+
+    // 4. Effective client authentication mode and trust policy.
     const verify_mode = c.SSL_CTX_get_verify_mode(ctx);
     const known_flags: c_int = c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT | c.SSL_VERIFY_CLIENT_ONCE;
     if ((verify_mode & ~known_flags) != 0) return error.IdentityUnavailable;
@@ -226,6 +238,31 @@ pub fn serverCtxDigest(ctx_raw: *const anyopaque) Error![32]u8 {
     }
 
     return hasher.finalResult();
+}
+
+fn updateProtocolPolicy(hasher: *std.crypto.hash.sha2.Sha256, ctx: *const c.SSL_CTX) Error!void {
+    // Zero reports the library default bound; measure the bound it stands for.
+    const raw_min = c.SSL_CTX_get_min_proto_version(ctx);
+    const raw_max = c.SSL_CTX_get_max_proto_version(ctx);
+    const min_version: u16 = if (raw_min == 0) c.TLS1_VERSION else raw_min;
+    const max_version: u16 = if (raw_max == 0) c.TLS1_3_VERSION else raw_max;
+    if (min_version == c.TLS1_3_VERSION and max_version == c.TLS1_3_VERSION) return;
+
+    hasher.update("protocol_versions\x00");
+    updateU32(hasher, min_version);
+    updateU32(hasher, max_version);
+    if (min_version >= c.TLS1_3_VERSION) return;
+
+    // Cipher suites only apply to versions below TLS 1.3.
+    const ciphers = c.SSL_CTX_get_ciphers(ctx) orelse return error.IdentityUnavailable;
+    const count = c.sk_SSL_CIPHER_num(ciphers);
+    if (count == 0 or count > max_cipher_suites) return error.IdentityUnavailable;
+    hasher.update("cipher_suites\x00");
+    updateU32(hasher, @intCast(count));
+    for (0..count) |i| {
+        const cipher = c.sk_SSL_CIPHER_value(ciphers, i) orelse return error.IdentityUnavailable;
+        updateU32(hasher, c.SSL_CIPHER_get_protocol_id(cipher));
+    }
 }
 
 const TestHelpers = if (build_options.enable_tls) struct {
@@ -594,4 +631,68 @@ test "serverCtxDigest distinguishes reordered same-subject anchors, preserves du
     _ = try serverCtxDigest(ctx_many_hints);
     try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_add_client_CA(ctx_many_hints, shared_ca_a.cert));
     try std.testing.expectError(error.IdentityUnavailable, serverCtxDigest(ctx_many_hints));
+}
+
+test "serverCtxDigest keeps the TLS 1.3-only layout and separates protocol floors and TLS 1.2 cipher suites" {
+    const ctx_mod = @import("ctx.zig");
+    if (comptime !build_options.enable_tls) return;
+
+    const leaf = try TestHelpers.createSelfSigned(30, "floor.example");
+    defer c.X509_free(leaf);
+    var leaf_digest: [32]u8 = undefined;
+    var leaf_digest_len: c_uint = 0;
+    try std.testing.expectEqual(@as(c_int, 1), c.X509_digest(leaf, c.EVP_sha256(), &leaf_digest, &leaf_digest_len));
+
+    const raw_13 = try ctx_mod.createServerCtx(.{});
+    defer ctx_mod.freeCtx(raw_13);
+    const ctx_13: *c.SSL_CTX = @ptrCast(@alignCast(raw_13));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(ctx_13, leaf));
+
+    // A TLS 1.3-only context hashes exactly the fields measured before protocol ranges were.
+    var legacy = std.crypto.hash.sha2.Sha256.init(.{});
+    legacy.update(server_ctx_domain);
+    legacy.update("leaf_sha256\x00");
+    legacy.update(&leaf_digest);
+    legacy.update("chain_sha256\x00");
+    updateU32(&legacy, 0);
+    legacy.update("client_auth\x00");
+    legacy.update(&.{0});
+    const d_13 = try serverCtxDigest(ctx_13);
+    try std.testing.expectEqual(legacy.finalResult(), d_13);
+
+    const raw_12 = try ctx_mod.createServerCtx(.{ .min_version = .tls1_2 });
+    defer ctx_mod.freeCtx(raw_12);
+    const ctx_12: *c.SSL_CTX = @ptrCast(@alignCast(raw_12));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(ctx_12, leaf));
+    const d_12 = try serverCtxDigest(ctx_12);
+    try std.testing.expect(!std.mem.eql(u8, &d_13, &d_12));
+    try std.testing.expectEqual(d_12, try serverCtxDigest(ctx_12));
+
+    // Same floor with a different TLS 1.2 cipher order or set changes the digest.
+    const raw_alt = try ctx_mod.createServerCtx(.{
+        .min_version = .tls1_2,
+        .tls12_cipher_list = "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256",
+    });
+    defer ctx_mod.freeCtx(raw_alt);
+    const ctx_alt: *c.SSL_CTX = @ptrCast(@alignCast(raw_alt));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_use_certificate(ctx_alt, leaf));
+    const d_alt = try serverCtxDigest(ctx_alt);
+    try std.testing.expect(!std.mem.eql(u8, &d_12, &d_alt));
+    try std.testing.expect(!std.mem.eql(u8, &d_13, &d_alt));
+
+    // Raising the floor back to TLS 1.3 restores the TLS 1.3-only digest.
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_set_min_proto_version(ctx_12, c.TLS1_3_VERSION));
+    try std.testing.expectEqual(d_13, try serverCtxDigest(ctx_12));
+
+    // A default maximum measures as TLS 1.3, and a lowered maximum is measured.
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_set_min_proto_version(ctx_12, c.TLS1_2_VERSION));
+    try std.testing.expectEqual(d_12, try serverCtxDigest(ctx_12));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_set_max_proto_version(ctx_12, c.TLS1_3_VERSION));
+    try std.testing.expectEqual(d_12, try serverCtxDigest(ctx_12));
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_set_max_proto_version(ctx_12, c.TLS1_2_VERSION));
+    try std.testing.expect(!std.mem.eql(u8, &d_12, &try serverCtxDigest(ctx_12)));
+
+    // An explicit TLS 1.3 maximum on a TLS 1.3 floor keeps the TLS 1.3-only digest.
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_CTX_set_max_proto_version(ctx_13, c.TLS1_3_VERSION));
+    try std.testing.expectEqual(d_13, try serverCtxDigest(ctx_13));
 }
