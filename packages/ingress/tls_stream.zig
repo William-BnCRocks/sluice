@@ -96,17 +96,8 @@ fn isUnspecified(ip: net.IpAddress) bool {
 
 /// Family, address, port and IPv6 scope; flow labels are ignored.
 fn endpointEql(a: net.IpAddress, b: net.IpAddress) bool {
-    return switch (a) {
-        .ip4 => |x| switch (b) {
-            .ip4 => |y| x.port == y.port and std.mem.eql(u8, &x.bytes, &y.bytes),
-            .ip6 => false,
-        },
-        .ip6 => |x| switch (b) {
-            .ip4 => false,
-            .ip6 => |y| x.port == y.port and std.mem.eql(u8, &x.bytes, &y.bytes) and
-                x.interface.index == y.interface.index,
-        },
-    };
+    // IpAddress.eql compares family, bytes and port. Adoption also requires the exact interface.
+    return a.eql(&b) and (a != .ip6 or a.ip6.interface.index == b.ip6.interface.index);
 }
 
 /// Whether `a` and `b` name the same TCP destination. Only link-local scope
@@ -114,17 +105,10 @@ fn endpointEql(a: net.IpAddress, b: net.IpAddress) bool {
 /// ::1%N). An unspecified scope on a link-local address may match any
 /// interface, so it is treated as the same destination.
 fn sameDestination(a: net.IpAddress, b: net.IpAddress) bool {
-    return switch (a) {
-        .ip4 => |x| switch (b) {
-            .ip4 => |y| x.eql(y),
-            .ip6 => false,
-        },
-        .ip6 => |x| switch (b) {
-            .ip4 => false,
-            .ip6 => |y| x.eql(y) and (!x.isLinkLocal() or x.interface.isNone() or
-                y.interface.isNone() or x.interface.index == y.interface.index),
-        },
-    };
+    if (!a.eql(&b)) return false;
+    if (a != .ip6 or !a.ip6.isLinkLocal()) return true;
+    return a.ip6.interface.isNone() or b.ip6.interface.isNone() or
+        a.ip6.interface.index == b.ip6.interface.index;
 }
 
 const Coverage = enum { no, yes, if_local };

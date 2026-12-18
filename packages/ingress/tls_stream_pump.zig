@@ -76,16 +76,18 @@ pub const StepTime = struct {
     }
 };
 
-/// Ordinary transfers share the wake time. Only a hard drain needs a fresh
-/// sample before each session and between transfer rounds.
+/// Each active round shares one sample for progress and the hard drain check.
+/// The poll wake time is only for expiring existing deadlines.
 const BatchTime = struct {
     io: std.Io,
     step: StepTime,
-    ready_ns: i64,
 
-    fn drainDue(self: *const BatchTime) bool {
-        const stop = self.step.drain_deadline_ns orelse return false;
-        return self.step.sample(self.io) >= stop;
+    fn checkedSample(self: *const BatchTime) error{DrainDue}!i64 {
+        const now_ns = self.step.sample(self.io);
+        if (self.step.drain_deadline_ns) |stop| {
+            if (now_ns >= stop) return error.DrainDue;
+        }
+        return now_ns;
     }
 };
 
@@ -97,7 +99,7 @@ const Phase = enum(u8) {
     free,
     /// TLS handshake with the client; bounded by `handshake_ms` from accept.
     handshake,
-    /// Origin dial in progress; bounded by `connect_ms` from handshake completion.
+    /// Origin dial in progress; bounded by `connect_ms` from dial start.
     connecting,
     /// Forwarding is bounded by `idle_ms`. Only a quiet half-close also
     /// observes `shutdown_ms`.
@@ -454,13 +456,9 @@ pub fn Pump(comptime capacity: usize) type {
                 ready = self.poll.wait(timeout);
             }
 
-            // Even a zero-budget poll can cross a deadline.
-            const ready_ns = time.sample(io);
-            // Readiness and the drain deadline can arrive together. Never let
-            // a late wake deliver another chunk to either socket.
-            if (time.drain_deadline_ns) |stop| {
-                if (ready_ns >= stop) return self.forceDrain();
-            }
+            // Even a zero-budget poll can cross a deadline. Drain wins over readiness.
+            const batch: BatchTime = .{ .io = io, .step = time };
+            const ready_ns = batch.checkedSample() catch return self.forceDrain();
             if (ready_ns > now_ns) self.expire(timeouts, ready_ns);
             var listener_ready = false;
             if (ready > 0) {
@@ -488,7 +486,6 @@ pub fn Pump(comptime capacity: usize) type {
                 }
             }
 
-            const batch: BatchTime = .{ .io = io, .step = time, .ready_ns = ready_ns };
             for (&self.sessions) |*s| {
                 if (s.phase == .free or !s.wake) continue;
                 self.service(s, upstream, &batch) catch return self.forceDrain();
@@ -553,7 +550,6 @@ pub fn Pump(comptime capacity: usize) type {
         }
 
         fn service(self: *Self, s: *Session, upstream: std.Io.net.IpAddress, batch: *const BatchTime) error{DrainDue}!void {
-            if (batch.drainDue()) return error.DrainDue;
             const done = self.drive(s, upstream, batch) catch |err| {
                 switch (err) {
                     error.DrainDue => return error.DrainDue,
@@ -576,7 +572,7 @@ pub fn Pump(comptime capacity: usize) type {
 
         /// Moves bounded work for one session. Returns true once both directions completed.
         fn drive(self: *Self, s: *Session, upstream: std.Io.net.IpAddress, batch: *const BatchTime) (SessionError || error{DrainDue})!bool {
-            const now_ns = batch.ready_ns;
+            var now_ns = try batch.checkedSample();
             if (s.client_err) return error.ClientFailed;
             if (s.phase == .connecting) {
                 if (s.origin_wr or s.origin_err) switch (nb_connect.pollConnectNonBlocking(s.origin)) {
@@ -588,11 +584,14 @@ pub fn Pump(comptime capacity: usize) type {
 
             var round: u8 = 0;
             while (round < rounds_per_step_max) : (round += 1) {
-                if (round != 0 and batch.drainDue()) return error.DrainDue;
+                if (round != 0) now_ns = try batch.checkedSample();
                 var moved = try self.readClient(s, now_ns);
                 if (s.phase == .handshake) {
                     switch (s.tls.stepHandshake()) {
                         .ready => {
+                            // Handshaking can cross the drain deadline. Keep the
+                            // dial sample for all subsequent work in this round.
+                            now_ns = try batch.checkedSample();
                             try s.dial(upstream, now_ns);
                             moved = true;
                         },

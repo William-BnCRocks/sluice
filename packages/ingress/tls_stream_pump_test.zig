@@ -170,6 +170,15 @@ const StepClock = struct {
     }
 };
 
+fn waitReady(sock: SocketHandle, interest: enum { read, write }) !void {
+    var p: poller.Poller(1) = .{};
+    try std.testing.expect(p.add(sock, 0, interest == .read, interest == .write));
+    for (0..ticks_max) |_| {
+        if (p.wait(1) != 0) break;
+    } else return error.Stalled;
+    try std.testing.expect(if (interest == .read) p.entry(0).readable else p.entry(0).writable);
+}
+
 fn Harness(comptime capacity: usize) type {
     return struct {
         const Self = @This();
@@ -281,6 +290,23 @@ fn Harness(comptime capacity: usize) type {
 
         fn connect(self: *Self) !TestClient {
             return TestClient.init(self.cli_ctx, self.front.boundIp());
+        }
+
+        /// Stage the client's TLS 1.3 Finished in the server BIO so the next
+        /// round can dial without depending on TCP fragmentation or timing.
+        fn stageClientFinished(self: *Self, client: *TestClient) !void {
+            for (0..ticks_max) |_| {
+                try self.step(1);
+                client.io();
+                if (client.failed) return error.ClientFailed;
+                if (client.established()) break;
+            } else return error.Stalled;
+            const s = &self.pump.sessions[0];
+            try std.testing.expect(s.phase == .handshake);
+            const n = client.pipe.drainCiphertext(&client.wire);
+            try std.testing.expect(n > 0);
+            try std.testing.expectEqual(n, s.tls.feedRaw(client.wire[0..n]));
+            s.again = true;
         }
 
         /// Steps until the client is established and the origin accepted the dial.
@@ -714,11 +740,14 @@ test "each handshake starts at its own accept within a busy step" {
     try std.testing.expectEqual(a, h.pump.sessions[0].phase_start_ns);
     try std.testing.expectEqual(b, h.pump.sessions[1].phase_start_ns);
 
-    // A normal continuation only samples at wake. A stale start would
-    // already have expired both handshakes here.
+    // Sleeping slots need only the wake sample. A continuation adds just
+    // one round sample and cannot refresh activity without progress.
     h.now_ns = b;
-    h.pump.sessions[0].again = true;
     try h.stepWithClock(&.{b}, null);
+    try std.testing.expectEqual(@as(usize, 2), h.pump.activeCount());
+    h.pump.sessions[0].again = true;
+    try h.stepWithClock(&.{ b, b + 1 }, null);
+    try std.testing.expectEqual(a, h.pump.sessions[0].last_activity_ns);
     try std.testing.expectEqual(@as(usize, 2), h.pump.activeCount());
     h.now_ns = a + 200 * std.time.ns_per_ms;
     try h.step(0);
@@ -726,6 +755,118 @@ test "each handshake starts at its own accept within a busy step" {
     h.now_ns = b + 200 * std.time.ns_per_ms;
     try h.step(0);
     try std.testing.expectEqualDeep(driver.Stats{ .accepted = 2, .handshake_timeouts = 2 }, h.pump.stats());
+}
+
+test "a busy step starts connect at dial and idle at connect completion" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(1) = undefined;
+    try h.init();
+    defer h.deinit();
+    h.timeouts = .{ .connect_ms = 5, .idle_ms = 5 };
+    var client = try h.connect();
+    defer client.deinit();
+    try h.stageClientFinished(&client);
+    const s = &h.pump.sessions[0];
+
+    // Queue a real write alongside handshake completion, even without session
+    // tickets. The pump still needs to observe .ready and start the dial.
+    try std.testing.expect(s.tls.stepHandshake() == .ready);
+    try std.testing.expect(try s.tls.tryWriteRecord("hello"));
+    const dial = h.now_ns + 6 * std.time.ns_per_ms;
+    try h.stepWithClock(&.{ h.now_ns, h.now_ns + 1, dial, dial + 1 }, null);
+    try std.testing.expect(s.phase == .connecting or s.phase == .open);
+    if (s.phase == .connecting) try std.testing.expectEqual(dial, s.phase_start_ns);
+    try std.testing.expectEqual(dial, s.last_activity_ns);
+
+    // Replay writable completion even on platforms with synchronous loopback
+    // connects. A wake-based connect deadline would already have expired.
+    try waitReady(s.origin, .write);
+    if (s.phase == .open) {
+        s.phase = .connecting;
+        s.phase_start_ns = dial;
+    }
+    h.now_ns = dial + 1;
+    const opened = dial + 5 * std.time.ns_per_ms - 1;
+    try h.stepWithClock(&.{ h.now_ns, opened }, null);
+    try std.testing.expect(s.phase == .open);
+    try std.testing.expectEqual(opened, s.last_activity_ns);
+    h.now_ns = opened + 5 * std.time.ns_per_ms - 1;
+    try h.step(0);
+    try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+    h.now_ns += 1;
+    try h.step(0);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .idle_timeouts = 1 }, h.pump.stats());
+}
+
+test "drain reached during the final handshake round prevents dialing" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(1) = undefined;
+    try h.init();
+    defer h.deinit();
+    var client = try h.connect();
+    defer client.deinit();
+    try h.stageClientFinished(&client);
+    h.accepting = false;
+    const stop = h.now_ns + 2;
+    try h.stepWithClock(&.{ h.now_ns, stop - 1, stop }, stop);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .forced_drain = 1 }, h.pump.stats());
+    switch (poller.acceptPeerNonBlocking(h.origin_listener.handle())) {
+        .would_block => {},
+        .accepted => |peer| {
+            poller.closeSocket(peer.handle);
+            return error.UnexpectedDial;
+        },
+        .err => return error.AcceptFailed,
+    }
+}
+
+test "FIN and delivered writes start fresh shutdown waits while raw input refreshes only idle" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    var h: Harness(1) = undefined;
+    try h.init();
+    defer h.deinit();
+    h.timeouts.shutdown_ms = 5;
+    var client = try h.connect();
+    defer client.deinit();
+    var origin: Origin = .{};
+    defer origin.close();
+    try h.establish(&client, &origin);
+    const s = &h.pump.sessions[0];
+    try waitReady(s.origin, .write);
+    try h.step(0);
+    try std.testing.expect(s.phase == .open);
+
+    // Separate FIN from delivery of the queued close_notify.
+    s.client_wr_blocked = true;
+    poller.shutdownWrite(origin.sock);
+    try waitReady(s.origin, .read);
+    const fin = h.now_ns + 6 * std.time.ns_per_ms;
+    try h.stepWithClock(&.{ h.now_ns, fin, fin + 1 }, null);
+    try std.testing.expect(s.origin_eof and s.down_off < s.down_len);
+    try std.testing.expectEqual(fin, s.shutdown_start_ns);
+    try std.testing.expectEqual(h.now_ns, s.last_activity_ns);
+
+    h.now_ns = fin + 1;
+    const delivered = h.now_ns + 6 * std.time.ns_per_ms;
+    try waitReady(s.client, .write);
+    try h.stepWithClock(&.{ h.now_ns, delivered, delivered + 1 }, null);
+    try std.testing.expectEqual(s.down_len, s.down_off);
+    try std.testing.expectEqual(delivered, s.shutdown_start_ns);
+    try std.testing.expectEqual(delivered, s.last_activity_ns);
+
+    h.now_ns = delivered + 1;
+    try std.testing.expect(poller.sendNonBlocking(client.sock, "\x17") == .bytes);
+    try waitReady(s.client, .read);
+    const received = delivered + 4 * std.time.ns_per_ms;
+    try h.stepWithClock(&.{ h.now_ns, received, received + 1 }, null);
+    try std.testing.expectEqual(received, s.last_activity_ns);
+    try std.testing.expectEqual(delivered, s.shutdown_start_ns);
+    h.now_ns = delivered + 5 * std.time.ns_per_ms - 1;
+    try h.step(0);
+    try std.testing.expectEqual(@as(usize, 1), h.pump.activeCount());
+    h.now_ns += 1;
+    try h.step(0);
+    try std.testing.expectEqualDeep(driver.Stats{ .accepted = 1, .shutdown_timeouts = 1 }, h.pump.stats());
 }
 
 test "idle expiry wins over readable client data on a zero-budget poll" {
@@ -747,12 +888,7 @@ test "idle expiry wins over readable client data on a zero-budget poll" {
 
         try std.testing.expectEqual(@as(usize, 4), client.write("late"));
         client.io();
-        var readable: poller.Poller(1) = .{};
-        try std.testing.expect(readable.add(session.client, 0, true, false));
-        for (0..ticks_max) |_| {
-            if (readable.wait(1) != 0) break;
-        } else return error.Stalled;
-        try std.testing.expect(readable.entry(0).readable);
+        try waitReady(session.client, .read);
 
         // Replay a round-limit continuation to force the positive wait budget to zero.
         session.again = wait_ms != 0;
