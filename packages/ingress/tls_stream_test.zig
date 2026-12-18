@@ -32,6 +32,21 @@ const Pem = struct {
         self.key = try pki.x509.exportKeyPem(leaf.pkey, &self.key_buf);
     }
 
+    /// A leaf valid for an hour followed by an issuer that expires after `issuer_ttl` seconds.
+    fn issueChained(self: *Pem, san: [*:0]const u8, serial: c_long, issuer_ttl: c_long) !void {
+        var issuer = try pki.x509.generateCa("stream issuer", null, serial, issuer_ttl);
+        defer issuer.deinit();
+        var leaf = try pki.x509.issueLeaf(&issuer, sni_host, san, .server_auth, serial + 1, 3600);
+        defer leaf.deinit();
+        const leaf_pem = try pki.x509.exportCertPem(leaf.cert, &self.cert_buf);
+        var issuer_buf: [2048]u8 = undefined;
+        const issuer_pem = try pki.x509.exportCertPem(issuer.cert, &issuer_buf);
+        if (leaf_pem.len + issuer_pem.len > self.cert_buf.len) return error.NoSpaceLeft;
+        @memcpy(self.cert_buf[leaf_pem.len..][0..issuer_pem.len], issuer_pem);
+        self.cert = self.cert_buf[0 .. leaf_pem.len + issuer_pem.len];
+        self.key = try pki.x509.exportKeyPem(leaf.pkey, &self.key_buf);
+    }
+
     fn wipe(self: *Pem) void {
         std.crypto.secureZero(u8, &self.key_buf);
     }
@@ -258,7 +273,7 @@ test "bound listener starts paused, accepts nothing until activated, and pauses 
     try t.expectEqual(@as(usize, 0), a.activeCount());
     try t.expectEqual(@as(usize, 0), b.activeCount());
 
-    try a.activate(try a.stamp());
+    try a.activate(io, try a.stamp());
     try stepUntilActive(io, a, 1);
     try stepBoth(io, a, b, 10);
     try t.expectEqual(@as(usize, 0), b.activeCount());
@@ -269,16 +284,16 @@ test "bound listener starts paused, accepts nothing until activated, and pauses 
     defer late.close(io);
     try stepBoth(io, a, b, 10);
     try t.expectEqual(@as(usize, 1), a.activeCount());
-    try b.activate(try b.stamp());
+    try b.activate(io, try b.stamp());
     try stepUntilActive(io, b, 1);
     try t.expectEqual(@as(usize, 1), a.activeCount());
-    try a.activate(try a.stamp());
+    try a.activate(io, try a.stamp());
     try stepUntilActive(io, a, 2);
 
     // Each listener's stamp is bound to its own name and endpoint.
     try t.expect(!std.mem.eql(u8, &(try a.stamp()), &(try b.stamp())));
     a.pause();
-    try t.expectError(error.StampMismatch, a.activate(try b.stamp()));
+    try t.expectError(error.StampMismatch, a.activate(io, try b.stamp()));
 }
 
 test "independent preparations on one inherited socket share a stamp and hand over by drain" {
@@ -308,7 +323,7 @@ test "independent preparations on one inherited socket share a stamp and hand ov
     try t.expectEqual(try old.stamp(), try new.stamp());
     try t.expectEqualDeep(shared.ip(), new.boundIp());
 
-    try old.activate(try old.stamp());
+    try old.activate(io, try old.stamp());
     var first = try core_io.os_driver.TcpStream.connectIp(io, shared.ip());
     try stepUntilActive(io, old, 1);
     try stepBoth(io, old, new, 5);
@@ -316,11 +331,11 @@ test "independent preparations on one inherited socket share a stamp and hand ov
 
     // Hand over: the candidate is activated with the stamp measured on the old
     // generation, then the old one drains; new sessions reach only the candidate.
-    try new.activate(try old.stamp());
+    try new.activate(io, try old.stamp());
     old.beginDrain(io);
     try t.expect(!core_io.listen_fds.isFdOpenPosix(old_fd) or old_fd == new_fd);
     try t.expect(!old.isDrained());
-    try t.expectError(error.Draining, old.activate(try old.stamp()));
+    try t.expectError(error.Draining, old.activate(io, try old.stamp()));
     old.pause();
     var second = try core_io.os_driver.TcpStream.connectIp(io, shared.ip());
     defer second.close(io);
@@ -385,8 +400,8 @@ test "stamp changes with every identity input and activation refuses a changed i
         seen[i] = try other.stamp();
         try t.expect(!std.mem.eql(u8, &seen[i], &expected));
         for (seen[0..i]) |prev| try t.expect(!std.mem.eql(u8, &prev, &seen[i]));
-        try t.expectError(error.StampMismatch, candidate.activate(seen[i]));
-        try t.expectError(error.StampMismatch, other.activate(expected));
+        try t.expectError(error.StampMismatch, candidate.activate(io, seen[i]));
+        try t.expectError(error.StampMismatch, other.activate(io, expected));
     }
 
     // A refused activation leaves the candidate paused.
@@ -394,8 +409,102 @@ test "stamp changes with every identity input and activation refuses a changed i
     defer client.close(io);
     for (0..10) |_| try candidate.step(io, 5);
     try t.expectEqual(@as(usize, 0), candidate.activeCount());
-    try candidate.activate(expected);
+    try candidate.activate(io, expected);
     try stepUntilActive(io, candidate, 1);
+}
+
+test "activation rechecks certificate validity at the current wall time" {
+    if (comptime !build_options.enable_tls) return error.SkipZigTest;
+    const io = t.io;
+    var pem: Pem = .{};
+    defer pem.wipe();
+    try pem.issue(sni_host, "DNS:svc.test", 20);
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    const expired = now + 7200;
+    const rolled_back = now - 3600;
+
+    const old = try t.allocator.create(Listener);
+    defer t.allocator.destroy(old);
+    try old.initInPlace(io, config("old", loopback(0)), null, pem.cert, pem.key);
+    defer old.deinit(io);
+    const old_stamp = try old.stamp();
+    try old.activate(io, old_stamp);
+
+    // A prepared candidate with a matching stamp is refused once its leaf is
+    // expired or not yet valid, and stays paused.
+    const cand = try t.allocator.create(Listener);
+    defer t.allocator.destroy(cand);
+    try cand.initInPlace(io, config("cand", loopback(0)), null, pem.cert, pem.key);
+    defer cand.deinit(io);
+    const expected = try cand.stamp();
+    old.pause();
+    for ([_]i64{ expired, rolled_back }) |epoch| {
+        cand.test_wall_epoch = epoch;
+        try t.expectError(error.CertNotCurrentlyValid, cand.activate(io, expected));
+        try t.expectEqual(expected, try cand.stamp());
+        try t.expectError(error.StampMismatch, cand.activate(io, old_stamp));
+    }
+    var refused = try core_io.os_driver.TcpStream.connectIp(io, cand.boundIp());
+    defer refused.close(io);
+    for (0..10) |_| try cand.step(io, 5);
+    try t.expectEqual(@as(usize, 0), cand.activeCount());
+
+    // Rollback: the valid old generation resumes and serves.
+    try old.activate(io, old_stamp);
+    var client = try core_io.os_driver.TcpStream.connectIp(io, old.boundIp());
+    defer client.close(io);
+    try stepUntilActive(io, old, 1);
+
+    // Resuming is checked too; a refused resume leaves the listener paused.
+    cand.test_wall_epoch = null;
+    try cand.activate(io, expected);
+    cand.pause();
+    cand.test_wall_epoch = expired;
+    try t.expectError(error.CertNotCurrentlyValid, cand.activate(io, expected));
+    for (0..10) |_| try cand.step(io, 5);
+    try t.expectEqual(@as(usize, 0), cand.activeCount());
+
+    // An expired issuer in the chain is refused although the leaf is current.
+    var chained: Pem = .{};
+    defer chained.wipe();
+    try chained.issueChained("DNS:svc.test", 21, 600);
+    const chain_l = try t.allocator.create(Listener);
+    defer t.allocator.destroy(chain_l);
+    try chain_l.initInPlace(io, config("chain", loopback(0)), null, chained.cert, chained.key);
+    defer chain_l.deinit(io);
+    const chain_stamp = try chain_l.stamp();
+    chain_l.test_wall_epoch = now + 1800;
+    try t.expectError(error.CertNotCurrentlyValid, chain_l.activate(io, chain_stamp));
+    chain_l.test_wall_epoch = now;
+    try chain_l.activate(io, chain_stamp);
+
+    // The SNI entry is measured and checked apart from the default: replacing
+    // it breaks the measured stamp, and an expired entry is refused even when
+    // its new stamp matches and the default is current.
+    var other: Pem = .{};
+    defer other.wipe();
+    try other.issueChained("DNS:svc.test", 23, 600);
+    var leaf_only: Pem = .{};
+    defer leaf_only.wipe();
+    try leaf_only.issue(sni_host, "DNS:svc.test", 25);
+    const mixed = try t.allocator.create(Listener);
+    defer t.allocator.destroy(mixed);
+    try mixed.initInPlace(io, config("mixed", loopback(0)), null, leaf_only.cert, leaf_only.key);
+    defer mixed.deinit(io);
+    const mixed_stamp = try mixed.stamp();
+    _ = try mixed.ctx.setSniPem(sni_host, other.cert, other.key, now);
+    try t.expectError(error.StampMismatch, mixed.activate(io, mixed_stamp));
+    const remeasured = try mixed.stamp();
+    mixed.test_wall_epoch = now + 1800;
+    try t.expectError(error.CertNotCurrentlyValid, mixed.activate(io, remeasured));
+    mixed.test_wall_epoch = now;
+    try mixed.activate(io, remeasured);
+
+    // Draining keeps precedence and is never reactivated.
+    cand.beginDrain(io);
+    try t.expectError(error.Draining, cand.activate(io, expected));
+    cand.test_wall_epoch = null;
+    try t.expectError(error.Draining, cand.activate(io, expected));
 }
 
 test "inherited adoption takes only one exact, matching, listening descriptor" {
@@ -495,7 +604,7 @@ test "drain is irreversible and closes remaining sessions at the hard deadline" 
     try idle.step(io, 5);
     try t.expectEqualDeep(tls_stream.Stats{}, idle.stats());
 
-    try l.activate(try l.stamp());
+    try l.activate(io, try l.stamp());
     var client = try core_io.os_driver.TcpStream.connectIp(io, l.boundIp());
     defer client.close(io);
     try stepUntilActive(io, l, 1);
@@ -511,7 +620,7 @@ test "drain is irreversible and closes remaining sessions at the hard deadline" 
     try t.expectEqual(@as(u64, 1), l.stats().forced_drain);
     const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start, std.time.ns_per_ms);
     try t.expect(elapsed_ms < 2000);
-    try t.expectError(error.Draining, l.activate(try l.stamp()));
+    try t.expectError(error.Draining, l.activate(io, try l.stamp()));
     l.pause();
     try t.expect(l.isDrained());
     var buf: [8]u8 = undefined;

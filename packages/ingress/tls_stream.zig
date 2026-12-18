@@ -251,6 +251,8 @@ pub fn Listener(comptime capacity: usize) type {
         name_len: u16,
         sni_buf: [tls_filter.sni_name_bytes_max]u8,
         sni_len: u16,
+        /// Test-only wall clock in epoch seconds for `activate`; absent outside tests.
+        test_wall_epoch: if (builtin.is_test) ?i64 else void,
 
         /// Prepares a paused generation. With `activation` the descriptor named
         /// exactly `config.name` is adopted only once every check has passed;
@@ -276,6 +278,7 @@ pub fn Listener(comptime capacity: usize) type {
             self.drain_timeout_ms = config.drain_timeout_ms;
             self.phase = .paused;
             self.drain_deadline_ns = 0;
+            self.test_wall_epoch = if (builtin.is_test) null else {};
 
             self.ctx = try Context.init(io, .{
                 .enable_h2 = false,
@@ -376,12 +379,36 @@ pub fn Listener(comptime capacity: usize) type {
             return h.finalResult();
         }
 
-        /// Starts accepting once the live stamp equals `expected`.
-        pub fn activate(self: *Self, expected: Stamp) !void {
+        /// Starts accepting once the live stamp equals `expected` and every
+        /// installed public certificate is valid at the current wall time.
+        /// The stamp does not depend on time, so this is checked on each call,
+        /// including when resuming. On any error the phase is unchanged.
+        pub fn activate(self: *Self, io: std.Io, expected: Stamp) !void {
             if (self.phase == .draining) return error.Draining;
             const current = try self.stamp();
             if (!std.crypto.timing_safe.eql(Stamp, current, expected)) return error.StampMismatch;
+            try self.checkIdentityCurrent(self.wallEpoch(io));
             self.phase = .active;
+        }
+
+        fn wallEpoch(self: *const Self, io: std.Io) i64 {
+            if (comptime builtin.is_test) {
+                if (self.test_wall_epoch) |epoch| return epoch;
+            }
+            return std.Io.Clock.real.now(io).toSeconds();
+        }
+
+        /// Applies the setup validity rule to the default context and the SNI
+        /// entry, which the stamp has just confirmed.
+        fn checkIdentityCurrent(self: *const Self, now_epoch: i64) !void {
+            if (comptime !build_options.enable_tls) return error.TlsCoresDisabled;
+            const default_ctx = self.ctx.ssl_ctx orelse return error.IdentityUnavailable;
+            if (!try pki.x509.serverCredentialsValidAt(default_ctx, now_epoch)) return error.CertNotCurrentlyValid;
+            for (&self.ctx.sni_entries) |*entry| {
+                if (!entry.occupied) continue;
+                const sni_ctx = entry.ssl_ctx orelse return error.IdentityUnavailable;
+                if (!try pki.x509.serverCredentialsValidAt(sni_ctx, now_epoch)) return error.CertNotCurrentlyValid;
+            }
         }
 
         /// Stops accepting; established sessions continue.

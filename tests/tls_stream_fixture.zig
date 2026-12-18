@@ -93,7 +93,7 @@ fn serve(init: std.process.Init, ports: [4]u16, idle: u32, drain: u32, ipv6: boo
                 'x' => {
                     var stale = stamps[0];
                     stale[0] ^= 1;
-                    if (listeners[0].activate(stale)) {
+                    if (listeners[0].activate(io, stale)) {
                         return error.StaleStampAccepted;
                     } else |err| switch (err) {
                         error.StampMismatch => try reply(io, "stale", .{}),
@@ -101,7 +101,7 @@ fn serve(init: std.process.Init, ports: [4]u16, idle: u32, drain: u32, ipv6: boo
                     }
                 },
                 'a' => {
-                    for (listeners, stamps) |*listener, stamp| try listener.activate(stamp);
+                    for (listeners, stamps) |*listener, stamp| try listener.activate(io, stamp);
                     try reply(io, "active", .{});
                 },
                 'p' => {
@@ -113,7 +113,7 @@ fn serve(init: std.process.Init, ports: [4]u16, idle: u32, drain: u32, ipv6: boo
                     try reply(io, "pop paused", .{});
                 },
                 'r' => {
-                    try listeners[0].activate(stamps[0]);
+                    try listeners[0].activate(io, stamps[0]);
                     try reply(io, "pop active", .{});
                 },
                 'd' => {

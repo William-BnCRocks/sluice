@@ -227,9 +227,13 @@ refused before an upstream connection is opened.
 For embedded use, allocate each listener at a stable address and drive it
 from one owner. The owner selects the certificate and key, calls
 `initInPlace`, and keeps calling `step` for the lifetime of the listener.
-The listener starts paused. Use `activate(expected_stamp)` after checking
+The listener starts paused. Use `activate(io, expected_stamp)` after checking
 the generation. Its stamp covers the name, bound and upstream endpoints,
-SNI, public certificate chain, TLS policy, deadlines and capacity.
+SNI, public certificate chain, TLS policy, deadlines and capacity. The stamp
+does not depend on time. Every `activate`, including a resume after `pause`,
+also checks that each installed certificate is valid at the current wall time.
+A rejected activation returns `error.CertNotCurrentlyValid` and leaves the
+listener paused.
 Choose a capacity from 1 to 2,047 sessions. Each slot reserves two 16 KiB
 relay buffers in addition to its TLS state. At capacity, the listener leaves
 new clients in the kernel backlog until a slot opens. When one owner drives
@@ -251,8 +255,13 @@ For a Linux handover, give each process a copy of the same listening socket.
 Pass the parsed `LISTEN_FDS` activation set to `initInPlace` with the exact
 `LISTEN_FDNAMES` name and bound address. Prepare the candidate while the old
 listener is active. Pause the old listener, then activate the candidate with
-the stamp you verified. If activation fails, reactivate the old listener
-with its saved stamp. On success call `beginDrain` on the old listener and
+the stamp you verified. If activation fails, the candidate stays paused.
+Reactivate the old listener with its saved stamp, then `beginDrain` and
+`deinit` the candidate. If the old listener is also rejected, both stay
+paused and no new connections are accepted, while established sessions
+continue. Prepare a new generation from a currently valid certificate and
+key, check and activate it with its own stamp, then drain both old
+generations. On success call `beginDrain` on the old listener and
 keep stepping it until `isDrained()` before calling `deinit`. Existing
 connections retain their original upstream until they finish or
 `drain_timeout_ms` expires. Other listeners have independent lifecycles.

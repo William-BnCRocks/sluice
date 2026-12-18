@@ -72,7 +72,7 @@ pub fn main(init: std.process.Init) !void {
     defer std.heap.page_allocator.destroy(listener);
     try load(listener, io, config, bundle orelse return error.MissingBundle);
     defer listener.deinit(io);
-    try listener.activate(try listener.stamp());
+    try listener.activate(io, try listener.stamp());
     std.debug.print("tls-stream listening on 127.0.0.1:{d}\n", .{listener.boundIp().getPort()});
 
     while (try std.posix.poll(&signals, 0) == 0) try listener.step(io, 100);
