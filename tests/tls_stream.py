@@ -103,10 +103,13 @@ class Endpoint:
     def client(self, version=TLS13, *, small_window=False):
         with self.connect(small_window=small_window) as raw:
             tls = context(version).wrap_socket(raw, server_hostname=self.host, suppress_ragged_eofs=False)
+        self.verify(tls, version)
+        return tls
+
+    def verify(self, tls, version):
         assert tls.version() == {TLS12: "TLSv1.2", TLS13: "TLSv1.3"}[version]
         assert tls.getpeercert(binary_form=True) == self.leaf, self.host
         assert tls.selected_alpn_protocol() is None, "opaque stream negotiated HTTP"
-        return tls
 
     def reject(self, host, version=TLS13):
         with self.connect() as raw:
@@ -127,12 +130,15 @@ class Endpoint:
     @contextmanager
     def session(self, version=TLS13, *, small_window=False):
         with self.client(version, small_window=small_window) as client, self.accept() as peer:
-            # Both greetings must arrive before any application write by the client.
-            greeting = b"+OK ready\r\n" if self.host == POP else b"220 ready\r\n"
-            quiet(peer)
-            peer.sendall(greeting)
-            expect(client, greeting)
+            self.greet(client, peer)
             yield client, peer
+
+    def greet(self, client, peer):
+        # Both greetings must arrive before any application write by the client.
+        greeting = b"+OK ready\r\n" if self.host == POP else b"220 ready\r\n"
+        quiet(peer)
+        peer.sendall(greeting)
+        expect(client, greeting)
 
     @contextmanager
     def orderly(self, version=TLS13):
@@ -152,13 +158,10 @@ def exchange(client, peer, command=b"NOOP", reply=b"+OK"):
         expect(client, part)
 
 
-def check_paused(server):
-    # With no competing acceptor, a bad stamp must leave a real ClientHello
-    # queued. Finish that same connection after activation.
-    server.command(b"x", "stale")
-    pop = server.pop
+@contextmanager
+def queued_hello(pop):
     with pop.connect() as raw, context(TLS13).wrap_socket(
-            raw, server_hostname=pop.host, do_handshake_on_connect=False) as client:
+            raw, server_hostname=pop.host, do_handshake_on_connect=False, suppress_ragged_eofs=False) as client:
         client.setblocking(False)
         try:
             client.do_handshake()
@@ -166,15 +169,24 @@ def check_paused(server):
             pass
         else:
             raise AssertionError("paused listener completed TLS")
-        quiet(client, pop.origin, server.smtp.origin, timeout=.08)
+        client.settimeout(TIMEOUT)
+        yield client
+
+
+def check_paused(server):
+    # With no competing acceptor, a bad stamp must leave a real ClientHello
+    # queued. Finish that same connection after activation.
+    server.command(b"x", "stale")
+    pop = server.pop
+    with queued_hello(pop) as client:
+        server.step_paused()
+        quiet(client, pop.origin, server.smtp.origin)
         assert sockets(server.proc.pid) == server.listeners, "paused listener accepted TCP"
         server.activate()
-        client.settimeout(TIMEOUT)
         client.do_handshake()
-        assert client.getpeercert(binary_form=True) == pop.leaf
+        pop.verify(client, TLS13)
         with pop.accept() as peer:
-            peer.sendall(b"+OK ready\r\n")
-            expect(client, b"+OK ready\r\n")
+            pop.greet(client, peer)
     server.settled()
 
 
@@ -200,7 +212,7 @@ def bio_handshake(endpoint, wire, version):
         assert outgoing.pending, "client Finished already sent"
         quiet(endpoint.origin, timeout=.1)
     wire.sendall(outgoing.read())
-    return tls, outgoing, receive
+    return tls, incoming, outgoing, receive
 
 
 def bio_expect(tls, receive, data):
@@ -236,7 +248,7 @@ def bio_send_close(wire, tls, outgoing):
 def check_handshake_and_fin(endpoint):
     """A burst larger than one step must drain without another socket wake."""
     with endpoint.connect() as wire:
-        tls, outgoing, receive = bio_handshake(endpoint, wire, TLS13)
+        tls, _, outgoing, receive = bio_handshake(endpoint, wire, TLS13)
         with endpoint.accept() as peer:
             peer.sendall(b"+OK ready\r\n")
             bio_expect(tls, receive, b"+OK ready\r\n")
@@ -259,7 +271,7 @@ def check_client_close(endpoint):
     """TLS 1.2 answers close_notify while the origin stays open. TLS 1.3 still replies."""
     for version in (TLS12, TLS13):
         with endpoint.connect() as wire:
-            tls, outgoing, receive = bio_handshake(endpoint, wire, version)
+            tls, incoming, outgoing, receive = bio_handshake(endpoint, wire, version)
             with endpoint.accept() as peer:
                 peer.sendall(b"220 ready\r\n")
                 bio_expect(tls, receive, b"220 ready\r\n")
@@ -274,6 +286,7 @@ def check_client_close(endpoint):
                 assert peer.recv(1) == b"", "close_notify must half-close the origin write side"
                 if version == TLS12:
                     peer.sendall(b"late")
+                    assert not incoming.pending, "buffered data after close_notify"
                     assert wire.recv(1) == b"", "response continued after close_notify"
                 else:
                     peer.sendall(b"221 bye\r\n")
@@ -286,7 +299,7 @@ def check_truncated(endpoint, version):
     """A verified prefix followed by a bare FIN cannot commit a request."""
     for partial_record in (False, True):
         with endpoint.connect() as wire:
-            tls, outgoing, _ = bio_handshake(endpoint, wire, version)
+            tls, _, outgoing, _ = bio_handshake(endpoint, wire, version)
             with endpoint.accept() as peer:
                 assert tls.write(b"prefix") == 6
                 wire.sendall(outgoing.read())
@@ -456,6 +469,21 @@ class Generation:
         self.proc.stdin.write(command)
         self.expect_line(expected)
 
+    def step_paused(self):
+        # A stale stamp leaves POP paused. The fixture steps both listeners
+        # between the two replies, even with no established sessions.
+        self.command(b"xx", "stale")
+        self.expect_line("stale")
+
+    @contextmanager
+    def hold_smtp(self):
+        # The fixture checks for one active SMTP session and no completions.
+        self.command(b"h", "held")
+        try:
+            yield
+        finally:
+            self.proc.stdin.write(b"g")
+
     def activate(self):
         self.baseline = len(os.listdir(f"/proc/{self.proc.pid}/fd"))
         self.command(b"a", "active")
@@ -563,27 +591,37 @@ def check_queued_response(binary, base, leaves):
         origins = listener(stack), listener(stack)
         origins[1].setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
         server = Generation(stack, binary, base, leaves, origins)
-        server.activate()
         smtp = server.smtp
         with smtp.connect() as wire:
-            tls, outgoing, receive = bio_handshake(smtp, wire, TLS12)
+            # Activation runs one step before the next command. Identify the
+            # accepted socket before a ClientHello can cause an upstream dial.
+            server.activate()
+            with server.hold_smtp():
+                before_dial = sockets(server.proc.pid)
+                assert len(before_dial) == len(server.listeners) + 1, before_dial
+            tls, incoming, outgoing, receive = bio_handshake(smtp, wire, TLS12)
             with smtp.accept() as peer:
                 peer.sendall(b"220 ready\r\n")
                 bio_expect(tls, receive, b"220 ready\r\n")
                 # Make both directions readable before the next service step.
                 upload = bytes(range(100)) * 150
-                server.command(b"h", "held")
-                assert tls.write(upload) == len(upload)
-                bio_send_close(wire, tls, outgoing)
-                peer.sendall(b"250 queued response\r\n")
-                server.proc.stdin.write(b"g")
+                with server.hold_smtp():
+                    upstream, = set(sockets(server.proc.pid)) - set(before_dial)
+                    assert tls.write(upload) == len(upload)
+                    bio_send_close(wire, tls, outgoing)
+                    peer.sendall(b"250 queued response\r\n")
 
                 # The client must finish before the origin reads or closes.
                 bio_unwrap(tls, receive)
+                assert not incoming.pending, "buffered data after close_notify"
                 assert wire.recv(1) == b"", "response continued after close_notify"
                 expect(peer, upload)
                 assert peer.recv(1) == b"", "expected FIN after the complete upload"
-        server.settled()
+                with server.hold_smtp():
+                    held = sockets(server.proc.pid)
+                    assert held == sorted([*server.listeners, upstream]), ("expected pending origin EOF", held)
+                    peer.shutdown(socket.SHUT_WR)
+                server.settled()
         server.drain()
         server.stopped(clean=(0, 1))
         print("PASS TLS 1.2 client-first close preserves upload with queued response", flush=True)
@@ -686,10 +724,7 @@ def handover(binary, base, leaves, replacement, rotated, *, ipv6=False):
                 exchange(*pair)
             quiet(*new)
             assert sockets(b.proc.pid) == b.listeners
-            a.command(b"p", "paused")
-            b.activate()
-            a.drain()
-            with b.pop.orderly() as fresh, b.smtp.orderly(TLS12) as fresh12:
+            with activate_queued_pop(a, b, existing) as fresh, b.smtp.orderly(TLS12) as fresh12:
                 exchange(*existing, b"STAT")
                 exchange(*fresh)
                 exchange(*existing12, b"NOOP", b"250")
@@ -703,6 +738,34 @@ def handover(binary, base, leaves, replacement, rotated, *, ipv6=False):
         b.stopped(clean=(2, 1))
 
 
+@contextmanager
+def activate_queued_pop(a, b, existing, *, lose_reply=False):
+    a.command(b"o", "pop paused")
+    held = sockets(a.proc.pid)
+    with queued_hello(b.pop) as client:
+        # Drive both generations while only the incumbent's SMTP accepts
+        # are enabled. The queued connection must stay in the shared backlog.
+        exchange(*existing, b"STAT")
+        b.step_paused()
+        assert sockets(a.proc.pid) == held, "paused predecessor accepted TCP"
+        assert sockets(b.proc.pid) == b.listeners, "paused candidate accepted TCP"
+        quiet(client, a.pop.origin, b.pop.origin)
+
+        if lose_reply:
+            b.proc.stdin.write(b"r")
+            b.line()  # Discard the activation reply to simulate its loss.
+        else:
+            a.command(b"p", "paused")
+            b.activate()
+            a.drain()
+        client.do_handshake()
+        b.pop.verify(client, TLS13)
+        with b.pop.accept() as peer:
+            b.pop.greet(client, peer)
+            yield client, peer
+            finish(client, peer)
+
+
 def check_lost_activation_reply(binary, base, leaves, replacement, rotated):
     with ExitStack() as stack:
         shared = listener(stack), listener(stack)
@@ -713,10 +776,7 @@ def check_lost_activation_reply(binary, base, leaves, replacement, rotated):
         a.activate()
         b.baseline = len(os.listdir(f"/proc/{b.proc.pid}/fd"))
         with a.pop.orderly() as existing, a.smtp.orderly(TLS12) as sibling:
-            a.command(b"o", "pop paused")
-            b.proc.stdin.write(b"r")
-            b.line()  # Discard the activation reply to simulate its loss.
-            with b.pop.orderly() as candidate:
+            with activate_queued_pop(a, b, existing, lose_reply=True) as candidate:
                 b.command(b"x", "stale")
                 # A rejected retry leaves an active candidate accepting.
                 with b.pop.orderly() as fresh:
@@ -726,14 +786,13 @@ def check_lost_activation_reply(binary, base, leaves, replacement, rotated):
                     exchange(*fresh, b"EHLO test", b"250")
                 b.command(b"o", "pop paused")
                 held = sockets(b.proc.pid)
-                with a.pop.connect() as queued, context(TLS13).wrap_socket(
-                        queued, server_hostname=POP, do_handshake_on_connect=False, suppress_ragged_eofs=False) as client:
+                with queued_hello(a.pop) as client:
                     # Drive the candidate while the next client waits in the backlog.
                     exchange(*candidate, b"STAT")
                     assert sockets(b.proc.pid) == held, "paused candidate accepted TCP"
                     a.command(b"r", "pop active")
                     client.do_handshake()
-                    assert client.getpeercert(binary_form=True) == a.pop.leaf
+                    a.pop.verify(client, TLS13)
                     with a.pop.accept() as peer:
                         exchange(client, peer)
                         finish(client, peer)

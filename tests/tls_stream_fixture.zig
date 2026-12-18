@@ -91,6 +91,12 @@ fn serve(init: std.process.Init, ports: [4]u16, idle: u32, drain: u32, ipv6: boo
         if (try std.posix.poll(&input, 0) != 0) {
             switch (try command()) {
                 'h' => {
+                    // The queued-response test holds one SMTP session at
+                    // step boundaries, including after the upload FIN.
+                    const smtp = &listeners[1];
+                    const stats = smtp.stats();
+                    if (stats.accepted != 1 or stats.completed != 0 or smtp.activeCount() != 1)
+                        return error.ExpectedPendingSmtpSession;
                     try reply(io, "held", .{});
                     if (try command() != 'g') return error.UnexpectedCommand;
                 },
