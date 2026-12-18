@@ -230,10 +230,12 @@ from one owner. The owner selects the certificate and key, calls
 The listener starts paused. Use `activate(io, expected_stamp)` after checking
 the generation. Its stamp covers the name, bound and upstream endpoints,
 SNI, public certificate chain, TLS policy, deadlines and capacity. The stamp
-does not depend on time. Every `activate`, including a resume after `pause`,
-also checks that each installed certificate is valid at the current wall time.
-A rejected activation returns `error.CertNotCurrentlyValid` and leaves the
-listener paused.
+does not depend on time. On activation and resume, Sluice also checks the
+current time against the validity period of each installed certificate.
+An expired or not-yet-valid certificate returns `error.CertNotCurrentlyValid`.
+Any failed activation leaves the listener in its previous state. The owner
+remains responsible for rotating certificates before they expire.
+
 Choose a capacity from 1 to 2,047 sessions. Each slot reserves two 16 KiB
 relay buffers in addition to its TLS state. At capacity, the listener leaves
 new clients in the kernel backlog until a slot opens. When one owner drives
@@ -255,16 +257,19 @@ For a Linux handover, give each process a copy of the same listening socket.
 Pass the parsed `LISTEN_FDS` activation set to `initInPlace` with the exact
 `LISTEN_FDNAMES` name and bound address. Prepare the candidate while the old
 listener is active. Pause the old listener, then activate the candidate with
-the stamp you verified. If activation fails, the candidate stays paused.
-Reactivate the old listener with its saved stamp, then `beginDrain` and
-`deinit` the candidate. If the old listener is also rejected, both stay
-paused and no new connections are accepted, while established sessions
-continue. Prepare a new generation from a currently valid certificate and
-key, check and activate it with its own stamp, then drain both old
-generations. On success call `beginDrain` on the old listener and
-keep stepping it until `isDrained()` before calling `deinit`. Existing
-connections retain their original upstream until they finish or
-`drain_timeout_ms` expires. Other listeners have independent lifecycles.
+the stamp you verified.
+
+- On success, call `beginDrain` on the old listener. A draining generation
+  cannot resume.
+- If activation fails, the candidate stays paused. Try to resume the old
+  listener with its saved stamp. If it resumes, retire the unused candidate.
+- If neither can activate, keep stepping established sessions. Prepare and
+  activate a new generation with a valid identity before draining both
+  paused generations.
+
+Keep stepping each draining generation until `isDrained()` before calling
+`deinit`. Existing connections retain their original upstream until they
+finish or `drain_timeout_ms` expires. Other listeners remain independent.
 
 Run `zig build tls-stream-test -Dprofile=tls` on Linux with Python 3 and
 OpenSSL. Add `-Dstream-test-rounds=100` to repeat the live handover.
