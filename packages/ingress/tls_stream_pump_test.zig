@@ -160,13 +160,16 @@ const Origin = struct {
 
 const StepClock = struct {
     samples: []const i64,
+    reads: usize = 0,
+    last_ns: i64,
 
     fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
         std.debug.assert(clock == .awake);
         const self: *StepClock = @ptrCast(@alignCast(userdata.?));
-        const ns = self.samples[0];
-        self.samples = self.samples[1..];
-        return .fromNanoseconds(ns);
+        // Freeze at the last sample so the step can finish before reporting an overrun.
+        if (self.reads < self.samples.len) self.last_ns = self.samples[self.reads];
+        self.reads += 1;
+        return .fromNanoseconds(self.last_ns);
     }
 };
 
@@ -241,12 +244,15 @@ fn Harness(comptime capacity: usize) type {
         }
 
         fn stepWithClock(self: *Self, samples: []const i64, stop: ?i64) !void {
-            var clock: StepClock = .{ .samples = samples };
+            var clock: StepClock = .{ .samples = samples, .last_ns = self.now_ns };
             var vtable = std.Io.failing.vtable.*;
             vtable.now = StepClock.now;
             const io: std.Io = .{ .userdata = &clock, .vtable = &vtable };
             try self.stepIo(io, .{ .before_ns = self.now_ns, .drain_deadline_ns = stop }, 0);
-            try std.testing.expectEqual(@as(usize, 0), clock.samples.len);
+            if (clock.reads != samples.len) {
+                std.debug.print("StepClock expected {d} reads, got {d}. Pump stats {any}\n", .{ samples.len, clock.reads, self.pump.stats() });
+                return if (clock.reads > samples.len) error.UnexpectedStepClockRead else error.MissingStepClockRead;
+            }
         }
 
         fn stepIo(self: *Self, io: std.Io, time: driver.StepTime, wait_ms: i32) !void {
