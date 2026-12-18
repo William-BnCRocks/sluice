@@ -59,6 +59,7 @@ const ConfigError = error{
     InvalidSniHost,
     InvalidUpstream,
     UpstreamIsListener,
+    UpstreamOwnershipUnknown,
     InvalidTimeouts,
     InvalidDrainTimeout,
 };
@@ -108,14 +109,36 @@ fn endpointEql(a: net.IpAddress, b: net.IpAddress) bool {
     };
 }
 
-/// A wildcard also owns loopback in each family the socket accepts.
-fn targetsListener(listen: net.IpAddress, upstream: net.IpAddress, dual_stack: bool) bool {
-    if (listen.getPort() != upstream.getPort()) return false;
+const Coverage = enum { no, yes, if_local };
+
+/// A wildcard also owns loopback and every local address in each family the
+/// socket accepts; whether a non-loopback address is local is left to the caller.
+fn listenerCoverage(listen: net.IpAddress, upstream: net.IpAddress, dual_stack: bool) Coverage {
+    if (listen.getPort() != upstream.getPort()) return .no;
     const local = core_io.poller.unwrapIpv4MappedIpAddress(listen);
     const target = core_io.poller.unwrapIpv4MappedIpAddress(upstream);
-    if (endpointEql(local, target)) return true;
-    return isUnspecified(local) and (dual_stack or std.meta.activeTag(local) == std.meta.activeTag(target)) and
-        core_io.Address.fromPeer(target).isLoopback();
+    if (endpointEql(local, target)) return .yes;
+    if (!isUnspecified(local) or !(dual_stack or std.meta.activeTag(local) == std.meta.activeTag(target))) return .no;
+    return if (core_io.Address.fromPeer(target).isLoopback()) .yes else .if_local;
+}
+
+fn coveredWhen(coverage: Coverage, owned: core_io.poller.AddressOwnership) ConfigError!bool {
+    return switch (coverage) {
+        .no => false,
+        .yes => true,
+        .if_local => switch (owned) {
+            .local => true,
+            .not_local => false,
+            .unknown => error.UpstreamOwnershipUnknown,
+        },
+    };
+}
+
+/// Probes address ownership only for a same-port, non-loopback target under a wildcard.
+fn targetsListener(listen: net.IpAddress, upstream: net.IpAddress, dual_stack: bool) ConfigError!bool {
+    const coverage = listenerCoverage(listen, upstream, dual_stack);
+    if (coverage != .if_local) return coveredWhen(coverage, .unknown);
+    return coveredWhen(coverage, core_io.poller.probeLocalAddress(upstream));
 }
 
 /// Validates `config` and returns the canonical SNI name (no trailing dot).
@@ -125,8 +148,8 @@ fn validateConfig(config: Config) ConfigError![]const u8 {
     if (std.mem.startsWith(u8, host, "*.")) return error.InvalidSniHost;
     if (config.upstream.getPort() == 0 or isUnspecified(core_io.poller.unwrapIpv4MappedIpAddress(config.upstream)))
         return error.InvalidUpstream;
-    // Cross-family coverage is only known once we have the actual socket.
-    if (targetsListener(config.listen, config.upstream, false)) return error.UpstreamIsListener;
+    // Cross-family coverage, the effective port and local ownership are checked on the bound socket.
+    if (listenerCoverage(config.listen, config.upstream, false) == .yes) return error.UpstreamIsListener;
     const t = config.timeouts;
     if (!validateTimeout(t.handshake_ms) or !validateTimeout(t.connect_ms) or
         !validateTimeout(t.idle_ms) or !validateTimeout(t.shutdown_ms))
@@ -285,7 +308,7 @@ pub fn Listener(comptime capacity: usize) type {
         fn checkBoundListener(self: *Self, sock: core_io.poller.SocketHandle, bound: net.IpAddress) !void {
             self.dual_stack = bound == .ip6 and isUnspecified(bound) and
                 !(core_io.poller.socketIpv6Only(sock) orelse return error.ListenerSetupFailed);
-            if (targetsListener(bound, self.upstream, self.dual_stack)) return error.UpstreamIsListener;
+            if (try targetsListener(bound, self.upstream, self.dual_stack)) return error.UpstreamIsListener;
         }
 
         /// Installs the configured chain as the only SNI entry and as the
@@ -405,13 +428,55 @@ test "IPv6 wildcard covers IPv4 loopback only when dual-stack" {
     const listen: net.IpAddress = .{ .ip6 = .unspecified(443) };
     const v4: net.IpAddress = .{ .ip4 = .loopback(443) };
     const mapped: net.IpAddress = .{ .ip6 = .fromIp4(v4.ip4) };
-    const remote: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 443 } };
     for ([_]bool{ false, true }) |dual_stack| {
-        try std.testing.expectEqual(dual_stack, targetsListener(listen, v4, dual_stack));
-        try std.testing.expectEqual(dual_stack, targetsListener(listen, mapped, dual_stack));
-        try std.testing.expect(targetsListener(listen, .{ .ip6 = .loopback(443) }, dual_stack));
-        try std.testing.expect(!targetsListener(listen, .{ .ip4 = .loopback(444) }, dual_stack));
-        try std.testing.expect(!targetsListener(listen, remote, dual_stack));
+        const want: Coverage = if (dual_stack) .yes else .no;
+        try std.testing.expectEqual(want, listenerCoverage(listen, v4, dual_stack));
+        try std.testing.expectEqual(want, listenerCoverage(listen, mapped, dual_stack));
+        try std.testing.expectEqual(Coverage.yes, listenerCoverage(listen, .{ .ip6 = .loopback(443) }, dual_stack));
+        try std.testing.expectEqual(Coverage.no, listenerCoverage(listen, .{ .ip4 = .loopback(444) }, dual_stack));
+        // Loopback answers without probing.
+        try std.testing.expectEqual(dual_stack, try targetsListener(listen, v4, dual_stack));
+        try std.testing.expect(try targetsListener(listen, .{ .ip6 = .loopback(443) }, dual_stack));
+    }
+}
+
+test "same-port non-loopback targets under a wildcard depend on local ownership" {
+    // Documentation ranges stand in for a local interface address and a remote host.
+    const v4: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 443 } };
+    const mapped: net.IpAddress = .{ .ip6 = .fromIp4(v4.ip4) };
+    const v6: net.IpAddress = .{ .ip6 = .{ .bytes = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, .port = 443 } };
+    const any4: net.IpAddress = .{ .ip4 = .unspecified(443) };
+    const any6: net.IpAddress = .{ .ip6 = .unspecified(443) };
+    const Case = struct { listen: net.IpAddress, target: net.IpAddress, dual_stack: bool, want: Coverage };
+    const cases = [_]Case{
+        .{ .listen = any4, .target = v4, .dual_stack = false, .want = .if_local },
+        .{ .listen = any4, .target = mapped, .dual_stack = false, .want = .if_local },
+        .{ .listen = any4, .target = v6, .dual_stack = false, .want = .no },
+        .{ .listen = any6, .target = v6, .dual_stack = false, .want = .if_local },
+        .{ .listen = any6, .target = v6, .dual_stack = true, .want = .if_local },
+        // IPv4 endpoints are outside an IPv6-only wildcard.
+        .{ .listen = any6, .target = v4, .dual_stack = false, .want = .no },
+        .{ .listen = any6, .target = mapped, .dual_stack = false, .want = .no },
+        .{ .listen = any6, .target = v4, .dual_stack = true, .want = .if_local },
+        .{ .listen = any6, .target = mapped, .dual_stack = true, .want = .if_local },
+        // Other ports and specific listen addresses never need a probe.
+        .{ .listen = any4, .target = .{ .ip4 = .{ .bytes = v4.ip4.bytes, .port = 444 } }, .dual_stack = false, .want = .no },
+        .{ .listen = any6, .target = .{ .ip6 = .{ .bytes = v6.ip6.bytes, .port = 444 } }, .dual_stack = true, .want = .no },
+        .{ .listen = .{ .ip4 = .loopback(443) }, .target = v4, .dual_stack = false, .want = .no },
+        .{ .listen = v4, .target = mapped, .dual_stack = false, .want = .yes },
+    };
+    for (cases) |case| {
+        const coverage = listenerCoverage(case.listen, case.target, case.dual_stack);
+        try std.testing.expectEqual(case.want, coverage);
+        if (coverage != .if_local) continue;
+        // Synthetic local address: refused. Synthetic remote host: allowed. Unknown: refused.
+        try std.testing.expect(try coveredWhen(coverage, .local));
+        try std.testing.expect(!try coveredWhen(coverage, .not_local));
+        try std.testing.expectError(error.UpstreamOwnershipUnknown, coveredWhen(coverage, .unknown));
+    }
+    for ([_]core_io.poller.AddressOwnership{ .local, .not_local, .unknown }) |owned| {
+        try std.testing.expect(!try coveredWhen(.no, owned));
+        try std.testing.expect(try coveredWhen(.yes, owned));
     }
 }
 
