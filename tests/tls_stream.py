@@ -45,6 +45,7 @@ def context(version):
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     ctx.minimum_version = ctx.maximum_version = version
+    ctx.set_alpn_protocols(["h2", "http/1.1"])
     return ctx
 
 
@@ -94,6 +95,7 @@ class Endpoint:
             tls = context(version).wrap_socket(raw, server_hostname=self.host)
         assert tls.version() == {TLS12: "TLSv1.2", TLS13: "TLSv1.3"}[version]
         assert tls.getpeercert(binary_form=True) == self.leaf, self.host
+        assert tls.selected_alpn_protocol() is None, "opaque stream negotiated HTTP"
         return tls
 
     def reject(self, host, version=TLS13):
@@ -210,6 +212,24 @@ def check_handshake_and_fin(endpoint):
             peer.sendall(b"+OK bye\r\n")
             peer.shutdown(socket.SHUT_WR)
             read_exact(b"+OK bye\r\n")
+            while True:
+                try:
+                    tls.unwrap()
+                    break
+                except ssl.SSLWantReadError:
+                    receive()
+
+
+def check_origin_fin(endpoint, version):
+    with endpoint.session(version) as (client, peer):
+        peer.sendall(b"221 closing\r\n")
+        peer.shutdown(socket.SHUT_WR)
+        expect(client, b"221 closing\r\n")
+        # unwrap requires a real close_notify and sends one back. A bare
+        # TCP EOF cannot satisfy an orderly TLS shutdown.
+        with client.unwrap() as raw:
+            assert peer.recv(1) == b""
+            assert raw.recv(1) == b""
 
 
 def check_backpressure(endpoint):
@@ -287,7 +307,7 @@ class Generation:
         stack.callback(self.cleanup)
         self.drain_ms = drain_ms
         if wrong_mapping:
-            self.expect_line("rejected ListenerMismatch")
+            self.expect_line("rejected InheritedAddressMismatch")
             assert self.proc.wait(timeout=TIMEOUT) == 0
             return
         state, pop, smtp = self.line().split()
@@ -381,6 +401,8 @@ def check_direct(binary, base, leaves):
         smtp.reject(None, TLS12)
         quiet(*origins, timeout=.05)
         check_handshake_and_fin(pop)
+        check_origin_fin(pop, TLS13)
+        check_origin_fin(smtp, TLS12)
         with pop.session() as first, smtp.session(TLS12) as second:
             exchange(*first)
             exchange(*second, b"EHLO test", b"250")
@@ -440,11 +462,17 @@ def handover(binary, base, leaves):
             with a.pop.session() as pair:
                 exchange(*pair)
             b = Generation(stack, binary, base, leaves, new, shared=shared)
+            a.command(b"p", "paused")
             b.command(b"x", "stale")
+            # A failed replacement can roll back without losing the active
+            # connections. Resume on the original stamp before retrying.
+            exchange(*existing, b"NOOP")
+            a.command(b"a", "active")
             with a.smtp.session() as pair:
                 exchange(*pair, b"EHLO test", b"250")
             quiet(*new)
             assert sockets(b.proc.pid) == b.listeners
+            a.command(b"p", "paused")
             b.activate()
             a.drain()
             with b.pop.session() as fresh, b.smtp.session(TLS12) as fresh12:

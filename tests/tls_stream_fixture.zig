@@ -6,8 +6,10 @@ const std = @import("std");
 const core_io = @import("core_io");
 const stream = @import("ingress").tls_stream;
 
-fn loopback(port: u16) core_io.Address {
-    return .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port };
+const Listener = stream.Listener(8);
+
+fn loopback(port: u16) std.Io.net.IpAddress {
+    return .{ .ip4 = .loopback(port) };
 }
 
 fn inherited(env: *const std.process.Environ.Map) !core_io.listen_fds.ActivationSet {
@@ -30,55 +32,79 @@ fn reply(io: std.Io, comptime format: []const u8, args: anytype) !void {
     try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.bufPrint(&buffer, format ++ "\n", args));
 }
 
-// Keep fixed-capacity connection state off the main thread's stack.
-var server: stream.Server = .{};
-
-fn serve(init: std.process.Init, config: stream.Config) !bool {
+fn serve(init: std.process.Init, ports: [4]u16, idle: u32, drain: u32) !bool {
     const io = init.io;
-    server.prepare(init.gpa, io, config) catch |err| switch (err) {
-        error.ListenerMismatch => {
-            try reply(io, "rejected {s}", .{@errorName(err)});
-            return false;
-        },
-        else => return err,
+    var descriptors = if (ports[0] != 0) try inherited(init.environ_map) else null;
+    const activation = if (descriptors) |*set| set else null;
+    defer if (activation) |set| {
+        _ = set.closeUnusedPosix();
     };
-    defer server.deinit();
-    const stamp = server.stamp();
-    try reply(io, "prepared {d} {d}", .{ server.boundPort(0), server.boundPort(1) });
+    const listeners = try init.gpa.create([2]Listener);
+    defer init.gpa.destroy(listeners);
+    var initialized: usize = 0;
+    defer for (listeners[0..initialized]) |*listener| listener.deinit(io);
+    var stamps: [2]stream.Stamp = undefined;
+    inline for (.{ "pop", "smtp" }, 0..) |name, i| {
+        const host = name ++ ".example.test";
+        var config = stream.Config{
+            .name = name,
+            .listen = loopback(ports[i]),
+            .upstream = loopback(ports[i + 2]),
+            .sni_host = host,
+            .timeouts = .{ .idle_ms = idle },
+            .drain_timeout_ms = drain,
+        };
+        if (i == 1) config.tls_min_version = .tls1_2;
+        var cert: [16 * 1024]u8 = undefined;
+        var key: [8 * 1024]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key);
+        const chain = try std.Io.Dir.cwd().readFile(io, host ++ "/fullchain.pem", &cert);
+        const private = try std.Io.Dir.cwd().readFile(io, host ++ "/privkey.pem", &key);
+        listeners[i].initInPlace(io, config, activation, chain, private) catch |err| switch (err) {
+            error.InheritedAddressMismatch => {
+                try reply(io, "rejected {s}", .{@errorName(err)});
+                return false;
+            },
+            else => return err,
+        };
+        initialized += 1;
+        stamps[i] = try listeners[i].stamp();
+    }
+    try reply(io, "prepared {d} {d}", .{ listeners[0].boundIp().getPort(), listeners[1].boundIp().getPort() });
 
     // Drive the paused candidate too. The supervisor can exercise the
     // incumbent while this process has the same sockets open and polling.
     var input = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
-    var draining = false;
     while (true) {
         if (try std.posix.poll(&input, 0) != 0) {
             switch (try command()) {
                 'x' => {
-                    var stale = stamp;
+                    var stale = stamps[0];
                     stale[0] ^= 1;
-                    if (server.activate(stale)) {
+                    if (listeners[0].activate(stale)) {
                         return error.StaleStampAccepted;
                     } else |err| switch (err) {
-                        error.StaleGeneration => try reply(io, "stale", .{}),
+                        error.StampMismatch => try reply(io, "stale", .{}),
                         else => return err,
                     }
                 },
                 'a' => {
-                    try server.activate(stamp);
+                    for (listeners, stamps) |*listener, stamp| try listener.activate(stamp);
                     try reply(io, "active", .{});
                 },
+                'p' => {
+                    for (listeners) |*listener| listener.pause();
+                    try reply(io, "paused", .{});
+                },
                 'd' => {
-                    server.beginDrain();
-                    draining = true;
+                    for (listeners) |*listener| listener.beginDrain(io);
                     try reply(io, "draining", .{});
                 },
                 else => return error.UnexpectedCommand,
             }
         }
-        if (!try server.pump(10)) {
-            if (!draining) return error.UnexpectedStop;
-            return true;
-        }
+        for (listeners) |*listener| try listener.step(io, 1);
+        if (listeners[0].isDrained() and listeners[1].isDrained()) return true;
     }
 }
 
@@ -94,29 +120,7 @@ pub fn main(init: std.process.Init) !void {
     const drain = try std.fmt.parseInt(u32, args.next() orelse return error.MissingDrainTimeout, 10);
     if (args.next() != null) return error.UnexpectedArgument;
 
-    const cwd = std.Io.Dir.cwd();
-    var certs: [2][16 * 1024]u8 = undefined;
-    var keys: [2][8 * 1024]u8 = undefined;
-    var listeners: [2]stream.Listener = undefined;
-    inline for (.{ "pop", "smtp" }, 0..) |name, i| {
-        const host = name ++ ".example.test";
-        listeners[i] = .{
-            .name = name,
-            .bind = loopback(ports[i]),
-            .upstream = loopback(ports[i + 2]),
-            .host = host,
-            .cert_pem = try cwd.readFile(init.io, host ++ "/fullchain.pem", &certs[i]),
-            .key_pem = try cwd.readFile(init.io, host ++ "/privkey.pem", &keys[i]),
-        };
-    }
-    // Leave the first listener's version floor at the public API default.
-    listeners[1].tls_min_version = .tls1_2;
-    if (!try serve(init, .{
-        .listeners = &listeners,
-        .inherited_fds = if (ports[0] != 0) try inherited(init.environ_map) else null,
-        .idle_timeout_ms = idle,
-        .drain_timeout_ms = drain,
-    })) return;
+    if (!try serve(init, ports, idle, drain)) return;
     try reply(init.io, "stopped", .{});
     if (try command() != 'q') return error.UnexpectedCommand;
 }
