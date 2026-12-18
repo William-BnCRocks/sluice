@@ -231,12 +231,19 @@ pub fn setWindowsTimeouts(sock: SocketHandle, recv_ms: u32, send_ms: u32) void {
 
 fn getWindowsSocketU32Option(sock: SocketHandle, optname: i32) u32 {
     if (comptime !is_windows) return 0;
+    return getSocketU32Option(sock, optname) orelse 0;
+}
+
+fn getSocketU32Option(sock: SocketHandle, optname: if (is_windows) i32 else u32) ?u32 {
     var val: u32 = 0;
-    var len: i32 = @sizeOf(u32);
-    if (ws2.getsockopt(sock, win_sol_socket, optname, @ptrCast(&val), &len) == 0 and len == @sizeOf(u32)) {
-        return val;
+    var len: if (is_windows) i32 else std.posix.socklen_t = @sizeOf(u32);
+    if (comptime is_windows) {
+        if (ws2.getsockopt(sock, win_sol_socket, optname, @ptrCast(&val), &len) != 0) return null;
+    } else {
+        const rc = std.posix.system.getsockopt(sock, std.posix.SOL.SOCKET, optname, std.mem.asBytes(&val), &len);
+        if (std.posix.errno(rc) != .SUCCESS) return null;
     }
-    return 0;
+    return if (len == @sizeOf(u32)) val else null;
 }
 
 pub fn setNonBlocking(sock: SocketHandle) bool {
@@ -1334,25 +1341,33 @@ pub fn acceptBlockingClientNonBlocking(listen_sock: SocketHandle) AcceptPeerOutc
     }
 }
 
+fn setLingerMode(sock: SocketHandle, mode: enum { disabled, reset }) bool {
+    if (!isValid(sock)) return false;
+    const on = @intFromBool(mode == .reset);
+    if (comptime is_windows) {
+        const val = std.mem.toBytes(WsaLinger{ .l_onoff = on, .l_linger = 0 });
+        return ws2.setsockopt(sock, win_sol_socket, win_so_linger, &val, @intCast(val.len)) == 0;
+    }
+    const val = std.mem.toBytes(std.posix.linger{ .onoff = on, .linger = 0 });
+    const rc = std.posix.system.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.LINGER, &val, val.len);
+    return std.posix.errno(rc) == .SUCCESS;
+}
+
+/// Restore normal background delivery of queued output on close.
+pub fn disableLinger(sock: SocketHandle) bool {
+    return setLingerMode(sock, .disabled);
+}
+
 /// Best effort: request a TCP reset on the next close. The caller still owns the socket.
 pub fn setResetOnClose(sock: SocketHandle) void {
-    if (!isValid(sock)) return;
-    if (comptime is_windows) {
-        const val = std.mem.toBytes(WsaLinger{ .l_onoff = 1, .l_linger = 0 });
-        _ = ws2.setsockopt(sock, win_sol_socket, win_so_linger, &val, @intCast(val.len));
-    } else {
-        const val = std.mem.toBytes(std.posix.linger{ .onoff = 1, .linger = 0 });
-        std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.LINGER, &val) catch {};
-    }
+    _ = setLingerMode(sock, .reset);
 }
 
 pub fn closeSocket(sock: SocketHandle) void {
     if (!isValid(sock)) return;
     if (comptime is_windows) {
         if (ws2.closesocket(sock) != 0 and ws2.WSAGetLastError() == win_wsaewouldblock) {
-            const no_linger = WsaLinger{ .l_onoff = 0, .l_linger = 0 };
-            const linger_bytes = std.mem.toBytes(no_linger);
-            _ = ws2.setsockopt(sock, win_sol_socket, win_so_linger, &linger_bytes, @intCast(linger_bytes.len));
+            _ = disableLinger(sock);
             _ = ws2.closesocket(sock);
         }
     } else {
@@ -1360,13 +1375,21 @@ pub fn closeSocket(sock: SocketHandle) void {
     }
 }
 
+fn shutdownWriteRaw(sock: SocketHandle) bool {
+    if (comptime is_windows) return ws2.shutdown(sock, win_sd_send) == 0;
+    return std.posix.errno(std.posix.system.shutdown(sock, std.posix.SHUT.WR)) == .SUCCESS;
+}
+
 pub fn shutdownWrite(sock: SocketHandle) void {
-    if (!isValid(sock)) return;
-    if (comptime is_windows) {
-        _ = ws2.shutdown(sock, win_sd_send);
-    } else {
-        _ = std.posix.system.shutdown(sock, std.posix.SHUT.WR);
-    }
+    if (isValid(sock)) _ = shutdownWriteRaw(sock);
+}
+
+/// Check for a pending reset even after peer FIN. Reading SO_ERROR consumes it.
+pub fn shutdownWriteChecked(sock: SocketHandle) bool {
+    if (!isValid(sock)) return false;
+    const opt = if (is_windows) win_so_error else std.posix.SO.ERROR;
+    const pending = getSocketU32Option(sock, opt) orelse return false;
+    return pending == 0 and shutdownWriteRaw(sock);
 }
 
 pub const ReadOutcome = union(enum) {

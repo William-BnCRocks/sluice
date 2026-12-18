@@ -276,7 +276,7 @@ const Session = struct {
             }
         }
         if (self.client_tls_eof and !self.upPending() and !self.origin_wr_shut) {
-            poller.shutdownWrite(self.origin);
+            if (!poller.shutdownWriteChecked(self.origin)) return error.OriginFailed;
             self.origin_wr_shut = true;
             moved = true;
         }
@@ -674,6 +674,12 @@ pub fn Pump(comptime capacity: usize) type {
 
         fn openSession(self: *Self, client: SocketHandle, ctx: *Context, now_ns: i64) void {
             self.totals.accepted +|= 1;
+            // An accepted socket can inherit a linger timeout that blocks the pump on close.
+            if (!poller.disableLinger(client)) {
+                self.totals.client_errors +|= 1;
+                poller.closeSocket(client);
+                return;
+            }
             const s = for (&self.sessions) |*slot| {
                 if (slot.phase == .free) break slot;
             } else unreachable; // acceptReady checks capacity before every accept.
