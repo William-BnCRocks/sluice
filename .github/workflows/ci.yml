@@ -73,6 +73,10 @@ jobs:
       - name: Run tests (-Dprofile=${{ matrix.profile }})
         run: zig build test -Dprofile=${{ matrix.profile }} --summary all
 
+      - name: Verify HTTP application listener capacity
+        if: matrix.profile == 'core'
+        run: zig build listener-capacity-test -Dprofile=core -j2 --summary all
+
       - name: Verify both HTTP/1 clients without the full protocol stack
         if: matrix.profile == 'tls' || matrix.profile == 'h2'
         run: |
