@@ -722,11 +722,23 @@ For managed routes and runtime SNI, follow [Replacing a live HTTPS process on Li
 
 Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project — see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, [`examples/core-https/`](examples/core-https/) for an HTTPS client on the zero-C-dependency `core` profile using the Zig standard-library TLS client, and [`examples/systemd/`](examples/systemd/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).
 
-For a nonblocking application server, choose 1–1024 concurrent connections at compile time. Each connection reserves two event slots. The existing `serveHttpPump` and `serveTlsPump` helpers and their listener variants default to 32 connections and 64 events.
+### Application listener capacity
+
+`PumpServer` takes a compile-time limit of 1 to 1,024 simultaneous accepted
+connections on a single nonblocking pump. The pump reserves storage up front,
+including two event slots per connection, so higher capacities use more memory.
+Leave file descriptor headroom for the listener and other open files. The
+kernel's listen backlog for pending connections is separate.
 
 ```zig
-const Pump = sluice.PumpServer(128);
+const Pump = sluice.PumpServer(1024);
 try Pump.serveHttp(io, App, &app, null, .{});
 ```
 
-Use `Pump.serveTls` for TLS or pass an already-bound listener to `Pump.serveHttpListener` or `Pump.serveTlsListener`.
+Use `Pump.serveTls` for TLS. If you pass a bound listener to `Pump.serveHttpListener`
+or `Pump.serveTlsListener`, you retain ownership and must close it after serving.
+The `serveHttpPump` and `serveTlsPump` helpers and their listener variants default
+to 32 connections and 64 event slots.
+
+On Linux, run `zig build listener-capacity-test -Dprofile=core -j2 --summary all`
+to verify the 1,024-connection limit.

@@ -11,6 +11,8 @@ import time
 
 
 CAPACITY = 1024
+# Allow for the queued client, stdio, the pipe, the listener and runtime descriptors.
+REQUIRED_FDS = CAPACITY + 16
 
 
 def accepted(server):
@@ -82,8 +84,11 @@ def exercise(server, stack):
 
 def main():
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if soft < 4096:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (4096, hard))
+    if hard != resource.RLIM_INFINITY and hard < REQUIRED_FDS:
+        sys.exit(f"listener capacity test: raise the hard RLIMIT_NOFILE from {hard} "
+                 f"to at least {REQUIRED_FDS} and rerun")
+    if soft != resource.RLIM_INFINITY and soft < REQUIRED_FDS:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (REQUIRED_FDS, hard))
     with subprocess.Popen([sys.argv[1]], stdout=subprocess.PIPE) as server, ExitStack() as stack:
         try:
             exercise(server, stack)
