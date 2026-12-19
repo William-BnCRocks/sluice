@@ -745,11 +745,23 @@ to verify the 1,024-connection limit.
 
 ### Streaming request bodies
 
-A route declared with `sluice.streamRoute` receives its request body as the
-bytes arrive instead of after buffering. Use it for bodies larger than the
-buffered limit, or ones you want to check, forward or reject while they are
-still arriving. [`examples/stream-upload/`](examples/stream-upload/main.zig) is
-a standalone consumer. `PUT /uploads/:name` counts each body and computes its
+Use `sluice.streamRoute` to check, forward or reject a body as bytes arrive,
+even when it exceeds the buffered limit. Streaming requires a pump listener.
+Use `sluice.serveHttpPump` for plain HTTP or `sluice.serveTlsPump` for TLS.
+For a bound socket, use `sluice.serveHttpPumpListener` or `sluice.serveTlsPumpListener`.
+Ordinary `.handler` routes still receive the complete body in `ctx.body`.
+
+In the [complete example](examples/stream-upload/main.zig), these entries in
+`ServerConfig.routes` pair a streamed upload with a buffered checksum.
+`max_upload_bytes` is 1 MiB and `openUpload` accepts or rejects the request
+based on its head.
+
+```zig
+sluice.streamRoute(.{ .method = .PUT, .path = "/uploads/:name", .max_body_bytes = max_upload_bytes, .open = openUpload }),
+.{ .method = .POST, .path = "/checksum", .handler = checksum },
+```
+
+`PUT /uploads/:name` counts each body and computes its
 CRC-32 in one of four fixed slots, then discards the bytes. Nothing is stored.
 `POST /checksum` is an ordinary buffered route. `GET /uploads` lists the bytes
 each open upload has received so far, so you can watch a stalled client.
@@ -801,9 +813,13 @@ curl http://127.0.0.1:8080/uploads
   sink owns and keeps open until the driver calls it again or aborts it. The
   driver may poll it many times before then. `finish` may return `.wait` only
   when `poll_finish` is set.
-- For a stream body, `ServeConfig.read_timeout_ms` applies only while the
-  driver waits for bytes from the client. Waiting on the sink does not count as idle, but
-  `total_read_timeout_ms` still bounds the whole request.
+- Pump listeners default to a 30 s total request deadline, including time
+  spent waiting on the sink. Raising `max_body_bytes` leaves that deadline
+  unchanged. Allow time for the largest body at the slowest rate you support
+  plus sink delays. For five minutes, set `.total_read_timeout_ms = 300_000`
+  in `ServeConfig` (under `.serve` for TLS). Setting it to `0` disables the
+  deadline, so slow uploads can occupy slots for longer.
+  `read_timeout_ms` still limits idle time while waiting for client bytes.
 - Use `.empty` or `.slice` response bodies. A `.stream` body is released and,
   like `.file_region`, replaced with 500. So is a slice over 4 KiB on HTTP/2,
   or over 8 KiB on HTTP/1.1, or one whose encoded head and body exceed 12 KiB,
