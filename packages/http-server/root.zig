@@ -357,6 +357,12 @@ fn expectsContinue(parsed: *const http_wire.ParsedRequest) ?bool {
     return expect_continue;
 }
 
+/// HTTP/1.0 clients cannot expect `100 Continue` (RFC 9110, section 10.1.1).
+fn isHttp10(head: []const u8) bool {
+    const line = head[0 .. std.mem.indexOf(u8, head, "\r\n") orelse head.len];
+    return std.mem.endsWith(u8, line, " HTTP/1.0");
+}
+
 fn clientCertRejection(comptime route: RouteDef, peer_cert: ?*const tls.PeerCert) ?Response {
     const prefix = route.require_client_cert_prefix orelse return null;
     const cert = peer_cert orelse return .{ .status = 401, .body = .{ .slice = "client cert required" } };
@@ -365,6 +371,9 @@ fn clientCertRejection(comptime route: RouteDef, peer_cert: ?*const tls.PeerCert
     }
     return null;
 }
+
+/// Answer for `/readyz` and for requests refused once a server stops taking work.
+pub const draining_response: Response = .{ .status = 503, .body = .{ .slice = "draining" }, .retry_after_sec = 5 };
 
 pub fn Server(comptime config: ServerConfig) type {
     const has_stream_routes = comptime hasStreamRoutes(config.routes);
@@ -492,7 +501,7 @@ pub fn Server(comptime config: ServerConfig) type {
             ctx.query = if (q_idx) |q| parsed.path[q + 1 ..] else "";
 
             if (self.draining.load(.acquire)) {
-                return rejectUpload(.{ .status = 503, .body = .{ .slice = "draining" }, .retry_after_sec = 5 });
+                return rejectUpload(draining_response);
             }
             if (self.isOverloaded()) {
                 self.shed_count += 1;
@@ -503,7 +512,7 @@ pub fn Server(comptime config: ServerConfig) type {
             }
             inline for (config.routes, 0..) |route, i| {
                 if (route.stream) |stream| {
-                    if (i == idx) return admitUpload(route, stream, &ctx, capacity_available);
+                    if (i == idx) return admitUpload(route, stream, &ctx, capacity_available, isHttp10(head_slice));
                 }
             }
             unreachable;
@@ -518,6 +527,7 @@ pub fn Server(comptime config: ServerConfig) type {
             comptime stream: RouteDef.Stream,
             ctx: *RequestContext,
             capacity_available: bool,
+            http10: bool,
         ) upload.Admission {
             if (clientCertRejection(route, ctx.peer_cert)) |resp| return rejectUpload(resp);
             const expect_continue = expectsContinue(ctx.parsed) orelse
@@ -539,7 +549,7 @@ pub fn Server(comptime config: ServerConfig) type {
                 .accept => |sink| return .{ .accepted = .{
                     .sink = sink,
                     .max_body_bytes = stream.max_body_bytes,
-                    .expect_continue = expect_continue and ctx.content_length != 0,
+                    .expect_continue = expect_continue and !http10 and ctx.content_length != 0,
                     .trace = ctx.trace,
                 } },
             }
@@ -599,7 +609,7 @@ pub fn Server(comptime config: ServerConfig) type {
                 }
                 if (parsed.method == .GET and std.mem.eql(u8, clean_path, "/readyz")) {
                     if (self.draining.load(.acquire)) {
-                        return .{ .status = 503, .body = .{ .slice = "draining" }, .retry_after_sec = 5 };
+                        return draining_response;
                     }
                     if (!custom_readyz) {
                         return .{ .status = 200, .body = .{ .slice = "ready" } };
@@ -1195,6 +1205,22 @@ test "openUpload distinguishes explicit zero from unknown length without an even
     try std.testing.expect(unknown.accepted.expect_continue);
 
     try expectReject(srv.openUpload(head ++ "Content-Length: 0\r\nExpect: other\r\n\r\n", null, 1, &log, &scratch, null, true), 417, "expectation failed");
+    try std.testing.expectEqual(@as(u32, 2), log.opens);
+}
+
+test "openUpload ignores 100-continue from HTTP/1.0 but still validates the expectation" {
+    var srv: UploadServer = .{};
+    var log: UploadLog = .{};
+    var scratch: [64]u8 = undefined;
+    const fields = "Host: s\r\nContent-Length: 5\r\n";
+
+    const old = srv.openUpload("PUT /objects/a HTTP/1.0\r\n" ++ fields ++ "Expect: 100-continue\r\n\r\n", null, 1, &log, &scratch, 5, true);
+    try std.testing.expect(old == .accepted);
+    try std.testing.expect(!old.accepted.expect_continue);
+    try std.testing.expectEqual(@as(?u64, 5), log.content_length);
+    try expectReject(srv.openUpload("PUT /objects/a HTTP/1.0\r\n" ++ fields ++ "Expect: 100-continue, x\r\n\r\n", null, 1, &log, &scratch, 5, true), 417, "expectation failed");
+    const current = srv.openUpload("PUT /objects/a HTTP/1.1\r\n" ++ fields ++ "Via: HTTP/1.0 x\r\nExpect: 100-continue\r\n\r\n", null, 1, &log, &scratch, 5, true);
+    try std.testing.expect(current.accepted.expect_continue);
     try std.testing.expectEqual(@as(u32, 2), log.opens);
 }
 

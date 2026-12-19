@@ -215,6 +215,82 @@ const Model = struct {
     }
 };
 
+const Gate = struct {
+    opens: usize = 0,
+    handled: usize = 0,
+
+    pub fn openUpload(self: *Gate, _: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8, _: ?u64, available: bool) upload.Admission {
+        assert(!available);
+        self.opens += 1;
+        return .buffered;
+    }
+    pub fn dispatchRawWithContext(self: *Gate, _: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8) http.Response {
+        self.handled += 1;
+        return .{ .status = 204 };
+    }
+    pub fn recordUpload(_: *Gate, _: ?@import("telemetry").TraceContext, _: i64, _: i64, _: u16) void {
+        unreachable;
+    }
+};
+
+test "stopping refuses buffered and streaming requests before any handler" {
+    for ([_]bool{ false, true }) |body| {
+        var d: Driver(1) = .{};
+        var m: Model = .{ .buffered = true };
+        m.openAt(&d, t.io, body, 0, true);
+        try t.expectEqual(@as(?u16, 503), m.sent);
+        try t.expect(m.dispatched == 0 and m.interim == 0 and m.status == null and d.active == 0);
+    }
+}
+
+test "HTTP/2 drain refuses a new GET while a parked upload still finishes" {
+    if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    const Pump = transport.StreamPump(H2Filter, 1, 4);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .enable_h2 = true });
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(uploadsOnly);
+    const conn = try pump.openConn(1);
+    _ = pump.pollEvent();
+    pump.slots[0].handshake_done = true;
+    try t.expect(Pump.h2_ops.initSlotH2(pump, 0, 1));
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    const post = "\x00\x00\x06\x01\x04\x00\x00\x00\x01\x83\x87\x84\x01\x01x";
+    _ = try pump.feedRaw(conn, preface ++ post, 1);
+    const ev = pump.pollEvent().?.http_request;
+    var d: Driver(1) = .{};
+    var m: Model = .{ .limit = 1, .pause = .{ .until_ns = 0 } };
+    d.dispatch(pump, &m, t.io, null, ev, &.{}, 0, false);
+    d.advance(pump, &m, t.io);
+    try t.expect(d.active == 1 and m.status == null);
+    var gate: Gate = .{};
+    for ([_]u8{ 3, 5 }) |id| {
+        var get = "\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x87\x84\x01\x01x".*;
+        get[8] = id;
+        _ = try pump.feedRaw(conn, &get, 2);
+        const sibling = pump.pollEvent().?.http_request;
+        try t.expect(sibling.stream_id == id and !sibling.body_streaming);
+        d.dispatch(pump, &gate, t.io, null, sibling, &.{}, 0, id == 5);
+        try t.expect(!pump.isRequestLive(sibling));
+        try t.expect(gate.opens == 1 and gate.handled == 1);
+    }
+    m.pause = null;
+    _ = try pump.feedRaw(conn, "\x00\x00\x01\x00\x01\x00\x00\x00\x01x", 3);
+    d.advance(pump, &m, t.io);
+    try t.expectEqual(201, m.status.?);
+    try t.expect(m.reason == null and m.used == 1 and d.active == 0);
+}
+
+test "upload continuation answers only a streaming body" {
+    for ([_]bool{ false, true }) |body| {
+        var d: Driver(1) = .{};
+        var m: Model = .{};
+        m.open(&d, body);
+        try t.expectEqual(@intFromBool(body), m.interim);
+    }
+}
+
 test "upload split reads return every grant and probe at the exact ceiling" {
     for (0..5) |split| {
         for (0..5) |limit| {

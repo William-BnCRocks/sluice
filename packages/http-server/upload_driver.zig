@@ -91,6 +91,11 @@ pub fn Driver(comptime capacity: usize) type {
             const deadline = if (timeout > 0) start +| timeout else std.math.maxInt(i64);
             const ns = now(io);
             if (self.graceExpired(ns)) return;
+            // Only admitted uploads continue once the listener stops taking work.
+            if (stopping) {
+                _ = respond(pump, ev, &http.draining_response, true);
+                return;
+            }
             if (ev.body_streaming and ns >= deadline) {
                 _ = respond(pump, ev, &.{ .status = 408 }, true);
                 return;
@@ -98,7 +103,7 @@ pub fn Driver(comptime capacity: usize) type {
             var cn: [128]u8 = undefined;
             var san: [256]u8 = undefined;
             const peer = pump.extractPeerCert(ev.conn_id, &cn, &san);
-            const available = !stopping and self.active < capacity;
+            const available = self.active < capacity;
             const admission = app.openUpload(raw, if (peer) |*p| p else null, ns, ctx, scratch, ev.content_length, available);
             // dispatchApp clears scratch itself.
             if (admission == .buffered and !ev.body_streaming) return pump.dispatchApp(@TypeOf(app.*), app, ctx, ev, scratch) catch {};
@@ -122,7 +127,7 @@ pub fn Driver(comptime capacity: usize) type {
                             .remaining = a.max_body_bytes,
                         };
                         self.active += 1;
-                        if (a.expect_continue and now(io) < deadline and pump.isRequestLive(ev))
+                        if (a.expect_continue and ev.body_streaming and now(io) < deadline and pump.isRequestLive(ev))
                             pump.sendInterimContinue(ev.conn_id, ev.stream_id);
                         if (!ev.body_streaming) return self.turn(entry, pump, app, io);
                         self.runnable = true;

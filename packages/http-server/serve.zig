@@ -617,9 +617,7 @@ fn runPump(
             // beginDrain disables ingress even for dispatched request bodies.
             const reading = streaming and uploads.active != 0;
             if (reading) pump.stopAccepting() else pump.beginDrain();
-            if (drain_deadline_ns == null and (!reading or is_draining or listener_invalid_draining)) {
-                drain_deadline_ns = now_ns +| grace_ns;
-            }
+            if (drain_deadline_ns == null) drain_deadline_ns = now_ns +| grace_ns;
             if (streaming) uploads.drain_deadline_ns = drain_deadline_ns;
             if (pump.activeCount() == 0 or (drain_deadline_ns != null and now_ns >= drain_deadline_ns.?)) {
                 if (listener_invalid_draining and !is_draining and !hit_max) {
@@ -686,6 +684,67 @@ test "oversized upload limit starts and drains a one-connection listener" {
     app.beginDrain();
     var listener: core_io.os_driver.TcpListener = undefined;
     try PumpServer(1).serveHttpListener(std.testing.io, App, &app, null, &listener, .{ .handle_signals = false });
+}
+
+test "max_requests cutoff bounds a blocked upload by the drain grace without a total read timeout" {
+    if (builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+    const upload = http_server.upload;
+    const Blocked = struct {
+        reason: ?upload.AbortReason = null,
+        fn open(ctx: *const http_server.RequestContext) upload.OpenResult {
+            return .{ .accept = .{ .context = ctx.app_ctx.?, .reserve = reserve, .return_grant = unused, .finish = finish, .abort = abort } };
+        }
+        fn reserve(_: *anyopaque, _: usize) upload.Reservation {
+            return .{ .wait = .{ .until_ns = std.math.maxInt(i64) } };
+        }
+        fn unused(_: *anyopaque, _: usize) void {
+            unreachable;
+        }
+        fn finish(_: *anyopaque) upload.Completion {
+            unreachable;
+        }
+        fn abort(ctx: *anyopaque, reason: upload.AbortReason) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.reason = reason;
+        }
+    };
+    const App = http_server.Server(.{
+        .max_active_uploads = 1,
+        .routes = &.{http_server.streamRoute(.{ .method = .PUT, .path = "/", .max_body_bytes = 8, .open = Blocked.open })},
+    });
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+    var app: App = .{};
+    var sink: Blocked = .{};
+    var stopped = std.atomic.Value(bool).init(false);
+    const Args = struct { app: *App, sink: *Blocked, listener: *core_io.os_driver.TcpListener, stopped: *std.atomic.Value(bool) };
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(args: Args) void {
+            PumpServer(1).serveHttpListener(std.testing.io, App, args.app, args.sink, args.listener, .{
+                .max_requests = 1,
+                .total_read_timeout_ms = 0,
+                .drain_grace_ms = 100,
+                .handle_signals = false,
+            }) catch {};
+            args.stopped.store(true, .release);
+        }
+    }.run, .{Args{ .app = &app, .sink = &sink, .listener = &listener, .stopped = &stopped }});
+    var client = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer client.close(io);
+    const start = std.Io.Clock.awake.now(io).nanoseconds;
+    try client.writeAll(io, "PUT / HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\n\r\nab");
+    // Bound a regression with an explicit drain so the listener always exits.
+    var waited: u32 = 0;
+    while (!stopped.load(.acquire) and waited < 5_000) : (waited += 10) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const bounded = stopped.load(.acquire);
+    if (!bounded) app.beginDrain();
+    thread.join();
+    try std.testing.expect(bounded);
+    try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - start >= 100 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(?upload.AbortReason, .draining), sink.reason);
 }
 
 test "PumpServer selects exact connection and event capacities for both transports" {
