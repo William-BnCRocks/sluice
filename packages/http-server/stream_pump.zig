@@ -1895,12 +1895,95 @@ test "connection ID wrap cannot retarget a queued request after the slot closes"
     try t.expect(pump.requestView(stale) == null);
 }
 
-test "StreamPump supports more than 256 concurrent connections up to 1024" {
-    comptime {
-        _ = HttpPump(1024, 2048);
-        _ = core_io.poller.Poller(1025);
-    }
+const SaturatedPump = HttpPump(1024, 2048);
+const saturated_conns = SaturatedPump.max_conns_count;
 
+/// Body and path are both keyed by slot index and round, so any cross-slot
+/// mixup shows up as a wrong request target or response body.
+fn serveIndexedRound(pump: *SaturatedPump, cids: *const [saturated_conns]ConnId, round: u8, now_ns: i64) !void {
+    const t = std.testing;
+    const head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+    var buf: [64]u8 = undefined;
+    for (cids, 0..) |cid, idx| {
+        const req = try std.fmt.bufPrint(&buf, "GET /{d}/{d} HTTP/1.1\r\nHost: local\r\n\r\n", .{ idx, round });
+        try t.expectEqual(req.len, try pump.feedRaw(cid, req, now_ns));
+    }
+    var seen: std.StaticBitSet(saturated_conns) = .empty;
+    while (pump.pollEvent()) |ev| {
+        const req = switch (ev) {
+            .http_request => |req| req,
+            else => return error.TestUnexpectedResult,
+        };
+        try t.expectEqual(cids[req.slot_idx], req.conn_id);
+        try t.expect(!seen.isSet(req.slot_idx));
+        seen.set(req.slot_idx);
+        const raw = try std.fmt.bufPrint(&buf, "GET /{d}/{d} HTTP/1.1\r\nHost: local\r\n\r\n", .{ req.slot_idx, round });
+        try t.expectEqualStrings(raw, pump.requestBytes(req).?);
+        try t.expect(pump.canReuseHttp1(req.conn_id));
+        try pump.beginReusablePushResponseHead(req.conn_id, head, false, false);
+        const body = try std.fmt.bufPrint(&buf, "{d:0>4}{d}", .{ req.slot_idx, round });
+        try t.expectEqual(body.len, try pump.pushResponseBytes(req.conn_id, 0, body));
+        try pump.finishPushResponse(req.conn_id, 0);
+    }
+    try t.expectEqual(saturated_conns, seen.count());
+    // Drain in reverse so every response stays buffered while all peers are live.
+    var idx: usize = saturated_conns;
+    while (idx > 0) {
+        idx -= 1;
+        var expected: [head.len + 5]u8 = undefined;
+        _ = try std.fmt.bufPrint(&expected, head ++ "{d:0>4}{d}", .{ idx, round });
+        try t.expectEqualStrings(&expected, buf[0..pump.drainRaw(cids[idx], &buf)]);
+    }
+    try t.expect(pump.pollEvent() == null);
+}
+
+test "StreamPump saturates all 1024 slots, reuses HTTP/1 on each and recycles a slot" {
+    comptime {
+        _ = core_io.poller.Poller(saturated_conns + 1);
+    }
+    const t = std.testing;
+    const pump = try t.allocator.create(SaturatedPump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .idle_timeout_ns = 5 * std.time.ns_per_s, .max_body_bytes = 4096 });
+    defer pump.deinit();
+
+    var cids: [saturated_conns]ConnId = undefined;
+    for (&cids) |*cid| cid.* = try pump.openConn(1);
+    try t.expectEqual(saturated_conns, pump.activeCount());
+    try t.expectError(error.ConnectionPoolFull, pump.openConn(1));
+    for (cids, 0..) |cid, idx| {
+        try t.expectEqual(cid, pump.pollEvent().?.connected.conn_id);
+        try t.expectEqual(idx, pump.findSlotIndex(cid).?);
+    }
+    try t.expect(pump.pollEvent() == null);
+
+    try serveIndexedRound(pump, &cids, 1, 2);
+    try serveIndexedRound(pump, &cids, 2, 3);
+
+    const last = saturated_conns - 1;
+    const retired = cids[last];
+    pump.closeConn(retired);
+    const closed = pump.pollEvent().?.closed;
+    try t.expectEqual(retired, closed.conn_id);
+    try t.expectEqual(CloseReason.app_closed, closed.reason);
+    try t.expectEqual(saturated_conns - 1, pump.activeCount());
+    cids[last] = try pump.openConn(4);
+    try t.expect(cids[last] != retired);
+    try t.expect(pump.findSlotIndex(retired) == null);
+    try t.expectEqual(last, pump.findSlotIndex(cids[last]).?);
+    try t.expectEqual(cids[last], pump.pollEvent().?.connected.conn_id);
+    try t.expectError(error.ConnectionPoolFull, pump.openConn(4));
+
+    try serveIndexedRound(pump, &cids, 3, 5);
+
+    for (cids) |cid| pump.closeConn(cid);
+    try t.expectEqual(0, pump.activeCount());
+    for (cids) |cid| try t.expectEqual(cid, pump.pollEvent().?.closed.conn_id);
+    try t.expect(pump.pollEvent() == null);
+    try t.expectEqual(0, pump.events_dropped);
+}
+
+test "StreamPump dispatches the last of 300 slots past the 256 boundary" {
     const Pump300 = HttpPump(300, 600);
     const alloc = std.testing.allocator;
     const pump = try alloc.create(Pump300);
