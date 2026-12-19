@@ -598,8 +598,8 @@ pub fn Ops(comptime Self: type) type {
 
             if (slot.req_body_chunked) {
                 if (slot.req_body_eof) return .eof;
-                const avail = slot.req_len - slot.req_body_off;
-                if (avail > 0) {
+                // A refill after framing alone may already contain the next payload.
+                while (slot.req_body_off < slot.req_len) {
                     const step = slot.req_body_decoder.feed(slot.req_buf[slot.req_body_off..slot.req_len], dst) catch {
                         slot.req_body_err = true;
                         return .err;
@@ -997,6 +997,41 @@ pub fn Ops(comptime Self: type) type {
             bs.clear();
         }
 
+        fn publishRequest(self: *Self, idx: usize, raw_len: u32, now_ns: i64) void {
+            const slot = &self.slots[idx];
+            slot.retained_for_drain = false;
+            slot.ready_raw_len = raw_len;
+            slot.ready_now_ns = now_ns;
+            if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
+                .http1_sequence = slot.http1_sequence,
+                .conn_id = slot.conn_id,
+                .slot_idx = @intCast(idx),
+                .raw_len = raw_len,
+                .now_ns = now_ns,
+                .peer_addr = slot.peer_addr,
+                .body_streaming = slot.req_body_streaming,
+                .content_length = slot.req_body_content_length,
+            } })) {
+                slot.request_ready = false;
+                slot.request_dispatched = true;
+            } else {
+                self.markPending(&slot.request_ready);
+            }
+        }
+
+        fn streamRequest(self: *Self, idx: usize, body_off: u32, length: ?u64, now_ns: i64) void {
+            const slot = &self.slots[idx];
+            slot.req_chunked = false;
+            slot.req_body_streaming = true;
+            slot.req_body_chunked = length == null;
+            slot.req_body_off = body_off;
+            slot.req_body_remaining = length orelse 0;
+            slot.req_body_content_length = length;
+            slot.req_body_decoder = .{};
+            slot.expected_req_len = body_off;
+            publishRequest(self, idx, body_off, now_ns);
+        }
+
         pub fn stepSlot(self: *Self, idx: usize, now_ns: i64) void {
             const slot = &self.slots[idx];
             if (!slot.active or !slot.proxy_v2_done) return;
@@ -1147,87 +1182,30 @@ pub fn Ops(comptime Self: type) type {
                             std.ascii.eqlIgnoreCase(std.mem.trim(u8, exp_val, " \t"), "100-continue")
                         else
                             false;
-                        if (parsed.chunked) {
-                            if (self.stream_request_bodies and expect_continue) {
-                                slot.req_chunked = false;
-                                slot.req_body_streaming = true;
-                                slot.req_body_chunked = true;
-                                slot.req_body_eof = false;
-                                slot.req_body_err = false;
-                                slot.req_body_off = @intCast(parsed.body_offset);
-                                slot.req_body_remaining = 0;
-                                slot.req_body_content_length = null;
-                                slot.req_body_decoder = .{};
-                                slot.expected_req_len = @intCast(parsed.body_offset);
-                                slot.retained_for_drain = false;
-                                slot.request_started_ns = null;
-                                slot.ready_raw_len = @intCast(parsed.body_offset);
-                                slot.ready_now_ns = now_ns;
-                                if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
-                                    .http1_sequence = slot.http1_sequence,
-                                    .conn_id = slot.conn_id,
-                                    .slot_idx = @intCast(idx),
-                                    .raw_len = @intCast(parsed.body_offset),
-                                    .now_ns = now_ns,
-                                    .peer_addr = slot.peer_addr,
-                                    .body_streaming = true,
-                                    .content_length = null,
-                                } })) {
-                                    slot.request_ready = false;
-                                    slot.request_dispatched = true;
-                                } else {
-                                    self.markPending(&slot.request_ready);
-                                }
-                            } else {
-                                slot.req_chunked = true;
-                                slot.req_body_off = parsed.body_offset;
-                                slot.req_chunk_decoded_len = 0;
-                                slot.req_body_decoder = .{};
-                                slot.expected_req_len = parsed.body_offset;
-                            }
+                        const cl = parsed.content_length orelse 0;
+                        const oversized = cl > self.cfg.max_body_bytes or cl > slot.req_buf.len - parsed.body_offset;
+                        const stream = if (self.application_body_policy) |select|
+                            (parsed.chunked or cl != 0) and select(parsed.methodToken(), parsed.path)
+                        else
+                            self.stream_request_bodies and (expect_continue or oversized) and (parsed.chunked or cl != 0);
+                        if (stream) {
+                            streamRequest(self, idx, parsed.body_offset, parsed.content_length, now_ns);
+                        } else if (parsed.chunked) {
+                            slot.req_chunked = true;
+                            slot.req_body_off = parsed.body_offset;
+                            slot.req_chunk_decoded_len = 0;
+                            slot.req_body_decoder = .{};
+                            slot.expected_req_len = parsed.body_offset;
+                        } else if (oversized) {
+                            sendImmediateError(
+                                self,
+                                slot,
+                                "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\npayload too large",
+                                .payload_too_large,
+                            );
+                            return;
                         } else {
-                            const cl = parsed.content_length orelse 0;
-                            const must_stream = cl > self.cfg.max_body_bytes or @as(u64, parsed.body_offset) + cl > slot.req_buf.len;
-                            if (must_stream or (self.stream_request_bodies and expect_continue and cl > 0)) {
-                                if (!self.stream_request_bodies) {
-                                    sendImmediateError(
-                                        self,
-                                        slot,
-                                        "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\npayload too large",
-                                        .payload_too_large,
-                                    );
-                                    return;
-                                }
-                                slot.req_body_streaming = true;
-                                slot.req_body_chunked = false;
-                                slot.req_body_eof = false;
-                                slot.req_body_err = false;
-                                slot.req_body_off = @intCast(parsed.body_offset);
-                                slot.req_body_remaining = cl;
-                                slot.req_body_content_length = cl;
-                                slot.expected_req_len = @intCast(parsed.body_offset);
-                                slot.retained_for_drain = false;
-                                slot.request_started_ns = null;
-                                slot.ready_raw_len = @intCast(parsed.body_offset);
-                                slot.ready_now_ns = now_ns;
-                                if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
-                                    .http1_sequence = slot.http1_sequence,
-                                    .conn_id = slot.conn_id,
-                                    .slot_idx = @intCast(idx),
-                                    .raw_len = @intCast(parsed.body_offset),
-                                    .now_ns = now_ns,
-                                    .peer_addr = slot.peer_addr,
-                                    .body_streaming = true,
-                                    .content_length = cl,
-                                } })) {
-                                    slot.request_ready = false;
-                                    slot.request_dispatched = true;
-                                } else {
-                                    self.markPending(&slot.request_ready);
-                                }
-                            } else {
-                                slot.expected_req_len = @intCast(@as(u64, parsed.body_offset) + cl);
-                            }
+                            slot.expected_req_len = parsed.body_offset + @as(u32, @intCast(cl));
                         }
                     }
 
@@ -1251,7 +1229,7 @@ pub fn Ops(comptime Self: type) type {
                         slot.req_body_off += @intCast(res.consumed);
                         slot.req_chunk_decoded_len += @intCast(res.written);
                         if (slot.req_chunk_decoded_len > self.cfg.max_body_bytes or (!dec.isDone() and slot.req_len >= slot.req_buf.len)) {
-                            if (!self.stream_request_bodies or slot.req_local_buffered_only) {
+                            if (self.application_body_policy != null or !self.stream_request_bodies or slot.req_local_buffered_only) {
                                 sendImmediateError(
                                     self,
                                     slot,
@@ -1260,34 +1238,7 @@ pub fn Ops(comptime Self: type) type {
                                 );
                                 return;
                             }
-                            slot.req_chunked = false;
-                            slot.req_body_streaming = true;
-                            slot.req_body_chunked = true;
-                            slot.req_body_eof = false;
-                            slot.req_body_err = false;
-                            slot.req_body_off = @intCast(body_off);
-                            slot.req_body_remaining = 0;
-                            slot.req_body_content_length = null;
-                            slot.req_body_decoder = .{};
-                            slot.retained_for_drain = false;
-                            slot.request_started_ns = null;
-                            slot.ready_raw_len = @intCast(body_off);
-                            slot.ready_now_ns = now_ns;
-                            if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
-                                .http1_sequence = slot.http1_sequence,
-                                .conn_id = slot.conn_id,
-                                .slot_idx = @intCast(idx),
-                                .raw_len = @intCast(body_off),
-                                .now_ns = now_ns,
-                                .peer_addr = slot.peer_addr,
-                                .body_streaming = true,
-                                .content_length = null,
-                            } })) {
-                                slot.request_ready = false;
-                                slot.request_dispatched = true;
-                            } else {
-                                self.markPending(&slot.request_ready);
-                            }
+                            streamRequest(self, idx, @intCast(body_off), null, now_ns);
                         } else if (dec.isDone()) {
                             if (slot.req_body_off != slot.req_len) {
                                 sendImmediateError(
@@ -1326,23 +1277,7 @@ pub fn Ops(comptime Self: type) type {
                             slot.req_len = final_len;
                             slot.expected_req_len = final_len;
                             slot.req_chunked = false;
-                            slot.retained_for_drain = false;
-                            slot.request_started_ns = null;
-                            slot.ready_raw_len = final_len;
-                            slot.ready_now_ns = now_ns;
-                            if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
-                                .http1_sequence = slot.http1_sequence,
-                                .conn_id = slot.conn_id,
-                                .slot_idx = @intCast(idx),
-                                .raw_len = final_len,
-                                .now_ns = now_ns,
-                                .peer_addr = slot.peer_addr,
-                            } })) {
-                                slot.request_ready = false;
-                                slot.request_dispatched = true;
-                            } else {
-                                self.markPending(&slot.request_ready);
-                            }
+                            publishRequest(self, idx, final_len, now_ns);
                         } else if (slot.req_len >= slot.req_buf.len) {
                             sendImmediateError(
                                 self,
@@ -1355,23 +1290,7 @@ pub fn Ops(comptime Self: type) type {
                     } else if (!slot.req_body_streaming and slot.expected_req_len != null) {
                         const exp = slot.expected_req_len.?;
                         if (slot.req_len >= exp) {
-                            slot.retained_for_drain = false;
-                            slot.request_started_ns = null;
-                            slot.ready_raw_len = exp;
-                            slot.ready_now_ns = now_ns;
-                            if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
-                                .http1_sequence = slot.http1_sequence,
-                                .conn_id = slot.conn_id,
-                                .slot_idx = @intCast(idx),
-                                .raw_len = exp,
-                                .now_ns = now_ns,
-                                .peer_addr = slot.peer_addr,
-                            } })) {
-                                slot.request_ready = false;
-                                slot.request_dispatched = true;
-                            } else {
-                                self.markPending(&slot.request_ready);
-                            }
+                            publishRequest(self, idx, exp, now_ns);
                         }
                     }
                 }
@@ -1411,7 +1330,8 @@ pub fn Ops(comptime Self: type) type {
             var p = core_io.poller.Poller(2 * max_conns + 1 + wake_capacity){};
             const in_backoff = now_ns < self.accept_backoff_until_ns;
             const can_accept = self.accept_enabled and !self.isListenerInvalid() and !in_backoff and self.active_conns < max_conns and self.ev_count < max_events and core_io.poller.isValid(listen_fd);
-            if (can_accept) {
+            const batch_accepts = self.application_body_policy != null;
+            if (can_accept and !batch_accepts) {
                 _ = p.add(listen_fd, listener_token, true, false);
             }
 
@@ -1448,7 +1368,8 @@ pub fn Ops(comptime Self: type) type {
                         if (effective_timeout_ms < 0 or ms < effective_timeout_ms) effective_timeout_ms = @intCast(@min(ms, std.math.maxInt(i32)));
                     }
                 }
-                const h1_streaming_need_read = slot.mode == .http1 and slot.req_body_streaming and !slot.req_body_eof and !slot.req_body_err and slot.req_len < slot.req_buf.len;
+                const h1_streaming_need_read = slot.mode == .http1 and slot.req_body_streaming and !slot.req_body_eof and !slot.req_body_err and slot.req_len < slot.req_buf.len and
+                    (self.application_body_policy == null or slot.req_body_chunked or slot.req_body_remaining > slot.req_len - slot.req_body_off);
                 const watch_reuse = slot.http1_reuse != .disabled and !slot.http1_extra_input;
                 // During an upgrade, keep polling for client EOF. Any early
                 // application data remains bounded by the filter's RX capacity.
@@ -1458,10 +1379,20 @@ pub fn Ops(comptime Self: type) type {
                 const tunnel_busy = slot.mode == .ws_tunnel and slot.req_body_off < slot.req_len;
                 const want_read = !tunnel_busy and want_read_all and filter_has_rx_room and !slot.peer_read_eof and (!slot.close_after_flush or slot.retained_for_drain) and !h1_busy and !h2_busy;
                 const want_write = slot.wantsSocketWrite();
-                if (!want_read and !want_write) continue;
+                if (!want_read and !want_write) {
+                    // A parked upload can still reset. Zero interest reports socket errors
+                    // without waking on pipelined bytes or consuming the next request.
+                    if (self.application_body_policy == null or slot.poll_hangup) continue;
+                    if (!(slot.mode == .http1 and slot.hasPendingH1Request()) and
+                        !(slot.mode == .http2 and slot.hasDispatchedH2Stream())) continue;
+                }
                 _ = p.add(slot.fd, idx, want_read, want_write);
             }
 
+            // Give established sockets first use of the event queue before a batch of connects.
+            if (can_accept and batch_accepts) {
+                _ = p.add(listen_fd, listener_token, true, false);
+            }
             const pump_fds = p.len;
             for (wakes) |wake| {
                 assert(wake.read or wake.write);
@@ -1488,16 +1419,20 @@ pub fn Ops(comptime Self: type) type {
                     for (0..pump_fds) |fi| {
                         const ev = p.entry(fi);
                         if (ev.token == listener_token) {
-                            if ((ev.readable or ev.err) and self.accept_enabled and self.active_conns < max_conns and self.ev_count < max_events) {
+                            if (!ev.readable and !ev.err) continue;
+                            const limit: usize = if (batch_accepts) 16 else 1;
+                            for (0..limit) |_| {
+                                if (!self.accept_enabled or self.active_conns >= max_conns or self.ev_count >= max_events) break;
                                 switch (core_io.poller.acceptPeerNonBlocking(listen_fd)) {
                                     .accepted => |peer| {
                                         made_progress = true;
                                         self.clearAcceptError();
                                         _ = self.openConnWithFdAndPeer(peer.handle, core_io.Address.fromPeer(peer.peer_ip), now_ns) catch {
                                             core_io.poller.closeSocket(peer.handle);
+                                            break;
                                         };
                                     },
-                                    .would_block => {},
+                                    .would_block => break,
                                     .err => |kind| {
                                         self.last_accept_error = kind;
                                         switch (kind) {
@@ -1510,9 +1445,16 @@ pub fn Ops(comptime Self: type) type {
                                                 self.invalid_listener_generation = listen_gen;
                                             },
                                         }
+                                        break;
                                     },
                                 }
                             }
+                            continue;
+                        }
+                        // HUP alone can be a half-close. Suppress repeated HUP without
+                        // claiming EOF before buffered input has been drained.
+                        if (ev.token < max_conns and p.fds[fi].events == 0 and !ev.err) {
+                            if (p.fds[fi].revents != 0) self.slots[ev.token].poll_hangup = true;
                             continue;
                         }
                         if (!ev.readable and !ev.writable and !ev.err) continue;

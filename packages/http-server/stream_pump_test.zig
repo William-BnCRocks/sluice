@@ -530,6 +530,69 @@ fn readClosedResponse(client: *const core_io.os_driver.TcpStream, buf: []u8) ![]
     return error.ResponseTooLarge;
 }
 
+fn streamUploads(method: []const u8, _: []const u8) bool {
+    return std.mem.eql(u8, method, "PUT");
+}
+
+test "HttpPump accepts one client without an application policy and up to sixteen with one" {
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 32);
+    defer listener.close(io);
+    const pump = try std.testing.allocator.create(HttpPump(19, 20));
+    defer std.testing.allocator.destroy(pump);
+    try pump.initInPlace(io, .{});
+    defer pump.deinit();
+
+    var clients: [20]core_io.os_driver.TcpStream = undefined;
+    var count: usize = 0;
+    defer for (clients[0..count]) |*client| client.close(io);
+    for (&clients) |*client| {
+        client.* = try sendLiveRequest(listener.bound_addr, if (count == 0) "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n" else "");
+        count += 1;
+    }
+
+    pump.stepPoll(io, &listener, 1000, 0);
+    try std.testing.expectEqual(1, pump.activeCount());
+    try std.testing.expect(pump.pollEvent().? == .connected);
+    pump.setApplicationBodyPolicy(streamUploads);
+    _ = pump.stepPollWithWake(io, &listener, 1000, 1, 0, &.{});
+    try std.testing.expectEqual(17, pump.activeCount());
+    try std.testing.expect(pump.pollEvent().? == .http_request);
+    for (0..16) |_| try std.testing.expect(pump.pollEvent().? == .connected);
+
+    pump.stepPoll(io, &listener, 1000, 2);
+    try std.testing.expectEqual(19, pump.activeCount());
+    switch (core_io.poller.acceptPeerNonBlocking(listener.handle())) {
+        .accepted => |peer| core_io.poller.closeSocket(peer.handle),
+        else => return error.PendingConnectionLost,
+    }
+}
+
+test "HttpPump stops an accept batch on rejected peers and a full event queue" {
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+    var pump = try HttpPump(3, 1).init(io, .{});
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(streamUploads);
+    pump.setProxyV2Mode(.required);
+    var first = try sendLiveRequest(listener.bound_addr, "");
+    defer first.close(io);
+    var second = try sendLiveRequest(listener.bound_addr, "");
+    defer second.close(io);
+    var third = try sendLiveRequest(listener.bound_addr, "");
+    defer third.close(io);
+
+    pump.stepPoll(io, &listener, 1000, 0);
+    try std.testing.expectEqual(0, pump.activeCount());
+    pump.setProxyV2Mode(.off);
+    pump.stepPoll(io, &listener, 1000, 1);
+    try std.testing.expectEqual(1, pump.activeCount());
+    try std.testing.expect(pump.pollEvent().? == .connected);
+    pump.stepPoll(io, &listener, 1000, 2);
+    try std.testing.expectEqual(2, pump.activeCount());
+}
+
 test "HttpPump wakes on an external listener without accepting its client" {
     const io = std.testing.io;
     var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
@@ -2735,5 +2798,187 @@ test "WS automatic controls abort when no complete reply can be queued" {
         const ev = pump.pollEvent() orelse return error.TestUnexpectedResult;
         try std.testing.expect(ev == .closed and ev.closed.conn_id == conn and ev.closed.reason == .ws_closed);
         try std.testing.expectEqual(0, pump.drainRaw(conn, &buf));
+    }
+}
+
+test "application HTTP/1 observes resets during finish and backpressure but replies after FIN" {
+    try checkParkedUpload(false);
+    if (comptime build_options.enable_tls) try checkParkedUpload(true);
+}
+
+fn checkParkedUpload(comptime secure: bool) !void {
+    const t = std.testing;
+    const io = t.io;
+    const upload = http_server.upload;
+    const App = struct {
+        const Self = @This();
+        buf: [9]u8 = undefined,
+        used: usize = 0,
+        blocked: bool,
+        finishes: usize = 0,
+        polls: usize = 0,
+        reason: ?upload.AbortReason = null,
+        status: ?u16 = null,
+
+        fn select(_: []const u8, _: []const u8) bool {
+            return true;
+        }
+        fn reserve(ctx: *anyopaque, limit: usize) upload.Reservation {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.blocked) return .{ .wait = .{ .until_ns = std.math.maxInt(i64) } };
+            return .{ .granted = self.buf[self.used..][0..limit] };
+        }
+        fn commit(ctx: *anyopaque, n: usize) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.used += n;
+        }
+        fn finish(ctx: *anyopaque) upload.Completion {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.finishes += 1;
+            return .{ .wait = .{ .until_ns = std.math.maxInt(i64) } };
+        }
+        fn check(ctx: *anyopaque) upload.Completion {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.polls += 1;
+            return .{ .done = .{ .status = 204 } };
+        }
+        fn abort(ctx: *anyopaque, reason: upload.AbortReason) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            std.debug.assert(self.reason == null);
+            self.reason = reason;
+        }
+        pub fn openUpload(self: *Self, raw: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8, _: ?u64, _: bool) upload.Admission {
+            return .{ .accepted = .{
+                .sink = .{ .context = self, .reserve = reserve, .return_grant = commit, .finish = finish, .poll_finish = check, .abort = abort },
+                .max_body_bytes = if (self.blocked) 2 * req_buf_bytes else self.buf.len,
+                .expect_continue = std.mem.indexOf(u8, raw, "Expect:") != null,
+            } };
+        }
+        pub fn dispatchRawWithContext(_: *Self, _: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8) http_server.Response {
+            unreachable;
+        }
+        pub fn recordUpload(self: *Self, _: ?@import("telemetry").TraceContext, _: i64, _: i64, status: u16) void {
+            std.debug.assert(self.status == null);
+            self.status = status;
+        }
+    };
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+    try t.expect(listener.setListenerNonBlocking());
+    const Case = enum { reset, empty, buffered, full, fin };
+    for ([_]Case{ .reset, .empty, .buffered, .full, .fin }) |case| {
+        if (secure and case != .reset) continue;
+        const Pump = if (secure) http_server.TlsPump(1, 4) else HttpPump(1, 4);
+        const pump = try t.allocator.create(Pump);
+        defer t.allocator.destroy(pump);
+        try pump.initInPlace(io, .{ .enable_h2 = false });
+        defer pump.deinit();
+        pump.setApplicationBodyPolicy(App.select);
+        const head = "PUT / HTTP/1.1\r\nHost: localhost\r\nContent-Length: ";
+        const request = switch (case) {
+            .empty => head ++ "0\r\n\r\n",
+            .buffered => head ++ "9\r\n\r\n123456789",
+            .full => head ++ std.fmt.comptimePrint("{d}\r\n\r\n", .{2 * req_buf_bytes}),
+            else => head ++ "9\r\nExpect: 100-continue\r\n\r\n",
+        };
+        var client = try sendLiveRequest(listener.bound_addr, if (secure) "" else request);
+        var closed = false;
+        defer if (!closed) client.close(io);
+        const tls = @import("tls");
+        const ctx = if (secure) try tls.ctx.createClientCtx(.{
+            .verify_peer = false,
+            .insecure_skip_verify = true,
+        }) else {};
+        defer if (secure) tls.ctx.freeCtx(ctx);
+        var bio = if (secure) try @import("serve_tls_test.zig").TestBioClient.init(io, &client, @ptrCast(@alignCast(ctx))) else {};
+        defer if (secure) bio.deinit();
+        if (secure) {
+            for (0..64) |_| {
+                _ = bio.sess.pullAvailableCiphertext() orelse return error.ReadFailed;
+                const step = try bio.sess.pipe.stepHandshake({}, struct {
+                    fn verify(_: void, _: *anyopaque) !void {}
+                }.verify);
+                try t.expect(bio.sess.flushNetBio(io, 3000, null));
+                if (step == .established) break;
+                pump.stepPoll(io, &listener, 50, 0);
+            } else return error.HandshakeTimeout;
+            try t.expect(bio.write(request));
+        }
+        var app = App{ .blocked = case == .full or case == .buffered };
+        var driver: @import("upload_driver.zig").Driver(1) = .{};
+        for (0..32) |_| {
+            pump.stepPoll(io, &listener, 50, 1);
+            while (pump.pollEvent()) |event| {
+                if (event == .http_request) driver.dispatch(pump, &app, io, null, event.http_request, &.{}, 0, false);
+            }
+            if (driver.active == 1) break;
+        } else return error.NoUpload;
+        driver.advance(pump, &app, io);
+        if (case == .full) {
+            const block: [4096]u8 = @splat('x');
+            for (0..64) |_| {
+                try client.writeAll(io, &block);
+                pump.stepPoll(io, &listener, 50, 2);
+                if (pump.slots[0].req_len == req_buf_bytes) break;
+            } else return error.BufferNotFull;
+            while (pump.slots[0].filter.availableFeedBytes() != 0) {
+                const n = @min(block.len, pump.slots[0].filter.availableFeedBytes());
+                try t.expectEqual(n, try pump.feedRaw(pump.slots[0].conn_id, block[0..n], 2));
+            }
+        } else if (case == .buffered) {
+            for (0..32) |_| {
+                if (pump.slots[0].req_len == request.len) break;
+                pump.stepPoll(io, &listener, 50, 2);
+            } else return error.BodyNotBuffered;
+        } else if (case != .empty) {
+            pump.stepPoll(io, &listener, 100, 2);
+            const interim = "HTTP/1.1 100 Continue\r\n\r\n";
+            var reply: [interim.len]u8 = undefined;
+            var n: usize = 0;
+            const deadline = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+            while (n < reply.len) {
+                if (!secure) try client.waitReady(io, true, false, deadline, null);
+                const got: isize = if (secure) bio.read(reply[n..]) else @intCast(try client.read(io, reply[n..]));
+                if (got <= 0) return error.ReadFailed;
+                n += @intCast(got);
+            }
+            try t.expectEqualStrings(interim, &reply);
+            if (secure) try t.expect(bio.write("123456789")) else try client.writeAll(io, "123456789");
+            for (0..32) |_| {
+                pump.stepPoll(io, &listener, 50, 3);
+                driver.advance(pump, &app, io);
+                if (app.finishes == 1) break;
+            } else return error.NoFinish;
+            try t.expectEqualStrings("123456789", &app.buf);
+        }
+        try t.expectEqual(@intFromBool(!app.blocked), app.finishes);
+        if (case == .empty or case == .buffered) {
+            try client.writeAll(io, "GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            _ = pump.stepPollWithWake(io, &listener, 10, 4, 0, &.{});
+            try t.expect(!pump.slots[0].http1_extra_input);
+            try t.expectEqual(request.len, pump.slots[0].req_len);
+        }
+        if (case == .fin) {
+            core_io.poller.shutdownWrite(client.handle());
+            _ = pump.stepPollWithWake(io, &listener, 10, 4, 0, &.{});
+            driver.slots[0].?.wait = .{ .until_ns = 0 };
+            driver.advance(pump, &app, io);
+            try t.expectEqual(1, app.polls);
+            try t.expect(app.reason == null);
+            pump.stepPoll(io, &listener, 100, 5);
+            var wire: [512]u8 = undefined;
+            try t.expect(std.mem.startsWith(u8, try readClosedResponse(&client, &wire), "HTTP/1.1 204"));
+        } else {
+            core_io.poller.setResetOnClose(client.handle());
+            client.close(io);
+            closed = true;
+            _ = pump.stepPollWithWake(io, &listener, 250, 4, 0, &.{});
+            driver.advance(pump, &app, io);
+            driver.advance(pump, &app, io);
+            try t.expectEqual(0, driver.active);
+            try t.expectEqual(.disconnected, app.reason.?);
+            try t.expectEqual(499, app.status.?);
+            try t.expectEqual(0, app.polls);
+        }
     }
 }

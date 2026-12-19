@@ -39,6 +39,9 @@ pub const parseHttp1ResponseHead = http_wire.parseHttp1ResponseHead;
 pub const Server = http_server.Server;
 pub const ServerConfig = http_server.ServerConfig;
 pub const RouteDef = http_server.RouteDef;
+pub const StreamRoute = http_server.StreamRoute;
+pub const streamRoute = http_server.streamRoute;
+pub const upload = http_server.upload;
 pub const RequestContext = http_server.RequestContext;
 pub const Response = http_server.Response;
 pub const ResponseHeader = http_server.ResponseHeader;
@@ -367,4 +370,36 @@ test "requestTls13 and TlsPump enforce custom ALPN fail-closed on match, mismatc
             .alpn_protocol = "h2",
         }));
     }
+}
+
+test "stream routes share the route table with directly callable buffered handlers" {
+    const Routes = struct {
+        fn get(_: *const RequestContext) Response {
+            return .{ .status = 200 };
+        }
+        fn open(_: *const RequestContext) upload.OpenResult {
+            return .{ .reject = .{ .status = 507 } };
+        }
+        const table = [_]RouteDef{
+            .{ .method = .GET, .path = "/objects/:id", .handler = get },
+            streamRoute(.{ .method = .PUT, .path = "/objects/:id", .max_body_bytes = 8 * 1024 * 1024 * 1024, .open = open }),
+        };
+    };
+    const App = Server(.{ .max_active_uploads = 2, .routes = &Routes.table });
+    try std.testing.expectEqual(@as(usize, 2), App.upload_capacity);
+    try std.testing.expect(App.wantsStream("PUT", "/objects/1?v=2"));
+    try std.testing.expect(!App.wantsStream("GET", "/objects/1"));
+
+    const parsed = try parseHttp1Head("PUT /objects/1 HTTP/1.1\r\nHost: s\r\n\r\n");
+    const ctx: RequestContext = .{ .parsed = &parsed };
+    const legacy: HandlerFn = Routes.table[0].handler;
+    try std.testing.expectEqual(@as(u16, 200), legacy(&ctx).status);
+    try std.testing.expectEqual(@as(u16, 501), Routes.table[1].handler(&ctx).status);
+
+    var app: App = .{};
+    const admission = app.openUpload("PUT /objects/1 HTTP/1.1\r\nHost: s\r\n\r\n", null, 0, null, &.{}, null, true);
+    try std.testing.expectEqual(@as(u16, 507), admission.reject.response.status);
+    try std.testing.expect(admission.reject.trace == null);
+    try std.testing.expect(app.openUpload("GET /objects/1 HTTP/1.1\r\nHost: s\r\n\r\n", null, 0, null, &.{}, null, true) == .buffered);
+    try std.testing.expectEqual(@as(u16, 501), app.dispatchRaw("PUT /objects/1 HTTP/1.1\r\nHost: s\r\n\r\n", null, 0).status);
 }

@@ -720,7 +720,7 @@ For managed routes and runtime SNI, follow [Replacing a live HTTPS process on Li
 3. Because the supervisor still holds the kernel listening sockets open, incoming TCP handshakes and queued requests remain in the kernel accept queue with zero `ECONNREFUSED` window.
 4. The supervisor starts the new `sluice-server` process with `LISTEN_PID`, `LISTEN_FDS`, and `LISTEN_FDNAMES` pointing to the same sockets; the new process adopts all roles and immediately drains the queued connections.
 
-Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project — see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, [`examples/core-https/`](examples/core-https/) for an HTTPS client on the zero-C-dependency `core` profile using the Zig standard-library TLS client, and [`examples/systemd/`](examples/systemd/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).
+Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project — see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, [`examples/stream-upload/`](#streaming-request-bodies) for streaming request bodies, [`examples/core-https/`](examples/core-https/) for an HTTPS client on the zero-C-dependency `core` profile using the Zig standard-library TLS client, and [`examples/systemd/`](examples/systemd/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).
 
 ### Application listener capacity
 
@@ -742,3 +742,73 @@ to 32 connections and 64 event slots.
 
 On Linux, run `zig build listener-capacity-test -Dprofile=core -j2 --summary all`
 to verify the 1,024-connection limit.
+
+### Streaming request bodies
+
+A route declared with `sluice.streamRoute` receives its request body as the
+bytes arrive instead of after buffering. Use it for bodies larger than the
+buffered limit, or ones you want to check, forward or reject while they are
+still arriving. [`examples/stream-upload/`](examples/stream-upload/main.zig) is
+a standalone consumer. `PUT /uploads/:name` counts each body and computes its
+CRC-32 in one of four fixed slots, then discards the bytes. Nothing is stored.
+`POST /checksum` is an ordinary buffered route. `GET /uploads` lists the bytes
+each open upload has received so far, so you can watch a stalled client.
+
+```sh
+cd examples/stream-upload
+zig build -j2
+./zig-out/bin/stream-upload --port 8080   # add --tls for HTTP/2 with an ephemeral certificate
+```
+
+In a second terminal, from the same directory:
+
+```sh
+head -c 1048576 /dev/urandom > big.bin   # the example accepts up to 1 MiB per body
+curl -T big.bin http://127.0.0.1:8080/uploads/big.bin
+curl http://127.0.0.1:8080/uploads
+```
+
+- `StreamRoute.max_body_bytes` caps one streamed body. A larger declared
+  `Content-Length` gets 413 before `open` runs. A chunked or HTTP/2 body that
+  grows past the cap gets 413 and `abort(.too_large)`. Buffered routes keep
+  `ServeConfig.max_body_bytes`. Pump listeners hold an ordinary request head
+  and body in 16 KiB.
+- `ServerConfig.max_active_uploads` caps the stream bodies open at once. A
+  listener may allow fewer, bounded by its connections, HTTP/2 streams and free
+  poller slots. Beyond that, stream requests get 503 while other routes keep
+  working. Neither limit changes `PumpServer` connection capacity.
+- `open` runs as soon as the request head arrives, whether or not the client
+  sent `Expect: 100-continue`. Its parameters, headers and scratch buffer end
+  when it returns, so copy what the sink needs. A server with stream routes
+  cannot set `pre_route`, because that hook may read bodies. Put such checks
+  in `open` and in each handler.
+- `reserve` answers synchronously and lends a buffer to the driver, which
+  passes it back once through `return_grant` in the same turn with the number
+  of bytes written, 0 included. The driver writes at most the requested size,
+  even into a larger buffer, and keeps no reference after the return.
+- `finish` runs once after the whole body. `done` means the sink has released
+  its state. It is final, so a response that cannot be delivered or a
+  connection closed afterwards does not undo what the sink has published.
+  Every other ending is followed by exactly one `abort` with the reason,
+  including client disconnects, malformed bodies, the cap, timeouts, draining
+  and a `failed` result from the sink.
+- A response from `open` or the sink is encoded synchronously, so its headers
+  and body must stay valid until the next call into the sink. The example
+  formats its receipt in the slot it has just freed. This is safe because the
+  driver encodes the response before another upload can claim that slot.
+- A sink that cannot take bytes yet returns `.wait`. `until_ns` is an absolute
+  `std.Io.Clock.awake` time. `readable` and `writable` name a handle that the
+  sink owns and keeps open until the driver calls it again or aborts it. The
+  driver may poll it many times before then. `finish` may return `.wait` only
+  when `poll_finish` is set.
+- For a stream body, `ServeConfig.read_timeout_ms` applies only while the
+  driver waits for bytes from the client. Waiting on the sink does not count as idle, but
+  `total_read_timeout_ms` still bounds the whole request.
+- Use `.empty` or `.slice` response bodies. A `.stream` body is released and,
+  like `.file_region`, replaced with 500. So is a slice over 4 KiB on HTTP/2,
+  or over 8 KiB on HTTP/1.1, or one whose encoded head and body exceed 12 KiB,
+  because the driver copies the response before the sink may free its storage.
+
+On Linux, `python3 tests/stream_upload.py examples/stream-upload/zig-out/bin/stream-upload`
+checks the example over loopback, with Python h2 4.3.0 installed. It covers
+HTTP/1.1 over TCP and TLS, and multiplexed HTTP/2 over TLS.

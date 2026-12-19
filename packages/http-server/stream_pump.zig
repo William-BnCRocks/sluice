@@ -139,6 +139,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             retained_for_drain: bool = false,
             close_after_flush: bool = false,
             peer_read_eof: bool = false,
+            poll_hangup: bool = false,
             close_reason: CloseReason = .response_sent,
             last_activity_ns: i64 = 0,
             request_started_ns: ?i64 = null,
@@ -303,6 +304,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         draining: bool = false,
         handover_draining: bool = false,
         stream_request_bodies: bool = false,
+        application_body_policy: ?*const fn ([]const u8, []const u8) bool = null,
         stream_h2_at_headers: ?*const H2BodyPolicy = null,
         next_conn_id: ConnId = 1,
         next_possible_collision: ConnId = 0,
@@ -372,6 +374,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.h2_cbs = h2_cbs;
             self.proxy_v2_mode = .off;
             self.stream_request_bodies = false;
+            self.application_body_policy = null;
             self.stream_h2_at_headers = null;
             self.h2_early_rejections = 0;
             for (&self.h2_early_windows) |*window| window.* = .{};
@@ -499,6 +502,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         pub fn deinit(self: *Self) void {
+            self.application_body_policy = null;
             self.stream_h2_at_headers = null;
             for (&self.slots) |*slot| {
                 if (slot.active) {
@@ -528,6 +532,18 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         /// HTTP/2 sessions capture this mode when negotiating their receive window.
         pub fn setStreamRequestBodies(self: *Self, enabled: bool) void {
             self.stream_request_bodies = enabled;
+        }
+
+        /// Install before negotiation. The selector borrows the wire method and target including query.
+        pub fn setApplicationBodyPolicy(self: *Self, select: *const fn ([]const u8, []const u8) bool) void {
+            self.application_body_policy = select;
+        }
+
+        pub fn applicationRequestStartedNs(self: *const Self, ev: HttpRequestEvent) i64 {
+            if (!self.isRequestLive(ev)) return ev.now_ns;
+            const slot = &self.slots[ev.slot_idx];
+            if (ev.stream_id > 0) return slot.findH2StreamConst(ev.stream_id).?.started_ns;
+            return slot.request_started_ns orelse ev.now_ns;
         }
 
         /// Registers a trusted proxy IPv4 CIDR block permitted to supply pre-TLS PROXY v2 headers.
@@ -1207,7 +1223,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         }
                     } else if (slot.mode == .http1) {
                         if (slot.request_started_ns) |started_ns| {
-                            if ((now_ns -| started_ns) >= self.cfg.request_timeout_ns) {
+                            if (!slot.hasPendingH1Request() and (now_ns -| started_ns) >= self.cfg.request_timeout_ns) {
                                 self.releaseSlot(slot, true, .request_timeout);
                                 self.rr_cursor = @intCast((idx + 1) % max_conns);
                                 evicted += 1;
@@ -1337,6 +1353,33 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             } else {
                 io_ops.abortPushResponseHttp1(self, conn_id);
             }
+        }
+
+        /// After would_block, retry only for this request or undrained filter input.
+        pub fn requestBodyReady(self: *Self, ev: HttpRequestEvent) bool {
+            if (ev.slot_idx >= max_conns) return false;
+            const slot = &self.slots[ev.slot_idx];
+            if (!slot.active or slot.conn_id != ev.conn_id) return false;
+            if (ev.stream_id > 0) {
+                if (comptime !use_h2) return false;
+                if (slot.mode != .http2) return false;
+                const st = slot.findH2StreamConst(ev.stream_id) orelse return false;
+                if (st.body_err or st.body_aborted or st.body_eof or st.body_off < st.body_len) return true;
+                if (slot.h2_cb_ctx.early_index) |idx| {
+                    if (self.h2_early_windows[idx].first(ev.stream_id) != null) return true;
+                }
+            } else {
+                if (slot.mode != .http1 or slot.http1_sequence != ev.http1_sequence) return false;
+                if (slot.req_body_err or slot.req_body_eof or slot.peer_read_eof or
+                    slot.req_body_off < slot.req_len or (!slot.req_body_chunked and slot.req_body_remaining == 0)) return true;
+            }
+            const pending = if (ByteFilter.ConnState == PassThroughFilter.ConnState)
+                slot.filter.rx_off < slot.filter.rx_len
+            else if (ByteFilter.ConnState == http_server.Tls13BioFilter.ConnState)
+                slot.filter.pipe.hasPendingPlain() or slot.filter.pipe.hasPendingRbio()
+            else
+                true;
+            return pending and (ev.stream_id == 0 or (self.ev_count < max_events and !slot.hasReadyH2Stream()));
         }
 
         pub fn readRequestBody(self: *Self, conn_id: ConnId, stream_id: i32, dst: []u8) RequestBodyRead {
@@ -2712,4 +2755,308 @@ test "reopened H2 slots expose no previous request, response or upload" {
         try std.testing.expectEqual(0, h2DataReadCb(null, id, &out, out.len, &flags, &source, null));
         try std.testing.expectEqual('x', out[0]);
     }
+}
+
+fn selectUpload(method: []const u8, target: []const u8) bool {
+    return std.mem.eql(u8, method, "POST") and std.mem.eql(u8, target, "/u?q");
+}
+
+test "application HTTP/1 streams tiny requests once across every body split and deferred delivery" {
+    const t = std.testing;
+    inline for (.{ false, true }) |chunked| {
+        const framing = if (chunked) "Transfer-Encoding: chunked\r\nExpect: 100-continue" else "Content-Length: 2";
+        const head = "POST /u?q HTTP/1.1\r\nHost: x\r\n" ++ framing ++ "\r\n\r\n";
+        const body = if (chunked) "1\r\na\r\n1\r\nb\r\n0\r\nX-T: t\r\n\r\n" else "ab";
+        const request = head ++ body;
+        for (0..body.len + 1) |split| {
+            var pump = try HttpPump(1, 1).init(t.io, .{ .max_body_bytes = 2 });
+            defer pump.deinit();
+            pump.setApplicationBodyPolicy(selectUpload);
+            const cid = try pump.openConn(0);
+            _ = try pump.feedRaw(cid, request[0..5], 10);
+            _ = try pump.feedRaw(cid, request[5 .. head.len + split], 20);
+            try t.expect(pump.slots[0].request_ready);
+            try t.expect(pump.pollEvent().? == .connected);
+            const ev = pump.pollEvent().?.http_request;
+            try t.expectEqual(10, pump.applicationRequestStartedNs(ev));
+            try t.expectEqual(20, ev.now_ns);
+            try t.expect(ev.body_streaming);
+            try t.expectEqual(@as(?u64, if (chunked) null else 2), ev.content_length);
+            try t.expectEqualStrings(head, pump.requestBytes(ev).?);
+            var out: [64]u8 = undefined;
+            try t.expectEqual(0, pump.drainRaw(cid, &out));
+            var n: usize = 0;
+            var fed = split == body.len;
+            while (true) {
+                switch (pump.readRequestBody(cid, 0, out[n..][0..1])) {
+                    .bytes => |count| n += count,
+                    .would_block => {
+                        try t.expect(!fed);
+                        _ = try pump.feedRaw(cid, body[split..], 30);
+                        fed = true;
+                    },
+                    .eof => break,
+                    .err => return error.UnexpectedBodyError,
+                }
+            }
+            try t.expect(fed);
+            try t.expectEqualStrings("ab", out[0..n]);
+            try t.expect(pump.pollEvent() == null);
+            pump.closeConn(cid);
+            try t.expectEqual(ev.now_ns, pump.applicationRequestStartedNs(ev));
+        }
+    }
+}
+
+test "application HTTP/1 leaves sibling bodies buffered and enforces their cap" {
+    const t = std.testing;
+    for ([_][]const u8{ "post /u?q", "PUT /u?q", "POST /other" }) |line| {
+        for ([_]bool{ false, true }) |chunked| {
+            for ([_]bool{ false, true }) |large| {
+                var pump = try HttpPump(1, 2).init(t.io, .{ .max_body_bytes = 1 });
+                defer pump.deinit();
+                pump.setApplicationBodyPolicy(selectUpload);
+                const cid = try pump.openConn(0);
+                _ = pump.pollEvent();
+                _ = try pump.feedRaw(cid, line, 1);
+                _ = try pump.feedRaw(cid, " HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n", 2);
+                _ = try pump.feedRaw(cid, if (chunked) "Transfer-Encoding: chunked\r\n\r\n" else if (large) "Content-Length: 2\r\n\r\n" else "Content-Length: 1\r\n\r\n", 3);
+                try t.expect(pump.pollEvent() == null);
+                var out: [256]u8 = undefined;
+                if (chunked or !large) {
+                    try t.expectEqual(0, pump.drainRaw(cid, &out));
+                    _ = try pump.feedRaw(cid, if (!chunked) "x" else if (large) "2\r\nxy\r\n0\r\n\r\n" else "1\r\nx\r\n0\r\n\r\n", 4);
+                }
+                if (large) {
+                    try t.expect(std.mem.startsWith(u8, out[0..pump.drainRaw(cid, &out)], "HTTP/1.1 413"));
+                } else {
+                    const ev = pump.pollEvent().?.http_request;
+                    try t.expect(!ev.body_streaming);
+                    try t.expectEqualStrings("x", pump.requestView(ev).?.body);
+                    try t.expectEqual(1, pump.applicationRequestStartedNs(ev));
+                }
+            }
+        }
+    }
+}
+
+test "application HTTP/1 preserves wide lengths, rejects malformed chunks and skips empty bodies" {
+    const t = std.testing;
+    const head = "POST /u?q HTTP/1.1\r\nHost: x\r\n";
+    for ([_][]const u8{ "\r\n", "Content-Length: 0\r\n\r\n", "Content-Length: 4294967297\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\nz\r\n" }, 0..) |tail, i| {
+        var pump = try HttpPump(1, 2).init(t.io, .{ .max_body_bytes = 1 });
+        defer pump.deinit();
+        pump.setApplicationBodyPolicy(selectUpload);
+        const cid = try pump.openConn(0);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(cid, head, 1);
+        _ = try pump.feedRaw(cid, tail, 2);
+        const ev = pump.pollEvent().?.http_request;
+        try t.expectEqual(i >= 2, ev.body_streaming);
+        var out: [1]u8 = undefined;
+        if (i == 2) {
+            try t.expectEqual(4294967297, ev.content_length.?);
+            try t.expectEqual(RequestBodyRead.would_block, pump.readRequestBody(cid, 0, &out));
+        }
+        if (i == 3) try t.expectEqual(RequestBodyRead.err, pump.readRequestBody(cid, 0, &out));
+    }
+}
+
+const ApplicationH2 = struct {
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    const Pump = StreamPump(Filter, 1, 1);
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    const ack = "\x00\x00\x00\x04\x01\x00\x00\x00\x00";
+    const target = "\x87\x04\x04/u?q\x01\x01x";
+    const expect = "\x0f\x14\x0c100-continue";
+    const upload = "\x00\x00\x0b\x01\x04\x00\x00\x00\x01\x83" ++ target;
+    const end = "\x00\x00\x01\x00\x01\x00\x00\x00\x01x";
+
+    fn open(pump: *Pump) !ConnId {
+        try pump.initInPlace(std.testing.io, .{ .enable_h2 = true, .max_body_bytes = 1 });
+        errdefer pump.deinit();
+        pump.setApplicationBodyPolicy(selectUpload);
+        const cid = try pump.openConn(0);
+        _ = pump.pollEvent();
+        pump.slots[0].handshake_done = true;
+        try std.testing.expect(Pump.h2_ops.initSlotH2(pump, 0, 1));
+        _ = try pump.feedRaw(cid, preface, 1);
+        return cid;
+    }
+};
+
+test "application HTTP/2 publishes before DATA and preserves pending coalesced uploads" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const h = ApplicationH2;
+    var pump: h.Pump = undefined;
+    const cid = try h.open(&pump);
+    defer pump.deinit();
+    var buf: [256]u8 = undefined;
+    try t.expect(pump.drainRaw(cid, &buf) != 0);
+    const fixed = "\x00\x00\x1e\x01\x04\x00\x00\x00\x01\x83" ++ h.target ++ "\x0f\x0d\x011" ++ h.expect;
+    _ = try pump.feedRaw(cid, h.ack ++ fixed[0..12], 10);
+    try t.expect(pump.pollEvent() == null);
+    _ = try pump.feedRaw(cid, fixed[12..], 20);
+    const first = pump.pollEvent().?.http_request;
+    try t.expect(first.body_streaming and first.content_length.? == 1);
+    try t.expectEqual(10, pump.applicationRequestStartedNs(first));
+    try t.expectEqual(20, first.now_ns);
+    try t.expectEqualStrings("/u?q", pump.requestView(first).?.head.path);
+    try t.expectEqual(0, pump.drainRaw(cid, &buf));
+    try t.expectEqual(RequestBodyRead.would_block, pump.readRequestBody(cid, 1, &buf));
+    _ = try pump.feedRaw(cid, h.end, 30);
+    try t.expectEqualStrings("x", buf[0..pump.readRequestBody(cid, 1, &buf).bytes]);
+    try t.expectEqual(RequestBodyRead.eof, pump.readRequestBody(cid, 1, &buf));
+    try t.expect(pump.pollEvent() == null);
+
+    const empty = "\x00\x00\x0b\x01\x05\x00\x00\x00\x03\x83" ++ h.target;
+    const unknown = "\x00\x00\x0b\x01\x04\x00\x00\x00\x05\x83" ++ h.target;
+    const data = "\x00\x00\x02\x00\x01\x00\x00\x00\x05ab";
+    _ = try pump.feedRaw(cid, empty ++ unknown ++ data, 40);
+    try t.expect(pump.slots[0].findH2Stream(5).?.request_ready);
+    try t.expect(!pump.pollEvent().?.http_request.body_streaming);
+    const ev = pump.pollEvent().?.http_request;
+    try t.expect(ev.stream_id == 5 and ev.body_streaming and ev.content_length == null);
+    try t.expectEqual(0, pump.requestView(ev).?.body.len);
+    try t.expectEqualStrings("ab", buf[0..pump.readRequestBody(cid, 5, &buf).bytes]);
+    try t.expectEqual(RequestBodyRead.eof, pump.readRequestBody(cid, 5, &buf));
+    try t.expect(pump.pollEvent() == null);
+}
+
+test "application HTTP/2 buffers other methods through END_STREAM even with Expect or overflow" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const h = ApplicationH2;
+    const sibling = "\x00\x00\x1f\x01\x04\x00\x00\x00\x01\x02\x04post" ++ h.target ++ h.expect;
+    const too_large = "\x00\x00\x0f\x01\x04\x00\x00\x00\x01\x82" ++ h.target ++ "\x0f\x0d\x012";
+    for ([_][]const u8{ sibling, sibling, too_large }, 0..) |headers, i| {
+        var pump: h.Pump = undefined;
+        const cid = try h.open(&pump);
+        defer pump.deinit();
+        _ = try pump.feedRaw(cid, headers, 2);
+        try t.expect(pump.pollEvent() == null);
+        try t.expect(pump.slots[0].h2_cb_ctx.early_index == null);
+        if (i == 0) {
+            _ = try pump.feedRaw(cid, h.end, 3);
+            const ev = pump.pollEvent().?.http_request;
+            try t.expect(!ev.body_streaming);
+            try t.expectEqualStrings("x", pump.requestView(ev).?.body);
+            try t.expectEqual(2, pump.applicationRequestStartedNs(ev));
+        } else {
+            _ = try pump.feedRaw(cid, "\x00\x00\x02\x00\x00\x00\x00\x00\x01ab", 3);
+            try t.expect(pump.pollEvent() == null);
+            try t.expect(pump.slots[0].findH2Stream(1).?.body_overflow);
+            _ = try pump.feedRaw(cid, "\x00\x00\x00\x00\x01\x00\x00\x00\x01", 4);
+            try t.expect(pump.pollEvent() == null);
+            var buf: [512]u8 = undefined;
+            try t.expect(std.mem.indexOf(u8, buf[0..pump.drainRaw(cid, &buf)], "payload too large") != null);
+        }
+    }
+}
+
+test "application HTTP/2 drains pre-ACK spill before the stream buffer without more ingress" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const h = ApplicationH2;
+    var pump: h.Pump = undefined;
+    const cid = try h.open(&pump);
+    defer pump.deinit();
+    const data = "\x00\x28\x00\x00\x00\x00\x00\x00\x01" ++ @as([8192]u8, @splat('a')) ++ @as([2048]u8, @splat('b'));
+    _ = try pump.feedRaw(cid, h.upload ++ data ++ h.ack, 2);
+    try t.expect(pump.pollEvent().?.http_request.body_streaming);
+    try t.expect(pump.slots[0].h2_cb_ctx.early_index != null);
+    var buf: [8192]u8 = undefined;
+    try t.expectEqual(buf.len, pump.readRequestBody(cid, 1, &buf).bytes);
+    try t.expect(std.mem.allEqual(u8, &buf, 'a'));
+    try t.expect(pump.slots[0].h2_cb_ctx.early_index == null);
+    try t.expectEqual(2048, pump.readRequestBody(cid, 1, &buf).bytes);
+    try t.expect(std.mem.allEqual(u8, buf[0..2048], 'b'));
+    try t.expectEqual(RequestBodyRead.would_block, pump.readRequestBody(cid, 1, &buf));
+    _ = try pump.feedRaw(cid, h.end, 3);
+    try t.expectEqualStrings("x", buf[0..pump.readRequestBody(cid, 1, &buf).bytes]);
+    try t.expectEqual(RequestBodyRead.eof, pump.readRequestBody(cid, 1, &buf));
+    try t.expect(pump.pollEvent() == null);
+}
+
+test "application HTTP/2 preserves wide declared lengths and fails short uploads" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const h = ApplicationH2;
+    var pump: h.Pump = undefined;
+    const cid = try h.open(&pump);
+    defer pump.deinit();
+    const head = "\x00\x00\x18\x01\x04\x00\x00\x00\x01\x83" ++ h.target ++ "\x0f\x0d\x0a4294967297";
+    _ = try pump.feedRaw(cid, h.ack ++ head, 2);
+    const ev = pump.pollEvent().?.http_request;
+    try t.expect(ev.body_streaming);
+    try t.expectEqual(4294967297, ev.content_length.?);
+    try t.expectEqual(ev.content_length, pump.requestView(ev).?.head.content_length);
+    _ = try pump.feedRaw(cid, h.end, 3);
+    try t.expect(!pump.isRequestLive(ev));
+    var buf: [8]u8 = undefined;
+    try t.expectEqual(RequestBodyRead.err, pump.readRequestBody(cid, 1, &buf));
+    try t.expect(pump.pollEvent() == null);
+}
+
+test "application HTTP/2 returns stream credit on reads while a tiny sibling completes" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const h = ApplicationH2;
+    var pump: h.Pump = undefined;
+    const cid = try h.open(&pump);
+    defer pump.deinit();
+    _ = try pump.feedRaw(cid, h.ack ++ h.upload, 2);
+    const ev = pump.pollEvent().?.http_request;
+    try t.expect(ev.body_streaming and ev.content_length == null);
+    var buf: [8192]u8 = undefined;
+    try t.expectEqual(RequestBodyRead.would_block, pump.readRequestBody(cid, 1, &buf));
+    _ = pump.drainRaw(cid, &buf);
+
+    const data = "\x00\x20\x00\x00\x00\x00\x00\x00\x01" ++ @as([8192]u8, @splat('a'));
+    const tiny = "\x00\x00\x0f\x01\x04\x00\x00\x00\x03\x83" ++ h.target ++ "\x0f\x0d\x011" ++
+        "\x00\x00\x01\x00\x01\x00\x00\x00\x03b";
+    _ = try pump.feedRaw(cid, data ++ tiny, 3);
+    const sibling = pump.pollEvent().?.http_request;
+    try t.expect(sibling.stream_id == 3 and sibling.body_streaming and sibling.content_length.? == 1);
+    try t.expectEqualStrings("b", buf[0..pump.readRequestBody(cid, 3, &buf).bytes]);
+    try t.expectEqual(RequestBodyRead.eof, pump.readRequestBody(cid, 3, &buf));
+    try t.expectEqual(0, pump.drainRaw(cid, &buf));
+
+    try t.expectEqual(buf.len, pump.readRequestBody(cid, 1, &buf).bytes);
+    try t.expect(std.mem.allEqual(u8, &buf, 'a'));
+    const update = "\x00\x00\x04\x08\x00\x00\x00\x00\x01\x00\x00\x20\x00";
+    try t.expectEqualSlices(u8, update, buf[0..pump.drainRaw(cid, &buf)]);
+    try t.expect(pump.pollEvent() == null);
+}
+
+test "application HTTP/2 reset retires a paused upload without losing its sibling" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const h = ApplicationH2;
+    var pump: h.Pump = undefined;
+    const cid = try h.open(&pump);
+    defer pump.deinit();
+    _ = try pump.feedRaw(cid, h.ack ++ h.upload, 2);
+    const ev = pump.pollEvent().?.http_request;
+    const data = "\x00\x24\x00\x00\x00\x00\x00\x00\x01" ++ @as([9216]u8, @splat('a'));
+    const sibling = "\x00\x00\x0b\x01\x04\x00\x00\x00\x03\x83" ++ h.target;
+    _ = try pump.feedRaw(cid, data ++ sibling, 3);
+    try t.expect(pump.isRequestLive(ev));
+    const reset = "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x08";
+    const end = "\x00\x00\x01\x00\x01\x00\x00\x00\x03b";
+    _ = try pump.feedRaw(cid, reset ++ end, 4);
+    try t.expect(pump.slots[0].backpressure_paused);
+    const other = pump.pollEvent().?.http_request;
+    try t.expect(!pump.isRequestLive(ev));
+    try t.expect(other.stream_id == 3 and pump.isRequestLive(other));
+    var buf: [1]u8 = undefined;
+    try t.expectEqual(RequestBodyRead.err, pump.readRequestBody(cid, 1, &buf));
+    try t.expectEqualStrings("b", buf[0..pump.readRequestBody(cid, 3, &buf).bytes]);
+    try t.expectEqual(RequestBodyRead.eof, pump.readRequestBody(cid, 3, &buf));
+    try pump.respondStream(cid, 3, &.{ .status = 204 });
 }

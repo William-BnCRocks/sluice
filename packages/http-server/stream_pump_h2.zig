@@ -668,13 +668,6 @@ pub fn Ops(comptime Self: type) type {
                     };
                     if (st.content_length_hdr != null) st.framing_error = true;
                     st.content_length_hdr = parsed_cl;
-                    if (parsed_cl > self.cfg.max_body_bytes or parsed_cl > wire.h2_body_bytes) {
-                        if (cb_ctx.manual_credit) {
-                            st.body_streaming = true;
-                        } else {
-                            st.body_overflow = true;
-                        }
-                    }
                     return 0;
                 }
                 if (std.ascii.eqlIgnoreCase(k, "expect") and std.ascii.eqlIgnoreCase(std.mem.trim(u8, v, " \t"), "100-continue")) {
@@ -809,6 +802,7 @@ pub fn Ops(comptime Self: type) type {
                     }
                     if (ftype == c.NGHTTP2_HEADERS) {
                         if (slot.findH2Stream(frame.*.hd.stream_id)) |st_hdr| {
+                            const has_body = (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0;
                             if (frame.*.headers.cat == c.NGHTTP2_HCAT_REQUEST) {
                                 // Classic CONNECT has no :path. Preserve the embedded
                                 // handler's historical target without relaxing other methods.
@@ -832,16 +826,23 @@ pub fn Ops(comptime Self: type) type {
                                     submitH2Response(self, slot.conn_id, st_hdr.stream_id, &err_resp, false) catch {};
                                     return 0;
                                 }
+                                const length = st_hdr.content_length_hdr orelse 0;
+                                const oversized = length > self.cfg.max_body_bytes or length > wire.h2_body_bytes;
+                                if (self.application_body_policy) |select| {
+                                    st_hdr.body_streaming = has_body and
+                                        select(st_hdr.method[0..st_hdr.method_len], st_hdr.path());
+                                    st_hdr.local_buffered_only = !st_hdr.body_streaming;
+                                } else if (cb_ctx.manual_credit) {
+                                    st_hdr.body_streaming = oversized or (has_body and st_hdr.expect_continue);
+                                }
+                                st_hdr.body_overflow = oversized and !st_hdr.body_streaming;
                             }
                             st_hdr.headers_done = true;
                             slot.request_started_ns = null;
-                            if (frame.*.headers.cat == c.NGHTTP2_HCAT_REQUEST and
-                                (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0)
-                            {
-                                // REFUSED_STREAM permits replay. Reserve before any
-                                // policy callback or dispatch, never on a later spill.
+                            if (frame.*.headers.cat == c.NGHTTP2_HCAT_REQUEST and has_body) {
+                                // REFUSED_STREAM permits replay. Reserve before dispatch or proxy selection.
                                 if (!st_hdr.reserveUpload(&self.h2_uploads) or
-                                    (cb_ctx.manual_credit and !cb_ctx.window_acknowledged and cb_ctx.early_index == null and
+                                    (cb_ctx.manual_credit and !st_hdr.local_buffered_only and !cb_ctx.window_acknowledged and cb_ctx.early_index == null and
                                         !claimEarly(self, slot, cb_ctx.now_ns)))
                                 {
                                     assert(!st_hdr.request_dispatched and !st_hdr.request_ready);
@@ -850,15 +851,16 @@ pub fn Ops(comptime Self: type) type {
                                     st_hdr.reset();
                                     return 0;
                                 }
-                                if (!cb_ctx.manual_credit) return 0;
-                                if (st_hdr.expect_continue) st_hdr.body_streaming = true;
-                                if (self.stream_h2_at_headers) |policy| {
-                                    const host = st_hdr.authority[0..st_hdr.authority_len];
-                                    const path = st_hdr.path();
-                                    if (policy.select(policy.ctx, host, path)) st_hdr.body_streaming = true;
+                                if (!cb_ctx.manual_credit or st_hdr.local_buffered_only) return 0;
+                                if (self.application_body_policy == null) {
+                                    if (self.stream_h2_at_headers) |policy| {
+                                        const host = st_hdr.authority[0..st_hdr.authority_len];
+                                        const path = st_hdr.path();
+                                        if (policy.select(policy.ctx, host, path)) st_hdr.body_streaming = true;
+                                    }
                                 }
                             }
-                            if (st_hdr.body_streaming and (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0 and !st_hdr.request_ready and !st_hdr.request_dispatched) {
+                            if (st_hdr.body_streaming and has_body and !st_hdr.request_ready and !st_hdr.request_dispatched) {
                                 if (st_hdr.target_too_long) {
                                     const err_resp = http_server.Response{ .status = 414, .body = .{ .slice = "uri too long" } };
                                     submitH2Response(self, slot.conn_id, st_hdr.stream_id, &err_resp, false) catch {};
@@ -1050,8 +1052,8 @@ pub fn Ops(comptime Self: type) type {
             const cbs = self.h2_cbs orelse return false;
             const opts = self.h2_opts orelse return false;
             slot.h2_cb_ctx = .{ .pump = self, .slot_idx = @intCast(idx), .now_ns = now_ns };
-            slot.h2_cb_ctx.manual_credit = self.stream_request_bodies;
-            c.nghttp2_option_set_no_auto_window_update(opts, @intFromBool(self.stream_request_bodies));
+            slot.h2_cb_ctx.manual_credit = self.stream_request_bodies or self.application_body_policy != null;
+            c.nghttp2_option_set_no_auto_window_update(opts, @intFromBool(slot.h2_cb_ctx.manual_credit));
             var sess: ?*c.nghttp2_session = null;
             if (c.nghttp2_session_server_new2(&sess, cbs, &slot.h2_cb_ctx, opts) != 0) return false;
             slot.h2_sess = sess;
@@ -1062,7 +1064,7 @@ pub fn Ops(comptime Self: type) type {
                 .{ .settings_id = c.NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, .value = wire.h2_list_bytes },
                 .{ .settings_id = c.NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, .value = wire.h2_body_bytes + wire.h2_body_lookahead_bytes },
             };
-            const count: usize = if (self.stream_request_bodies) iv.len else iv.len - 1;
+            const count: usize = if (slot.h2_cb_ctx.manual_credit) iv.len else iv.len - 1;
             if (c.nghttp2_submit_settings(sess, c.NGHTTP2_FLAG_NONE, &iv, count) != 0) return false;
             flushH2Tx(self, slot);
             return true;

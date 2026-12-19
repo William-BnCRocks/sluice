@@ -1,0 +1,319 @@
+const std = @import("std");
+const core_io = @import("core_io");
+const http = @import("root.zig");
+const upload = http.upload;
+const transport = http.stream_pump;
+const Event = transport.HttpRequestEvent;
+const assert = std.debug.assert;
+
+fn now(io: std.Io) i64 {
+    return @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+}
+
+const Slot = struct {
+    ev: Event,
+    sink: upload.Sink,
+    trace: ?@import("telemetry").TraceContext,
+    start: i64,
+    deadline: i64,
+    ingress_deadline: ?i64 = null,
+    remaining: u64,
+    phase: enum { reading, awaiting_body, finishing } = .reading,
+    wait: ?upload.Wait = null,
+    quiet: bool = true,
+
+    fn expires(self: *const Slot) i64 {
+        return @min(self.deadline, self.ingress_deadline orelse self.deadline);
+    }
+
+    fn ready(self: *const Slot, ns: i64) bool {
+        const wait = self.wait orelse return true;
+        return switch (wait) {
+            .until_ns => |at| ns >= at,
+            .readable, .writable => !self.quiet,
+        };
+    }
+};
+
+// Terminal responses must be fully encoded before the sink runs again, because
+// sink storage may disappear on abort or once another upload claims it. The pump
+// keeps stream and file bodies, and slices past these limits, for later writes.
+fn encodable(ev: Event, response: *const http.Response) bool {
+    const len = switch (response.body) {
+        .empty => return true,
+        .stream, .file_region => return false,
+        .slice => |s| s.len,
+    };
+    if (ev.stream_id > 0) return len <= transport.h2_resp_buf_bytes;
+    if (len > 8192) return false;
+    var buf: [transport.h1_resp_head_bytes]u8 = undefined;
+    const head = @import("stream_pump_wire.zig").formatResponseHead(response, &buf) catch return false;
+    return head.len + len <= buf.len;
+}
+
+fn respond(pump: anytype, ev: Event, response: *const http.Response, discard: bool) u16 {
+    const inline_body = encodable(ev, response);
+    if (!inline_body) @import("serve_wire.zig").releaseResponseBodyIfStream(response);
+    if (!pump.isRequestLive(ev)) return 499;
+    if (discard and ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+    const resp = if (inline_body) response else &http.Response{ .status = 500 };
+    return pump.respondStreamWithStatus(ev.conn_id, ev.stream_id, resp) catch {
+        if (pump.isRequestLive(ev)) {
+            if (ev.stream_id > 0) pump.abortPushResponse(ev.conn_id, ev.stream_id) else pump.closeConn(ev.conn_id);
+        }
+        return 500;
+    };
+}
+
+pub fn Driver(comptime capacity: usize) type {
+    assert(capacity > 0);
+    return struct {
+        const Self = @This();
+        slots: [capacity]?Slot = @splat(null),
+        wakes: [capacity]transport.WakeInterest = undefined,
+        active: usize = 0,
+        cursor: usize = 0,
+        runnable: bool = false,
+        drain_deadline_ns: ?i64 = null,
+
+        pub fn initInPlace(self: *Self) void {
+            @memset(&self.slots, null);
+            self.active = 0;
+            self.cursor = 0;
+            self.drain_deadline_ns = null;
+            self.runnable = false;
+        }
+
+        pub fn dispatch(self: *Self, pump: anytype, app: anytype, io: std.Io, ctx: ?*anyopaque, ev: Event, scratch: []u8, timeout: i64, stopping: bool) void {
+            if (!pump.isRequestLive(ev)) return;
+            const raw = pump.requestBytes(ev) orelse return;
+            const start = pump.applicationRequestStartedNs(ev);
+            const deadline = if (timeout > 0) start +| timeout else std.math.maxInt(i64);
+            const ns = now(io);
+            if (self.graceExpired(ns)) return;
+            if (ev.body_streaming and ns >= deadline) {
+                _ = respond(pump, ev, &.{ .status = 408 }, true);
+                return;
+            }
+            var cn: [128]u8 = undefined;
+            var san: [256]u8 = undefined;
+            const peer = pump.extractPeerCert(ev.conn_id, &cn, &san);
+            const available = !stopping and self.active < capacity;
+            const admission = app.openUpload(raw, if (peer) |*p| p else null, ns, ctx, scratch, ev.content_length, available);
+            // dispatchApp clears scratch itself.
+            if (admission == .buffered and !ev.body_streaming) return pump.dispatchApp(@TypeOf(app.*), app, ctx, ev, scratch) catch {};
+            defer std.crypto.secureZero(u8, scratch);
+            switch (admission) {
+                .buffered => _ = respond(pump, ev, &.{ .status = 500 }, true),
+                .reject => |r| {
+                    const status = respond(pump, ev, &r.response, true);
+                    if (r.trace) |trace| app.recordUpload(trace, start, now(io), status);
+                },
+                .accepted => |a| {
+                    assert(available);
+                    for (&self.slots) |*entry| {
+                        if (entry.* != null) continue;
+                        entry.* = .{
+                            .ev = ev,
+                            .sink = a.sink,
+                            .trace = a.trace,
+                            .start = start,
+                            .deadline = deadline,
+                            .remaining = a.max_body_bytes,
+                        };
+                        self.active += 1;
+                        if (a.expect_continue and now(io) < deadline and pump.isRequestLive(ev))
+                            pump.sendInterimContinue(ev.conn_id, ev.stream_id);
+                        if (!ev.body_streaming) return self.turn(entry, pump, app, io);
+                        self.runnable = true;
+                        return;
+                    }
+                    unreachable;
+                },
+            }
+        }
+
+        pub fn poll(self: *Self, pump: anytype, io: std.Io, listener: *core_io.os_driver.TcpListener, ns: i64) void {
+            const wakes = &self.wakes;
+            var count: usize = 0;
+            var until = if (self.runnable) ns else ns +| 10 * std.time.ns_per_ms;
+            if (self.drain_deadline_ns) |deadline| until = @min(until, deadline);
+            for (&self.slots) |*entry| {
+                if (entry.* == null) continue;
+                const s = &entry.*.?;
+                // The driver owns ingress idle while this request is live.
+                if (!pump.touchRequestIfLive(s.ev, ns)) {
+                    until = ns;
+                    continue;
+                }
+                until = @min(until, s.expires());
+                const wait = s.wait orelse continue;
+                switch (wait) {
+                    .until_ns => |at| until = @min(until, at),
+                    .readable, .writable => |fd| {
+                        s.quiet = true;
+                        wakes[count] = .{ .fd = fd, .read = wait == .readable, .write = wait == .writable, .quiet = &s.quiet };
+                        count += 1;
+                    },
+                }
+            }
+            const ms = @divTrunc(@max(0, until -| ns) + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+            _ = pump.stepPollWithWake(io, listener, @intCast(ms), ns, capacity, wakes[0..count]);
+        }
+
+        pub fn advance(self: *Self, pump: anytype, app: anytype, io: std.Io) void {
+            self.runnable = false;
+            for (0..capacity) |offset| {
+                const entry = &self.slots[(self.cursor + offset) % capacity];
+                if (entry.* == null) continue;
+                self.turn(entry, pump, app, io);
+            }
+            self.cursor = (self.cursor + 1) % capacity;
+        }
+
+        fn graceExpired(self: *const Self, ns: i64) bool {
+            const deadline = self.drain_deadline_ns orelse return false;
+            return ns >= deadline;
+        }
+
+        fn canProceed(self: *Self, entry: *?Slot, pump: anytype, app: anytype, io: std.Io, ns: i64, granted: bool) bool {
+            const s = &entry.*.?;
+            const live = pump.isRequestLive(s.ev);
+            const timed_out = ns >= s.expires();
+            const expired = self.graceExpired(ns);
+            if (live and !timed_out and !expired) return true;
+
+            if (granted) s.sink.return_grant(s.sink.context, 0);
+            if (expired) {
+                self.cancel(entry, app, io, ns);
+            } else if (timed_out and !live) {
+                self.retire(entry, app, io, .timeout, 408);
+            } else if (timed_out) {
+                self.fail(entry, pump, app, io, .timeout, .{ .status = 408 });
+            } else {
+                self.retire(entry, app, io, .disconnected, 499);
+            }
+            return false;
+        }
+
+        fn turn(self: *Self, entry: *?Slot, pump: anytype, app: anytype, io: std.Io) void {
+            const s = &entry.*.?;
+            const ev = s.ev;
+            const sink = s.sink;
+            var budget: usize = 32 * 1024;
+            for (0..8) |_| {
+                const ns = now(io);
+                if (!self.canProceed(entry, pump, app, io, ns, false)) return;
+                if (!s.ready(ns)) return;
+                s.wait = null;
+                switch (s.phase) {
+                    .reading => {},
+                    .awaiting_body => {
+                        if (!pump.requestBodyReady(ev)) return;
+                        s.phase = .reading;
+                    },
+                    .finishing => {
+                        const check = sink.poll_finish orelse return self.fail(entry, pump, app, io, .destination, .{ .status = 500 });
+                        return self.complete(entry, pump, app, io, check(sink.context));
+                    },
+                }
+                if (budget == 0) break;
+                var probe: [1]u8 = undefined;
+                const limit: usize = @intCast(@min(budget, s.remaining));
+                const read: transport.RequestBodyRead = if (!ev.body_streaming) .eof else if (limit == 0)
+                    pump.readRequestBody(ev.conn_id, ev.stream_id, &probe)
+                else switch (sink.reserve(sink.context, limit)) {
+                    .wait => |wait| return self.park(entry, pump, app, io, wait),
+                    .failed => |resp| return self.fail(entry, pump, app, io, .destination, resp),
+                    .granted => |grant| blk: {
+                        if (!self.canProceed(entry, pump, app, io, now(io), true)) return;
+                        if (grant.len == 0) {
+                            sink.return_grant(sink.context, 0);
+                            return self.fail(entry, pump, app, io, .destination, .{ .status = 500 });
+                        }
+                        // A sink may lend a larger buffer. Only the requested prefix is writable.
+                        const result = pump.readRequestBody(ev.conn_id, ev.stream_id, grant[0..@min(limit, grant.len)]);
+                        sink.return_grant(sink.context, if (result == .bytes) result.bytes else 0);
+                        break :blk result;
+                    },
+                };
+                switch (read) {
+                    .bytes => |n| {
+                        if (limit == 0) return self.fail(entry, pump, app, io, .too_large, .{ .status = 413 });
+                        assert(n > 0 and n <= limit);
+                        s.ingress_deadline = null;
+                        budget -= n;
+                        s.remaining -= n;
+                    },
+                    .would_block => {
+                        if (s.ingress_deadline == null) s.ingress_deadline = now(io) +| pump.cfg.idle_timeout_ns;
+                        s.phase = .awaiting_body;
+                        return;
+                    },
+                    .err => {
+                        if (!pump.isRequestLive(ev)) return self.retire(entry, app, io, .disconnected, 499);
+                        return self.fail(entry, pump, app, io, .invalid_body, .{ .status = 400 });
+                    },
+                    .eof => {
+                        if (!self.canProceed(entry, pump, app, io, now(io), false)) return;
+                        s.ingress_deadline = null;
+                        s.phase = .finishing;
+                        return self.complete(entry, pump, app, io, sink.finish(sink.context));
+                    },
+                }
+            }
+            self.runnable = true;
+        }
+
+        fn park(self: *Self, entry: *?Slot, pump: anytype, app: anytype, io: std.Io, wait: upload.Wait) void {
+            const s = &entry.*.?;
+            const valid = switch (wait) {
+                .until_ns => true,
+                .readable, .writable => |fd| core_io.poller.isValid(fd),
+            };
+            if (!valid or (s.phase == .finishing and s.sink.poll_finish == null))
+                return self.fail(entry, pump, app, io, .destination, .{ .status = 500 });
+            s.ingress_deadline = null;
+            s.wait = wait;
+            s.quiet = true;
+        }
+
+        fn complete(self: *Self, entry: *?Slot, pump: anytype, app: anytype, io: std.Io, result: upload.Completion) void {
+            switch (result) {
+                .wait => |wait| self.park(entry, pump, app, io, wait),
+                .failed => |resp| self.fail(entry, pump, app, io, .destination, resp),
+                .done => |resp| self.retire(entry, app, io, null, respond(pump, entry.*.?.ev, &resp, false)),
+            }
+        }
+
+        fn fail(self: *Self, entry: *?Slot, pump: anytype, app: anytype, io: std.Io, reason: upload.AbortReason, response: http.Response) void {
+            const s = &entry.*.?;
+            const status = respond(pump, s.ev, &response, s.phase != .finishing);
+            self.retire(entry, app, io, reason, status);
+        }
+
+        fn retire(self: *Self, entry: *?Slot, app: anytype, io: std.Io, reason: ?upload.AbortReason, status: u16) void {
+            const s = entry.*.?;
+            assert(self.active > 0 and self.active <= capacity);
+            assert(reason != null or s.phase == .finishing);
+            entry.* = null;
+            self.active -= 1;
+            if (reason) |why| s.sink.abort(s.sink.context, why);
+            app.recordUpload(s.trace, s.start, now(io), status);
+        }
+
+        fn cancel(self: *Self, entry: *?Slot, app: anytype, io: std.Io, ns: i64) void {
+            const expiry = entry.*.?.expires();
+            if (self.drain_deadline_ns) |deadline| {
+                if (expiry < deadline and ns >= expiry) return self.retire(entry, app, io, .timeout, 408);
+            }
+            self.retire(entry, app, io, .draining, 503);
+        }
+
+        pub fn cancelAll(self: *Self, app: anytype, io: std.Io) void {
+            for (&self.slots) |*entry| {
+                if (entry.* != null) self.cancel(entry, app, io, now(io));
+            }
+        }
+    };
+}

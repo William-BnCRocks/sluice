@@ -1,0 +1,968 @@
+const std = @import("std");
+const http = @import("root.zig");
+const upload = http.upload;
+const transport = http.stream_pump;
+const Event = transport.HttpRequestEvent;
+const Driver = @import("upload_driver.zig").Driver;
+const assert = std.debug.assert;
+const t = std.testing;
+
+const Model = struct {
+    cfg: transport.PassThroughFilter.Config = .{},
+    live: bool = true,
+    input: []const u8 = "",
+    end: transport.RequestBodyRead = .eof,
+    received: [64]u8 = undefined,
+    used: usize = 0,
+    limit: u64 = std.math.maxInt(u64),
+    offers: usize = 0,
+    oversized: bool = false,
+    grants: usize = 0,
+    advance_on_grant: ?*Clock = null,
+    advance_on_finish: ?*Clock = null,
+    returns: usize = 0,
+    finishes: usize = 0,
+    polls: usize = 0,
+    reason: ?upload.AbortReason = null,
+    pause: ?upload.Wait = null,
+    pending: bool = false,
+    finish_at: i64 = 0,
+    fail: bool = false,
+    delivery_error: bool = false,
+    status: ?u16 = null,
+    interim: usize = 0,
+    wake: bool = false,
+    stream_id: i32 = 0,
+    asked: usize = 0,
+    granted: usize = 0,
+    terminal: ?http.Response = null,
+    refuse: bool = false,
+    trace: ?@import("telemetry").TraceContext = null,
+    deny: bool = false,
+    drop: bool = false,
+    buffered: bool = false,
+    dispatched: usize = 0,
+    releases: usize = 0,
+    sent: ?u16 = null,
+    scratch: [8]u8 = @splat(0),
+
+    fn get(ctx: *anyopaque) *Model {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn reserve(ctx: *anyopaque, max: usize) upload.Reservation {
+        const m = get(ctx);
+        m.assertInvariants();
+        assert(m.finishes == 0 and max > 0);
+        m.offers += 1;
+        m.asked = max;
+        if (m.deny) {
+            m.lose();
+            return .{ .failed = m.terminal.? };
+        }
+        if (m.pause) |wait| return .{ .wait = wait };
+        m.grants += 1;
+        if (m.advance_on_grant) |clock| clock.ns += 1;
+        const grant = if (m.oversized) m.received[m.used..] else m.received[m.used..][0..1];
+        m.granted = grant.len;
+        return .{ .granted = grant };
+    }
+
+    fn giveBack(ctx: *anyopaque, n: usize) void {
+        const m = get(ctx);
+        assert(m.grants == m.returns + 1 and n <= @min(m.asked, m.granted));
+        m.returns += 1;
+        m.used += n;
+        // The whole grant is the sink's again: reuse what the driver did not fill.
+        if (m.oversized) @memset(m.received[m.used..], 'z');
+    }
+
+    fn finish(ctx: *anyopaque) upload.Completion {
+        const m = get(ctx);
+        m.assertInvariants();
+        m.finishes += 1;
+        if (m.advance_on_finish) |clock| clock.ns += 1;
+        if (m.pending) return .{ .wait = .{ .until_ns = m.finish_at } };
+        m.lose();
+        if (m.fail) return .{ .failed = m.terminal orelse .{ .status = 409, .body = .{ .slice = m.received[0..m.used] } } };
+        return .{ .done = m.terminal orelse .{ .status = 201 } };
+    }
+
+    fn check(ctx: *anyopaque) upload.Completion {
+        const m = get(ctx);
+        assert(m.finishes == 1);
+        m.polls += 1;
+        m.lose();
+        return .{ .done = m.terminal orelse .{ .status = 204 } };
+    }
+
+    fn lose(m: *Model) void {
+        if (m.drop) m.live = false;
+    }
+
+    fn next(_: *anyopaque, _: []u8) anyerror!?u32 {
+        unreachable;
+    }
+
+    fn release(ctx: *anyopaque) void {
+        const m = get(ctx);
+        assert(m.reason == null and m.releases == 0);
+        m.releases += 1;
+    }
+
+    fn streamBody(m: *Model) http.BodySource {
+        return .{ .stream = .{ .ctx = m, .nextFn = next, .releaseFn = release } };
+    }
+
+    fn abort(ctx: *anyopaque, reason: upload.AbortReason) void {
+        const m = get(ctx);
+        m.assertInvariants();
+        assert(m.reason == null);
+        m.reason = reason;
+        @memset(&m.received, 0);
+    }
+
+    fn assertInvariants(m: *const Model) void {
+        assert(m.used <= m.limit and m.grants == m.returns);
+        assert(m.finishes <= 1 and m.polls <= m.finishes);
+    }
+
+    pub fn openUpload(m: *Model, _: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, scratch: []u8, _: ?u64, available: bool) upload.Admission {
+        if (m.buffered) return .buffered;
+        if (!available) return .{ .reject = .{ .response = .{ .status = 503 } } };
+        if (m.refuse) {
+            m.lose();
+            @memcpy(scratch[0..6], "denied");
+            return .{ .reject = .{
+                .response = m.terminal orelse .{ .status = 403, .body = .{ .slice = scratch[0..6] } },
+                .trace = m.trace,
+            } };
+        }
+        return .{ .accepted = .{
+            .sink = .{ .context = m, .reserve = reserve, .return_grant = giveBack, .finish = finish, .poll_finish = check, .abort = abort },
+            .max_body_bytes = m.limit,
+            .expect_continue = true,
+        } };
+    }
+
+    pub fn recordUpload(m: *Model, _: ?@import("telemetry").TraceContext, start: i64, _: i64, status: u16) void {
+        assert(start == 1 and m.status == null);
+        m.status = status;
+    }
+
+    pub fn touchRequestIfLive(m: *Model, _: Event, _: i64) bool {
+        return m.live;
+    }
+    pub fn isRequestLive(m: *Model, _: Event) bool {
+        return m.live;
+    }
+    pub fn requestBytes(_: *Model, _: Event) ?[]const u8 {
+        return "";
+    }
+    pub fn applicationRequestStartedNs(_: *Model, _: Event) i64 {
+        return 1;
+    }
+    pub fn extractPeerCert(_: *Model, _: u32, _: []u8, _: []u8) ?@import("tls").PeerCert {
+        return null;
+    }
+    pub fn dispatchApp(m: *Model, comptime _: type, _: *Model, _: ?*anyopaque, _: Event, _: []u8) !void {
+        assert(m.buffered and m.sent == null);
+        m.dispatched += 1;
+    }
+    pub fn sendInterimContinue(m: *Model, _: u32, _: i32) void {
+        m.interim += 1;
+    }
+    pub fn requestBodyReady(m: *Model, _: Event) bool {
+        return m.input.len != 0 or m.end != .would_block;
+    }
+    pub fn readRequestBody(m: *Model, _: u32, _: i32, dst: []u8) transport.RequestBodyRead {
+        if (m.grants > m.returns) assert(dst.len == @min(m.asked, m.granted));
+        if (m.input.len == 0) return m.end;
+        const n = @min(dst.len, m.input.len);
+        @memcpy(dst[0..n], m.input[0..n]);
+        m.input = m.input[n..];
+        return .{ .bytes = n };
+    }
+    pub fn abortRequestBody(_: *Model, _: u32, _: i32) void {}
+    pub fn respondStreamWithStatus(m: *Model, _: u32, _: i32, resp: *const http.Response) !u16 {
+        assert(m.live and m.reason == null and m.sent == null);
+        assert(resp.body == .empty or resp.body == .slice);
+        if (resp.status == 409) assert(std.mem.eql(u8, resp.body.slice, "abc"));
+        if (resp.status == 403) assert(std.mem.eql(u8, resp.body.slice, "denied"));
+        m.sent = resp.status;
+        if (m.delivery_error) return error.WriteFailed;
+        return resp.status;
+    }
+    pub fn abortPushResponse(m: *Model, _: u32, _: i32) void {
+        m.live = false;
+    }
+    pub fn dispatchRawWithContext(_: *Model, _: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8) http.Response {
+        unreachable;
+    }
+    pub fn closeConn(m: *Model, _: u32) void {
+        m.live = false;
+    }
+    pub fn stepPollWithWake(m: *Model, _: std.Io, _: anytype, _: i32, _: i64, comptime _: usize, wakes: []const transport.WakeInterest) bool {
+        assert(wakes.len == 1 and wakes[0].read);
+        wakes[0].quiet.?.* = !m.wake;
+        return m.wake;
+    }
+    fn open(m: *Model, d: anytype, body: bool) void {
+        m.openAt(d, t.io, body, 0, false);
+    }
+    fn openAt(m: *Model, d: anytype, io: std.Io, body: bool, timeout: i64, stopping: bool) void {
+        d.dispatch(m, m, io, null, .{ .conn_id = 1, .slot_idx = 0, .stream_id = m.stream_id, .raw_len = 0, .now_ns = 2, .body_streaming = body }, &m.scratch, timeout, stopping);
+    }
+};
+
+test "upload split reads return every grant and probe at the exact ceiling" {
+    for (0..5) |split| {
+        for (0..5) |limit| {
+            var d: Driver(1) = .{};
+            var m: Model = .{ .limit = limit, .input = "abcd"[0..split], .end = .would_block };
+            m.open(&d, true);
+            d.advance(&m, &m, t.io);
+            m.assertInvariants();
+            try t.expect(!d.runnable);
+            m.input = "abcd"[split..];
+            m.end = .eof;
+            d.advance(&m, &m, t.io);
+            m.assertInvariants();
+            try t.expectEqual(0, d.active);
+            try t.expectEqual(1, m.interim);
+            try t.expectEqual(limit, m.used);
+            if (limit == 4) {
+                try t.expectEqualStrings("abcd", m.received[0..m.used]);
+                try t.expectEqual(201, m.status.?);
+            } else {
+                try t.expectEqual(.too_large, m.reason.?);
+                try t.expectEqual(413, m.status.?);
+                try t.expectEqual(0, m.finishes);
+            }
+        }
+    }
+}
+
+test "upload EOF, deferred finish, terminal delivery and failure ownership" {
+    var d: Driver(1) = .{};
+    var m: Model = .{ .pending = true, .delivery_error = true };
+    m.open(&d, false);
+    try t.expect(m.finishes == 1 and m.polls == 0 and m.grants == 0);
+    d.advance(&m, &m, t.io);
+    try t.expect(m.polls == 1 and !m.live and m.reason == null and d.active == 0);
+    m = .{ .input = "abc", .fail = true };
+    m.open(&d, true);
+    d.advance(&m, &m, t.io);
+    try t.expectEqual(.destination, m.reason.?);
+    try t.expectEqual(409, m.status.?);
+    m = .{ .end = .err };
+    m.open(&d, true);
+    d.advance(&m, &m, t.io);
+    try t.expectEqual(.invalid_body, m.reason.?);
+    try t.expectEqual(1, m.returns);
+}
+
+test "upload readiness dies with its request and cancellation is final" {
+    if (@import("builtin").os.tag == .windows) return;
+    var listener: @import("core_io").os_driver.TcpListener = undefined;
+    var d: Driver(1) = .{};
+    var m: Model = .{ .pause = .{ .readable = 3 }, .wake = true };
+    m.open(&d, true);
+    d.advance(&m, &m, t.io);
+    d.poll(&m, t.io, &listener, 1);
+    m.live = false;
+    d.advance(&m, &m, t.io);
+    try t.expectEqual(.disconnected, m.reason.?);
+    m = .{ .pause = .{ .readable = 3 } };
+    m.open(&d, true);
+    d.advance(&m, &m, t.io);
+    m.pause = null;
+    d.poll(&m, t.io, &listener, 2);
+    d.advance(&m, &m, t.io);
+    try t.expectEqual(0, m.grants);
+    m.wake = true;
+    d.poll(&m, t.io, &listener, 3);
+    d.advance(&m, &m, t.io);
+    try t.expectEqual(201, m.status.?);
+    m = .{ .pause = .{ .until_ns = std.math.maxInt(i64) } };
+    m.open(&d, true);
+    d.advance(&m, &m, t.io);
+    d.slots[0].?.deadline = 1;
+    d.advance(&m, &m, t.io);
+    try t.expectEqual(.timeout, m.reason.?);
+    m = .{ .pending = true };
+    m.open(&d, false);
+    d.cancelAll(&m, t.io);
+    d.cancelAll(&m, t.io);
+    try t.expectEqual(.draining, m.reason.?);
+    try t.expectEqual(0, m.polls);
+}
+
+test "upload pump continues once and yields a long sequence of tiny grants" {
+    const Pump = http.HttpPump(1, 2);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .max_body_bytes = 1 });
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(struct {
+        fn select(method: []const u8, path: []const u8) bool {
+            return std.mem.eql(u8, method, "PUT") and std.mem.eql(u8, path, "/x");
+        }
+    }.select);
+    const conn = try pump.openConn(1);
+    try t.expect(pump.pollEvent().? == .connected);
+    const head = "PUT /x HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n";
+    try t.expectEqual(head.len, try pump.feedRaw(conn, head, 1));
+    const ev = pump.pollEvent().?.http_request;
+    try t.expect(ev.body_streaming);
+    var d: Driver(1) = .{};
+    var m: Model = .{ .limit = 10 };
+    d.dispatch(pump, &m, t.io, null, ev, &.{}, 0, false);
+    var out: [1024]u8 = undefined;
+    try t.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", out[0..pump.drainRaw(conn, &out)]);
+    const body = "A\r\n0123456789\r\n0\r\n\r\n";
+    try t.expectEqual(body.len, try pump.feedRaw(conn, body, 2));
+    d.advance(pump, &m, t.io);
+    try t.expect(d.runnable and m.used == 8 and m.status == null);
+    d.advance(pump, &m, t.io);
+    try t.expectEqualStrings("0123456789", m.received[0..m.used]);
+    try t.expectEqual(201, m.status.?);
+    try t.expect(std.mem.startsWith(u8, out[0..pump.drainRaw(conn, &out)], "HTTP/1.1 201"));
+}
+
+test "upload admission and cancellation under fragmented input" {
+    var random = std.Random.DefaultPrng.init(0x2b7c);
+    var d: Driver(1) = .{};
+    for (0..128) |_| {
+        var m: Model = .{ .end = .would_block };
+        m.open(&d, true);
+        var other: Model = .{};
+        other.open(&d, true);
+        try t.expect(other.interim == 0 and d.active == 1);
+        for (0..16) |_| {
+            switch (random.random().uintLessThan(u8, 6)) {
+                0 => m.live = false,
+                1 => m.end = .err,
+                2 => m.end = .eof,
+                3 => m.pause = .{ .until_ns = 0 },
+                else => m.input = "xyz",
+            }
+            d.advance(&m, &m, t.io);
+            m.assertInvariants();
+            if (d.active == 0) break;
+            m.pause = null;
+        }
+        d.cancelAll(&m, t.io);
+        try t.expect(m.status != null and (m.reason == null) == (m.finishes == 1));
+    }
+}
+
+test "upload waits for its own HTTP/1 input across unrelated requests and fragmented chunks" {
+    const Pump = http.HttpPump(2, 4);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{});
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(struct {
+        fn select(method: []const u8, _: []const u8) bool {
+            return std.mem.eql(u8, method, "PUT");
+        }
+    }.select);
+    const conn = try pump.openConn(1);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(conn, "PUT / HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n", 1);
+    const ev = pump.pollEvent().?.http_request;
+    var d: Driver(1) = .{};
+    var m: Model = .{ .limit = 1 };
+    d.dispatch(pump, &m, t.io, null, ev, &.{}, 0, false);
+    d.advance(pump, &m, t.io);
+    try t.expect(m.offers == 1 and m.returns == 1 and m.used == 0);
+    for (0..100) |_| {
+        const other = try pump.openConn(2);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(other, "GET / HTTP/1.1\r\nHost: test\r\n\r\n", 2);
+        try t.expectEqual(other, pump.pollEvent().?.http_request.conn_id);
+        d.advance(pump, &m, t.io);
+        _ = try pump.respondStreamWithStatus(other, 0, &.{ .status = 204 });
+        pump.closeConn(other);
+        _ = pump.pollEvent();
+        d.advance(pump, &m, t.io);
+        try t.expect(!d.runnable and m.offers == 1);
+    }
+    for ("1\r\nx\r\n0\r\n\r\n") |byte| {
+        _ = try pump.feedRaw(conn, &.{byte}, 3);
+        d.advance(pump, &m, t.io);
+        const offers = m.offers;
+        d.advance(pump, &m, t.io);
+        try t.expectEqual(offers, m.offers);
+    }
+    try t.expectEqualStrings("x", m.received[0..m.used]);
+    try t.expectEqual(201, m.status.?);
+}
+
+const H2Filter = struct {
+    pub const Config = transport.PassThroughFilter.Config;
+    pub const Context = transport.PassThroughFilter.Context;
+    pub const ConnState = transport.PassThroughFilter.ConnState;
+};
+
+test "upload HTTP/2 sibling DATA and partial frame headers leave a blocked stream asleep" {
+    if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    const Pump = transport.StreamPump(H2Filter, 1, 2);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .enable_h2 = true });
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(struct {
+        fn select(_: []const u8, _: []const u8) bool {
+            return true;
+        }
+    }.select);
+    const conn = try pump.openConn(1);
+    _ = pump.pollEvent();
+    pump.slots[0].handshake_done = true;
+    try t.expect(Pump.h2_ops.initSlotH2(pump, 0, 1));
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    const headers = "\x00\x00\x06\x01\x04\x00\x00\x00";
+    const post = "\x83\x87\x84\x01\x01x";
+    _ = try pump.feedRaw(conn, preface ++ headers ++ "\x01" ++ post, 1);
+    const ev = pump.pollEvent().?.http_request;
+    var d: Driver(1) = .{};
+    var m: Model = .{ .limit = 1 };
+    d.dispatch(pump, &m, t.io, null, ev, &.{}, 0, false);
+    d.advance(pump, &m, t.io);
+    const sibling = "\x00\x28\x00\x00\x01\x00\x00\x00\x03" ++ @as([10240]u8, @splat('y'));
+    const partial = "\x00\x00\x01\x00\x00\x00\x00\x00";
+    _ = try pump.feedRaw(conn, headers ++ "\x03" ++ post ++ sibling ++ partial, 2);
+    try t.expect(pump.slots[0].h2_cb_ctx.early_index != null);
+    try t.expectEqual(3, pump.pollEvent().?.http_request.stream_id);
+    for (0..100) |_| d.advance(pump, &m, t.io);
+    try t.expect(!d.runnable and m.offers == 1 and m.returns == 1);
+    _ = try pump.feedRaw(conn, "\x01x", 3);
+    d.advance(pump, &m, t.io);
+    try t.expectEqualStrings("x", m.received[0..m.used]);
+    try t.expect(!d.runnable and m.status == null);
+    const end = "\x00\x00\x00\x00\x01\x00\x00\x00\x01";
+    try t.expectEqual(end.len, pump.slots[0].filter.feedRaw(end));
+    d.advance(pump, &m, t.io);
+    try t.expectEqual(2, m.offers);
+    try t.expectEqual(201, m.status.?);
+}
+
+test "upload network progress cannot wake a sink and oversized grants expose only the requested prefix" {
+    var d: Driver(1) = .{};
+    var m: Model = .{ .limit = 1, .oversized = true, .end = .would_block };
+    m.open(&d, true);
+    d.advance(&m, &m, t.io);
+    m.input = "x";
+    m.pause = .{ .until_ns = std.math.maxInt(i64) };
+    d.advance(&m, &m, t.io);
+    m.pause = null;
+    m.end = .eof;
+    for (0..100) |_| d.advance(&m, &m, t.io);
+    try t.expect(m.offers == 2 and m.grants == 1 and !d.runnable);
+    d.slots[0].?.wait = .{ .until_ns = 0 };
+    d.advance(&m, &m, t.io);
+    try t.expect(m.used == 1 and m.returns == 2 and m.status == 201);
+    m.assertInvariants();
+}
+
+test "upload timeout and disconnect retire a network wait without reserving again" {
+    for ([_]bool{ false, true }) |timeout| {
+        var d: Driver(1) = .{};
+        var m: Model = .{ .end = .would_block };
+        m.open(&d, true);
+        d.advance(&m, &m, t.io);
+        if (timeout) d.slots[0].?.deadline = 1 else m.live = false;
+        d.advance(&m, &m, t.io);
+        try t.expectEqual(if (timeout) upload.AbortReason.timeout else .disconnected, m.reason.?);
+        try t.expect(d.active == 0 and m.offers == 1 and m.returns == 1);
+    }
+}
+
+const Clock = struct {
+    ns: i64 = 1,
+
+    fn now(ctx: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+        const clock: *Clock = @ptrCast(@alignCast(ctx.?));
+        return .{ .nanoseconds = clock.ns };
+    }
+
+    fn io(self: *Clock) std.Io {
+        const table = comptime blk: {
+            var v = std.Io.failing.vtable.*;
+            v.now = now;
+            break :blk v;
+        };
+        return .{ .userdata = self, .vtable = &table };
+    }
+
+    fn step(self: *Clock, ns: i64, d: anytype, pump: anytype, m: *Model) void {
+        self.ns = ns;
+        self.poll(d, pump);
+        d.advance(pump, m, self.io());
+    }
+
+    fn poll(self: *Clock, d: anytype, pump: anytype) void {
+        var listener: @import("core_io").os_driver.TcpListener = undefined;
+        listener.server.socket.handle = @import("core_io").poller.invalid_socket;
+        listener.generation = 0;
+        pump.stopAccepting();
+        d.poll(pump, t.io, &listener, self.ns);
+    }
+};
+
+fn uploadsOnly(method: []const u8, _: []const u8) bool {
+    return std.mem.eql(u8, method, "POST");
+}
+
+const WaitPhase = enum {
+    ingress,
+    reserve,
+    finish,
+
+    fn model(self: WaitPhase, at: i64) Model {
+        return .{
+            .limit = 1,
+            .pending = self == .finish,
+            .finish_at = at,
+            .pause = if (self == .reserve) .{ .until_ns = at } else null,
+        };
+    }
+
+    fn expectCompletion(self: WaitPhase, clock: *Clock, d: *Driver(1), pump: anytype, m: *Model) !void {
+        try t.expect(m.status == null and m.offers == 1 and m.polls == 0);
+        m.pause = null;
+        clock.step(m.finish_at, d, pump, m);
+        try t.expectEqual(@as(u16, if (self == .reserve) 201 else 204), m.status.?);
+        try t.expect(m.reason == null and m.used == 1 and m.finishes == 1);
+    }
+};
+
+test "HTTP/1 upload idle applies to input and total includes the partial head and sink waits" {
+    const Pump = http.HttpPump(2, 4);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    const ms = std.time.ns_per_ms;
+    for ([_]WaitPhase{ .ingress, .reserve, .finish }) |phase| {
+        for ([_]i64{ 4000 * ms, 1000 * ms, 0 }) |total| {
+            try pump.initInPlace(t.io, .{ .idle_timeout_ns = 1000 * ms, .request_timeout_ns = total });
+            defer pump.deinit();
+            pump.setApplicationBodyPolicy(uploadsOnly);
+            const conn = try pump.openConn(1);
+            _ = pump.pollEvent();
+            const other = try pump.openConn(1);
+            _ = pump.pollEvent();
+            _ = try pump.feedRaw(other, "GET /", 1);
+            _ = try pump.feedRaw(conn, "POST / HTTP/1.1\r\n", 1);
+            var clock: Clock = .{ .ns = 1 + 450 * ms };
+            _ = try pump.feedRaw(conn, "Host: test\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n", clock.ns);
+            const ev = pump.pollEvent().?.http_request;
+            const at = clock.ns + 1520 * ms;
+            var m = phase.model(at);
+            var d: Driver(1) = .{};
+            d.dispatch(pump, &m, clock.io(), null, ev, &.{}, total, false);
+            var out: [512]u8 = undefined;
+            try t.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", out[0..pump.drainRaw(conn, &out)]);
+            if (phase != .ingress) _ = try pump.feedRaw(conn, "x", clock.ns);
+            d.advance(pump, &m, clock.io());
+            try t.expect(!d.runnable and d.active == 1);
+            const expiry = if (total == 1000 * ms) total + 1 else clock.ns + 1000 * ms;
+            clock.step(expiry - 1, &d, pump, &m);
+            try t.expect(m.status == null and !d.runnable);
+            clock.step(expiry, &d, pump, &m);
+            try t.expectEqual(other, pump.pollEvent().?.closed.conn_id);
+            if (phase == .ingress or total == 1000 * ms) {
+                try t.expectEqual(.timeout, m.reason.?);
+                try t.expectEqual(408, m.status.?);
+                try t.expect(std.mem.startsWith(u8, out[0..pump.drainRaw(conn, &out)], "HTTP/1.1 408"));
+                try t.expect(m.polls == 0 and m.offers == 1);
+            } else {
+                try phase.expectCompletion(&clock, &d, pump, &m);
+            }
+            try t.expectEqual(0, d.active);
+        }
+    }
+}
+
+test "HTTP/2 sibling GETs neither renew ingress idle nor wake a parked sink" {
+    if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    const Pump = transport.StreamPump(H2Filter, 1, 2);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    const ms = std.time.ns_per_ms;
+    for ([_]WaitPhase{ .ingress, .reserve, .finish }) |phase| {
+        try pump.initInPlace(t.io, .{ .enable_h2 = true, .idle_timeout_ns = 1000 * ms, .request_timeout_ns = 4000 * ms });
+        defer pump.deinit();
+        pump.setApplicationBodyPolicy(uploadsOnly);
+        const conn = try pump.openConn(1);
+        _ = pump.pollEvent();
+        pump.slots[0].handshake_done = true;
+        try t.expect(Pump.h2_ops.initSlotH2(pump, 0, 1));
+        const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+        const ack = "\x00\x00\x00\x04\x01\x00\x00\x00\x00";
+        const post = "\x00\x00\x06\x01\x04\x00\x00\x00\x01\x83\x87\x84\x01\x01x";
+        const data = "\x00\x00\x01\x00\x01\x00\x00\x00\x01x";
+        _ = try pump.feedRaw(conn, preface ++ ack ++ post, 1);
+        const ev = pump.pollEvent().?.http_request;
+        var clock: Clock = .{};
+        const at = 1 + 1520 * ms;
+        var m = phase.model(at);
+        var d: Driver(1) = .{};
+        d.dispatch(pump, &m, clock.io(), null, ev, &.{}, 4000 * ms, false);
+        if (phase != .ingress) _ = try pump.feedRaw(conn, data, 1);
+        d.advance(pump, &m, clock.io());
+        if (phase != .ingress) clock.step(1 + 1000 * ms, &d, pump, &m);
+        for ([_]u8{ 3, 5 }) |id| {
+            var get = "\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x87\x84\x01\x01x".*;
+            get[8] = id;
+            const ns: i64 = if (id == 5) 1200 * ms else if (phase == .ingress) 999 * ms else 1100 * ms;
+            _ = try pump.feedRaw(conn, &get, ns);
+            const sibling = pump.pollEvent().?.http_request;
+            try t.expectEqual(id, sibling.stream_id);
+            try t.expect(!sibling.body_streaming);
+            try t.expectEqual(204, try pump.respondStreamWithStatus(conn, id, &.{ .status = 204 }));
+            clock.step(ns, &d, pump, &m);
+            try t.expect(!d.runnable and m.offers == 1 and m.polls == 0);
+            if (id == 3 and phase == .ingress) {
+                try t.expect(m.status == null);
+                clock.step(1 + 1000 * ms, &d, pump, &m);
+            }
+        }
+        if (phase == .ingress) {
+            try t.expectEqual(.timeout, m.reason.?);
+            try t.expectEqual(408, m.status.?);
+        } else {
+            try phase.expectCompletion(&clock, &d, pump, &m);
+        }
+        try t.expectEqual(0, d.active);
+    }
+}
+
+test "only body progress renews a blocked upload's idle deadline" {
+    var d: Driver(1) = .{};
+    var m: Model = .{ .end = .would_block, .cfg = .{ .idle_timeout_ns = 100 } };
+    var clock: Clock = .{};
+    m.open(&d, true);
+    d.advance(&m, &m, clock.io());
+    clock.ns = 100;
+    m.input = "x";
+    d.advance(&m, &m, clock.io());
+    clock.ns = 199;
+    d.advance(&m, &m, clock.io());
+    try t.expect(m.used == 1 and m.status == null and m.offers == 3);
+    clock.ns = 200;
+    d.advance(&m, &m, clock.io());
+    try t.expectEqual(.timeout, m.reason.?);
+    try t.expect(m.status == 408 and m.offers == 3 and d.active == 0);
+}
+
+test "upload terminal stream and file bodies become a bare 500 released before abort" {
+    const Site = enum { open, reserve, failed, done, poll };
+    const Link = enum { live, lost, broken };
+    for (std.enums.values(Site)) |site| for (std.enums.values(Link)) |link| for ([_]bool{ false, true }) |stream| {
+        var d: Driver(1) = .{};
+        var m: Model = .{
+            .refuse = site == .open,
+            .deny = site == .reserve,
+            .fail = site == .failed,
+            .pending = site == .poll,
+            .drop = link == .lost,
+            .delivery_error = link == .broken,
+        };
+        const status: u16 = if (site == .reserve or site == .failed) 507 else 200;
+        m.terminal = .{ .status = status, .body = if (stream) m.streamBody() else .{ .file_region = .{ .fd = undefined, .offset = 0, .len = 1 } } };
+        m.open(&d, site == .reserve);
+        d.advance(&m, &m, t.io);
+        try t.expectEqual(0, d.active);
+        try t.expectEqual(@intFromBool(stream), m.releases);
+        try t.expectEqual(@as(?u16, if (link == .lost) null else 500), m.sent);
+        try t.expectEqual(link == .live, m.live);
+        if (site == .open) {
+            try t.expect(m.status == null and m.reason == null and m.finishes == 0);
+        } else {
+            try t.expectEqual(@as(u16, if (link == .lost) 499 else 500), m.status.?);
+            const reason: ?upload.AbortReason = if (site == .reserve or site == .failed) .destination else null;
+            try t.expectEqual(reason, m.reason);
+        }
+    };
+}
+
+test "upload terminal slices stay within the inline limits and bodyless replies pass" {
+    const Case = struct { stream_id: i32 = 0, status: u16 = 201, len: usize, pad: usize = 0, sent: u16 };
+    const head_bytes = transport.h1_resp_head_bytes;
+    var storage: [head_bytes]u8 = @splat('b');
+    var pad: [head_bytes]u8 = @splat('p');
+    const fit = blk: {
+        var probe: http.Response = .{ .status = 201, .body = .{ .slice = storage[0..8000] } };
+        _ = probe.addHeader("x-pad", pad[0..5000]);
+        var buf: [head_bytes]u8 = undefined;
+        break :blk head_bytes - (try @import("stream_pump_wire.zig").formatResponseHead(&probe, &buf)).len;
+    };
+    try t.expect(fit < 8192);
+    const cases = [_]Case{
+        .{ .status = 204, .len = 0, .sent = 204 },
+        .{ .status = 304, .len = 0, .sent = 304 },
+        .{ .len = 8192, .sent = 201 },
+        .{ .len = 8193, .sent = 500 },
+        .{ .len = fit, .pad = 5000, .sent = 201 },
+        .{ .len = fit + 1, .pad = 5000, .sent = 500 },
+        .{ .stream_id = 1, .len = transport.h2_resp_buf_bytes, .sent = 201 },
+        .{ .stream_id = 1, .len = transport.h2_resp_buf_bytes + 1, .sent = 500 },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |fail| {
+            var d: Driver(1) = .{};
+            var m: Model = .{ .stream_id = case.stream_id, .fail = fail };
+            var resp: http.Response = .{ .status = case.status, .body = if (case.len == 0) .empty else .{ .slice = storage[0..case.len] } };
+            if (case.pad > 0) _ = resp.addHeader("x-pad", pad[0..case.pad]);
+            m.terminal = resp;
+            m.open(&d, false);
+            try t.expectEqual(case.sent, m.sent.?);
+            try t.expectEqual(case.sent, m.status.?);
+            try t.expectEqual(@as(?upload.AbortReason, if (fail) .destination else null), m.reason);
+        }
+    }
+}
+
+test "upload HTTP/1 terminal slice at the inline limit is copied before the sink reuses it" {
+    const Pump = http.HttpPump(1, 2);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    for ([_]usize{ 8192, 8193 }) |len| {
+        try pump.initInPlace(t.io, .{});
+        defer pump.deinit();
+        pump.setApplicationBodyPolicy(uploadsOnly);
+        const conn = try pump.openConn(1);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(conn, "POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\nx", 1);
+        const ev = pump.pollEvent().?.http_request;
+        var storage: [8193]u8 = @splat('b');
+        var d: Driver(1) = .{};
+        var m: Model = .{ .limit = 1, .terminal = .{ .status = 201, .body = .{ .slice = storage[0..len] } } };
+        d.dispatch(pump, &m, t.io, null, ev, &.{}, 0, false);
+        d.advance(pump, &m, t.io);
+        try t.expectEqual(0, d.active);
+        @memset(&storage, 0);
+        var out: [transport.h1_resp_head_bytes]u8 = undefined;
+        var n: usize = 0;
+        while (true) {
+            const got = pump.drainRaw(conn, out[n..]);
+            if (got == 0) break;
+            n += got;
+        }
+        if (len == 8192) {
+            try t.expectEqual(201, m.status.?);
+            try t.expect(std.mem.startsWith(u8, out[0..n], "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201"));
+            try t.expect(std.mem.endsWith(u8, out[0..n], "\r\n\r\n" ++ @as([8192]u8, @splat('b'))));
+        } else {
+            try t.expectEqual(500, m.status.?);
+            try t.expect(std.mem.startsWith(u8, out[0..n], "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 500"));
+        }
+    }
+}
+
+test "upload scratch is cleared after a rejection that borrowed it" {
+    for ([_]bool{ false, true }) |body| {
+        var d: Driver(1) = .{};
+        var m: Model = .{ .refuse = true };
+        m.open(&d, body);
+        try t.expectEqual(403, m.sent.?);
+        try t.expect(std.mem.allEqual(u8, &m.scratch, 0));
+        m = .{ .buffered = true };
+        m.scratch = @splat('s');
+        m.open(&d, body);
+        try t.expectEqual(@intFromBool(!body), m.dispatched);
+        try t.expectEqual(@as(?u16, if (body) 500 else null), m.sent);
+        if (body) try t.expect(std.mem.allEqual(u8, &m.scratch, 0));
+    }
+}
+
+test "upload oversized grants receive only the requested prefix and return to the sink" {
+    var d: Driver(1) = .{};
+    var m: Model = .{ .limit = 3, .oversized = true, .input = "ab", .end = .would_block };
+    @memset(&m.received, '.');
+    m.open(&d, true);
+    d.advance(&m, &m, t.io);
+    try t.expect(m.offers == 2 and m.returns == 2 and m.used == 2 and m.status == null);
+    try t.expect(std.mem.allEqual(u8, m.received[2..], 'z'));
+    m.input = "c";
+    m.end = .eof;
+    d.advance(&m, &m, t.io);
+    try t.expect(m.asked == 1 and m.granted == 62 and m.returns == 3);
+    try t.expectEqualStrings("abc", m.received[0..m.used]);
+    try t.expect(std.mem.allEqual(u8, m.received[3..], 'z'));
+    try t.expectEqual(201, m.status.?);
+}
+
+fn checkOpenRejection(body: []const u8, expected: u16) !void {
+    const Refusal = struct {
+        body: []const u8,
+
+        fn open(ctx: *const http.RequestContext) upload.OpenResult {
+            return .{ .reject = .{ .status = 409, .body = .{ .slice = ctx.appState(@This()).?.body } } };
+        }
+    };
+    const Server = http.Server(.{ .routes = &.{
+        http.streamRoute(.{ .method = .POST, .path = "/", .max_body_bytes = 1, .open = Refusal.open }),
+    } });
+    var app: Server = .{};
+    var refusal: Refusal = .{ .body = body };
+    const pump = try t.allocator.create(http.HttpPump(2, 4));
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{});
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(Server.wantsStream);
+    const conn = try pump.openConn(10);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(conn, "POST / HTTP/1.1\r\nHost: s\r\nContent-Length: 1\r\nExpect: 100-continue\r\n" ++
+        "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n\r\n", 10);
+    const ev = pump.pollEvent().?.http_request;
+    var clock: Clock = .{ .ns = 75 };
+    var d: Driver(1) = .{};
+    d.dispatch(pump, &app, clock.io(), &refusal, ev, &.{}, 0, false);
+    var out: [512]u8 = undefined;
+    const wire = out[0..pump.drainRaw(conn, &out)];
+    try t.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 "));
+    try t.expectEqual(expected, try std.fmt.parseInt(u16, wire[9..12], 10));
+    try t.expectEqual(1, app.spans.len());
+    const span = app.spans.pop().?;
+    try t.expectEqual(expected, span.status_code);
+    try t.expectEqual(10, span.start_ns);
+    try t.expectEqual(65, span.duration_ns);
+    try t.expectEqual(0xb7, span.span_id[7]);
+}
+
+test "HTTP/1 upload open rejection spans include time before dispatch" {
+    try checkOpenRejection("exists", 409);
+}
+
+test "HTTP/1 upload open rejection spans reflect the non-inline body fallback" {
+    try checkOpenRejection(&@as([8193]u8, @splat('x')), 500);
+}
+
+test "traced upload refusals record transport failure or disconnect" {
+    for ([_]bool{ false, true }) |drop| {
+        var d: Driver(1) = .{};
+        var m: Model = .{
+            .refuse = true,
+            .trace = .{ .trace_id = @splat(1), .span_id = @splat(2), .flags = 1 },
+            .drop = drop,
+            .delivery_error = true,
+        };
+        m.open(&d, true);
+        try t.expectEqual(@as(?u16, if (drop) null else 403), m.sent);
+        try t.expectEqual(@as(u16, if (drop) 499 else 500), m.status.?);
+        try t.expect(!m.live and m.interim == 0 and d.active == 0);
+    }
+}
+
+test "HTTP/1 late wake respects drain grace with buffered input and pending finish" {
+    const Pump = http.HttpPump(1, 4);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    const ms = std.time.ns_per_ms;
+    for ([_]WaitPhase{ .reserve, .finish }) |phase| {
+        for ([_]i64{ 899, 900, 1202 }) |wake_ms| {
+            try pump.initInPlace(t.io, .{});
+            defer pump.deinit();
+            pump.setApplicationBodyPolicy(uploadsOnly);
+            var clock: Clock = .{};
+            const conn = try pump.openConn(clock.ns);
+            _ = pump.pollEvent();
+            _ = try pump.feedRaw(conn, "POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\n", clock.ns);
+            const ev = pump.pollEvent().?.http_request;
+            var m = phase.model(clock.ns + 800 * ms);
+            var d: Driver(1) = .{};
+            d.dispatch(pump, &m, clock.io(), null, ev, &.{}, 0, false);
+            _ = try pump.feedRaw(conn, "x", clock.ns);
+            d.advance(pump, &m, clock.io());
+            try t.expect(d.active == 1 and !d.runnable and m.offers == 1);
+            d.drain_deadline_ns = clock.ns + 900 * ms;
+            const wake = clock.ns + wake_ms * ms;
+            clock.ns = m.finish_at - ms;
+            clock.poll(&d, pump);
+            clock.ns = wake;
+            m.pause = null;
+            d.advance(pump, &m, clock.io());
+            try t.expectEqual(0, d.active);
+            if (wake_ms < 900) {
+                try t.expect(m.reason == null and m.used == 1 and m.finishes == 1);
+                try t.expectEqual(@intFromBool(phase == .finish), m.polls);
+            } else {
+                try t.expectEqual(@as(?upload.AbortReason, .draining), m.reason);
+                try t.expect(m.offers == 1 and m.polls == 0);
+                try t.expectEqual(@intFromBool(phase == .finish), m.used);
+                try t.expectEqual(m.used, m.finishes);
+            }
+        }
+    }
+}
+
+test "upload returns a grant unused when reserve reaches the drain deadline" {
+    var clock: Clock = .{};
+    var d: Driver(1) = .{};
+    var m: Model = .{ .input = "x", .advance_on_grant = &clock };
+    m.openAt(&d, clock.io(), true, 0, false);
+    d.drain_deadline_ns = clock.ns + 1;
+    d.advance(&m, &m, clock.io());
+    try t.expectEqual(@as(?upload.AbortReason, .draining), m.reason);
+    try t.expect(m.returns == 1 and m.used == 0 and m.finishes == 0);
+    try t.expectEqualStrings("x", m.input);
+}
+
+test "upload earlier request and ingress timeouts survive a wake past grace" {
+    for ([_]i64{ 0, 5, 15 }) |total| {
+        var clock: Clock = .{};
+        var d: Driver(1) = .{};
+        var m: Model = .{ .end = .would_block };
+        m.cfg.idle_timeout_ns = if (total == 0) 5 else 30;
+        m.openAt(&d, clock.io(), true, total, false);
+        d.advance(&m, &m, clock.io());
+        d.drain_deadline_ns = 11;
+        clock.ns = 25;
+        d.advance(&m, &m, clock.io());
+        try t.expectEqual(if (total == 15) upload.AbortReason.draining else .timeout, m.reason.?);
+    }
+}
+
+test "upload completion crossing grace is final and stops the next ready sink" {
+    const Pump = http.HttpPump(2, 4);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{});
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(uploadsOnly);
+    var clock: Clock = .{};
+    var d: Driver(2) = .{};
+    var first: Model = .{ .advance_on_finish = &clock };
+    var second: Model = .{};
+    for ([_]*Model{ &first, &second }) |m| {
+        const conn = try pump.openConn(clock.ns);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(conn, "POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\n", clock.ns);
+        const ev = pump.pollEvent().?.http_request;
+        d.dispatch(pump, m, clock.io(), null, ev, &.{}, 0, false);
+        _ = try pump.feedRaw(conn, "x", clock.ns);
+    }
+    var records = struct {
+        count: usize = 0,
+        pub fn recordUpload(self: *@This(), _: ?@import("telemetry").TraceContext, _: i64, _: i64, _: u16) void {
+            self.count += 1;
+        }
+    }{};
+    d.drain_deadline_ns = clock.ns + 1;
+    d.advance(pump, &records, clock.io());
+    d.cancelAll(&records, clock.io());
+    try t.expectEqual(2, records.count);
+    try t.expect(first.finishes == 1 and first.reason == null);
+    try t.expect(second.offers == 0 and second.reason == .draining);
+}
+
+test "expired drain skips admission for queued requests" {
+    var clock: Clock = .{};
+    var d: Driver(1) = .{ .drain_deadline_ns = clock.ns };
+    var m: Model = .{};
+    m.openAt(&d, clock.io(), true, 0, true);
+    try t.expect(m.sent == null and m.interim == 0 and d.active == 0);
+}

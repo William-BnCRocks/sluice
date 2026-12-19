@@ -12,6 +12,10 @@ const http_server = @import("root.zig");
 
 const c = http_wire.c_cores.c;
 
+fn streamsUploads(comptime App: type) bool {
+    return @hasDecl(App, "upload_capacity") and App.upload_capacity != 0 and @hasDecl(App, "openUpload");
+}
+
 var global_serve_signal_draining: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var global_signal_reg_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 var global_signal_active_listeners: u32 = 0;
@@ -221,6 +225,7 @@ pub fn serveHttp1Listener(
     listener: *core_io.os_driver.TcpListener,
     cfg: ServeConfig,
 ) !void {
+    if (comptime streamsUploads(AppType)) @compileError("streaming routes require a pump listener");
     assert(cfg.read_buf_bytes <= 64 * 1024 * 1024);
     assert(cfg.write_buf_bytes <= 64 * 1024 * 1024);
     assert(cfg.scratch_buf_bytes <= 16 * 1024 * 1024);
@@ -338,6 +343,7 @@ pub fn serveTlsListener(
     listener: *core_io.os_driver.TcpListener,
     cfg: TlsServeConfig,
 ) !void {
+    if (comptime streamsUploads(AppType)) @compileError("streaming routes require a pump listener");
     if (!build_options.enable_tls) return error.TlsCoresDisabled;
     assert(cfg.serve.read_buf_bytes <= 64 * 1024 * 1024);
     assert(cfg.serve.write_buf_bytes <= 64 * 1024 * 1024);
@@ -544,6 +550,14 @@ pub fn PumpServer(comptime capacity: u32) type {
     };
 }
 
+fn uploadCapacity(comptime Pump: type, requested: usize) usize {
+    const connections = Pump.max_conns_count;
+    const streams = if (Pump.use_h2) http_server.stream_pump.h2_streams_max else 1;
+    // Reserve the listener and both socket interests per connection.
+    const wakes = core_io.poller.max_fds_cap - (2 * connections + 1);
+    return @min(requested, connections * streams, wakes);
+}
+
 fn runPump(
     comptime Pump: type,
     io: std.Io,
@@ -575,6 +589,16 @@ fn runPump(
     try pump.initInPlace(io, config);
     defer pump.deinit();
 
+    const streaming = comptime streamsUploads(AppType);
+    const Uploads = if (streaming) @import("upload_driver.zig").Driver(uploadCapacity(Pump, AppType.upload_capacity)) else void;
+    const uploads = if (streaming) try std.heap.page_allocator.create(Uploads) else {};
+    defer if (streaming) std.heap.page_allocator.destroy(uploads);
+    if (streaming) {
+        uploads.initInPlace();
+        pump.setApplicationBodyPolicy(AppType.wantsStream);
+    }
+    defer if (streaming) uploads.cancelAll(app, io);
+
     var scratch_buf: [16 * 1024]u8 = undefined;
     const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.scratch_buf_bytes)];
 
@@ -590,11 +614,14 @@ fn runPump(
         const hit_max = (cfg.max_requests > 0 and handled >= cfg.max_requests);
 
         if (is_draining or hit_max or listener_invalid_draining) {
-            pump.beginDrain();
-            if (drain_deadline_ns == null) {
-                drain_deadline_ns = now_ns + grace_ns;
+            // beginDrain disables ingress even for dispatched request bodies.
+            const reading = streaming and uploads.active != 0;
+            if (reading) pump.stopAccepting() else pump.beginDrain();
+            if (drain_deadline_ns == null and (!reading or is_draining or listener_invalid_draining)) {
+                drain_deadline_ns = now_ns +| grace_ns;
             }
-            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) {
+            if (streaming) uploads.drain_deadline_ns = drain_deadline_ns;
+            if (pump.activeCount() == 0 or (drain_deadline_ns != null and now_ns >= drain_deadline_ns.?)) {
                 if (listener_invalid_draining and !is_draining and !hit_max) {
                     return error.AcceptFailed;
                 }
@@ -602,11 +629,22 @@ fn runPump(
             }
         }
 
-        pump.stepPoll(io, listener, 10, now_ns);
+        if (streaming) {
+            uploads.poll(pump, io, listener, now_ns);
+            uploads.advance(pump, app, io);
+        } else {
+            pump.stepPoll(io, listener, 10, now_ns);
+        }
         while (pump.pollEvent()) |ev| {
             switch (ev) {
                 .http_request => |req_ev| {
-                    pump.dispatchApp(AppType, app, app_ctx, req_ev, scratch_slice) catch {};
+                    if (streaming) {
+                        const stopping = app.draining.load(.acquire) or listener_invalid_draining or
+                            (cfg.max_requests != 0 and handled >= cfg.max_requests);
+                        uploads.dispatch(pump, app, io, app_ctx, req_ev, scratch_slice, config.request_timeout_ns, stopping);
+                    } else {
+                        pump.dispatchApp(AppType, app, app_ctx, req_ev, scratch_slice) catch {};
+                    }
                     handled += 1;
                 },
                 else => {},
@@ -614,12 +652,40 @@ fn runPump(
         }
         if (!is_draining and !hit_max and !listener_invalid_draining and pump.isListenerInvalid()) {
             listener_invalid_draining = true;
-            pump.beginDrain();
+            if (streaming and uploads.active != 0) pump.stopAccepting() else pump.beginDrain();
             if (drain_deadline_ns == null) {
                 drain_deadline_ns = now_ns + grace_ns;
             }
         }
     }
+}
+
+test "upload capacity fits the transport and poller" {
+    const unlimited = std.math.maxInt(usize);
+    try std.testing.expectEqual(3, uploadCapacity(PumpServer(3).Http, unlimited));
+    try std.testing.expectEqual(2, uploadCapacity(PumpServer(3).Tls, 2));
+    try std.testing.expectEqual(if (build_options.enable_h2) 24 else 3, uploadCapacity(PumpServer(3).Tls, unlimited));
+    try std.testing.expectEqual(if (build_options.enable_h2) 2047 else 1024, uploadCapacity(PumpServer(1024).Tls, unlimited));
+}
+
+test "oversized upload limit starts and drains a one-connection listener" {
+    const App = http_server.Server(.{
+        .max_active_uploads = std.math.maxInt(usize),
+        .routes = &.{http_server.streamRoute(.{
+            .method = .PUT,
+            .path = "/",
+            .max_body_bytes = 1,
+            .open = struct {
+                fn open(_: *const http_server.RequestContext) http_server.upload.OpenResult {
+                    unreachable;
+                }
+            }.open,
+        })},
+    });
+    var app: App = .{};
+    app.beginDrain();
+    var listener: core_io.os_driver.TcpListener = undefined;
+    try PumpServer(1).serveHttpListener(std.testing.io, App, &app, null, &listener, .{ .handle_signals = false });
 }
 
 test "PumpServer selects exact connection and event capacities for both transports" {
@@ -631,6 +697,7 @@ test "PumpServer selects exact connection and event capacities for both transpor
 }
 
 test {
+    _ = @import("upload_driver_test.zig");
     _ = serve_wire;
     _ = serve_tls;
     _ = @import("serve_test.zig");
