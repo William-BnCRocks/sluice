@@ -466,32 +466,93 @@ fn resolvePumpRequestTimeoutNs(total_read_timeout_ms: ?u32) i64 {
     return if (total_read_timeout_ms) |ms| @as(i64, ms) * 1_000_000 else 30_000_000_000;
 }
 
-/// Runs a single-threaded, non-blocking, pure-Zig `HttpPump` (`StreamPump(PassThroughFilter)`)
-/// server with zero C dependencies over `sluice.Server(...)`.
-pub fn serveHttpPump(
-    io: std.Io,
-    comptime AppType: type,
-    app: *AppType,
-    app_ctx: ?*anyopaque,
-    cfg: ServeConfig,
-) !void {
-    assert(cfg.scratch_buf_bytes >= 256);
-    const addr = try cfg.resolveBindAddress();
-    var listener = try core_io.os_driver.TcpListener.bind(io, addr, cfg.backlog);
-    defer listener.close(io);
-    try serveHttpPumpListener(io, AppType, app, app_ctx, &listener, cfg);
+pub const serveHttpPump = PumpServer(32).serveHttp;
+pub const serveHttpPumpListener = PumpServer(32).serveHttpListener;
+pub const serveTlsPump = PumpServer(32).serveTls;
+pub const serveTlsPumpListener = PumpServer(32).serveTlsListener;
+
+/// Single-threaded nonblocking application server with two event slots per connection.
+/// Both transports drain in-flight requests for up to `drain_grace_ms` on shutdown.
+pub fn PumpServer(comptime capacity: u32) type {
+    const limit = @min(http_server.stream_pump.conns_max_cap, http_server.stream_pump.events_max_cap / 2);
+    if (capacity == 0 or capacity > limit)
+        @compileError(std.fmt.comptimePrint("PumpServer capacity must be between 1 and {d}, got {d}", .{ limit, capacity }));
+
+    return struct {
+        const Http = http_server.HttpPump(capacity, capacity * 2);
+        const Tls = http_server.TlsPump(capacity, capacity * 2);
+
+        pub fn serveHttp(
+            io: std.Io,
+            comptime AppType: type,
+            app: *AppType,
+            app_ctx: ?*anyopaque,
+            cfg: ServeConfig,
+        ) !void {
+            assert(cfg.scratch_buf_bytes >= 256);
+            const addr = try cfg.resolveBindAddress();
+            var listener = try core_io.os_driver.TcpListener.bind(io, addr, cfg.backlog);
+            defer listener.close(io);
+            try serveHttpListener(io, AppType, app, app_ctx, &listener, cfg);
+        }
+
+        pub fn serveHttpListener(
+            io: std.Io,
+            comptime AppType: type,
+            app: *AppType,
+            app_ctx: ?*anyopaque,
+            listener: *core_io.os_driver.TcpListener,
+            cfg: ServeConfig,
+        ) !void {
+            try runPump(Http, io, AppType, app, app_ctx, listener, cfg, http_server.PassThroughFilter.Config{});
+        }
+
+        pub fn serveTls(
+            io: std.Io,
+            comptime AppType: type,
+            app: *AppType,
+            app_ctx: ?*anyopaque,
+            cfg: TlsServeConfig,
+        ) !void {
+            assert(cfg.serve.scratch_buf_bytes >= 256);
+
+            const addr = try cfg.serve.resolveBindAddress();
+            var listener = try core_io.os_driver.TcpListener.bind(io, addr, cfg.serve.backlog);
+            defer listener.close(io);
+
+            try @This().serveTlsListener(io, AppType, app, app_ctx, &listener, cfg);
+        }
+
+        pub fn serveTlsListener(
+            io: std.Io,
+            comptime AppType: type,
+            app: *AppType,
+            app_ctx: ?*anyopaque,
+            listener: *core_io.os_driver.TcpListener,
+            cfg: TlsServeConfig,
+        ) !void {
+            if (!build_options.enable_tls) return error.TlsCoresDisabled;
+            try runPump(Tls, io, AppType, app, app_ctx, listener, cfg.serve, http_server.TlsPumpConfig{
+                .cacert_pem_path = cfg.cacert_pem_path,
+                .cert_pem_path = cfg.cert_pem_path,
+                .key_pem_path = cfg.key_pem_path,
+                .ephemeral_cn = cfg.ephemeral_cn,
+                .ephemeral_san = cfg.ephemeral_san,
+                .alpn_protocol = cfg.alpn_protocol,
+            });
+        }
+    };
 }
 
-/// Runs the non-blocking pure-Zig `HttpPump` loop on an already-bound `TcpListener` (0 C deps).
-/// When `app.beginDrain()` or `SIGINT`/`SIGTERM` (with `handle_signals = true`) triggers,
-/// stops accepting new connections and drains in-flight requests up to `drain_grace_ms`.
-pub fn serveHttpPumpListener(
+fn runPump(
+    comptime Pump: type,
     io: std.Io,
     comptime AppType: type,
     app: *AppType,
     app_ctx: ?*anyopaque,
     listener: *core_io.os_driver.TcpListener,
     cfg: ServeConfig,
+    filter_config: anytype,
 ) !void {
     assert(cfg.scratch_buf_bytes <= 256 * 1024);
     const idle_ns: i64 = @as(i64, @max(1000, cfg.read_timeout_ms)) * 1_000_000;
@@ -505,13 +566,13 @@ pub fn serveHttpPumpListener(
         releaseServeShutdownSignals();
     };
 
-    const pump = try std.heap.page_allocator.create(http_server.HttpPump(32, 64));
+    const pump = try std.heap.page_allocator.create(Pump);
     defer std.heap.page_allocator.destroy(pump);
-    try pump.initInPlace(io, .{
-        .idle_timeout_ns = idle_ns,
-        .request_timeout_ns = resolvePumpRequestTimeoutNs(cfg.total_read_timeout_ms),
-        .max_body_bytes = max_body,
-    });
+    var config = filter_config;
+    config.idle_timeout_ns = idle_ns;
+    config.request_timeout_ns = resolvePumpRequestTimeoutNs(cfg.total_read_timeout_ms);
+    config.max_body_bytes = max_body;
+    try pump.initInPlace(io, config);
     defer pump.deinit();
 
     var scratch_buf: [16 * 1024]u8 = undefined;
@@ -561,109 +622,11 @@ pub fn serveHttpPumpListener(
     }
 }
 
-/// Runs a single-threaded, non-blocking Memory-BIO `TlsPump` server (TLS 1.3,
-/// ALPN `h2` + `http/1.1`, streaming `BodySource`, anti-slowloris idle eviction)
-/// over `sluice.Server(...)`.
-pub fn serveTlsPump(
-    io: std.Io,
-    comptime AppType: type,
-    app: *AppType,
-    app_ctx: ?*anyopaque,
-    cfg: TlsServeConfig,
-) !void {
-    assert(cfg.serve.scratch_buf_bytes >= 256);
-
-    const addr = try cfg.serve.resolveBindAddress();
-    var listener = try core_io.os_driver.TcpListener.bind(io, addr, cfg.serve.backlog);
-    defer listener.close(io);
-
-    try serveTlsPumpListener(io, AppType, app, app_ctx, &listener, cfg);
-}
-
-/// Runs the non-blocking `TlsPump` event loop on an already-bound `TcpListener`.
-/// Handles up to 32 concurrent TLS 1.3 connections on a single thread with zero mutexes,
-/// and drains in-flight requests up to `drain_grace_ms` on `app.beginDrain()` or signal.
-pub fn serveTlsPumpListener(
-    io: std.Io,
-    comptime AppType: type,
-    app: *AppType,
-    app_ctx: ?*anyopaque,
-    listener: *core_io.os_driver.TcpListener,
-    cfg: TlsServeConfig,
-) !void {
-    if (!build_options.enable_tls) return error.TlsCoresDisabled;
-    assert(cfg.serve.scratch_buf_bytes <= 256 * 1024);
-
-    const idle_ns: i64 = @as(i64, @max(1000, cfg.serve.read_timeout_ms)) * 1_000_000;
-    const max_body: u32 = @min(cfg.serve.max_body_bytes, http_server.tls_pump.req_buf_bytes);
-    const grace_ns: i64 = @as(i64, cfg.serve.drain_grace_ms) * 1_000_000;
-
-    if (cfg.serve.handle_signals) {
-        acquireServeShutdownSignals();
-    }
-    defer if (cfg.serve.handle_signals) {
-        releaseServeShutdownSignals();
-    };
-
-    const pump = try std.heap.page_allocator.create(http_server.TlsPump(32, 64));
-    defer std.heap.page_allocator.destroy(pump);
-    try pump.initInPlace(io, .{
-        .cacert_pem_path = cfg.cacert_pem_path,
-        .cert_pem_path = cfg.cert_pem_path,
-        .key_pem_path = cfg.key_pem_path,
-        .ephemeral_cn = cfg.ephemeral_cn,
-        .ephemeral_san = cfg.ephemeral_san,
-        .alpn_protocol = cfg.alpn_protocol,
-        .idle_timeout_ns = idle_ns,
-        .request_timeout_ns = resolvePumpRequestTimeoutNs(cfg.serve.total_read_timeout_ms),
-        .max_body_bytes = max_body,
-    });
-    defer pump.deinit();
-
-    var scratch_buf: [16 * 1024]u8 = undefined;
-    const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.serve.scratch_buf_bytes)];
-
-    var handled: u32 = 0;
-    var drain_deadline_ns: ?i64 = null;
-    var listener_invalid_draining = false;
-    while (true) {
-        const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-        if (cfg.serve.handle_signals and global_serve_signal_draining.load(.acquire)) {
-            app.beginDrain();
-        }
-        const is_draining = app.draining.load(.acquire);
-        const hit_max = (cfg.serve.max_requests > 0 and handled >= cfg.serve.max_requests);
-
-        if (is_draining or hit_max or listener_invalid_draining) {
-            pump.beginDrain();
-            if (drain_deadline_ns == null) {
-                drain_deadline_ns = now_ns + grace_ns;
-            }
-            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) {
-                if (listener_invalid_draining and !is_draining and !hit_max) {
-                    return error.AcceptFailed;
-                }
-                break;
-            }
-        }
-
-        pump.stepPoll(io, listener, 10, now_ns);
-        while (pump.pollEvent()) |ev| {
-            switch (ev) {
-                .http_request => |req_ev| {
-                    pump.dispatchApp(AppType, app, app_ctx, req_ev, scratch_slice) catch {};
-                    handled += 1;
-                },
-                else => {},
-            }
-        }
-        if (!is_draining and !hit_max and !listener_invalid_draining and pump.isListenerInvalid()) {
-            listener_invalid_draining = true;
-            pump.beginDrain();
-            if (drain_deadline_ns == null) {
-                drain_deadline_ns = now_ns + grace_ns;
-            }
-        }
+test "PumpServer selects exact connection and event capacities for both transports" {
+    inline for (.{ 1, 3, 32, 1024 }) |capacity| {
+        const Sized = PumpServer(capacity);
+        try std.testing.expect(Sized.Http == http_server.HttpPump(capacity, 2 * capacity));
+        try std.testing.expect(Sized.Tls == http_server.TlsPump(capacity, 2 * capacity));
     }
 }
 

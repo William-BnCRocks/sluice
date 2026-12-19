@@ -30,6 +30,7 @@ pub const serveTlsPump = serve.serveTlsPump;
 pub const serveTlsPumpListener = serve.serveTlsPumpListener;
 pub const stream_pump = @import("stream_pump.zig");
 pub const tls_filter = @import("tls_filter.zig");
+pub const PumpServer = serve.PumpServer;
 pub const StreamPump = stream_pump.StreamPump;
 pub const PassThroughFilter = stream_pump.PassThroughFilter;
 pub const HttpPump = stream_pump.HttpPump;

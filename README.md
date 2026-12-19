@@ -721,3 +721,12 @@ For managed routes and runtime SNI, follow [Replacing a live HTTPS process on Li
 4. The supervisor starts the new `sluice-server` process with `LISTEN_PID`, `LISTEN_FDS`, and `LISTEN_FDNAMES` pointing to the same sockets; the new process adopts all roles and immediately drains the queued connections.
 
 Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project — see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, [`examples/core-https/`](examples/core-https/) for an HTTPS client on the zero-C-dependency `core` profile using the Zig standard-library TLS client, and [`examples/systemd/`](examples/systemd/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).
+
+For a nonblocking application server, choose 1–1024 concurrent connections at compile time. Each connection reserves two event slots. The existing `serveHttpPump` and `serveTlsPump` helpers and their listener variants default to 32 connections and 64 events.
+
+```zig
+const Pump = sluice.PumpServer(128);
+try Pump.serveHttp(io, App, &app, null, .{});
+```
+
+Use `Pump.serveTls` for TLS or pass an already-bound listener to `Pump.serveHttpListener` or `Pump.serveTlsListener`.
