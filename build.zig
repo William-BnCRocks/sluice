@@ -671,6 +671,25 @@ pub fn build(b: *std.Build) !void {
     run_otlp_tls.has_side_effects = true;
     const otlp_tls_step = b.step("otlp-tls-test", "Export spans to a loopback HTTPS collector with a private test CA (needs python3 and openssl)");
     otlp_tls_step.dependOn(&run_otlp_tls.step);
+    const capacity_step = b.step("listener-capacity-test", "Exercise 1024 concurrent HTTP application connections on Linux");
+    if (target.result.os.tag == .linux) {
+        const fixture = b.addExecutable(.{
+            .name = "listener-capacity",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/listener_capacity.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "sluice", .module = sluice_mod }},
+            }),
+        });
+        const run_capacity = b.addSystemCommand(&.{"python3"});
+        run_capacity.addFileArg(b.path("tests/listener_capacity.py"));
+        run_capacity.addArtifactArg(fixture);
+        run_capacity.has_side_effects = true;
+        capacity_step.dependOn(&run_capacity.step);
+    } else {
+        capacity_step.dependOn(&b.addFail("listener-capacity-test requires Linux").step);
+    }
     const stream_step = b.step("tls-stream-test", "Exercise TLS stream relay and shared-listener handover on Linux");
     if (target.result.os.tag == .linux and enable_tls) {
         const stream_fixture = b.addExecutable(.{

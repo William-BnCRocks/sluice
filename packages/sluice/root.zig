@@ -54,6 +54,7 @@ pub const serveTls = http_server.serveTls;
 pub const serveTlsListener = http_server.serveTlsListener;
 pub const serveTlsPump = http_server.serveTlsPump;
 pub const serveTlsPumpListener = http_server.serveTlsPumpListener;
+pub const PumpServer = http_server.PumpServer;
 pub const StreamPump = http_server.StreamPump;
 pub const PassThroughFilter = http_server.PassThroughFilter;
 pub const HttpPump = http_server.HttpPump;
@@ -128,6 +129,44 @@ test "sluice umbrella re-exports compile and compose cleanly" {
     comptime {
         std.debug.assert(http_framing.ParsedRequest == http_wire.ParsedRequest);
         std.debug.assert(http_framing.Method == http_wire.Method);
+    }
+}
+
+test "default pump helpers use PumpServer(32)" {
+    const Default = PumpServer(32);
+    comptime {
+        std.debug.assert(serveHttpPump == Default.serveHttp);
+        std.debug.assert(serveHttpPumpListener == Default.serveHttpListener);
+        std.debug.assert(serveTlsPump == Default.serveTls);
+        std.debug.assert(serveTlsPumpListener == Default.serveTlsListener);
+    }
+}
+
+test "sized pump servers validate bind and TLS options and honor drain before polling" {
+    const io = std.testing.io;
+    const App = Server(.{
+        .routes = &.{
+            .{ .method = .GET, .path = "/", .handler = struct {
+                fn handle(_: *const RequestContext) Response {
+                    return .{ .status = 200, .body = .{ .slice = "ok" } };
+                }
+            }.handle },
+        },
+    });
+    var app: App = .{};
+    const Sized = PumpServer(3);
+    try std.testing.expectError(error.InvalidBindHost, Sized.serveHttp(io, App, &app, null, .{ .bind_host = "invalid" }));
+    try std.testing.expectError(error.InvalidBindHost, Sized.serveTls(io, App, &app, null, .{ .serve = .{ .bind_host = "invalid" } }));
+
+    app.beginDrain();
+    // A draining app with no active connections must exit without touching the listener.
+    var listener: core_io.os_driver.TcpListener = undefined;
+    try Sized.serveHttpListener(io, App, &app, null, &listener, .{});
+    if (tls.ctx.tls_enabled) {
+        try std.testing.expectError(error.InvalidAlpnProtocol, Sized.serveTlsListener(io, App, &app, null, &listener, .{ .alpn_protocol = "" }));
+        try Sized.serveTlsListener(io, App, &app, null, &listener, .{});
+    } else {
+        try std.testing.expectError(error.TlsCoresDisabled, Sized.serveTlsListener(io, App, &app, null, &listener, .{}));
     }
 }
 
