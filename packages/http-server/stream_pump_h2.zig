@@ -426,6 +426,12 @@ pub fn Ops(comptime Self: type) type {
             flushH2Tx(self, slot);
         }
 
+        pub fn hasPayload(self: *Self, slot: *ConnSlot, st: *const H2StreamSlot) bool {
+            if (st.body_off < st.body_len) return true;
+            const window = earlyWindow(self, slot) orelse return false;
+            return window.first(st.stream_id) != null;
+        }
+
         pub fn readRequestBodyH2(self: *Self, conn_id: ConnId, stream_id: i32, dst: []u8) RequestBodyRead {
             if (comptime !use_h2) return .err;
             const idx = self.findSlotIndex(conn_id) orelse return .err;
@@ -1072,14 +1078,21 @@ pub fn Ops(comptime Self: type) type {
 
         pub fn stepSlotH2(self: *Self, idx: usize, now_ns: i64) void {
             if (comptime !use_h2) return;
+            _ = receiveFrames(self, idx, now_ns);
+        }
+
+        // Only want_io proves that a sender FIN cannot be followed by buffered
+        // END_STREAM. Event backpressure and the read budget can both stop us early.
+        pub fn receiveFrames(self: *Self, idx: usize, now_ns: i64) bool {
             const slot = &self.slots[idx];
-            const h2_sess = slot.h2_sess orelse return;
+            const h2_sess = slot.h2_sess orelse return false;
             slot.h2_cb_ctx.pump = self;
             slot.h2_cb_ctx.slot_idx = @intCast(idx);
             slot.h2_cb_ctx.now_ns = now_ns;
 
             var tmp: [h2_body_bytes]u8 = undefined;
             var reads: u32 = 0;
+            var drained = false;
             while (reads < 16) : (reads += 1) {
                 if (self.ev_count >= max_events or slot.hasReadyH2Stream()) {
                     self.markPending(&slot.backpressure_paused);
@@ -1094,21 +1107,25 @@ pub fn Ops(comptime Self: type) type {
                         const consumed = c.nghttp2_session_mem_recv2(h2_sess, &tmp, n);
                         if (consumed < 0) {
                             self.releaseSlot(slot, true, .tls_error);
-                            return;
+                            return false;
                         }
                         if (self.cfg.request_timeout_ns > 0 and slot.h2_stream_timeouts >= h2_stream_timeouts_max) {
                             self.releaseSlot(slot, true, .request_timeout);
-                            return;
+                            return false;
                         }
                     },
-                    .want_io => break,
+                    .want_io => {
+                        drained = true;
+                        break;
+                    },
                     .eof, .err => {
                         self.releaseSlot(slot, true, .peer_eof);
-                        return;
+                        return false;
                     },
                 }
             }
             flushH2Tx(self, slot);
+            return drained;
         }
     };
 }

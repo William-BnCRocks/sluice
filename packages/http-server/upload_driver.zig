@@ -209,8 +209,6 @@ pub fn Driver(comptime capacity: usize) type {
             for (0..8) |_| {
                 const ns = now(io);
                 if (!self.canProceed(entry, pump, app, io, ns, false)) return;
-                if (!s.ready(ns)) return;
-                s.wait = null;
                 switch (s.phase) {
                     .reading => {},
                     .awaiting_body => {
@@ -218,14 +216,24 @@ pub fn Driver(comptime capacity: usize) type {
                         s.phase = .reading;
                     },
                     .finishing => {
+                        if (!s.ready(ns)) return;
+                        s.wait = null;
                         const check = sink.poll_finish orelse return self.fail(entry, pump, app, io, .destination, .{ .status = 500 });
                         return self.complete(entry, pump, app, io, check(sink.context));
                     },
                 }
                 if (budget == 0) break;
+                const framing: ?transport.RequestBodyRead = if (!ev.body_streaming)
+                    .eof
+                else if (@hasDecl(@TypeOf(pump.*), "advanceRequestFraming"))
+                    pump.advanceRequestFraming(ev)
+                else
+                    null;
+                if (!s.ready(ns) and (framing == null or framing.? == .would_block)) return;
+                s.wait = null;
                 var probe: [1]u8 = undefined;
                 const limit: usize = @intCast(@min(budget, s.remaining));
-                const read: transport.RequestBodyRead = if (!ev.body_streaming) .eof else if (limit == 0)
+                const read = framing orelse if (limit == 0)
                     pump.readRequestBody(ev.conn_id, ev.stream_id, &probe)
                 else switch (sink.reserve(sink.context, limit)) {
                     .wait => |wait| return self.park(entry, pump, app, io, wait),

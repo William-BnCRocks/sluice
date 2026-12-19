@@ -1042,3 +1042,204 @@ test "expired drain skips admission for queued requests" {
     m.openAt(&d, clock.io(), true, 0, true);
     try t.expect(m.sent == null and m.interim == 0 and d.active == 0);
 }
+
+fn reserveThree(ctx: *anyopaque, max: usize) upload.Reservation {
+    const m = Model.get(ctx);
+    if (m.used == 3) return .{ .failed = .{ .status = 507 } };
+    return Model.reserve(ctx, max);
+}
+
+fn exactHttp1(body: []const u8, tail: []const u8) !void {
+    const Pump = http.HttpPump(1, 2);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{});
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(uploadsOnly);
+    const conn = try pump.openConn(1);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(conn, body, 1);
+    var d: Driver(1) = .{};
+    var m: Model = .{ .limit = 1024 * 1024 };
+    d.dispatch(pump, &m, t.io, null, pump.pollEvent().?.http_request, &.{}, 0, false);
+    d.slots[0].?.sink.reserve = reserveThree;
+    d.advance(pump, &m, t.io);
+    for (tail) |byte| {
+        try t.expect(m.status == null and !d.runnable);
+        _ = try pump.feedRaw(conn, &.{byte}, 2);
+        d.advance(pump, &m, t.io);
+    }
+    try t.expectEqual(1, m.finishes);
+    try t.expectEqualStrings("abc", m.received[0..m.used]);
+    try t.expectEqual(201, m.status.?);
+}
+
+const postHead = "POST / HTTP/1.1\r\nHost: test\r\n";
+const threeChunk = postHead ++ "Transfer-Encoding: chunked\r\n\r\n3\r\nabc";
+
+test "fixed upload finishes with exactly enough sink space" {
+    try exactHttp1(postHead ++ "Content-Length: 3\r\n\r\nabc", "");
+}
+
+test "chunked upload finishes with exactly enough sink space" {
+    try exactHttp1(threeChunk ++ "\r\n0\r\n\r\n", "");
+}
+
+test "split chunk terminator and trailers need no sink space" {
+    try exactHttp1(threeChunk, "\r\n0\r\nX-End: yes\r\n\r\n");
+}
+
+const EndPump = transport.StreamPump(H2Filter, 1, 4);
+const postThree = "\x00\x00\x0a\x01\x04\x00\x00\x00\x01\x83\x87\x84\x01\x01x\x0f\x0d\x013";
+const postUnknown = "\x00\x00\x06\x01\x04\x00\x00\x00\x01\x83\x87\x84\x01\x01x";
+const threeData = "\x00\x00\x03\x00\x00\x00\x00\x00\x01abc";
+const finalData = "\x00\x00\x03\x00\x01\x00\x00\x00\x01abc";
+const emptyEnd = "\x00\x00\x00\x00\x01\x00\x00\x00\x01";
+
+fn openEndPump(pump: *EndPump, frames: []const u8) !u32 {
+    try pump.initInPlace(t.io, .{ .enable_h2 = true, .request_timeout_ns = 0 });
+    errdefer pump.deinit();
+    pump.setApplicationBodyPolicy(uploadsOnly);
+    const conn = try pump.openConn(1);
+    _ = pump.pollEvent();
+    pump.slots[0].handshake_done = true;
+    try t.expect(EndPump.h2_ops.initSlotH2(pump, 0, 1));
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    _ = try pump.feedRaw(conn, preface, 1);
+    try t.expectEqual(frames.len, try pump.feedRaw(conn, frames, 1));
+    return conn;
+}
+
+fn exactHttp2(data: []const u8, tail: []const u8) !void {
+    if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    const pump = try t.allocator.create(EndPump);
+    defer t.allocator.destroy(pump);
+    const conn = try openEndPump(pump, postThree);
+    defer pump.deinit();
+    const ev = pump.pollEvent().?.http_request;
+    try t.expectEqual(3, ev.content_length.?);
+    var d: Driver(1) = .{};
+    var m: Model = .{ .limit = 1024 * 1024 };
+    d.dispatch(pump, &m, t.io, null, ev, &.{}, 0, false);
+    d.slots[0].?.sink.reserve = reserveThree;
+    _ = try pump.feedRaw(conn, data, 1);
+    d.advance(pump, &m, t.io);
+    if (tail.len != 0) {
+        try t.expect(m.status == null and !d.runnable);
+        try t.expectEqual(tail.len, pump.slots[0].filter.feedRaw(tail));
+        d.advance(pump, &m, t.io);
+    }
+    try t.expectEqual(1, m.finishes);
+    try t.expectEqualStrings("abc", m.received[0..m.used]);
+    try t.expectEqual(201, m.status.?);
+}
+
+test "HTTP/2 final DATA needs no spare grant" {
+    try exactHttp2(finalData, "");
+}
+
+test "HTTP/2 declared length waits for delayed empty END_STREAM without a grant" {
+    try exactHttp2(threeData, emptyEnd);
+}
+
+test "HTTP/2 trailing headers finish an exact fit" {
+    try exactHttp2(threeData, "\x00\x00\x05\x01\x05\x00\x00\x00\x01\x00\x01x\x01y");
+}
+
+test "HTTP/2 empty END_STREAM supersedes a reservation wait" {
+    if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    const pump = try t.allocator.create(EndPump);
+    defer t.allocator.destroy(pump);
+    const conn = try openEndPump(pump, postUnknown);
+    defer pump.deinit();
+    var d: Driver(1) = .{};
+    var m: Model = .{ .pause = .{ .until_ns = std.math.maxInt(i64) } };
+    d.dispatch(pump, &m, t.io, null, pump.pollEvent().?.http_request, &.{}, 0, false);
+    d.advance(pump, &m, t.io);
+    try t.expectEqual(1, m.offers);
+    _ = try pump.feedRaw(conn, emptyEnd, 2);
+    d.advance(pump, &m, t.io);
+    try t.expect(m.offers == 1 and m.grants == 0 and m.finishes == 1);
+}
+
+test "HTTP/2 sender EOF retires only incomplete uploads while sinks wait" {
+    if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    const pump = try t.allocator.create(EndPump);
+    defer t.allocator.destroy(pump);
+    const sibling = "\x00\x00\x06\x01\x04\x00\x00\x00\x03\x83\x87\x84\x01\x01x\x00\x00\x01\x00\x01\x00\x00\x00\x03x";
+    _ = try openEndPump(pump, postUnknown ++ threeData ++ sibling);
+    defer pump.deinit();
+    var d: Driver(1) = .{};
+    var m: Model = .{ .pause = .{ .until_ns = std.math.maxInt(i64) } };
+    var other: Driver(1) = .{};
+    var done: Model = .{ .pending = true, .finish_at = 5 };
+    var clock: Clock = .{};
+    d.dispatch(pump, &m, clock.io(), null, pump.pollEvent().?.http_request, &.{}, 0, false);
+    other.dispatch(pump, &done, clock.io(), null, pump.pollEvent().?.http_request, &.{}, 0, false);
+    d.advance(pump, &m, clock.io());
+    other.advance(pump, &done, clock.io());
+    try t.expect(done.finishes == 1 and m.offers == 1 and m.used == 0);
+    pump.slots[0].peer_read_eof = true;
+    clock.step(2, &d, pump, &m);
+    d.advance(pump, &m, clock.io());
+    try t.expect(d.active == 0 and m.reason == .invalid_body and m.status == 400);
+    try t.expect(m.offers == 1 and m.grants == 0 and m.finishes == 0);
+    clock.step(5, &other, pump, &done);
+    try t.expect(done.reason == null and done.status == 204 and done.polls == 1);
+}
+
+test "HTTP/2 sender EOF preserves buffered END_STREAM and ungranted DATA" {
+    if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    const pump = try t.allocator.create(EndPump);
+    defer t.allocator.destroy(pump);
+    const conn = try openEndPump(pump, postThree ++ threeData);
+    defer pump.deinit();
+    var d: Driver(1) = .{};
+    var m: Model = .{ .pause = .{ .until_ns = 5 } };
+    var clock: Clock = .{};
+    d.dispatch(pump, &m, clock.io(), null, pump.pollEvent().?.http_request, &.{}, 0, false);
+    d.advance(pump, &m, clock.io());
+    try t.expectEqual(emptyEnd.len, pump.slots[0].filter.feedRaw(emptyEnd));
+    pump.slots[0].peer_read_eof = true;
+    d.advance(pump, &m, clock.io());
+    const stream = pump.slots[0].findH2Stream(1).?;
+    try t.expect(stream.body_eof and !stream.body_started and stream.body_len == 3);
+    try t.expect(m.offers == 1 and m.used == 0 and m.status == null);
+    try t.expectEqual(transport.RequestBodyRead.would_block, pump.readRequestBody(conn, 1, &.{}));
+    m.pause = null;
+    clock.step(5, &d, pump, &m);
+    try t.expectEqualStrings("abc", m.received[0..m.used]);
+    try t.expect(m.reason == null and m.status == 201);
+}
+
+test "HTTP/1 parked reservation permits only chunk framing" {
+    const Pump = http.HttpPump(1, 2);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    for ([_]bool{ false, true }) |payload| {
+        try pump.initInPlace(t.io, .{});
+        defer pump.deinit();
+        pump.setApplicationBodyPolicy(uploadsOnly);
+        const conn = try pump.openConn(1);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(conn, postHead ++ "Transfer-Encoding: chunked\r\n\r\n", 1);
+        var d: Driver(1) = .{};
+        var m: Model = .{ .pause = .{ .until_ns = 5 } };
+        var clock: Clock = .{};
+        d.dispatch(pump, &m, clock.io(), null, pump.pollEvent().?.http_request, &.{}, 0, false);
+        d.advance(pump, &m, clock.io());
+        if (payload) _ = try pump.feedRaw(conn, "1\r\nx\r\n", 2);
+        _ = try pump.feedRaw(conn, "0\r\n\r\n", 2);
+        try t.expectEqual(transport.RequestBodyRead.would_block, pump.readRequestBody(conn, 0, &.{}));
+        try t.expect(!pump.slots[0].req_body_started);
+        d.advance(pump, &m, clock.io());
+        try t.expect(m.offers == 1 and m.grants == 0);
+        if (payload) {
+            try t.expect(m.status == null and !d.runnable);
+            m.pause = null;
+            clock.step(5, &d, pump, &m);
+            try t.expectEqualStrings("x", m.received[0..m.used]);
+        }
+        try t.expect(m.reason == null and m.status == 201);
+    }
+}

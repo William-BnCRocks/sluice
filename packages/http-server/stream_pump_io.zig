@@ -559,13 +559,24 @@ pub fn Ops(comptime Self: type) type {
             stepSlot(self, idx, slot.last_activity_ns);
         }
 
+        pub fn advanceChunkFraming(slot: *ConnSlot) ?RequestBodyRead {
+            if (slot.req_body_decoder.state == .chunk_data) return null;
+            const result = readBody(slot, &.{});
+            if (result == .would_block and slot.req_body_decoder.state == .chunk_data) return null;
+            return result;
+        }
+
         pub fn readRequestBodyHttp1(self: *Self, conn_id: ConnId, dst: []u8) RequestBodyRead {
             const idx = self.findSlotIndex(conn_id) orelse return .err;
             const slot = &self.slots[idx];
             if (!slot.handshake_done or slot.mode != .http1 or !slot.req_body_streaming) return .err;
             if (slot.req_body_err) return .err;
             if (dst.len == 0) return .would_block;
+            return readBody(slot, dst);
+        }
 
+        fn readBody(slot: *ConnSlot, dst: []u8) RequestBodyRead {
+            assert(dst.len != 0 or slot.req_body_chunked);
             if (slot.req_body_off > 0 and slot.req_body_off == slot.req_len) {
                 slot.req_head_consumed = true;
                 slot.req_body_off = 0;
@@ -640,6 +651,8 @@ pub fn Ops(comptime Self: type) type {
                         slot.req_body_eof = true;
                         return .eof;
                     }
+                    // With no grant the decoder stops before the first payload byte.
+                    if (dst.len == 0 and slot.req_body_decoder.state == .chunk_data and slot.req_len != 0) return .would_block;
                 }
                 if (slot.peer_read_eof) {
                     slot.req_body_err = true;

@@ -8,10 +8,9 @@ const http = @import("root.zig");
 const core_io = @import("core_io");
 const telemetry = @import("telemetry");
 
-/// What a sink waits on before the driver calls it again. The driver registers
-/// no callback: once the wait fires, or the route deadline passes, it calls
-/// `reserve`, `poll_finish` or `abort` and the sink rechecks its own state, so
-/// a wake that arrives late or for an unrelated reason is harmless. Timers are
+/// Gates the next `reserve` or `poll_finish`. While waiting for space, the driver
+/// may validate framing and call `finish` at end of input. Any wait may end in
+/// `abort`. The sink rechecks its state on each wake. Timers are
 /// absolute `std.Io.Clock.awake` nanoseconds, not durations. A socket stays owned
 /// by the sink, which keeps it open until that next call or `abort`. Interest is
 /// level-triggered and the driver may poll the handle many times before then, so

@@ -1364,22 +1364,53 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (comptime !use_h2) return false;
                 if (slot.mode != .http2) return false;
                 const st = slot.findH2StreamConst(ev.stream_id) orelse return false;
-                if (st.body_err or st.body_aborted or st.body_eof or st.body_off < st.body_len) return true;
-                if (slot.h2_cb_ctx.early_index) |idx| {
-                    if (self.h2_early_windows[idx].first(ev.stream_id) != null) return true;
-                }
+                if (slot.peer_read_eof or st.body_err or st.body_aborted or st.body_eof or h2_ops.hasPayload(self, slot, st)) return true;
             } else {
                 if (slot.mode != .http1 or slot.http1_sequence != ev.http1_sequence) return false;
                 if (slot.req_body_err or slot.req_body_eof or slot.peer_read_eof or
                     slot.req_body_off < slot.req_len or (!slot.req_body_chunked and slot.req_body_remaining == 0)) return true;
             }
-            const pending = if (ByteFilter.ConnState == PassThroughFilter.ConnState)
+            return filterPending(slot) and (ev.stream_id == 0 or (self.ev_count < max_events and !slot.hasReadyH2Stream()));
+        }
+
+        fn filterPending(slot: *const ConnSlot) bool {
+            return if (ByteFilter.ConnState == PassThroughFilter.ConnState)
                 slot.filter.rx_off < slot.filter.rx_len
             else if (ByteFilter.ConnState == http_server.Tls13BioFilter.ConnState)
                 slot.filter.pipe.hasPendingPlain() or slot.filter.pipe.hasPendingRbio()
             else
                 true;
-            return pending and (ev.stream_id == 0 or (self.ev_count < max_events and !slot.hasReadyH2Stream()));
+        }
+
+        /// Advance framing without taking payload or returning stream credit.
+        /// null permits a normal read. Preserve the initial reserve on an idle head.
+        pub fn advanceRequestFraming(self: *Self, ev: HttpRequestEvent) ?RequestBodyRead {
+            if (ev.slot_idx >= max_conns) return .err;
+            const slot = &self.slots[ev.slot_idx];
+            if (!slot.active or slot.conn_id != ev.conn_id) return .err;
+            if (ev.stream_id > 0) {
+                if (comptime !use_h2) return .err;
+                if (slot.mode != .http2) return .err;
+                var st = slot.findH2Stream(ev.stream_id) orelse return .err;
+                if (!st.body_streaming or st.body_aborted or st.body_err) return .err;
+                const receive = !st.body_eof and (slot.peer_read_eof or (st.body_off == st.body_len and filterPending(slot)));
+                if (receive) {
+                    const drained = h2_ops.receiveFrames(self, ev.slot_idx, slot.last_activity_ns);
+                    if (!slot.active or slot.conn_id != ev.conn_id) return .err;
+                    st = slot.findH2Stream(ev.stream_id) orelse return .err;
+                    if (!st.body_streaming or st.body_aborted or st.body_err) return .err;
+                    if (!st.body_eof and slot.peer_read_eof and drained) return .err;
+                }
+                if (h2_ops.hasPayload(self, slot, st)) return null;
+                if (st.body_eof) return .eof;
+                return if (receive or st.body_started) .would_block else null;
+            }
+            if (slot.mode != .http1 or slot.http1_sequence != ev.http1_sequence) return .err;
+            if (!slot.req_body_streaming or slot.req_body_err) return .err;
+            if (slot.req_body_eof) return .eof;
+            if (!slot.req_body_chunked) return if (slot.req_body_remaining == 0) .eof else null;
+            if (!self.requestBodyReady(ev)) return if (slot.req_body_started) .would_block else null;
+            return io_ops.advanceChunkFraming(slot);
         }
 
         pub fn readRequestBody(self: *Self, conn_id: ConnId, stream_id: i32, dst: []u8) RequestBodyRead {
