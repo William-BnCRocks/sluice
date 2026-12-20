@@ -313,7 +313,10 @@ def check_http2(server, rng):
         sid = h2.start("POST", "/checksum", ("content-length", str(len(data))))
         h2.send(sid, data, end=True)
         assert h2.result(sid) == (200, receipt(None, data))
-        sid = h2.start("POST", "/checksum", ("content-length", str(9 * 1024)))
+        # Buffered HTTP/2 routes report overflow at END_STREAM.
+        over = rng.randbytes(9 * 1024)
+        sid = h2.start("POST", "/checksum", ("content-length", str(len(over))))
+        h2.send(sid, over, end=True)
         assert h2.result(sid)[0] == 413
         sid = h2.start("POST", "/checksum")
         h2.send(sid, data + b"x", end=True)
