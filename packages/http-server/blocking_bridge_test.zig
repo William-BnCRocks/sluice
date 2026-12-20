@@ -2,6 +2,7 @@ const std = @import("std");
 const core_io = @import("core_io");
 const http_wire = @import("http_wire");
 const bb = @import("blocking_bridge.zig");
+const ListenerPoll = @import("stream_pump_io.zig").ListenerPoll;
 
 fn testClassify(_: ?*anyopaque, parsed: *const http_wire.ParsedRequest) bb.RouteClass {
     if (std.mem.eql(u8, parsed.path, "/livez") or std.mem.eql(u8, parsed.path, "/readyz")) {
@@ -197,6 +198,129 @@ test "BlockingBridge collects 128 KiB fixed-length body with Expect 100-continue
     try std.testing.expect(std.mem.startsWith(u8, out_ok[0..n_ok], "HTTP/1.1 200 OK\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, out_ok[0..n_ok], "body_len=131072") != null);
     try std.testing.expectEqual(@as(u32, 0), bridge.activeSlotCount(io));
+}
+
+const PollClock = struct {
+    ns: i64,
+    samples: usize = 0,
+
+    fn now(ctx: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        std.debug.assert(clock == .awake);
+        const self: *PollClock = @ptrCast(@alignCast(ctx.?));
+        self.samples += 1;
+        return .{ .nanoseconds = self.ns };
+    }
+
+    fn io(self: *PollClock) std.Io {
+        const table = comptime blk: {
+            var v = std.Io.failing.vtable.*;
+            v.now = now;
+            break :blk v;
+        };
+        return .{ .userdata = self, .vtable = &table };
+    }
+};
+
+test "BlockingBridge excludes the wait for the first read and counts subsequent body fragments" {
+    const t = std.testing;
+    const ms = std.time.ns_per_ms;
+    const Bridge = bb.BlockingBridge(.{ .max_conns = 1, .max_events = 2, .max_slots = 1, .max_workers = 1 });
+    const bridge = try t.allocator.create(Bridge);
+    defer t.allocator.destroy(bridge);
+    const pump = try t.allocator.create(Bridge.PumpType);
+    defer t.allocator.destroy(pump);
+    var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(t.io);
+
+    for ([_]bool{ false, true }) |late| {
+        bridge.initInPlace(.{ .request_timeout_ns = 300 * ms, .queue_timeout_ns = 50 * ms }, testClassify, testInlineHandler, echoWorker, null);
+        try pump.initInPlace(t.io, .{ .request_timeout_ns = bridge.cfg.request_timeout_ns });
+        defer pump.deinit();
+        pump.setStreamRequestBodies(true);
+        pump.delegateHttp1StreamedBodyDeadline();
+        const listener_poll = ListenerPoll(Bridge.PumpType){ .pump = pump, .partial = null };
+        var client = try core_io.os_driver.TcpStream.connect(t.io, listener.bound_addr);
+        defer client.close(t.io);
+        pump.stepPoll(t.io, &listener, 500, 0);
+        const cid = pump.pollEvent().?.connected.conn_id;
+
+        // Queue bytes before each real wait and advance only the listener's clock.
+        var clock = PollClock{ .ns = 200 * ms };
+        try client.writeAll(t.io, "POST /query HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n");
+        const head = listener_poll.poll(clock.io(), &listener, 500, 0, 0, &.{});
+        bridge.stepReactor(t.io, pump, head.now_ns);
+        var out: [512]u8 = undefined;
+        try t.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", out[0..drainAllWire(pump, cid, &out)]);
+
+        clock.ns = 400 * ms;
+        try client.writeAll(t.io, if (late) "he" else "hello");
+        const body = listener_poll.poll(clock.io(), &listener, 500, head.now_ns, 0, &.{});
+        bridge.stepReactor(t.io, pump, body.now_ns);
+        try t.expectEqual(2, clock.samples);
+        if (late) {
+            try t.expectEqual(bb.SlotState.collecting_body, bridge.slotState(t.io, 0));
+            try t.expectEqual(2, bridge.slots[0].body_len);
+            clock.ns = 500 * ms;
+            try client.writeAll(t.io, "llo");
+            const last = listener_poll.poll(clock.io(), &listener, 500, body.now_ns, 0, &.{});
+            bridge.stepReactor(t.io, pump, last.now_ns);
+            try t.expect(bridge.tryPopJob(t.io, clock.ns) == null);
+            try t.expectEqual(1, bridge.stats.expired_body);
+            try t.expect(std.mem.startsWith(u8, out[0..drainAllWire(pump, cid, &out)], "HTTP/1.1 408 Request Timeout\r\n"));
+        } else {
+            const ticket = bridge.tryPopJob(t.io, clock.ns) orelse return error.MissingJob;
+            try t.expectEqual(clock.ns, bridge.slots[ticket.slot_idx].enqueued_ns);
+            bridge.runJob(t.io, ticket);
+            bridge.stepReactor(t.io, pump, clock.ns);
+            const response = out[0..drainAllWire(pump, cid, &out)];
+            try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
+            try t.expect(std.mem.endsWith(u8, response, "path=/query body_len=5"));
+        }
+    }
+}
+
+test "ListenerPoll timestamps the first upload fragment while public polls retain caller time" {
+    const t = std.testing;
+    const Pump = @import("stream_pump.zig").HttpPump(1, 2);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(t.io);
+
+    for ([_]bool{ false, true }) |integrated| {
+        try pump.initInPlace(t.io, .{});
+        defer pump.deinit();
+        pump.setApplicationBodyPolicy(struct {
+            fn select(_: []const u8, _: []const u8) bool {
+                return true;
+            }
+        }.select);
+        var client = try core_io.os_driver.TcpStream.connect(t.io, listener.bound_addr);
+        defer client.close(t.io);
+        var clock = PollClock{ .ns = 200 };
+        pump.stepPoll(clock.io(), &listener, 500, 1);
+        try t.expectEqual(1, pump.pollEvent().?.connected.now_ns);
+        try t.expectEqual(0, clock.samples);
+
+        var partial: std.StaticBitSet(1) = undefined;
+        var poll = ListenerPoll(Pump){ .pump = pump, .partial = &partial };
+        try client.writeAll(t.io, "POST /query HTTP/1.1\r\n");
+        if (integrated) {
+            _ = poll.stepPollWithWake(clock.io(), &listener, 500, 10, 1, &.{});
+            try t.expect(!partial.isSet(0));
+        } else {
+            _ = pump.stepPollWithWake(clock.io(), &listener, 500, 10, 1, &.{});
+        }
+        try t.expectEqual(@as(usize, @intFromBool(integrated)), clock.samples);
+        clock.ns = 250;
+        try client.writeAll(t.io, "Host: x\r\nContent-Length: 5\r\n\r\n");
+        _ = poll.stepPollWithWake(clock.io(), &listener, 500, 200, 1, &.{});
+        try t.expect(partial.isSet(0));
+        const ev = pump.pollEvent().?.http_request;
+        try t.expect(ev.body_streaming);
+        try t.expectEqual(250, ev.now_ns);
+        try t.expectEqual(@as(i64, if (integrated) 200 else 10), pump.applicationRequestStartedNs(ev));
+    }
 }
 
 test "BlockingBridge counts fragmented head and event queue time toward streamed body expiry" {

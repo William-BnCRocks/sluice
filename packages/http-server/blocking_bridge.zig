@@ -960,15 +960,13 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                     }
                 }
 
-                pump.stepPoll(io, listener, self.cfg.poll_timeout_ms, now_ns);
+                const listener_poll = @import("stream_pump_io.zig").ListenerPoll(PumpType){ .pump = pump, .partial = null };
+                const result = listener_poll.poll(io, listener, self.cfg.poll_timeout_ms, now_ns, 0, &.{});
                 if (pump.isListenerInvalid()) {
                     accept_failed = true;
                     self.beginDrain();
                 }
-                // Read a fresh clock after `stepPoll` so poll wait time is not charged
-                // against newly enqueued jobs' `queue_timeout_ns`.
-                const post_poll_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-                self.stepReactor(io, pump, post_poll_ns);
+                self.stepReactor(io, pump, result.now_ns);
             }
 
             if (accept_failed) return error.AcceptFailed;

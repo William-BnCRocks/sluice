@@ -30,6 +30,11 @@ const formatResponseHead = wire.formatResponseHead;
 const releaseResponseBodyIfStream = wire.releaseResponseBodyIfStream;
 const normalizeDechunkedRequest = wire.normalizeDechunkedRequest;
 
+const PollResult = struct {
+    woke: bool,
+    now_ns: i64,
+};
+
 pub fn ListenerPoll(comptime Pump: type) type {
     return struct {
         pump: *Pump,
@@ -40,7 +45,11 @@ pub fn ListenerPoll(comptime Pump: type) type {
         }
 
         pub fn stepPollWithWake(self: *@This(), io: std.Io, listener: *core_io.os_driver.TcpListener, ms: i32, ns: i64, comptime capacity: usize, wakes: []const WakeInterest) bool {
-            return Ops(Pump).poll(self.pump, io, listener, ms, ns, capacity, wakes, self.partial);
+            return self.poll(io, listener, ms, ns, capacity, wakes).woke;
+        }
+
+        pub fn poll(self: @This(), io: std.Io, listener: *core_io.os_driver.TcpListener, ms: i32, ns: i64, comptime capacity: usize, wakes: []const WakeInterest) PollResult {
+            return Ops(Pump).poll(self.pump, io, listener, ms, ns, capacity, wakes, self.partial, .awake);
         }
     };
 }
@@ -1349,7 +1358,7 @@ pub fn Ops(comptime Self: type) type {
             comptime wake_capacity: usize,
             wakes: []const WakeInterest,
         ) bool {
-            return poll(self, io, listener, poll_timeout_ms, now_ns, wake_capacity, wakes, null);
+            return poll(self, io, listener, poll_timeout_ms, now_ns, wake_capacity, wakes, null, .caller).woke;
         }
 
         fn poll(
@@ -1357,11 +1366,12 @@ pub fn Ops(comptime Self: type) type {
             io: std.Io,
             listener: *core_io.os_driver.TcpListener,
             poll_timeout_ms: i32,
-            now_ns: i64,
+            before_wait_ns: i64,
             comptime wake_capacity: usize,
             wakes: []const WakeInterest,
             partial: ?*std.StaticBitSet(max_conns),
-        ) bool {
+            comptime clock: enum { caller, awake },
+        ) PollResult {
             assert(wakes.len <= wake_capacity);
             var woke = false;
             self.flushPendingEvents();
@@ -1379,7 +1389,7 @@ pub fn Ops(comptime Self: type) type {
 
             const listener_token = std.math.maxInt(usize);
             var p = core_io.poller.Poller(2 * max_conns + 1 + wake_capacity){};
-            const in_backoff = now_ns < self.accept_backoff_until_ns;
+            const in_backoff = before_wait_ns < self.accept_backoff_until_ns;
             const can_accept = self.accept_enabled and !self.isListenerInvalid() and !in_backoff and self.active_conns < max_conns and self.ev_count < max_events and core_io.poller.isValid(listen_fd);
             const batch_accepts = self.application_body_policy != null;
             if (can_accept and !batch_accepts) {
@@ -1387,7 +1397,7 @@ pub fn Ops(comptime Self: type) type {
             }
 
             var effective_timeout_ms: i32 = if (in_backoff and poll_timeout_ms > 0) blk: {
-                const rem_ns = self.accept_backoff_until_ns - now_ns;
+                const rem_ns = self.accept_backoff_until_ns - before_wait_ns;
                 const rem_ms = @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
                 break :blk @intCast(@max(@as(i64, 1), @min(@as(i64, poll_timeout_ms), rem_ms)));
             } else poll_timeout_ms;
@@ -1416,9 +1426,9 @@ pub fn Ops(comptime Self: type) type {
                 }
                 if (core_io.poller.isValid(slot.upstream.fd) and !slot.close_after_flush) {
                     // Tokens [0, max_conns) belong to clients, the next range to origins.
-                    Self.tunnel_ops.prepare(self, slot, &p, max_conns + idx, now_ns);
+                    Self.tunnel_ops.prepare(self, slot, &p, max_conns + idx, before_wait_ns);
                     if (slot.mode == .http1 and !slot.close_after_flush) {
-                        const left = @max(@as(i64, 0), slot.upstream.deadline_ns - now_ns);
+                        const left = @max(@as(i64, 0), slot.upstream.deadline_ns - before_wait_ns);
                         const ms = @divTrunc(left + std.time.ns_per_ms - 1, std.time.ns_per_ms);
                         if (effective_timeout_ms < 0 or ms < effective_timeout_ms) effective_timeout_ms = @intCast(@min(ms, std.math.maxInt(i32)));
                     }
@@ -1457,8 +1467,17 @@ pub fn Ops(comptime Self: type) type {
                 const added = p.add(wake.fd, 0, wake.read, wake.write);
                 assert(added);
             }
+            if (p.len == 0 and effective_timeout_ms > 0) {
+                io.sleep(std.Io.Duration.fromMilliseconds(@intCast(effective_timeout_ms)), .awake) catch {};
+            }
+            const ready = p.wait(effective_timeout_ms);
+            // Charge a new request from the read that starts it. All ready sockets
+            // and the ensuing tick share one timestamp, even after a long wait.
+            const now_ns: i64 = switch (clock) {
+                .caller => before_wait_ns,
+                .awake => @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds)),
+            };
             if (p.len > 0) {
-                const ready = p.wait(effective_timeout_ms);
                 if (ready == 0) {
                     for (wakes) |wake| {
                         if (wake.quiet) |result| result.* = true;
@@ -1622,12 +1641,10 @@ pub fn Ops(comptime Self: type) type {
                         io.sleep(std.Io.Duration.fromMilliseconds(@intCast(@min(effective_timeout_ms, 5))), .awake) catch {};
                     }
                 }
-            } else if (effective_timeout_ms > 0) {
-                io.sleep(std.Io.Duration.fromMilliseconds(@intCast(effective_timeout_ms)), .awake) catch {};
             }
 
             _ = self.tick(now_ns);
-            return woke;
+            return .{ .woke = woke, .now_ns = now_ns };
         }
     };
 }
