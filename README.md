@@ -790,9 +790,9 @@ curl http://127.0.0.1:8080/uploads
   application driver returns 503 when no upload slot is free. Connections,
   HTTP/2 streams and free poller slots can further limit concurrency.
   HTTP/2 requests with large headers and a body may need a shared buffer.
-  A listener with both streamed and buffered routes reserves one shared
-  buffer for buffered requests when it allows more HTTP/2 streams than
-  shared buffers.
+  When a listener with stream routes allows more HTTP/2 streams than
+  shared buffers, it reserves one buffer for buffered requests. This applies
+  even when all configured routes stream.
   If no shared buffer is available to a stream that needs one, HTTP/2 sends
   `REFUSED_STREAM` before the application opens the upload. Uploads that fit
   inline can still use all configured upload slots. Neither limit changes
