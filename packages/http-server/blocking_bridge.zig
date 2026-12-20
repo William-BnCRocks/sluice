@@ -857,7 +857,12 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
         /// slow streamed bodies (`408`), advances incremental request-body collection,
         /// expires timed-out queued jobs (`504`), and attaches completed worker
         /// responses via `respondRawOwned`.
+        ///
+        /// From the first step onward, the bridge owns the pump's streamed HTTP/1
+        /// body deadlines after request dispatch. When polling manually, keep
+        /// stepping the bridge on the same clock as `pump.tick`, even without I/O.
         pub fn stepReactor(self: *Self, io: std.Io, pump: *PumpType, now_ns: i64) void {
+            pump.delegateHttp1StreamedBodyDeadline();
             while (pump.pollEvent()) |ev| {
                 switch (ev) {
                     .http_request => |req_ev| self.handleRequestEvent(io, pump, req_ev, now_ns),

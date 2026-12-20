@@ -213,7 +213,6 @@ test "BlockingBridge counts fragmented head and event queue time toward streamed
         try pump.initInPlace(t.io, .{ .request_timeout_ns = timeout });
         defer pump.deinit();
         pump.setStreamRequestBodies(true);
-        pump.delegateHttp1StreamedBodyDeadline();
 
         const cid = try pump.openConn(0);
         const start = if (case == .at_admission) "HEAD / HTTP/1.1\r\n" else "POST / HTTP/1.1\r\n";
@@ -267,7 +266,7 @@ test "BlockingBridge rejects 128 KiB + 1 byte chunked overflow with 413 and expi
 
     const pump = try std.heap.page_allocator.create(Bridge.PumpType);
     defer std.heap.page_allocator.destroy(pump);
-    try pump.initInPlace(io, .{ .idle_timeout_ns = 30 * std.time.ns_per_s });
+    try pump.initInPlace(io, .{ .idle_timeout_ns = 30 * std.time.ns_per_s, .request_timeout_ns = 100_000 });
     defer pump.deinit();
     pump.setStreamRequestBodies(true);
 
@@ -306,6 +305,7 @@ test "BlockingBridge rejects 128 KiB + 1 byte chunked overflow with 413 and expi
     try std.testing.expectEqual(bb.SlotState.collecting_body, bridge.slotState(io, 0));
 
     // Past deadline (200_000 + 100_000 = 300_000).
+    _ = pump.tick(305_000);
     bridge.stepReactor(io, pump, 305_000);
     var out_slow: [512]u8 = undefined;
     const n_slow = drainAllWire(pump, c_slow, &out_slow);
