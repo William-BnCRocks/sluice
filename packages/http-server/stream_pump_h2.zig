@@ -477,6 +477,12 @@ pub fn Ops(comptime Self: type) type {
             return .would_block;
         }
 
+        fn submitBodyReset(hs: *c.nghttp2_session, st: *H2StreamSlot, now_ns: i64) void {
+            st.rst_submitted = true;
+            st.started_ns = now_ns;
+            _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, st.stream_id, c.NGHTTP2_NO_ERROR);
+        }
+
         pub fn abortRequestBodyH2(self: *Self, conn_id: ConnId, stream_id: i32) void {
             if (comptime !use_h2) return;
             const idx = self.findSlotIndex(conn_id) orelse return;
@@ -491,8 +497,7 @@ pub fn Ops(comptime Self: type) type {
             st.body_len = 0;
             if (st.resp_end_stream_sent and !st.rst_submitted) {
                 if (slot.h2_sess) |hs| {
-                    st.rst_submitted = true;
-                    _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_NO_ERROR);
+                    submitBodyReset(hs, st, slot.h2_cb_ctx.now_ns);
                     flushH2Tx(self, slot);
                     Self.io_ops.drainFilterIntoTx(self, slot);
                 }
@@ -714,8 +719,7 @@ pub fn Ops(comptime Self: type) type {
             if (!st.acceptsRequestBody()) {
                 if (st.body_aborted and st.resp_end_stream_sent and !st.rst_submitted) {
                     if (slot.h2_sess) |hs| {
-                        st.rst_submitted = true;
-                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_NO_ERROR);
+                        submitBodyReset(hs, st, slot.h2_cb_ctx.now_ns);
                     }
                 }
                 return 0;
@@ -994,8 +998,7 @@ pub fn Ops(comptime Self: type) type {
                     st.resp_end_stream_sent = true;
                     if (st.body_aborted and !st.rst_submitted) {
                         if (session) |hs| {
-                            st.rst_submitted = true;
-                            _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, st.stream_id, c.NGHTTP2_NO_ERROR);
+                            submitBodyReset(hs, st, slot.h2_cb_ctx.now_ns);
                         }
                     }
                 }

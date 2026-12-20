@@ -650,7 +650,7 @@ fn servePump(
         } else {
             pump.stepPoll(io, listener, 10, now_ns);
         }
-        if (drain_deadline_ns == null and pump.isListenerInvalid()) {
+        if (streaming and drain_deadline_ns == null and pump.isListenerInvalid()) {
             listener_invalid_draining = true;
             drain_deadline_ns = now_ns +| grace_ns;
             advanceDrain(pump, uploads, drain_deadline_ns.?);
@@ -664,9 +664,6 @@ fn servePump(
                             (cfg.max_requests != 0 and handled >= cfg.max_requests);
                         uploads.dispatch(pump, app, io, app_ctx, req_ev, scratch_slice, pump.cfg.request_timeout_ns, stopping);
                         if (stopping) continue;
-                    } else if (listener_invalid_draining) {
-                        if (pump.isRequestLive(req_ev)) pump.respondStream(req_ev.conn_id, req_ev.stream_id, &http_server.draining_response) catch {};
-                        continue;
                     } else {
                         pump.dispatchApp(AppType, app, app_ctx, req_ev, scratch_slice) catch {};
                     }
@@ -677,28 +674,79 @@ fn servePump(
                 else => {},
             }
         }
+        if (!streaming and drain_deadline_ns == null and pump.isListenerInvalid()) {
+            listener_invalid_draining = true;
+            pump.beginDrain();
+            drain_deadline_ns = now_ns +| grace_ns;
+        }
+    }
+}
+
+fn ListenTestApp(comptime mixed: bool) type {
+    const routes = [_]http_server.RouteDef{
+        .{ .method = .GET, .path = "/", .handler = struct {
+            fn handle(ctx: *const http_server.RequestContext) http_server.Response {
+                const calls: *usize = @ptrCast(@alignCast(ctx.app_ctx.?));
+                calls.* += 1;
+                return .{ .status = 200 };
+            }
+        }.handle },
+        http_server.streamRoute(.{ .method = .PUT, .path = "/", .max_body_bytes = 1, .open = struct {
+            fn open(_: *const http_server.RequestContext) http_server.upload.OpenResult {
+                unreachable;
+            }
+        }.open }),
+    };
+    return http_server.Server(.{ .max_active_uploads = 1, .routes = routes[0..if (mixed) 2 else 1] });
+}
+
+test "only buffered listeners dispatch a partial GET completed during invalid listener drain" {
+    const t = std.testing;
+    inline for (.{ true, false }) |mixed| {
+        const App = ListenTestApp(mixed);
+        try t.expectEqual(mixed, streamsUploads(App));
+        var app: App = .{};
+        var calls: usize = 0;
+        var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+        defer listener.close(t.io);
+        var pump = try PumpServer(1).Http.init(t.io, .{});
+        defer pump.deinit();
+        var client = try core_io.os_driver.TcpStream.connect(t.io, listener.bound_addr);
+        defer client.close(t.io);
+        const ns: i64 = @intCast(std.Io.Clock.awake.now(t.io).nanoseconds);
+        const partial = "GET / HTTP/1.1\r\nHost: x\r\n";
+        try client.writeAll(t.io, partial);
+        pump.stepPoll(t.io, &listener, 1000, ns);
+        try t.expect(pump.pollEvent().? == .connected);
+        pump.stepPoll(t.io, &listener, 1000, ns);
+        try t.expectEqual(partial.len, pump.slots[0].req_len);
+        var invalid = listener;
+        invalid.server.socket.handle = core_io.poller.invalid_socket;
+        pump.stepPoll(t.io, &invalid, 0, ns);
+        try t.expect(pump.isListenerInvalid());
+        pump.beginDrain();
+        try client.writeAll(t.io, "\r\n");
+        try t.expectError(error.AcceptFailed, servePump(&pump, t.io, App, &app, &calls, &invalid, .{
+            .handle_signals = false,
+            .drain_grace_ms = 1000,
+        }));
+        try t.expectEqual(0, pump.activeCount());
+        const status = if (mixed) "HTTP/1.1 503" else "HTTP/1.1 200";
+        var reply: [status.len]u8 = undefined;
+        var off: usize = 0;
+        while (off < reply.len) {
+            const n = try client.read(t.io, reply[off..]);
+            try t.expect(n > 0);
+            off += n;
+        }
+        try t.expectEqualStrings(status, &reply);
+        try t.expectEqual(@as(usize, @intFromBool(!mixed)), calls);
     }
 }
 
 test "upload listener dispatches buffered requests only while the listener is valid" {
     const t = std.testing;
-    const App = http_server.Server(.{
-        .max_active_uploads = 1,
-        .routes = &.{
-            .{ .method = .GET, .path = "/", .handler = struct {
-                fn handle(ctx: *const http_server.RequestContext) http_server.Response {
-                    const calls: *usize = @ptrCast(@alignCast(ctx.app_ctx.?));
-                    calls.* += 1;
-                    return .{ .status = 200 };
-                }
-            }.handle },
-            http_server.streamRoute(.{ .method = .PUT, .path = "/", .max_body_bytes = 1, .open = struct {
-                fn open(_: *const http_server.RequestContext) http_server.upload.OpenResult {
-                    unreachable;
-                }
-            }.open }),
-        },
-    });
+    const App = ListenTestApp(true);
     var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
     defer listener.close(t.io);
     var invalid = listener;

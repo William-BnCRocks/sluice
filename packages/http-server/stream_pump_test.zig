@@ -1939,6 +1939,89 @@ test "HttpPump clears request read deadline once complete request arrives so str
     try std.testing.expect(std.mem.indexOf(u8, out[0..total], "chunk") != null);
 }
 
+test "HTTP/2 timeout reset under backpressure leaves a sibling live" {
+    if (comptime build_options.enable_h2) try checkResetDeadline(.recover);
+}
+
+test "HTTP/2 stalled reset expires one interval after a delayed END_STREAM" {
+    if (comptime build_options.enable_h2) try checkResetDeadline(.delayed);
+}
+
+test "HTTP/2 abort after END_STREAM bounds a stalled reset from the abort" {
+    if (comptime build_options.enable_h2) try checkResetDeadline(.abort_last);
+}
+
+fn checkResetDeadline(case: enum { recover, delayed, abort_last }) !void {
+    const t = std.testing;
+    const Filter = struct {
+        pub const Config = PassThroughFilter.Config;
+        pub const Context = PassThroughFilter.Context;
+        pub const ConnState = PassThroughFilter.ConnState;
+    };
+    const Pump = StreamPump(Filter, 1, 8);
+    var pump = try Pump.init(t.io, .{ .enable_h2 = true, .request_timeout_ns = 100 });
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(streamUploads);
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    const slot = &pump.slots[0];
+    slot.handshake_done = true;
+    try t.expect(Pump.h2_ops.initSlotH2(&pump, 0, 1));
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    const ack = "\x00\x00\x00\x04\x01\x00\x00\x00\x00";
+    const target = "\x87\x84\x01\x01x";
+    const put = "\x00\x00\x0a\x01\x04\x00\x00\x00\x01\x02\x03PUT" ++ target;
+    const sibling = "\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82" ++ target;
+    const filler = "\x00\x00\x06\x01\x05\x00\x00\x00\x05\x82" ++ target;
+    _ = try pump.feedRaw(cid, preface ++ ack ++ put ++ sibling ++ filler, 2);
+    const upload = pump.pollEvent().?.http_request;
+    try t.expect(upload.body_streaming and upload.stream_id == 1);
+    const other = pump.pollEvent().?.http_request;
+    try t.expectEqual(3, other.stream_id);
+    try t.expectEqual(5, pump.pollEvent().?.http_request.stream_id);
+    const watermark = tx_buf_bytes / 2;
+    const payload: [watermark]u8 = @splat('a');
+    try pump.respondStream(cid, 5, &.{ .status = 200, .body = .{ .slice = &payload } });
+    try t.expect(slot.tx_len > watermark);
+    const deadline = pump.applicationRequestStartedNs(upload) + 100;
+    try t.expectEqual(0, pump.tick(deadline));
+    if (case != .abort_last) pump.abortRequestBody(cid, 1);
+    try pump.respondStream(cid, 1, &.{ .status = 408 });
+    const st = slot.findH2Stream(1).?;
+    try t.expect(!st.resp_end_stream_sent and !st.rst_submitted);
+
+    // Let HEADERS and then the empty END_STREAM DATA frame each cross the watermark.
+    var buf: [tx_buf_bytes]u8 = undefined;
+    const queued = if (case == .recover) deadline else deadline + 500;
+    if (case == .delayed) try t.expectEqual(0, pump.tick(queued));
+    for (0..2) |_| {
+        const excess = slot.tx_len - slot.tx_off - watermark;
+        try t.expectEqual(excess, pump.drainRaw(cid, buf[0..excess]));
+        _ = pump.drainRaw(cid, buf[0..0]);
+        if (st.resp_end_stream_sent) break;
+    }
+    try t.expect(st.resp_end_stream_sent);
+    if (case == .abort_last) {
+        try t.expect(!st.rst_submitted);
+        try t.expectEqual(0, pump.tick(queued));
+        pump.abortRequestBody(cid, 1);
+    }
+    try t.expect(st.active and st.rst_submitted and slot.tx_len - slot.tx_off > watermark);
+    try t.expectEqual(0, pump.tick(queued + 1));
+    try t.expect(pump.isRequestLive(other));
+    if (case != .recover) {
+        try t.expectEqual(0, pump.tick(queued + 99));
+        try t.expectEqual(1, pump.tick(queued + 100));
+        try t.expectEqual(CloseReason.request_timeout, pump.pollEvent().?.closed.reason);
+    } else {
+        _ = pump.drainRaw(cid, &buf);
+        const reset = "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x00";
+        try t.expectEqualSlices(u8, reset, buf[0..pump.drainRaw(cid, &buf)]);
+        try pump.respondStream(cid, other.stream_id, &.{ .status = 204 });
+        try t.expect(pump.drainRaw(cid, &buf) > 0);
+    }
+}
+
 test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB upload without Content-Length, and ignores late DATA after abort" {
     if (comptime !build_options.enable_h2) return;
 

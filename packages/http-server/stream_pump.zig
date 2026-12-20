@@ -1246,6 +1246,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         }
                     } else if (comptime use_h2) {
                         if (slot.mode == .http2) {
+                            // Output can resume on a later tick without any new input.
+                            slot.h2_cb_ctx.now_ns = now_ns;
                             if (slot.request_started_ns) |hdr_started_ns| {
                                 if ((now_ns -| hdr_started_ns) >= self.cfg.request_timeout_ns) {
                                     self.releaseSlot(slot, true, .request_timeout);
