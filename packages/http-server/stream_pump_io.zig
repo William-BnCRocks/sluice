@@ -1004,7 +1004,7 @@ pub fn Ops(comptime Self: type) type {
             // A filter may hold plaintext beyond the request even when the request buffer was full.
             var probe: [1]u8 = undefined;
             const clean = !slot.http1_extra_input and !slot.peer_read_eof and !slot.close_after_flush and
-                !self.draining and !self.handover_draining and slot.filter.readPlain(&probe) == .want_io;
+                !self.draining and !self.upload_draining and !self.handover_draining and slot.filter.readPlain(&probe) == .want_io;
             if (!clean) {
                 finishBodyStream(slot);
                 return;

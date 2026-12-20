@@ -1356,7 +1356,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             if (comptime !@hasDecl(ByteFilter.ConnState, "writePlainPartial")) return false;
             const idx = self.findSlotIndex(conn_id) orelse return false;
             const slot = &self.slots[idx];
-            if (self.draining or self.handover_draining or !slot.handshake_done or slot.mode != .http1 or !slot.request_dispatched or
+            if (self.draining or self.upload_draining or self.handover_draining or !slot.handshake_done or slot.mode != .http1 or !slot.request_dispatched or
                 slot.close_after_flush or slot.peer_read_eof or slot.retained_for_drain or slot.http1_extra_input or
                 slot.http1_sequence == std.math.maxInt(u16) or slot.http1_reuse != .disabled or
                 slot.body_stream != .none or slot.req_body_err) return false;
@@ -2258,6 +2258,61 @@ test "HTTP/1 push reuse excludes dirty, unfinished, half-closed and exhausted re
     pump.slots[0].peer_read_eof = false;
     pump.slots[0].http1_sequence = std.math.maxInt(u16);
     try std.testing.expect(!pump.canReuseHttp1(upload));
+}
+
+test "upload drain rejects reusable HTTP/1 pushes after body consumption" {
+    try checkUploadReuse(.before_head);
+    try checkUploadReuse(.before_body);
+}
+
+test "upload drain flushes a reusable HTTP/1 push without publishing another request" {
+    try checkUploadReuse(.running);
+    try checkUploadReuse(.before_flush);
+}
+
+fn checkUploadReuse(stop: enum { before_body, before_head, before_flush, running }) !void {
+    const t = std.testing;
+    var pump = try StreamPump(PassThroughFilter, 1, 2).init(t.io, .{});
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(selectUpload);
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(cid, "POST /u?q HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\n", 1);
+    try t.expect(pump.pollEvent().?.http_request.body_streaming);
+    if (stop == .before_body) pump.beginUploadDrain();
+    _ = try pump.feedRaw(cid, "ok", 2);
+    var body: [2]u8 = undefined;
+    try t.expectEqual(2, pump.readRequestBody(cid, 0, &body).bytes);
+    try t.expectEqualStrings("ok", &body);
+    try t.expectEqual(stop != .before_body, pump.canReuseHttp1(cid));
+    const head = "HTTP/1.1 204 No Content\r\n\r\n";
+    var out: [head.len]u8 = undefined;
+    if (stop == .before_head or stop == .before_body) {
+        if (stop == .before_head) pump.beginUploadDrain();
+        try t.expectError(error.InvalidStreamState, pump.beginReusablePushResponseHead(cid, head, false, true));
+        try t.expect(!pump.canReuseHttp1(cid));
+        try pump.beginPushResponseHead(cid, head, false, true);
+        try t.expectEqualStrings(head, out[0..pump.drainRaw(cid, &out)]);
+        try t.expectEqual(cid, pump.pollEvent().?.closed.conn_id);
+        return;
+    }
+    try pump.beginReusablePushResponseHead(cid, head, false, true);
+    try pump.finishPushResponse(cid, 0);
+    try t.expectEqual(head.len - 1, pump.drainRaw(cid, out[0 .. head.len - 1]));
+    if (stop == .before_flush) pump.beginUploadDrain();
+    try t.expectEqual(1, pump.drainRaw(cid, out[head.len - 1 ..]));
+    try t.expectEqualStrings(head, &out);
+    const next = pump.feedRaw(cid, "GET / HTTP/1.1\r\nHost: local\r\n\r\n", 3);
+    if (stop == .running) {
+        _ = try next;
+        try t.expectEqual(cid, pump.pollEvent().?.http_request.conn_id);
+    } else {
+        const event = pump.pollEvent() orelse return error.MissingClose;
+        try t.expectEqual(.closed, std.meta.activeTag(event));
+        try t.expectEqual(cid, event.closed.conn_id);
+        try t.expectError(error.UnknownConn, next);
+    }
+    try t.expect(pump.pollEvent() == null);
 }
 
 test "HTTP/1 reusable push closes on abort, drain or bytes arriving before final flush" {
