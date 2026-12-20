@@ -961,12 +961,22 @@ test "max_requests cutoff bounds a blocked upload by the drain grace without a t
 }
 
 test "HTTP/2 drain after max_requests reads WINDOW_UPDATE to deliver a finished upload receipt" {
+    try checkDrainingReceipt(false);
+}
+
+test "HTTP/2 drain after max_requests preserves a rejected upload receipt across late END_STREAM" {
+    try checkDrainingReceipt(true);
+}
+
+fn checkDrainingReceipt(reject: bool) !void {
     if (builtin.os.tag == .windows or !build_options.enable_h2) return error.SkipZigTest;
     const io = std.testing.io;
     const upload = http_server.upload;
     const Receipt = struct {
+        reject: bool,
         buf: [8]u8 = undefined,
         used: usize = 0,
+        opens: usize = 0,
         gets: usize = 0,
         reason: ?upload.AbortReason = null,
         fn get(ctx: *const http_server.RequestContext) http_server.Response {
@@ -975,6 +985,9 @@ test "HTTP/2 drain after max_requests reads WINDOW_UPDATE to deliver a finished 
             return .{ .status = 200 };
         }
         fn open(ctx: *const http_server.RequestContext) upload.OpenResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.app_ctx.?));
+            self.opens += 1;
+            if (self.reject) return .{ .reject = .{ .status = 409, .body = .{ .slice = "receipt" } } };
             return .{ .accept = .{ .context = ctx.app_ctx.?, .reserve = reserve, .return_grant = keep, .finish = finish, .abort = abort } };
         }
         fn reserve(ctx: *anyopaque, max: usize) upload.Reservation {
@@ -1004,7 +1017,7 @@ test "HTTP/2 drain after max_requests reads WINDOW_UPDATE to deliver a finished 
     var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
     defer listener.close(io);
     var app: App = .{};
-    var sink: Receipt = .{};
+    var sink: Receipt = .{ .reject = reject };
     var server_result: anyerror!void = undefined;
     const Args = struct {
         app: *App,
@@ -1026,24 +1039,26 @@ test "HTTP/2 drain after max_requests reads WINDOW_UPDATE to deliver a finished 
         .listener = &listener,
         .result = &server_result,
     }});
-    const client_result = readDrainingReceipt(io, listener.bound_addr);
+    const client_result = readDrainingReceipt(io, listener.bound_addr, reject);
     client_result catch app.beginDrain();
     thread.join();
     try server_result;
     try client_result;
-    try std.testing.expectEqualStrings("x", sink.buf[0..sink.used]);
+    try std.testing.expectEqual(1, sink.opens);
+    try std.testing.expectEqualStrings(if (reject) "" else "x", sink.buf[0..sink.used]);
     try std.testing.expect(sink.reason == null and sink.gets == 0);
 }
 
-fn readDrainingReceipt(io: std.Io, addr: core_io.Address) !void {
+fn readDrainingReceipt(io: std.Io, addr: core_io.Address, reject: bool) !void {
     const deadline = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
     var client = try core_io.os_driver.TcpStream.connectBounded(io, addr, deadline, null);
     defer client.close(io);
     // Zero initial stream window, then POST / on stream 1 with a one-byte body.
-    try client.writeAll(io, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ++
+    const post = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ++
         "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00" ++
-        "\x00\x00\x06\x01\x04\x00\x00\x00\x01\x83\x87\x84\x01\x01x" ++
-        "\x00\x00\x01\x00\x01\x00\x00\x00\x01x");
+        "\x00\x00\x06\x01\x04\x00\x00\x00\x01\x83\x87\x84\x01\x01x";
+    const data = [_]u8{ 0, 0, 1, 0, @intFromBool(!reject), 0, 0, 0, 1, 'x' };
+    try client.writeAll(io, &(post.* ++ data));
     var wire: [4096]u8 = undefined;
     var len: usize = 0;
     var off: usize = 0;
@@ -1062,21 +1077,34 @@ fn readDrainingReceipt(io: std.Io, addr: core_io.Address) !void {
             off += 9 + frame_len;
             if (stream_id == 3 and kind == 0x3) {
                 // Only release stream 1 credit after stream 3 is refused.
+                try std.testing.expect(headers and !refused);
                 try std.testing.expectEqualSlices(u8, "\x00\x00\x00\x07", payload);
                 refused = true;
-                try client.writeAll(io, "\x00\x00\x04\x08\x00\x00\x00\x00\x01\x00\x00\x00\x40");
+                const end = "\x00\x00\x00\x00\x01\x00\x00\x00\x01";
+                const credit = "\x00\x00\x04\x08\x00\x00\x00\x00\x01\x00\x00\x00\x40";
+                try client.writeAll(io, if (reject) end ++ credit else credit);
             }
             if (stream_id != 1) continue;
             if (kind == 0x1) {
+                try std.testing.expect(!headers and flags & 0x1 == 0);
+                // First HPACK field: literal :status (name index 8), plain or Huffman encoded.
+                try std.testing.expect(payload.len > 0 and (payload[0] == 0x48 or payload[0] == 0x08));
+                const plain = if (reject) "\x03" ++ "409" else "\x03" ++ "201";
+                const huffman: []const u8 = if (reject) "\x83\x68\x0f\xff" else "\x82\x10\x03";
+                try std.testing.expect(std.mem.startsWith(u8, payload[1..], plain) or std.mem.startsWith(u8, payload[1..], huffman));
                 headers = true;
                 // GET / on stream 3 with END_HEADERS and END_STREAM.
                 try client.writeAll(io, "\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x87\x84\x01\x01x");
             } else if (kind == 0x0) {
-                try std.testing.expect(payload.len <= body.len - body_len);
+                try std.testing.expect(refused and !ended and payload.len <= body.len - body_len);
                 @memcpy(body[body_len..][0..payload.len], payload);
                 body_len += payload.len;
+                if (flags & 0x1 != 0) ended = true;
+            } else if (kind == 0x3) {
+                // A rejected upload may only be reset with NO_ERROR after the complete response.
+                try std.testing.expect(reject and ended);
+                try std.testing.expectEqualSlices(u8, "\x00\x00\x00\x00", payload);
             }
-            if (flags & 0x1 != 0) ended = true;
         }
         if (ended) break;
         std.mem.copyForwards(u8, wire[0 .. len - off], wire[off..len]);
@@ -1084,11 +1112,7 @@ fn readDrainingReceipt(io: std.Io, addr: core_io.Address) !void {
         off = 0;
         try std.testing.expect(len < wire.len);
         try client.waitReady(io, true, false, deadline, null);
-        // A close with the WINDOW_UPDATE still unread arrives as a reset.
-        const n = client.read(io, wire[len..]) catch |err| switch (err) {
-            error.ReadFailed => 0,
-            else => return err,
-        };
+        const n = try client.read(io, wire[len..]);
         if (n == 0) break;
         len += n;
     }

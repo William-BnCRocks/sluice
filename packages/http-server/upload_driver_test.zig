@@ -278,11 +278,16 @@ test "HTTP/2 drain refuses a new GET while a parked upload still finishes" {
         try t.expect(!pump.isRequestLive(sibling));
         try t.expect(gate.opens == 1 and gate.handled == 1);
     }
+    pump.beginDrain();
     m.pause = null;
     _ = try pump.feedRaw(conn, "\x00\x00\x01\x00\x01\x00\x00\x00\x01x", 3);
+    try t.expect(pump.isRequestLive(ev) and pump.pollEvent() == null);
     d.advance(pump, &m, t.io);
     try t.expectEqual(201, m.status.?);
     try t.expect(m.reason == null and m.used == 1 and d.active == 0);
+    try t.expect(!pump.isRequestLive(ev) and pump.upload_notice == null);
+    try t.expect(!drained(pump, conn, &refusedFrame(1)));
+    try t.expectEqual(0, pump.activeCount());
 }
 
 test "upload continuation answers only a streaming body" {
@@ -1688,6 +1693,11 @@ test "HTTP/2 short END_STREAM remains invalid after stream slot reuse" {
     try checkRetirement(false, emptyEnd, .invalid_body, false);
     const trailers = "\x00\x00\x01\x00\x00\x00\x00\x00\x01x\x00\x00\x05\x01\x05\x00\x00\x00\x01\x40\x01a\x01b";
     try checkRetirement(false, trailers, .invalid_body, false);
+}
+
+test "HTTP/2 excess DATA and peer PROTOCOL_ERROR differ at the declared length" {
+    try checkRetirement(false, threeData ++ shortEnd, .invalid_body, false);
+    try checkRetirement(false, threeData ++ resetOne ++ "\x01", .disconnected, false);
 }
 
 test "HTTP/2 full admission leaves a live parked upload alone" {

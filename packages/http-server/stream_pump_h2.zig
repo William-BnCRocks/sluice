@@ -926,19 +926,16 @@ pub fn Ops(comptime Self: type) type {
                 const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
                 const self = cb_ctx.pump orelse return 0;
                 const slot = &self.slots[cb_ctx.slot_idx];
-                if (self.draining) {
-                    if (slot.findH2Stream(frame.*.hd.stream_id)) |st| {
-                        if (!st.request_dispatched and !st.request_ready) {
-                            discardEarly(self, slot, st.stream_id);
-                            st.reset();
-                        }
-                    }
+                const st = slot.findH2Stream(frame.*.hd.stream_id) orelse return 0;
+                // REFUSED_STREAM permits replay. A dispatched request may already have a response waiting for credit.
+                if (self.draining and !st.request_dispatched and !st.request_ready) {
+                    discardEarly(self, slot, st.stream_id);
+                    st.reset();
                     if (slot.h2_sess) |hs| {
                         _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
                     }
                     return 0;
                 }
-                const st = slot.findH2Stream(frame.*.hd.stream_id) orelse return 0;
                 if (!st.acceptsRequestBody()) return 0;
                 if (st.body_streaming) {
                     // Note: nghttp2 itself enforces content-length on END_STREAM and may reset
@@ -956,8 +953,8 @@ pub fn Ops(comptime Self: type) type {
                         }
                     }
                     st.body_eof = true;
-                    if (st.request_ready or st.request_dispatched) return 0;
                 }
+                if (st.request_ready or st.request_dispatched) return 0;
                 if (st.target_too_long) {
                     const err_resp = http_server.Response{ .status = 414, .body = .{ .slice = "uri too long" } };
                     submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
@@ -1034,8 +1031,9 @@ pub fn Ops(comptime Self: type) type {
                     // A bodyless upload stays with its driver until answered.
                     if (st.request_dispatched and (st.body_streaming or !st.response_submitted)) {
                         notice.ended = true;
+                        // nghttp2 can reject excess DATA before h2OnDataChunk counts it.
                         if (st.body_streaming and error_code == c.NGHTTP2_PROTOCOL_ERROR and !st.body_aborted and
-                            st.content_length_hdr != null and st.body_received != st.content_length_hdr.?)
+                            st.content_length_hdr != null)
                         {
                             notice.invalid_body(notice.driver, slot.conn_id, stream_id);
                         }
