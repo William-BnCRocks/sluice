@@ -803,7 +803,7 @@ pub fn Ops(comptime Self: type) type {
                 if (cb_ctx.pump) |self| {
                     const slot = &self.slots[cb_ctx.slot_idx];
                     // Peer resets also reach on_stream_close with the peer's error code.
-                    if (ftype == c.NGHTTP2_RST_STREAM and self.upload_watches.first != null) {
+                    if (ftype == c.NGHTTP2_RST_STREAM and self.upload_notice != null) {
                         if (slot.findH2Stream(frame.*.hd.stream_id)) |st| st.body_aborted = true;
                     }
                     if (ftype == c.NGHTTP2_SETTINGS and (frame.*.hd.flags & c.NGHTTP2_FLAG_ACK) != 0 and
@@ -1021,10 +1021,15 @@ pub fn Ops(comptime Self: type) type {
             const slot = &self.slots[cb_ctx.slot_idx];
             discardEarly(self, slot, stream_id);
             if (slot.findH2Stream(stream_id)) |st| {
-                if (error_code == c.NGHTTP2_PROTOCOL_ERROR and st.body_streaming and !st.body_aborted and
-                    st.content_length_hdr != null and st.body_received != st.content_length_hdr.?)
-                {
-                    @import("upload_driver.zig").markInvalidBody(&self.upload_watches, slot.conn_id, stream_id);
+                if (self.upload_notice) |*notice| {
+                    if (st.request_dispatched and st.body_streaming) {
+                        notice.ended = true;
+                        if (error_code == c.NGHTTP2_PROTOCOL_ERROR and !st.body_aborted and
+                            st.content_length_hdr != null and st.body_received != st.content_length_hdr.?)
+                        {
+                            notice.invalid_body(notice.driver, slot.conn_id, stream_id);
+                        }
+                    }
                 }
                 if (!self.draining and !st.request_ready and !st.request_dispatched and !st.rst_submitted and !st.response_submitted) {
                     slot.h2_stream_timeouts +|= 1;

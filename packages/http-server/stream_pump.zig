@@ -46,6 +46,16 @@ pub const h2DataReadCb = wire.h2DataReadCb;
 pub const normalizeDechunkedRequest = wire.normalizeDechunkedRequest;
 pub const Http1HeadScanner = wire.Http1HeadScanner;
 
+/// Armed by an upload driver while it owns requests, and disarmed when its
+/// last upload retires. The pump never reaches application code through it.
+pub const UploadNotice = struct {
+    driver: *anyopaque,
+    /// Only for a local length mismatch, which nghttp2 reports as a close.
+    invalid_body: *const fn (driver: *anyopaque, conn_id: ConnId, stream_id: i32) void,
+    /// A dispatched upload request ended outside the driver's turn.
+    ended: bool = false,
+};
+
 const h2_stream_timeouts_max = wire.h2_stream_timeouts_max;
 const BodyStreamState = wire.BodyStreamState;
 const proxyClientAddress = wire.proxyClientAddress;
@@ -298,7 +308,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         slot_hint: [max_conns]u16 = @splat(0),
         h2_early_windows: [h2_early_capacity]wire.H2EarlyWindow = @splat(.{}),
         h2_uploads: [if (use_h2) @min(max_conns * h2_streams_max, 32) else 0]wire.H2UploadBlock = @splat(.{}),
-        upload_watches: if (use_h2) std.DoublyLinkedList else void = if (use_h2) .{} else {},
+        upload_notice: ?UploadNotice = null,
         h2_early_rejections: u64 = 0,
         active_conns: u32 = 0,
         accept_enabled: bool = true,
@@ -378,7 +388,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.stream_request_bodies = false;
             self.application_body_policy = null;
             self.stream_h2_at_headers = null;
-            if (comptime use_h2) self.upload_watches = .{};
+            self.upload_notice = null;
             self.h2_early_rejections = 0;
             for (&self.h2_early_windows) |*window| window.* = .{};
             for (&self.h2_uploads) |*block| block.occupied = false;
@@ -976,13 +986,20 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.body_stream = .none;
             slot.active = false;
             if (self.active_conns > 0) self.active_conns -= 1;
+            if (self.upload_notice) |*notice| {
+                if (slot.request_dispatched and slot.req_body_streaming) notice.ended = true;
+            }
             if (comptime use_h2) {
                 if (slot.h2_sess) |hs| {
                     c.nghttp2_session_del(hs);
                     slot.h2_sess = null;
                 }
                 for (&slot.h2_streams) |*st| {
-                    if (st.active) st.reset();
+                    if (!st.active) continue;
+                    if (self.upload_notice) |*notice| {
+                        if (st.request_dispatched and st.body_streaming) notice.ended = true;
+                    }
+                    st.reset();
                 }
                 h2_ops.releaseEarly(self, slot);
                 slot.h2_stream_timeouts = 0;

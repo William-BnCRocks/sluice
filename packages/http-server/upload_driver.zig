@@ -22,8 +22,6 @@ const Slot = struct {
     wait: ?upload.Wait = null,
     quiet: bool = true,
     invalid_body: bool = false,
-    watch: std.DoublyLinkedList.Node = .{},
-    watched_by: ?*std.DoublyLinkedList = null,
 
     fn expires(self: *const Slot) i64 {
         return @min(self.deadline, self.ingress_deadline orelse self.deadline);
@@ -37,18 +35,6 @@ const Slot = struct {
         };
     }
 };
-
-// nghttp2 can discard the stream and reuse its storage before the next driver turn.
-pub fn markInvalidBody(watches: *std.DoublyLinkedList, conn_id: u32, stream_id: i32) void {
-    var it = watches.first;
-    while (it) |node| : (it = node.next) {
-        const s: *Slot = @fieldParentPtr("watch", node);
-        if (s.ev.conn_id == conn_id and s.ev.stream_id == stream_id) {
-            s.invalid_body = true;
-            return;
-        }
-    }
-}
 
 // Terminal responses must be fully encoded before the sink runs again, because
 // sink storage may disappear on abort or once another upload claims it. The pump
@@ -90,6 +76,8 @@ pub fn Driver(comptime capacity: usize) type {
         cursor: usize = 0,
         runnable: bool = false,
         drain_deadline_ns: ?i64 = null,
+        // Points into the pump only while this driver owns its notice and an upload is active.
+        notice: ?*?transport.UploadNotice = null,
 
         pub fn initInPlace(self: *Self) void {
             @memset(&self.slots, null);
@@ -97,10 +85,17 @@ pub fn Driver(comptime capacity: usize) type {
             self.cursor = 0;
             self.drain_deadline_ns = null;
             self.runnable = false;
+            self.notice = null;
         }
 
         pub fn dispatch(self: *Self, pump: anytype, app: anytype, io: std.Io, ctx: ?*anyopaque, ev: Event, scratch: []u8, timeout: i64, stopping: bool) void {
             if (!pump.isRequestLive(ev)) return;
+            // Resuming input in pollEvent can end requests after advance.
+            if (self.active == capacity and self.takeEnded()) {
+                for (&self.slots) |*entry| {
+                    if (!pump.isRequestLive(entry.*.?.ev)) _ = self.canProceed(entry, pump, app, io, now(io), false);
+                }
+            }
             const raw = pump.requestBytes(ev) orelse return;
             const start = pump.applicationRequestStartedNs(ev);
             const deadline = if (timeout > 0) start +| timeout else std.math.maxInt(i64);
@@ -118,14 +113,6 @@ pub fn Driver(comptime capacity: usize) type {
             var cn: [128]u8 = undefined;
             var san: [256]u8 = undefined;
             const peer = pump.extractPeerCert(ev.conn_id, &cn, &san);
-            // Resuming input in pollEvent can close streams after advance.
-            if (self.active == capacity) {
-                for (&self.slots) |*entry| {
-                    if (!pump.isRequestLive(entry.*.?.ev)) {
-                        _ = self.canProceed(entry, pump, app, io, ns, false);
-                    }
-                }
-            }
             const available = self.active < capacity;
             const cert = if (peer) |*p| p else null;
             const admission = if (@hasDecl(@TypeOf(app.*), "openUploadWithDeadline") and timeout > 0)
@@ -154,13 +141,7 @@ pub fn Driver(comptime capacity: usize) type {
                             .remaining = a.max_body_bytes,
                         };
                         self.active += 1;
-                        if (comptime @hasField(@TypeOf(pump.*), "upload_watches") and @TypeOf(pump.*).use_h2) {
-                            if (ev.stream_id > 0 and ev.body_streaming) {
-                                const s = &entry.*.?;
-                                s.watched_by = &pump.upload_watches;
-                                pump.upload_watches.append(&s.watch);
-                            }
-                        }
+                        if (comptime @hasField(@TypeOf(pump.*), "upload_notice")) self.arm(&pump.upload_notice);
                         if (a.expect_continue and ev.body_streaming and now(io) < deadline and pump.isRequestLive(ev))
                             pump.sendInterimContinue(ev.conn_id, ev.stream_id);
                         if (!ev.body_streaming) return self.turn(entry, pump, app, io);
@@ -202,12 +183,40 @@ pub fn Driver(comptime capacity: usize) type {
 
         pub fn advance(self: *Self, pump: anytype, app: anytype, io: std.Io) void {
             self.runnable = false;
+            // Every turn below rechecks liveness.
+            _ = self.takeEnded();
             for (0..capacity) |offset| {
                 const entry = &self.slots[(self.cursor + offset) % capacity];
                 if (entry.* == null) continue;
                 self.turn(entry, pump, app, io);
             }
             self.cursor = (self.cursor + 1) % capacity;
+        }
+
+        // Without its own notice, the driver assumes any parked request may have ended.
+        fn takeEnded(self: *Self) bool {
+            const armed = self.notice orelse return true;
+            const notice = if (armed.*) |*live| live else return true;
+            defer notice.ended = false;
+            return notice.ended;
+        }
+
+        fn arm(self: *Self, notice: *?transport.UploadNotice) void {
+            if (self.notice != null or notice.* != null) return;
+            notice.* = .{ .driver = self, .invalid_body = markInvalidBody, .ended = self.active > 1 };
+            self.notice = notice;
+        }
+
+        // nghttp2 can discard the stream and reuse its storage before the next driver turn.
+        fn markInvalidBody(driver: *anyopaque, conn_id: transport.ConnId, stream_id: i32) void {
+            const self: *Self = @ptrCast(@alignCast(driver));
+            for (&self.slots) |*entry| {
+                if (entry.*) |*s| {
+                    if (s.ev.conn_id != conn_id or s.ev.stream_id != stream_id) continue;
+                    s.invalid_body = true;
+                    return;
+                }
+            }
         }
 
         fn graceExpired(self: *const Self, ns: i64) bool {
@@ -344,12 +353,15 @@ pub fn Driver(comptime capacity: usize) type {
         }
 
         fn retire(self: *Self, entry: *?Slot, app: anytype, io: std.Io, reason: ?upload.AbortReason, status: u16) void {
-            if (entry.*.?.watched_by) |list| list.remove(&entry.*.?.watch);
             const s = entry.*.?;
             assert(self.active > 0 and self.active <= capacity);
             assert(reason != null or s.phase == .finishing);
             entry.* = null;
             self.active -= 1;
+            if (self.active == 0) {
+                if (self.notice) |notice| notice.* = null;
+                self.notice = null;
+            }
             if (s.invalid_body) {
                 s.sink.abort(s.sink.context, .invalid_body);
                 return app.recordUpload(s.trace, s.start, now(io), 400);

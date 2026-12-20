@@ -1543,7 +1543,7 @@ fn checkRetirement(tail: []const u8, expected: ?upload.AbortReason, advance_firs
     try t.expectEqual(expected != null, app.released_before_open);
     try t.expectEqual(1, d.active);
     if (expected == null) {
-        try t.expect(pump.isRequestLive(first) and app.first.status == null);
+        try t.expect(pump.isRequestLive(first) and app.first.status == null and !pump.upload_notice.?.ended);
         try t.expectEqual(101, d.slots[0].?.deadline);
         try t.expectEqual(1, app.first.offers);
         try t.expectEqual(1, d.slots[0].?.ev.stream_id);
@@ -1555,6 +1555,7 @@ fn checkRetirement(tail: []const u8, expected: ?upload.AbortReason, advance_firs
     try t.expect(d.active == 0 and app.first.finishes == 0 and app.sibling.reason == null);
     try t.expectEqual(201, app.sibling.status.?);
     try t.expectEqualStrings("y", app.sibling.received[0..app.sibling.used]);
+    try t.expect(pump.upload_notice == null);
 }
 
 test "HTTP/2 admission retires a peer reset before opening a sibling" {
@@ -1565,8 +1566,212 @@ test "HTTP/2 admission retires a peer reset before opening a sibling" {
 test "HTTP/2 short END_STREAM remains invalid after stream slot reuse" {
     try checkRetirement(shortEnd, .invalid_body, true);
     try checkRetirement(emptyEnd, .invalid_body, false);
+    const trailers = "\x00\x00\x01\x00\x00\x00\x00\x00\x01x\x00\x00\x05\x01\x05\x00\x00\x00\x01\x40\x01a\x01b";
+    try checkRetirement(trailers, .invalid_body, false);
 }
 
 test "HTTP/2 full admission leaves a live parked upload alone" {
     try checkRetirement("", null, false);
+}
+
+fn teardownAtCapacity(comptime h2: bool) !void {
+    if (h2 and comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    const Pump = if (h2) transport.StreamPump(H2Filter, 2, 4) else http.HttpPump(2, 4);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .enable_h2 = h2, .request_timeout_ns = 0 });
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(uploadsOnly);
+    var conns: [2]u32 = undefined;
+    var events: [2]Event = undefined;
+    for (&conns, &events, 0..) |*conn, *ev, i| {
+        conn.* = try pump.openConn(1);
+        _ = pump.pollEvent();
+        if (h2) {
+            pump.slots[i].handshake_done = true;
+            try t.expect(Pump.h2_ops.initSlotH2(pump, i, 1));
+            _ = try pump.feedRaw(conn.*, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++ postThree, 1);
+        } else {
+            _ = try pump.feedRaw(conn.*, postHead ++ "Content-Length: 3\r\n\r\n", 1);
+        }
+        ev.* = pump.pollEvent().?.http_request;
+        try t.expect(ev.body_streaming and ev.stream_id == @intFromBool(h2));
+    }
+    var d: Driver(1) = .{};
+    var app: RetirementApp = .{};
+    var clock: Clock = .{};
+    const io = clock.io();
+    d.dispatch(pump, &app, io, null, events[0], &.{}, 100, false);
+    d.advance(pump, &app, io);
+    try t.expect(app.first.offers == 1 and d.active == 1 and !pump.upload_notice.?.ended);
+    pump.closeConn(conns[0]);
+    try t.expect(pump.upload_notice.?.ended);
+    d.dispatch(pump, &app, io, null, events[1], &.{}, 100, false);
+    try t.expect(app.opens == 2 and app.released_before_open and app.rejected == null);
+    try t.expect(app.first.reason == .disconnected and app.first.status == 499);
+    try t.expect(d.active == 1 and d.slots[0].?.ev.conn_id == conns[1] and !pump.upload_notice.?.ended);
+    d.cancelAll(&app, io);
+    try t.expect(app.sibling.reason == .draining and app.sibling.status == 503 and pump.upload_notice == null);
+}
+
+test "HTTP/1 connection teardown at full capacity retires before a sibling" {
+    try teardownAtCapacity(false);
+}
+
+test "HTTP/2 connection teardown at full capacity retires before a same-stream sibling" {
+    try teardownAtCapacity(true);
+}
+
+// Pump and application double that counts liveness lookups across parked uploads.
+const Census = struct {
+    cfg: transport.PassThroughFilter.Config = .{},
+    upload_notice: ?transport.UploadNotice = null,
+    clock: ?*Clock = null,
+    dead: i32 = 0,
+    checks: usize = 0,
+    opens: usize = 0,
+    handled: usize = 0,
+    aborts: usize = 0,
+    reason: ?upload.AbortReason = null,
+    recorded: ?u16 = null,
+    sent: ?u16 = null,
+
+    fn reserve(_: *anyopaque, _: usize) upload.Reservation {
+        return .{ .wait = .{ .until_ns = std.math.maxInt(i64) } };
+    }
+    fn giveBack(_: *anyopaque, _: usize) void {
+        unreachable;
+    }
+    fn finish(_: *anyopaque) upload.Completion {
+        unreachable;
+    }
+    fn abort(ctx: *anyopaque, reason: upload.AbortReason) void {
+        const c: *Census = @ptrCast(@alignCast(ctx));
+        c.aborts += 1;
+        c.reason = reason;
+        // Cleanup outlasts the next request's deadline.
+        if (c.clock) |clock| clock.ns = 200;
+    }
+
+    pub fn openUpload(c: *Census, _: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8, length: ?u64, available: bool) upload.Admission {
+        if (length == null) return .buffered;
+        if (!available) return .{ .reject = .{ .response = .{ .status = 503 } } };
+        c.opens += 1;
+        return .{ .accepted = .{
+            .sink = .{ .context = c, .reserve = reserve, .return_grant = giveBack, .finish = finish, .abort = abort },
+            .max_body_bytes = 1,
+            .expect_continue = false,
+        } };
+    }
+    pub fn recordUpload(c: *Census, _: ?@import("telemetry").TraceContext, _: i64, _: i64, status: u16) void {
+        c.recorded = status;
+    }
+    pub fn dispatchRawWithContext(_: *Census, _: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8) http.Response {
+        unreachable;
+    }
+
+    pub fn isRequestLive(c: *Census, ev: Event) bool {
+        c.checks += 1;
+        return ev.stream_id != c.dead;
+    }
+    pub fn requestBytes(_: *Census, _: Event) ?[]const u8 {
+        return "";
+    }
+    pub fn applicationRequestStartedNs(_: *Census, _: Event) i64 {
+        return 1;
+    }
+    pub fn extractPeerCert(_: *Census, _: u32, _: []u8, _: []u8) ?@import("tls").PeerCert {
+        return null;
+    }
+    pub fn dispatchApp(c: *Census, comptime _: type, _: *Census, _: ?*anyopaque, _: Event, _: []u8) !void {
+        c.handled += 1;
+    }
+    pub fn sendInterimContinue(_: *Census, _: u32, _: i32) void {
+        unreachable;
+    }
+    pub fn requestBodyReady(_: *Census, _: Event) bool {
+        unreachable;
+    }
+    pub fn readRequestBody(_: *Census, _: u32, _: i32, _: []u8) transport.RequestBodyRead {
+        unreachable;
+    }
+    pub fn abortRequestBody(_: *Census, _: u32, _: i32) void {}
+    pub fn respondStreamWithStatus(c: *Census, _: u32, _: i32, resp: *const http.Response) !u16 {
+        c.sent = resp.status;
+        return resp.status;
+    }
+
+    fn request(c: *Census, d: anytype, io: std.Io, stream_id: i32, body: bool) void {
+        const ev: Event = .{ .conn_id = 1, .slot_idx = 0, .stream_id = stream_id, .raw_len = 0, .now_ns = 1, .body_streaming = body, .content_length = if (body) 1 else null };
+        d.dispatch(c, c, io, null, ev, &.{}, 100, false);
+    }
+
+    fn park(c: *Census, d: anytype, io: std.Io) !void {
+        for (0..32) |i| c.request(d, io, @intCast(2 * i + 1), true);
+        d.advance(c, c, io);
+        try t.expect(d.active == 32 and c.opens == 32 and !d.runnable);
+        try t.expect(c.upload_notice != null and !c.upload_notice.?.ended);
+        c.checks = 0;
+    }
+};
+
+test "an ordinary request at full upload capacity checks only its own liveness" {
+    var d: Driver(32) = .{};
+    var c: Census = .{};
+    var clock: Clock = .{};
+    const io = clock.io();
+    try c.park(&d, io);
+    for (0..4) |i| c.request(&d, io, @intCast(65 + 2 * i), false);
+    try t.expect(c.handled == 4 and c.checks == 4 and c.aborts == 0 and d.active == 32);
+    // A refusal checks again before it responds.
+    c.request(&d, io, 73, true);
+    try t.expect(c.sent == 503 and c.checks == 6 and c.opens == 32);
+    d.cancelAll(&c, io);
+    try t.expect(c.aborts == 32 and c.upload_notice == null);
+}
+
+test "an ended upload at full capacity retires once against a fresh clock" {
+    for ([_]bool{ false, true }) |late| {
+        var d: Driver(32) = .{};
+        var c: Census = .{};
+        var clock: Clock = .{};
+        const io = clock.io();
+        try c.park(&d, io);
+        c.dead = 1;
+        c.upload_notice.?.ended = true;
+        if (late) c.clock = &clock;
+        c.request(&d, io, 65, true);
+        // The request, each parked upload, the retiring recheck, and a 408 before it responds.
+        try t.expectEqual(@as(usize, if (late) 35 else 34), c.checks);
+        try t.expect(c.aborts == 1 and c.reason == .disconnected and !c.upload_notice.?.ended);
+        try t.expectEqual(if (late) @as(?u16, 408) else null, c.sent);
+        try t.expectEqual(@as(usize, if (late) 32 else 33), c.opens);
+        try t.expectEqual(@as(usize, if (late) 31 else 32), d.active);
+        try t.expectEqual(499, c.recorded.?);
+        c.checks = 0;
+        c.request(&d, io, 67, false);
+        try t.expect(c.checks == 1 and c.aborts == 1 and c.handled == 1);
+        c.clock = null;
+        d.cancelAll(&c, io);
+        try t.expectEqual(@as(usize, if (late) 32 else 33), c.aborts);
+        try t.expect(c.upload_notice == null);
+    }
+}
+
+test "only the arming driver owns and detaches the pump notice" {
+    var first: Driver(1) = .{};
+    var second: Driver(2) = .{};
+    var c: Census = .{};
+    var clock: Clock = .{};
+    const io = clock.io();
+    c.request(&first, io, 1, true);
+    c.request(&second, io, 3, true);
+    try t.expect(c.upload_notice.?.driver == @as(*anyopaque, &first) and second.notice == null);
+    first.cancelAll(&c, io);
+    try t.expect(c.upload_notice == null and second.active == 1);
+    c.request(&second, io, 5, true);
+    // A late owner cannot know what ended before it armed.
+    try t.expect(c.upload_notice.?.driver == @as(*anyopaque, &second) and c.upload_notice.?.ended);
+    second.cancelAll(&c, io);
+    try t.expect(c.aborts == 3 and c.upload_notice == null);
 }
