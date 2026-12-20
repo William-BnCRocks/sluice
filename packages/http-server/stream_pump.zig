@@ -637,16 +637,19 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         /// Stop new requests while dispatched uploads still need inbound data.
+        /// Revisit on each drain tick: an HTTP/2 session closes once its
+        /// queued bytes flush and no admitted stream needs reads or credit.
         pub fn beginUploadDrain(self: *Self) void {
             self.stopAccepting();
-            if (self.upload_draining) return;
+            const first = !self.upload_draining;
             self.upload_draining = true;
             for (&self.slots) |*slot| {
                 if (!slot.active) continue;
-                if (slot.mode == .http1 and !slot.hasPendingH1Request()) {
-                    self.drainSlot(slot);
+                if (slot.mode == .http1) {
+                    if (first and !slot.hasPendingH1Request()) self.drainSlot(slot);
                 } else if (use_h2 and slot.mode == .http2) {
-                    self.refuseIncompleteH2(slot);
+                    if (first) self.refuseIncompleteH2(slot);
+                    if (slot.active and !slot.close_after_flush and !slot.hasDispatchedH2Stream()) self.drainSlot(slot);
                 }
             }
         }
@@ -2989,16 +2992,39 @@ const ApplicationH2 = struct {
     const upload = "\x00\x00\x0b\x01\x04\x00\x00\x00\x01\x83" ++ target;
     const end = "\x00\x00\x01\x00\x01\x00\x00\x00\x01x";
 
+    const PairPump = StreamPump(Filter, 2, 1);
+
     fn open(pump: *Pump) !ConnId {
         try pump.initInPlace(std.testing.io, .{ .enable_h2 = true, .max_body_bytes = 1 });
         errdefer pump.deinit();
         pump.setApplicationBodyPolicy(selectUpload);
+        return connect(pump, 0);
+    }
+
+    fn openPair(pump: *PairPump) ![2]ConnId {
+        try pump.initInPlace(std.testing.io, .{ .enable_h2 = true, .max_body_bytes = 1 });
+        errdefer pump.deinit();
+        pump.setApplicationBodyPolicy(selectUpload);
+        return .{ try connect(pump, 0), try connect(pump, 1) };
+    }
+
+    fn connect(pump: anytype, idx: usize) !ConnId {
         const cid = try pump.openConn(0);
         _ = pump.pollEvent();
-        pump.slots[0].handshake_done = true;
-        try std.testing.expect(Pump.h2_ops.initSlotH2(pump, 0, 1));
+        pump.slots[idx].handshake_done = true;
+        try std.testing.expect(@TypeOf(pump.*).h2_ops.initSlotH2(pump, idx, 1));
         _ = try pump.feedRaw(cid, preface, 1);
         return cid;
+    }
+
+    fn flush(pump: anytype, cid: ConnId, out: []u8) []const u8 {
+        var len: usize = 0;
+        while (len < out.len) {
+            const n = pump.drainRaw(cid, out[len..]);
+            if (n == 0) break;
+            len += n;
+        }
+        return out[0..len];
     }
 };
 
@@ -3218,5 +3244,68 @@ test "upload drain preserves admitted H2 DATA across cancelled buffered siblings
         const data = "\x00\x00\x04\x00\x01\x00\x00\x00\x01done";
         try t.expect(std.mem.endsWith(u8, buf[0..pump.drainRaw(cid, &buf)], data));
         try t.expectEqual(0, pump.activeCount());
+    }
+}
+
+test "upload drain closes idle HTTP/2 sessions beside a parked upload" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const h = ApplicationH2;
+    const window = "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x02";
+    const get = "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x87\x84\x01\x01x";
+    const sibling = "\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x87\x84\x01\x01x";
+    const partial = "\x00\x00\x06\x01\x04\x00\x00\x00\x03\x83\x87\x84\x01\x01x";
+    const refused = "\x00\x00\x04\x03\x00\x00\x00\x00\x03\x00\x00\x00\x07";
+    const Case = enum { idle, refused, active };
+    for ([_]Case{ .idle, .refused, .active }) |case| {
+        var pump: h.PairPump = undefined;
+        const cids = try h.openPair(&pump);
+        defer pump.deinit();
+        var buf: [512]u8 = undefined;
+        _ = try pump.feedRaw(cids[0], h.ack ++ h.upload, 2);
+        const upload = pump.pollEvent().?.http_request;
+        try t.expect(upload.body_streaming and upload.conn_id == cids[0]);
+        _ = try pump.feedRaw(cids[1], h.ack ++ window ++ get, 2);
+        try t.expectEqual(cids[1], pump.pollEvent().?.http_request.conn_id);
+        _ = h.flush(&pump, cids[1], &buf);
+        if (case != .active) {
+            try pump.respondStream(cids[1], 1, &.{ .status = 204 });
+            _ = h.flush(&pump, cids[1], &buf);
+            try t.expect(!pump.slots[1].hasAnyActiveH2Stream());
+        }
+        if (case == .refused) {
+            _ = try pump.feedRaw(cids[1], partial, 3);
+            try t.expect(pump.slots[1].findH2Stream(3) != null);
+        }
+        pump.beginUploadDrain();
+        switch (case) {
+            .idle => {},
+            .refused => {
+                try t.expectEqual(2, pump.activeCount());
+                try t.expect(std.mem.indexOf(u8, h.flush(&pump, cids[1], &buf), refused) != null);
+            },
+            .active => {
+                try t.expectEqual(2, pump.activeCount());
+                try t.expect(!pump.slots[1].close_after_flush);
+                try pump.respondStream(cids[1], 1, &.{ .status = 200, .body = .{ .slice = "done" } });
+                try t.expect(std.mem.endsWith(u8, h.flush(&pump, cids[1], &buf), "\x00\x00\x02\x00\x00\x00\x00\x00\x01do"));
+                pump.beginUploadDrain();
+                try t.expectEqual(2, pump.activeCount());
+                _ = try pump.feedRaw(cids[1], sibling, 3);
+                try t.expect(std.mem.indexOf(u8, h.flush(&pump, cids[1], &buf), refused) != null);
+                const credit = "\x00\x00\x04\x08\x00\x00\x00\x00\x01\x00\x00\x00\x02";
+                _ = try pump.feedRaw(cids[1], credit, 4);
+                try t.expect(std.mem.endsWith(u8, h.flush(&pump, cids[1], &buf), "\x00\x00\x02\x00\x01\x00\x00\x00\x01ne"));
+                try t.expectEqual(2, pump.activeCount());
+                pump.beginUploadDrain();
+            },
+        }
+        try t.expectEqual(1, pump.activeCount());
+        const closed = pump.pollEvent().?.closed;
+        try t.expect(closed.conn_id == cids[1] and closed.reason == .app_closed);
+        try t.expect(pump.isRequestLive(upload));
+        _ = try pump.feedRaw(cids[0], h.end, 5);
+        try t.expectEqualStrings("x", buf[0..pump.readRequestBody(cids[0], 1, &buf).bytes]);
+        try t.expectEqual(RequestBodyRead.eof, pump.readRequestBody(cids[0], 1, &buf));
     }
 }
