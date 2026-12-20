@@ -986,8 +986,9 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             slot.body_stream = .none;
             slot.active = false;
             if (self.active_conns > 0) self.active_conns -= 1;
+            // A bodyless upload stays with its driver until answered.
             if (self.upload_notice) |*notice| {
-                if (slot.request_dispatched and slot.req_body_streaming) notice.ended = true;
+                if (slot.request_dispatched and (slot.req_body_streaming or bs == .none)) notice.ended = true;
             }
             if (comptime use_h2) {
                 if (slot.h2_sess) |hs| {
@@ -997,7 +998,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 for (&slot.h2_streams) |*st| {
                     if (!st.active) continue;
                     if (self.upload_notice) |*notice| {
-                        if (st.request_dispatched and st.body_streaming) notice.ended = true;
+                        if (st.request_dispatched and (st.body_streaming or !st.response_submitted)) notice.ended = true;
                     }
                     st.reset();
                 }

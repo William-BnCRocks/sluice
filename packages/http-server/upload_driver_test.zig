@@ -1512,69 +1512,93 @@ const RetirementApp = struct {
 const shortEnd = "\x00\x00\x01\x00\x01\x00\x00\x00\x01x";
 const resetOne = "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00";
 
-fn checkRetirement(tail: []const u8, expected: ?upload.AbortReason, advance_first: bool) !void {
+const postEnd = "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x83\x87\x84\x01\x01x";
+
+// A bodyless upload has no streaming body left while its sink finishes.
+fn checkRetirement(bodyless: bool, tail: []const u8, expected: ?upload.AbortReason, advance_first: bool) !void {
     if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
     const pump = try t.allocator.create(EndPump);
     defer t.allocator.destroy(pump);
-    const conn = try openEndPump(pump, postThree);
+    const conn = try openEndPump(pump, if (bodyless) postEnd else postThree);
     defer pump.deinit();
     var d: Driver(1) = .{};
     var app: RetirementApp = .{};
+    if (bodyless) app.first = .{ .pending = true, .finish_at = 80 };
     var clock: Clock = .{};
     const io = clock.io();
     defer d.cancelAll(&app, io);
     const first = pump.pollEvent().?.http_request;
+    try t.expectEqual(!bodyless, first.body_streaming);
     d.dispatch(pump, &app, io, null, first, &.{}, 100, false);
     d.advance(pump, &app, io);
-    try t.expect(app.first.offers == 1 and d.active == 1);
+    try t.expect(app.first.offers == @intFromBool(!bodyless) and app.first.finishes == @intFromBool(bodyless));
+    try t.expect(d.active == 1);
     if (tail.len != 0) try t.expectEqual(tail.len, try pump.feedRaw(conn, tail, 1));
     try t.expectEqual(expected == null, pump.isRequestLive(first));
 
     const sibling = "\x00\x00\x06\x01\x04\x00\x00\x00\x03\x83\x87\x84\x01\x01x" ++
         "\x00\x00\x01\x00\x01\x00\x00\x00\x03y";
     try t.expectEqual(sibling.len, try pump.feedRaw(conn, sibling, 1));
+    // Only the first upload's deadline has passed.
+    const late = expected == .timeout;
+    if (late) clock.ns = 120;
     const next = pump.pollEvent().?.http_request;
     try t.expect(next.stream_id == 3 and pump.isRequestLive(next));
     if (advance_first) d.advance(pump, &app, io);
-    d.dispatch(pump, &app, io, null, next, &.{}, 100, false);
+    d.dispatch(pump, &app, io, null, next, &.{}, if (late) 200 else 100, false);
     try t.expectEqual(2, app.opens);
     try t.expectEqual(if (expected == null) @as(?u16, 503) else null, app.rejected);
     try t.expectEqual(expected, app.first.reason);
     try t.expectEqual(expected != null, app.released_before_open);
     try t.expectEqual(1, d.active);
+    try t.expect(app.first.offers == @intFromBool(!bodyless) and app.first.finishes == @intFromBool(bodyless));
     if (expected == null) {
         try t.expect(pump.isRequestLive(first) and app.first.status == null and !pump.upload_notice.?.ended);
         try t.expectEqual(101, d.slots[0].?.deadline);
-        try t.expectEqual(1, app.first.offers);
         try t.expectEqual(1, d.slots[0].?.ev.stream_id);
+        // A completed GET at full capacity leaves the parked upload unswept.
+        var gate: Gate = .{};
+        _ = try pump.feedRaw(conn, "\x00\x00\x06\x01\x05\x00\x00\x00\x05\x82\x87\x84\x01\x01x", 2);
+        const get = pump.pollEvent().?.http_request;
+        d.dispatch(pump, &gate, io, null, get, &.{}, 100, false);
+        try t.expect(gate.handled == 1 and !pump.isRequestLive(get) and !pump.upload_notice.?.ended);
         return;
     }
-    try t.expectEqual(if (expected == .invalid_body) @as(u16, 400) else 499, app.first.status.?);
+    const status: u16 = switch (expected.?) {
+        .invalid_body => 400,
+        .timeout => 408,
+        else => 499,
+    };
+    try t.expectEqual(status, app.first.status.?);
     d.advance(pump, &app, io);
     d.advance(pump, &app, io);
-    try t.expect(d.active == 0 and app.first.finishes == 0 and app.sibling.reason == null);
+    try t.expect(d.active == 0 and app.sibling.reason == null);
     try t.expectEqual(201, app.sibling.status.?);
     try t.expectEqualStrings("y", app.sibling.received[0..app.sibling.used]);
     try t.expect(pump.upload_notice == null);
 }
 
 test "HTTP/2 admission retires a peer reset before opening a sibling" {
-    try checkRetirement(resetOne ++ "\x08", .disconnected, false);
-    try checkRetirement(resetOne ++ "\x01", .disconnected, false);
+    for ([_]bool{ false, true }) |bodyless| {
+        try checkRetirement(bodyless, resetOne ++ "\x08", .disconnected, false);
+        try checkRetirement(bodyless, resetOne ++ "\x01", .disconnected, false);
+        try checkRetirement(bodyless, resetOne ++ "\x08", .timeout, false);
+    }
 }
 
 test "HTTP/2 short END_STREAM remains invalid after stream slot reuse" {
-    try checkRetirement(shortEnd, .invalid_body, true);
-    try checkRetirement(emptyEnd, .invalid_body, false);
+    try checkRetirement(false, shortEnd, .invalid_body, true);
+    try checkRetirement(false, emptyEnd, .invalid_body, false);
     const trailers = "\x00\x00\x01\x00\x00\x00\x00\x00\x01x\x00\x00\x05\x01\x05\x00\x00\x00\x01\x40\x01a\x01b";
-    try checkRetirement(trailers, .invalid_body, false);
+    try checkRetirement(false, trailers, .invalid_body, false);
 }
 
 test "HTTP/2 full admission leaves a live parked upload alone" {
-    try checkRetirement("", null, false);
+    try checkRetirement(false, "", null, false);
+    try checkRetirement(true, "", null, false);
 }
 
-fn teardownAtCapacity(comptime h2: bool) !void {
+fn teardownAtCapacity(comptime h2: bool, bodyless: bool) !void {
     if (h2 and comptime !@import("build_options").enable_h2) return error.SkipZigTest;
     const Pump = if (h2) transport.StreamPump(H2Filter, 2, 4) else http.HttpPump(2, 4);
     const pump = try t.allocator.create(Pump);
@@ -1590,20 +1614,23 @@ fn teardownAtCapacity(comptime h2: bool) !void {
         if (h2) {
             pump.slots[i].handshake_done = true;
             try t.expect(Pump.h2_ops.initSlotH2(pump, i, 1));
-            _ = try pump.feedRaw(conn.*, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++ postThree, 1);
+            _ = try pump.feedRaw(conn.*, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00", 1);
+            _ = try pump.feedRaw(conn.*, if (bodyless and i == 0) postEnd else postThree, 1);
         } else {
-            _ = try pump.feedRaw(conn.*, postHead ++ "Content-Length: 3\r\n\r\n", 1);
+            _ = try pump.feedRaw(conn.*, postHead ++ if (bodyless and i == 0) "Content-Length: 0\r\n\r\n" else "Content-Length: 3\r\n\r\n", 1);
         }
         ev.* = pump.pollEvent().?.http_request;
-        try t.expect(ev.body_streaming and ev.stream_id == @intFromBool(h2));
+        try t.expect(ev.body_streaming == !(bodyless and i == 0) and ev.stream_id == @intFromBool(h2));
     }
     var d: Driver(1) = .{};
     var app: RetirementApp = .{};
+    if (bodyless) app.first = .{ .pending = true, .finish_at = 80 };
     var clock: Clock = .{};
     const io = clock.io();
     d.dispatch(pump, &app, io, null, events[0], &.{}, 100, false);
     d.advance(pump, &app, io);
-    try t.expect(app.first.offers == 1 and d.active == 1 and !pump.upload_notice.?.ended);
+    try t.expect(app.first.offers == @intFromBool(!bodyless) and app.first.finishes == @intFromBool(bodyless));
+    try t.expect(d.active == 1 and !pump.upload_notice.?.ended);
     pump.closeConn(conns[0]);
     try t.expect(pump.upload_notice.?.ended);
     d.dispatch(pump, &app, io, null, events[1], &.{}, 100, false);
@@ -1615,11 +1642,13 @@ fn teardownAtCapacity(comptime h2: bool) !void {
 }
 
 test "HTTP/1 connection teardown at full capacity retires before a sibling" {
-    try teardownAtCapacity(false);
+    try teardownAtCapacity(false, false);
+    try teardownAtCapacity(false, true);
 }
 
 test "HTTP/2 connection teardown at full capacity retires before a same-stream sibling" {
-    try teardownAtCapacity(true);
+    try teardownAtCapacity(true, false);
+    try teardownAtCapacity(true, true);
 }
 
 // Pump and application double that counts liveness lookups across parked uploads.

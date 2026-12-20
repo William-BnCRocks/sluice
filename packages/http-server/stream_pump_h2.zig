@@ -1022,9 +1022,10 @@ pub fn Ops(comptime Self: type) type {
             discardEarly(self, slot, stream_id);
             if (slot.findH2Stream(stream_id)) |st| {
                 if (self.upload_notice) |*notice| {
-                    if (st.request_dispatched and st.body_streaming) {
+                    // A bodyless upload stays with its driver until answered.
+                    if (st.request_dispatched and (st.body_streaming or !st.response_submitted)) {
                         notice.ended = true;
-                        if (error_code == c.NGHTTP2_PROTOCOL_ERROR and !st.body_aborted and
+                        if (st.body_streaming and error_code == c.NGHTTP2_PROTOCOL_ERROR and !st.body_aborted and
                             st.content_length_hdr != null and st.body_received != st.content_length_hdr.?)
                         {
                             notice.invalid_body(notice.driver, slot.conn_id, stream_id);
