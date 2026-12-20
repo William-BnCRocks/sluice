@@ -92,6 +92,15 @@ pub fn Ops(comptime Self: type) type {
             return false;
         }
 
+        // With more streams than loans, application uploads leave the last loan
+        // to buffered requests, which a mixed listener serves without an upload slot.
+        fn uploadBlocks(self: *Self, st: *const H2StreamSlot) []wire.H2UploadBlock {
+            const loans = @typeInfo(@FieldType(Self, "h2_uploads")).array.len;
+            const scarce = comptime use_h2 and loans < Self.max_conns_count * h2_streams_max;
+            if (scarce and self.application_body_policy != null and st.body_streaming) return self.h2_uploads[0 .. loans - 1];
+            return &self.h2_uploads;
+        }
+
         fn earlyWindow(self: *Self, slot: *ConnSlot) ?*wire.H2EarlyWindow {
             if (comptime !use_h2) return null;
             const index = slot.h2_cb_ctx.early_index orelse return null;
@@ -856,7 +865,7 @@ pub fn Ops(comptime Self: type) type {
                             slot.request_started_ns = null;
                             if (frame.*.headers.cat == c.NGHTTP2_HCAT_REQUEST and has_body) {
                                 // REFUSED_STREAM permits replay. Reserve before dispatch or proxy selection.
-                                if (!st_hdr.reserveUpload(&self.h2_uploads) or
+                                if (!st_hdr.reserveUpload(uploadBlocks(self, st_hdr)) or
                                     (cb_ctx.manual_credit and !st_hdr.local_buffered_only and !cb_ctx.window_acknowledged and cb_ctx.early_index == null and
                                         !claimEarly(self, slot, cb_ctx.now_ns)))
                                 {

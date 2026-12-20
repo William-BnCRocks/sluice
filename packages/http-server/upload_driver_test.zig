@@ -1901,3 +1901,277 @@ test "only the arming driver owns and detaches the pump notice" {
     second.cancelAll(&c, io);
     try t.expect(c.aborts == 3 and c.upload_notice == null);
 }
+
+// Five sessions with eight streams each outnumber the 32 upload loans.
+const LoanPump = transport.StreamPump(H2Filter, 5, 16);
+const wide_value: [8192]u8 = @splat('v');
+
+// One application double serves "/b" itself and accepts one-byte uploads elsewhere.
+const LoanApp = struct {
+    const Sink = struct {
+        byte: [1]u8 = undefined,
+        used: usize = 0,
+        finishes: usize = 0,
+        done_at: i64 = std.math.maxInt(i64),
+        reason: ?upload.AbortReason = null,
+
+        fn get(ctx: *anyopaque) *Sink {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn reserve(ctx: *anyopaque, max: usize) upload.Reservation {
+            const s = get(ctx);
+            assert(s.used == 0 and max == 1);
+            return .{ .granted = &s.byte };
+        }
+        fn giveBack(ctx: *anyopaque, n: usize) void {
+            get(ctx).used += n;
+        }
+        fn finish(ctx: *anyopaque) upload.Completion {
+            const s = get(ctx);
+            assert(s.used == 1 and s.byte[0] == 'u');
+            s.finishes += 1;
+            return .{ .wait = .{ .until_ns = s.done_at } };
+        }
+        fn check(_: *anyopaque) upload.Completion {
+            return .{ .done = .{ .status = 201 } };
+        }
+        fn abort(ctx: *anyopaque, reason: upload.AbortReason) void {
+            const s = get(ctx);
+            assert(s.reason == null);
+            s.reason = reason;
+        }
+    };
+
+    sinks: [40]Sink = @splat(.{}),
+    opens: usize = 0,
+    handled: usize = 0,
+    wide: usize = 0,
+    recorded: [4]usize = @splat(0),
+
+    pub fn openUpload(self: *LoanApp, raw: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8, _: ?u64, available: bool) upload.Admission {
+        if (std.mem.startsWith(u8, raw, "POST /b ")) return .buffered;
+        if (!available) return .{ .reject = .{ .response = .{ .status = 503 } } };
+        const sink = &self.sinks[self.opens];
+        self.opens += 1;
+        return .{ .accepted = .{
+            .sink = .{ .context = sink, .reserve = Sink.reserve, .return_grant = Sink.giveBack, .finish = Sink.finish, .poll_finish = Sink.check, .abort = Sink.abort },
+            .max_body_bytes = 1,
+            .expect_continue = false,
+        } };
+    }
+
+    pub fn dispatchRawWithContext(self: *LoanApp, raw: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8) http.Response {
+        assert(std.mem.startsWith(u8, raw, "POST /b HTTP/1.1\r\nHost: x\r\n"));
+        assert(std.mem.endsWith(u8, raw, "\r\nContent-Length: 1\r\n\r\nb"));
+        if (std.mem.indexOf(u8, raw, "\r\nx: " ++ wide_value ++ "\r\n") != null) self.wide += 1;
+        self.handled += 1;
+        return .{ .status = 200, .body = .{ .slice = "ok" } };
+    }
+
+    pub fn recordUpload(self: *LoanApp, _: ?@import("telemetry").TraceContext, _: i64, _: i64, status: u16) void {
+        const index: usize = switch (status) {
+            201 => 0,
+            408 => 1,
+            499 => 2,
+            503 => 3,
+            else => unreachable,
+        };
+        self.recorded[index] += 1;
+    }
+};
+
+fn loans(pump: anytype) usize {
+    var n: usize = 0;
+    for (&pump.h2_uploads) |*block| n += @intFromBool(block.occupied);
+    return n;
+}
+
+// POST to /u (an application upload) or /b (buffered), optionally with an
+// 8 KiB field that leaves no inline room for the receive window.
+fn postFrames(buf: []u8, stream_id: u8, path: u8, wide: bool, body: u8) []const u8 {
+    const fields = "\x83\x87\x04\x02/" ++ "?" ++ "\x01\x01x";
+    const extra = "\x00\x01x\x7f\x81\x3f" ++ wide_value;
+    const len = fields.len + if (wide) extra.len else 0;
+    buf[0..9].* = .{ 0, @intCast(len >> 8), @intCast(len & 0xff), 1, 4, 0, 0, 0, stream_id };
+    @memcpy(buf[9..][0..fields.len], fields);
+    buf[9 + 5] = path;
+    if (wide) @memcpy(buf[9 + fields.len ..][0..extra.len], extra);
+    buf[9 + len ..][0..10].* = .{ 0, 0, 1, 0, 1, 0, 0, 0, stream_id, body };
+    return buf[0 .. 9 + len + 10];
+}
+
+fn drained(pump: anytype, conn: u32, frame: []const u8) bool {
+    var tx: [4096]u8 = undefined;
+    const n = pump.drainRaw(conn, &tx);
+    assert(n < tx.len);
+    return std.mem.indexOf(u8, tx[0..n], frame) != null;
+}
+
+fn refusedFrame(stream_id: u8) [13]u8 {
+    return .{ 0, 0, 4, 3, 0, 0, 0, 0, stream_id, 0, 0, 0, 7 };
+}
+
+fn LoanRun(comptime Pump: type) type {
+    return struct {
+        pump: *Pump,
+        conns: [5]u32 = undefined,
+        d: Driver(32) = .{},
+        app: LoanApp = .{},
+        clock: Clock = .{},
+        buf: [9 + 8207 + 10]u8 = undefined,
+
+        fn open(run: *@This(), comptime conns: usize) !void {
+            try run.pump.initInPlace(t.io, .{ .enable_h2 = true, .request_timeout_ns = 0 });
+            run.pump.setApplicationBodyPolicy(struct {
+                fn select(_: []const u8, target: []const u8) bool {
+                    return std.mem.eql(u8, target, "/u");
+                }
+            }.select);
+            for (run.conns[0..conns], 0..) |*conn, i| {
+                conn.* = try run.pump.openConn(1);
+                _ = run.pump.pollEvent();
+                run.pump.slots[i].handshake_done = true;
+                try t.expect(Pump.h2_ops.initSlotH2(run.pump, i, 1));
+                const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+                _ = try run.pump.feedRaw(conn.*, preface ++ "\x00\x00\x00\x04\x01\x00\x00\x00\x00", 1);
+                _ = drained(run.pump, conn.*, "");
+            }
+        }
+
+        // Returns whether the stream was published, dispatching it at once.
+        fn post(run: *@This(), conn: usize, stream_id: u8, path: u8, wide: bool, timeout: i64) !bool {
+            const frames = postFrames(&run.buf, stream_id, path, wide, if (path == 'u') 'u' else 'b');
+            try t.expectEqual(frames.len, try run.pump.feedRaw(run.conns[conn], frames, 1));
+            const ev = (run.pump.pollEvent() orelse return false).http_request;
+            try t.expect(ev.stream_id == stream_id and ev.body_streaming == (path == 'u'));
+            run.d.dispatch(run.pump, &run.app, run.clock.io(), null, ev, &.{}, timeout, false);
+            return true;
+        }
+
+        fn served(run: *@This(), conn: usize, stream_id: u8, wide: bool) !void {
+            const handled = run.app.handled;
+            const before = loans(run.pump);
+            const frames = postFrames(&run.buf, stream_id, 'b', wide, 'b');
+            try t.expectEqual(frames.len, try run.pump.feedRaw(run.conns[conn], frames, 1));
+            const st = run.pump.slots[conn].findH2Stream(stream_id) orelse return error.RefusedStream;
+            try t.expectEqual(wide, st.upload != null);
+            try t.expectEqual(before + @intFromBool(wide), loans(run.pump));
+            const ev = run.pump.pollEvent().?.http_request;
+            try t.expect(ev.stream_id == stream_id and !ev.body_streaming);
+            run.d.dispatch(run.pump, &run.app, run.clock.io(), null, ev, &.{}, 0, false);
+            try t.expectEqual(handled + 1, run.app.handled);
+            try t.expect(run.pump.slots[conn].findH2Stream(stream_id) == null);
+            try t.expectEqual(before, loans(run.pump));
+            try t.expect(drained(run.pump, run.conns[conn], &.{ 0, 0, 2, 0, 1, 0, 0, 0, stream_id, 'o', 'k' }));
+        }
+    };
+}
+
+test "HTTP/2 buffered requests keep a loan while wide uploads fill every slot and wait in finish" {
+    if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    const pump = try t.allocator.create(LoanPump);
+    defer t.allocator.destroy(pump);
+    var run: LoanRun(LoanPump) = .{ .pump = pump };
+    try run.open(5);
+    defer pump.deinit();
+    const io = run.clock.io();
+    run.app.sinks[0].done_at = 10;
+    run.app.sinks[1].done_at = 10;
+    for (0..4) |conn| {
+        for (0..8) |k| {
+            const timed = conn == 0 and k == 2;
+            _ = try run.post(conn, @intCast(2 * k + 1), 'u', true, if (timed) 20 else 0);
+        }
+    }
+    run.d.advance(pump, &run.app, io);
+    for (run.app.sinks[0..run.app.opens]) |*s| try t.expect(s.used == 1 and s.finishes == 1 and s.reason == null);
+    try run.served(4, 1, true);
+
+    // Uploads may hold all loans but one, so the last wide upload was
+    // refused before admission and can be replayed with an inline head.
+    try t.expect(run.app.opens == 31 and run.d.active == 31 and loans(pump) == 31);
+    try t.expect(pump.slots[3].findH2Stream(15) == null);
+    try t.expect(drained(pump, run.conns[3], &refusedFrame(15)));
+    try t.expect(try run.post(3, 17, 'u', false, 0));
+    try t.expect(pump.slots[3].findH2Stream(17).?.upload == null);
+    run.d.advance(pump, &run.app, io);
+    try t.expect(run.app.sinks[31].finishes == 1 and run.d.active == 32 and loans(pump) == 31);
+
+    // Every upload slot now waits in finish. Ordinary bodies are still served.
+    try run.served(4, 3, false);
+    try run.served(4, 5, true);
+    try t.expect(run.app.handled == 3 and run.app.wide == 2);
+    try t.expect(!try run.post(4, 7, 'u', true, 0));
+    try t.expect(drained(pump, run.conns[4], &refusedFrame(7)));
+    try t.expectEqual(31, loans(pump));
+
+    // Finish returns each loan with its response.
+    run.clock.ns = 10;
+    run.d.advance(pump, &run.app, io);
+    try t.expect(run.app.recorded[0] == 2 and run.d.active == 30 and loans(pump) == 29);
+    try t.expect(pump.slots[0].findH2Stream(1) == null and pump.slots[0].findH2Stream(3) == null);
+    // So does a request timeout while the sink waits.
+    run.clock.ns = 21;
+    run.d.advance(pump, &run.app, io);
+    try t.expect(run.app.recorded[1] == 1 and run.app.sinks[2].reason == .timeout);
+    try t.expect(run.d.active == 29 and loans(pump) == 28 and pump.slots[0].findH2Stream(5) == null);
+    // A peer reset frees the loan before the driver notices.
+    _ = try pump.feedRaw(run.conns[1], "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x08", 2);
+    try t.expectEqual(27, loans(pump));
+    run.d.advance(pump, &run.app, io);
+    try t.expect(run.app.recorded[2] == 1 and run.app.sinks[8].reason == .disconnected and run.d.active == 28);
+    // Connection teardown returns all of its loans.
+    pump.closeConn(run.conns[2]);
+    try t.expectEqual(run.conns[2], pump.pollEvent().?.closed.conn_id);
+    try t.expectEqual(19, loans(pump));
+    run.d.advance(pump, &run.app, io);
+    try t.expect(run.app.recorded[2] == 9 and run.d.active == 20);
+    for (run.app.sinks[16..24]) |*s| try t.expectEqual(upload.AbortReason.disconnected, s.reason.?);
+
+    // Recovered loans admit wide uploads again, with one still left over.
+    try t.expect(try run.post(0, 17, 'u', true, 0));
+    try t.expect(try run.post(4, 9, 'u', true, 0));
+    run.d.advance(pump, &run.app, io);
+    try t.expect(run.app.opens == 34 and run.d.active == 22 and loans(pump) == 21);
+    try t.expect(run.app.sinks[32].finishes == 1 and run.app.sinks[33].finishes == 1);
+    try run.served(4, 11, true);
+
+    run.d.cancelAll(&run.app, io);
+    try t.expect(run.app.recorded[3] == 22 and run.d.active == 0);
+    try t.expect(run.app.recorded[0] + run.app.recorded[1] + run.app.recorded[2] + run.app.recorded[3] == run.app.opens);
+    for (run.app.sinks[0..run.app.opens], 0..) |*s, i| {
+        const expected: ?upload.AbortReason = switch (i) {
+            0, 1 => null,
+            2 => .timeout,
+            8, 16...23 => .disconnected,
+            else => .draining,
+        };
+        try t.expectEqual(expected, s.reason);
+    }
+    for ([_]usize{ 0, 1, 3, 4 }) |conn| pump.closeConn(run.conns[conn]);
+    try t.expectEqual(0, loans(pump));
+}
+
+test "HTTP/2 uploads may use every loan when each stream can hold one" {
+    if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    inline for (.{ 1, 4 }) |conns| {
+        const Pump = transport.StreamPump(H2Filter, conns, 16);
+        const pump = try t.allocator.create(Pump);
+        defer t.allocator.destroy(pump);
+        try t.expectEqual(conns * 8, pump.h2_uploads.len);
+        var run: LoanRun(Pump) = .{ .pump = pump };
+        try run.open(conns);
+        defer pump.deinit();
+        const io = run.clock.io();
+        for (0..conns) |conn| {
+            for (0..8) |k| try t.expect(try run.post(conn, @intCast(2 * k + 1), 'u', true, 0));
+        }
+        run.d.advance(pump, &run.app, io);
+        try t.expect(run.app.opens == conns * 8 and run.d.active == conns * 8 and loans(pump) == conns * 8);
+        for (run.app.sinks[0..run.app.opens]) |*s| try t.expect(s.used == 1 and s.finishes == 1);
+        run.d.cancelAll(&run.app, io);
+        try t.expectEqual(conns * 8, run.app.recorded[3]);
+        for (run.conns[0..conns]) |conn| pump.closeConn(conn);
+        try t.expectEqual(0, loans(pump));
+    }
+}
