@@ -1243,3 +1243,120 @@ test "HTTP/1 parked reservation permits only chunk framing" {
         try t.expect(m.reason == null and m.status == 201);
     }
 }
+
+fn pauseAfterByte(ctx: *anyopaque, max: usize) upload.Reservation {
+    const m = Model.get(ctx);
+    if (m.used == 1) m.pause = .{ .until_ns = 5 };
+    return Model.reserve(ctx, max);
+}
+
+fn parkedHttp1Eof(chunked: bool, body: []const u8, tail: []const u8, partial: bool, complete: bool) !void {
+    const pump = try t.allocator.create(http.HttpPump(1, 2));
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{});
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(uploadsOnly);
+    const conn = try pump.openConn(1);
+    _ = pump.pollEvent();
+    const head = postHead ++ "Expect: 100-continue\r\n";
+    _ = try pump.feedRaw(conn, if (chunked) head ++ "Transfer-Encoding: chunked\r\n\r\n" else head ++ "Content-Length: 3\r\n\r\n", 1);
+    var d: Driver(1) = .{};
+    var clock: Clock = .{};
+    var m: Model = .{ .pending = true, .finish_at = 8 };
+    d.dispatch(pump, &m, clock.io(), null, pump.pollEvent().?.http_request, &.{}, 0, false);
+    if (partial) {
+        d.slots[0].?.sink.reserve = pauseAfterByte;
+    } else {
+        m.pause = .{ .until_ns = 5 };
+        d.advance(pump, &m, clock.io());
+    }
+    if (body.len != 0) try t.expectEqual(body.len, try pump.feedRaw(conn, body, 2));
+    d.advance(pump, &m, clock.io());
+    const accepted: usize = @intFromBool(partial);
+    try t.expect(m.used == accepted and m.offers == accepted + 1 and m.status == null);
+    const slot = &pump.slots[0];
+    if (tail.len != 0) try t.expectEqual(tail.len, slot.filter.feedRaw(tail));
+    slot.peer_read_eof = true;
+    d.advance(pump, &m, clock.io());
+    try t.expect(!d.runnable and m.offers == accepted + 1 and m.grants == accepted);
+    if (!complete) {
+        try t.expect(m.reason == .invalid_body);
+        try t.expect(m.status == 400 and d.active == 0 and m.finishes == 0);
+        clock.step(9, &d, pump, &m);
+        try t.expectEqual(accepted + 1, m.offers);
+        return;
+    }
+    d.advance(pump, &m, clock.io());
+    try t.expect(m.reason == null and m.status == null and m.used == accepted);
+    d.slots[0].?.sink.reserve = Model.reserve;
+    m.pause = null;
+    clock.step(5, &d, pump, &m);
+    try t.expectEqualStrings("abc", m.received[0..m.used]);
+    try t.expect(m.finishes == 1 and m.polls == 0 and m.status == null);
+    clock.step(8, &d, pump, &m);
+    try t.expect(m.polls == 1 and m.reason == null and m.status == 204);
+}
+
+test "HTTP/1 sender EOF aborts a parked short fixed upload" {
+    for ([_][]const u8{ "", "ab" }) |body| try parkedHttp1Eof(false, body, "", false, false);
+}
+
+test "HTTP/1 sender EOF aborts parked incomplete chunks and trailers" {
+    for ([_][]const u8{ "3\r\nab", "3\r\nabc\r\n", "1\r\na\r\n2\r\nbc\r\n0\r\nX-End: yes\r\n" }) |body|
+        try parkedHttp1Eof(true, body, "", false, false);
+}
+
+test "HTTP/1 sender EOF detects truncation after a partial grant" {
+    try parkedHttp1Eof(false, "ab", "", true, false);
+    try parkedHttp1Eof(true, "3\r\nab", "", true, false);
+}
+
+test "HTTP/1 sender EOF preserves parked payload, filter input and deferred finish" {
+    for ([_]bool{ false, true }) |partial| {
+        try parkedHttp1Eof(false, "abc", "", partial, true);
+        try parkedHttp1Eof(false, "ab", "c", partial, true);
+        try parkedHttp1Eof(true, "3\r\nabc\r\n0\r\n\r\n", "", partial, true);
+        try parkedHttp1Eof(true, "2\r\nab\r\n1;x=y\r", "\nc\r\n0\r\nX-End: yes\r\n\r\n", partial, true);
+    }
+}
+
+test "HTTP/1 sender EOF before the first turn needs no reservation" {
+    const pump = try t.allocator.create(http.HttpPump(1, 2));
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{});
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(uploadsOnly);
+    const conn = try pump.openConn(1);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(conn, postHead ++ "Content-Length: 3\r\n\r\nab", 1);
+    var d: Driver(1) = .{};
+    var m: Model = .{};
+    d.dispatch(pump, &m, t.io, null, pump.pollEvent().?.http_request, &.{}, 0, false);
+    pump.slots[0].peer_read_eof = true;
+    d.advance(pump, &m, t.io);
+    try t.expect(m.offers == 0 and m.reason == .invalid_body and m.status == 400);
+}
+
+test "HTTP/1 sender EOF leaves a full chunk buffered until a grant makes room for its terminator" {
+    const pump = try t.allocator.create(http.HttpPump(1, 2));
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{});
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(uploadsOnly);
+    const conn = try pump.openConn(1);
+    _ = pump.pollEvent();
+    const head = std.fmt.comptimePrint(postHead ++ "Transfer-Encoding: chunked\r\n\r\n{x}\r\n", .{transport.req_buf_bytes});
+    _ = try pump.feedRaw(conn, head, 1);
+    const ev = pump.pollEvent().?.http_request;
+    try t.expect(pump.advanceRequestFraming(ev) == null);
+    var payload: [transport.req_buf_bytes]u8 = @splat('a');
+    try t.expectEqual(payload.len, try pump.feedRaw(conn, &payload, 2));
+    const slot = &pump.slots[0];
+    const end = "\r\n0\r\n\r\n";
+    try t.expectEqual(end.len, slot.filter.feedRaw(end));
+    slot.peer_read_eof = true;
+    try t.expect(pump.advanceRequestFraming(ev) == null);
+    try t.expectEqual(payload.len, slot.req_body_decoder.chunk_remaining);
+    try t.expectEqual(payload.len, pump.readRequestBody(conn, 0, &payload).bytes);
+    try t.expectEqual(transport.RequestBodyRead.eof, pump.advanceRequestFraming(ev).?);
+}

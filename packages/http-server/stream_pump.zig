@@ -128,7 +128,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             req_spans: ?http_wire.ParsedRequestSpans = null,
             req_body_started: bool = false,
             req_local_buffered_only: bool = false,
-            req_body_chunked: bool = false,
+            req_body_framing: enum { fixed, chunked, chunked_verified } = .fixed,
             req_body_eof: bool = false,
             req_body_err: bool = false,
             req_body_off: u32 = 0,
@@ -236,7 +236,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 self.req_head_consumed = false;
                 self.req_body_started = false;
                 self.req_local_buffered_only = false;
-                self.req_body_chunked = false;
+                self.req_body_framing = .fixed;
                 self.req_body_eof = false;
                 self.req_body_err = false;
                 self.req_body_off = 0;
@@ -1368,7 +1368,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             } else {
                 if (slot.mode != .http1 or slot.http1_sequence != ev.http1_sequence) return false;
                 if (slot.req_body_err or slot.req_body_eof or slot.peer_read_eof or
-                    slot.req_body_off < slot.req_len or (!slot.req_body_chunked and slot.req_body_remaining == 0)) return true;
+                    slot.req_body_off < slot.req_len or (slot.req_body_framing == .fixed and slot.req_body_remaining == 0)) return true;
             }
             return filterPending(slot) and (ev.stream_id == 0 or (self.ev_count < max_events and !slot.hasReadyH2Stream()));
         }
@@ -1408,9 +1408,41 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             if (slot.mode != .http1 or slot.http1_sequence != ev.http1_sequence) return .err;
             if (!slot.req_body_streaming or slot.req_body_err) return .err;
             if (slot.req_body_eof) return .eof;
-            if (!slot.req_body_chunked) return if (slot.req_body_remaining == 0) .eof else null;
-            if (!self.requestBodyReady(ev)) return if (slot.req_body_started) .would_block else null;
-            return io_ops.advanceChunkFraming(slot);
+            if (slot.req_body_framing == .fixed) {
+                if (slot.req_body_remaining == 0) return .eof;
+            } else {
+                if (!self.requestBodyReady(ev)) return if (slot.req_body_started) .would_block else null;
+                if (io_ops.advanceChunkFraming(slot)) |result| return result;
+            }
+            if (!slot.peer_read_eof or slot.req_body_framing == .chunked_verified) return null;
+            if (filterPending(slot)) {
+                io_ops.fillBody(slot);
+                if (filterPending(slot)) return null;
+            }
+            const unread = slot.req_buf[slot.req_body_off..slot.req_len];
+            if (slot.req_body_framing == .fixed) {
+                if (slot.req_body_remaining <= unread.len) return null;
+            } else if (completeChunks(slot.req_body_decoder, unread)) {
+                slot.req_body_framing = .chunked_verified;
+                return null;
+            }
+            slot.req_body_err = true;
+            return .err;
+        }
+
+        // Probe a decoder snapshot at payload boundaries without copying or granting data.
+        fn completeChunks(decoder: http_wire.ChunkedDecoder, unread: []const u8) bool {
+            var probe = decoder;
+            var rest = unread;
+            while (probe.state == .chunk_data) {
+                if (probe.chunk_remaining > rest.len) return false;
+                rest = rest[probe.chunk_remaining..];
+                probe.chunk_remaining = 0;
+                probe.state = .chunk_data_cr;
+                const step = probe.feed(rest, &.{}) catch return false;
+                rest = rest[step.consumed..];
+            }
+            return probe.isDone();
         }
 
         pub fn readRequestBody(self: *Self, conn_id: ConnId, stream_id: i32, dst: []u8) RequestBodyRead {
