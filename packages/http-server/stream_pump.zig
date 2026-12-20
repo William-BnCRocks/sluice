@@ -298,6 +298,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         slot_hint: [max_conns]u16 = @splat(0),
         h2_early_windows: [h2_early_capacity]wire.H2EarlyWindow = @splat(.{}),
         h2_uploads: [if (use_h2) @min(max_conns * h2_streams_max, 32) else 0]wire.H2UploadBlock = @splat(.{}),
+        upload_watches: if (use_h2) std.DoublyLinkedList else void = if (use_h2) .{} else {},
         h2_early_rejections: u64 = 0,
         active_conns: u32 = 0,
         accept_enabled: bool = true,
@@ -377,6 +378,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.stream_request_bodies = false;
             self.application_body_policy = null;
             self.stream_h2_at_headers = null;
+            if (comptime use_h2) self.upload_watches = .{};
             self.h2_early_rejections = 0;
             for (&self.h2_early_windows) |*window| window.* = .{};
             for (&self.h2_uploads) |*block| block.occupied = false;

@@ -1482,3 +1482,91 @@ test "HTTP/2 END_STREAM upload admission respects the original deadline" {
         try AdmissionProbe.check(pump, ns, false);
     }
 }
+
+const RetirementApp = struct {
+    first: Model = .{ .pause = .{ .until_ns = std.math.maxInt(i64) } },
+    sibling: Model = .{},
+    opens: usize = 0,
+    released_before_open: bool = false,
+    rejected: ?u16 = null,
+
+    pub fn openUpload(self: *@This(), raw: []const u8, cert: ?*const @import("tls").PeerCert, ns: i64, ctx: ?*anyopaque, scratch: []u8, length: ?u64, available: bool) upload.Admission {
+        self.opens += 1;
+        if (self.opens == 1) return self.first.openUpload(raw, cert, ns, ctx, scratch, length, available);
+        self.released_before_open = self.first.reason != null and self.first.status != null;
+        const admission = self.sibling.openUpload(raw, cert, ns, ctx, scratch, length, available);
+        if (admission == .reject) self.rejected = admission.reject.response.status;
+        return admission;
+    }
+
+    pub fn recordUpload(self: *@This(), trace: ?@import("telemetry").TraceContext, start: i64, end: i64, status: u16) void {
+        const m = if (self.first.status == null) &self.first else &self.sibling;
+        m.recordUpload(trace, start, end, status);
+    }
+
+    pub fn dispatchRawWithContext(_: *@This(), _: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8) http.Response {
+        unreachable;
+    }
+};
+
+const shortEnd = "\x00\x00\x01\x00\x01\x00\x00\x00\x01x";
+const resetOne = "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00";
+
+fn checkRetirement(tail: []const u8, expected: ?upload.AbortReason, advance_first: bool) !void {
+    if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    const pump = try t.allocator.create(EndPump);
+    defer t.allocator.destroy(pump);
+    const conn = try openEndPump(pump, postThree);
+    defer pump.deinit();
+    var d: Driver(1) = .{};
+    var app: RetirementApp = .{};
+    var clock: Clock = .{};
+    const io = clock.io();
+    defer d.cancelAll(&app, io);
+    const first = pump.pollEvent().?.http_request;
+    d.dispatch(pump, &app, io, null, first, &.{}, 100, false);
+    d.advance(pump, &app, io);
+    try t.expect(app.first.offers == 1 and d.active == 1);
+    if (tail.len != 0) try t.expectEqual(tail.len, try pump.feedRaw(conn, tail, 1));
+    try t.expectEqual(expected == null, pump.isRequestLive(first));
+
+    const sibling = "\x00\x00\x06\x01\x04\x00\x00\x00\x03\x83\x87\x84\x01\x01x" ++
+        "\x00\x00\x01\x00\x01\x00\x00\x00\x03y";
+    try t.expectEqual(sibling.len, try pump.feedRaw(conn, sibling, 1));
+    const next = pump.pollEvent().?.http_request;
+    try t.expect(next.stream_id == 3 and pump.isRequestLive(next));
+    if (advance_first) d.advance(pump, &app, io);
+    d.dispatch(pump, &app, io, null, next, &.{}, 100, false);
+    try t.expectEqual(2, app.opens);
+    try t.expectEqual(if (expected == null) @as(?u16, 503) else null, app.rejected);
+    try t.expectEqual(expected, app.first.reason);
+    try t.expectEqual(expected != null, app.released_before_open);
+    try t.expectEqual(1, d.active);
+    if (expected == null) {
+        try t.expect(pump.isRequestLive(first) and app.first.status == null);
+        try t.expectEqual(101, d.slots[0].?.deadline);
+        try t.expectEqual(1, app.first.offers);
+        try t.expectEqual(1, d.slots[0].?.ev.stream_id);
+        return;
+    }
+    try t.expectEqual(if (expected == .invalid_body) @as(u16, 400) else 499, app.first.status.?);
+    d.advance(pump, &app, io);
+    d.advance(pump, &app, io);
+    try t.expect(d.active == 0 and app.first.finishes == 0 and app.sibling.reason == null);
+    try t.expectEqual(201, app.sibling.status.?);
+    try t.expectEqualStrings("y", app.sibling.received[0..app.sibling.used]);
+}
+
+test "HTTP/2 admission retires a peer reset before opening a sibling" {
+    try checkRetirement(resetOne ++ "\x08", .disconnected, false);
+    try checkRetirement(resetOne ++ "\x01", .disconnected, false);
+}
+
+test "HTTP/2 short END_STREAM remains invalid after stream slot reuse" {
+    try checkRetirement(shortEnd, .invalid_body, true);
+    try checkRetirement(emptyEnd, .invalid_body, false);
+}
+
+test "HTTP/2 full admission leaves a live parked upload alone" {
+    try checkRetirement("", null, false);
+}
