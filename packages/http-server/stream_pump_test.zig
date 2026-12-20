@@ -2073,6 +2073,39 @@ test "HttpPump keeps the original deadline when a direct or delegated stream ret
     }
 }
 
+test "HttpPump keeps chunked framing after EOF verification and clears it on slot reuse" {
+    const t = std.testing;
+    var pump = try HttpPump(1, 2).init(t.io, .{});
+    defer pump.deinit();
+    pump.setStreamRequestBodies(true);
+    const slot = &pump.slots[0];
+    const head = "PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n";
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(cid, head ++ "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n", 1);
+    const ev = pump.pollEvent().?.http_request;
+    try t.expect(slot.req_body_chunked);
+    try t.expect(!slot.req_body_chunks_verified);
+    slot.peer_read_eof = true;
+    try t.expect(pump.advanceRequestFraming(ev) == null);
+    try t.expect(slot.req_body_chunked and slot.req_body_chunks_verified);
+    var buf: [2]u8 = undefined;
+    try t.expectEqual(2, pump.readRequestBody(cid, 0, &buf).bytes);
+    try t.expectEqualStrings("ab", &buf);
+    try t.expect(pump.readRequestBody(cid, 0, &buf) == .eof);
+    pump.closeConn(cid);
+    _ = pump.pollEvent();
+
+    const next = try pump.openConn(2);
+    _ = pump.pollEvent();
+    try t.expect(!slot.req_body_chunked and !slot.req_body_chunks_verified);
+    _ = try pump.feedRaw(next, head ++ "Content-Length: 2\r\n\r\na", 3);
+    const fixed = pump.pollEvent().?.http_request;
+    try t.expect(!slot.req_body_chunked);
+    slot.peer_read_eof = true;
+    try t.expect(pump.advanceRequestFraming(fixed).? == .err);
+}
+
 test "HttpPump stops the HTTP/1 read deadline at body EOF and starts afresh on reuse" {
     const t = std.testing;
     const head = "PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n";
@@ -2085,6 +2118,7 @@ test "HttpPump stops the HTTP/1 read deadline at body EOF and starts afresh on r
         _ = try pump.feedRaw(cid, head ++ body, 10);
         const first = pump.pollEvent().?.http_request;
         try t.expect(first.body_streaming);
+        try t.expectEqual(first.content_length == null, pump.slots[0].req_body_chunked);
         var buf: [64]u8 = undefined;
         try t.expectEqual(2, pump.readRequestBody(cid, 0, &buf).bytes);
         try t.expect(pump.readRequestBody(cid, 0, &buf) == .eof);
@@ -2095,6 +2129,7 @@ test "HttpPump stops the HTTP/1 read deadline at body EOF and starts afresh on r
         _ = pump.drainRaw(cid, &buf);
         _ = try pump.feedRaw(cid, head ++ "Content-Length: 2\r\n\r\n", 150);
         const next = pump.pollEvent().?.http_request;
+        try t.expect(!pump.slots[0].req_body_chunked);
         try t.expect(!pump.isRequestLive(first));
         try t.expectEqual(0, pump.tick(249));
         try t.expect(pump.isRequestLive(next));

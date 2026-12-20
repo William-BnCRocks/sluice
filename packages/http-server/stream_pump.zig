@@ -138,7 +138,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             req_spans: ?http_wire.ParsedRequestSpans = null,
             req_body_started: bool = false,
             req_local_buffered_only: bool = false,
-            req_body_framing: enum { fixed, chunked, chunked_verified } = .fixed,
+            req_body_chunked: bool = false,
+            req_body_chunks_verified: bool = false,
             req_body_eof: bool = false,
             req_body_err: bool = false,
             req_body_off: u32 = 0,
@@ -246,7 +247,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 self.req_head_consumed = false;
                 self.req_body_started = false;
                 self.req_local_buffered_only = false;
-                self.req_body_framing = .fixed;
+                self.req_body_chunked = false;
+                self.req_body_chunks_verified = false;
                 self.req_body_eof = false;
                 self.req_body_err = false;
                 self.req_body_off = 0;
@@ -1427,7 +1429,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             } else {
                 if (slot.mode != .http1 or slot.http1_sequence != ev.http1_sequence) return false;
                 if (slot.req_body_err or slot.req_body_eof or slot.peer_read_eof or
-                    slot.req_body_off < slot.req_len or (slot.req_body_framing == .fixed and slot.req_body_remaining == 0)) return true;
+                    slot.req_body_off < slot.req_len or (!slot.req_body_chunked and slot.req_body_remaining == 0)) return true;
             }
             return filterPending(slot) and (ev.stream_id == 0 or (self.ev_count < max_events and !slot.hasReadyH2Stream()));
         }
@@ -1473,22 +1475,22 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             if (slot.mode != .http1 or slot.http1_sequence != ev.http1_sequence) return .err;
             if (!slot.req_body_streaming or slot.req_body_err) return .err;
             if (slot.req_body_eof) return .eof;
-            if (slot.req_body_framing == .fixed) {
+            if (!slot.req_body_chunked) {
                 if (slot.req_body_remaining == 0) return .eof;
             } else {
                 if (!self.requestBodyReady(ev)) return if (slot.req_body_started) .would_block else null;
                 if (io_ops.advanceChunkFramingWithProgress(slot, consumed)) |result| return result;
             }
-            if (!slot.peer_read_eof or slot.req_body_framing == .chunked_verified) return null;
+            if (!slot.peer_read_eof or slot.req_body_chunks_verified) return null;
             if (filterPending(slot)) {
                 io_ops.fillBody(slot);
                 if (filterPending(slot)) return null;
             }
             const unread = slot.req_buf[slot.req_body_off..slot.req_len];
-            if (slot.req_body_framing == .fixed) {
+            if (!slot.req_body_chunked) {
                 if (slot.req_body_remaining <= unread.len) return null;
             } else if (completeChunks(slot.req_body_decoder, unread)) {
-                slot.req_body_framing = .chunked_verified;
+                slot.req_body_chunks_verified = true;
                 return null;
             }
             slot.req_body_err = true;

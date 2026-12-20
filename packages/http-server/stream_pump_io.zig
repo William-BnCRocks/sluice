@@ -548,9 +548,8 @@ pub fn Ops(comptime Self: type) type {
                 return error.InvalidStreamState;
             }
             const body_off = slot.req_body_off;
-            const is_chunked = slot.req_body_framing != .fixed;
             const maybe_cl = slot.req_body_content_length;
-            if (!is_chunked) {
+            if (!slot.req_body_chunked) {
                 const cl = maybe_cl orelse 0;
                 if (cl > self.cfg.max_body_bytes or @as(u64, body_off) + cl > slot.req_buf.len) {
                     return error.PayloadTooLarge;
@@ -614,7 +613,7 @@ pub fn Ops(comptime Self: type) type {
         }
 
         fn readBody(slot: *ConnSlot, dst: []u8, consumed: ?*bool) RequestBodyRead {
-            assert(dst.len != 0 or slot.req_body_framing != .fixed);
+            assert(dst.len != 0 or slot.req_body_chunked);
             if (slot.req_body_off > 0 and slot.req_body_off == slot.req_len) {
                 slot.req_head_consumed = true;
                 slot.req_body_off = 0;
@@ -629,7 +628,7 @@ pub fn Ops(comptime Self: type) type {
 
             fillBody(slot);
 
-            if (slot.req_body_framing != .fixed) {
+            if (slot.req_body_chunked) {
                 if (slot.req_body_eof) return .eof;
                 // A refill after framing alone may already contain the next payload.
                 while (slot.req_body_off < slot.req_len) {
@@ -1061,7 +1060,8 @@ pub fn Ops(comptime Self: type) type {
             const slot = &self.slots[idx];
             slot.req_chunked = false;
             slot.req_body_streaming = true;
-            slot.req_body_framing = if (length == null) .chunked else .fixed;
+            slot.req_body_chunked = length == null;
+            slot.req_body_chunks_verified = false;
             slot.req_body_off = body_off;
             slot.req_body_remaining = length orelse 0;
             slot.req_body_content_length = length;
@@ -1424,7 +1424,7 @@ pub fn Ops(comptime Self: type) type {
                     }
                 }
                 const h1_streaming_need_read = slot.mode == .http1 and slot.req_body_streaming and !slot.req_body_eof and !slot.req_body_err and slot.req_len < slot.req_buf.len and
-                    (self.application_body_policy == null or slot.req_body_framing != .fixed or slot.req_body_remaining > slot.req_len - slot.req_body_off);
+                    (self.application_body_policy == null or slot.req_body_chunked or slot.req_body_remaining > slot.req_len - slot.req_body_off);
                 const watch_reuse = slot.http1_reuse != .disabled and !slot.http1_extra_input;
                 // During an upgrade, keep polling for client EOF. Any early
                 // application data remains bounded by the filter's RX capacity.
