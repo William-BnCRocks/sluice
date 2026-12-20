@@ -914,6 +914,7 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
             });
             defer pump.deinit();
             pump.setStreamRequestBodies(true);
+            pump.delegateHttp1StreamedBodyDeadline();
 
             const n_workers = std.math.clamp(self.cfg.worker_count, 1, limits.max_workers);
             for (0..n_workers) |i| {

@@ -709,7 +709,10 @@ fn runOwned(allocator: std.mem.Allocator, io: std.Io, config: Config, storage: R
     const require_client_cert = cacert_pem_path != null or mtls_provisioned_dir != null;
     const body_policy = state.ServerPump.H2BodyPolicy.bind(state.Routing, routing, dispatch.streamH2AtHeaders);
     pump.setStreamRequestBodies(routing.queued_origins != null);
-    if (routing.queued_origins != null) pump.stream_h2_at_headers = &body_policy;
+    if (routing.queued_origins != null) {
+        pump.delegateHttp1StreamedBodyDeadline();
+        pump.stream_h2_at_headers = &body_policy;
+    }
     if (proxy_v2) {
         pump.setProxyV2Mode(.required);
         // Trust loopback proxy peers (127.0.0.0/8) on the local listener by default.

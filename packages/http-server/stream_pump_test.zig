@@ -1929,6 +1929,120 @@ test "HttpPump enforces absolute request deadline against slow-drip client while
     pump.closeConn(new_id);
 }
 
+test "HttpPump times incomplete HTTP/1 streams from the first read despite body progress" {
+    const t = std.testing;
+    inline for (.{ false, true }) |chunked| {
+        var pump = try HttpPump(1, 1).init(t.io, .{
+            .idle_timeout_ns = 60,
+            .request_timeout_ns = 150,
+            .max_body_bytes = if (chunked) 1 else 8,
+        });
+        defer pump.deinit();
+        pump.setStreamRequestBodies(true);
+        const cid = try pump.openConn(0);
+        _ = try pump.feedRaw(cid, "PUT / HTTP/1.1\r\nHost: x\r\n", 10);
+        if (chunked) {
+            _ = try pump.feedRaw(cid, "Transfer-Encoding: chunked\r\n\r\n5\r\na", 30);
+            _ = try pump.feedRaw(cid, "b", 50);
+        } else {
+            _ = try pump.feedRaw(cid, "Content-Length: 5\r\nExpect: 100-continue\r\n\r\n", 50);
+        }
+        try t.expect(pump.pollEvent().? == .connected);
+        const ev = pump.pollEvent().?.http_request;
+        try t.expect(ev.body_streaming);
+        var buf: [64]u8 = undefined;
+        if (chunked) {
+            const n = pump.readRequestBody(cid, 0, &buf).bytes;
+            try t.expectEqualStrings("ab", buf[0..n]);
+        } else {
+            pump.sendInterimContinue(cid, 0);
+            try t.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", buf[0..pump.drainRaw(cid, &buf)]);
+        }
+        for ([_]i64{ 90, 130 }) |now| {
+            _ = try pump.feedRaw(cid, "c", now);
+            try t.expectEqual(1, pump.readRequestBody(cid, 0, &buf).bytes);
+            try t.expectEqual(0, pump.tick(now));
+        }
+        try t.expectEqual(0, pump.tick(159));
+        try t.expectEqual(1, pump.tick(160));
+        const closed = pump.pollEvent().?.closed;
+        try t.expectEqual(cid, closed.conn_id);
+        try t.expectEqual(CloseReason.request_timeout, closed.reason);
+        try t.expect(!pump.isRequestLive(ev));
+    }
+}
+
+test "HttpPump keeps the original deadline when a direct stream returns to buffering" {
+    const t = std.testing;
+    var pump = try HttpPump(1, 2).init(t.io, .{ .request_timeout_ns = 100 });
+    defer pump.deinit();
+    pump.setStreamRequestBodies(true);
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(cid, "PUT / HTTP/1.1\r\nHost: x\r\n", 10);
+    _ = try pump.feedRaw(cid, "Expect: 100-continue\r\nContent-Length: 2\r\n\r\n", 50);
+    try t.expect(pump.pollEvent().?.http_request.body_streaming);
+    try pump.continueAndBufferRequest(cid, 0);
+    _ = try pump.feedRaw(cid, "a", 90);
+    try t.expectEqual(0, pump.tick(109));
+    try t.expectEqual(1, pump.tick(110));
+    try t.expectEqual(CloseReason.request_timeout, pump.pollEvent().?.closed.reason);
+}
+
+test "HttpPump stops the HTTP/1 read deadline at body EOF and starts afresh on reuse" {
+    const t = std.testing;
+    const head = "PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n";
+    inline for (.{ "Content-Length: 2\r\n\r\nab", "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n" }) |body| {
+        var pump = try HttpPump(1, 2).init(t.io, .{ .request_timeout_ns = 100 });
+        defer pump.deinit();
+        pump.setStreamRequestBodies(true);
+        const cid = try pump.openConn(0);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(cid, head ++ body, 10);
+        const first = pump.pollEvent().?.http_request;
+        try t.expect(first.body_streaming);
+        var buf: [64]u8 = undefined;
+        try t.expectEqual(2, pump.readRequestBody(cid, 0, &buf).bytes);
+        try t.expect(pump.readRequestBody(cid, 0, &buf) == .eof);
+        try t.expectEqual(0, pump.tick(120));
+        try t.expect(pump.isRequestLive(first));
+        try pump.beginReusablePushResponseHead(cid, "HTTP/1.1 204 No Content\r\n\r\n", false, true);
+        try pump.finishPushResponse(cid, 0);
+        _ = pump.drainRaw(cid, &buf);
+        _ = try pump.feedRaw(cid, head ++ "Content-Length: 2\r\n\r\n", 150);
+        const next = pump.pollEvent().?.http_request;
+        try t.expect(!pump.isRequestLive(first));
+        try t.expectEqual(0, pump.tick(249));
+        try t.expect(pump.isRequestLive(next));
+        try t.expectEqual(1, pump.tick(250));
+    }
+}
+
+test "HttpPump leaves delegated and disabled HTTP/1 streams live past the read deadline" {
+    const t = std.testing;
+    for ([_]enum { delegated, application, disabled }{ .delegated, .application, .disabled }) |mode| {
+        var pump = try HttpPump(1, 2).init(t.io, .{ .request_timeout_ns = if (mode == .disabled) 0 else 100 });
+        defer pump.deinit();
+        pump.setStreamRequestBodies(true);
+        switch (mode) {
+            .delegated => pump.delegateHttp1StreamedBodyDeadline(),
+            .application => pump.setApplicationBodyPolicy(streamUploads),
+            .disabled => {},
+        }
+        const cid = try pump.openConn(0);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(cid, "PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\na", 10);
+        const ev = pump.pollEvent().?.http_request;
+        try t.expect(ev.body_streaming);
+        try t.expectEqual(0, pump.tick(200));
+        try t.expect(pump.isRequestLive(ev));
+        _ = try pump.feedRaw(cid, "b", 210);
+        var buf: [2]u8 = undefined;
+        try t.expectEqual(2, pump.readRequestBody(cid, 0, &buf).bytes);
+        try t.expectEqualStrings("ab", &buf);
+    }
+}
+
 test "HttpPump clears request read deadline once complete request arrives so streaming response is not truncated" {
     const io = std.testing.io;
     var pump = try HttpPump(2, 16).init(io, .{

@@ -316,6 +316,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         handover_draining: bool = false,
         upload_draining: bool = false,
         stream_request_bodies: bool = false,
+        http1_streamed_body_deadline_delegated: bool = false,
         application_body_policy: ?*const fn ([]const u8, []const u8) bool = null,
         stream_h2_at_headers: ?*const H2BodyPolicy = null,
         next_conn_id: ConnId = 1,
@@ -386,6 +387,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.h2_cbs = h2_cbs;
             self.proxy_v2_mode = .off;
             self.stream_request_bodies = false;
+            self.http1_streamed_body_deadline_delegated = false;
             self.application_body_policy = null;
             self.stream_h2_at_headers = null;
             self.upload_notice = null;
@@ -548,9 +550,15 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.stream_request_bodies = enabled;
         }
 
+        /// Call before accepting connections when the consumer enforces its own HTTP/1 body deadlines.
+        pub fn delegateHttp1StreamedBodyDeadline(self: *Self) void {
+            self.http1_streamed_body_deadline_delegated = true;
+        }
+
         /// Install before negotiation. The selector borrows the wire method and target including query.
         pub fn setApplicationBodyPolicy(self: *Self, select: *const fn ([]const u8, []const u8) bool) void {
             self.application_body_policy = select;
+            self.delegateHttp1StreamedBodyDeadline();
         }
 
         pub fn applicationRequestStartedNs(self: *const Self, ev: HttpRequestEvent) i64 {
@@ -1268,7 +1276,10 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         }
                     } else if (slot.mode == .http1) {
                         if (slot.request_started_ns) |started_ns| {
-                            if (!slot.hasPendingH1Request() and (now_ns -| started_ns) >= self.cfg.request_timeout_ns) {
+                            const reading_stream = slot.request_dispatched and slot.req_body_streaming and
+                                !slot.req_body_eof and !slot.req_body_err and slot.body_stream == .none and
+                                !self.http1_streamed_body_deadline_delegated;
+                            if ((!slot.hasPendingH1Request() or reading_stream) and (now_ns -| started_ns) >= self.cfg.request_timeout_ns) {
                                 self.releaseSlot(slot, true, .request_timeout);
                                 self.rr_cursor = @intCast((idx + 1) % max_conns);
                                 evicted += 1;
