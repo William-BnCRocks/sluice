@@ -576,7 +576,7 @@ pub fn Ops(comptime Self: type) type {
             const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
-            if (self.draining or (self.handover_draining and cb_ctx.last_accepted_stream_id != 0)) {
+            if (self.draining or self.upload_draining or (self.handover_draining and cb_ctx.last_accepted_stream_id != 0)) {
                 if (slot.h2_sess) |hs| {
                     _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
                 }
@@ -613,6 +613,7 @@ pub fn Ops(comptime Self: type) type {
             const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
             const self = cb_ctx.pump orelse return 0;
             const slot = &self.slots[cb_ctx.slot_idx];
+            if (self.upload_draining) return 0;
             if (self.draining) {
                 if (slot.findH2Stream(frame.*.hd.stream_id)) |existing| {
                     if (!existing.request_dispatched and !existing.request_ready) {

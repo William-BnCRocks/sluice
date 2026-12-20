@@ -303,6 +303,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         accept_enabled: bool = true,
         draining: bool = false,
         handover_draining: bool = false,
+        upload_draining: bool = false,
         stream_request_bodies: bool = false,
         application_body_policy: ?*const fn ([]const u8, []const u8) bool = null,
         stream_h2_at_headers: ?*const H2BodyPolicy = null,
@@ -439,6 +440,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.accept_enabled = true;
             self.draining = false;
             self.handover_draining = false;
+            self.upload_draining = false;
             self.ev_head = 0;
             self.ev_count = 0;
             self.events_dropped = 0;
@@ -622,6 +624,31 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
         }
 
+        /// Stop new H2 requests while dispatched uploads still need inbound DATA.
+        pub fn beginUploadDrain(self: *Self) void {
+            self.stopAccepting();
+            if (comptime !use_h2) return;
+            if (self.upload_draining) return;
+            self.upload_draining = true;
+            for (&self.slots) |*slot| {
+                if (slot.active and slot.mode == .http2) self.refuseIncompleteH2(slot);
+            }
+        }
+
+        fn refuseIncompleteH2(self: *Self, slot: *ConnSlot) void {
+            var reset_any = false;
+            for (&slot.h2_streams) |*st| {
+                if (!st.active or st.request_dispatched or st.request_ready) continue;
+                if (slot.h2_sess) |hs| {
+                    _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, st.stream_id, c.NGHTTP2_REFUSED_STREAM);
+                    reset_any = true;
+                }
+                h2_ops.discardEarly(self, slot, st.stream_id);
+                st.reset();
+            }
+            if (reset_any) h2_ops.flushH2Tx(self, slot);
+        }
+
         /// Stops accepting new connections and closes idle slots that have no in-flight
         /// request or pending response bytes, while allowing partially received HTTP/1.1
         /// requests and active responses to finish within the drain window.
@@ -632,21 +659,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (!slot.active) continue;
                 if (comptime use_h2) {
                     if (slot.mode == .http2) {
-                        var reset_any = false;
-                        for (&slot.h2_streams) |*st| {
-                            if (st.active and !st.request_dispatched and !st.request_ready) {
-                                if (slot.h2_sess) |hs| {
-                                    _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, st.stream_id, c.NGHTTP2_REFUSED_STREAM);
-                                    reset_any = true;
-                                }
-                                h2_ops.discardEarly(self, slot, st.stream_id);
-                                st.reset();
-                            }
-                        }
-                        if (reset_any) {
-                            h2_ops.flushH2Tx(self, slot);
-                            if (!slot.active) continue;
-                        }
+                        self.refuseIncompleteH2(slot);
+                        if (!slot.active) continue;
                     }
                 }
                 slot.retained_for_drain = (slot.mode == .http1 and !slot.peer_read_eof and !slot.hasPendingH1Request() and slot.req_len > 0);
@@ -3122,4 +3136,51 @@ test "application HTTP/2 reset retires a paused upload without losing its siblin
     try t.expectEqualStrings("b", buf[0..pump.readRequestBody(cid, 3, &buf).bytes]);
     try t.expectEqual(RequestBodyRead.eof, pump.readRequestBody(cid, 3, &buf));
     try pump.respondStream(cid, 3, &.{ .status = 204 });
+}
+
+test "upload drain preserves admitted H2 DATA across cancelled buffered siblings" {
+    if (comptime !build_options.enable_h2) return;
+    const t = std.testing;
+    const h = ApplicationH2;
+    for ([_]bool{ false, true }) |drain| {
+        var pump: h.Pump = undefined;
+        const cid = try h.open(&pump);
+        defer pump.deinit();
+        var buf: [256]u8 = undefined;
+        _ = pump.drainRaw(cid, &buf);
+        const post = "\x00\x00\x06\x01\x04\x00\x00\x00";
+        const fields = "\x83\x87\x84\x01\x01x";
+        const cancel = "\x00\x00\x04\x03\x00\x00\x00\x00";
+        const code = "\x00\x00\x00\x08";
+        _ = try pump.feedRaw(cid, h.ack ++ h.upload ++ post ++ "\x03" ++ fields, 2);
+        const ev = pump.pollEvent().?.http_request;
+        try t.expect(ev.body_streaming and ev.stream_id == 1);
+        try t.expect(pump.slots[0].findH2Stream(3) != null);
+        if (drain) pump.beginUploadDrain() else pump.stopAccepting();
+        _ = try pump.feedRaw(cid, post ++ "\x05" ++ fields ++ post ++ "\x07" ++ fields, 3);
+        _ = try pump.feedRaw(cid, cancel ++ "\x05" ++ code ++ cancel ++ "\x07" ++ code, 4);
+        if (!drain) {
+            try t.expectEqual(CloseReason.request_timeout, pump.pollEvent().?.closed.reason);
+            continue;
+        }
+        try t.expect(pump.isRequestLive(ev));
+        try t.expectEqual(0, pump.slots[0].h2_stream_timeouts);
+        try t.expect(pump.slots[0].findH2Stream(3) == null);
+        const get = "\x00\x00\x06\x01\x05\x00\x00\x00\x09\x82\x87\x84\x01\x01x";
+        _ = try pump.feedRaw(cid, get ++ h.end, 5);
+        try t.expect(pump.pollEvent() == null);
+        const resets = buf[0..pump.drainRaw(cid, &buf)];
+        for ([_]u8{ 3, 5, 7, 9 }) |id| {
+            var refused = "\x00\x00\x04\x03\x00\x00\x00\x00\x00\x00\x00\x00\x07".*;
+            refused[8] = id;
+            try t.expect(std.mem.indexOf(u8, resets, &refused) != null);
+        }
+        try t.expectEqualStrings("x", buf[0..pump.readRequestBody(cid, 1, &buf).bytes]);
+        try t.expectEqual(RequestBodyRead.eof, pump.readRequestBody(cid, 1, &buf));
+        try pump.respondStream(cid, 1, &.{ .status = 200, .body = .{ .slice = "done" } });
+        pump.beginDrain();
+        const data = "\x00\x00\x04\x00\x01\x00\x00\x00\x01done";
+        try t.expect(std.mem.endsWith(u8, buf[0..pump.drainRaw(cid, &buf)], data));
+        try t.expectEqual(0, pump.activeCount());
+    }
 }

@@ -571,7 +571,6 @@ fn runPump(
     assert(cfg.scratch_buf_bytes <= 256 * 1024);
     const idle_ns: i64 = @as(i64, @max(1000, cfg.read_timeout_ms)) * 1_000_000;
     const max_body: u32 = @min(cfg.max_body_bytes, http_server.stream_pump.req_buf_bytes);
-    const grace_ns: i64 = @as(i64, cfg.drain_grace_ms) * 1_000_000;
 
     if (cfg.handle_signals) {
         acquireServeShutdownSignals();
@@ -589,6 +588,28 @@ fn runPump(
     try pump.initInPlace(io, config);
     defer pump.deinit();
 
+    try servePump(pump, io, AppType, app, app_ctx, listener, cfg);
+}
+
+fn advanceDrain(pump: anytype, uploads: anytype, deadline_ns: i64) void {
+    if (@TypeOf(uploads) != void) {
+        uploads.drain_deadline_ns = deadline_ns;
+        if (uploads.active != 0) return pump.beginUploadDrain();
+    }
+    pump.beginDrain();
+}
+
+fn servePump(
+    pump: anytype,
+    io: std.Io,
+    comptime AppType: type,
+    app: *AppType,
+    app_ctx: ?*anyopaque,
+    listener: *core_io.os_driver.TcpListener,
+    cfg: ServeConfig,
+) !void {
+    const Pump = @TypeOf(pump.*);
+    const grace_ns: i64 = @as(i64, cfg.drain_grace_ms) * 1_000_000;
     const streaming = comptime streamsUploads(AppType);
     const Uploads = if (streaming) @import("upload_driver.zig").Driver(uploadCapacity(Pump, AppType.upload_capacity)) else void;
     const uploads = if (streaming) try std.heap.page_allocator.create(Uploads) else {};
@@ -614,12 +635,9 @@ fn runPump(
         const hit_max = (cfg.max_requests > 0 and handled >= cfg.max_requests);
 
         if (is_draining or hit_max or listener_invalid_draining) {
-            // beginDrain disables ingress even for dispatched request bodies.
-            const reading = streaming and uploads.active != 0;
-            if (reading) pump.stopAccepting() else pump.beginDrain();
             if (drain_deadline_ns == null) drain_deadline_ns = now_ns +| grace_ns;
-            if (streaming) uploads.drain_deadline_ns = drain_deadline_ns;
-            if (pump.activeCount() == 0 or (drain_deadline_ns != null and now_ns >= drain_deadline_ns.?)) {
+            advanceDrain(pump, uploads, drain_deadline_ns.?);
+            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) {
                 if (listener_invalid_draining and !is_draining and !hit_max) {
                     return error.AcceptFailed;
                 }
@@ -629,31 +647,83 @@ fn runPump(
 
         if (streaming) {
             uploads.poll(pump, io, listener, now_ns);
-            uploads.advance(pump, app, io);
         } else {
             pump.stepPoll(io, listener, 10, now_ns);
         }
+        if (drain_deadline_ns == null and pump.isListenerInvalid()) {
+            listener_invalid_draining = true;
+            drain_deadline_ns = now_ns +| grace_ns;
+            advanceDrain(pump, uploads, drain_deadline_ns.?);
+        }
+        if (streaming) uploads.advance(pump, app, io);
         while (pump.pollEvent()) |ev| {
             switch (ev) {
                 .http_request => |req_ev| {
                     if (streaming) {
                         const stopping = app.draining.load(.acquire) or listener_invalid_draining or
                             (cfg.max_requests != 0 and handled >= cfg.max_requests);
-                        uploads.dispatch(pump, app, io, app_ctx, req_ev, scratch_slice, config.request_timeout_ns, stopping);
+                        uploads.dispatch(pump, app, io, app_ctx, req_ev, scratch_slice, pump.cfg.request_timeout_ns, stopping);
+                        if (stopping) continue;
+                    } else if (listener_invalid_draining) {
+                        if (pump.isRequestLive(req_ev)) pump.respondStream(req_ev.conn_id, req_ev.stream_id, &http_server.draining_response) catch {};
+                        continue;
                     } else {
                         pump.dispatchApp(AppType, app, app_ctx, req_ev, scratch_slice) catch {};
                     }
                     handled += 1;
+                    // pollEvent can resume paused H2 reads before the next poll.
+                    if (streaming and handled == cfg.max_requests and uploads.active != 0) pump.beginUploadDrain();
                 },
                 else => {},
             }
         }
-        if (!is_draining and !hit_max and !listener_invalid_draining and pump.isListenerInvalid()) {
-            listener_invalid_draining = true;
-            if (streaming and uploads.active != 0) pump.stopAccepting() else pump.beginDrain();
-            if (drain_deadline_ns == null) {
-                drain_deadline_ns = now_ns + grace_ns;
-            }
+    }
+}
+
+test "upload listener dispatches buffered requests only while the listener is valid" {
+    const t = std.testing;
+    const App = http_server.Server(.{
+        .max_active_uploads = 1,
+        .routes = &.{
+            .{ .method = .GET, .path = "/", .handler = struct {
+                fn handle(ctx: *const http_server.RequestContext) http_server.Response {
+                    const calls: *usize = @ptrCast(@alignCast(ctx.app_ctx.?));
+                    calls.* += 1;
+                    return .{ .status = 200 };
+                }
+            }.handle },
+            http_server.streamRoute(.{ .method = .PUT, .path = "/", .max_body_bytes = 1, .open = struct {
+                fn open(_: *const http_server.RequestContext) http_server.upload.OpenResult {
+                    unreachable;
+                }
+            }.open }),
+        },
+    });
+    var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(t.io);
+    var invalid = listener;
+    invalid.server.socket.handle = core_io.poller.invalid_socket;
+    var calls: usize = 0;
+    const Case = enum { healthy, invalid, expired, draining };
+    for ([_]Case{ .healthy, .invalid, .expired, .draining }) |case| {
+        var app: App = .{};
+        if (case == .draining) app.beginDrain();
+        var pump = try PumpServer(2).Http.init(t.io, .{});
+        defer pump.deinit();
+        const ns: i64 = @intCast(std.Io.Clock.awake.now(t.io).nanoseconds);
+        for (0..2) |_| {
+            const cid = try pump.openConn(ns);
+            _ = try pump.feedRaw(cid, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", ns);
+        }
+        const result = servePump(&pump, t.io, App, &app, &calls, if (case == .healthy) &listener else &invalid, .{
+            .handle_signals = false,
+            .max_requests = 1,
+            .drain_grace_ms = if (case == .invalid) 10 else 0,
+        });
+        try t.expectEqual(1, calls);
+        switch (case) {
+            .healthy, .draining => try result,
+            .invalid, .expired => try t.expectError(error.AcceptFailed, result),
         }
     }
 }
