@@ -25,6 +25,48 @@ const c = stream_pump.c;
 const h2DataReadCb = stream_pump.h2DataReadCb;
 const normalizeDechunkedRequest = stream_pump.normalizeDechunkedRequest;
 
+/// Plaintext filter that selects HTTP/2 for prior-knowledge connections.
+pub const H2PlainFilter = struct {
+    pub const Config = PassThroughFilter.Config;
+    pub const Context = PassThroughFilter.Context;
+    pub const ConnState = struct {
+        inner: PassThroughFilter.ConnState = .{},
+        pub fn init(ctx: *Context) !@This() {
+            return .{ .inner = try PassThroughFilter.ConnState.init(ctx) };
+        }
+        pub fn deinit(self: *@This()) void {
+            self.inner.deinit();
+        }
+        pub fn feedRaw(self: *@This(), raw: []const u8) usize {
+            return self.inner.feedRaw(raw);
+        }
+        pub fn stepHandshake(_: *@This()) HandshakeResult {
+            return .ready;
+        }
+        pub fn selectedAlpn(_: *const @This()) []const u8 {
+            return "h2";
+        }
+        pub fn shutdown(self: *@This()) void {
+            self.inner.shutdown();
+        }
+        pub fn readPlain(self: *@This(), out: []u8) ReadResult {
+            return self.inner.readPlain(out);
+        }
+        pub fn writePlain(self: *@This(), plain: []const u8) void {
+            self.inner.writePlain(plain);
+        }
+        pub fn writePlainPartial(self: *@This(), plain: []const u8) !usize {
+            return self.inner.writePlainPartial(plain);
+        }
+        pub fn drainRaw(self: *@This(), out: []u8) usize {
+            return self.inner.drainRaw(out);
+        }
+        pub fn pendingRawBytes(self: *const @This()) usize {
+            return self.inner.pendingRawBytes();
+        }
+    };
+};
+
 test "respondRaw rejects oversized replies before consuming the request and copies exactly the limit" {
     var pump = try HttpPump(1, 8).init(std.testing.io, .{});
     defer pump.deinit();
@@ -528,6 +570,69 @@ fn readClosedResponse(client: *const core_io.os_driver.TcpStream, buf: []u8) ![]
         }
     }
     return error.ResponseTooLarge;
+}
+
+fn streamUploads(method: []const u8, _: []const u8) bool {
+    return std.mem.eql(u8, method, "PUT");
+}
+
+test "HttpPump accepts one client without an application policy and up to sixteen with one" {
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 32);
+    defer listener.close(io);
+    const pump = try std.testing.allocator.create(HttpPump(19, 20));
+    defer std.testing.allocator.destroy(pump);
+    try pump.initInPlace(io, .{});
+    defer pump.deinit();
+
+    var clients: [20]core_io.os_driver.TcpStream = undefined;
+    var count: usize = 0;
+    defer for (clients[0..count]) |*client| client.close(io);
+    for (&clients) |*client| {
+        client.* = try sendLiveRequest(listener.bound_addr, if (count == 0) "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n" else "");
+        count += 1;
+    }
+
+    pump.stepPoll(io, &listener, 1000, 0);
+    try std.testing.expectEqual(1, pump.activeCount());
+    try std.testing.expect(pump.pollEvent().? == .connected);
+    pump.setApplicationBodyPolicy(streamUploads);
+    _ = pump.stepPollWithWake(io, &listener, 1000, 1, 0, &.{});
+    try std.testing.expectEqual(17, pump.activeCount());
+    try std.testing.expect(pump.pollEvent().? == .http_request);
+    for (0..16) |_| try std.testing.expect(pump.pollEvent().? == .connected);
+
+    pump.stepPoll(io, &listener, 1000, 2);
+    try std.testing.expectEqual(19, pump.activeCount());
+    switch (core_io.poller.acceptPeerNonBlocking(listener.handle())) {
+        .accepted => |peer| core_io.poller.closeSocket(peer.handle),
+        else => return error.PendingConnectionLost,
+    }
+}
+
+test "HttpPump stops an accept batch on rejected peers and a full event queue" {
+    const io = std.testing.io;
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+    var pump = try HttpPump(3, 1).init(io, .{});
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(streamUploads);
+    pump.setProxyV2Mode(.required);
+    var first = try sendLiveRequest(listener.bound_addr, "");
+    defer first.close(io);
+    var second = try sendLiveRequest(listener.bound_addr, "");
+    defer second.close(io);
+    var third = try sendLiveRequest(listener.bound_addr, "");
+    defer third.close(io);
+
+    pump.stepPoll(io, &listener, 1000, 0);
+    try std.testing.expectEqual(0, pump.activeCount());
+    pump.setProxyV2Mode(.off);
+    pump.stepPoll(io, &listener, 1000, 1);
+    try std.testing.expectEqual(1, pump.activeCount());
+    try std.testing.expect(pump.pollEvent().? == .connected);
+    pump.stepPoll(io, &listener, 1000, 2);
+    try std.testing.expectEqual(2, pump.activeCount());
 }
 
 test "HttpPump wakes on an external listener without accepting its client" {
@@ -1824,6 +1929,239 @@ test "HttpPump enforces absolute request deadline against slow-drip client while
     pump.closeConn(new_id);
 }
 
+test "HttpPump times incomplete HTTP/1 streams from the first read despite body progress" {
+    const t = std.testing;
+    inline for (.{ false, true }) |chunked| {
+        var pump = try HttpPump(1, 1).init(t.io, .{
+            .idle_timeout_ns = 60,
+            .request_timeout_ns = 150,
+            .max_body_bytes = if (chunked) 1 else 8,
+        });
+        defer pump.deinit();
+        pump.setStreamRequestBodies(true);
+        const cid = try pump.openConn(0);
+        _ = try pump.feedRaw(cid, "PUT / HTTP/1.1\r\nHost: x\r\n", 10);
+        if (chunked) {
+            _ = try pump.feedRaw(cid, "Transfer-Encoding: chunked\r\n\r\n5\r\na", 30);
+            _ = try pump.feedRaw(cid, "b", 50);
+        } else {
+            _ = try pump.feedRaw(cid, "Content-Length: 5\r\nExpect: 100-continue\r\n\r\n", 50);
+        }
+        try t.expect(pump.pollEvent().? == .connected);
+        const ev = pump.pollEvent().?.http_request;
+        try t.expect(ev.body_streaming);
+        var buf: [64]u8 = undefined;
+        if (chunked) {
+            const n = pump.readRequestBody(cid, 0, &buf).bytes;
+            try t.expectEqualStrings("ab", buf[0..n]);
+        } else {
+            pump.sendInterimContinue(cid, 0);
+            try t.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", buf[0..pump.drainRaw(cid, &buf)]);
+        }
+        for ([_]i64{ 90, 130 }) |now| {
+            _ = try pump.feedRaw(cid, "c", now);
+            try t.expectEqual(1, pump.readRequestBody(cid, 0, &buf).bytes);
+            try t.expectEqual(0, pump.tick(now));
+        }
+        try t.expectEqual(0, pump.tick(159));
+        try t.expectEqual(1, pump.tick(160));
+        const closed = pump.pollEvent().?.closed;
+        try t.expectEqual(cid, closed.conn_id);
+        try t.expectEqual(CloseReason.request_timeout, closed.reason);
+        try t.expect(!pump.isRequestLive(ev));
+    }
+}
+
+test "HttpPump keeps the HTTP/1 upload deadline across event queue backpressure" {
+    const t = std.testing;
+    const head = "PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n";
+    inline for (.{ "Content-Length: 2\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n" }) |framing| {
+        for ([_]bool{ false, true }) |dispatch| {
+            var pump = try HttpPump(1, 1).init(t.io, .{ .idle_timeout_ns = 1_000, .request_timeout_ns = 100 });
+            defer pump.deinit();
+            pump.setStreamRequestBodies(true);
+            const cid = try pump.openConn(0);
+            const request = head ++ framing;
+            try t.expectEqual(request.len, try pump.feedRaw(cid, request, 10));
+            try t.expect(!pump.hasEventCapacity(1));
+            try t.expectEqual(0, pump.tick(109));
+            if (dispatch) {
+                try t.expectEqual(cid, pump.pollEvent().?.connected.conn_id);
+                try t.expect(pump.pollEvent().?.http_request.body_streaming);
+            }
+            try t.expectEqual(1, pump.tick(110));
+            if (!dispatch) try t.expectEqual(cid, pump.pollEvent().?.connected.conn_id);
+            const closed = pump.pollEvent().?.closed;
+            try t.expectEqual(cid, closed.conn_id);
+            try t.expectEqual(CloseReason.request_timeout, closed.reason);
+            try t.expect(pump.pollEvent() == null);
+        }
+    }
+}
+
+test "HttpPump delegates the HTTP/1 body deadline when it queues the request event" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |application_policy| {
+        for ([_]enum { blocked, published, disabled }{ .blocked, .published, .disabled }) |case| {
+            var pump = try HttpPump(1, 1).init(t.io, .{ .request_timeout_ns = if (case == .disabled) 0 else 100 });
+            defer pump.deinit();
+            if (application_policy) {
+                pump.setApplicationBodyPolicy(streamUploads);
+            } else {
+                pump.setStreamRequestBodies(true);
+                pump.delegateHttp1StreamedBodyDeadline();
+            }
+            const cid = try pump.openConn(0);
+            _ = try pump.feedRaw(cid, "PUT / HTTP/1.1\r\nHost: x\r\n", 10);
+            _ = try pump.feedRaw(cid, "Expect: 100-continue\r\nContent-Length: 2\r\n\r\n", 50);
+            try t.expect(!pump.hasEventCapacity(1));
+            try t.expectEqual(0, pump.tick(109));
+            if (case == .published) {
+                try t.expectEqual(cid, pump.pollEvent().?.connected.conn_id);
+                try t.expect(!pump.hasEventCapacity(1));
+            }
+            try t.expectEqual(@intFromBool(case == .blocked), pump.tick(110));
+            try t.expectEqual(0, pump.tick(200));
+            if (case != .published) try t.expectEqual(cid, pump.pollEvent().?.connected.conn_id);
+            if (case == .blocked) {
+                try t.expectEqual(CloseReason.request_timeout, pump.pollEvent().?.closed.reason);
+                try t.expect(pump.pollEvent() == null);
+                continue;
+            }
+            const ev = pump.pollEvent().?.http_request;
+            try t.expect(ev.body_streaming and pump.isRequestLive(ev));
+            try t.expectEqual(10, pump.applicationRequestStartedNs(ev));
+        }
+    }
+}
+
+test "HttpPump preserves a buffered HTTP/1 request behind a full event queue" {
+    const t = std.testing;
+    var pump = try HttpPump(1, 1).init(t.io, .{ .idle_timeout_ns = 1_000, .request_timeout_ns = 100 });
+    defer pump.deinit();
+    pump.setStreamRequestBodies(true);
+    const cid = try pump.openConn(0);
+    _ = try pump.feedRaw(cid, "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nab", 10);
+    try t.expect(!pump.hasEventCapacity(1));
+    try t.expectEqual(0, pump.tick(110));
+    try t.expectEqual(cid, pump.pollEvent().?.connected.conn_id);
+    const ev = pump.pollEvent().?.http_request;
+    try t.expect(!ev.body_streaming and pump.isRequestLive(ev));
+}
+
+test "HttpPump keeps the original deadline when a direct or delegated stream returns to buffering" {
+    const t = std.testing;
+    inline for (.{ false, true }) |chunked| {
+        const framing = if (chunked) "Transfer-Encoding: chunked\r\n\r\n" else "Content-Length: 2\r\n\r\n";
+        const partial = if (chunked) "2\r\na" else "a";
+        for ([_]bool{ false, true }) |delegated| {
+            var pump = try HttpPump(1, 2).init(t.io, .{ .request_timeout_ns = 100 });
+            defer pump.deinit();
+            pump.setStreamRequestBodies(true);
+            if (delegated) pump.delegateHttp1StreamedBodyDeadline();
+            const cid = try pump.openConn(0);
+            _ = pump.pollEvent();
+            _ = try pump.feedRaw(cid, "PUT / HTTP/1.1\r\nHost: x\r\n", 10);
+            _ = try pump.feedRaw(cid, "Expect: 100-continue\r\n" ++ framing, 50);
+            try t.expect(pump.pollEvent().?.http_request.body_streaming);
+            try pump.continueAndBufferRequest(cid, 0);
+            try t.expectEqual(partial.len, try pump.feedRaw(cid, partial, 90));
+            try t.expectEqual(0, pump.tick(109));
+            try t.expectEqual(1, pump.tick(110));
+            try t.expectEqual(CloseReason.request_timeout, pump.pollEvent().?.closed.reason);
+        }
+    }
+}
+
+test "HttpPump keeps chunked framing after EOF verification and clears it on slot reuse" {
+    const t = std.testing;
+    var pump = try HttpPump(1, 2).init(t.io, .{});
+    defer pump.deinit();
+    pump.setStreamRequestBodies(true);
+    const slot = &pump.slots[0];
+    const head = "PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n";
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(cid, head ++ "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n", 1);
+    const ev = pump.pollEvent().?.http_request;
+    try t.expect(slot.req_body_chunked);
+    try t.expect(!slot.req_body_chunks_verified);
+    slot.peer_read_eof = true;
+    try t.expect(pump.advanceRequestFraming(ev) == null);
+    try t.expect(slot.req_body_chunked and slot.req_body_chunks_verified);
+    var buf: [2]u8 = undefined;
+    try t.expectEqual(2, pump.readRequestBody(cid, 0, &buf).bytes);
+    try t.expectEqualStrings("ab", &buf);
+    try t.expect(pump.readRequestBody(cid, 0, &buf) == .eof);
+    pump.closeConn(cid);
+    _ = pump.pollEvent();
+
+    const next = try pump.openConn(2);
+    _ = pump.pollEvent();
+    try t.expect(!slot.req_body_chunked and !slot.req_body_chunks_verified);
+    _ = try pump.feedRaw(next, head ++ "Content-Length: 2\r\n\r\na", 3);
+    const fixed = pump.pollEvent().?.http_request;
+    try t.expect(!slot.req_body_chunked);
+    slot.peer_read_eof = true;
+    try t.expect(pump.advanceRequestFraming(fixed).? == .err);
+}
+
+test "HttpPump stops the HTTP/1 read deadline at body EOF and starts afresh on reuse" {
+    const t = std.testing;
+    const head = "PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n";
+    inline for (.{ "Content-Length: 2\r\n\r\nab", "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n" }) |body| {
+        var pump = try HttpPump(1, 2).init(t.io, .{ .request_timeout_ns = 100 });
+        defer pump.deinit();
+        pump.setStreamRequestBodies(true);
+        const cid = try pump.openConn(0);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(cid, head ++ body, 10);
+        const first = pump.pollEvent().?.http_request;
+        try t.expect(first.body_streaming);
+        try t.expectEqual(first.content_length == null, pump.slots[0].req_body_chunked);
+        var buf: [64]u8 = undefined;
+        try t.expectEqual(2, pump.readRequestBody(cid, 0, &buf).bytes);
+        try t.expect(pump.readRequestBody(cid, 0, &buf) == .eof);
+        try t.expectEqual(0, pump.tick(120));
+        try t.expect(pump.isRequestLive(first));
+        try pump.beginReusablePushResponseHead(cid, "HTTP/1.1 204 No Content\r\n\r\n", false, true);
+        try pump.finishPushResponse(cid, 0);
+        _ = pump.drainRaw(cid, &buf);
+        _ = try pump.feedRaw(cid, head ++ "Content-Length: 2\r\n\r\n", 150);
+        const next = pump.pollEvent().?.http_request;
+        try t.expect(!pump.slots[0].req_body_chunked);
+        try t.expect(!pump.isRequestLive(first));
+        try t.expectEqual(0, pump.tick(249));
+        try t.expect(pump.isRequestLive(next));
+        try t.expectEqual(1, pump.tick(250));
+    }
+}
+
+test "HttpPump leaves delegated and disabled HTTP/1 streams live past the read deadline" {
+    const t = std.testing;
+    for ([_]enum { delegated, application, disabled }{ .delegated, .application, .disabled }) |mode| {
+        var pump = try HttpPump(1, 2).init(t.io, .{ .request_timeout_ns = if (mode == .disabled) 0 else 100 });
+        defer pump.deinit();
+        pump.setStreamRequestBodies(true);
+        switch (mode) {
+            .delegated => pump.delegateHttp1StreamedBodyDeadline(),
+            .application => pump.setApplicationBodyPolicy(streamUploads),
+            .disabled => {},
+        }
+        const cid = try pump.openConn(0);
+        _ = pump.pollEvent();
+        _ = try pump.feedRaw(cid, "PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\na", 10);
+        const ev = pump.pollEvent().?.http_request;
+        try t.expect(ev.body_streaming);
+        try t.expectEqual(0, pump.tick(200));
+        try t.expect(pump.isRequestLive(ev));
+        _ = try pump.feedRaw(cid, "b", 210);
+        var buf: [2]u8 = undefined;
+        try t.expectEqual(2, pump.readRequestBody(cid, 0, &buf).bytes);
+        try t.expectEqualStrings("ab", &buf);
+    }
+}
+
 test "HttpPump clears request read deadline once complete request arrives so streaming response is not truncated" {
     const io = std.testing.io;
     var pump = try HttpPump(2, 16).init(io, .{
@@ -1876,49 +2214,91 @@ test "HttpPump clears request read deadline once complete request arrives so str
     try std.testing.expect(std.mem.indexOf(u8, out[0..total], "chunk") != null);
 }
 
-test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB upload without Content-Length, and ignores late DATA after abort" {
-    if (comptime !build_options.enable_h2) return;
+test "HTTP/2 timeout reset under backpressure leaves a sibling live" {
+    if (comptime build_options.enable_h2) try checkResetDeadline(.recover);
+}
 
-    const H2PlainFilter = struct {
+test "HTTP/2 stalled reset expires one interval after a delayed END_STREAM" {
+    if (comptime build_options.enable_h2) try checkResetDeadline(.delayed);
+}
+
+test "HTTP/2 abort after END_STREAM bounds a stalled reset from the abort" {
+    if (comptime build_options.enable_h2) try checkResetDeadline(.abort_last);
+}
+
+fn checkResetDeadline(case: enum { recover, delayed, abort_last }) !void {
+    const t = std.testing;
+    const Filter = struct {
         pub const Config = PassThroughFilter.Config;
         pub const Context = PassThroughFilter.Context;
-        pub const ConnState = struct {
-            inner: PassThroughFilter.ConnState = .{},
-            pub fn init(ctx: *Context) !@This() {
-                return .{ .inner = try PassThroughFilter.ConnState.init(ctx) };
-            }
-            pub fn deinit(self: *@This()) void {
-                self.inner.deinit();
-            }
-            pub fn feedRaw(self: *@This(), raw: []const u8) usize {
-                return self.inner.feedRaw(raw);
-            }
-            pub fn stepHandshake(_: *@This()) HandshakeResult {
-                return .ready;
-            }
-            pub fn selectedAlpn(_: *const @This()) []const u8 {
-                return "h2";
-            }
-            pub fn shutdown(self: *@This()) void {
-                self.inner.shutdown();
-            }
-            pub fn readPlain(self: *@This(), out: []u8) ReadResult {
-                return self.inner.readPlain(out);
-            }
-            pub fn writePlain(self: *@This(), plain: []const u8) void {
-                self.inner.writePlain(plain);
-            }
-            pub fn writePlainPartial(self: *@This(), plain: []const u8) !usize {
-                return self.inner.writePlainPartial(plain);
-            }
-            pub fn drainRaw(self: *@This(), out: []u8) usize {
-                return self.inner.drainRaw(out);
-            }
-            pub fn pendingRawBytes(self: *const @This()) usize {
-                return self.inner.pendingRawBytes();
-            }
-        };
+        pub const ConnState = PassThroughFilter.ConnState;
     };
+    const Pump = StreamPump(Filter, 1, 8);
+    var pump = try Pump.init(t.io, .{ .enable_h2 = true, .request_timeout_ns = 100 });
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(streamUploads);
+    const cid = try pump.openConn(0);
+    _ = pump.pollEvent();
+    const slot = &pump.slots[0];
+    slot.handshake_done = true;
+    try t.expect(Pump.h2_ops.initSlotH2(&pump, 0, 1));
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    const ack = "\x00\x00\x00\x04\x01\x00\x00\x00\x00";
+    const target = "\x87\x84\x01\x01x";
+    const put = "\x00\x00\x0a\x01\x04\x00\x00\x00\x01\x02\x03PUT" ++ target;
+    const sibling = "\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82" ++ target;
+    const filler = "\x00\x00\x06\x01\x05\x00\x00\x00\x05\x82" ++ target;
+    _ = try pump.feedRaw(cid, preface ++ ack ++ put ++ sibling ++ filler, 2);
+    const upload = pump.pollEvent().?.http_request;
+    try t.expect(upload.body_streaming and upload.stream_id == 1);
+    const other = pump.pollEvent().?.http_request;
+    try t.expectEqual(3, other.stream_id);
+    try t.expectEqual(5, pump.pollEvent().?.http_request.stream_id);
+    const watermark = tx_buf_bytes / 2;
+    const payload: [watermark]u8 = @splat('a');
+    try pump.respondStream(cid, 5, &.{ .status = 200, .body = .{ .slice = &payload } });
+    try t.expect(slot.tx_len > watermark);
+    const deadline = pump.applicationRequestStartedNs(upload) + 100;
+    try t.expectEqual(0, pump.tick(deadline));
+    if (case != .abort_last) pump.abortRequestBody(cid, 1);
+    try pump.respondStream(cid, 1, &.{ .status = 408 });
+    const st = slot.findH2Stream(1).?;
+    try t.expect(!st.resp_end_stream_sent and !st.rst_submitted);
+
+    // Let HEADERS and then the empty END_STREAM DATA frame each cross the watermark.
+    var buf: [tx_buf_bytes]u8 = undefined;
+    const queued = if (case == .recover) deadline else deadline + 500;
+    if (case == .delayed) try t.expectEqual(0, pump.tick(queued));
+    for (0..2) |_| {
+        const excess = slot.tx_len - slot.tx_off - watermark;
+        try t.expectEqual(excess, pump.drainRaw(cid, buf[0..excess]));
+        _ = pump.drainRaw(cid, buf[0..0]);
+        if (st.resp_end_stream_sent) break;
+    }
+    try t.expect(st.resp_end_stream_sent);
+    if (case == .abort_last) {
+        try t.expect(!st.rst_submitted);
+        try t.expectEqual(0, pump.tick(queued));
+        pump.abortRequestBody(cid, 1);
+    }
+    try t.expect(st.active and st.rst_submitted and slot.tx_len - slot.tx_off > watermark);
+    try t.expectEqual(0, pump.tick(queued + 1));
+    try t.expect(pump.isRequestLive(other));
+    if (case != .recover) {
+        try t.expectEqual(0, pump.tick(queued + 99));
+        try t.expectEqual(1, pump.tick(queued + 100));
+        try t.expectEqual(CloseReason.request_timeout, pump.pollEvent().?.closed.reason);
+    } else {
+        _ = pump.drainRaw(cid, &buf);
+        const reset = "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x00";
+        try t.expectEqualSlices(u8, reset, buf[0..pump.drainRaw(cid, &buf)]);
+        try pump.respondStream(cid, other.stream_id, &.{ .status = 204 });
+        try t.expect(pump.drainRaw(cid, &buf) > 0);
+    }
+}
+
+test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB upload without Content-Length, and ignores late DATA after abort" {
+    if (comptime !build_options.enable_h2) return;
 
     const ClientFeed = struct {
         payload: []const u8,
@@ -2447,47 +2827,6 @@ test "StreamPump H2 finishPushResponseWithTrailers delivers DATA followed by tra
     if (comptime !build_options.enable_h2) return;
     const wire = @import("stream_pump_wire.zig");
 
-    const H2PlainFilter = struct {
-        pub const Config = PassThroughFilter.Config;
-        pub const Context = PassThroughFilter.Context;
-        pub const ConnState = struct {
-            inner: PassThroughFilter.ConnState = .{},
-            pub fn init(ctx: *Context) !@This() {
-                return .{ .inner = try PassThroughFilter.ConnState.init(ctx) };
-            }
-            pub fn deinit(self: *@This()) void {
-                self.inner.deinit();
-            }
-            pub fn feedRaw(self: *@This(), raw: []const u8) usize {
-                return self.inner.feedRaw(raw);
-            }
-            pub fn stepHandshake(_: *@This()) HandshakeResult {
-                return .ready;
-            }
-            pub fn selectedAlpn(_: *const @This()) []const u8 {
-                return "h2";
-            }
-            pub fn shutdown(self: *@This()) void {
-                self.inner.shutdown();
-            }
-            pub fn readPlain(self: *@This(), out: []u8) ReadResult {
-                return self.inner.readPlain(out);
-            }
-            pub fn writePlain(self: *@This(), plain: []const u8) void {
-                self.inner.writePlain(plain);
-            }
-            pub fn writePlainPartial(self: *@This(), plain: []const u8) !usize {
-                return self.inner.writePlainPartial(plain);
-            }
-            pub fn drainRaw(self: *@This(), out: []u8) usize {
-                return self.inner.drainRaw(out);
-            }
-            pub fn pendingRawBytes(self: *const @This()) usize {
-                return self.inner.pendingRawBytes();
-            }
-        };
-    };
-
     const Cli = struct {
         saw_status_200: bool = false,
         saw_grpc_status: bool = false,
@@ -2736,4 +3075,365 @@ test "WS automatic controls abort when no complete reply can be queued" {
         try std.testing.expect(ev == .closed and ev.closed.conn_id == conn and ev.closed.reason == .ws_closed);
         try std.testing.expectEqual(0, pump.drainRaw(conn, &buf));
     }
+}
+
+test "application HTTP/1 observes resets during finish and backpressure but replies after FIN" {
+    try checkParkedUpload(false, &.{ .reset, .empty, .buffered, .full, .fin });
+    if (comptime build_options.enable_tls) try checkParkedUpload(true, &.{.reset});
+}
+
+test "application HTTP/1 checks FIN at a full upload buffer while reserve waits" {
+    const cases = [_]ParkedCase{ .short_fixed, .short_chunk, .exact_fixed, .exact_chunk, .queued, .rearm };
+    try checkParkedUpload(false, &cases);
+    if (comptime build_options.enable_tls) {
+        try checkParkedUpload(true, &cases);
+        try checkParkedUpload(true, &.{.filtered});
+    }
+}
+
+const ParkedCase = enum { reset, empty, buffered, full, fin, short_fixed, short_chunk, exact_fixed, exact_chunk, queued, rearm, filtered };
+
+fn checkParkedUpload(comptime secure: bool, cases: []const ParkedCase) !void {
+    const t = std.testing;
+    const io = t.io;
+    const upload = http_server.upload;
+    const App = struct {
+        const Self = @This();
+        buf: [9]u8 = undefined,
+        destination: ?[]u8 = null,
+        used: usize = 0,
+        blocked: bool,
+        aborts: usize = 0,
+        finishes: usize = 0,
+        polls: usize = 0,
+        reason: ?upload.AbortReason = null,
+        status: ?u16 = null,
+
+        fn select(_: []const u8, _: []const u8) bool {
+            return true;
+        }
+        fn reserve(ctx: *anyopaque, limit: usize) upload.Reservation {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const dst = self.destination orelse &self.buf;
+            if (self.blocked or self.used == dst.len) return .{ .wait = .{ .until_ns = std.math.maxInt(i64) } };
+            return .{ .granted = dst[self.used..][0..@min(limit, dst.len - self.used)] };
+        }
+        fn commit(ctx: *anyopaque, n: usize) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.used += n;
+        }
+        fn finish(ctx: *anyopaque) upload.Completion {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.finishes += 1;
+            return .{ .wait = .{ .until_ns = std.math.maxInt(i64) } };
+        }
+        fn check(ctx: *anyopaque) upload.Completion {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.polls += 1;
+            return .{ .done = .{ .status = 204 } };
+        }
+        fn abort(ctx: *anyopaque, reason: upload.AbortReason) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            std.debug.assert(self.reason == null);
+            self.aborts += 1;
+            self.reason = reason;
+        }
+        pub fn openUpload(self: *Self, raw: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8, _: ?u64, _: bool) upload.Admission {
+            return .{ .accepted = .{
+                .sink = .{ .context = self, .reserve = reserve, .return_grant = commit, .finish = finish, .poll_finish = check, .abort = abort },
+                .max_body_bytes = if (self.blocked) 2 * req_buf_bytes else self.buf.len,
+                .expect_continue = std.mem.indexOf(u8, raw, "Expect:") != null,
+            } };
+        }
+        pub fn dispatchRawWithContext(_: *Self, _: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8) http_server.Response {
+            unreachable;
+        }
+        pub fn recordUpload(self: *Self, _: ?@import("telemetry").TraceContext, _: i64, _: i64, status: u16) void {
+            std.debug.assert(self.status == null);
+            self.status = status;
+        }
+    };
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+    try t.expect(listener.setListenerNonBlocking());
+    for (cases) |case| {
+        const Pump = if (secure) http_server.TlsPump(1, 4) else HttpPump(2, 4);
+        const pump = try t.allocator.create(Pump);
+        defer t.allocator.destroy(pump);
+        try pump.initInPlace(io, .{ .enable_h2 = false });
+        defer pump.deinit();
+        pump.setApplicationBodyPolicy(App.select);
+        const head = "PUT / HTTP/1.1\r\nHost: localhost\r\nContent-Length: ";
+        const chunked = "PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+        const request: []const u8 = switch (case) {
+            .empty => head ++ "0\r\n\r\n",
+            .buffered => head ++ "9\r\n\r\n123456789",
+            .full, .short_fixed, .rearm => head ++ std.fmt.comptimePrint("{d}\r\n\r\n", .{2 * req_buf_bytes}),
+            .reset, .fin => head ++ "9\r\nExpect: 100-continue\r\n\r\n",
+            .short_chunk => chunked ++ "4000\r\n",
+            .exact_chunk => chunked ++ "3ff9\r\n",
+            .exact_fixed => head ++ "16326\r\n\r\n",
+            .queued => head ++ "16384\r\n\r\n",
+            .filtered => head ++ "16327\r\n\r\n",
+        };
+        var client = try sendLiveRequest(listener.bound_addr, if (secure) "" else request);
+        var closed = false;
+        defer if (!closed) client.close(io);
+        const tls = @import("tls");
+        const ctx = if (secure) try tls.ctx.createClientCtx(.{
+            .verify_peer = false,
+            .insecure_skip_verify = true,
+        }) else {};
+        defer if (secure) tls.ctx.freeCtx(ctx);
+        var bio = if (secure) try @import("serve_tls_test.zig").TestBioClient.init(io, &client, @ptrCast(@alignCast(ctx))) else {};
+        defer if (secure) bio.deinit();
+        if (secure) {
+            for (0..64) |_| {
+                _ = bio.sess.pullAvailableCiphertext() orelse return error.ReadFailed;
+                const step = try bio.sess.pipe.stepHandshake({}, struct {
+                    fn verify(_: void, _: *anyopaque) !void {}
+                }.verify);
+                try t.expect(bio.sess.flushNetBio(io, 3000, null));
+                if (step == .established) break;
+                pump.stepPoll(io, &listener, 50, 0);
+            } else return error.HandshakeTimeout;
+            try t.expect(bio.write(request));
+        }
+        var app = App{ .blocked = case != .reset and case != .fin and case != .empty };
+        var driver: @import("upload_driver.zig").Driver(1) = .{};
+        for (0..32) |_| {
+            pump.stepPoll(io, &listener, 50, 1);
+            while (pump.pollEvent()) |event| {
+                if (event == .http_request) driver.dispatch(pump, &app, io, null, event.http_request, &.{}, 0, false);
+            }
+            if (driver.active == 1) break;
+        } else return error.NoUpload;
+        driver.advance(pump, &app, io);
+        switch (case) {
+            .reset, .empty, .buffered, .full, .fin => {},
+            else => {
+                var other: ?core_io.os_driver.TcpStream = null;
+                defer if (other) |*peer| peer.close(io);
+                var sibling: ?stream_pump.HttpRequestEvent = null;
+                if (!secure and case == .short_fixed) {
+                    other = try sendLiveRequest(listener.bound_addr, head ++ "4\r\n\r\nsafe");
+                    for (0..32) |_| {
+                        pump.stepPoll(io, &listener, 50, 1);
+                        for (0..Pump.max_events_count) |_| {
+                            const event = pump.pollEvent() orelse break;
+                            if (event == .http_request) sibling = event.http_request;
+                        }
+                        if (sibling) |ev| {
+                            if (pump.slots[ev.slot_idx].req_len == ev.raw_len + 4) break;
+                        }
+                    } else return error.NoSibling;
+                }
+                try checkFullUpload(secure, case, pump, &listener, &client, &bio, &closed, &driver, &app);
+                for (0..32) |_| {
+                    pump.stepPoll(io, &listener, 50, 10);
+                    if (!pump.slots[0].active) break;
+                } else return error.UploadNotReleased;
+                if (!secure and app.status == 204) {
+                    var wire: [512]u8 = undefined;
+                    try t.expect(std.mem.startsWith(u8, try readClosedResponse(&client, &wire), "HTTP/1.1 204"));
+                }
+                if (sibling) |ev| {
+                    try t.expect(pump.isRequestLive(ev));
+                    var data: [4]u8 = undefined;
+                    try t.expectEqual(data.len, pump.readRequestBody(ev.conn_id, 0, &data).bytes);
+                    try t.expectEqualStrings("safe", &data);
+                }
+                continue;
+            },
+        }
+        if (case == .full) {
+            const block: [4096]u8 = @splat('x');
+            for (0..64) |_| {
+                try client.writeAll(io, &block);
+                pump.stepPoll(io, &listener, 50, 2);
+                if (pump.slots[0].req_len == req_buf_bytes) break;
+            } else return error.BufferNotFull;
+            while (pump.slots[0].filter.availableFeedBytes() != 0) {
+                const n = @min(block.len, pump.slots[0].filter.availableFeedBytes());
+                try t.expectEqual(n, try pump.feedRaw(pump.slots[0].conn_id, block[0..n], 2));
+            }
+        } else if (case == .buffered) {
+            for (0..32) |_| {
+                if (pump.slots[0].req_len == request.len) break;
+                pump.stepPoll(io, &listener, 50, 2);
+            } else return error.BodyNotBuffered;
+        } else if (case != .empty) {
+            pump.stepPoll(io, &listener, 100, 2);
+            const interim = "HTTP/1.1 100 Continue\r\n\r\n";
+            var reply: [interim.len]u8 = undefined;
+            var n: usize = 0;
+            const deadline = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+            while (n < reply.len) {
+                if (!secure) try client.waitReady(io, true, false, deadline, null);
+                const got: isize = if (secure) bio.read(reply[n..]) else @intCast(try client.read(io, reply[n..]));
+                if (got <= 0) return error.ReadFailed;
+                n += @intCast(got);
+            }
+            try t.expectEqualStrings(interim, &reply);
+            if (secure) try t.expect(bio.write("123456789")) else try client.writeAll(io, "123456789");
+            for (0..32) |_| {
+                pump.stepPoll(io, &listener, 50, 3);
+                driver.advance(pump, &app, io);
+                if (app.finishes == 1) break;
+            } else return error.NoFinish;
+            try t.expectEqualStrings("123456789", &app.buf);
+        }
+        try t.expectEqual(@intFromBool(!app.blocked), app.finishes);
+        if (case == .empty or case == .buffered) {
+            try client.writeAll(io, "GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            _ = pump.stepPollWithWake(io, &listener, 10, 4, 0, &.{});
+            try t.expect(!pump.slots[0].http1_extra_input);
+            try t.expectEqual(request.len, pump.slots[0].req_len);
+        }
+        if (case == .fin) {
+            core_io.poller.shutdownWrite(client.handle());
+            _ = pump.stepPollWithWake(io, &listener, 10, 4, 0, &.{});
+            driver.slots[0].?.wait = .{ .until_ns = 0 };
+            driver.advance(pump, &app, io);
+            try t.expectEqual(1, app.polls);
+            try t.expect(app.reason == null);
+            pump.stepPoll(io, &listener, 100, 5);
+            var wire: [512]u8 = undefined;
+            try t.expect(std.mem.startsWith(u8, try readClosedResponse(&client, &wire), "HTTP/1.1 204"));
+        } else {
+            core_io.poller.setResetOnClose(client.handle());
+            client.close(io);
+            closed = true;
+            _ = pump.stepPollWithWake(io, &listener, 250, 4, 0, &.{});
+            driver.advance(pump, &app, io);
+            driver.advance(pump, &app, io);
+            try t.expectEqual(0, driver.active);
+            try t.expectEqual(.disconnected, app.reason.?);
+            try t.expectEqual(499, app.status.?);
+            try t.expectEqual(0, app.polls);
+        }
+    }
+}
+
+fn checkFullUpload(
+    comptime secure: bool,
+    case: ParkedCase,
+    pump: anytype,
+    listener: *core_io.os_driver.TcpListener,
+    client: *core_io.os_driver.TcpStream,
+    bio: anytype,
+    closed: *bool,
+    driver: anytype,
+    app: anytype,
+) !void {
+    const t = std.testing;
+    const io = t.io;
+    const ops = @TypeOf(pump.*).io_ops;
+    const slot = &pump.slots[0];
+    const chunked = case == .short_chunk or case == .exact_chunk;
+    if (chunked) {
+        // Let framing consume the size line before filling the payload buffer.
+        for (0..32) |_| {
+            if (slot.req_body_decoder.state == .chunk_data) break;
+            pump.stepPoll(io, listener, 50, 2);
+            driver.advance(pump, app, io);
+        } else return error.NoChunk;
+    } else try t.expectEqual(58, slot.req_len);
+    try t.expect(driver.slots[0].?.wait != null);
+    try t.expect(driver.slots[0].?.ingress_deadline == null);
+
+    var body: [req_buf_bytes]u8 = @splat('x');
+    const end = "\r\n0\r\n\r\n";
+    const n: usize = if (chunked) body.len else body.len - 58;
+    if (case == .exact_chunk) @memcpy(body[n - end.len ..], end);
+    // The last byte of this TLS record must stay in the filter until a grant.
+    if (case == .filtered) body[n] = 'z';
+    const bytes = body[0 .. n + @as(usize, @intFromBool(case == .filtered))];
+    if (secure) try t.expect(bio.write(bytes)) else try client.writeAll(io, bytes);
+    for (0..32) |_| {
+        pump.stepPoll(io, listener, 50, 3);
+        driver.advance(pump, app, io);
+        if (slot.req_len == req_buf_bytes) break;
+    } else return error.BufferNotFull;
+    pump.stepPoll(io, listener, 0, 4);
+    driver.advance(pump, app, io);
+    try t.expect(!slot.peer_read_eof and !slot.req_body_read_queued);
+    try t.expectEqual(case != .exact_fixed, ops.wantsHttp1BodyRead(pump, slot));
+    try t.expectEqual(1, driver.active);
+    try t.expectEqual(0, app.used);
+
+    const queued = case == .queued or case == .rearm;
+    if (queued) {
+        @memset(body[n..], 'y');
+        if (secure) try t.expect(bio.write(body[n..])) else try client.writeAll(io, body[n..]);
+        for (0..32) |_| {
+            pump.stepPoll(io, listener, 50, 5);
+            if (slot.req_body_read_queued) break;
+        } else return error.NoQueuedInput;
+        // Level-triggered data must disarm the watch, without a receive.
+        for (0..3) |_| {
+            pump.stepPoll(io, listener, 0, 6);
+            driver.advance(pump, app, io);
+            try t.expect(slot.req_body_read_queued and !slot.peer_read_eof);
+            try t.expect(!ops.wantsHttp1BodyRead(pump, slot));
+            try t.expect(core_io.poller.peekNonBlocking(slot.fd) == .bytes);
+        }
+    }
+    if (!secure and case == .short_fixed) {
+        client.close(io);
+        closed.* = true;
+    } else core_io.poller.shutdownWrite(client.handle());
+
+    var received: [req_buf_bytes]u8 = undefined;
+    if (case == .rearm) {
+        // A single grant frees the head. The queued bytes fill that space
+        // exactly, leaving another full buffer and a parked sink before FIN.
+        app.destination = received[0..1];
+        app.blocked = false;
+        driver.slots[0].?.wait = .{ .until_ns = 0 };
+        driver.advance(pump, app, io);
+        try t.expectEqual(1, app.used);
+        try t.expect(driver.slots[0].?.wait != null);
+        for (0..32) |_| {
+            pump.stepPoll(io, listener, 50, 7);
+            if (slot.req_len == req_buf_bytes) break;
+        } else return error.NoRefill;
+        try t.expect(!slot.req_body_read_queued and !slot.peer_read_eof);
+        try t.expect(ops.wantsHttp1BodyRead(pump, slot));
+    }
+    if (case != .queued and case != .exact_fixed) {
+        for (0..32) |_| {
+            pump.stepPoll(io, listener, 50, 8);
+            if (slot.peer_read_eof) break;
+        } else return error.NoPeerEof;
+    } else pump.stepPoll(io, listener, 0, 8);
+    driver.advance(pump, app, io);
+    driver.advance(pump, app, io);
+    if (case == .short_fixed or case == .short_chunk or case == .rearm) {
+        try t.expectEqual(0, driver.active);
+        try t.expectEqual(1, app.aborts);
+        try t.expectEqual(.invalid_body, app.reason.?);
+        try t.expectEqual(400, app.status.?);
+        try t.expectEqual(0, app.finishes);
+        return;
+    }
+
+    try t.expectEqual(1, driver.active);
+    try t.expectEqual(0, app.used);
+    if (case == .exact_chunk) try t.expect(slot.req_body_chunks_verified);
+    app.destination = &received;
+    app.blocked = false;
+    driver.slots[0].?.wait = .{ .until_ns = 0 };
+    for (0..32) |_| {
+        driver.advance(pump, app, io);
+        if (app.finishes == 1) break;
+        pump.stepPoll(io, listener, 50, 9);
+    } else return error.NoFinish;
+    const expected = if (case == .exact_chunk) body[0 .. n - end.len] else if (queued) &body else bytes;
+    try t.expectEqualSlices(u8, expected, received[0..app.used]);
+    driver.slots[0].?.wait = .{ .until_ns = 0 };
+    driver.advance(pump, app, io);
+    try t.expectEqual(0, driver.active);
+    try t.expectEqual(0, app.aborts);
+    try t.expectEqual(204, app.status.?);
 }

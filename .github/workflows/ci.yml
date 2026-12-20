@@ -165,6 +165,11 @@ jobs:
           (cd examples/tls-stream && zig build)
           python3 tests/tls_stream_consumer.py examples/tls-stream/zig-out/bin/tls-stream
 
+      - name: Verify streaming uploads in a standalone consumer
+        run: |
+          (cd examples/stream-upload && zig build)
+          "$RUNNER_TEMP/route-tests/bin/python" tests/stream_upload.py examples/stream-upload/zig-out/bin/stream-upload
+
       - name: Verify core-profile HTTPS consumer against loopback fixture
         run: |
           cd examples/core-https

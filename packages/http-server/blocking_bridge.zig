@@ -609,6 +609,17 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                 return;
             }
 
+            var body_deadline_ns: i64 = 0;
+            if (ev.body_streaming and self.cfg.request_timeout_ns > 0) {
+                body_deadline_ns = pump.applicationRequestStartedNs(ev) +| self.cfg.request_timeout_ns;
+                if (now_ns >= body_deadline_ns) {
+                    pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                    respondWireForMethod(pump, ev.conn_id, parsed.method, wire_408_timeout);
+                    self.stats.expired_body += 1;
+                    return;
+                }
+            }
+
             // Reserve a free slot under `self.mu` before mutating slot fields.
             self.mu.lockUncancelable(io);
             const slot_idx_opt = self.findFreeSlotLocked();
@@ -625,7 +636,7 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
             slot.conn_id = ev.conn_id;
             slot.method = parsed.method;
             slot.peer_addr = ev.peer_addr;
-            slot.deadline_ns = now_ns +| self.cfg.request_timeout_ns;
+            slot.deadline_ns = body_deadline_ns;
             self.mu.unlock(io);
 
             @memcpy(slot.head_buf[0..head_slice.len], head_slice);
@@ -735,6 +746,8 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
         }
 
         fn expireCollectingJobs(self: *Self, io: std.Io, pump: *PumpType, now_ns: i64) void {
+            if (self.cfg.request_timeout_ns == 0) return;
+
             const Expired = struct { cid: ConnId, method: http_wire.Method };
             var expired: [limits.max_slots]Expired = undefined;
             var expired_count: usize = 0;
@@ -844,7 +857,12 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
         /// slow streamed bodies (`408`), advances incremental request-body collection,
         /// expires timed-out queued jobs (`504`), and attaches completed worker
         /// responses via `respondRawOwned`.
+        ///
+        /// From the first step onward, the bridge owns the pump's streamed HTTP/1
+        /// body deadlines after request dispatch. When polling manually, keep
+        /// stepping the bridge on the same clock as `pump.tick`, even without I/O.
         pub fn stepReactor(self: *Self, io: std.Io, pump: *PumpType, now_ns: i64) void {
+            pump.delegateHttp1StreamedBodyDeadline();
             while (pump.pollEvent()) |ev| {
                 switch (ev) {
                     .http_request => |req_ev| self.handleRequestEvent(io, pump, req_ev, now_ns),
@@ -914,6 +932,7 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
             });
             defer pump.deinit();
             pump.setStreamRequestBodies(true);
+            pump.delegateHttp1StreamedBodyDeadline();
 
             const n_workers = std.math.clamp(self.cfg.worker_count, 1, limits.max_workers);
             for (0..n_workers) |i| {
@@ -941,15 +960,15 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                     }
                 }
 
-                pump.stepPoll(io, listener, self.cfg.poll_timeout_ms, now_ns);
+                const listener_poll = @import("stream_pump_io.zig").ListenerPoll(PumpType){ .pump = pump, .partial = null };
+                _ = listener_poll.poll(io, listener, self.cfg.poll_timeout_ms, now_ns, 0, &.{});
                 if (pump.isListenerInvalid()) {
                     accept_failed = true;
                     self.beginDrain();
                 }
-                // Read a fresh clock after `stepPoll` so poll wait time is not charged
-                // against newly enqueued jobs' `queue_timeout_ns`.
-                const post_poll_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-                self.stepReactor(io, pump, post_poll_ns);
+                // Start queue deadlines after processing the ready sockets and ticking the pump.
+                const reactor_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+                self.stepReactor(io, pump, reactor_ns);
             }
 
             if (accept_failed) return error.AcceptFailed;
