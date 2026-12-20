@@ -782,9 +782,10 @@ curl http://127.0.0.1:8080/uploads
 
 - `StreamRoute.max_body_bytes` caps one streamed body. A larger declared
   `Content-Length` gets 413 before `open` runs. A chunked or HTTP/2 body that
-  grows past the cap gets 413 and `abort(.too_large)`. Buffered routes keep
-  `ServeConfig.max_body_bytes`. Pump listeners hold an ordinary request head
-  and body in 16 KiB.
+  grows past the cap gets 413 and `abort(.too_large)`. Buffered routes also
+  obey `ServeConfig.max_body_bytes`. On pump listeners, the HTTP/1.1 request
+  head and body must fit together in 16 KiB. HTTP/2 buffers at most 8 KiB of
+  body per stream. Use a stream route for larger bodies.
 - `ServerConfig.max_active_uploads` caps the stream bodies open at once. A
   listener may allow fewer, bounded by its connections, HTTP/2 streams and free
   poller slots. Beyond that, stream requests get 503 while other routes keep
@@ -820,6 +821,11 @@ curl http://127.0.0.1:8080/uploads
   in `ServeConfig` (under `.serve` for TLS). Setting it to `0` disables the
   deadline, so slow uploads can occupy slots for longer.
   `read_timeout_ms` still limits idle time while waiting for client bytes.
+- During shutdown, admitted uploads and partially received buffered HTTP/1.1
+  requests can finish within `drain_grace_ms`. The listener closes idle
+  connections and refuses new uploads, including ones with empty bodies.
+  On a listener with stream routes, reaching `max_requests` stops all new
+  handler calls, even for partially received requests.
 - Use `.empty` or `.slice` response bodies. A `.stream` body is released and,
   like `.file_region`, replaced with 500. So is a slice over 4 KiB on HTTP/2,
   or over 8 KiB on HTTP/1.1, or one whose encoded head and body exceed 12 KiB,

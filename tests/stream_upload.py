@@ -26,8 +26,9 @@ from h2.exceptions import StreamClosedError
 
 
 CAP = 1024 * 1024
-# Pump listeners buffer an ordinary request head and body in 16 KiB.
+# HTTP/1.1 shares its buffer between the head and body. HTTP/2 caps the body separately.
 BUFFERED = 16 * 1024
+H2_BUFFERED = 8 * 1024
 SLOTS = 4
 TIMEOUT = 10
 STATUS = re.compile(r"((?:active \S+ bytes=\d+\n)*)completed=(\d+) aborted=(\d+) last_abort=(\w+)\n")
@@ -185,7 +186,7 @@ def check_validator(server, rng):
 
 def check_buffered(server, rng):
     before = server.status()
-    data = rng.randbytes(BUFFERED // 2)
+    data = rng.randbytes(9 * 1024)
     assert server.request("POST", "/checksum", data) == (200, receipt(None, data))
     with server.connect() as sock:
         sock.sendall(head("POST", "/checksum", f"Content-Length: {BUFFERED}"))
@@ -308,10 +309,15 @@ def check_http2(server, rng):
         code, body = h2.result(h2.start("GET", "/uploads", end=True))
         assert code == 200 and parse_status(body).active == {"h2-stalled": 3000}, (code, body)
 
-        data = rng.randbytes(1000)
+        data = rng.randbytes(H2_BUFFERED)
         sid = h2.start("POST", "/checksum", ("content-length", str(len(data))))
         h2.send(sid, data, end=True)
         assert h2.result(sid) == (200, receipt(None, data))
+        sid = h2.start("POST", "/checksum", ("content-length", str(9 * 1024)))
+        assert h2.result(sid)[0] == 413
+        sid = h2.start("POST", "/checksum")
+        h2.send(sid, data + b"x", end=True)
+        assert h2.result(sid)[0] == 413
 
         data = rng.randbytes(3 * BUFFERED)
         sid = h2.start("PUT", "/uploads/h2-full")
