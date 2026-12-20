@@ -270,7 +270,7 @@ class H2:
         try:
             while data and not self.responses[sid]["done"]:
                 n = min(len(data), self.conn.local_flow_control_window(sid), self.conn.max_outbound_frame_size)
-                if n == 0:
+                if n <= 0:
                     self.pump()
                     continue
                 self.conn.send_data(sid, data[:n])
@@ -292,6 +292,15 @@ def check_http2(server, rng):
     before = server.status()
     with server.connect("h2") as sock:
         h2 = H2(sock)
+        # Sent before the server's SETTINGS shrink the initial stream window below what is in flight.
+        data = rng.randbytes(127997)
+        sid = h2.start("PUT", "/uploads/h2-first")
+        h2.send(sid, data, end=True)
+        assert h2.result(sid) == (201, receipt("h2-first", data))
+        after = server.status()
+        assert not after.active, after
+        expect_outcome(before, after, completed=1)
+
         stalled = h2.start("PUT", "/uploads/h2-stalled")
         h2.send(stalled, rng.randbytes(3000))
         server.wait(lambda s: s.active.get("h2-stalled") == 3000)
@@ -310,19 +319,19 @@ def check_http2(server, rng):
         assert h2.result(sid) == (201, receipt("h2-full", data))
 
         assert h2.result(h2.start("PUT", "/uploads/h2-declared", ("content-length", str(CAP + 1))))[0] == 413
-        expect_outcome(before, server.status(), completed=1)
+        expect_outcome(before, server.status(), completed=2)
 
         sid = h2.start("PUT", "/uploads/h2-over")
         h2.send(sid, rng.randbytes(CAP + 1), end=True)
         assert h2.result(sid)[0] == 413
         after = server.status()
         assert after.active == {"h2-stalled": 3000}, after
-        expect_outcome(before, after, completed=1, aborted=1, reason="too_large")
+        expect_outcome(before, after, completed=2, aborted=1, reason="too_large")
 
         h2.conn.reset_stream(stalled, ErrorCodes.CANCEL)
         h2.flush()
         after = server.wait(lambda s: not s.active)
-        expect_outcome(before, after, completed=1, aborted=2, reason="disconnected")
+        expect_outcome(before, after, completed=2, aborted=2, reason="disconnected")
 
         code, body = h2.result(h2.start("GET", "/uploads", end=True))
         assert (code, parse_status(body)) == (200, after), (code, body)
