@@ -2049,21 +2049,28 @@ test "HttpPump preserves a buffered HTTP/1 request behind a full event queue" {
     try t.expect(!ev.body_streaming and pump.isRequestLive(ev));
 }
 
-test "HttpPump keeps the original deadline when a direct stream returns to buffering" {
+test "HttpPump keeps the original deadline when a direct or delegated stream returns to buffering" {
     const t = std.testing;
-    var pump = try HttpPump(1, 2).init(t.io, .{ .request_timeout_ns = 100 });
-    defer pump.deinit();
-    pump.setStreamRequestBodies(true);
-    const cid = try pump.openConn(0);
-    _ = pump.pollEvent();
-    _ = try pump.feedRaw(cid, "PUT / HTTP/1.1\r\nHost: x\r\n", 10);
-    _ = try pump.feedRaw(cid, "Expect: 100-continue\r\nContent-Length: 2\r\n\r\n", 50);
-    try t.expect(pump.pollEvent().?.http_request.body_streaming);
-    try pump.continueAndBufferRequest(cid, 0);
-    _ = try pump.feedRaw(cid, "a", 90);
-    try t.expectEqual(0, pump.tick(109));
-    try t.expectEqual(1, pump.tick(110));
-    try t.expectEqual(CloseReason.request_timeout, pump.pollEvent().?.closed.reason);
+    inline for (.{ false, true }) |chunked| {
+        const framing = if (chunked) "Transfer-Encoding: chunked\r\n\r\n" else "Content-Length: 2\r\n\r\n";
+        const partial = if (chunked) "2\r\na" else "a";
+        for ([_]bool{ false, true }) |delegated| {
+            var pump = try HttpPump(1, 2).init(t.io, .{ .request_timeout_ns = 100 });
+            defer pump.deinit();
+            pump.setStreamRequestBodies(true);
+            if (delegated) pump.delegateHttp1StreamedBodyDeadline();
+            const cid = try pump.openConn(0);
+            _ = pump.pollEvent();
+            _ = try pump.feedRaw(cid, "PUT / HTTP/1.1\r\nHost: x\r\n", 10);
+            _ = try pump.feedRaw(cid, "Expect: 100-continue\r\n" ++ framing, 50);
+            try t.expect(pump.pollEvent().?.http_request.body_streaming);
+            try pump.continueAndBufferRequest(cid, 0);
+            try t.expectEqual(partial.len, try pump.feedRaw(cid, partial, 90));
+            try t.expectEqual(0, pump.tick(109));
+            try t.expectEqual(1, pump.tick(110));
+            try t.expectEqual(CloseReason.request_timeout, pump.pollEvent().?.closed.reason);
+        }
+    }
 }
 
 test "HttpPump stops the HTTP/1 read deadline at body EOF and starts afresh on reuse" {

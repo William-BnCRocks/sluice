@@ -568,7 +568,6 @@ pub fn Ops(comptime Self: type) type {
             slot.request_ready = false;
             slot.request_dispatched = false;
             slot.ready_raw_len = 0;
-            if (self.http1_streamed_body_deadline_delegated) slot.request_started_ns = slot.last_activity_ns;
             slot.filter.writePlain("HTTP/1.1 100 Continue\r\n\r\n");
             drainFilterIntoTx(self, slot);
             stepSlot(self, idx, slot.last_activity_ns);
