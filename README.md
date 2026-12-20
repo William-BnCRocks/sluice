@@ -786,10 +786,17 @@ curl http://127.0.0.1:8080/uploads
   obey `ServeConfig.max_body_bytes`. On pump listeners, the HTTP/1.1 request
   head and body must fit together in 16 KiB. HTTP/2 buffers at most 8 KiB of
   body per stream. Use a stream route for larger bodies.
-- `ServerConfig.max_active_uploads` caps the stream bodies open at once. A
-  listener may allow fewer, bounded by its connections, HTTP/2 streams and free
-  poller slots. Beyond that, stream requests get 503 while other routes keep
-  working. Neither limit changes `PumpServer` connection capacity.
+- `ServerConfig.max_active_uploads` caps the stream bodies open at once. The
+  application driver returns 503 when no upload slot is free. Connections,
+  HTTP/2 streams and free poller slots can further limit concurrency.
+  HTTP/2 requests with large headers and a body may need a shared buffer.
+  A listener with both streamed and buffered routes reserves one shared
+  buffer for buffered requests when it allows more HTTP/2 streams than
+  shared buffers.
+  If no shared buffer is available to a stream that needs one, HTTP/2 sends
+  `REFUSED_STREAM` before the application opens the upload. Uploads that fit
+  inline can still use all configured upload slots. Neither limit changes
+  `PumpServer` connection capacity.
 - `open` runs as soon as the request head arrives, whether or not the client
   sent `Expect: 100-continue`. Its parameters, headers and scratch buffer end
   when it returns, so copy what the sink needs. A server with stream routes
