@@ -216,6 +216,8 @@ const Model = struct {
 };
 
 const Gate = struct {
+    pub const wantsStream = uploadsOnly;
+
     opens: usize = 0,
     handled: usize = 0,
 
@@ -271,6 +273,7 @@ test "HTTP/2 drain refuses a new GET while a parked upload still finishes" {
         _ = try pump.feedRaw(conn, &get, 2);
         const sibling = pump.pollEvent().?.http_request;
         try t.expect(sibling.stream_id == id and !sibling.body_streaming);
+        if (id == 5) try t.expect(!d.retainedBuffered(pump, Gate, t.io, sibling));
         d.dispatch(pump, &gate, t.io, null, sibling, &.{}, 0, id == 5);
         try t.expect(!pump.isRequestLive(sibling));
         try t.expect(gate.opens == 1 and gate.handled == 1);
@@ -931,6 +934,42 @@ test "traced upload refusals record transport failure or disconnect" {
         try t.expectEqual(@as(u16, if (drop) 499 else 500), m.status.?);
         try t.expect(!m.live and m.interim == 0 and d.active == 0);
     }
+}
+
+test "upload drain retains only HTTP/1 requests already partial at cutoff" {
+    const Pump = http.HttpPump(3, 6);
+    const pump = try t.allocator.create(Pump);
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{});
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(uploadsOnly);
+    var clock: Clock = .{};
+    const post = try pump.openConn(clock.ns);
+    const partial = try pump.openConn(clock.ns);
+    const idle = try pump.openConn(clock.ns);
+    for (0..3) |_| try t.expect(pump.pollEvent().? == .connected);
+    _ = try pump.feedRaw(post, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n", clock.ns);
+    var d: Driver(1) = .{};
+    var m: Model = .{ .limit = 1 };
+    d.dispatch(pump, &m, clock.io(), null, pump.pollEvent().?.http_request, &.{}, 0, false);
+    try t.expectEqual(1, d.active);
+    const head = "GET / HTTP/1.1\r\nHost: x\r\n";
+    _ = try pump.feedRaw(partial, head, clock.ns);
+    clock.ns = 2;
+    d.drain_deadline_ns = 4;
+    pump.beginUploadDrain();
+    try t.expectError(error.UnknownConn, pump.feedRaw(idle, head, clock.ns));
+    clock.ns = 3;
+    _ = try pump.feedRaw(partial, "\r\n", clock.ns);
+    try t.expect(pump.pollEvent().? == .closed);
+    const retained = pump.pollEvent().?.http_request;
+    try t.expectEqual(partial, retained.conn_id);
+    try t.expect(d.retainedBuffered(pump, Gate, clock.io(), retained));
+    _ = try pump.feedRaw(post, "x", clock.ns);
+    d.advance(pump, &m, clock.io());
+    try t.expect(m.status == 201 and m.used == 1 and d.active == 0);
+    clock.ns = 4;
+    try t.expect(!d.retainedBuffered(pump, Gate, clock.io(), retained));
 }
 
 test "HTTP/1 late wake respects drain grace with buffered input and pending finish" {

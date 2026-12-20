@@ -88,6 +88,13 @@ pub fn Driver(comptime capacity: usize) type {
             self.notice = null;
         }
 
+        pub fn retainedBuffered(self: *const Self, pump: anytype, comptime App: type, io: std.Io, ev: Event) bool {
+            if (ev.stream_id != 0 or ev.body_streaming) return false;
+            const view = pump.requestView(ev) orelse return false;
+            // A bodyless upload has no streaming body flag.
+            return !App.wantsStream(view.head.methodToken(), view.head.path) and !self.graceExpired(now(io));
+        }
+
         pub fn dispatch(self: *Self, pump: anytype, app: anytype, io: std.Io, ctx: ?*anyopaque, ev: Event, scratch: []u8, timeout: i64, stopping: bool) void {
             if (!pump.isRequestLive(ev)) return;
             // Resuming input in pollEvent can end requests after advance.
@@ -101,7 +108,6 @@ pub fn Driver(comptime capacity: usize) type {
             const deadline = if (timeout > 0) start +| timeout else std.math.maxInt(i64);
             const ns = now(io);
             if (self.graceExpired(ns)) return;
-            // Only admitted uploads continue once the listener stops taking work.
             if (stopping) {
                 _ = respond(pump, ev, &http.draining_response, true);
                 return;

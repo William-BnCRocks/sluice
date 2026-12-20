@@ -645,6 +645,9 @@ fn servePump(
             }
         }
 
+        // Only a poll entered after the pump excluded idle connections can
+        // complete retained requests. Invalidation in this poll also cuts off its queue.
+        const draining_before_poll = streaming and (pump.draining or pump.upload_draining);
         if (streaming) {
             uploads.poll(pump, io, listener, now_ns);
         } else {
@@ -660,10 +663,16 @@ fn servePump(
             switch (ev) {
                 .http_request => |req_ev| {
                     if (streaming) {
-                        const stopping = app.draining.load(.acquire) or listener_invalid_draining or
-                            (cfg.max_requests != 0 and handled >= cfg.max_requests);
-                        uploads.dispatch(pump, app, io, app_ctx, req_ev, scratch_slice, pump.cfg.request_timeout_ns, stopping);
-                        if (stopping) continue;
+                        const at_limit = cfg.max_requests != 0 and handled >= cfg.max_requests;
+                        const stopping = at_limit or app.draining.load(.acquire) or listener_invalid_draining;
+                        if (!stopping) {
+                            uploads.dispatch(pump, app, io, app_ctx, req_ev, scratch_slice, pump.cfg.request_timeout_ns, false);
+                        } else if (!at_limit and draining_before_poll and uploads.retainedBuffered(pump, AppType, io, req_ev)) {
+                            pump.dispatchApp(AppType, app, app_ctx, req_ev, scratch_slice) catch {};
+                        } else {
+                            uploads.dispatch(pump, app, io, app_ctx, req_ev, scratch_slice, pump.cfg.request_timeout_ns, true);
+                            continue;
+                        }
                     } else {
                         pump.dispatchApp(AppType, app, app_ctx, req_ev, scratch_slice) catch {};
                     }
@@ -700,62 +709,75 @@ fn ListenTestApp(comptime mixed: bool) type {
     return http_server.Server(.{ .max_active_uploads = 1, .routes = routes[0..if (mixed) 2 else 1] });
 }
 
-test "only buffered listeners dispatch a partial GET completed during invalid listener drain" {
+test "listener drain completes retained GETs without admitting retained uploads" {
     const t = std.testing;
     inline for (.{ true, false }) |mixed| {
         const App = ListenTestApp(mixed);
         try t.expectEqual(mixed, streamsUploads(App));
-        var app: App = .{};
-        var calls: usize = 0;
-        var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
-        defer listener.close(t.io);
-        var pump = try PumpServer(1).Http.init(t.io, .{});
-        defer pump.deinit();
-        var client = try core_io.os_driver.TcpStream.connect(t.io, listener.bound_addr);
-        defer client.close(t.io);
-        const ns: i64 = @intCast(std.Io.Clock.awake.now(t.io).nanoseconds);
-        const partial = "GET / HTTP/1.1\r\nHost: x\r\n";
-        try client.writeAll(t.io, partial);
-        pump.stepPoll(t.io, &listener, 1000, ns);
-        try t.expect(pump.pollEvent().? == .connected);
-        pump.stepPoll(t.io, &listener, 1000, ns);
-        try t.expectEqual(partial.len, pump.slots[0].req_len);
-        var invalid = listener;
-        invalid.server.socket.handle = core_io.poller.invalid_socket;
-        pump.stepPoll(t.io, &invalid, 0, ns);
-        try t.expect(pump.isListenerInvalid());
-        pump.beginDrain();
-        try client.writeAll(t.io, "\r\n");
-        try t.expectError(error.AcceptFailed, servePump(&pump, t.io, App, &app, &calls, &invalid, .{
-            .handle_signals = false,
-            .drain_grace_ms = 1000,
-        }));
-        try t.expectEqual(0, pump.activeCount());
-        const status = if (mixed) "HTTP/1.1 503" else "HTTP/1.1 200";
-        var reply: [status.len]u8 = undefined;
-        var off: usize = 0;
-        while (off < reply.len) {
-            const n = try client.read(t.io, reply[off..]);
-            try t.expect(n > 0);
-            off += n;
+        for ([_]bool{ false, true }) |invalidated| {
+            for ([_][]const u8{
+                "GET / HTTP/1.1\r\nHost: x\r\n",
+                "PUT / HTTP/1.1\r\nHost: x\r\n",
+                "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n",
+                "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n",
+            }) |partial| {
+                const get = partial[0] == 'G';
+                if (!mixed and !get) continue;
+                var app: App = .{};
+                var calls: usize = 0;
+                var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+                defer listener.close(t.io);
+                var pump = try PumpServer(1).Http.init(t.io, .{});
+                defer pump.deinit();
+                var client = try core_io.os_driver.TcpStream.connect(t.io, listener.bound_addr);
+                defer client.close(t.io);
+                const ns: i64 = @intCast(std.Io.Clock.awake.now(t.io).nanoseconds);
+                try client.writeAll(t.io, partial);
+                pump.stepPoll(t.io, &listener, 1000, ns);
+                try t.expect(pump.pollEvent().? == .connected);
+                pump.stepPoll(t.io, &listener, 1000, ns);
+                try t.expectEqual(partial.len, pump.slots[0].req_len);
+                var invalid = listener;
+                invalid.server.socket.handle = core_io.poller.invalid_socket;
+                if (invalidated) {
+                    pump.stepPoll(t.io, &invalid, 0, ns);
+                    try t.expect(pump.isListenerInvalid());
+                    pump.beginDrain();
+                } else app.beginDrain();
+                try client.writeAll(t.io, "\r\n");
+                const result = servePump(&pump, t.io, App, &app, &calls, if (invalidated) &invalid else &listener, .{
+                    .handle_signals = false,
+                    .drain_grace_ms = 1000,
+                });
+                if (invalidated) try t.expectError(error.AcceptFailed, result) else try result;
+                try t.expectEqual(0, pump.activeCount());
+                const status = if (get) "HTTP/1.1 200" else "HTTP/1.1 503";
+                var reply: [status.len]u8 = undefined;
+                var off: usize = 0;
+                while (off < reply.len) {
+                    const n = try client.read(t.io, reply[off..]);
+                    try t.expect(n > 0);
+                    off += n;
+                }
+                try t.expectEqualStrings(status, &reply);
+                try t.expectEqual(@as(usize, @intFromBool(get)), calls);
+            }
         }
-        try t.expectEqualStrings(status, &reply);
-        try t.expectEqual(@as(usize, @intFromBool(!mixed)), calls);
     }
 }
 
-test "upload listener dispatches buffered requests only while the listener is valid" {
+test "mixed listener rejects queued work on invalidation and enforces max_requests" {
     const t = std.testing;
     const App = ListenTestApp(true);
     var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
     defer listener.close(t.io);
     var invalid = listener;
     invalid.server.socket.handle = core_io.poller.invalid_socket;
-    var calls: usize = 0;
-    const Case = enum { healthy, invalid, expired, draining };
-    for ([_]Case{ .healthy, .invalid, .expired, .draining }) |case| {
+    const Case = enum { healthy, invalid, expired, draining, retained };
+    for ([_]Case{ .healthy, .invalid, .expired, .draining, .retained }) |case| {
+        var calls: usize = 0;
         var app: App = .{};
-        if (case == .draining) app.beginDrain();
+        if (case == .draining or case == .retained) app.beginDrain();
         var pump = try PumpServer(2).Http.init(t.io, .{});
         defer pump.deinit();
         const ns: i64 = @intCast(std.Io.Clock.awake.now(t.io).nanoseconds);
@@ -766,11 +788,11 @@ test "upload listener dispatches buffered requests only while the listener is va
         const result = servePump(&pump, t.io, App, &app, &calls, if (case == .healthy) &listener else &invalid, .{
             .handle_signals = false,
             .max_requests = 1,
-            .drain_grace_ms = if (case == .invalid) 10 else 0,
+            .drain_grace_ms = if (case == .invalid or case == .retained) 100 else 0,
         });
-        try t.expectEqual(1, calls);
+        try t.expectEqual(@as(usize, @intFromBool(case == .healthy or case == .retained)), calls);
         switch (case) {
-            .healthy, .draining => try result,
+            .healthy, .draining, .retained => try result,
             .invalid, .expired => try t.expectError(error.AcceptFailed, result),
         }
     }

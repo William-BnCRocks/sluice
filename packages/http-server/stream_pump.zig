@@ -636,14 +636,18 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             }
         }
 
-        /// Stop new H2 requests while dispatched uploads still need inbound DATA.
+        /// Stop new requests while dispatched uploads still need inbound data.
         pub fn beginUploadDrain(self: *Self) void {
             self.stopAccepting();
-            if (comptime !use_h2) return;
             if (self.upload_draining) return;
             self.upload_draining = true;
             for (&self.slots) |*slot| {
-                if (slot.active and slot.mode == .http2) self.refuseIncompleteH2(slot);
+                if (!slot.active) continue;
+                if (slot.mode == .http1 and !slot.hasPendingH1Request()) {
+                    self.drainSlot(slot);
+                } else if (use_h2 and slot.mode == .http2) {
+                    self.refuseIncompleteH2(slot);
+                }
             }
         }
 
@@ -675,14 +679,18 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         if (!slot.active) continue;
                     }
                 }
-                slot.retained_for_drain = (slot.mode == .http1 and !slot.peer_read_eof and !slot.hasPendingH1Request() and slot.req_len > 0);
-                const has_in_flight = slot.hasPendingH1Request() or slot.retained_for_drain or slot.hasDispatchedH2Stream();
-                if (!has_in_flight and !slot.hasPendingTx()) {
-                    self.releaseSlot(slot, true, if (slot.close_after_flush) slot.close_reason else .app_closed);
-                } else if (!slot.close_after_flush) {
-                    slot.close_after_flush = true;
-                    slot.close_reason = .app_closed;
-                }
+                self.drainSlot(slot);
+            }
+        }
+
+        fn drainSlot(self: *Self, slot: *ConnSlot) void {
+            slot.retained_for_drain = (slot.mode == .http1 and !slot.peer_read_eof and !slot.hasPendingH1Request() and slot.req_len > 0);
+            const has_in_flight = slot.hasPendingH1Request() or slot.retained_for_drain or slot.hasDispatchedH2Stream();
+            if (!has_in_flight and !slot.hasPendingTx()) {
+                self.releaseSlot(slot, true, if (slot.close_after_flush) slot.close_reason else .app_closed);
+            } else if (!slot.close_after_flush) {
+                slot.close_after_flush = true;
+                slot.close_reason = .app_closed;
             }
         }
 
