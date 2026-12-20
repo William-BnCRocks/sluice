@@ -596,11 +596,8 @@ fn pumpDraining(app: anytype, handle_signals: bool) bool {
     return app.draining.load(.acquire);
 }
 
-fn advanceDrain(pump: anytype, uploads: anytype, deadline_ns: i64) void {
-    if (@TypeOf(uploads) != void) {
-        uploads.drain_deadline_ns = deadline_ns;
-        if (uploads.active != 0) return pump.beginUploadDrain();
-    }
+fn advanceDrain(pump: anytype, uploads: anytype) void {
+    if (@TypeOf(uploads) != void and uploads.active != 0) return pump.beginUploadDrain();
     pump.beginDrain();
 }
 
@@ -621,6 +618,17 @@ fn servePump(
     defer if (streaming) std.heap.page_allocator.destroy(uploads);
     if (streaming) {
         uploads.initInPlace();
+        uploads.stop = .{
+            .app = app,
+            .handle_signals = cfg.handle_signals,
+            .grace_ns = grace_ns,
+            .requested = struct {
+                fn requested(ptr: *anyopaque, signals: bool) bool {
+                    const server: *AppType = @ptrCast(@alignCast(ptr));
+                    return pumpDraining(server, signals);
+                }
+            }.requested,
+        };
         pump.setApplicationBodyPolicy(AppType.wantsStream);
     }
     defer if (streaming) uploads.cancelAll(app, io);
@@ -629,7 +637,8 @@ fn servePump(
     const scratch_slice = scratch_buf[0..@min(scratch_buf.len, cfg.scratch_buf_bytes)];
 
     var handled: u32 = 0;
-    var drain_deadline_ns: ?i64 = null;
+    var buffered_deadline_ns: ?i64 = null;
+    const cutoff = if (streaming) &uploads.drain_deadline_ns else &buffered_deadline_ns;
     var listener_invalid_draining = false;
     var drain_before_poll = false;
     var partial: if (streaming) std.StaticBitSet(Pump.max_conns_count) else void = undefined;
@@ -638,13 +647,13 @@ fn servePump(
         const is_draining = pumpDraining(app, cfg.handle_signals);
         const hit_max = (cfg.max_requests > 0 and handled >= cfg.max_requests);
 
-        if (is_draining or hit_max or listener_invalid_draining) {
-            if (drain_deadline_ns == null) {
+        if (is_draining or hit_max or listener_invalid_draining or (streaming and cutoff.* != null)) {
+            if (cutoff.* == null) {
                 drain_before_poll = true;
-                drain_deadline_ns = now_ns +| grace_ns;
+                cutoff.* = now_ns +| grace_ns;
             }
-            advanceDrain(pump, uploads, drain_deadline_ns.?);
-            if (pump.activeCount() == 0 or now_ns >= drain_deadline_ns.?) {
+            advanceDrain(pump, uploads);
+            if (pump.activeCount() == 0 or now_ns >= cutoff.*.?) {
                 if (listener_invalid_draining and !is_draining and !hit_max) {
                     return error.AcceptFailed;
                 }
@@ -657,38 +666,47 @@ fn servePump(
             // A stop before polling already preserves queued work and closes idle slots.
             var listener_poll = @import("stream_pump_io.zig").ListenerPoll(Pump){
                 .pump = pump,
-                .partial = if (drain_deadline_ns == null) &partial else null,
+                .partial = if (cutoff.* == null) &partial else null,
             };
             uploads.poll(&listener_poll, io, listener, now_ns);
         } else {
             pump.stepPoll(io, listener, 10, now_ns);
         }
-        if (streaming and drain_deadline_ns == null and pump.isListenerInvalid()) {
+        if (streaming and cutoff.* == null and pump.isListenerInvalid()) {
             listener_invalid_draining = true;
-            drain_deadline_ns = now_ns +| grace_ns;
-            advanceDrain(pump, uploads, drain_deadline_ns.?);
+            cutoff.* = now_ns +| grace_ns;
+            advanceDrain(pump, uploads);
         }
-        if (streaming) uploads.advance(pump, app, io);
+        var drain_applied = cutoff.* != null;
+        if (streaming) {
+            uploads.observeDrain(io, null);
+            uploads.advance(pump, app, io);
+        }
         while (true) {
             // Observe stops during polling or callbacks before taking another event,
             // even when the last handler left the queue empty.
-            if (streaming and drain_deadline_ns == null and pumpDraining(app, cfg.handle_signals)) {
-                const stop_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-                drain_deadline_ns = stop_ns +| grace_ns;
-                advanceDrain(pump, uploads, drain_deadline_ns.?);
+            if (streaming and !drain_applied) {
+                uploads.observeDrain(io, null);
+                if (cutoff.* != null) {
+                    advanceDrain(pump, uploads);
+                    drain_applied = true;
+                }
             }
             switch (pump.pollEvent() orelse break) {
                 .http_request => |req_ev| {
                     if (streaming) {
+                        // Resumed input may have reset an upload. Its abort or
+                        // trace callback can change which requests may run.
+                        uploads.prepareDispatch(pump, app, io);
                         const at_limit = cfg.max_requests != 0 and handled >= cfg.max_requests;
-                        if (!at_limit and drain_deadline_ns == null) {
-                            uploads.dispatch(pump, app, io, app_ctx, req_ev, scratch_slice, pump.cfg.request_timeout_ns, false);
+                        if (!at_limit and cutoff.* == null) {
+                            uploads.dispatchPrepared(pump, app, io, app_ctx, req_ev, scratch_slice, pump.cfg.request_timeout_ns, false);
                         } else if (!at_limit and (drain_before_poll or partial.isSet(req_ev.slot_idx)) and
                             uploads.retainedBuffered(pump, AppType, io, req_ev))
                         {
                             pump.dispatchApp(AppType, app, app_ctx, req_ev, scratch_slice) catch {};
                         } else {
-                            uploads.dispatch(pump, app, io, app_ctx, req_ev, scratch_slice, pump.cfg.request_timeout_ns, true);
+                            uploads.dispatchPrepared(pump, app, io, app_ctx, req_ev, scratch_slice, pump.cfg.request_timeout_ns, true);
                             continue;
                         }
                     } else {
@@ -696,15 +714,18 @@ fn servePump(
                     }
                     handled += 1;
                     // pollEvent can resume paused H2 reads before the next poll.
-                    if (streaming and handled == cfg.max_requests and uploads.active != 0) pump.beginUploadDrain();
+                    if (streaming and handled == cfg.max_requests and uploads.active != 0) {
+                        uploads.observeDrain(io, null);
+                        pump.beginUploadDrain();
+                    }
                 },
                 else => {},
             }
         }
-        if (!streaming and drain_deadline_ns == null and pump.isListenerInvalid()) {
+        if (!streaming and cutoff.* == null and pump.isListenerInvalid()) {
             listener_invalid_draining = true;
             pump.beginDrain();
-            drain_deadline_ns = now_ns +| grace_ns;
+            cutoff.* = now_ns +| grace_ns;
         }
     }
 }

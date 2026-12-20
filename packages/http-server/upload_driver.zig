@@ -98,6 +98,12 @@ pub fn Driver(comptime capacity: usize) type {
         cursor: usize = 0,
         runnable: bool = false,
         drain_deadline_ns: ?i64 = null,
+        stop: ?struct {
+            app: *anyopaque,
+            handle_signals: bool,
+            requested: *const fn (*anyopaque, bool) bool,
+            grace_ns: i64,
+        } = null,
         // Points into the pump only while this driver owns its notice and an upload is active.
         notice: ?*?transport.UploadNotice = null,
 
@@ -106,6 +112,7 @@ pub fn Driver(comptime capacity: usize) type {
             self.active = 0;
             self.cursor = 0;
             self.drain_deadline_ns = null;
+            self.stop = null;
             self.runnable = false;
             self.notice = null;
         }
@@ -117,20 +124,38 @@ pub fn Driver(comptime capacity: usize) type {
             return !App.wantsStream(view.head.methodToken(), view.head.path) and !self.graceExpired(now(io));
         }
 
-        pub fn dispatch(self: *Self, pump: anytype, app: anytype, io: std.Io, ctx: ?*anyopaque, ev: Event, scratch: []u8, timeout: i64, stopping: bool) void {
-            if (!pump.isRequestLive(ev)) return;
+        // Only latch the cutoff here. Draining the transport can close slots
+        // and must wait until the listener has finished the current event.
+        pub fn observeDrain(self: *Self, io: std.Io, sample: ?i64) void {
+            if (self.drain_deadline_ns != null) return;
+            const stop = self.stop orelse return;
+            if (stop.requested(stop.app, stop.handle_signals))
+                self.drain_deadline_ns = (sample orelse now(io)) +| stop.grace_ns;
+        }
+
+        pub fn prepareDispatch(self: *Self, pump: anytype, app: anytype, io: std.Io) void {
             // Resuming input in pollEvent can end requests after advance.
             if (self.active == capacity and self.takeEnded()) {
                 for (&self.slots) |*entry| {
                     if (!pump.isRequestLive(entry.*.?.ev)) _ = self.canProceed(entry, pump, app, io, now(io), false);
                 }
             }
+            self.observeDrain(io, null);
+        }
+
+        pub fn dispatch(self: *Self, pump: anytype, app: anytype, io: std.Io, ctx: ?*anyopaque, ev: Event, scratch: []u8, timeout: i64, stopping: bool) void {
+            self.prepareDispatch(pump, app, io);
+            self.dispatchPrepared(pump, app, io, ctx, ev, scratch, timeout, stopping);
+        }
+
+        pub fn dispatchPrepared(self: *Self, pump: anytype, app: anytype, io: std.Io, ctx: ?*anyopaque, ev: Event, scratch: []u8, timeout: i64, stopping: bool) void {
+            if (!pump.isRequestLive(ev)) return;
             const raw = pump.requestBytes(ev) orelse return;
             const start = pump.applicationRequestStartedNs(ev);
             const deadline = if (timeout > 0) start +| timeout else std.math.maxInt(i64);
             const ns = now(io);
             if (self.graceExpired(ns)) return;
-            if (stopping) {
+            if (stopping or self.drain_deadline_ns != null) {
                 _ = respond(pump, ev, &http.draining_response, true);
                 return;
             }
@@ -147,11 +172,19 @@ pub fn Driver(comptime capacity: usize) type {
                 app.openUploadWithDeadline(raw, cert, ns, ctx, scratch, ev.content_length, available, deadline)
             else
                 app.openUpload(raw, cert, ns, ctx, scratch, ev.content_length, available);
+            self.observeDrain(io, null);
             // dispatchApp clears scratch itself.
-            if (admission == .buffered and !ev.body_streaming) return pump.dispatchApp(@TypeOf(app.*), app, ctx, ev, scratch) catch {};
+            if (admission == .buffered and !ev.body_streaming and self.drain_deadline_ns == null)
+                return pump.dispatchApp(@TypeOf(app.*), app, ctx, ev, scratch) catch {};
             defer std.crypto.secureZero(u8, scratch);
             switch (admission) {
-                .buffered => _ = respond(pump, ev, &.{ .status = 500 }, true),
+                .buffered => {
+                    if (self.drain_deadline_ns == null) {
+                        _ = respond(pump, ev, &.{ .status = 500 }, true);
+                    } else if (!self.graceExpired(now(io))) {
+                        _ = respond(pump, ev, &http.draining_response, true);
+                    }
+                },
                 .reject => |r| {
                     const status = respond(pump, ev, &r.response, true);
                     if (r.trace) |trace| app.recordUpload(trace, start, now(io), status);
@@ -170,9 +203,14 @@ pub fn Driver(comptime capacity: usize) type {
                         };
                         self.active += 1;
                         if (comptime @hasField(@TypeOf(pump.*), "upload_notice")) self.arm(&pump.upload_notice);
-                        if (a.expect_continue and ev.body_streaming and now(io) < deadline and pump.isRequestLive(ev))
-                            pump.sendInterimContinue(ev.conn_id, ev.stream_id);
                         if (!ev.body_streaming) return self.turn(entry, pump, app, io);
+                        if (a.expect_continue or self.drain_deadline_ns != null) {
+                            const at = now(io);
+                            self.observeDrain(io, at);
+                            if (self.graceExpired(at)) return self.cancel(entry, app, io, at);
+                            if (a.expect_continue and at < deadline and pump.isRequestLive(ev))
+                                pump.sendInterimContinue(ev.conn_id, ev.stream_id);
+                        }
                         self.runnable = true;
                         return;
                     }
@@ -253,13 +291,17 @@ pub fn Driver(comptime capacity: usize) type {
         }
 
         fn canProceed(self: *Self, entry: *?Slot, pump: anytype, app: anytype, io: std.Io, ns: i64, granted: bool) bool {
+            self.observeDrain(io, ns);
             const s = &entry.*.?;
             const live = pump.isRequestLive(s.ev);
             const timed_out = ns >= s.expires();
             const expired = self.graceExpired(ns);
             if (live and !timed_out and !expired) return true;
 
-            if (granted) s.sink.return_grant(s.sink.context, 0);
+            if (granted) {
+                s.sink.return_grant(s.sink.context, 0);
+                self.observeDrain(io, null);
+            }
             if (expired) {
                 self.cancel(entry, app, io, ns);
             } else if (timed_out and !live) {
@@ -326,6 +368,7 @@ pub fn Driver(comptime capacity: usize) type {
                         // A sink may lend a larger buffer. Only the requested prefix is writable.
                         const result = framing orelse pump.readRequestBody(ev.conn_id, ev.stream_id, grant[0..@min(limit, grant.len)]);
                         sink.return_grant(sink.context, if (result == .bytes) result.bytes else 0);
+                        self.observeDrain(io, null);
                         break :blk result;
                     },
                 };
@@ -358,6 +401,11 @@ pub fn Driver(comptime capacity: usize) type {
         }
 
         fn park(self: *Self, entry: *?Slot, pump: anytype, app: anytype, io: std.Io, wait: upload.Wait) void {
+            self.observeDrain(io, null);
+            if (self.drain_deadline_ns != null) {
+                const ns = now(io);
+                if (self.graceExpired(ns)) return self.cancel(entry, app, io, ns);
+            }
             const s = &entry.*.?;
             const valid = switch (wait) {
                 .until_ns => true,
@@ -374,11 +422,15 @@ pub fn Driver(comptime capacity: usize) type {
             switch (result) {
                 .wait => |wait| self.park(entry, pump, app, io, wait),
                 .failed => |resp| self.fail(entry, pump, app, io, .destination, resp),
-                .done => |resp| self.retire(entry, app, io, null, respond(pump, entry.*.?.ev, &resp, false)),
+                .done => |resp| {
+                    self.observeDrain(io, null);
+                    self.retire(entry, app, io, null, respond(pump, entry.*.?.ev, &resp, false));
+                },
             }
         }
 
         fn fail(self: *Self, entry: *?Slot, pump: anytype, app: anytype, io: std.Io, reason: upload.AbortReason, response: http.Response) void {
+            self.observeDrain(io, null);
             const s = &entry.*.?;
             const status = respond(pump, s.ev, &response, s.phase != .finishing);
             self.retire(entry, app, io, reason, status);
@@ -399,8 +451,13 @@ pub fn Driver(comptime capacity: usize) type {
                 .invalid_body => .{ .invalid_body, 400 },
                 .timeout => .{ .timeout, 408 },
             };
-            if (cause) |why| s.sink.abort(s.sink.context, why);
-            app.recordUpload(s.trace, s.start, now(io), code);
+            // A completed sink has already released its state, even if
+            // encoding the response also ended the transport request.
+            if (reason != null) s.sink.abort(s.sink.context, cause.?);
+            const end = now(io);
+            self.observeDrain(io, end);
+            app.recordUpload(s.trace, s.start, end, code);
+            self.observeDrain(io, null);
         }
 
         fn cancel(self: *Self, entry: *?Slot, app: anytype, io: std.Io, ns: i64) void {
