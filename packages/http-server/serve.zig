@@ -591,6 +591,11 @@ fn runPump(
     try servePump(pump, io, AppType, app, app_ctx, listener, cfg);
 }
 
+fn pumpDraining(app: anytype, handle_signals: bool) bool {
+    if (handle_signals and global_serve_signal_draining.load(.acquire)) app.beginDrain();
+    return app.draining.load(.acquire);
+}
+
 fn advanceDrain(pump: anytype, uploads: anytype, deadline_ns: i64) void {
     if (@TypeOf(uploads) != void) {
         uploads.drain_deadline_ns = deadline_ns;
@@ -630,10 +635,7 @@ fn servePump(
     var partial: if (streaming) std.StaticBitSet(Pump.max_conns_count) else void = undefined;
     while (true) {
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
-        if (cfg.handle_signals and global_serve_signal_draining.load(.acquire)) {
-            app.beginDrain();
-        }
-        const is_draining = app.draining.load(.acquire);
+        const is_draining = pumpDraining(app, cfg.handle_signals);
         const hit_max = (cfg.max_requests > 0 and handled >= cfg.max_requests);
 
         if (is_draining or hit_max or listener_invalid_draining) {
@@ -668,8 +670,9 @@ fn servePump(
         }
         if (streaming) uploads.advance(pump, app, io);
         while (true) {
-            // The last handler can stop the app even when no more events are queued.
-            if (streaming and drain_deadline_ns == null and app.draining.load(.acquire)) {
+            // Observe stops during polling or callbacks before taking another event,
+            // even when the last handler left the queue empty.
+            if (streaming and drain_deadline_ns == null and pumpDraining(app, cfg.handle_signals)) {
                 const stop_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
                 drain_deadline_ns = stop_ns +| grace_ns;
                 advanceDrain(pump, uploads, drain_deadline_ns.?);
@@ -710,6 +713,7 @@ fn ListenContext(comptime mixed: bool) type {
     return struct {
         calls: usize = 0,
         stop: ?*ListenTestApp(mixed) = null,
+        signal: bool = false,
         finish: ?*core_io.os_driver.TcpStream = null,
     };
 }
@@ -720,6 +724,7 @@ fn ListenTestApp(comptime mixed: bool) type {
             const state: *ListenContext(mixed) = @ptrCast(@alignCast(ctx.app_ctx.?));
             state.calls += 1;
             if (state.calls == 1) {
+                if (state.signal) triggerSignalDrain();
                 if (state.stop) |app| app.beginDrain();
                 if (state.finish) |client| client.writeAll(std.testing.io, "\r\n") catch return .{ .status = 500 };
             }
@@ -744,10 +749,12 @@ test "listener drain completes retained buffered requests without admitting reta
     inline for (.{ true, false }) |mixed| {
         const App = ListenTestApp(mixed);
         try t.expectEqual(mixed, streamsUploads(App));
-        const Stop = enum { app, handler, handler_expired, handler_limit, prior_poll, invalid_handle, failed_accept, expired };
-        for ([_]Stop{ .app, .handler, .handler_expired, .handler_limit, .prior_poll, .invalid_handle, .failed_accept, .expired }) |stop| {
+        const Stop = enum { app, handler, signal, signal_disabled, handler_expired, handler_limit, prior_poll, invalid_handle, failed_accept, expired };
+        for ([_]Stop{ .app, .handler, .signal, .signal_disabled, .handler_expired, .handler_limit, .prior_poll, .invalid_handle, .failed_accept, .expired }) |stop| {
             if (stop == .failed_accept and builtin.os.tag == .windows) continue;
-            const handler = stop == .handler or stop == .handler_expired or stop == .handler_limit;
+            const signal = stop == .signal or stop == .signal_disabled;
+            const direct = stop == .handler or stop == .handler_expired or stop == .handler_limit;
+            const handler = signal or direct;
             if (!mixed and (stop == .expired or handler)) continue;
             const invalidated = stop != .app and !handler;
             const expired = stop == .expired or stop == .handler_expired;
@@ -759,17 +766,20 @@ test "listener drain completes retained buffered requests without admitting reta
                 .{ .before = "PUT / HTTP/1.1\r\nHost: x\r\n" },
                 .{ .before = "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n" },
                 .{ .before = "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n" },
+                .{ .before = "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n", .after = "\r\nx" },
                 .{ .before = "", .after = get ++ "\r\n" },
                 .{ .before = get ++ "\r\n", .after = "" },
                 .{ .before = get, .after = "X: y\r\n", .buffered = true, .later = true },
                 .{ .before = "", .after = get, .later = true },
             }) |req| {
-                if (req.later and stop != .handler) continue;
+                if (req.later and stop != .handler and stop != .signal) continue;
+                // With signals disabled the fresh GET must still run, then max_requests stops the pump.
+                if (stop == .signal_disabled and req.before.len != 0) continue;
                 if (!mixed and !req.buffered) continue;
                 if (handler and req.after.len == 0) continue;
                 if (!handler and (req.before.len == 0 or req.after.len == 0) and stop != .invalid_handle and stop != .failed_accept) continue;
                 var app: App = .{};
-                var state = ListenContext(mixed){ .stop = if (handler) &app else null };
+                var state = ListenContext(mixed){ .stop = if (direct) &app else null, .signal = signal };
                 var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
                 defer listener.close(t.io);
                 var pump = try PumpServer(2).Http.init(t.io, .{});
@@ -806,19 +816,23 @@ test "listener drain completes retained buffered requests without admitting reta
                     pump.beginDrain();
                 } else if (stop == .app) app.beginDrain();
                 if (req.after.len != 0) try client.writeAll(t.io, req.after);
+                // This fixture calls servePump directly, bypassing signal registration.
+                const saved_signal = if (signal) global_serve_signal_draining.swap(false, .acq_rel) else false;
+                defer if (signal) global_serve_signal_draining.store(saved_signal, .release);
                 const result = servePump(&pump, t.io, App, &app, &state, if (invalidated) &invalid else &listener, .{
-                    .handle_signals = false,
+                    .handle_signals = stop == .signal,
                     .drain_grace_ms = if (expired) 0 else 1000,
-                    .max_requests = if (stop == .handler_limit) 1 else 0,
+                    .max_requests = if (stop == .handler_limit) 1 else if (stop == .signal_disabled) 2 else 0,
                 });
                 if (invalidated) try t.expectError(error.AcceptFailed, result) else try result;
+                if (signal) try t.expectEqual(stop == .signal, app.draining.load(.acquire));
                 const initial: usize = @intFromBool(handler);
                 if (expired) {
                     try t.expectEqual(initial, state.calls);
                     continue;
                 }
                 try t.expectEqual(0, pump.activeCount());
-                const dispatched = req.buffered and stop != .handler_limit;
+                const dispatched = stop == .signal_disabled or (req.buffered and stop != .handler_limit);
                 const status = if (dispatched) "HTTP/1.1 200" else "HTTP/1.1 503";
                 if (first) |*stream| try expectListenStatus(stream, "HTTP/1.1 200");
                 try expectListenStatus(&client, status);
