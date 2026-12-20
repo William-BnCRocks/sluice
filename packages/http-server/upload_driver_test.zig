@@ -1244,6 +1244,64 @@ test "HTTP/1 parked reservation permits only chunk framing" {
     }
 }
 
+fn partialChunkWake(first: upload.Wait, total: i64) !void {
+    const pump = try t.allocator.create(http.HttpPump(1, 2));
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{ .idle_timeout_ns = 10, .request_timeout_ns = total });
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(uploadsOnly);
+    const conn = try pump.openConn(1);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(conn, postHead ++ "Transfer-Encoding: chunked\r\n\r\n", 1);
+    var d: Driver(1) = .{};
+    var m: Model = .{ .pause = first, .limit = 1 };
+    var clock: Clock = .{};
+    d.dispatch(pump, &m, clock.io(), null, pump.pollEvent().?.http_request, &.{}, total, false);
+    d.advance(pump, &m, clock.io());
+    _ = try pump.feedRaw(conn, "1", 3);
+    clock.ns = 3;
+    d.advance(pump, &m, clock.io());
+    try t.expect(m.offers == 1 and m.grants == 0 and !d.runnable);
+
+    m.pause = .{ .until_ns = 25 };
+    clock.ns = 5;
+    if (first == .readable) {
+        var listener: @import("core_io").os_driver.TcpListener = undefined;
+        m.wake = true;
+        d.poll(&m, t.io, &listener, clock.ns);
+    }
+    d.advance(pump, &m, clock.io());
+    const offers_at_wake = m.offers;
+    clock.step(15, &d, pump, &m);
+    try t.expectEqual(null, m.status);
+    try t.expectEqual(2, offers_at_wake);
+    try t.expect(m.offers == 2 and m.grants == 0 and !d.runnable);
+    if (total != 0) {
+        clock.step(1 + total, &d, pump, &m);
+        try t.expectEqual(.timeout, m.reason.?);
+        try t.expectEqual(408, m.status.?);
+        try t.expect(m.offers == 2 and m.finishes == 0);
+        return;
+    }
+
+    m.pause = null;
+    clock.step(25, &d, pump, &m);
+    try t.expect(m.grants == 1 and m.returns == 1 and m.used == 0);
+    clock.step(34, &d, pump, &m);
+    try t.expect(m.offers == 3 and !d.runnable);
+    _ = try pump.feedRaw(conn, "\r\nx\r\n0\r\n\r\n", clock.ns);
+    d.advance(pump, &m, clock.io());
+    try t.expectEqualStrings("x", m.received[0..m.used]);
+    try t.expect(m.grants == 2 and m.returns == 2 and m.finishes == 1);
+    try t.expect(m.status == 201 and m.reason == null and d.active == 0);
+}
+
+test "HTTP/1 partial chunk size preserves sink wakes and pauses only ingress idle" {
+    try partialChunkWake(.{ .until_ns = 5 }, 0);
+    try partialChunkWake(.{ .until_ns = 5 }, 20);
+    if (@import("builtin").os.tag != .windows) try partialChunkWake(.{ .readable = 3 }, 0);
+}
+
 fn pauseAfterByte(ctx: *anyopaque, max: usize) upload.Reservation {
     const m = Model.get(ctx);
     if (m.used == 1) m.pause = .{ .until_ns = 5 };

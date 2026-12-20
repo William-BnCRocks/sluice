@@ -276,11 +276,15 @@ pub fn Driver(comptime capacity: usize) type {
                 else
                     null;
                 if (consumed) s.ingress_deadline = null;
-                if (!s.ready(ns) and (framing == null or framing.? == .would_block)) return;
+                // A framing stall cannot start ingress idle until the woken sink offers space.
+                const retry_reserve = s.wait != null and (framing == null or framing.? == .would_block);
+                if (retry_reserve and !s.ready(ns)) return;
                 s.wait = null;
                 var probe: [1]u8 = undefined;
                 const limit: usize = @intCast(@min(budget, s.remaining));
-                const read = framing orelse if (limit == 0)
+                const read = if (framing != null and !retry_reserve)
+                    framing.?
+                else if (limit == 0)
                     pump.readRequestBody(ev.conn_id, ev.stream_id, &probe)
                 else switch (sink.reserve(sink.context, limit)) {
                     .wait => |wait| return self.park(entry, pump, app, io, wait),
@@ -292,7 +296,7 @@ pub fn Driver(comptime capacity: usize) type {
                             return self.fail(entry, pump, app, io, .destination, .{ .status = 500 });
                         }
                         // A sink may lend a larger buffer. Only the requested prefix is writable.
-                        const result = pump.readRequestBody(ev.conn_id, ev.stream_id, grant[0..@min(limit, grant.len)]);
+                        const result = framing orelse pump.readRequestBody(ev.conn_id, ev.stream_id, grant[0..@min(limit, grant.len)]);
                         sink.return_grant(sink.context, if (result == .bytes) result.bytes else 0);
                         break :blk result;
                     },
