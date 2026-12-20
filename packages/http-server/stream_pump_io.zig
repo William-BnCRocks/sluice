@@ -1401,10 +1401,10 @@ pub fn Ops(comptime Self: type) type {
                 const h2_busy = if (comptime use_h2) (slot.mode == .http2 and slot.hasReadyH2Stream()) else false;
                 const filter_has_rx_room = if (@hasDecl(@TypeOf(slot.filter), "availableFeedBytes")) slot.filter.availableFeedBytes() > 0 else true;
                 const tunnel_busy = slot.mode == .ws_tunnel and slot.req_body_off < slot.req_len;
-                // A draining H2 response may still wait on WINDOW_UPDATE; new streams are refused.
-                const h2_owes_response = if (comptime use_h2) (slot.mode == .http2 and slot.hasDispatchedH2Stream()) else false;
+                // A draining H2 response may still need WINDOW_UPDATE.
                 const want_read = !tunnel_busy and want_read_all and filter_has_rx_room and !slot.peer_read_eof and
-                    (!slot.close_after_flush or slot.retained_for_drain or h2_owes_response) and !h1_busy and !h2_busy;
+                    !h1_busy and !h2_busy and (!slot.close_after_flush or slot.retained_for_drain or
+                    (use_h2 and self.draining and slot.mode == .http2 and slot.hasDispatchedH2Stream()));
                 const want_write = slot.wantsSocketWrite();
                 if (!want_read and !want_write) {
                     // A parked upload can still reset. Zero interest reports socket errors

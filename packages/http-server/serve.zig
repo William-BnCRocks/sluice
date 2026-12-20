@@ -910,18 +910,39 @@ test "HTTP/2 drain after max_requests reads WINDOW_UPDATE to deliver a finished 
     defer listener.close(io);
     var app: App = .{};
     var sink: Receipt = .{};
-    const Args = struct { app: *App, sink: *Receipt, listener: *core_io.os_driver.TcpListener };
-    const thread = try std.Thread.spawn(.{}, struct {
-        fn run(args: Args) void {
-            runPump(Pump, std.testing.io, App, args.app, args.sink, args.listener, .{
+    var server_result: anyerror!void = undefined;
+    const Args = struct {
+        app: *App,
+        sink: *Receipt,
+        listener: *core_io.os_driver.TcpListener,
+        result: *anyerror!void,
+
+        fn run(args: @This()) void {
+            args.result.* = runPump(Pump, std.testing.io, App, args.app, args.sink, args.listener, .{
                 .max_requests = 1,
                 .drain_grace_ms = 2_000,
                 .handle_signals = false,
-            }, http_server.PassThroughFilter.Config{ .enable_h2 = true }) catch {};
+            }, http_server.PassThroughFilter.Config{ .enable_h2 = true });
         }
-    }.run, .{Args{ .app = &app, .sink = &sink, .listener = &listener }});
-    defer thread.join();
-    var client = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    };
+    const thread = try std.Thread.spawn(.{}, Args.run, .{Args{
+        .app = &app,
+        .sink = &sink,
+        .listener = &listener,
+        .result = &server_result,
+    }});
+    const client_result = readDrainingReceipt(io, listener.bound_addr);
+    client_result catch app.beginDrain();
+    thread.join();
+    try server_result;
+    try client_result;
+    try std.testing.expectEqualStrings("x", sink.buf[0..sink.used]);
+    try std.testing.expect(sink.reason == null and sink.gets == 0);
+}
+
+fn readDrainingReceipt(io: std.Io, addr: core_io.Address) !void {
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+    var client = try core_io.os_driver.TcpStream.connectBounded(io, addr, deadline, null);
     defer client.close(io);
     // Zero initial stream window, then POST / on stream 1 with a one-byte body.
     try client.writeAll(io, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ++
@@ -935,7 +956,7 @@ test "HTTP/2 drain after max_requests reads WINDOW_UPDATE to deliver a finished 
     var body: [16]u8 = undefined;
     var body_len: usize = 0;
     var ended = false;
-    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+    var refused = false;
     while (!ended) {
         while (len - off >= 9 and len - off >= 9 + std.mem.readInt(u24, wire[off..][0..3], .big)) {
             const frame_len = std.mem.readInt(u24, wire[off..][0..3], .big);
@@ -944,11 +965,19 @@ test "HTTP/2 drain after max_requests reads WINDOW_UPDATE to deliver a finished 
             const payload = wire[off + 9 ..][0..frame_len];
             const stream_id = std.mem.readInt(u32, wire[off + 5 ..][0..4], .big) & 0x7fff_ffff;
             off += 9 + frame_len;
+            if (stream_id == 3 and kind == 0x3) {
+                // Only release stream 1 credit after stream 3 is refused.
+                try std.testing.expectEqualSlices(u8, "\x00\x00\x00\x07", payload);
+                refused = true;
+                try client.writeAll(io, "\x00\x00\x04\x08\x00\x00\x00\x00\x01\x00\x00\x00\x40");
+            }
             if (stream_id != 1) continue;
             if (kind == 0x1) {
                 headers = true;
-                try client.writeAll(io, "\x00\x00\x04\x08\x00\x00\x00\x00\x01\x00\x00\x00\x40");
+                // GET / on stream 3 with END_HEADERS and END_STREAM.
+                try client.writeAll(io, "\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x87\x84\x01\x01x");
             } else if (kind == 0x0) {
+                try std.testing.expect(payload.len <= body.len - body_len);
                 @memcpy(body[body_len..][0..payload.len], payload);
                 body_len += payload.len;
             }
@@ -958,6 +987,7 @@ test "HTTP/2 drain after max_requests reads WINDOW_UPDATE to deliver a finished 
         std.mem.copyForwards(u8, wire[0 .. len - off], wire[off..len]);
         len -= off;
         off = 0;
+        try std.testing.expect(len < wire.len);
         try client.waitReady(io, true, false, deadline, null);
         // A close with the WINDOW_UPDATE still unread arrives as a reset.
         const n = client.read(io, wire[len..]) catch |err| switch (err) {
@@ -968,10 +998,9 @@ test "HTTP/2 drain after max_requests reads WINDOW_UPDATE to deliver a finished 
         len += n;
     }
     try std.testing.expect(headers);
+    try std.testing.expect(refused);
     try std.testing.expectEqualStrings("receipt", body[0..body_len]);
     try std.testing.expect(ended);
-    try std.testing.expectEqualStrings("x", sink.buf[0..sink.used]);
-    try std.testing.expect(sink.reason == null and sink.gets == 0);
 }
 
 test "PumpServer selects exact connection and event capacities for both transports" {
