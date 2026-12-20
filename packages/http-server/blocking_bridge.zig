@@ -961,12 +961,14 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                 }
 
                 const listener_poll = @import("stream_pump_io.zig").ListenerPoll(PumpType){ .pump = pump, .partial = null };
-                const result = listener_poll.poll(io, listener, self.cfg.poll_timeout_ms, now_ns, 0, &.{});
+                _ = listener_poll.poll(io, listener, self.cfg.poll_timeout_ms, now_ns, 0, &.{});
                 if (pump.isListenerInvalid()) {
                     accept_failed = true;
                     self.beginDrain();
                 }
-                self.stepReactor(io, pump, result.now_ns);
+                // Start queue deadlines after processing the ready sockets and ticking the pump.
+                const reactor_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+                self.stepReactor(io, pump, reactor_ns);
             }
 
             if (accept_failed) return error.AcceptFailed;

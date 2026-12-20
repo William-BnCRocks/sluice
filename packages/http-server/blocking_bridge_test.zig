@@ -233,7 +233,7 @@ test "BlockingBridge excludes the wait for the first read and counts subsequent 
     defer listener.close(t.io);
 
     for ([_]bool{ false, true }) |late| {
-        bridge.initInPlace(.{ .request_timeout_ns = 300 * ms, .queue_timeout_ns = 50 * ms }, testClassify, testInlineHandler, echoWorker, null);
+        bridge.initInPlace(.{ .request_timeout_ns = 300 * ms, .queue_timeout_ns = ms }, testClassify, testInlineHandler, echoWorker, null);
         try pump.initInPlace(t.io, .{ .request_timeout_ns = bridge.cfg.request_timeout_ns });
         defer pump.deinit();
         pump.setStreamRequestBodies(true);
@@ -244,18 +244,21 @@ test "BlockingBridge excludes the wait for the first read and counts subsequent 
         pump.stepPoll(t.io, &listener, 500, 0);
         const cid = pump.pollEvent().?.connected.conn_id;
 
-        // Queue bytes before each real wait and advance only the listener's clock.
+        // Simulate 2 ms of batch processing, longer than the worker queue timeout.
         var clock = PollClock{ .ns = 200 * ms };
         try client.writeAll(t.io, "POST /query HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n");
         const head = listener_poll.poll(clock.io(), &listener, 500, 0, 0, &.{});
-        bridge.stepReactor(t.io, pump, head.now_ns);
+        clock.ns += 2 * ms;
+        bridge.stepReactor(t.io, pump, clock.ns);
         var out: [512]u8 = undefined;
         try t.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", out[0..drainAllWire(pump, cid, &out)]);
 
         clock.ns = 400 * ms;
         try client.writeAll(t.io, if (late) "he" else "hello");
         const body = listener_poll.poll(clock.io(), &listener, 500, head.now_ns, 0, &.{});
-        bridge.stepReactor(t.io, pump, body.now_ns);
+        try t.expectEqual(400 * ms, body.now_ns);
+        clock.ns += 2 * ms;
+        bridge.stepReactor(t.io, pump, clock.ns);
         try t.expectEqual(2, clock.samples);
         if (late) {
             try t.expectEqual(bb.SlotState.collecting_body, bridge.slotState(t.io, 0));
@@ -270,6 +273,7 @@ test "BlockingBridge excludes the wait for the first read and counts subsequent 
         } else {
             const ticket = bridge.tryPopJob(t.io, clock.ns) orelse return error.MissingJob;
             try t.expectEqual(clock.ns, bridge.slots[ticket.slot_idx].enqueued_ns);
+            try t.expectEqual(403 * ms, bridge.slots[ticket.slot_idx].deadline_ns);
             bridge.runJob(t.io, ticket);
             bridge.stepReactor(t.io, pump, clock.ns);
             const response = out[0..drainAllWire(pump, cid, &out)];
