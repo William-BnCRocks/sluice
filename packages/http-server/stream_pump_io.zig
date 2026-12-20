@@ -30,6 +30,21 @@ const formatResponseHead = wire.formatResponseHead;
 const releaseResponseBodyIfStream = wire.releaseResponseBodyIfStream;
 const normalizeDechunkedRequest = wire.normalizeDechunkedRequest;
 
+pub fn ListenerPoll(comptime Pump: type) type {
+    return struct {
+        pump: *Pump,
+        partial: ?*std.StaticBitSet(Pump.max_conns_count),
+
+        pub fn touchRequestIfLive(self: *@This(), ev: wire.HttpRequestEvent, ns: i64) bool {
+            return self.pump.touchRequestIfLive(ev, ns);
+        }
+
+        pub fn stepPollWithWake(self: *@This(), io: std.Io, listener: *core_io.os_driver.TcpListener, ms: i32, ns: i64, comptime capacity: usize, wakes: []const WakeInterest) bool {
+            return Ops(Pump).poll(self.pump, io, listener, ms, ns, capacity, wakes, self.partial);
+        }
+    };
+}
+
 pub fn Ops(comptime Self: type) type {
     const use_h2 = Self.use_h2;
     const max_conns = Self.max_conns_count;
@@ -1335,6 +1350,19 @@ pub fn Ops(comptime Self: type) type {
             comptime wake_capacity: usize,
             wakes: []const WakeInterest,
         ) bool {
+            return poll(self, io, listener, poll_timeout_ms, now_ns, wake_capacity, wakes, null);
+        }
+
+        fn poll(
+            self: *Self,
+            io: std.Io,
+            listener: *core_io.os_driver.TcpListener,
+            poll_timeout_ms: i32,
+            now_ns: i64,
+            comptime wake_capacity: usize,
+            wakes: []const WakeInterest,
+            partial: ?*std.StaticBitSet(max_conns),
+        ) bool {
             assert(wakes.len <= wake_capacity);
             var woke = false;
             self.flushPendingEvents();
@@ -1365,12 +1393,16 @@ pub fn Ops(comptime Self: type) type {
                 break :blk @intCast(@max(@as(i64, 1), @min(@as(i64, poll_timeout_ms), rem_ms)));
             } else poll_timeout_ms;
 
+            if (partial) |set| set.* = .empty;
             const start_cursor: usize = self.rr_cursor;
             const want_read_all = self.ev_count < max_events;
             for (0..max_conns) |offset| {
                 const idx: usize = (start_cursor + offset) % max_conns;
                 const slot = &self.slots[idx];
                 if (!slot.active or !core_io.poller.isValid(slot.fd)) continue;
+                if (partial) |set| {
+                    if (slot.mode == .http1 and slot.req_len != 0 and !slot.hasPendingH1Request() and !slot.peer_read_eof) set.set(idx);
+                }
                 if (slot.mode == .http2) {
                     Self.h2_ops.flushH2Tx(self, slot);
                     if (!slot.active) continue;

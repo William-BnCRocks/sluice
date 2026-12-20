@@ -626,6 +626,7 @@ fn servePump(
     var handled: u32 = 0;
     var drain_deadline_ns: ?i64 = null;
     var listener_invalid_draining = false;
+    var partial: if (streaming) std.StaticBitSet(Pump.max_conns_count) else void = undefined;
     while (true) {
         const now_ns: i64 = @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
         if (cfg.handle_signals and global_serve_signal_draining.load(.acquire)) {
@@ -645,11 +646,14 @@ fn servePump(
             }
         }
 
-        // Only a poll entered after the pump excluded idle connections can
-        // complete retained requests. Invalidation in this poll also cuts off its queue.
-        const draining_before_poll = streaming and (pump.draining or pump.upload_draining);
         if (streaming) {
-            uploads.poll(pump, io, listener, now_ns);
+            // Freeze the pre-read snapshot on listener failure. Drain closes idle
+            // slots and prevents any subsequent HTTP/1 request on retained slots.
+            var listener_poll = @import("stream_pump_io.zig").ListenerPoll(Pump){
+                .pump = pump,
+                .partial = if (drain_deadline_ns == null) &partial else null,
+            };
+            uploads.poll(&listener_poll, io, listener, now_ns);
         } else {
             pump.stepPoll(io, listener, 10, now_ns);
         }
@@ -665,9 +669,10 @@ fn servePump(
                     if (streaming) {
                         const at_limit = cfg.max_requests != 0 and handled >= cfg.max_requests;
                         const stopping = at_limit or app.draining.load(.acquire) or listener_invalid_draining;
+                        const retained = if (listener_invalid_draining) partial.isSet(req_ev.slot_idx) else drain_deadline_ns != null;
                         if (!stopping) {
                             uploads.dispatch(pump, app, io, app_ctx, req_ev, scratch_slice, pump.cfg.request_timeout_ns, false);
-                        } else if (!at_limit and draining_before_poll and uploads.retainedBuffered(pump, AppType, io, req_ev)) {
+                        } else if (!at_limit and retained and uploads.retainedBuffered(pump, AppType, io, req_ev)) {
                             pump.dispatchApp(AppType, app, app_ctx, req_ev, scratch_slice) catch {};
                         } else {
                             uploads.dispatch(pump, app, io, app_ctx, req_ev, scratch_slice, pump.cfg.request_timeout_ns, true);
@@ -692,66 +697,87 @@ fn servePump(
 }
 
 fn ListenTestApp(comptime mixed: bool) type {
+    const Handler = struct {
+        fn handle(ctx: *const http_server.RequestContext) http_server.Response {
+            const calls: *usize = @ptrCast(@alignCast(ctx.app_ctx.?));
+            calls.* += 1;
+            if (ctx.parsed.method == .POST and !std.mem.eql(u8, ctx.body, "ab")) return .{ .status = 400 };
+            return .{ .status = 200 };
+        }
+    };
     const routes = [_]http_server.RouteDef{
-        .{ .method = .GET, .path = "/", .handler = struct {
-            fn handle(ctx: *const http_server.RequestContext) http_server.Response {
-                const calls: *usize = @ptrCast(@alignCast(ctx.app_ctx.?));
-                calls.* += 1;
-                return .{ .status = 200 };
-            }
-        }.handle },
+        .{ .method = .GET, .path = "/", .handler = Handler.handle },
+        .{ .method = .POST, .path = "/", .handler = Handler.handle },
         http_server.streamRoute(.{ .method = .PUT, .path = "/", .max_body_bytes = 1, .open = struct {
             fn open(_: *const http_server.RequestContext) http_server.upload.OpenResult {
                 unreachable;
             }
         }.open }),
     };
-    return http_server.Server(.{ .max_active_uploads = 1, .routes = routes[0..if (mixed) 2 else 1] });
+    return http_server.Server(.{ .max_active_uploads = 1, .routes = routes[0..if (mixed) 3 else 2] });
 }
 
-test "listener drain completes retained GETs without admitting retained uploads" {
+test "listener drain completes retained buffered requests without admitting retained uploads" {
     const t = std.testing;
     inline for (.{ true, false }) |mixed| {
         const App = ListenTestApp(mixed);
         try t.expectEqual(mixed, streamsUploads(App));
-        for ([_]bool{ false, true }) |invalidated| {
-            for ([_][]const u8{
-                "GET / HTTP/1.1\r\nHost: x\r\n",
-                "PUT / HTTP/1.1\r\nHost: x\r\n",
-                "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n",
-                "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n",
-            }) |partial| {
-                const get = partial[0] == 'G';
-                if (!mixed and !get) continue;
+        const Stop = enum { app, prior_poll, invalid_handle, failed_accept, expired };
+        for ([_]Stop{ .app, .prior_poll, .invalid_handle, .failed_accept, .expired }) |stop| {
+            if (stop == .failed_accept and builtin.os.tag == .windows) continue;
+            if (!mixed and stop == .expired) continue;
+            const invalidated = stop != .app;
+            const Request = struct { before: []const u8, after: []const u8 = "\r\n", buffered: bool = false };
+            const get = "GET / HTTP/1.1\r\nHost: x\r\n";
+            for ([_]Request{
+                .{ .before = get, .buffered = true },
+                .{ .before = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\na", .after = "b", .buffered = true },
+                .{ .before = "PUT / HTTP/1.1\r\nHost: x\r\n" },
+                .{ .before = "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n" },
+                .{ .before = "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n" },
+                .{ .before = "", .after = get ++ "\r\n" },
+                .{ .before = get ++ "\r\n", .after = "" },
+            }) |req| {
+                if (!mixed and !req.buffered) continue;
+                if ((req.before.len == 0 or req.after.len == 0) and stop != .invalid_handle and stop != .failed_accept) continue;
                 var app: App = .{};
                 var calls: usize = 0;
                 var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
                 defer listener.close(t.io);
-                var pump = try PumpServer(1).Http.init(t.io, .{});
+                var pump = try PumpServer(2).Http.init(t.io, .{});
                 defer pump.deinit();
                 var client = try core_io.os_driver.TcpStream.connect(t.io, listener.bound_addr);
                 defer client.close(t.io);
                 const ns: i64 = @intCast(std.Io.Clock.awake.now(t.io).nanoseconds);
-                try client.writeAll(t.io, partial);
+
                 pump.stepPoll(t.io, &listener, 1000, ns);
                 try t.expect(pump.pollEvent().? == .connected);
-                pump.stepPoll(t.io, &listener, 1000, ns);
-                try t.expectEqual(partial.len, pump.slots[0].req_len);
+                if (req.before.len != 0) {
+                    try client.writeAll(t.io, req.before);
+                    pump.stepPoll(t.io, &listener, 1000, ns);
+                    try t.expectEqual(req.before.len, pump.slots[0].req_len);
+                    try t.expectEqual(req.after.len == 0, pump.slots[0].hasPendingH1Request());
+                }
                 var invalid = listener;
                 invalid.server.socket.handle = core_io.poller.invalid_socket;
-                if (invalidated) {
+                if (builtin.os.tag != .windows and stop == .failed_accept) invalid.server.socket.handle = std.math.maxInt(i32);
+                if (stop == .prior_poll) {
                     pump.stepPoll(t.io, &invalid, 0, ns);
                     try t.expect(pump.isListenerInvalid());
                     pump.beginDrain();
-                } else app.beginDrain();
-                try client.writeAll(t.io, "\r\n");
+                } else if (!invalidated) app.beginDrain();
+                if (req.after.len != 0) try client.writeAll(t.io, req.after);
                 const result = servePump(&pump, t.io, App, &app, &calls, if (invalidated) &invalid else &listener, .{
                     .handle_signals = false,
-                    .drain_grace_ms = 1000,
+                    .drain_grace_ms = if (stop == .expired) 0 else 1000,
                 });
                 if (invalidated) try t.expectError(error.AcceptFailed, result) else try result;
+                if (stop == .expired) {
+                    try t.expectEqual(0, calls);
+                    continue;
+                }
                 try t.expectEqual(0, pump.activeCount());
-                const status = if (get) "HTTP/1.1 200" else "HTTP/1.1 503";
+                const status = if (req.buffered) "HTTP/1.1 200" else "HTTP/1.1 503";
                 var reply: [status.len]u8 = undefined;
                 var off: usize = 0;
                 while (off < reply.len) {
@@ -760,7 +786,7 @@ test "listener drain completes retained GETs without admitting retained uploads"
                     off += n;
                 }
                 try t.expectEqualStrings(status, &reply);
-                try t.expectEqual(@as(usize, @intFromBool(get)), calls);
+                try t.expectEqual(@as(usize, @intFromBool(req.buffered)), calls);
             }
         }
     }
