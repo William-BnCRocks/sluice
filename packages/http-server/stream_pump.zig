@@ -1399,6 +1399,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         /// Advance framing without taking payload or returning stream credit.
         /// null permits a normal read. Preserve the initial reserve on an idle head.
         pub fn advanceRequestFraming(self: *Self, ev: HttpRequestEvent) ?RequestBodyRead {
+            return self.advanceRequestFramingWithProgress(ev, null);
+        }
+
+        /// Report only HTTP/1 chunk framing consumed by this call, even on would_block.
+        pub fn advanceRequestFramingWithProgress(self: *Self, ev: HttpRequestEvent, consumed: ?*bool) ?RequestBodyRead {
+            if (consumed) |progress| progress.* = false;
             if (ev.slot_idx >= max_conns) return .err;
             const slot = &self.slots[ev.slot_idx];
             if (!slot.active or slot.conn_id != ev.conn_id) return .err;
@@ -1426,7 +1432,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (slot.req_body_remaining == 0) return .eof;
             } else {
                 if (!self.requestBodyReady(ev)) return if (slot.req_body_started) .would_block else null;
-                if (io_ops.advanceChunkFraming(slot)) |result| return result;
+                if (io_ops.advanceChunkFramingWithProgress(slot, consumed)) |result| return result;
             }
             if (!slot.peer_read_eof or slot.req_body_framing == .chunked_verified) return null;
             if (filterPending(slot)) {

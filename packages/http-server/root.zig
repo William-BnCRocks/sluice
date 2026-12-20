@@ -477,6 +477,21 @@ pub fn Server(comptime config: ServerConfig) type {
             content_length: ?u64,
             capacity_available: bool,
         ) upload.Admission {
+            return self.openUploadWithDeadline(raw, peer_cert, now_ns, app_ctx, scratch, content_length, capacity_available, null);
+        }
+
+        /// Apply the absolute request deadline only after selecting a stream route.
+        pub fn openUploadWithDeadline(
+            self: *Self,
+            raw: []const u8,
+            peer_cert: ?*const tls.PeerCert,
+            now_ns: i64,
+            app_ctx: ?*anyopaque,
+            scratch: []u8,
+            content_length: ?u64,
+            capacity_available: bool,
+            deadline_ns: ?i64,
+        ) upload.Admission {
             if (comptime !has_stream_routes) return .buffered;
             const head_slice = raw[0..@min(raw.len, http_wire.header_bytes_max)];
             const parsed = http_wire.parseHttp1Head(head_slice) catch return .buffered;
@@ -496,6 +511,9 @@ pub fn Server(comptime config: ServerConfig) type {
                 &ctx.param_count,
                 &ctx.wildcard_rest,
             ) orelse return .buffered;
+            if (deadline_ns) |deadline| {
+                if (now_ns >= deadline) return rejectUpload(.{ .status = 408 });
+            }
             const q_idx = std.mem.indexOfScalar(u8, parsed.path, '?');
             ctx.clean_path = if (q_idx) |q| parsed.path[0..q] else parsed.path;
             ctx.query = if (q_idx) |q| parsed.path[q + 1 ..] else "";

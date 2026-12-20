@@ -560,8 +560,12 @@ pub fn Ops(comptime Self: type) type {
         }
 
         pub fn advanceChunkFraming(slot: *ConnSlot) ?RequestBodyRead {
+            return advanceChunkFramingWithProgress(slot, null);
+        }
+
+        pub fn advanceChunkFramingWithProgress(slot: *ConnSlot, consumed: ?*bool) ?RequestBodyRead {
             if (slot.req_body_decoder.state == .chunk_data) return null;
-            const result = readBody(slot, &.{});
+            const result = readBody(slot, &.{}, consumed);
             if (result == .would_block and slot.req_body_decoder.state == .chunk_data) return null;
             return result;
         }
@@ -572,7 +576,7 @@ pub fn Ops(comptime Self: type) type {
             if (!slot.handshake_done or slot.mode != .http1 or !slot.req_body_streaming) return .err;
             if (slot.req_body_err) return .err;
             if (dst.len == 0) return .would_block;
-            return readBody(slot, dst);
+            return readBody(slot, dst, null);
         }
 
         pub fn fillBody(slot: *ConnSlot) void {
@@ -595,7 +599,7 @@ pub fn Ops(comptime Self: type) type {
             }
         }
 
-        fn readBody(slot: *ConnSlot, dst: []u8) RequestBodyRead {
+        fn readBody(slot: *ConnSlot, dst: []u8, consumed: ?*bool) RequestBodyRead {
             assert(dst.len != 0 or slot.req_body_framing != .fixed);
             if (slot.req_body_off > 0 and slot.req_body_off == slot.req_len) {
                 slot.req_head_consumed = true;
@@ -619,7 +623,10 @@ pub fn Ops(comptime Self: type) type {
                         slot.req_body_err = true;
                         return .err;
                     };
-                    if (step.consumed != 0) slot.req_body_started = true;
+                    if (step.consumed != 0) {
+                        slot.req_body_started = true;
+                        if (consumed) |progress| progress.* = true;
+                    }
                     slot.req_body_off += @intCast(step.consumed);
                     if (slot.req_body_off == slot.req_len) {
                         slot.req_head_consumed = true;

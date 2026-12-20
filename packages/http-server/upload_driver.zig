@@ -104,7 +104,11 @@ pub fn Driver(comptime capacity: usize) type {
             var san: [256]u8 = undefined;
             const peer = pump.extractPeerCert(ev.conn_id, &cn, &san);
             const available = self.active < capacity;
-            const admission = app.openUpload(raw, if (peer) |*p| p else null, ns, ctx, scratch, ev.content_length, available);
+            const cert = if (peer) |*p| p else null;
+            const admission = if (@hasDecl(@TypeOf(app.*), "openUploadWithDeadline") and timeout > 0)
+                app.openUploadWithDeadline(raw, cert, ns, ctx, scratch, ev.content_length, available, deadline)
+            else
+                app.openUpload(raw, cert, ns, ctx, scratch, ev.content_length, available);
             // dispatchApp clears scratch itself.
             if (admission == .buffered and !ev.body_streaming) return pump.dispatchApp(@TypeOf(app.*), app, ctx, ev, scratch) catch {};
             defer std.crypto.secureZero(u8, scratch);
@@ -223,12 +227,16 @@ pub fn Driver(comptime capacity: usize) type {
                     },
                 }
                 if (budget == 0) break;
+                var consumed = false;
                 const framing: ?transport.RequestBodyRead = if (!ev.body_streaming)
                     .eof
+                else if (@hasDecl(@TypeOf(pump.*), "advanceRequestFramingWithProgress"))
+                    pump.advanceRequestFramingWithProgress(ev, &consumed)
                 else if (@hasDecl(@TypeOf(pump.*), "advanceRequestFraming"))
                     pump.advanceRequestFraming(ev)
                 else
                     null;
+                if (consumed) s.ingress_deadline = null;
                 if (!s.ready(ns) and (framing == null or framing.? == .would_block)) return;
                 s.wait = null;
                 var probe: [1]u8 = undefined;

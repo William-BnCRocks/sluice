@@ -1360,3 +1360,125 @@ test "HTTP/1 sender EOF leaves a full chunk buffered until a grant makes room fo
     try t.expectEqual(payload.len, pump.readRequestBody(conn, 0, &payload).bytes);
     try t.expectEqual(transport.RequestBodyRead.eof, pump.advanceRequestFraming(ev).?);
 }
+
+fn fragmentedUpload(head: []const u8, tail: []const u8, total: i64, gap: bool) !void {
+    const pump = try t.allocator.create(http.HttpPump(1, 2));
+    defer t.allocator.destroy(pump);
+    const ms = std.time.ns_per_ms;
+    try pump.initInPlace(t.io, .{ .idle_timeout_ns = 1000 * ms, .request_timeout_ns = total });
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(uploadsOnly);
+    const conn = try pump.openConn(1);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(conn, head, 1);
+    var d: Driver(1) = .{};
+    var m: Model = .{};
+    var clock: Clock = .{};
+    d.dispatch(pump, &m, clock.io(), null, pump.pollEvent().?.http_request, &.{}, total, false);
+    d.advance(pump, &m, clock.io());
+    for (tail) |byte| {
+        clock.ns += 400 * ms;
+        _ = try pump.feedRaw(conn, &.{byte}, clock.ns);
+        d.advance(pump, &m, clock.io());
+        try t.expect(m.reason == null);
+    }
+    if (gap or total != 0) {
+        const expiry = if (gap) clock.ns + 1000 * ms else 1 + total;
+        clock.step(expiry - 1, &d, pump, &m);
+        try t.expect(m.status == null);
+        clock.step(expiry, &d, pump, &m);
+        try t.expectEqual(.timeout, m.reason.?);
+        try t.expectEqual(408, m.status.?);
+        try t.expectEqual(0, m.finishes);
+    } else {
+        try t.expectEqual(201, m.status.?);
+        try t.expectEqual(1, m.finishes);
+        try t.expectEqualStrings("abc", m.received[0..m.used]);
+    }
+    try t.expectEqual(0, d.active);
+    m.assertInvariants();
+}
+
+test "HTTP/1 upload idle follows consumed trailer bytes" {
+    try fragmentedUpload(threeChunk ++ "\r\n0\r\n", "X-End: yes\r\n\r\n", 0, false);
+}
+
+test "HTTP/1 partial chunk size renews idle but cannot extend total or hide a gap" {
+    const head = postHead ++ "Transfer-Encoding: chunked\r\n\r\n";
+    try fragmentedUpload(head, "003\r\nabc\r\n0\r\n\r\n", 0, false);
+    try fragmentedUpload(head, "00", 0, true);
+    try fragmentedUpload(head, "00", 1100 * std.time.ns_per_ms, false);
+}
+
+const AdmissionProbe = struct {
+    opens: usize = 0,
+    handled: usize = 0,
+
+    fn open(ctx: *const http.RequestContext) upload.OpenResult {
+        ctx.appState(@This()).?.opens += 1;
+        return .{ .reject = .{ .status = 409 } };
+    }
+
+    fn handle(ctx: *const http.RequestContext) http.Response {
+        ctx.appState(@This()).?.handled += 1;
+        return .{ .status = 204 };
+    }
+
+    const Server = http.Server(.{ .routes = &.{
+        http.streamRoute(.{ .method = .POST, .path = "/", .max_body_bytes = 1, .open = open }),
+        .{ .method = .GET, .path = "/", .handler = handle },
+    } });
+
+    fn check(pump: anytype, ns: i64, ordinary: bool) !void {
+        var app: Server = .{};
+        var probe: AdmissionProbe = .{};
+        var clock: Clock = .{ .ns = 9 };
+        var d: Driver(1) = .{};
+        clock.poll(&d, pump);
+        clock.ns = ns;
+        const ev = pump.pollEvent().?.http_request;
+        try t.expect(!ev.body_streaming);
+        try t.expectEqual(1, pump.applicationRequestStartedNs(ev));
+        var scratch: [8]u8 = @splat(1);
+        d.dispatch(pump, &app, clock.io(), &probe, ev, &scratch, 10, false);
+        try t.expectEqual(@as(usize, @intFromBool(!ordinary and ns < 11)), probe.opens);
+        try t.expectEqual(@as(usize, @intFromBool(ordinary)), probe.handled);
+        try t.expectEqual(0, d.active);
+        try t.expect(std.mem.allEqual(u8, &scratch, 0));
+        var out: [512]u8 = undefined;
+        const wire = out[0..pump.drainRaw(ev.conn_id, &out)];
+        if (ev.stream_id == 0) {
+            const status: u16 = if (ordinary) 204 else if (ns < 11) 409 else 408;
+            try t.expectEqual(status, try std.fmt.parseInt(u16, wire[9..12], 10));
+        }
+        try t.expect(!pump.isRequestLive(ev));
+    }
+};
+
+test "HTTP/1 bodyless upload admission respects the original deadline after polling" {
+    const pump = try t.allocator.create(http.HttpPump(1, 2));
+    defer t.allocator.destroy(pump);
+    for ([_][]const u8{ "GET", "POST" }) |method| {
+        for ([_]i64{ 10, 11, 12 }) |ns| {
+            try pump.initInPlace(t.io, .{ .request_timeout_ns = 10 });
+            defer pump.deinit();
+            pump.setApplicationBodyPolicy(AdmissionProbe.Server.wantsStream);
+            const conn = try pump.openConn(1);
+            _ = pump.pollEvent();
+            _ = try pump.feedRaw(conn, method, 1);
+            _ = try pump.feedRaw(conn, " / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n", 9);
+            try AdmissionProbe.check(pump, ns, method[0] == 'G');
+        }
+    }
+}
+
+test "HTTP/2 END_STREAM upload admission respects the original deadline" {
+    if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    const pump = try t.allocator.create(EndPump);
+    defer t.allocator.destroy(pump);
+    for ([_]i64{ 10, 11, 12 }) |ns| {
+        _ = try openEndPump(pump, "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x83\x87\x84\x01\x01x");
+        defer pump.deinit();
+        try AdmissionProbe.check(pump, ns, false);
+    }
+}
