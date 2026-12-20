@@ -199,6 +199,57 @@ test "BlockingBridge collects 128 KiB fixed-length body with Expect 100-continue
     try std.testing.expectEqual(@as(u32, 0), bridge.activeSlotCount(io));
 }
 
+test "BlockingBridge counts fragmented head and event queue time toward streamed body expiry" {
+    const t = std.testing;
+    const Bridge = bb.BlockingBridge(.{ .max_conns = 1, .max_events = 1, .max_slots = 1, .max_workers = 1 });
+    const bridge = try t.allocator.create(Bridge);
+    defer t.allocator.destroy(bridge);
+    const pump = try t.allocator.create(Bridge.PumpType);
+    defer t.allocator.destroy(pump);
+
+    for ([_]enum { at_admission, collecting, disabled }{ .at_admission, .collecting, .disabled }) |case| {
+        const timeout: i64 = if (case == .disabled) 0 else 100;
+        bridge.initInPlace(.{ .request_timeout_ns = timeout }, testClassify, testInlineHandler, echoWorker, null);
+        try pump.initInPlace(t.io, .{ .request_timeout_ns = timeout });
+        defer pump.deinit();
+        pump.setStreamRequestBodies(true);
+        pump.delegateHttp1StreamedBodyDeadline();
+
+        const cid = try pump.openConn(0);
+        const start = if (case == .at_admission) "HEAD / HTTP/1.1\r\n" else "POST / HTTP/1.1\r\n";
+        _ = try pump.feedRaw(cid, start, 10);
+        _ = try pump.feedRaw(cid, "Host: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n", 50);
+        try t.expectEqual(cid, pump.pollEvent().?.connected.conn_id);
+        try t.expect(!pump.hasEventCapacity(1));
+
+        var out: [512]u8 = undefined;
+        if (case != .at_admission) {
+            bridge.stepReactor(t.io, pump, 109);
+            const n = drainAllWire(pump, cid, &out);
+            try t.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", out[0..n]);
+            try t.expectEqual(bb.SlotState.collecting_body, bridge.slotState(t.io, 0));
+        }
+        bridge.stepReactor(t.io, pump, 110);
+        if (case == .disabled) {
+            _ = try pump.feedRaw(cid, "ok", 200);
+            bridge.stepReactor(t.io, pump, 200);
+            try t.expectEqual(bb.SlotState.queued, bridge.slotState(t.io, 0));
+            try t.expectEqual(0, bridge.stats.expired_body);
+            continue;
+        }
+
+        const n = drainAllWire(pump, cid, &out);
+        try t.expect(std.mem.startsWith(u8, out[0..n], "HTTP/1.1 408 Request Timeout\r\n"));
+        if (case == .at_admission) {
+            try t.expect(std.mem.endsWith(u8, out[0..n], "\r\n\r\n"));
+            try t.expectEqual(0, bridge.stats.offload_admitted);
+        }
+        try t.expectEqual(1, bridge.stats.expired_body);
+        try t.expectEqual(0, bridge.activeSlotCount(t.io));
+        try t.expect(bridge.tryPopJob(t.io, 110) == null);
+    }
+}
+
 test "BlockingBridge rejects 128 KiB + 1 byte chunked overflow with 413 and expires slow body with 408" {
     const io = std.testing.io;
     const Bridge = bb.BlockingBridge(.{
