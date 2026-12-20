@@ -7,6 +7,12 @@ const Driver = @import("upload_driver.zig").Driver;
 const assert = std.debug.assert;
 const t = std.testing;
 
+const GrantLog = struct {
+    sizes: [8]usize = undefined,
+    bytes: [64]u8 = @splat('z'),
+    aborts: usize = 0,
+};
+
 const Model = struct {
     cfg: transport.PassThroughFilter.Config = .{},
     live: bool = true,
@@ -18,6 +24,7 @@ const Model = struct {
     offers: usize = 0,
     oversized: bool = false,
     grants: usize = 0,
+    grant_log: ?*GrantLog = null,
     advance_on_grant: ?*Clock = null,
     advance_on_finish: ?*Clock = null,
     returns: usize = 0,
@@ -71,6 +78,11 @@ const Model = struct {
     fn giveBack(ctx: *anyopaque, n: usize) void {
         const m = get(ctx);
         assert(m.grants == m.returns + 1 and n <= @min(m.asked, m.granted));
+        if (m.grant_log) |log| {
+            // Observe the grant before the sink reuses or clears its storage.
+            log.sizes[m.returns] = n;
+            log.bytes = m.received;
+        }
         m.returns += 1;
         m.used += n;
         // The whole grant is the sink's again: reuse what the driver did not fill.
@@ -118,6 +130,7 @@ const Model = struct {
         const m = get(ctx);
         m.assertInvariants();
         assert(m.reason == null);
+        if (m.grant_log) |log| log.aborts += 1;
         m.reason = reason;
         @memset(&m.received, 0);
     }
@@ -1131,6 +1144,74 @@ test "chunked upload finishes with exactly enough sink space" {
 
 test "split chunk terminator and trailers need no sink space" {
     try exactHttp1(threeChunk, "\r\n0\r\nX-End: yes\r\n\r\n");
+}
+
+const ChunkGrantCase = struct {
+    first: []const u8,
+    tail: []const u8 = "",
+    one_byte: bool = false,
+    limit: u64 = 64,
+    sizes: []const usize,
+    payload: []const u8 = "abc",
+    status: u16 = 400,
+};
+
+fn checkChunkGrants(case: ChunkGrantCase) !void {
+    const pump = try t.allocator.create(http.HttpPump(1, 2));
+    defer t.allocator.destroy(pump);
+    try pump.initInPlace(t.io, .{});
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(uploadsOnly);
+    const conn = try pump.openConn(1);
+    _ = pump.pollEvent();
+    _ = try pump.feedRaw(conn, postHead ++ "Transfer-Encoding: chunked\r\n\r\n", 1);
+    const ev = pump.pollEvent().?.http_request;
+    try t.expect(ev.body_streaming);
+    var d: Driver(1) = .{};
+    var log: GrantLog = .{};
+    var m: Model = .{ .limit = case.limit, .oversized = !case.one_byte, .received = @splat('z'), .grant_log = &log };
+    var clock: Clock = .{};
+    d.dispatch(pump, &m, clock.io(), null, ev, &.{}, 0, false);
+    try t.expectEqual(case.first.len, try pump.feedRaw(conn, case.first, clock.ns));
+    d.advance(pump, &m, clock.io());
+    if (case.tail.len != 0) {
+        try t.expect(d.active == 1 and m.status == null and m.grants == m.returns);
+        clock.ns += 1;
+        try t.expectEqual(case.tail.len, try pump.feedRaw(conn, case.tail, clock.ns));
+        d.advance(pump, &m, clock.io());
+    }
+    try t.expectEqual(0, d.active);
+    try t.expectEqual(case.sizes.len, m.grants);
+    try t.expectEqual(m.grants, m.returns);
+    try t.expectEqualSlices(usize, case.sizes, log.sizes[0..m.returns]);
+    try t.expectEqualStrings(case.payload, log.bytes[0..m.used]);
+    try t.expect(std.mem.allEqual(u8, log.bytes[m.used..], 'z'));
+    try t.expectEqual(case.status, m.status.?);
+    const reason: ?upload.AbortReason = switch (case.status) {
+        400 => .invalid_body,
+        413 => .too_large,
+        201 => null,
+        else => unreachable,
+    };
+    try t.expectEqual(reason, m.reason);
+    try t.expectEqual(@intFromBool(reason != null), log.aborts);
+    try t.expectEqual(@intFromBool(reason == null), m.finishes);
+}
+
+test "HTTP/1 upload returns every written byte before aborting malformed chunk framing" {
+    try checkChunkGrants(.{ .first = "3\r\nabc!", .one_byte = true, .sizes = &.{ 1, 1, 1 } });
+    try checkChunkGrants(.{ .first = "3\r\nabc!", .limit = 3, .sizes = &.{3} });
+    try checkChunkGrants(.{ .first = "3\r\na", .tail = "bc\r!", .sizes = &.{ 1, 2 } });
+    try checkChunkGrants(.{ .first = "1\r\na\r\n2\r\nbc\r\nG\r\n", .sizes = &.{3} });
+    try checkChunkGrants(.{ .first = "3\r\nabc\r\n0\r\nBad Trailer: x\r\n\r\n", .sizes = &.{3} });
+    try checkChunkGrants(.{ .first = "3\r\nabc\r\n0\r\nX: y\r", .tail = "!", .sizes = &.{3} });
+    try checkChunkGrants(.{ .first = "G\r\n", .sizes = &.{}, .payload = "" });
+    try checkChunkGrants(.{ .first = "", .tail = "G\r\n", .sizes = &.{0}, .payload = "" });
+}
+
+test "HTTP/1 upload batches valid chunks in a grant and probes beyond the limit separately" {
+    try checkChunkGrants(.{ .first = "1\r\na\r\n2\r\nbc\r\n0\r\nX: y\r\n\r\n", .limit = 3, .sizes = &.{3}, .status = 201 });
+    try checkChunkGrants(.{ .first = "2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n", .limit = 3, .sizes = &.{3}, .status = 413 });
 }
 
 const EndPump = transport.StreamPump(H2Filter, 1, 4);

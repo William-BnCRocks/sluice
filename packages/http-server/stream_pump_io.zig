@@ -587,7 +587,7 @@ pub fn Ops(comptime Self: type) type {
 
         pub fn advanceChunkFramingWithProgress(slot: *ConnSlot, consumed: ?*bool) ?RequestBodyRead {
             if (slot.req_body_decoder.state == .chunk_data) return null;
-            const result = readBody(slot, &.{}, consumed);
+            const result = readBody(slot, &.{}, consumed, false);
             if (result == .would_block and slot.req_body_decoder.state == .chunk_data) return null;
             return result;
         }
@@ -598,7 +598,7 @@ pub fn Ops(comptime Self: type) type {
             if (!slot.handshake_done or slot.mode != .http1 or !slot.req_body_streaming) return .err;
             if (slot.req_body_err) return .err;
             if (dst.len == 0) return .would_block;
-            return readBody(slot, dst, null);
+            return readBody(slot, dst, null, self.application_body_policy != null);
         }
 
         pub fn fillBody(slot: *ConnSlot) void {
@@ -621,7 +621,32 @@ pub fn Ops(comptime Self: type) type {
             }
         }
 
-        fn readBody(slot: *ConnSlot, dst: []u8, consumed: ?*bool) RequestBodyRead {
+        fn feedChunks(slot: *ConnSlot, dst: []u8, grant: bool) usize {
+            const decoder = &slot.req_body_decoder;
+            var written: usize = 0;
+            while (slot.req_body_off < slot.req_len) {
+                const input = slot.req_buf[slot.req_body_off..slot.req_len];
+                // A failed feed loses its write count. Keep framing out of each
+                // payload feed, but batch buffered chunks into the same grant.
+                const result = if (!grant)
+                    decoder.feed(input, dst)
+                else if (decoder.state == .chunk_data)
+                    decoder.feed(input[0..@min(input.len, decoder.chunk_remaining)], dst[written..])
+                else
+                    decoder.feed(input, &.{});
+                const step = result catch {
+                    slot.req_body_err = true;
+                    break;
+                };
+                slot.req_body_off += @intCast(step.consumed);
+                written += step.written;
+                if (!grant or step.done or (written == dst.len and decoder.state == .chunk_data)) break;
+                assert(step.consumed > 0);
+            }
+            return written;
+        }
+
+        fn readBody(slot: *ConnSlot, dst: []u8, consumed: ?*bool, grant: bool) RequestBodyRead {
             assert(dst.len != 0 or slot.req_body_chunked);
             if (slot.req_body_off > 0 and slot.req_body_off == slot.req_len) {
                 slot.req_head_consumed = true;
@@ -641,15 +666,14 @@ pub fn Ops(comptime Self: type) type {
                 if (slot.req_body_eof) return .eof;
                 // A refill after framing alone may already contain the next payload.
                 while (slot.req_body_off < slot.req_len) {
-                    const step = slot.req_body_decoder.feed(slot.req_buf[slot.req_body_off..slot.req_len], dst) catch {
-                        slot.req_body_err = true;
-                        return .err;
-                    };
-                    if (step.consumed != 0) {
+                    const before = slot.req_body_off;
+                    const written = feedChunks(slot, dst, grant);
+                    if (slot.req_body_off != before) {
                         slot.req_body_started = true;
                         if (consumed) |progress| progress.* = true;
                     }
-                    slot.req_body_off += @intCast(step.consumed);
+                    // Return the grant first. The next framing check sees req_body_err.
+                    if (slot.req_body_err) return if (written != 0) .{ .bytes = written } else .err;
                     if (slot.req_body_off == slot.req_len) {
                         slot.req_head_consumed = true;
                         slot.req_body_off = 0;
@@ -674,11 +698,11 @@ pub fn Ops(comptime Self: type) type {
                             }
                         }
                     }
-                    if (step.written > 0) {
+                    if (written > 0) {
                         if (slot.req_body_decoder.isDone()) {
                             slot.req_body_eof = true;
                         }
-                        return .{ .bytes = step.written };
+                        return .{ .bytes = written };
                     }
                     if (slot.req_body_decoder.isDone()) {
                         slot.req_body_eof = true;
