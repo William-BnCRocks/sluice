@@ -1999,6 +1999,42 @@ test "HttpPump keeps the HTTP/1 upload deadline across event queue backpressure"
     }
 }
 
+test "HttpPump delegates the HTTP/1 body deadline when it queues the request event" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |application_policy| {
+        for ([_]enum { blocked, published, disabled }{ .blocked, .published, .disabled }) |case| {
+            var pump = try HttpPump(1, 1).init(t.io, .{ .request_timeout_ns = if (case == .disabled) 0 else 100 });
+            defer pump.deinit();
+            if (application_policy) {
+                pump.setApplicationBodyPolicy(streamUploads);
+            } else {
+                pump.setStreamRequestBodies(true);
+                pump.delegateHttp1StreamedBodyDeadline();
+            }
+            const cid = try pump.openConn(0);
+            _ = try pump.feedRaw(cid, "PUT / HTTP/1.1\r\nHost: x\r\n", 10);
+            _ = try pump.feedRaw(cid, "Expect: 100-continue\r\nContent-Length: 2\r\n\r\n", 50);
+            try t.expect(!pump.hasEventCapacity(1));
+            try t.expectEqual(0, pump.tick(109));
+            if (case == .published) {
+                try t.expectEqual(cid, pump.pollEvent().?.connected.conn_id);
+                try t.expect(!pump.hasEventCapacity(1));
+            }
+            try t.expectEqual(@intFromBool(case == .blocked), pump.tick(110));
+            try t.expectEqual(0, pump.tick(200));
+            if (case != .published) try t.expectEqual(cid, pump.pollEvent().?.connected.conn_id);
+            if (case == .blocked) {
+                try t.expectEqual(CloseReason.request_timeout, pump.pollEvent().?.closed.reason);
+                try t.expect(pump.pollEvent() == null);
+                continue;
+            }
+            const ev = pump.pollEvent().?.http_request;
+            try t.expect(ev.body_streaming and pump.isRequestLive(ev));
+            try t.expectEqual(10, pump.applicationRequestStartedNs(ev));
+        }
+    }
+}
+
 test "HttpPump preserves a buffered HTTP/1 request behind a full event queue" {
     const t = std.testing;
     var pump = try HttpPump(1, 1).init(t.io, .{ .idle_timeout_ns = 1_000, .request_timeout_ns = 100 });

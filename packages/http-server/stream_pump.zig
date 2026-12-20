@@ -551,6 +551,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         /// Call before accepting connections when the consumer enforces its own HTTP/1 body deadlines.
+        /// The pump enforces the original read deadline until it queues the request event.
         pub fn delegateHttp1StreamedBodyDeadline(self: *Self) void {
             self.http1_streamed_body_deadline_delegated = true;
         }
@@ -1278,7 +1279,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         if (slot.request_started_ns) |started_ns| {
                             const reading_stream = slot.req_body_streaming and !slot.req_body_eof and
                                 !slot.req_body_err and slot.body_stream == .none and
-                                !self.http1_streamed_body_deadline_delegated;
+                                (!slot.request_dispatched or !self.http1_streamed_body_deadline_delegated);
                             if ((!slot.hasPendingH1Request() or reading_stream) and (now_ns -| started_ns) >= self.cfg.request_timeout_ns) {
                                 self.releaseSlot(slot, true, .request_timeout);
                                 self.rr_cursor = @intCast((idx + 1) % max_conns);
