@@ -21,7 +21,7 @@ const Slot = struct {
     phase: enum { reading, awaiting_body, finishing } = .reading,
     wait: ?upload.Wait = null,
     quiet: bool = true,
-    invalid_body: bool = false,
+    termination: enum { none, invalid_body, timeout } = .none,
 
     fn expires(self: *const Slot) i64 {
         return @min(self.deadline, self.ingress_deadline orelse self.deadline);
@@ -33,6 +33,28 @@ const Slot = struct {
             .until_ns => |at| ns >= at,
             .readable, .writable => !self.quiet,
         };
+    }
+};
+
+/// Armed by an upload driver while it owns requests, and disarmed when its
+/// last upload retires. The pump never reaches application code through it.
+pub const UploadNotice = struct {
+    driver: *anyopaque,
+    /// Only for a local length mismatch, which nghttp2 reports as a close.
+    invalid_body: *const fn (driver: *anyopaque, conn_id: transport.ConnId, stream_id: i32) void,
+    /// A dispatched upload request ended outside the driver's turn.
+    ended: bool = false,
+    slots: []?Slot = &.{},
+
+    // Check liveness before connection teardown. A reset stream can still
+    // occupy a driver slot until the next turn.
+    pub fn markTimeout(self: *UploadNotice, pump: anytype, conn_id: transport.ConnId) void {
+        for (self.slots) |*entry| {
+            if (entry.*) |*s| {
+                if (s.ev.conn_id == conn_id and s.termination == .none and pump.isRequestLive(s.ev))
+                    s.termination = .timeout;
+            }
+        }
     }
 };
 
@@ -209,7 +231,7 @@ pub fn Driver(comptime capacity: usize) type {
 
         fn arm(self: *Self, notice: *?transport.UploadNotice) void {
             if (self.notice != null or notice.* != null) return;
-            notice.* = .{ .driver = self, .invalid_body = markInvalidBody, .ended = self.active > 1 };
+            notice.* = .{ .driver = self, .invalid_body = markInvalidBody, .ended = self.active > 1, .slots = &self.slots };
             self.notice = notice;
         }
 
@@ -219,7 +241,7 @@ pub fn Driver(comptime capacity: usize) type {
             for (&self.slots) |*entry| {
                 if (entry.*) |*s| {
                     if (s.ev.conn_id != conn_id or s.ev.stream_id != stream_id) continue;
-                    s.invalid_body = true;
+                    if (s.termination == .none) s.termination = .invalid_body;
                     return;
                 }
             }
@@ -372,12 +394,13 @@ pub fn Driver(comptime capacity: usize) type {
                 if (self.notice) |notice| notice.* = null;
                 self.notice = null;
             }
-            if (s.invalid_body) {
-                s.sink.abort(s.sink.context, .invalid_body);
-                return app.recordUpload(s.trace, s.start, now(io), 400);
-            }
-            if (reason) |why| s.sink.abort(s.sink.context, why);
-            app.recordUpload(s.trace, s.start, now(io), status);
+            const cause: ?upload.AbortReason, const code: u16 = switch (s.termination) {
+                .none => .{ reason, status },
+                .invalid_body => .{ .invalid_body, 400 },
+                .timeout => .{ .timeout, 408 },
+            };
+            if (cause) |why| s.sink.abort(s.sink.context, why);
+            app.recordUpload(s.trace, s.start, now(io), code);
         }
 
         fn cancel(self: *Self, entry: *?Slot, app: anytype, io: std.Io, ns: i64) void {

@@ -46,15 +46,7 @@ pub const h2DataReadCb = wire.h2DataReadCb;
 pub const normalizeDechunkedRequest = wire.normalizeDechunkedRequest;
 pub const Http1HeadScanner = wire.Http1HeadScanner;
 
-/// Armed by an upload driver while it owns requests, and disarmed when its
-/// last upload retires. The pump never reaches application code through it.
-pub const UploadNotice = struct {
-    driver: *anyopaque,
-    /// Only for a local length mismatch, which nghttp2 reports as a close.
-    invalid_body: *const fn (driver: *anyopaque, conn_id: ConnId, stream_id: i32) void,
-    /// A dispatched upload request ended outside the driver's turn.
-    ended: bool = false,
-};
+pub const UploadNotice = @import("upload_driver.zig").UploadNotice;
 
 const h2_stream_timeouts_max = wire.h2_stream_timeouts_max;
 const BodyStreamState = wire.BodyStreamState;
@@ -1005,13 +997,16 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             if (!slot.active) return;
             const cid = slot.conn_id;
             var bs = slot.body_stream;
+            if (self.upload_notice) |*notice| {
+                // A bodyless upload stays with its driver until answered.
+                if (slot.request_dispatched and (slot.req_body_streaming or bs == .none)) notice.ended = true;
+                if ((reason == .idle_timeout or reason == .request_timeout) and
+                    (slot.request_dispatched or slot.hasDispatchedH2Stream()))
+                    notice.markTimeout(self, cid);
+            }
             slot.body_stream = .none;
             slot.active = false;
             if (self.active_conns > 0) self.active_conns -= 1;
-            // A bodyless upload stays with its driver until answered.
-            if (self.upload_notice) |*notice| {
-                if (slot.request_dispatched and (slot.req_body_streaming or bs == .none)) notice.ended = true;
-            }
             if (comptime use_h2) {
                 if (slot.h2_sess) |hs| {
                     c.nghttp2_session_del(hs);

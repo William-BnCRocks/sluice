@@ -1616,6 +1616,48 @@ const resetOne = "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00";
 
 const postEnd = "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x83\x87\x84\x01\x01x";
 
+test "HTTP/2 SETTINGS timeout reaches uploads waiting in reserve and finish" {
+    if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    const pump = try t.allocator.create(EndPump);
+    defer t.allocator.destroy(pump);
+    const ms = std.time.ns_per_ms;
+    try pump.initInPlace(t.io, .{ .enable_h2 = true, .idle_timeout_ns = 1000 * ms, .request_timeout_ns = 4000 * ms });
+    defer pump.deinit();
+    pump.setApplicationBodyPolicy(uploadsOnly);
+    const conn = try pump.openConn(1);
+    _ = pump.pollEvent();
+    pump.slots[0].handshake_done = true;
+    try t.expect(EndPump.h2_ops.initSlotH2(pump, 0, 1));
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    _ = try pump.feedRaw(conn, preface ++ postUnknown ++ shortEnd, 1);
+    var sibling = postEnd.*;
+    sibling[8] = 3;
+    _ = try pump.feedRaw(conn, &sibling, 1);
+
+    var clock: Clock = .{};
+    const io = clock.io();
+    const at = 1 + 1520 * ms;
+    var app: RetirementApp = .{ .first = WaitPhase.reserve.model(at), .sibling = WaitPhase.finish.model(at) };
+    var d: Driver(2) = .{};
+    for (0..2) |_| d.dispatch(pump, &app, io, null, pump.pollEvent().?.http_request, &.{}, 4000 * ms, false);
+    d.advance(pump, &app, io);
+    try t.expect(d.active == 2 and app.first.offers == 1 and app.sibling.finishes == 1);
+
+    // Keep connection idle fresh as the driver would, without acknowledging SETTINGS.
+    clock.ns = 1 + 1000 * ms;
+    pump.touchConn(conn, clock.ns);
+    try t.expectEqual(1, pump.tick(clock.ns));
+    try t.expectEqual(.request_timeout, pump.pollEvent().?.closed.reason);
+    try t.expect(app.first.reason == null and app.sibling.reason == null and app.first.status == null and app.sibling.status == null);
+    // A subsequent drain must preserve the transport's earlier decision.
+    d.drain_deadline_ns = clock.ns;
+    d.advance(pump, &app, io);
+    d.cancelAll(&app, io);
+    try t.expect(app.first.reason == .timeout and app.first.status == 408 and app.first.offers == 1);
+    try t.expect(app.sibling.reason == .timeout and app.sibling.status == 408 and app.sibling.polls == 0);
+    try t.expect(d.active == 0 and pump.upload_notice == null);
+}
+
 // A bodyless upload has no streaming body left while its sink finishes.
 fn checkRetirement(bodyless: bool, tail: []const u8, expected: ?upload.AbortReason, advance_first: bool) !void {
     if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
@@ -2089,6 +2131,31 @@ fn LoanRun(comptime Pump: type) type {
             try t.expect(drained(run.pump, run.conns[conn], &.{ 0, 0, 2, 0, 1, 0, 0, 0, stream_id, 'o', 'k' }));
         }
     };
+}
+
+test "HTTP/2 idle timeout excludes a reset stream and a live peer with the same stream ID" {
+    if (comptime !@import("build_options").enable_h2) return error.SkipZigTest;
+    const pump = try t.allocator.create(LoanPump);
+    defer t.allocator.destroy(pump);
+    var run: LoanRun(LoanPump) = .{ .pump = pump };
+    try run.open(2);
+    defer pump.deinit();
+    const io = run.clock.io();
+    run.app.sinks[2].done_at = 1 + pump.cfg.idle_timeout_ns;
+    try t.expect(try run.post(0, 1, 'u', false, 0));
+    try t.expect(try run.post(0, 3, 'u', false, 0));
+    try t.expect(try run.post(1, 3, 'u', false, 0));
+    run.d.advance(pump, &run.app, io);
+    _ = try pump.feedRaw(run.conns[0], resetOne ++ "\x01", 1);
+    run.clock.ns = run.app.sinks[2].done_at;
+    pump.touchConn(run.conns[1], run.clock.ns);
+    try t.expectEqual(1, pump.tick(run.clock.ns));
+    try t.expectEqual(.idle_timeout, pump.pollEvent().?.closed.reason);
+    run.d.advance(pump, &run.app, io);
+    try t.expectEqual(.disconnected, run.app.sinks[0].reason.?);
+    try t.expectEqual(.timeout, run.app.sinks[1].reason.?);
+    try t.expect(run.app.sinks[2].reason == null and run.d.active == 0);
+    try t.expectEqual([4]usize{ 1, 1, 1, 0 }, run.app.recorded);
 }
 
 test "HTTP/2 buffered requests keep a loan while wide uploads fill every slot and wait in finish" {
