@@ -1366,3 +1366,107 @@ test "serveHttp1Listener and serveTlsListener exit cleanly on shutdown when read
         try std.testing.expect(app.draining.load(.acquire));
     }
 }
+
+test "HTTP/2 reset during pollEvent lets upload abort stop the sibling before dispatch" {
+    if (comptime !build_options.enable_h2) return error.SkipZigTest;
+    const t = std.testing;
+    const upload = http_server.upload;
+    const Pump = http_server.StreamPump(@import("stream_pump_test.zig").H2PlainFilter, 1, 2);
+    const Stop = enum { app, signal, signal_disabled };
+    const Call = enum { open, finish, abort, get };
+    const State = struct {
+        const App = http_server.Server(.{
+            .max_active_uploads = 1,
+            .routes = &.{
+                http_server.streamRoute(.{ .method = .POST, .path = "/", .max_body_bytes = 1, .open = open }),
+                .{ .method = .GET, .path = "/", .handler = get },
+            },
+        });
+
+        app: *App,
+        stop: Stop,
+        calls: [6]Call = undefined,
+        count: usize = 0,
+        reason: ?upload.AbortReason = null,
+
+        fn record(ctx: *anyopaque, call: Call) *@This() {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls[self.count] = call;
+            self.count += 1;
+            return self;
+        }
+        fn get(ctx: *const http_server.RequestContext) http_server.Response {
+            _ = record(ctx.app_ctx.?, .get);
+            return .{ .status = 200 };
+        }
+        fn open(ctx: *const http_server.RequestContext) upload.OpenResult {
+            const self = record(ctx.app_ctx.?, .open);
+            if (self.count != 1) return .{ .reject = .{ .status = 409 } };
+            return .{ .accept = .{ .context = self, .reserve = reserve, .return_grant = unused, .finish = finish, .poll_finish = pollFinish, .abort = abort } };
+        }
+        fn reserve(_: *anyopaque, _: usize) upload.Reservation {
+            unreachable;
+        }
+        fn unused(_: *anyopaque, _: usize) void {
+            unreachable;
+        }
+        fn finish(ctx: *anyopaque) upload.Completion {
+            _ = record(ctx, .finish);
+            return .{ .wait = .{ .until_ns = std.math.maxInt(i64) } };
+        }
+        fn pollFinish(_: *anyopaque) upload.Completion {
+            unreachable;
+        }
+        fn abort(ctx: *anyopaque, reason: upload.AbortReason) void {
+            const self = record(ctx, .abort);
+            self.reason = reason;
+            if (self.stop == .app) self.app.beginDrain() else triggerSignalDrain();
+        }
+    };
+
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    const head = "\x00\x00\x06\x01\x05\x00\x00\x00";
+    const post = "\x83\x87\x84\x01\x01x";
+    const get_fields = "\x82\x87\x84\x01\x01x";
+    const reset = "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x08";
+    var listener = try core_io.os_driver.TcpListener.bind(t.io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(t.io);
+    for ([_]Stop{ .signal_disabled, .signal, .app }) |stop| {
+        for ([_]bool{ true, false }) |stream| {
+            const saved = global_serve_signal_draining.swap(false, .acq_rel);
+            defer global_serve_signal_draining.store(saved, .release);
+            var app: State.App = .{};
+            var state = State{ .app = &app, .stop = stop };
+            const pump = try t.allocator.create(Pump);
+            defer t.allocator.destroy(pump);
+            try pump.initInPlace(t.io, .{ .enable_h2 = true });
+            defer pump.deinit();
+            pump.setApplicationBodyPolicy(State.App.wantsStream);
+            const ns: i64 = @intCast(std.Io.Clock.awake.now(t.io).nanoseconds);
+            const conn = try pump.openConn(ns);
+            try t.expect(pump.pollEvent().? == .connected);
+            const first = preface ++ head ++ "\x01" ++ post;
+            try t.expectEqual(first.len, try pump.feedRaw(conn, first, ns));
+
+            // Popping stream 1 promotes staged stream 5, keeping the ring full
+            // through finish. Only popping stream 3 can resume the reset read.
+            const siblings = if (stream)
+                head ++ "\x03" ++ post ++ head ++ "\x05" ++ get_fields
+            else
+                head ++ "\x03" ++ get_fields ++ head ++ "\x05" ++ post;
+            try t.expectEqual(siblings.len, try pump.feedRaw(conn, siblings, ns));
+            try t.expectEqual(reset.len, try pump.feedRaw(conn, reset, ns));
+            try t.expect(!pump.hasEventCapacity(1) and pump.slots[0].hasReadyH2Stream());
+
+            try servePump(pump, t.io, State.App, &app, &state, &listener, .{
+                .handle_signals = stop == .signal,
+                .drain_grace_ms = if (stop == .app) 25 else 0,
+                .max_requests = 2,
+            });
+            const expected = [_]Call{ .open, .finish, .abort, if (stream) .open else .get };
+            try t.expectEqualSlices(Call, expected[0..if (stop == .signal_disabled) 4 else 3], state.calls[0..state.count]);
+            try t.expectEqual(@as(?upload.AbortReason, .disconnected), state.reason);
+            try t.expectEqual(stop != .signal_disabled, app.draining.load(.acquire));
+        }
+    }
+}
