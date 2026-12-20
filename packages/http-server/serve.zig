@@ -865,6 +865,115 @@ test "max_requests cutoff bounds a blocked upload by the drain grace without a t
     try std.testing.expectEqual(@as(?upload.AbortReason, .draining), sink.reason);
 }
 
+test "HTTP/2 drain after max_requests reads WINDOW_UPDATE to deliver a finished upload receipt" {
+    if (builtin.os.tag == .windows or !build_options.enable_h2) return error.SkipZigTest;
+    const io = std.testing.io;
+    const upload = http_server.upload;
+    const Receipt = struct {
+        buf: [8]u8 = undefined,
+        used: usize = 0,
+        gets: usize = 0,
+        reason: ?upload.AbortReason = null,
+        fn get(ctx: *const http_server.RequestContext) http_server.Response {
+            const self: *@This() = @ptrCast(@alignCast(ctx.app_ctx.?));
+            self.gets += 1;
+            return .{ .status = 200 };
+        }
+        fn open(ctx: *const http_server.RequestContext) upload.OpenResult {
+            return .{ .accept = .{ .context = ctx.app_ctx.?, .reserve = reserve, .return_grant = keep, .finish = finish, .abort = abort } };
+        }
+        fn reserve(ctx: *anyopaque, max: usize) upload.Reservation {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return .{ .granted = self.buf[self.used..][0..@min(max, self.buf.len - self.used)] };
+        }
+        fn keep(ctx: *anyopaque, n: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.used += n;
+        }
+        fn finish(_: *anyopaque) upload.Completion {
+            return .{ .done = .{ .status = 201, .body = .{ .slice = "receipt" } } };
+        }
+        fn abort(ctx: *anyopaque, reason: upload.AbortReason) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.reason = reason;
+        }
+    };
+    const App = http_server.Server(.{
+        .max_active_uploads = 1,
+        .routes = &.{
+            .{ .method = .GET, .path = "/", .handler = Receipt.get },
+            http_server.streamRoute(.{ .method = .POST, .path = "/", .max_body_bytes = 8, .open = Receipt.open }),
+        },
+    });
+    const Pump = http_server.StreamPump(@import("stream_pump_test.zig").H2PlainFilter, 1, 2);
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+    var app: App = .{};
+    var sink: Receipt = .{};
+    const Args = struct { app: *App, sink: *Receipt, listener: *core_io.os_driver.TcpListener };
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(args: Args) void {
+            runPump(Pump, std.testing.io, App, args.app, args.sink, args.listener, .{
+                .max_requests = 1,
+                .drain_grace_ms = 2_000,
+                .handle_signals = false,
+            }, http_server.PassThroughFilter.Config{ .enable_h2 = true }) catch {};
+        }
+    }.run, .{Args{ .app = &app, .sink = &sink, .listener = &listener }});
+    defer thread.join();
+    var client = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer client.close(io);
+    // Zero initial stream window, then POST / on stream 1 with a one-byte body.
+    try client.writeAll(io, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ++
+        "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00" ++
+        "\x00\x00\x06\x01\x04\x00\x00\x00\x01\x83\x87\x84\x01\x01x" ++
+        "\x00\x00\x01\x00\x01\x00\x00\x00\x01x");
+    var wire: [4096]u8 = undefined;
+    var len: usize = 0;
+    var off: usize = 0;
+    var headers = false;
+    var body: [16]u8 = undefined;
+    var body_len: usize = 0;
+    var ended = false;
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+    while (!ended) {
+        while (len - off >= 9 and len - off >= 9 + std.mem.readInt(u24, wire[off..][0..3], .big)) {
+            const frame_len = std.mem.readInt(u24, wire[off..][0..3], .big);
+            const kind = wire[off + 3];
+            const flags = wire[off + 4];
+            const payload = wire[off + 9 ..][0..frame_len];
+            const stream_id = std.mem.readInt(u32, wire[off + 5 ..][0..4], .big) & 0x7fff_ffff;
+            off += 9 + frame_len;
+            if (stream_id != 1) continue;
+            if (kind == 0x1) {
+                headers = true;
+                try client.writeAll(io, "\x00\x00\x04\x08\x00\x00\x00\x00\x01\x00\x00\x00\x40");
+            } else if (kind == 0x0) {
+                @memcpy(body[body_len..][0..payload.len], payload);
+                body_len += payload.len;
+            }
+            if (flags & 0x1 != 0) ended = true;
+        }
+        if (ended) break;
+        std.mem.copyForwards(u8, wire[0 .. len - off], wire[off..len]);
+        len -= off;
+        off = 0;
+        try client.waitReady(io, true, false, deadline, null);
+        // A close with the WINDOW_UPDATE still unread arrives as a reset.
+        const n = client.read(io, wire[len..]) catch |err| switch (err) {
+            error.ReadFailed => 0,
+            else => return err,
+        };
+        if (n == 0) break;
+        len += n;
+    }
+    try std.testing.expect(headers);
+    try std.testing.expectEqualStrings("receipt", body[0..body_len]);
+    try std.testing.expect(ended);
+    try std.testing.expectEqualStrings("x", sink.buf[0..sink.used]);
+    try std.testing.expect(sink.reason == null and sink.gets == 0);
+}
+
 test "PumpServer selects exact connection and event capacities for both transports" {
     inline for (.{ 1, 3, 32, 1024 }) |capacity| {
         const Sized = PumpServer(capacity);

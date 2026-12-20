@@ -25,6 +25,48 @@ const c = stream_pump.c;
 const h2DataReadCb = stream_pump.h2DataReadCb;
 const normalizeDechunkedRequest = stream_pump.normalizeDechunkedRequest;
 
+/// Plaintext filter that selects HTTP/2 for prior-knowledge connections.
+pub const H2PlainFilter = struct {
+    pub const Config = PassThroughFilter.Config;
+    pub const Context = PassThroughFilter.Context;
+    pub const ConnState = struct {
+        inner: PassThroughFilter.ConnState = .{},
+        pub fn init(ctx: *Context) !@This() {
+            return .{ .inner = try PassThroughFilter.ConnState.init(ctx) };
+        }
+        pub fn deinit(self: *@This()) void {
+            self.inner.deinit();
+        }
+        pub fn feedRaw(self: *@This(), raw: []const u8) usize {
+            return self.inner.feedRaw(raw);
+        }
+        pub fn stepHandshake(_: *@This()) HandshakeResult {
+            return .ready;
+        }
+        pub fn selectedAlpn(_: *const @This()) []const u8 {
+            return "h2";
+        }
+        pub fn shutdown(self: *@This()) void {
+            self.inner.shutdown();
+        }
+        pub fn readPlain(self: *@This(), out: []u8) ReadResult {
+            return self.inner.readPlain(out);
+        }
+        pub fn writePlain(self: *@This(), plain: []const u8) void {
+            self.inner.writePlain(plain);
+        }
+        pub fn writePlainPartial(self: *@This(), plain: []const u8) !usize {
+            return self.inner.writePlainPartial(plain);
+        }
+        pub fn drainRaw(self: *@This(), out: []u8) usize {
+            return self.inner.drainRaw(out);
+        }
+        pub fn pendingRawBytes(self: *const @This()) usize {
+            return self.inner.pendingRawBytes();
+        }
+    };
+};
+
 test "respondRaw rejects oversized replies before consuming the request and copies exactly the limit" {
     var pump = try HttpPump(1, 8).init(std.testing.io, .{});
     defer pump.deinit();
@@ -2025,47 +2067,6 @@ fn checkResetDeadline(case: enum { recover, delayed, abort_last }) !void {
 test "StreamPump HTTP/2 handles exact-fit 8 KiB separate END_STREAM, >8 KiB upload without Content-Length, and ignores late DATA after abort" {
     if (comptime !build_options.enable_h2) return;
 
-    const H2PlainFilter = struct {
-        pub const Config = PassThroughFilter.Config;
-        pub const Context = PassThroughFilter.Context;
-        pub const ConnState = struct {
-            inner: PassThroughFilter.ConnState = .{},
-            pub fn init(ctx: *Context) !@This() {
-                return .{ .inner = try PassThroughFilter.ConnState.init(ctx) };
-            }
-            pub fn deinit(self: *@This()) void {
-                self.inner.deinit();
-            }
-            pub fn feedRaw(self: *@This(), raw: []const u8) usize {
-                return self.inner.feedRaw(raw);
-            }
-            pub fn stepHandshake(_: *@This()) HandshakeResult {
-                return .ready;
-            }
-            pub fn selectedAlpn(_: *const @This()) []const u8 {
-                return "h2";
-            }
-            pub fn shutdown(self: *@This()) void {
-                self.inner.shutdown();
-            }
-            pub fn readPlain(self: *@This(), out: []u8) ReadResult {
-                return self.inner.readPlain(out);
-            }
-            pub fn writePlain(self: *@This(), plain: []const u8) void {
-                self.inner.writePlain(plain);
-            }
-            pub fn writePlainPartial(self: *@This(), plain: []const u8) !usize {
-                return self.inner.writePlainPartial(plain);
-            }
-            pub fn drainRaw(self: *@This(), out: []u8) usize {
-                return self.inner.drainRaw(out);
-            }
-            pub fn pendingRawBytes(self: *const @This()) usize {
-                return self.inner.pendingRawBytes();
-            }
-        };
-    };
-
     const ClientFeed = struct {
         payload: []const u8,
         off: usize = 0,
@@ -2592,47 +2593,6 @@ test "StreamPump raw tunnel mode preserves pipelined client bytes, relays bidire
 test "StreamPump H2 finishPushResponseWithTrailers delivers DATA followed by trailing HEADERS with END_STREAM" {
     if (comptime !build_options.enable_h2) return;
     const wire = @import("stream_pump_wire.zig");
-
-    const H2PlainFilter = struct {
-        pub const Config = PassThroughFilter.Config;
-        pub const Context = PassThroughFilter.Context;
-        pub const ConnState = struct {
-            inner: PassThroughFilter.ConnState = .{},
-            pub fn init(ctx: *Context) !@This() {
-                return .{ .inner = try PassThroughFilter.ConnState.init(ctx) };
-            }
-            pub fn deinit(self: *@This()) void {
-                self.inner.deinit();
-            }
-            pub fn feedRaw(self: *@This(), raw: []const u8) usize {
-                return self.inner.feedRaw(raw);
-            }
-            pub fn stepHandshake(_: *@This()) HandshakeResult {
-                return .ready;
-            }
-            pub fn selectedAlpn(_: *const @This()) []const u8 {
-                return "h2";
-            }
-            pub fn shutdown(self: *@This()) void {
-                self.inner.shutdown();
-            }
-            pub fn readPlain(self: *@This(), out: []u8) ReadResult {
-                return self.inner.readPlain(out);
-            }
-            pub fn writePlain(self: *@This(), plain: []const u8) void {
-                self.inner.writePlain(plain);
-            }
-            pub fn writePlainPartial(self: *@This(), plain: []const u8) !usize {
-                return self.inner.writePlainPartial(plain);
-            }
-            pub fn drainRaw(self: *@This(), out: []u8) usize {
-                return self.inner.drainRaw(out);
-            }
-            pub fn pendingRawBytes(self: *const @This()) usize {
-                return self.inner.pendingRawBytes();
-            }
-        };
-    };
 
     const Cli = struct {
         saw_status_200: bool = false,
