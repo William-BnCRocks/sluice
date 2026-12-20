@@ -3078,19 +3078,32 @@ test "WS automatic controls abort when no complete reply can be queued" {
 }
 
 test "application HTTP/1 observes resets during finish and backpressure but replies after FIN" {
-    try checkParkedUpload(false);
-    if (comptime build_options.enable_tls) try checkParkedUpload(true);
+    try checkParkedUpload(false, &.{ .reset, .empty, .buffered, .full, .fin });
+    if (comptime build_options.enable_tls) try checkParkedUpload(true, &.{.reset});
 }
 
-fn checkParkedUpload(comptime secure: bool) !void {
+test "application HTTP/1 checks FIN at a full upload buffer while reserve waits" {
+    const cases = [_]ParkedCase{ .short_fixed, .short_chunk, .exact_fixed, .exact_chunk, .queued, .rearm };
+    try checkParkedUpload(false, &cases);
+    if (comptime build_options.enable_tls) {
+        try checkParkedUpload(true, &cases);
+        try checkParkedUpload(true, &.{.filtered});
+    }
+}
+
+const ParkedCase = enum { reset, empty, buffered, full, fin, short_fixed, short_chunk, exact_fixed, exact_chunk, queued, rearm, filtered };
+
+fn checkParkedUpload(comptime secure: bool, cases: []const ParkedCase) !void {
     const t = std.testing;
     const io = t.io;
     const upload = http_server.upload;
     const App = struct {
         const Self = @This();
         buf: [9]u8 = undefined,
+        destination: ?[]u8 = null,
         used: usize = 0,
         blocked: bool,
+        aborts: usize = 0,
         finishes: usize = 0,
         polls: usize = 0,
         reason: ?upload.AbortReason = null,
@@ -3101,8 +3114,9 @@ fn checkParkedUpload(comptime secure: bool) !void {
         }
         fn reserve(ctx: *anyopaque, limit: usize) upload.Reservation {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            if (self.blocked) return .{ .wait = .{ .until_ns = std.math.maxInt(i64) } };
-            return .{ .granted = self.buf[self.used..][0..limit] };
+            const dst = self.destination orelse &self.buf;
+            if (self.blocked or self.used == dst.len) return .{ .wait = .{ .until_ns = std.math.maxInt(i64) } };
+            return .{ .granted = dst[self.used..][0..@min(limit, dst.len - self.used)] };
         }
         fn commit(ctx: *anyopaque, n: usize) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
@@ -3121,6 +3135,7 @@ fn checkParkedUpload(comptime secure: bool) !void {
         fn abort(ctx: *anyopaque, reason: upload.AbortReason) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             std.debug.assert(self.reason == null);
+            self.aborts += 1;
             self.reason = reason;
         }
         pub fn openUpload(self: *Self, raw: []const u8, _: ?*const @import("tls").PeerCert, _: i64, _: ?*anyopaque, _: []u8, _: ?u64, _: bool) upload.Admission {
@@ -3141,21 +3156,25 @@ fn checkParkedUpload(comptime secure: bool) !void {
     var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
     defer listener.close(io);
     try t.expect(listener.setListenerNonBlocking());
-    const Case = enum { reset, empty, buffered, full, fin };
-    for ([_]Case{ .reset, .empty, .buffered, .full, .fin }) |case| {
-        if (secure and case != .reset) continue;
-        const Pump = if (secure) http_server.TlsPump(1, 4) else HttpPump(1, 4);
+    for (cases) |case| {
+        const Pump = if (secure) http_server.TlsPump(1, 4) else HttpPump(2, 4);
         const pump = try t.allocator.create(Pump);
         defer t.allocator.destroy(pump);
         try pump.initInPlace(io, .{ .enable_h2 = false });
         defer pump.deinit();
         pump.setApplicationBodyPolicy(App.select);
         const head = "PUT / HTTP/1.1\r\nHost: localhost\r\nContent-Length: ";
-        const request = switch (case) {
+        const chunked = "PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+        const request: []const u8 = switch (case) {
             .empty => head ++ "0\r\n\r\n",
             .buffered => head ++ "9\r\n\r\n123456789",
-            .full => head ++ std.fmt.comptimePrint("{d}\r\n\r\n", .{2 * req_buf_bytes}),
-            else => head ++ "9\r\nExpect: 100-continue\r\n\r\n",
+            .full, .short_fixed, .rearm => head ++ std.fmt.comptimePrint("{d}\r\n\r\n", .{2 * req_buf_bytes}),
+            .reset, .fin => head ++ "9\r\nExpect: 100-continue\r\n\r\n",
+            .short_chunk => chunked ++ "4000\r\n",
+            .exact_chunk => chunked ++ "3ff9\r\n",
+            .exact_fixed => head ++ "16326\r\n\r\n",
+            .queued => head ++ "16384\r\n\r\n",
+            .filtered => head ++ "16327\r\n\r\n",
         };
         var client = try sendLiveRequest(listener.bound_addr, if (secure) "" else request);
         var closed = false;
@@ -3180,7 +3199,7 @@ fn checkParkedUpload(comptime secure: bool) !void {
             } else return error.HandshakeTimeout;
             try t.expect(bio.write(request));
         }
-        var app = App{ .blocked = case == .full or case == .buffered };
+        var app = App{ .blocked = case != .reset and case != .fin and case != .empty };
         var driver: @import("upload_driver.zig").Driver(1) = .{};
         for (0..32) |_| {
             pump.stepPoll(io, &listener, 50, 1);
@@ -3190,6 +3209,43 @@ fn checkParkedUpload(comptime secure: bool) !void {
             if (driver.active == 1) break;
         } else return error.NoUpload;
         driver.advance(pump, &app, io);
+        switch (case) {
+            .reset, .empty, .buffered, .full, .fin => {},
+            else => {
+                var other: ?core_io.os_driver.TcpStream = null;
+                defer if (other) |*peer| peer.close(io);
+                var sibling: ?stream_pump.HttpRequestEvent = null;
+                if (!secure and case == .short_fixed) {
+                    other = try sendLiveRequest(listener.bound_addr, head ++ "4\r\n\r\nsafe");
+                    for (0..32) |_| {
+                        pump.stepPoll(io, &listener, 50, 1);
+                        for (0..Pump.max_events_count) |_| {
+                            const event = pump.pollEvent() orelse break;
+                            if (event == .http_request) sibling = event.http_request;
+                        }
+                        if (sibling) |ev| {
+                            if (pump.slots[ev.slot_idx].req_len == ev.raw_len + 4) break;
+                        }
+                    } else return error.NoSibling;
+                }
+                try checkFullUpload(secure, case, pump, &listener, &client, &bio, &closed, &driver, &app);
+                for (0..32) |_| {
+                    pump.stepPoll(io, &listener, 50, 10);
+                    if (!pump.slots[0].active) break;
+                } else return error.UploadNotReleased;
+                if (!secure and app.status == 204) {
+                    var wire: [512]u8 = undefined;
+                    try t.expect(std.mem.startsWith(u8, try readClosedResponse(&client, &wire), "HTTP/1.1 204"));
+                }
+                if (sibling) |ev| {
+                    try t.expect(pump.isRequestLive(ev));
+                    var data: [4]u8 = undefined;
+                    try t.expectEqual(data.len, pump.readRequestBody(ev.conn_id, 0, &data).bytes);
+                    try t.expectEqualStrings("safe", &data);
+                }
+                continue;
+            },
+        }
         if (case == .full) {
             const block: [4096]u8 = @splat('x');
             for (0..64) |_| {
@@ -3257,4 +3313,127 @@ fn checkParkedUpload(comptime secure: bool) !void {
             try t.expectEqual(0, app.polls);
         }
     }
+}
+
+fn checkFullUpload(
+    comptime secure: bool,
+    case: ParkedCase,
+    pump: anytype,
+    listener: *core_io.os_driver.TcpListener,
+    client: *core_io.os_driver.TcpStream,
+    bio: anytype,
+    closed: *bool,
+    driver: anytype,
+    app: anytype,
+) !void {
+    const t = std.testing;
+    const io = t.io;
+    const ops = @TypeOf(pump.*).io_ops;
+    const slot = &pump.slots[0];
+    const chunked = case == .short_chunk or case == .exact_chunk;
+    if (chunked) {
+        // Let framing consume the size line before filling the payload buffer.
+        for (0..32) |_| {
+            if (slot.req_body_decoder.state == .chunk_data) break;
+            pump.stepPoll(io, listener, 50, 2);
+            driver.advance(pump, app, io);
+        } else return error.NoChunk;
+    } else try t.expectEqual(58, slot.req_len);
+    try t.expect(driver.slots[0].?.wait != null);
+    try t.expect(driver.slots[0].?.ingress_deadline == null);
+
+    var body: [req_buf_bytes]u8 = @splat('x');
+    const end = "\r\n0\r\n\r\n";
+    const n: usize = if (chunked) body.len else body.len - 58;
+    if (case == .exact_chunk) @memcpy(body[n - end.len ..], end);
+    // The last byte of this TLS record must stay in the filter until a grant.
+    if (case == .filtered) body[n] = 'z';
+    const bytes = body[0 .. n + @as(usize, @intFromBool(case == .filtered))];
+    if (secure) try t.expect(bio.write(bytes)) else try client.writeAll(io, bytes);
+    for (0..32) |_| {
+        pump.stepPoll(io, listener, 50, 3);
+        driver.advance(pump, app, io);
+        if (slot.req_len == req_buf_bytes) break;
+    } else return error.BufferNotFull;
+    pump.stepPoll(io, listener, 0, 4);
+    driver.advance(pump, app, io);
+    try t.expect(!slot.peer_read_eof and !slot.req_body_read_queued);
+    try t.expectEqual(case != .exact_fixed, ops.wantsHttp1BodyRead(pump, slot));
+    try t.expectEqual(1, driver.active);
+    try t.expectEqual(0, app.used);
+
+    const queued = case == .queued or case == .rearm;
+    if (queued) {
+        @memset(body[n..], 'y');
+        if (secure) try t.expect(bio.write(body[n..])) else try client.writeAll(io, body[n..]);
+        for (0..32) |_| {
+            pump.stepPoll(io, listener, 50, 5);
+            if (slot.req_body_read_queued) break;
+        } else return error.NoQueuedInput;
+        // Level-triggered data must disarm the watch, without a receive.
+        for (0..3) |_| {
+            pump.stepPoll(io, listener, 0, 6);
+            driver.advance(pump, app, io);
+            try t.expect(slot.req_body_read_queued and !slot.peer_read_eof);
+            try t.expect(!ops.wantsHttp1BodyRead(pump, slot));
+            try t.expect(core_io.poller.peekNonBlocking(slot.fd) == .bytes);
+        }
+    }
+    if (!secure and case == .short_fixed) {
+        client.close(io);
+        closed.* = true;
+    } else core_io.poller.shutdownWrite(client.handle());
+
+    var received: [req_buf_bytes]u8 = undefined;
+    if (case == .rearm) {
+        // A single grant frees the head. The queued bytes fill that space
+        // exactly, leaving another full buffer and a parked sink before FIN.
+        app.destination = received[0..1];
+        app.blocked = false;
+        driver.slots[0].?.wait = .{ .until_ns = 0 };
+        driver.advance(pump, app, io);
+        try t.expectEqual(1, app.used);
+        try t.expect(driver.slots[0].?.wait != null);
+        for (0..32) |_| {
+            pump.stepPoll(io, listener, 50, 7);
+            if (slot.req_len == req_buf_bytes) break;
+        } else return error.NoRefill;
+        try t.expect(!slot.req_body_read_queued and !slot.peer_read_eof);
+        try t.expect(ops.wantsHttp1BodyRead(pump, slot));
+    }
+    if (case != .queued and case != .exact_fixed) {
+        for (0..32) |_| {
+            pump.stepPoll(io, listener, 50, 8);
+            if (slot.peer_read_eof) break;
+        } else return error.NoPeerEof;
+    } else pump.stepPoll(io, listener, 0, 8);
+    driver.advance(pump, app, io);
+    driver.advance(pump, app, io);
+    if (case == .short_fixed or case == .short_chunk or case == .rearm) {
+        try t.expectEqual(0, driver.active);
+        try t.expectEqual(1, app.aborts);
+        try t.expectEqual(.invalid_body, app.reason.?);
+        try t.expectEqual(400, app.status.?);
+        try t.expectEqual(0, app.finishes);
+        return;
+    }
+
+    try t.expectEqual(1, driver.active);
+    try t.expectEqual(0, app.used);
+    if (case == .exact_chunk) try t.expect(slot.req_body_chunks_verified);
+    app.destination = &received;
+    app.blocked = false;
+    driver.slots[0].?.wait = .{ .until_ns = 0 };
+    for (0..32) |_| {
+        driver.advance(pump, app, io);
+        if (app.finishes == 1) break;
+        pump.stepPoll(io, listener, 50, 9);
+    } else return error.NoFinish;
+    const expected = if (case == .exact_chunk) body[0 .. n - end.len] else if (queued) &body else bytes;
+    try t.expectEqualSlices(u8, expected, received[0..app.used]);
+    driver.slots[0].?.wait = .{ .until_ns = 0 };
+    driver.advance(pump, app, io);
+    try t.expectEqual(0, driver.active);
+    try t.expectEqual(0, app.aborts);
+    try t.expectEqual(204, app.status.?);
 }

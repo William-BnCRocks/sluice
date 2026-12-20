@@ -1361,6 +1361,15 @@ pub fn Ops(comptime Self: type) type {
             return poll(self, io, listener, poll_timeout_ms, now_ns, wake_capacity, wakes, null, .caller).woke;
         }
 
+        pub fn wantsHttp1BodyRead(self: *const Self, slot: *const ConnSlot) bool {
+            if (slot.mode != .http1 or !slot.req_body_streaming or slot.req_body_eof or slot.req_body_err) return false;
+            if (self.application_body_policy == null) return slot.req_len < slot.req_buf.len;
+            if (!slot.req_body_chunked and slot.req_body_remaining <= slot.req_len - slot.req_body_off) return false;
+            // A full upload buffer can hide FIN while the sink waits. Watch
+            // once, then leave queued bytes alone until a receive drains them.
+            return slot.req_len < slot.req_buf.len or !slot.req_body_read_queued;
+        }
+
         fn poll(
             self: *Self,
             io: std.Io,
@@ -1433,12 +1442,10 @@ pub fn Ops(comptime Self: type) type {
                         if (effective_timeout_ms < 0 or ms < effective_timeout_ms) effective_timeout_ms = @intCast(@min(ms, std.math.maxInt(i32)));
                     }
                 }
-                const h1_streaming_need_read = slot.mode == .http1 and slot.req_body_streaming and !slot.req_body_eof and !slot.req_body_err and slot.req_len < slot.req_buf.len and
-                    (self.application_body_policy == null or slot.req_body_chunked or slot.req_body_remaining > slot.req_len - slot.req_body_off);
                 const watch_reuse = slot.http1_reuse != .disabled and !slot.http1_extra_input;
                 // During an upgrade, keep polling for client EOF. Any early
                 // application data remains bounded by the filter's RX capacity.
-                const h1_busy = slot.mode == .http1 and slot.hasPendingH1Request() and !h1_streaming_need_read and !watch_reuse and !core_io.poller.isValid(slot.upstream.fd);
+                const h1_busy = slot.mode == .http1 and slot.hasPendingH1Request() and !wantsHttp1BodyRead(self, slot) and !watch_reuse and !core_io.poller.isValid(slot.upstream.fd);
                 const h2_busy = if (comptime use_h2) (slot.mode == .http2 and slot.hasReadyH2Stream()) else false;
                 const filter_has_rx_room = if (@hasDecl(@TypeOf(slot.filter), "availableFeedBytes")) slot.filter.availableFeedBytes() > 0 else true;
                 const tunnel_busy = slot.mode == .ws_tunnel and slot.req_body_off < slot.req_len;
@@ -1552,16 +1559,20 @@ pub fn Ops(comptime Self: type) type {
                             continue;
                         }
 
-                        if (ev.readable and self.ev_count < max_events) {
+                        if (ev.readable and self.ev_count < max_events and (!slot.req_body_read_queued or slot.req_len < slot.req_buf.len)) {
                             const max_rx = if (@hasDecl(@TypeOf(slot.filter), "availableFeedBytes"))
                                 @min(rx_buf.len, slot.filter.availableFeedBytes())
                             else
                                 rx_buf.len;
                             if (max_rx == 0) continue;
-                            switch (core_io.poller.recvNonBlocking(slot.fd, rx_buf[0..max_rx])) {
+                            const probe = self.application_body_policy != null and slot.mode == .http1 and
+                                slot.req_body_streaming and slot.req_len == slot.req_buf.len;
+                            const result = if (probe) core_io.poller.peekNonBlocking(slot.fd) else core_io.poller.recvNonBlocking(slot.fd, rx_buf[0..max_rx]);
+                            switch (result) {
                                 .bytes => |n| {
                                     made_progress = true;
-                                    _ = self.feedRaw(slot.conn_id, rx_buf[0..n], now_ns) catch {};
+                                    slot.req_body_read_queued = probe;
+                                    if (!probe) _ = self.feedRaw(slot.conn_id, rx_buf[0..n], now_ns) catch {};
                                     self.rr_cursor = @intCast((ev.token + 1) % max_conns);
                                 },
                                 .eof => {

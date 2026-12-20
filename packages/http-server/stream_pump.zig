@@ -132,6 +132,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             req_local_buffered_only: bool = false,
             req_body_chunked: bool = false,
             req_body_chunks_verified: bool = false,
+            req_body_read_queued: bool = false,
             req_body_eof: bool = false,
             req_body_err: bool = false,
             req_body_off: u32 = 0,
@@ -241,6 +242,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 self.req_local_buffered_only = false;
                 self.req_body_chunked = false;
                 self.req_body_chunks_verified = false;
+                self.req_body_read_queued = false;
                 self.req_body_eof = false;
                 self.req_body_err = false;
                 self.req_body_off = 0;

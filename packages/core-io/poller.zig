@@ -78,6 +78,7 @@ const win_wsa_flag_overlapped: u32 = 0x01;
 const win_wsa_flag_no_handle_inherit: u32 = 0x80;
 const win_handle_flag_inherit: u32 = 0x00000001;
 const win_sd_send: i32 = 1;
+const win_msg_peek: i32 = 0x2;
 
 const ws2 = if (is_windows) struct {
     extern "ws2_32" fn WSAStartup(wVersionRequested: u16, lpWSAData: *[512]u8) callconv(.winapi) i32;
@@ -1484,16 +1485,27 @@ pub const ReadOutcome = union(enum) {
 };
 
 pub fn recvNonBlocking(sock: SocketHandle, buf: []u8) ReadOutcome {
+    return recvSocket(sock, buf, false);
+}
+
+/// Distinguish EOF from queued input without consuming the next byte.
+pub fn peekNonBlocking(sock: SocketHandle) ReadOutcome {
+    var byte: [1]u8 = undefined;
+    return recvSocket(sock, &byte, true);
+}
+
+fn recvSocket(sock: SocketHandle, buf: []u8, comptime peek: bool) ReadOutcome {
     if (!isValid(sock) or buf.len == 0) return .err;
     if (comptime is_windows) {
         const len_i32: i32 = @intCast(@min(buf.len, std.math.maxInt(i32)));
-        const n = ws2.recv(sock, buf.ptr, len_i32, 0);
+        const n = ws2.recv(sock, buf.ptr, len_i32, if (peek) win_msg_peek else 0);
         if (n > 0) return .{ .bytes = @intCast(n) };
         if (n == 0) return .eof;
         if (ws2.WSAGetLastError() == win_wsaewouldblock) return .would_block;
         return .err;
     } else {
-        const rc = std.posix.system.recvfrom(sock, buf.ptr, buf.len, std.posix.MSG.DONTWAIT, null, null);
+        const flags = std.posix.MSG.DONTWAIT | (if (peek) std.posix.MSG.PEEK else 0);
+        const rc = std.posix.system.recvfrom(sock, buf.ptr, buf.len, flags, null, null);
         const n: isize = @bitCast(rc);
         if (n > 0) return .{ .bytes = @intCast(n) };
         if (n == 0) return .eof;
