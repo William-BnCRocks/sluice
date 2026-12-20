@@ -1972,6 +1972,47 @@ test "HttpPump times incomplete HTTP/1 streams from the first read despite body 
     }
 }
 
+test "HttpPump keeps the HTTP/1 upload deadline across event queue backpressure" {
+    const t = std.testing;
+    const head = "PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n";
+    inline for (.{ "Content-Length: 2\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n" }) |framing| {
+        for ([_]bool{ false, true }) |dispatch| {
+            var pump = try HttpPump(1, 1).init(t.io, .{ .idle_timeout_ns = 1_000, .request_timeout_ns = 100 });
+            defer pump.deinit();
+            pump.setStreamRequestBodies(true);
+            const cid = try pump.openConn(0);
+            const request = head ++ framing;
+            try t.expectEqual(request.len, try pump.feedRaw(cid, request, 10));
+            try t.expect(!pump.hasEventCapacity(1));
+            try t.expectEqual(0, pump.tick(109));
+            if (dispatch) {
+                try t.expectEqual(cid, pump.pollEvent().?.connected.conn_id);
+                try t.expect(pump.pollEvent().?.http_request.body_streaming);
+            }
+            try t.expectEqual(1, pump.tick(110));
+            if (!dispatch) try t.expectEqual(cid, pump.pollEvent().?.connected.conn_id);
+            const closed = pump.pollEvent().?.closed;
+            try t.expectEqual(cid, closed.conn_id);
+            try t.expectEqual(CloseReason.request_timeout, closed.reason);
+            try t.expect(pump.pollEvent() == null);
+        }
+    }
+}
+
+test "HttpPump preserves a buffered HTTP/1 request behind a full event queue" {
+    const t = std.testing;
+    var pump = try HttpPump(1, 1).init(t.io, .{ .idle_timeout_ns = 1_000, .request_timeout_ns = 100 });
+    defer pump.deinit();
+    pump.setStreamRequestBodies(true);
+    const cid = try pump.openConn(0);
+    _ = try pump.feedRaw(cid, "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nab", 10);
+    try t.expect(!pump.hasEventCapacity(1));
+    try t.expectEqual(0, pump.tick(110));
+    try t.expectEqual(cid, pump.pollEvent().?.connected.conn_id);
+    const ev = pump.pollEvent().?.http_request;
+    try t.expect(!ev.body_streaming and pump.isRequestLive(ev));
+}
+
 test "HttpPump keeps the original deadline when a direct stream returns to buffering" {
     const t = std.testing;
     var pump = try HttpPump(1, 2).init(t.io, .{ .request_timeout_ns = 100 });

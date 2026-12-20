@@ -1276,8 +1276,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                         }
                     } else if (slot.mode == .http1) {
                         if (slot.request_started_ns) |started_ns| {
-                            const reading_stream = slot.request_dispatched and slot.req_body_streaming and
-                                !slot.req_body_eof and !slot.req_body_err and slot.body_stream == .none and
+                            const reading_stream = slot.req_body_streaming and !slot.req_body_eof and
+                                !slot.req_body_err and slot.body_stream == .none and
                                 !self.http1_streamed_body_deadline_delegated;
                             if ((!slot.hasPendingH1Request() or reading_stream) and (now_ns -| started_ns) >= self.cfg.request_timeout_ns) {
                                 self.releaseSlot(slot, true, .request_timeout);
