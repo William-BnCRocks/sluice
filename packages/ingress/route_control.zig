@@ -187,6 +187,7 @@ pub const Control = struct {
             .preserve_host = route.preserve_host,
             .drop_underscore_headers = route.drop_underscore_headers,
             .allow_websocket = route.allow_websocket,
+            .upgrade_protocol = route.upgrade_protocol,
             .upstream_h2c = route.upstream_h2c,
             .streaming = route.streaming,
             .queue_timeout_ms = route.queue_timeout_ms,
@@ -448,6 +449,33 @@ pub fn offlineDiff(init: std.process.Init, old_path: []const u8, new_path: []con
     var writer = std.Io.File.stdout().writer(init.io, &buffer);
     try preview.diff(gpa, tables[0], tables[1], &writer.interface);
     try writer.interface.flush();
+}
+
+test "managed upgrade policy survives rejected updates and can be removed" {
+    const t = std.testing;
+    const prefix = "{\"routes\":[{\"host\":\"edge.example\",\"path_prefix\":\"/derp\",";
+    const tcp = prefix ++ "\"upstream_host\":\"127.0.0.1\",\"upstream_port\":8080";
+    const plain = tcp ++ "}]}";
+    const enabled = tcp ++ ",\"upgrade_protocol\":\"DERP\"}]}";
+    var why: ?preview.Diagnostic = null;
+    var control = try Control.initWithOptions(t.allocator, t.io, "", enabled, &why, .{ .allow_admission_routes = true });
+    defer control.deinit();
+    const base = control.tag;
+    const headers = PublicationHeaders{ .base = &base, .operation_id = "replace", .file_digest = null };
+    var scratch: [512]u8 = undefined;
+    for ([_][]const u8{
+        tcp ++ ",\"upgrade_protocol\":\"websocket\"}]}",
+        tcp ++ ",\"upgrade_protocol\":\"DERP\",\"upstream_h2c\":true}]}",
+        prefix ++ "\"admission_target\":\"00112233445566778899aabbccddeeff\",\"upgrade_protocol\":\"DERP\"}]}",
+    }) |invalid| {
+        try t.expectEqual(400, control.handle(t.io, "POST", "/admin/routes/apply", invalid, headers, &scratch).status);
+        try t.expectEqual(base, control.tag);
+        const route = control.match("edge.example", "/derp").?;
+        try t.expectEqualStrings("DERP", route.upgrade_protocol.slice());
+    }
+    try t.expectEqual(200, control.handle(t.io, "POST", "/admin/routes/apply", plain, headers, &scratch).status);
+    const route = control.match("edge.example", "/derp").?;
+    try t.expectEqualStrings("", route.upgrade_protocol.slice());
 }
 
 test "admission opt-in survives publication and matching copies only the opaque target" {

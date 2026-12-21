@@ -411,9 +411,20 @@ The default pump accepts 64 simultaneous TCP clients. Choose 64, 128, 256 or 512
 
 HTTP/1.1 WebSocket upgrades on TCP proxy routes with `allow_websocket` (including `--upstream`) bypass the queue. Sluice applies the route’s `strip_prefix`, `preserve_host` and `overwrite_forwarded` settings while preserving the query string and offered subprotocols. The upstream handles authentication and subprotocol negotiation. Direct upgrades with a request body, an invalid WebSocket handshake or an h2c upstream return `400`. Admission targets continue to use the scheduler.
 
+To tunnel another HTTP/1.1 protocol, set `upgrade_protocol` on a direct TCP route. For example, these routes forward to a local control server.
+
+```json
+{"routes":[
+  {"host":"control.example.com","path_prefix":"/ts2021","upstream_host":"127.0.0.1","upstream_port":8080,"upgrade_protocol":"tailscale-control-protocol"},
+  {"host":"control.example.com","path_prefix":"/derp","upstream_host":"127.0.0.1","upstream_port":8080,"upgrade_protocol":"DERP"}
+]}
+```
+
+Each route accepts one case-sensitive token of up to 64 bytes. The client must send a bodyless GET or POST with `Connection: Upgrade`. The origin must return HTTP/1.1 `101` with the same token and `Connection: Upgrade` before Sluice relays raw bytes. Other tokens follow ordinary HTTP forwarding with upgrade headers stripped. WebSocket requires its own `allow_websocket` setting and handshake. Neither `websocket` nor `h2c` is a valid generic token. Admission, static and h2c targets cannot use this setting.
+
 For admission targets, each origin lane allows up to 15 WebSocket jobs, counting queued upgrades and active tunnels together. This cap limits WebSocket occupancy. It does not reserve any of the 16 private connections for ordinary requests, which may still have to wait. Tunnels cannot borrow shared connections. The limit does not apply to direct TCP upgrades.
 
-Sluice checks the upstream `101` against the client key before streaming bytes in both directions. It allocates a 16 KiB staging buffer only for a live upgrade or tunnel. Frames can exceed that size. Sluice relays ordinary upstream rejections, returns `502` for an unreachable origin or invalid handshake response, and returns `504` if the handshake expires before a response starts.
+For WebSockets, Sluice checks the upstream `101` against the client key before streaming bytes in both directions. It allocates a 16 KiB staging buffer only for a live upgrade or tunnel. Frames can exceed that size. Sluice relays ordinary upstream rejections, returns `502` for an unreachable origin or invalid handshake response, and returns `504` if the handshake expires before a response starts.
 
 For sequential HTTP/1.1 requests through the queue, send `Connection: keep-alive`. Sluice can reuse the downstream TLS connection after a complete request and a fully flushed, explicitly framed response. It closes on conflicting close tokens, incomplete messages, upgrades outside the tunnel path, ambiguous framing, or an h2c upstream whose trailers may follow the body. Send the next request after reading the entire previous response. Pipelining is unsupported. Each request looks up the current route, even on a reused connection.
 

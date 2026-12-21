@@ -132,26 +132,41 @@ fn acceptRequest(listener: *core_io.os_driver.TcpListener) !TcpStream {
 }
 
 fn acceptRoute(listener: *core_io.os_driver.TcpListener, host: []const u8) !TcpStream {
+    var buf: [1024]u8 = undefined;
+    var origin = try acceptHead(listener, &buf);
+    errdefer origin.close(t.io);
+    var prefix: [128]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&prefix, "GET /v3?db=test HTTP/1.1\r\nHost: {s}\r\n", .{host});
+    try t.expect(std.mem.startsWith(u8, &buf, expected));
+    try t.expect(std.mem.indexOf(u8, &buf, "\r\nSec-WebSocket-Protocol: hrana3, hrana2\r\n") != null);
+    try t.expect(std.mem.indexOf(u8, &buf, "\r\nX-Upgrade-Test: hrana-check\r\n") != null);
+    return origin;
+}
+
+fn acceptHead(listener: *core_io.os_driver.TcpListener, buf: []u8) !TcpStream {
     if (!listener.waitReadable(3000)) return error.OriginAcceptTimeout;
     var origin = try listener.accept(t.io);
     errdefer origin.close(t.io);
     origin.setTimeouts(3000, 3000);
-    var buf: [1024]u8 = undefined;
+    @memset(buf, 0);
     for (0..buf.len) |i| {
         try readOrigin(&origin, buf[i..][0..1]);
         const head = buf[0 .. i + 1];
         if (!std.mem.endsWith(u8, head, "\r\n\r\n")) continue;
-        var prefix: [128]u8 = undefined;
-        const expected = try std.fmt.bufPrint(&prefix, "GET /v3?db=test HTTP/1.1\r\nHost: {s}\r\n", .{host});
-        try t.expect(std.mem.startsWith(u8, head, expected));
-        try t.expect(std.mem.indexOf(u8, head, "\r\nSec-WebSocket-Protocol: hrana3, hrana2\r\n") != null);
-        try t.expect(std.mem.indexOf(u8, head, "\r\nX-Upgrade-Test: hrana-check\r\n") != null);
         break;
     } else return error.OriginHeadTooLarge;
     return origin;
 }
 
 test "TLS proxy bypasses the HTTP queue for hrana3, streams a multi-MiB frame and relays rejected upgrades" {
+    try runTunnelTest(.websocket);
+}
+
+test "TLS proxy relays opaque GET and POST upgrades only for the route's configured protocol" {
+    try runTunnelTest(.raw_protocol);
+}
+
+fn runTunnelTest(scenario: enum { websocket, raw_protocol }) !void {
     if (!@import("build_options").enable_tls) return;
     const io = t.io;
     var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
@@ -164,9 +179,14 @@ test "TLS proxy bypasses the HTTP queue for hrana3, streams a multi-MiB frame an
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var json: [512]u8 = undefined;
-    const config = try std.fmt.bufPrint(&json,
+    const port = listener.bound_addr.port;
+    const config = if (scenario == .raw_protocol) try std.fmt.bufPrint(&json,
+        \\{{"routes":[
+        \\{{"host":"*","path_prefix":"/ts2021","upstream_host":"127.0.0.1","upstream_port":{d},"upgrade_protocol":"tailscale-control-protocol"}},
+        \\{{"host":"*","path_prefix":"/derp","upstream_host":"127.0.0.1","upstream_port":{d},"upgrade_protocol":"DERP"}}]}}
+    , .{ port, port }) else try std.fmt.bufPrint(&json,
         \\{{"routes":[{{"host":"*","path_prefix":"/socket","upstream_host":"127.0.0.1","upstream_port":{d},"strip_prefix":true,"preserve_host":false,"allow_websocket":true}}]}}
-    , .{listener.bound_addr.port});
+    , .{port});
     try tmp.dir.writeFile(io, .{ .sub_path = "proxy.json", .data = config });
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path_len = try tmp.dir.realPathFile(io, "proxy.json", &path);
@@ -189,6 +209,7 @@ test "TLS proxy bypasses the HTTP queue for hrana3, streams a multi-MiB frame an
     const addr = core_io.Address{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = runner.port.load(.acquire) };
     var ctx = try client.TlsClientContext.init(io, .{ .verify_peer = false });
     defer ctx.deinit();
+    if (scenario == .raw_protocol) return checkOpaqueUpgrades(&listener, &ctx, addr);
     var probe: [1]u8 = undefined;
 
     // Both payloads fit in the request buffer, so the streaming-body flag
@@ -345,4 +366,65 @@ test "TLS proxy bypasses the HTTP queue for hrana3, streams a multi-MiB frame an
     try expectClient(&pending, "HTTP/1.1 504 ");
     try t.expectEqual(0, try waiting.read(io, &probe));
     try t.expectEqual(0, try held_peer.read(io, &probe));
+}
+
+fn checkOpaqueUpgrades(listener: *core_io.os_driver.TcpListener, ctx: *client.TlsClientContext, addr: core_io.Address) !void {
+    const io = t.io;
+    const control = "tailscale-control-protocol";
+    const common = " HTTP/1.1\r\nHost: db.example\r\nConnection: upgrade\r\nUpgrade: ";
+    const handshake = "X-Tailscale-Handshake: AQIDBA==\r\n";
+    const reply = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: ";
+    const early = "\x00\xff\x80\r\n\r\n\x01";
+    const greeting = "\x03\x00\x00\x00\x02\xfe\xff";
+    var head: [1024]u8 = undefined;
+    var buf: [early.len]u8 = undefined;
+    inline for (.{
+        .{ "GET /ts2021", control },
+        .{ "POST /ts2021", control },
+        .{ "GET /derp", "DERP" },
+    }, 0..) |case, i| {
+        var c = try Connection.connect(io, ctx, addr, .{ .enforce_ssrf = false });
+        defer c.deinit();
+        const extra = if (i == 1) "Content-Length: 0\r\n" ++ handshake else "";
+        try TlsRw.writeAll(&c, io, case[0] ++ common ++ case[1] ++ "\r\n" ++ extra ++ "\r\n" ++ early);
+        var origin = try acceptHead(listener, &head);
+        defer origin.close(io);
+        try t.expect(std.mem.startsWith(u8, &head, case[0] ++ " HTTP/1.1\r\n"));
+        if (i == 1) try t.expect(std.mem.indexOf(u8, &head, handshake) != null);
+        try t.expect(std.mem.indexOf(u8, &head, "\r\nUpgrade: " ++ case[1] ++ "\r\n") != null);
+        try t.expect(std.ascii.findIgnoreCase(&head, "\r\nConnection: Upgrade\r\n") != null);
+        const response = reply ++ case[1] ++ "\r\n\r\n";
+        try origin.writeAll(io, response ++ greeting);
+        try expectClient(&c, response ++ greeting);
+        try readOrigin(&origin, &buf);
+        try t.expectEqualSlices(u8, early, &buf);
+
+        // Cross the server's 1.5 s HTTP deadline once with an idle tunnel.
+        if (i == 1) try io.sleep(.fromMilliseconds(2000), .awake);
+        try TlsRw.writeAll(&c, io, greeting);
+        try readOrigin(&origin, buf[0..greeting.len]);
+        try t.expectEqualSlices(u8, greeting, buf[0..greeting.len]);
+        try origin.writeAll(io, early);
+        try expectClient(&c, early);
+    }
+
+    // DERP is valid on /derp only. Reject a switched protocol both when
+    // the origin changes the requested token and when the client asks
+    // for DERP on the control route and the proxy strips the upgrade.
+    inline for (.{ control, "DERP" }, 0..) |token, i| {
+        var c = try Connection.connect(io, ctx, addr, .{ .enforce_ssrf = false });
+        defer c.deinit();
+        try TlsRw.writeAll(&c, io, "GET /ts2021" ++ common ++ token ++ "\r\n\r\n");
+        var origin = try acceptHead(listener, &head);
+        defer origin.close(io);
+        if (i == 0) {
+            try t.expect(std.mem.indexOf(u8, &head, "\r\nUpgrade: " ++ control ++ "\r\n") != null);
+        } else {
+            try t.expect(std.ascii.findIgnoreCase(&head, "\r\nUpgrade:") == null);
+            try t.expect(std.ascii.findIgnoreCase(&head, "\r\nConnection: Upgrade") == null);
+        }
+        try origin.writeAll(io, reply ++ "DERP\r\n\r\n" ++ greeting);
+        try expectClient(&c, "HTTP/1.1 502 ");
+        try t.expectEqual(0, try origin.read(io, &buf));
+    }
 }

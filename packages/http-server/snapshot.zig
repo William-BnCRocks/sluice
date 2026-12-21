@@ -7,6 +7,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const http_wire = @import("http_wire");
+const proxy = @import("proxy.zig");
 
 pub const exact_routes_max: u32 = 256;
 comptime {
@@ -54,6 +55,7 @@ pub const RefuseReason = enum(u8) {
     conflicting_passthrough,
     invalid_path_prefix,
     invalid_upstream_host,
+    invalid_upgrade_protocol,
     invalid_upstream_port,
     invalid_static_dir,
     conflicting_route_target,
@@ -97,6 +99,7 @@ pub const RouteSpec = struct {
     override_connect_timeout: bool = false,
     override_idle_timeout: bool = false,
     allow_websocket: bool = false,
+    upgrade_protocol: ?[]const u8 = null,
     upstream_h2c: bool = false,
     /// L4 SNI passthrough mode (do not terminate TLS; forward ClientHello + raw stream).
     l4_passthrough: bool = false,
@@ -154,6 +157,7 @@ pub const IngressRoute = struct {
     override_connect_timeout: bool = false,
     override_idle_timeout: bool = false,
     allow_websocket: bool = false,
+    upgrade_protocol: proxy.UpgradeProtocol = .{},
     upstream_h2c: bool = false,
     l4_passthrough: bool = false,
     proxy_v2_write: bool = false,
@@ -355,6 +359,11 @@ fn validateRouteSpec(spec: RouteSpec) ?RefuseReason {
         (spec.drop_underscore_headers or spec.streaming or spec.queue_timeout_ms != null or spec.max_body_bytes != null))
         return .conflicting_route_target;
     const has_upstream = spec.upstream_host.len != 0 or spec.upstream_port != 0;
+    if (spec.upgrade_protocol) |token| {
+        if (!proxy.validUpgradeProtocol(token)) return .invalid_upgrade_protocol;
+        if (has_static or spec.admission_target != null or spec.l4_passthrough or
+            spec.upstream_h2c or spec.proxy_v2_write) return .conflicting_route_target;
+    }
     if (spec.admission_target != null) {
         if (has_static or has_upstream or spec.spa_fallback or spec.l4_passthrough or
             spec.proxy_v2_write or !spec.preserve_host) return .conflicting_route_target;
@@ -492,6 +501,7 @@ pub const IngressSnapshot = struct {
                 dst.static_dir.set(sdir) catch unreachable;
             } else {
                 dst.upstream_host.set(stripTrailingDot(spec.upstream_host)) catch unreachable;
+                if (spec.upgrade_protocol) |token| dst.upgrade_protocol.set(token) catch unreachable;
             }
 
             if (is_wc) {

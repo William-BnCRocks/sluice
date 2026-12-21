@@ -27,7 +27,7 @@ const Completion = struct {
 
 // Only a live upgrade owns staging space. Ordinary HTTP slots keep a pointer.
 const Scratch = struct {
-    key: [24]u8,
+    handshake: proxy.UpgradeHandshake,
     buf: [http_wire.header_bytes_max]u8,
 };
 
@@ -84,7 +84,6 @@ pub fn Ops(comptime Self: type) type {
             if (slot.mode != .http1 or !slot.request_dispatched or slot.close_after_flush or poller.isValid(slot.upstream.fd))
                 return error.InvalidConnMode;
             const raw = self.requestBytes(ev) orelse return error.InvalidConnMode;
-            const key = proxy.isWebSocketUpgradeRequest(raw) orelse return error.InvalidUpgrade;
             const storage = try std.heap.page_allocator.create(Scratch);
             errdefer {
                 std.crypto.secureZero(u8, std.mem.asBytes(storage));
@@ -94,17 +93,16 @@ pub fn Ops(comptime Self: type) type {
             // already contain frames starting at the original head boundary.
             var ip: core_io.Address.IpBuffer = undefined;
             const peer = ev.peer_addr.formatIp(&ip);
-            const head = proxy.formatUpstreamWebSocketRequest(raw, opts.route, peer, &storage.buf) catch return error.InvalidUpgrade;
+            const prepared = proxy.prepareUpgrade(raw, opts.route, peer, &storage.buf) catch return error.InvalidUpgrade;
             const result = connect.startConnectNonBlocking(opts.address);
             const fd = switch (result) {
                 .connected, .in_progress => |fd| fd,
                 .err => return error.ConnectFailed,
             };
-            std.debug.assert(key.len == storage.key.len);
-            @memcpy(&storage.key, key);
+            storage.handshake = prepared.handshake;
             slot.upstream = .{
                 .scratch = storage,
-                .len = head.len,
+                .len = prepared.head.len,
                 .fd = fd,
                 .phase = if (result == .connected) .sending else .connecting,
                 .completion = opts.completion,
@@ -259,7 +257,7 @@ pub fn Ops(comptime Self: type) type {
                 }
                 const head = try http_wire.parseHttp1ResponseHead(buf[0..up.len]);
                 if (head.status == 101) {
-                    if (!proxy.validateWebSocketUpgradeResponse(buf[0..head.body_offset], &storage.key)) return error.InvalidResponse;
+                    if (!storage.handshake.validate(buf[0..head.body_offset])) return error.InvalidResponse;
                     // Leave the head and any coalesced frame bytes staged
                     // together for the same partial-write path as later reads.
                     Self.io_ops.enterTunnel(slot, .ws_tunnel);
