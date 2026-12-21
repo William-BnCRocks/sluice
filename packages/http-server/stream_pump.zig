@@ -1549,6 +1549,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         }
 
         pub fn proxyWebSocket(self: *Self, ev: HttpRequestEvent, opts: tunnel.Options, now_ns: i64) !void {
+            const raw = self.requestBytes(ev) orelse return error.InvalidConnMode;
+            if (@import("proxy.zig").isWebSocketUpgradeRequest(raw) == null) return error.InvalidUpgrade;
+            try self.proxyUpgrade(ev, opts, now_ns);
+        }
+
+        pub fn proxyUpgrade(self: *Self, ev: HttpRequestEvent, opts: tunnel.Options, now_ns: i64) !void {
             try tunnel_ops.start(self, ev, opts, now_ns);
         }
 

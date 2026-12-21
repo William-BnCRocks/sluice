@@ -27,7 +27,7 @@ const Completion = struct {
 
 // Only a live upgrade owns staging space. Ordinary HTTP slots keep a pointer.
 const Scratch = struct {
-    key: [24]u8,
+    handshake: proxy.UpgradeHandshake,
     buf: [http_wire.header_bytes_max]u8,
 };
 
@@ -70,6 +70,52 @@ pub const Upstream = struct {
     }
 };
 
+// Compact only, so even a full read with coalesced tunnel bytes fits. Decide
+// which fields to keep before overwriting any Connection nominations.
+fn filterHead(buf: []u8, head: *const http_wire.ParsedResponse) usize {
+    const raw = buf[0..head.body_offset];
+    const switched = head.status == 101;
+    // A 426 advertises the required protocol but remains an HTTP response.
+    const advertise = switched or head.status == 426;
+    const Action = enum { keep, drop, connection };
+    var actions: [http_wire.headers_max]Action = undefined;
+    var sent_connection = false;
+    for (head.headers[0..head.header_count], 0..) |field, i| {
+        const name = field.name;
+        const framing = std.ascii.eqlIgnoreCase(name, "transfer-encoding") or std.ascii.eqlIgnoreCase(name, "content-length");
+        if (framing) {
+            // Rejections still carry the original framed body.
+            actions[i] = if (switched) .drop else .keep;
+        } else if (advertise and std.ascii.eqlIgnoreCase(name, "upgrade")) {
+            actions[i] = .keep;
+        } else if (advertise and !sent_connection and std.ascii.eqlIgnoreCase(name, "connection") and
+            proxy.headerListContainsToken(field.value, "upgrade"))
+        {
+            actions[i] = .connection;
+            sent_connection = true;
+        } else {
+            actions[i] = if (proxy.isHopByHopHeader(name) or proxy.isNamedInAnyConnectionHeader(raw, name)) .drop else .keep;
+        }
+    }
+    var lines = std.mem.splitSequence(u8, raw, "\r\n");
+    var len = lines.next().?.len + 2;
+    for (actions[0..head.header_count]) |action| {
+        const original = lines.next().?;
+        const line = switch (action) {
+            .drop => continue,
+            .keep => original,
+            .connection => if (original.len >= "Connection: Upgrade".len) "Connection: Upgrade" else "Connection:Upgrade",
+        };
+        std.debug.assert(line.len <= original.len);
+        std.mem.copyForwards(u8, buf[len..][0..line.len], line);
+        len += line.len;
+        buf[len..][0..2].* = "\r\n".*;
+        len += 2;
+    }
+    std.mem.copyForwards(u8, buf[len..], buf[head.body_offset - 2 ..]);
+    return len + 2;
+}
+
 test "ordinary HTTP slots do not reserve a WebSocket response buffer" {
     try std.testing.expect(@sizeOf(Upstream) < 256);
     try std.testing.expect((Upstream{}).scratch == null);
@@ -84,7 +130,6 @@ pub fn Ops(comptime Self: type) type {
             if (slot.mode != .http1 or !slot.request_dispatched or slot.close_after_flush or poller.isValid(slot.upstream.fd))
                 return error.InvalidConnMode;
             const raw = self.requestBytes(ev) orelse return error.InvalidConnMode;
-            const key = proxy.isWebSocketUpgradeRequest(raw) orelse return error.InvalidUpgrade;
             const storage = try std.heap.page_allocator.create(Scratch);
             errdefer {
                 std.crypto.secureZero(u8, std.mem.asBytes(storage));
@@ -94,17 +139,16 @@ pub fn Ops(comptime Self: type) type {
             // already contain frames starting at the original head boundary.
             var ip: core_io.Address.IpBuffer = undefined;
             const peer = ev.peer_addr.formatIp(&ip);
-            const head = proxy.formatUpstreamWebSocketRequest(raw, opts.route, peer, &storage.buf) catch return error.InvalidUpgrade;
+            const prepared = proxy.prepareUpgrade(raw, opts.route, peer, &storage.buf) catch return error.InvalidUpgrade;
             const result = connect.startConnectNonBlocking(opts.address);
             const fd = switch (result) {
                 .connected, .in_progress => |fd| fd,
                 .err => return error.ConnectFailed,
             };
-            std.debug.assert(key.len == storage.key.len);
-            @memcpy(&storage.key, key);
+            storage.handshake = prepared.handshake;
             slot.upstream = .{
                 .scratch = storage,
-                .len = head.len,
+                .len = prepared.head.len,
                 .fd = fd,
                 .phase = if (result == .connected) .sending else .connecting,
                 .completion = opts.completion,
@@ -259,7 +303,8 @@ pub fn Ops(comptime Self: type) type {
                 }
                 const head = try http_wire.parseHttp1ResponseHead(buf[0..up.len]);
                 if (head.status == 101) {
-                    if (!proxy.validateWebSocketUpgradeResponse(buf[0..head.body_offset], &storage.key)) return error.InvalidResponse;
+                    if (!storage.handshake.validate(buf[0..head.body_offset])) return error.InvalidResponse;
+                    up.len -= head.body_offset - filterHead(buf[0..up.len], &head);
                     // Leave the head and any coalesced frame bytes staged
                     // together for the same partial-write path as later reads.
                     Self.io_ops.enterTunnel(slot, .ws_tunnel);
@@ -274,6 +319,8 @@ pub fn Ops(comptime Self: type) type {
                     slot.head_scanner.reset();
                     continue;
                 }
+                body_start = filterHead(buf[0..up.len], &head);
+                up.len -= head.body_offset - body_start;
                 up.phase = .rejected;
                 slot.req_body_decoder = .{};
                 up.chunked = head.chunked;

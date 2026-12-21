@@ -437,9 +437,10 @@ pub fn dispatchPumpRequestWithOptions(
                     }
                     // Admission targets have no TCP endpoint. Only the scheduler
                     // can acquire and retain their provider grant.
-                    if (proxy_route.admission_target == null and proxy_route.allow_websocket and ev.stream_id == 0 and
-                        std.ascii.eqlIgnoreCase(parsed_head.getHeader("Upgrade") orelse "", "websocket"))
-                    {
+                    const offered = parsed_head.getHeader("Upgrade") orelse "";
+                    const websocket = proxy_route.allow_websocket and std.ascii.eqlIgnoreCase(offered, "websocket");
+                    const configured = offered.len != 0 and std.mem.eql(u8, offered, proxy_route.upgrade_protocol.slice());
+                    if (proxy_route.admission_target == null and ev.stream_id == 0 and (websocket or configured)) {
                         if (ev.body_streaming or proxy_route.upstream_h2c) {
                             if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
                             proxy_relay.proxyFailure(&observation, pump, ev, parsed_head.method, 400, "invalid upgrade");
@@ -457,7 +458,7 @@ pub fn dispatchPumpRequestWithOptions(
                         const pending = &table.upgrades[ev.slot_idx];
                         pending.* = .{ .observation = observation, .io = io };
                         const now_ns: i64 = @intCast(observation.admission.started.nanoseconds);
-                        pump.proxyWebSocket(ev, .{
+                        pump.proxyUpgrade(ev, .{
                             .route = proxy_route,
                             .address = address,
                             .connect_timeout_ns = timeouts.connect_ns,
