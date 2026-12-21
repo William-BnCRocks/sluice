@@ -408,6 +408,20 @@ fn checkOpaqueUpgrades(listener: *core_io.os_driver.TcpListener, ctx: *client.Tl
         try expectClient(&c, early);
     }
 
+    {
+        var c = try Connection.connect(io, ctx, addr, .{ .enforce_ssrf = false });
+        defer c.deinit();
+        try TlsRw.writeAll(&c, io, "GET /derp" ++ common ++ "DERP\r\n\r\n");
+        var origin = try acceptHead(listener, &head);
+        defer origin.close(io);
+        const required = "HTTP/1.1 426 Upgrade Required\r\n";
+        const fields = "Upgrade: DERP\r\nContent-Length: 0\r\n\r\n";
+        try origin.writeAll(io, required ++ "Connection: Upgrade, X-Hop\r\nX-Hop: discard\r\n" ++ fields ++ greeting);
+        try expectClient(&c, required ++ "Connection: Upgrade\r\n" ++ fields);
+        try t.expectEqual(0, try TlsRw.readSome(&c, io, &buf));
+        try t.expectEqual(0, try origin.read(io, &buf));
+    }
+
     // DERP is valid on /derp only. Reject a switched protocol both when
     // the origin changes the requested token and when the client asks
     // for DERP on the control route and the proxy strips the upgrade.

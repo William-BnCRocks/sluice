@@ -75,6 +75,8 @@ pub const Upstream = struct {
 fn filterHead(buf: []u8, head: *const http_wire.ParsedResponse) usize {
     const raw = buf[0..head.body_offset];
     const switched = head.status == 101;
+    // A 426 advertises the required protocol but remains an HTTP response.
+    const advertise = switched or head.status == 426;
     const Action = enum { keep, drop, connection };
     var actions: [http_wire.headers_max]Action = undefined;
     var sent_connection = false;
@@ -84,9 +86,9 @@ fn filterHead(buf: []u8, head: *const http_wire.ParsedResponse) usize {
         if (framing) {
             // Rejections still carry the original framed body.
             actions[i] = if (switched) .drop else .keep;
-        } else if (switched and std.ascii.eqlIgnoreCase(name, "upgrade")) {
+        } else if (advertise and std.ascii.eqlIgnoreCase(name, "upgrade")) {
             actions[i] = .keep;
-        } else if (switched and !sent_connection and std.ascii.eqlIgnoreCase(name, "connection") and
+        } else if (advertise and !sent_connection and std.ascii.eqlIgnoreCase(name, "connection") and
             proxy.headerListContainsToken(field.value, "upgrade"))
         {
             actions[i] = .connection;
