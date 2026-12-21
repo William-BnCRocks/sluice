@@ -362,7 +362,7 @@ pub const UpstreamFraming = union(enum) {
     protocol_upgrade,
 };
 
-fn headerListContainsToken(val: []const u8, token: []const u8) bool {
+pub fn headerListContainsToken(val: []const u8, token: []const u8) bool {
     var it = std.mem.splitScalar(u8, val, ',');
     while (it.next()) |part| {
         const trimmed = std.mem.trim(u8, part, " \t");

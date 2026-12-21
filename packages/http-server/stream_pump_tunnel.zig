@@ -70,6 +70,50 @@ pub const Upstream = struct {
     }
 };
 
+// Compact only, so even a full read with coalesced tunnel bytes fits. Decide
+// which fields to keep before overwriting any Connection nominations.
+fn filterHead(buf: []u8, head: *const http_wire.ParsedResponse) usize {
+    const raw = buf[0..head.body_offset];
+    const switched = head.status == 101;
+    const Action = enum { keep, drop, connection };
+    var actions: [http_wire.headers_max]Action = undefined;
+    var sent_connection = false;
+    for (head.headers[0..head.header_count], 0..) |field, i| {
+        const name = field.name;
+        const framing = std.ascii.eqlIgnoreCase(name, "transfer-encoding") or std.ascii.eqlIgnoreCase(name, "content-length");
+        if (framing) {
+            // Rejections still carry the original framed body.
+            actions[i] = if (switched) .drop else .keep;
+        } else if (switched and std.ascii.eqlIgnoreCase(name, "upgrade")) {
+            actions[i] = .keep;
+        } else if (switched and !sent_connection and std.ascii.eqlIgnoreCase(name, "connection") and
+            proxy.headerListContainsToken(field.value, "upgrade"))
+        {
+            actions[i] = .connection;
+            sent_connection = true;
+        } else {
+            actions[i] = if (proxy.isHopByHopHeader(name) or proxy.isNamedInAnyConnectionHeader(raw, name)) .drop else .keep;
+        }
+    }
+    var lines = std.mem.splitSequence(u8, raw, "\r\n");
+    var len = lines.next().?.len + 2;
+    for (actions[0..head.header_count]) |action| {
+        const original = lines.next().?;
+        const line = switch (action) {
+            .drop => continue,
+            .keep => original,
+            .connection => if (original.len >= "Connection: Upgrade".len) "Connection: Upgrade" else "Connection:Upgrade",
+        };
+        std.debug.assert(line.len <= original.len);
+        std.mem.copyForwards(u8, buf[len..][0..line.len], line);
+        len += line.len;
+        buf[len..][0..2].* = "\r\n".*;
+        len += 2;
+    }
+    std.mem.copyForwards(u8, buf[len..], buf[head.body_offset - 2 ..]);
+    return len + 2;
+}
+
 test "ordinary HTTP slots do not reserve a WebSocket response buffer" {
     try std.testing.expect(@sizeOf(Upstream) < 256);
     try std.testing.expect((Upstream{}).scratch == null);
@@ -258,6 +302,7 @@ pub fn Ops(comptime Self: type) type {
                 const head = try http_wire.parseHttp1ResponseHead(buf[0..up.len]);
                 if (head.status == 101) {
                     if (!storage.handshake.validate(buf[0..head.body_offset])) return error.InvalidResponse;
+                    up.len -= head.body_offset - filterHead(buf[0..up.len], &head);
                     // Leave the head and any coalesced frame bytes staged
                     // together for the same partial-write path as later reads.
                     Self.io_ops.enterTunnel(slot, .ws_tunnel);
@@ -272,6 +317,8 @@ pub fn Ops(comptime Self: type) type {
                     slot.head_scanner.reset();
                     continue;
                 }
+                body_start = filterHead(buf[0..up.len], &head);
+                up.len -= head.body_offset - body_start;
                 up.phase = .rejected;
                 slot.req_body_decoder = .{};
                 up.chunked = head.chunked;

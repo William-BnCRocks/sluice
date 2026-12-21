@@ -248,7 +248,7 @@ fn runTunnelTest(scenario: enum { websocket, raw_protocol }) !void {
     try t.expectEqualStrings(ping, &early);
 
     const unauthorized = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 6\r\n\r\n";
-    try denied.writeAll(io, unauthorized ++ "den");
+    try denied.writeAll(io, "HTTP/1.1 401 Unauthorized\r\nX-Hop: discard\r\nConnection: X-Hop\r\nKeep-Alive: timeout=2\r\nWWW-Authenticate: Bearer\r\nContent-Length: 6\r\n\r\nden");
     try expectClient(&rejected, unauthorized ++ "den");
     try denied.writeAll(io, "ied");
     try expectClient(&rejected, "ied");
@@ -394,7 +394,7 @@ fn checkOpaqueUpgrades(listener: *core_io.os_driver.TcpListener, ctx: *client.Tl
         try t.expect(std.mem.indexOf(u8, &head, "\r\nUpgrade: " ++ case[1] ++ "\r\n") != null);
         try t.expect(std.ascii.findIgnoreCase(&head, "\r\nConnection: Upgrade\r\n") != null);
         const response = reply ++ case[1] ++ "\r\n\r\n";
-        try origin.writeAll(io, response ++ greeting);
+        try origin.writeAll(io, "HTTP/1.1 101 Switching Protocols\r\nX-Hop: discard\r\nConnection: Upgrade, X-Hop\r\nKeep-Alive: timeout=2\r\nUpgrade: " ++ case[1] ++ "\r\n\r\n" ++ greeting);
         try expectClient(&c, response ++ greeting);
         try readOrigin(&origin, &buf);
         try t.expectEqualSlices(u8, early, &buf);
