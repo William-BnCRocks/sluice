@@ -568,7 +568,10 @@ pub fn dispatchPumpRequestWithOptions(
             _ = resp.addHeader("Cache-Control", "no-cache");
             observation.respond(pump, ev, &resp) catch {};
         } else {
-            pump.beginSse(ev.conn_id) catch return pump.closeConn(ev.conn_id);
+            pump.beginSse(ev.conn_id) catch |err| {
+                traffic.responseFailed(observation.admission.run_epoch, err);
+                return pump.closeConn(ev.conn_id);
+            };
             observation.status = 200;
             pump.sendSseEvent(ev.conn_id, "1", "tick", "hello-sse", null) catch return pump.closeConn(ev.conn_id);
             pump.sendSseEvent(ev.conn_id, "2", "tick", "world-sse", null) catch return pump.closeConn(ev.conn_id);
@@ -584,7 +587,10 @@ pub fn dispatchPumpRequestWithOptions(
             return;
         }
         if (parsed_head.getHeader("Sec-WebSocket-Key")) |ws_key| {
-            pump.upgradeWebSocket(ev.conn_id, ws_key) catch return pump.closeConn(ev.conn_id);
+            pump.upgradeWebSocket(ev.conn_id, ws_key) catch |err| {
+                traffic.responseFailed(observation.admission.run_epoch, err);
+                return pump.closeConn(ev.conn_id);
+            };
             observation.status = 101;
         } else {
             const bad = http_server.Response{ .status = 400, .body = .{ .slice = "missing key" } };
@@ -664,6 +670,58 @@ test "a static response refused by the transport is counted by reason and frees 
     try t.expect(std.mem.find(u8, body, "sluice_response_failures_total{reason=\"client_gone\"} 1\n") != null);
     try t.expect(std.mem.find(u8, body, "sluice_response_failures_total{reason=\"write_failed\"} 0\n") != null);
     try t.expect(std.mem.find(u8, body, "sluice_route_requests_canceled_total{route=\"static\",host=\"\",upstream=\"\"} 1\n") != null);
+}
+
+/// Dispatches one HTTP/1 request on a connection that refuses its response
+/// start. The slot is filled in by hand because opening one needs TLS.
+fn expectRefusedStartCounted(raw: []const u8, comptime route: []const u8) !void {
+    const t = std.testing;
+    const traffic = try t.allocator.create(state.Traffic);
+    defer t.allocator.destroy(traffic);
+    traffic.* = .{};
+    const pump = try t.allocator.create(state.ServerPump);
+    defer t.allocator.destroy(pump);
+    state.testEmptyConnectionTable(pump);
+    pump.upload_notice = null;
+    pump.active_conns = 1;
+    pump.ev_head = 0;
+    pump.ev_count = 0;
+    const conn = &pump.slots[0];
+    conn.* = .{
+        .active = true,
+        .conn_id = 7,
+        // Refused with HandshakeIncomplete.
+        .handshake_done = false,
+        .request_dispatched = true,
+        .ready_raw_len = @intCast(raw.len),
+        .req_len = @intCast(raw.len),
+        .req_spans = try @import("http_wire").parseHttp1HeadSpans(raw),
+    };
+    @memcpy(conn.req_buf[0..raw.len], raw);
+
+    var control: state.Control = .{};
+    var app: admin_handlers.AppServer = .{};
+    const ev: http_server.stream_pump.HttpRequestEvent = .{ .conn_id = 7, .slot_idx = 0, .stream_id = 0, .raw_len = @intCast(raw.len), .now_ns = 0 };
+    dispatchPumpRequestWithOptions(t.io, pump, &app, ev, .{ .control = &control, .traffic = traffic });
+
+    try t.expect(!conn.active);
+    var expected: @TypeOf(traffic.response_failures) = .initFill(0);
+    expected.set(.not_ready, 1);
+    try t.expectEqual(expected, traffic.response_failures);
+    const scrape = try traffic.buildMetricsScrape();
+    defer state.meters.Scrape.release(scrape);
+    const body = scrape.bytes.written();
+    try t.expect(std.mem.find(u8, body, "sluice_response_failures_total{reason=\"not_ready\"} 1\n") != null);
+    try t.expect(std.mem.find(u8, body, "sluice_route_requests_canceled_total{route=\"" ++ route ++ "\",host=\"\",upstream=\"\"} 1\n") != null);
+}
+
+test "a refused HTTP/1 /events response start is counted by reason" {
+    try expectRefusedStartCounted("GET /events HTTP/1.1\r\nHost: example.test\r\n\r\n", "sse");
+}
+
+test "a refused HTTP/1 /ws upgrade response is counted by reason" {
+    try expectRefusedStartCounted("GET /ws HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", "websocket");
 }
 
 test "a refusal from before a traffic reset stays out of the next run" {
