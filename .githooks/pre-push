@@ -1,10 +1,44 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Run the repo's standalone mechanical audit target
-if [ -f "build.zig" ] && command -v zig >/dev/null 2>&1; then
-  zig build audit -j2 --summary all
-else
-  echo "pre-push: zig toolchain or build.zig not found" >&2
+ZIG="${ZIG:-zig}"
+
+# The audit reads the working tree, so the tree must be the commit being pushed.
+# Assigned first: errexit ignores a failing substitution inside a test.
+changed="$(git status --porcelain --untracked-files=no)"
+if [ -n "$changed" ]; then
+  echo "pre-push: working tree has uncommitted changes to tracked files; commit or stash before pushing" >&2
   exit 1
 fi
+# An untracked source file can make the audit pass for a commit that lacks it.
+untracked="$(git ls-files --others --exclude-standard -- ':/packages' ':/cmd' ':/examples' ':/tools' ':/tests')"
+if [ -n "$untracked" ]; then
+  printf 'pre-push: untracked files would be audited but not pushed; commit, ignore or remove them:\n%s\n' "$untracked" >&2
+  exit 1
+fi
+
+# Git writes "<local ref> <local oid> <remote ref> <remote oid>" per pushed ref.
+head="$(git rev-parse --verify 'HEAD^{commit}')"
+refs=0
+updates=0
+if [ ! -t 0 ]; then
+  while read -r local_ref local_oid remote_ref _; do
+    refs=$((refs + 1))
+    case "$local_oid" in *[!0]*) ;; *) continue ;; esac
+    updates=$((updates + 1))
+    commit="$(git rev-parse --verify --quiet "$local_oid^{commit}" || true)"
+    if [ "$commit" != "$head" ]; then
+      echo "pre-push: $local_ref -> $remote_ref pushes ${commit:-$local_oid}, but HEAD is $head; check out the pushed commit so the audit covers it" >&2
+      exit 1
+    fi
+  done
+fi
+if [ "$refs" -gt 0 ] && [ "$updates" -eq 0 ]; then
+  exit 0
+fi
+
+if ! command -v "$ZIG" >/dev/null 2>&1; then
+  echo "pre-push: zig toolchain not found" >&2
+  exit 1
+fi
+"$ZIG" build audit -j2 --summary all </dev/null

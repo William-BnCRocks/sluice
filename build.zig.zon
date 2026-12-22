@@ -2,7 +2,7 @@
     .name = .sluice,
     .version = "0.3.0",
     .fingerprint = 0x8594932b3ccec66,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .nghttp3 = .{
             .url = "https://github.com/ngtcp2/nghttp3/releases/download/v1.19.0/nghttp3-1.19.0.tar.xz",

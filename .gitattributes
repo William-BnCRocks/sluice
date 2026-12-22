@@ -1,0 +1,13 @@
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+*.der binary
+*.gz binary
+*.ico binary
+*.jpg binary
+*.png binary
+*.wasm binary
+*.woff2 binary

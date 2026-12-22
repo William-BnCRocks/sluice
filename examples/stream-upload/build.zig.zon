@@ -2,7 +2,7 @@
     .name = .stream_upload,
     .version = "0.1.0",
     .fingerprint = 0xcd92362a88401755,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .sluice = .{
             .path = "../..",

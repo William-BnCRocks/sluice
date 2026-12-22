@@ -69,6 +69,8 @@ fn respondWithStaticBufSlot(
     if (retained) {
         observation.respondOwned(pump, ev, resp);
     } else {
+        // `respond` counts the failure. The transport copied or refused the
+        // body, so the slot is still ours either way.
         observation.respond(pump, ev, resp) catch {};
         state.StaticBufSlot.releaseFn(slot);
     }
@@ -627,6 +629,72 @@ pub fn dispatchPumpRequestWithOptions(
 
 test {
     _ = @import("route_control_dispatch_test.zig");
+}
+
+test "a static response refused by the transport is counted by reason and frees its buffer" {
+    const t = std.testing;
+    const traffic = try t.allocator.create(state.Traffic);
+    defer t.allocator.destroy(traffic);
+    traffic.* = .{};
+    const pump = try t.allocator.create(state.ServerPump);
+    defer t.allocator.destroy(pump);
+    state.testEmptyConnectionTable(pump);
+    const responses = try t.allocator.create(state.Responses);
+    defer t.allocator.destroy(responses);
+    responses.* = .{};
+
+    var control: state.Control = .{};
+    var observation = state.Observation.start(t.io, traffic, &control);
+    observation.admission.route = .{ .local = .static };
+    observation.method = .GET;
+    const slot = responses.acquire().?;
+    @memcpy(slot.data[0..5], "hello");
+    var resp: http_server.Response = .{ .status = 200, .body = .{ .slice = slot.data[0..5] } };
+    // The client disconnected between the request event and its dispatch.
+    const ev: http_server.stream_pump.HttpRequestEvent = .{ .conn_id = 7, .slot_idx = 0, .stream_id = 0, .raw_len = 0, .now_ns = 0 };
+    respondWithStaticBufSlot(&observation, pump, ev, slot, &resp, null);
+    observation.finish(t.io);
+
+    try t.expectEqual(null, observation.status);
+    try t.expectEqual(0, responses.inUse());
+    try t.expectEqual(1, traffic.response_failures.get(.client_gone));
+    const scrape = try traffic.buildMetricsScrape();
+    defer state.meters.Scrape.release(scrape);
+    const body = scrape.bytes.written();
+    try t.expect(std.mem.find(u8, body, "sluice_response_failures_total{reason=\"client_gone\"} 1\n") != null);
+    try t.expect(std.mem.find(u8, body, "sluice_response_failures_total{reason=\"write_failed\"} 0\n") != null);
+    try t.expect(std.mem.find(u8, body, "sluice_route_requests_canceled_total{route=\"static\",host=\"\",upstream=\"\"} 1\n") != null);
+}
+
+test "a refusal from before a traffic reset stays out of the next run" {
+    const t = std.testing;
+    const traffic = try t.allocator.create(state.Traffic);
+    defer t.allocator.destroy(traffic);
+    traffic.* = .{};
+    const pump = try t.allocator.create(state.ServerPump);
+    defer t.allocator.destroy(pump);
+    state.testEmptyConnectionTable(pump);
+
+    var control: state.Control = .{};
+    const ev: http_server.stream_pump.HttpRequestEvent = .{ .conn_id = 7, .slot_idx = 0, .stream_id = 0, .raw_len = 0, .now_ns = 0 };
+    const resp: http_server.Response = .{ .status = 200 };
+    const wire = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    var stale = state.Observation.start(t.io, traffic, &control);
+    stale.admission.route = .{ .local = .static };
+    traffic.reset();
+    try t.expectError(error.UnknownConn, stale.respond(pump, ev, &resp));
+    try t.expectError(error.UnknownConn, stale.respondRaw(pump, ev, wire, 200));
+    stale.finish(t.io);
+    const scrape = try traffic.buildMetricsScrape();
+    defer state.meters.Scrape.release(scrape);
+    const body = scrape.bytes.written();
+    try t.expect(std.mem.find(u8, body, "sluice_response_failures_total{reason=\"client_gone\"} 0\n") != null);
+    try t.expect(std.mem.find(u8, body, "sluice_route_requests_canceled_total{route=\"static\"") == null);
+
+    var fresh = state.Observation.start(t.io, traffic, &control);
+    try t.expectError(error.UnknownConn, fresh.respond(pump, ev, &resp));
+    try t.expectError(error.UnknownConn, fresh.respondRaw(pump, ev, wire, 200));
+    try t.expectEqual(2, traffic.response_failures.get(.client_gone));
 }
 
 test "managed static streaming upload keeps its head through abort and returns method refusal" {

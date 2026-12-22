@@ -145,6 +145,9 @@ zig build test -Dprofile=tls --summary all
 zig build test -Dprofile=h2 --summary all
 zig build test -Dprofile=full --summary all
 
+# Run one test while editing; a filter that matches no test fails
+zig build test-ingress -Dprofile=core -Dtest-filter="static response refused"
+
 # Build all binaries (sluice-server, sluice-client, sluice-load, sluice-audit, sim-demo)
 zig build -Doptimize=ReleaseFast
 
@@ -348,7 +351,7 @@ Run `sluice-server` directly in front of an upstream service (one-liner or decla
 
 ### Route metrics
 
-The authenticated `/metrics` scrape includes `sluice_route_request_duration_seconds`, a Prometheus histogram in seconds. Its `_count` series counts responses handed to the transport. Its buckets and sum measure elapsed time from admission by the request dispatcher through response handoff, including upstream wait time. For streaming responses the measurement ends at header and body-source handoff. `sluice_route_requests_canceled_total` counts failed handoffs separately. `sluice_tcp_connections_active` reports the active TCP connections.
+The authenticated `/metrics` scrape includes `sluice_route_request_duration_seconds`, a Prometheus histogram in seconds. Its `_count` series counts responses handed to the transport. Its buckets and sum measure elapsed time from admission by the request dispatcher through response handoff, including upstream wait time. For streaming responses the measurement ends at header and body-source handoff. `sluice_route_requests_canceled_total` counts failed handoffs separately. `sluice_response_failures_total` counts responses the transport refused, with `reason` set to `client_gone`, `not_ready`, `submit_failed`, `unsupported_body` or `write_failed`. `sluice_tcp_connections_active` reports the active TCP connections.
 
 Proxy series use the configured host pattern, path prefix and upstream endpoint. A wildcard route has one series across all matching hosts and query strings. An upstream change creates a distinct series. Unchanged routes retain their counters through configuration reloads. The bounded registry keeps recently retired meters until their slots are needed and protects any meter with a request in flight.
 

@@ -2,7 +2,7 @@
     .name = .blocking_handler,
     .version = "0.1.0",
     .fingerprint = 0x3b691135332237f9,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .sluice = .{
             .path = "../..",

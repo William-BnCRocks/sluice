@@ -643,6 +643,17 @@ pub fn build(b: *std.Build) !void {
 
     // Unified test step covering all 13 packages.
     const test_step = b.step("test", "Run all package unit and deterministic simulation tests");
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Run only tests whose name contains TEXT, in test or a test-<name> step (repeatable; a filter that matches no test fails)",
+    ) orelse &.{};
+    const test_filter_mod = b.createModule(.{
+        .root_source_file = b.path("tools/test_filter.zig"),
+        .target = b.graph.host,
+    });
+    const test_filter_exe = b.addExecutable(.{ .name = "test-filter", .root_module = test_filter_mod });
+    const run_filtered_tests = addFilteredRun(b, test_filter_exe, test_filters);
     // OTLP exporter tests launch this resolver helper instead of the test binary.
     const otlp_resolve_fixture = b.addExecutable(.{
         .name = "otlp-resolve-fixture",
@@ -789,14 +800,61 @@ pub fn build(b: *std.Build) !void {
         .{ .step_name = "test-ip-identity", .desc = "Run IP identity unit tests", .mod = ip_identity },
         .{ .step_name = "test-certificate-policy", .desc = "Run certificate policy and system roots unit tests", .mod = certificate_policy },
         .{ .step_name = "test-derive-tls", .desc = "Run build-time TLS client derivation unit tests", .mod = derive_module },
+        .{ .step_name = "test-filter-tool", .desc = "Run -Dtest-filter runner unit tests", .mod = test_filter_mod },
+        .{
+            .step_name = "test-audit-boundaries",
+            .desc = "Run boundary audit and repo-map unit tests",
+            .mod = b.createModule(.{
+                .root_source_file = b.path("tools/audit_boundaries.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        },
     };
     for (named_tests) |entry| {
         const unit_tests = b.addTest(.{ .root_module = entry.mod });
-        const run_tests = b.addRunArtifact(unit_tests);
         const fast_step = b.step(entry.step_name, entry.desc);
+        if (test_filters.len == 0) {
+            const run_tests = b.addRunArtifact(unit_tests);
+            fast_step.dependOn(&run_tests.step);
+            test_step.dependOn(&run_tests.step);
+            if (entry.mod == test_filter_mod) {
+                const one_match = addFilteredRun(b, test_filter_exe, &.{"only named tests count"});
+                addTestBinary(b, one_match, entry.step_name, unit_tests);
+                one_match.setName("test filter runs a matching test");
+                one_match.expectStdErrMatch("test-filter-tool: test_filter.test.only named tests count as filter matches\n  pass, 0 errors logged, 0 leaks\n");
+                one_match.expectExitCode(0);
+                fast_step.dependOn(&one_match.step);
+                test_step.dependOn(&one_match.step);
+                const zero_match = addFilteredRun(b, test_filter_exe, &.{"no-such-test"});
+                addTestBinary(b, zero_match, entry.step_name, unit_tests);
+                zero_match.setName("test filter without a match fails");
+                zero_match.expectExitCode(1);
+                zero_match.expectStdErrMatch("-Dtest-filter=no-such-test matched no tests in test-filter-tool");
+                fast_step.dependOn(&zero_match.step);
+                test_step.dependOn(&zero_match.step);
+                const interrupted = addFilteredRun(b, test_filter_exe, &.{ "stops the binary", "matches after the stop" });
+                addTestBinary(b, interrupted, "fixture", b.addTest(.{ .root_module = b.createModule(.{
+                    .root_source_file = b.path("tools/test_filter_fixture.zig"),
+                    .target = b.graph.host,
+                }) }));
+                interrupted.setName("test filter counts matches after an interrupted test");
+                interrupted.expectExitCode(1);
+                // Exact, so an unmatched-filter error for the second filter fails the check.
+                interrupted.expectStdErrEqual("fixture: test_filter_fixture.test.stops the binary\nerror: fixture stopped in this test (EndOfStream); later matches in it did not run\n");
+                fast_step.dependOn(&interrupted.step);
+                test_step.dependOn(&interrupted.step);
+            }
+            continue;
+        }
+        const run_tests = addFilteredRun(b, test_filter_exe, test_filters);
+        for ([_]*std.Build.Step.Run{ run_tests, run_filtered_tests }) |run| {
+            addTestBinary(b, run, entry.step_name, unit_tests);
+            run.has_side_effects = true;
+        }
         fast_step.dependOn(&run_tests.step);
-        test_step.dependOn(&run_tests.step);
     }
+    if (test_filters.len != 0) test_step.dependOn(&run_filtered_tests.step);
 
     const audit_step = b.step("audit", "Check formatting, boundary invariants, package tests, and cross-compile Windows and mobile PIC client targets");
     const fmt_check = b.addFmt(.{
@@ -807,15 +865,9 @@ pub fn build(b: *std.Build) !void {
     const fmt_step = b.step("fmt-check", "Check Zig source formatting, including standalone examples");
     fmt_step.dependOn(&fmt_check.step);
     audit_step.dependOn(fmt_step);
-    const boundary_audit_mod = b.createModule(.{
-        .root_source_file = b.path("tools/audit_boundaries.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const run_boundary_audit_tests = b.addRunArtifact(b.addTest(.{ .root_module = boundary_audit_mod }));
-    const test_audit_boundaries_step = b.step("test-audit-boundaries", "Run boundary audit and repo-map unit tests");
-    test_audit_boundaries_step.dependOn(&run_boundary_audit_tests.step);
-    test_step.dependOn(&run_boundary_audit_tests.step);
+    if (test_filters.len != 0) {
+        audit_step.dependOn(&b.addFail("audit runs every test; -Dtest-filter applies to test and the test-<name> steps").step);
+    }
     const boundary_audit_exe = b.addExecutable(.{
         .name = "audit-boundaries",
         .root_module = b.createModule(.{
@@ -918,6 +970,43 @@ pub fn build(b: *std.Build) !void {
             });
         }
     }
+}
+
+/// The caller adds each package with `addTestBinary`.
+fn addFilteredRun(b: *std.Build, exe: *std.Build.Step.Compile, filters: []const []const u8) *std.Build.Step.Run {
+    const run = b.addRunArtifact(exe);
+    for (filters) |filter| {
+        if (filter.len == 0) std.process.fatal("-Dtest-filter needs a non-empty test name", .{});
+        run.addArgs(&.{ "--filter", filter });
+    }
+    return run;
+}
+
+/// `addRunArtifact` applies -fqemu, -fwine and -fdarling only to the program it
+/// starts. The filter runner starts `tests` itself, so it is told what to use.
+fn addTestBinary(b: *std.Build, run: *std.Build.Step.Run, step_name: []const u8, tests: *std.Build.Step.Compile) void {
+    const target = tests.rootModuleTarget();
+    const host = b.graph.host.result;
+    switch (std.zig.system.getExternalExecutor(b.graph.io, &target, .{
+        .host_cpu_arch = host.cpu.arch,
+        .host_os_tag = host.os.tag,
+        .link_mode = .static,
+        .link_libc = false,
+    })) {
+        .qemu => |program| {
+            run.addThirdPartyEnabledArgQemu(.{ .enabled = b.fmt("--emulator={s}", .{program}) });
+            // Omitted by the build runner unless --libc-runtimes is given.
+            if (target.isGnuLibC() and tests.dependsOnSystemLibrary("c")) {
+                const triple = std.zig.target.glibcRuntimeTriple(b.allocator, target.cpu.arch, target.os.tag, target.abi) catch @panic("OOM");
+                run.addPrefixedDirectoryArg("--libc-runtimes=", .{ .relative = .{ .base = .libc_runtimes, .sub_path = triple } });
+            }
+        },
+        .wine => |program| run.addThirdPartyEnabledArgWine(.{ .enabled = b.fmt("--emulator={s}", .{program}) }),
+        .darling => |program| run.addThirdPartyEnabledArgDarling(.{ .enabled = b.fmt("--emulator={s}", .{program}) }),
+        else => {},
+    }
+    run.addArg(step_name);
+    run.addArtifactArg(tests);
 }
 
 fn makeSinebarAuditImports(
