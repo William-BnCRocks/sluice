@@ -6,6 +6,26 @@ const http_wire = @import("http_wire");
 
 pub const SpanExporter = telemetry.otlp_export.SpanExporter(1024, 64);
 
+/// Why the transport refused a response. A closed connection or stream is
+/// ordinary client behavior; the other reasons point at the server.
+pub const ResponseFailure = enum {
+    client_gone,
+    not_ready,
+    submit_failed,
+    unsupported_body,
+    write_failed,
+
+    pub fn fromError(err: anyerror) ResponseFailure {
+        return switch (err) {
+            error.UnknownConn, error.UnknownStream => .client_gone,
+            error.HandshakeIncomplete, error.InvalidConnMode, error.H2Disabled => .not_ready,
+            error.H2SubmitFailed => .submit_failed,
+            error.UnsupportedBodySource => .unsupported_body,
+            else => .write_failed,
+        };
+    }
+};
+
 pub const Traffic = struct {
     hist: telemetry.LatencyHistogram = .{},
     meters: meters.Registry = .{},
@@ -15,6 +35,7 @@ pub const Traffic = struct {
     requests_total: std.atomic.Value(u32) = .init(0),
     inflight_conns: std.atomic.Value(u32) = .init(0),
     proxy_forwarded: std.atomic.Value(u64) = .init(0),
+    response_failures: std.enums.EnumArray(ResponseFailure, std.atomic.Value(u64)) = .initFill(.init(0)),
     // A retained scrape releases its own server's reservation, even across a counter reset.
     live_scrapes: std.atomic.Value(u32) = .init(0),
     run_epoch: std.atomic.Value(u64) = .init(0),
@@ -37,10 +58,15 @@ pub const Traffic = struct {
         self.requests_total.store(0, .release);
         self.inflight_conns.store(0, .release);
         self.proxy_forwarded.store(0, .release);
+        for (&self.response_failures.values) |*count| count.store(0, .release);
         self.hist = .{};
         self.meters.reset();
         self.spans = .{};
         _ = self.run_epoch.fetchAdd(1, .release);
+    }
+
+    pub fn responseFailed(self: *Traffic, err: anyerror) void {
+        _ = self.response_failures.getPtr(.fromError(err)).fetchAdd(1, .monotonic);
     }
 
     pub fn admit(self: *const Traffic, io: std.Io) meters.Admission {
@@ -76,6 +102,11 @@ pub const Traffic = struct {
         const active = self.inflight_conns.load(.acquire);
         self.unlock();
         try snapshot.format(&aggregate, dropped, active, &result.bytes.writer);
+        try result.bytes.writer.writeAll("# TYPE sluice_response_failures_total counter\n");
+        for (std.enums.values(ResponseFailure)) |reason| {
+            const count = self.response_failures.getPtr(reason).load(.monotonic);
+            try result.bytes.writer.print("sluice_response_failures_total{{reason=\"{t}\"}} {d}\n", .{ reason, count });
+        }
         if (self.span_exporter) |exporter| try telemetry.otlp_export.formatMetrics(exporter.stats(), &result.bytes.writer);
         return result;
     }
@@ -196,6 +227,7 @@ test "Traffic reset clears counters and preserves a held scrape" {
     traffic.inflight_conns.store(2, .release);
     traffic.proxy_forwarded.store(3, .release);
     traffic.spans.dropped = 4;
+    traffic.responseFailed(error.H2SubmitFailed);
     traffic.finish(std.Io.failing, .{ .started = .zero, .epoch_ns = 1, .route = .{ .local = .ready } }, .GET, 200);
     const held = try traffic.buildMetricsScrape();
     defer meters.Scrape.release(held);
@@ -210,6 +242,8 @@ test "Traffic reset clears counters and preserves a held scrape" {
     const fresh = try traffic.buildMetricsScrape();
     defer meters.Scrape.release(fresh);
     try std.testing.expect(std.mem.indexOf(u8, fresh.bytes.written(), "/readyz") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fresh.bytes.written(), "sluice_response_failures_total{reason=\"submit_failed\"} 0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, held.bytes.written(), "sluice_response_failures_total{reason=\"submit_failed\"} 1\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, held.bytes.written(), "/readyz") != null);
     try std.testing.expect(std.mem.indexOf(u8, held.bytes.written(), "sluice_tcp_connections_active 2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, held.bytes.written(), "sluice_spans_dropped_total 4\n") != null);

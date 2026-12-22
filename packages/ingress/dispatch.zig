@@ -69,6 +69,8 @@ fn respondWithStaticBufSlot(
     if (retained) {
         observation.respondOwned(pump, ev, resp);
     } else {
+        // `respond` counts the failure. The transport copied or refused the
+        // body, so the slot is still ours either way.
         observation.respond(pump, ev, resp) catch {};
         state.StaticBufSlot.releaseFn(slot);
     }
@@ -627,6 +629,43 @@ pub fn dispatchPumpRequestWithOptions(
 
 test {
     _ = @import("route_control_dispatch_test.zig");
+}
+
+test "a static response refused by the transport is counted by reason and frees its buffer" {
+    const t = std.testing;
+    const traffic = try t.allocator.create(state.Traffic);
+    defer t.allocator.destroy(traffic);
+    traffic.* = .{};
+    const pump = try t.allocator.create(state.ServerPump);
+    defer t.allocator.destroy(pump);
+    // An empty connection table is all the lookup reads; full setup needs TLS.
+    @memset(&pump.slot_hint, 0);
+    for (&pump.slots) |*conn| conn.active = false;
+    const responses = try t.allocator.create(state.Responses);
+    defer t.allocator.destroy(responses);
+    responses.* = .{};
+
+    var control: state.Control = .{};
+    var observation = state.Observation.start(t.io, traffic, &control);
+    observation.admission.route = .{ .local = .static };
+    observation.method = .GET;
+    const slot = responses.acquire().?;
+    @memcpy(slot.data[0..5], "hello");
+    var resp: http_server.Response = .{ .status = 200, .body = .{ .slice = slot.data[0..5] } };
+    // The client disconnected between the request event and its dispatch.
+    const ev: http_server.stream_pump.HttpRequestEvent = .{ .conn_id = 7, .slot_idx = 0, .stream_id = 0, .raw_len = 0, .now_ns = 0 };
+    respondWithStaticBufSlot(&observation, pump, ev, slot, &resp, null);
+    observation.finish(t.io);
+
+    try t.expectEqual(null, observation.status);
+    try t.expectEqual(0, responses.inUse());
+    try t.expectEqual(1, traffic.response_failures.get(.client_gone).load(.monotonic));
+    const scrape = try traffic.buildMetricsScrape();
+    defer state.meters.Scrape.release(scrape);
+    const body = scrape.bytes.written();
+    try t.expect(std.mem.find(u8, body, "sluice_response_failures_total{reason=\"client_gone\"} 1\n") != null);
+    try t.expect(std.mem.find(u8, body, "sluice_response_failures_total{reason=\"write_failed\"} 0\n") != null);
+    try t.expect(std.mem.find(u8, body, "sluice_route_requests_canceled_total{route=\"static\",host=\"\",upstream=\"\"} 1\n") != null);
 }
 
 test "managed static streaming upload keeps its head through abort and returns method refusal" {
