@@ -638,9 +638,7 @@ test "a static response refused by the transport is counted by reason and frees 
     traffic.* = .{};
     const pump = try t.allocator.create(state.ServerPump);
     defer t.allocator.destroy(pump);
-    // An empty connection table is all the lookup reads; full setup needs TLS.
-    @memset(&pump.slot_hint, 0);
-    for (&pump.slots) |*conn| conn.active = false;
+    state.testEmptyConnectionTable(pump);
     const responses = try t.allocator.create(state.Responses);
     defer t.allocator.destroy(responses);
     responses.* = .{};
@@ -659,13 +657,44 @@ test "a static response refused by the transport is counted by reason and frees 
 
     try t.expectEqual(null, observation.status);
     try t.expectEqual(0, responses.inUse());
-    try t.expectEqual(1, traffic.response_failures.get(.client_gone).load(.monotonic));
+    try t.expectEqual(1, traffic.response_failures.get(.client_gone));
     const scrape = try traffic.buildMetricsScrape();
     defer state.meters.Scrape.release(scrape);
     const body = scrape.bytes.written();
     try t.expect(std.mem.find(u8, body, "sluice_response_failures_total{reason=\"client_gone\"} 1\n") != null);
     try t.expect(std.mem.find(u8, body, "sluice_response_failures_total{reason=\"write_failed\"} 0\n") != null);
     try t.expect(std.mem.find(u8, body, "sluice_route_requests_canceled_total{route=\"static\",host=\"\",upstream=\"\"} 1\n") != null);
+}
+
+test "a refusal from before a traffic reset stays out of the next run" {
+    const t = std.testing;
+    const traffic = try t.allocator.create(state.Traffic);
+    defer t.allocator.destroy(traffic);
+    traffic.* = .{};
+    const pump = try t.allocator.create(state.ServerPump);
+    defer t.allocator.destroy(pump);
+    state.testEmptyConnectionTable(pump);
+
+    var control: state.Control = .{};
+    const ev: http_server.stream_pump.HttpRequestEvent = .{ .conn_id = 7, .slot_idx = 0, .stream_id = 0, .raw_len = 0, .now_ns = 0 };
+    const resp: http_server.Response = .{ .status = 200 };
+    const wire = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    var stale = state.Observation.start(t.io, traffic, &control);
+    stale.admission.route = .{ .local = .static };
+    traffic.reset();
+    try t.expectError(error.UnknownConn, stale.respond(pump, ev, &resp));
+    try t.expectError(error.UnknownConn, stale.respondRaw(pump, ev, wire, 200));
+    stale.finish(t.io);
+    const scrape = try traffic.buildMetricsScrape();
+    defer state.meters.Scrape.release(scrape);
+    const body = scrape.bytes.written();
+    try t.expect(std.mem.find(u8, body, "sluice_response_failures_total{reason=\"client_gone\"} 0\n") != null);
+    try t.expect(std.mem.find(u8, body, "sluice_route_requests_canceled_total{route=\"static\"") == null);
+
+    var fresh = state.Observation.start(t.io, traffic, &control);
+    try t.expectError(error.UnknownConn, fresh.respond(pump, ev, &resp));
+    try t.expectError(error.UnknownConn, fresh.respondRaw(pump, ev, wire, 200));
+    try t.expectEqual(2, traffic.response_failures.get(.client_gone));
 }
 
 test "managed static streaming upload keeps its head through abort and returns method refusal" {

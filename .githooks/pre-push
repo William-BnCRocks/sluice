@@ -4,7 +4,9 @@ set -euo pipefail
 ZIG="${ZIG:-zig}"
 
 # The audit reads the working tree, so the tree must be the commit being pushed.
-if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+# Assigned first: errexit ignores a failing substitution inside a test.
+changed="$(git status --porcelain --untracked-files=no)"
+if [ -n "$changed" ]; then
   echo "pre-push: working tree has uncommitted changes to tracked files; commit or stash before pushing" >&2
   exit 1
 fi

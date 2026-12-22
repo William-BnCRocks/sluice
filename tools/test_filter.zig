@@ -7,7 +7,51 @@
 const std = @import("std");
 const Message = std.zig.Server.Message;
 
-const usage = "usage: test-filter --filter TEXT [--filter TEXT]... STEP TEST_BINARY [STEP TEST_BINARY]...\n";
+const usage = "usage: test-filter --filter TEXT [--filter TEXT]... BINARY [BINARY]...\n" ++
+    "BINARY is [--emulator=PROGRAM] [--libc-runtimes=DIR] STEP TEST_BINARY\n";
+
+const Binary = struct {
+    step: []const u8,
+    path: []const u8,
+    /// Runs a binary built for another target.
+    emulator: ?[]const u8 = null,
+    /// QEMU's prefix for the target's dynamic linker and libc.
+    libc_runtimes: ?[]const u8 = null,
+
+    fn argv(self: Binary, buffer: *[5][]const u8) []const []const u8 {
+        var list: std.ArrayList([]const u8) = .initBuffer(buffer);
+        if (self.emulator) |program| {
+            list.appendAssumeCapacity(program);
+            if (self.libc_runtimes) |dir| list.appendSliceAssumeCapacity(&.{ "-L", dir });
+        }
+        list.appendSliceAssumeCapacity(&.{ self.path, "--listen=-" });
+        return list.items;
+    }
+};
+
+fn parseBinaries(arena: std.mem.Allocator, args: []const []const u8) ![]const Binary {
+    var binaries: std.ArrayList(Binary) = .empty;
+    var rest = args;
+    while (rest.len != 0) {
+        var binary: Binary = .{ .step = undefined, .path = undefined };
+        if (std.mem.cutPrefix(u8, rest[0], "--emulator=")) |program| {
+            binary.emulator = program;
+            rest = rest[1..];
+        }
+        // The build passes this whenever it is configured, emulator or not.
+        if (rest.len != 0) if (std.mem.cutPrefix(u8, rest[0], "--libc-runtimes=")) |dir| {
+            binary.libc_runtimes = dir;
+            rest = rest[1..];
+        };
+        if (rest.len < 2) return error.InvalidArguments;
+        binary.step = rest[0];
+        binary.path = rest[1];
+        rest = rest[2..];
+        try binaries.append(arena, binary);
+    }
+    if (binaries.items.len == 0) return error.InvalidArguments;
+    return binaries.items;
+}
 
 /// Unnamed blocks are called `<module path>.test_N`; named ones contain `.test.` or `.decltest.`.
 fn isNamed(name: []const u8) bool {
@@ -24,6 +68,16 @@ fn select(name: []const u8, filters: []const []const u8, matches: []usize) bool 
         selected = true;
     }
     return selected;
+}
+
+/// Returns the indexes of all selected tests. Selection finishes before any test
+/// runs, so a test that stops the binary cannot hide a later match.
+fn selectAll(arena: std.mem.Allocator, names: []const []const u8, filters: []const []const u8, matches: []usize) ![]const u32 {
+    var selected: std.ArrayList(u32) = .empty;
+    for (names, 0..) |name, index| {
+        if (select(name, filters, matches)) try selected.append(arena, @intCast(index));
+    }
+    return selected.items;
 }
 
 fn parseNames(arena: std.mem.Allocator, body: []const u8) ![]const []const u8 {
@@ -54,12 +108,13 @@ fn receive(arena: std.mem.Allocator, client: *const std.zig.Client, tag: Message
 fn runBinary(
     arena: std.mem.Allocator,
     io: std.Io,
-    step: []const u8,
-    binary: []const u8,
+    binary: Binary,
     filters: []const []const u8,
     matches: []usize,
 ) !bool {
-    var child = try std.process.spawn(io, .{ .argv = &.{ binary, "--listen=-" }, .stdin = .pipe, .stdout = .pipe });
+    const step = binary.step;
+    var argv_buffer: [5][]const u8 = undefined;
+    var child = try std.process.spawn(io, .{ .argv = binary.argv(&argv_buffer), .stdin = .pipe, .stdout = .pipe });
     defer child.kill(io);
     var in_buffer: [4096]u8 = undefined;
     var out_buffer: [256]u8 = undefined;
@@ -70,11 +125,10 @@ fn runBinary(
     try client.serveBodylessMessage(.query_test_metadata);
     const names = try parseNames(arena, try receive(arena, &client, .test_metadata));
     var passed = true;
-    for (names, 0..) |name, index| {
-        if (!select(name, filters, matches)) continue;
-        std.debug.print("{s}: {s}\n", .{ step, name });
+    for (try selectAll(arena, names, filters, matches)) |index| {
+        std.debug.print("{s}: {s}\n", .{ step, names[index] });
         const body = result: {
-            client.serveRunTest(@intCast(index)) catch |err| break :result err;
+            client.serveRunTest(index) catch |err| break :result err;
             break :result receive(arena, &client, .test_results);
         } catch |err| {
             std.debug.print("error: {s} stopped in this test ({t}); later matches in it did not run\n", .{ step, err });
@@ -93,6 +147,11 @@ fn runBinary(
     return false;
 }
 
+fn usageExit() noreturn {
+    std.debug.print(usage, .{});
+    std.process.exit(2);
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -100,24 +159,22 @@ pub fn main(init: std.process.Init) !void {
     var filters: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i + 1 < args.len and std.mem.eql(u8, args[i], "--filter")) : (i += 2) try filters.append(arena, args[i + 1]);
-    const binaries = args[i..];
-    if (filters.items.len == 0 or binaries.len == 0 or binaries.len % 2 != 0) {
-        std.debug.print(usage, .{});
-        std.process.exit(2);
-    }
+    if (filters.items.len == 0) usageExit();
+    const binaries = parseBinaries(arena, args[i..]) catch |err| switch (err) {
+        error.InvalidArguments => usageExit(),
+        error.OutOfMemory => return err,
+    };
 
     const matches = try arena.alloc(usize, filters.items.len);
     @memset(matches, 0);
     var failed = false;
-    var pair: usize = 0;
-    while (pair < binaries.len) : (pair += 2) {
-        if (!try runBinary(arena, init.io, binaries[pair], binaries[pair + 1], filters.items, matches)) failed = true;
+    for (binaries) |binary| {
+        if (!try runBinary(arena, init.io, binary, filters.items, matches)) failed = true;
     }
     for (filters.items, matches) |filter, count| {
         if (count != 0) continue;
         std.debug.print("error: -Dtest-filter={s} matched no tests in", .{filter});
-        pair = 0;
-        while (pair < binaries.len) : (pair += 2) std.debug.print(" {s}", .{binaries[pair]});
+        for (binaries) |binary| std.debug.print(" {s}", .{binary.step});
         std.debug.print("\n", .{});
         failed = true;
     }
@@ -134,4 +191,27 @@ test "only named tests count as filter matches" {
     try std.testing.expect(select("pool.test.test_1", &filters, &matches));
     try std.testing.expect(!select("pool.test.other", &filters, &matches));
     try std.testing.expectEqualSlices(usize, &.{ 2, 1, 1, 0 }, &matches);
+}
+
+test "a configured emulator prefixes only its own binary" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const binaries = try parseBinaries(arena, &.{
+        "--emulator=qemu-aarch64", "--libc-runtimes=/libc", "one",  "/one",
+        "--emulator=wine",         "two",                   "/two", "--libc-runtimes=/libc",
+        "three",                   "/three",
+    });
+    const expected = [_][]const []const u8{
+        &.{ "qemu-aarch64", "-L", "/libc", "/one", "--listen=-" },
+        &.{ "wine", "/two", "--listen=-" },
+        &.{ "/three", "--listen=-" },
+    };
+    try std.testing.expectEqual(expected.len, binaries.len);
+    var buffer: [5][]const u8 = undefined;
+    for (expected, binaries) |want, binary| try std.testing.expectEqualDeep(want, binary.argv(&buffer));
+    try std.testing.expectEqualStrings("two", binaries[1].step);
+    for ([_][]const []const u8{ &.{}, &.{"one"}, &.{ "--emulator=wine", "one" }, &.{"--libc-runtimes=/libc"} }) |bad| {
+        try std.testing.expectError(error.InvalidArguments, parseBinaries(arena, bad));
+    }
 }

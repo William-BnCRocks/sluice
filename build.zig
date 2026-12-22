@@ -820,28 +820,36 @@ pub fn build(b: *std.Build) !void {
             test_step.dependOn(&run_tests.step);
             if (entry.mod == test_filter_mod) {
                 const one_match = addFilteredRun(b, test_filter_exe, &.{"only named tests count"});
-                one_match.addArg(entry.step_name);
-                one_match.addArtifactArg(unit_tests);
+                addTestBinary(b, one_match, entry.step_name, unit_tests);
                 one_match.setName("test filter runs a matching test");
                 one_match.expectStdErrMatch("test-filter-tool: test_filter.test.only named tests count as filter matches\n  pass, 0 errors logged, 0 leaks\n");
                 one_match.expectExitCode(0);
                 fast_step.dependOn(&one_match.step);
                 test_step.dependOn(&one_match.step);
                 const zero_match = addFilteredRun(b, test_filter_exe, &.{"no-such-test"});
-                zero_match.addArg(entry.step_name);
-                zero_match.addArtifactArg(unit_tests);
+                addTestBinary(b, zero_match, entry.step_name, unit_tests);
                 zero_match.setName("test filter without a match fails");
                 zero_match.expectExitCode(1);
                 zero_match.expectStdErrMatch("-Dtest-filter=no-such-test matched no tests in test-filter-tool");
                 fast_step.dependOn(&zero_match.step);
                 test_step.dependOn(&zero_match.step);
+                const interrupted = addFilteredRun(b, test_filter_exe, &.{ "stops the binary", "matches after the stop" });
+                addTestBinary(b, interrupted, "fixture", b.addTest(.{ .root_module = b.createModule(.{
+                    .root_source_file = b.path("tools/test_filter_fixture.zig"),
+                    .target = b.graph.host,
+                }) }));
+                interrupted.setName("test filter counts matches after an interrupted test");
+                interrupted.expectExitCode(1);
+                // Exact, so an unmatched-filter error for the second filter fails the check.
+                interrupted.expectStdErrEqual("fixture: test_filter_fixture.test.stops the binary\nerror: fixture stopped in this test (EndOfStream); later matches in it did not run\n");
+                fast_step.dependOn(&interrupted.step);
+                test_step.dependOn(&interrupted.step);
             }
             continue;
         }
         const run_tests = addFilteredRun(b, test_filter_exe, test_filters);
         for ([_]*std.Build.Step.Run{ run_tests, run_filtered_tests }) |run| {
-            run.addArg(entry.step_name);
-            run.addArtifactArg(unit_tests);
+            addTestBinary(b, run, entry.step_name, unit_tests);
             run.has_side_effects = true;
         }
         fast_step.dependOn(&run_tests.step);
@@ -964,7 +972,7 @@ pub fn build(b: *std.Build) !void {
     }
 }
 
-/// The caller appends a step name and a test binary for each package.
+/// The caller adds each package with `addTestBinary`.
 fn addFilteredRun(b: *std.Build, exe: *std.Build.Step.Compile, filters: []const []const u8) *std.Build.Step.Run {
     const run = b.addRunArtifact(exe);
     for (filters) |filter| {
@@ -972,6 +980,33 @@ fn addFilteredRun(b: *std.Build, exe: *std.Build.Step.Compile, filters: []const 
         run.addArgs(&.{ "--filter", filter });
     }
     return run;
+}
+
+/// `addRunArtifact` applies -fqemu, -fwine and -fdarling only to the program it
+/// starts. The filter runner starts `tests` itself, so it is told what to use.
+fn addTestBinary(b: *std.Build, run: *std.Build.Step.Run, step_name: []const u8, tests: *std.Build.Step.Compile) void {
+    const target = tests.rootModuleTarget();
+    const host = b.graph.host.result;
+    switch (std.zig.system.getExternalExecutor(b.graph.io, &target, .{
+        .host_cpu_arch = host.cpu.arch,
+        .host_os_tag = host.os.tag,
+        .link_mode = .static,
+        .link_libc = false,
+    })) {
+        .qemu => |program| {
+            run.addThirdPartyEnabledArgQemu(.{ .enabled = b.fmt("--emulator={s}", .{program}) });
+            // Omitted by the build runner unless --libc-runtimes is given.
+            if (target.isGnuLibC() and tests.dependsOnSystemLibrary("c")) {
+                const triple = std.zig.target.glibcRuntimeTriple(b.allocator, target.cpu.arch, target.os.tag, target.abi) catch @panic("OOM");
+                run.addPrefixedDirectoryArg("--libc-runtimes=", .{ .relative = .{ .base = .libc_runtimes, .sub_path = triple } });
+            }
+        },
+        .wine => |program| run.addThirdPartyEnabledArgWine(.{ .enabled = b.fmt("--emulator={s}", .{program}) }),
+        .darling => |program| run.addThirdPartyEnabledArgDarling(.{ .enabled = b.fmt("--emulator={s}", .{program}) }),
+        else => {},
+    }
+    run.addArg(step_name);
+    run.addArtifactArg(tests);
 }
 
 fn makeSinebarAuditImports(

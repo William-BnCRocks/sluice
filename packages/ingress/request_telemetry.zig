@@ -35,7 +35,8 @@ pub const Traffic = struct {
     requests_total: std.atomic.Value(u32) = .init(0),
     inflight_conns: std.atomic.Value(u32) = .init(0),
     proxy_forwarded: std.atomic.Value(u64) = .init(0),
-    response_failures: std.enums.EnumArray(ResponseFailure, std.atomic.Value(u64)) = .initFill(.init(0)),
+    /// Guarded by `state_lock`.
+    response_failures: std.enums.EnumArray(ResponseFailure, u64) = .initFill(0),
     // A retained scrape releases its own server's reservation, even across a counter reset.
     live_scrapes: std.atomic.Value(u32) = .init(0),
     run_epoch: std.atomic.Value(u64) = .init(0),
@@ -58,15 +59,20 @@ pub const Traffic = struct {
         self.requests_total.store(0, .release);
         self.inflight_conns.store(0, .release);
         self.proxy_forwarded.store(0, .release);
-        for (&self.response_failures.values) |*count| count.store(0, .release);
+        self.response_failures = .initFill(0);
         self.hist = .{};
         self.meters.reset();
         self.spans = .{};
         _ = self.run_epoch.fetchAdd(1, .release);
     }
 
-    pub fn responseFailed(self: *Traffic, err: anyerror) void {
-        _ = self.response_failures.getPtr(.fromError(err)).fetchAdd(1, .monotonic);
+    /// `run_epoch` comes from the request's admission, so a refusal that
+    /// outlives a reset is not charged to the next run.
+    pub fn responseFailed(self: *Traffic, run_epoch: u64, err: anyerror) void {
+        self.lock();
+        defer self.unlock();
+        if (run_epoch != self.run_epoch.load(.monotonic)) return;
+        self.response_failures.getPtr(.fromError(err)).* += 1;
     }
 
     pub fn admit(self: *const Traffic, io: std.Io) meters.Admission {
@@ -99,13 +105,13 @@ pub const Traffic = struct {
         snapshot.* = self.meters;
         const aggregate = self.hist;
         const dropped = self.spans.dropped;
+        const response_failures = self.response_failures;
         const active = self.inflight_conns.load(.acquire);
         self.unlock();
         try snapshot.format(&aggregate, dropped, active, &result.bytes.writer);
         try result.bytes.writer.writeAll("# TYPE sluice_response_failures_total counter\n");
         for (std.enums.values(ResponseFailure)) |reason| {
-            const count = self.response_failures.getPtr(reason).load(.monotonic);
-            try result.bytes.writer.print("sluice_response_failures_total{{reason=\"{t}\"}} {d}\n", .{ reason, count });
+            try result.bytes.writer.print("sluice_response_failures_total{{reason=\"{t}\"}} {d}\n", .{ reason, response_failures.get(reason) });
         }
         if (self.span_exporter) |exporter| try telemetry.otlp_export.formatMetrics(exporter.stats(), &result.bytes.writer);
         return result;
@@ -227,7 +233,7 @@ test "Traffic reset clears counters and preserves a held scrape" {
     traffic.inflight_conns.store(2, .release);
     traffic.proxy_forwarded.store(3, .release);
     traffic.spans.dropped = 4;
-    traffic.responseFailed(error.H2SubmitFailed);
+    traffic.responseFailed(0, error.H2SubmitFailed);
     traffic.finish(std.Io.failing, .{ .started = .zero, .epoch_ns = 1, .route = .{ .local = .ready } }, .GET, 200);
     const held = try traffic.buildMetricsScrape();
     defer meters.Scrape.release(held);

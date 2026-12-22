@@ -111,18 +111,33 @@ pub const QueuedProxyHandoff = struct {
                 job.vary_origin,
                 &head_buf,
             );
-            if (formatted.keep_alive) {
-                try self.pump.beginReusablePushResponseHead(job.ev.conn_id, formatted.head, formatted.chunked, formatted.bodyless);
-            } else {
-                try self.pump.beginPushResponseHead(job.ev.conn_id, formatted.head, formatted.chunked, formatted.bodyless);
-            }
-            return;
+            const sent = if (formatted.keep_alive)
+                self.pump.beginReusablePushResponseHead(job.ev.conn_id, formatted.head, formatted.chunked, formatted.bodyless)
+            else
+                self.pump.beginPushResponseHead(job.ev.conn_id, formatted.head, formatted.chunked, formatted.bodyless);
+            return sent catch |err| self.refused(job, err);
         }
 
         const sep = std.mem.indexOf(u8, head.raw_head, "\r\n\r\n") orelse return error.InvalidResponse;
         const up_head = head.raw_head[0..sep];
         const resp = try h2ResponseHead(up_head, head.status, job.method, job.allow_origin, job.vary_origin);
-        try self.pump.beginPushH2Response(job.ev.conn_id, job.ev.stream_id, &resp, head.bodyless);
+        self.pump.beginPushH2Response(job.ev.conn_id, job.ev.stream_id, &resp, head.bodyless) catch |err| {
+            if (isH2HeadError(err)) return err;
+            return self.refused(job, err);
+        };
+    }
+
+    /// The pump formats HTTP/2 fields itself, so its bad or oversized upstream
+    /// fields surface here. They are not transport refusals.
+    fn isH2HeadError(err: anyerror) bool {
+        return err == error.InvalidHeader or err == error.BufferTooSmall;
+    }
+
+    /// Counts a head the transport refused. The scheduler may still answer
+    /// with an error response, which is a separate submission with its own count.
+    fn refused(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, err: anytype) @TypeOf(err) {
+        self.traffic.responseFailed(job.admission.run_epoch, err);
+        return err;
     }
 
     pub fn canPush(self: QueuedProxyHandoff, job: *const state.origin_queue.Job) bool {
@@ -162,7 +177,7 @@ pub const QueuedProxyHandoff = struct {
         self.pump.touchConn(job.ev.conn_id, touch_ns);
         var head_buf: [http_wire.header_bytes_max]u8 = undefined;
         const formatted = try http_server.proxy.formatDownstreamUpgradeHead(raw_head, &head_buf);
-        try self.pump.beginRawTunnel(job.ev.conn_id, formatted);
+        self.pump.beginRawTunnel(job.ev.conn_id, formatted) catch |err| return self.refused(job, err);
     }
 
     pub fn readTunnelBytes(self: QueuedProxyHandoff, job: *const state.origin_queue.Job, dst: []u8) http_server.stream_pump.RequestBodyRead {
@@ -233,4 +248,70 @@ test "H2 relay preserves repeated Set-Cookie and long names with both CORS slots
     try std.testing.expectEqualStrings("Vary", resp.headers[65].name);
     try writer.writeAll("\r\nX-Extra: rejected");
     try std.testing.expectError(error.InvalidResponse, h2ResponseHead(writer.buffered(), 200, .GET, null, false));
+}
+
+test "a proxied head refused by the transport is counted once before any fallback" {
+    const t = std.testing;
+    const traffic = try t.allocator.create(state.Traffic);
+    defer t.allocator.destroy(traffic);
+    traffic.* = .{};
+    const pump = try t.allocator.create(state.ServerPump);
+    defer t.allocator.destroy(pump);
+    state.testEmptyConnectionTable(pump);
+    const handoff: QueuedProxyHandoff = .{ .traffic = traffic, .io = t.io, .pump = pump };
+    var job: state.origin_queue.Job = .{
+        .admission = traffic.admit(t.io),
+        .ev = .{ .conn_id = 7, .slot_idx = 0, .stream_id = 0, .raw_len = 0, .now_ns = 0 },
+        .generation = @splat('a'),
+        .allow_origin = null,
+        .vary_origin = false,
+        .method = .GET,
+        .sequence = 1,
+        .retry_safe = false,
+        .deadline = 0,
+        .total_deadline = 0,
+        .timeouts = .{ .connect_ns = 1, .idle_ns = 1, .explicit_idle = false },
+        .forwarded = "",
+    };
+    var head: state.origin_queue.ResponseHead = .{
+        .status = 200,
+        .raw_head = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n",
+        .content_length = 2,
+        .chunked = false,
+        .bodyless = false,
+    };
+
+    try t.expectError(error.UnknownConn, handoff.beginStream(&job, head));
+    try t.expectEqual(1, traffic.response_failures.get(.client_gone));
+    const upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+    try t.expectError(error.UnknownConn, handoff.beginTunnel(&job, upgrade));
+    try t.expectEqual(2, traffic.response_failures.get(.client_gone));
+    // The fallback is a submission of its own.
+    handoff.complete(&job, .{ .failed = 502 });
+    try t.expectEqual(3, traffic.response_failures.get(.client_gone));
+
+    // Core and TLS-only builds refuse every HTTP/2 submission.
+    job.ev.stream_id = 1;
+    const h2_error = if (@import("build_options").enable_h2) error.UnknownConn else error.H2Disabled;
+    const h2_reason: @TypeOf(traffic.response_failures).Key = .fromError(h2_error);
+    const before = traffic.response_failures.get(h2_reason);
+    try t.expectError(h2_error, handoff.beginStream(&job, head));
+    try t.expectEqual(before + 1, traffic.response_failures.get(h2_reason));
+
+    // Formatting errors never reached the transport.
+    const counted = traffic.response_failures;
+    head.raw_head = "HTTP/1.1 200 OK\r\nno colon\r\n\r\n";
+    try t.expectError(error.InvalidResponse, handoff.beginStream(&job, head));
+    job.ev.stream_id = 0;
+    try t.expect(std.meta.isError(handoff.beginStream(&job, head)));
+    try t.expect(std.meta.isError(handoff.beginTunnel(&job, head.raw_head)));
+    try t.expect(QueuedProxyHandoff.isH2HeadError(error.InvalidHeader));
+    try t.expect(!QueuedProxyHandoff.isH2HeadError(error.H2SubmitFailed));
+    try t.expectEqual(counted, traffic.response_failures);
+
+    // A refusal that outlives its run is dropped.
+    traffic.reset();
+    head.raw_head = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+    try t.expectError(error.UnknownConn, handoff.beginStream(&job, head));
+    try t.expectEqual(0, traffic.response_failures.get(.client_gone));
 }

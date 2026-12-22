@@ -388,7 +388,7 @@ pub const Observation = struct {
     /// caller with nothing left to send may discard it.
     pub fn respond(self: *Observation, pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, resp: *const http_server.Response) !void {
         self.status = pump.respondStreamWithStatus(ev.conn_id, ev.stream_id, resp) catch |err| {
-            self.traffic.responseFailed(err);
+            self.traffic.responseFailed(self.admission.run_epoch, err);
             return err;
         };
     }
@@ -406,12 +406,19 @@ pub const Observation = struct {
 
     pub fn respondRaw(self: *Observation, pump: *ServerPump, ev: http_server.stream_pump.HttpRequestEvent, wire: []const u8, status: u16) !void {
         pump.respondRaw(ev.conn_id, wire) catch |err| {
-            self.traffic.responseFailed(err);
+            self.traffic.responseFailed(self.admission.run_epoch, err);
             return err;
         };
         self.status = status;
     }
 };
+
+/// An empty connection table is all a connection lookup reads; full setup needs TLS.
+pub fn testEmptyConnectionTable(pump: *ServerPump) void {
+    comptime std.debug.assert(@import("builtin").is_test);
+    @memset(&pump.slot_hint, 0);
+    for (&pump.slots) |*conn| conn.active = false;
+}
 
 test "failed submission cannot release a reissued slot" {
     var pool: @import("response_pool.zig").ResponsePool(struct {}, 1) = .{};
