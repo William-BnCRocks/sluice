@@ -1,5 +1,6 @@
 //! Zero-allocation, bounded streaming multipart/form-data parser.
-//! Yields parts incrementally without buffering entire uploads in RAM.
+//! `Iterator` splits a body that is already in memory. `Reader` takes the body in pieces
+//! of any size, for uploads that do not fit.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -103,17 +104,7 @@ pub const Iterator = struct {
                 return error.MalformedPart;
             }
             line_start = line_end + 2;
-
-            const colon = std.mem.findScalar(u8, line, ':') orelse continue;
-            const hname = line[0..colon];
-            const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            if (std.ascii.eqlIgnoreCase(hname, "Content-Disposition")) {
-                const disposition = try parseDisposition(hval);
-                if (disposition.name) |n| part.name = n;
-                if (disposition.filename) |f| part.filename = f;
-            } else if (std.ascii.eqlIgnoreCase(hname, "Content-Type")) {
-                part.content_type = hval;
-            }
+            try applyHeaderLine(&part, line);
         }
         if (part.name.len == 0) return error.MalformedPart;
 
@@ -129,6 +120,270 @@ pub const Iterator = struct {
         if (following.line.closing) self.state = .done;
         self.yielded += 1;
         return part;
+    }
+};
+
+/// Records a `Content-Disposition` or `Content-Type` line in `head`, a `Part` or a
+/// `PartHead`. Other lines are ignored.
+fn applyHeaderLine(head: anytype, line: []const u8) ParseError!void {
+    const colon = std.mem.findScalar(u8, line, ':') orelse return;
+    const hname = line[0..colon];
+    const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
+    if (std.ascii.eqlIgnoreCase(hname, "Content-Disposition")) {
+        const disposition = try parseDisposition(hval);
+        if (disposition.name) |n| head.name = n;
+        if (disposition.filename) |f| head.filename = f;
+    } else if (std.ascii.eqlIgnoreCase(hname, "Content-Type")) {
+        head.content_type = hval;
+    }
+}
+
+/// Limit on one part's header block in `Reader`, including its final blank line.
+pub const part_head_bytes_max: u32 = 4096;
+/// Limit on SP/HTAB padding after a delimiter in `Reader`.
+pub const delimiter_padding_max: u32 = 64;
+
+pub const PartHead = struct {
+    name: []const u8 = "",
+    filename: ?[]const u8 = null,
+    content_type: ?[]const u8 = null,
+};
+
+pub const Event = union(enum) {
+    /// All of `input` was consumed. Call again with more bytes.
+    need_input,
+    /// A new part. The slices stay valid until its `part_end`.
+    part_begin: PartHead,
+    /// Body bytes of the current part, never empty. They borrow `input` or the reader
+    /// and stay valid until the next call.
+    data: []const u8,
+    part_end,
+    /// The close delimiter was read. Any epilogue is consumed and ignored.
+    end,
+};
+
+pub const ReadError = ParseError || error{
+    /// A header block exceeds `part_head_bytes_max`.
+    HeadersTooLarge,
+    /// The input ended before the close delimiter.
+    Truncated,
+};
+
+/// Incremental multipart/form-data parser for bodies that do not fit in memory.
+///
+/// Feed input in pieces of any size: `next` advances `input` past what it used, and part
+/// data comes back as slices of that input. State is the fixed-size struct itself, so a
+/// body of any length takes the same memory. Accepts the grammar `Iterator` accepts,
+/// except that a boundary must be printable ASCII without a trailing space, and part
+/// headers and delimiter padding are bounded.
+///
+///     while (true) switch (try reader.next(&input, last)) {
+///         .need_input => input = ...,
+///         .part_begin => |head| ...,
+///         .data => |bytes| ...,
+///         .part_end => ...,
+///         .end => break,
+///     };
+pub const Reader = struct {
+    /// `\r\n--boundary`.
+    marker_buf: [marker_bytes_max]u8,
+    marker_len: u8,
+    /// Bytes that may still turn out to be a delimiter line, starting at its CR.
+    held: [held_bytes_max]u8 = undefined,
+    held_len: u8 = 0,
+    /// The first two held bytes were not read as data: they stand for the start of the
+    /// body, or for the CRLF that ended the part's headers.
+    virtual_crlf: bool = false,
+    /// The held bytes failed to match and were returned as data by the last call.
+    held_returned: bool = false,
+    head_buf: [part_head_bytes_max]u8 = undefined,
+    head_len: u32 = 0,
+    /// Start of the current line in `head_buf`.
+    line_start: u32 = 0,
+    parts: u32 = 0,
+    state: enum { preamble, headers, body, part_ended, last_part_ended, done, failed } = .preamble,
+
+    const marker_bytes_max = boundary_bytes_max + 4;
+    /// `--`, padding and CR. The final LF is never held.
+    const held_tail_max = "--".len + delimiter_padding_max + "\r".len;
+    const held_bytes_max = marker_bytes_max + held_tail_max;
+
+    pub fn init(boundary: []const u8) error{InvalidBoundary}!Reader {
+        if (boundary.len == 0 or boundary.len > boundary_bytes_max) return error.InvalidBoundary;
+        for (boundary) |c| {
+            if (c < ' ' or c > '~') return error.InvalidBoundary;
+        }
+        if (boundary[boundary.len - 1] == ' ') return error.InvalidBoundary;
+        var self: Reader = .{ .marker_buf = undefined, .marker_len = @intCast(boundary.len + 4) };
+        _ = delimiterMarker(&self.marker_buf, boundary);
+        self.holdVirtualCrlf();
+        return self;
+    }
+
+    /// Returns the next event and advances `input` past the bytes it used. Set `last` when
+    /// no input follows `input`: a body without its close delimiter then fails with
+    /// `error.Truncated` instead of asking for more. After an error the reader is unusable.
+    pub fn next(self: *Reader, input: *[]const u8, last: bool) ReadError!Event {
+        errdefer self.state = .failed;
+        if (self.held_returned) {
+            self.held_returned = false;
+            self.held_len = 0;
+        }
+        while (true) {
+            switch (self.state) {
+                .failed => return error.MalformedPart,
+                .part_ended => try self.beginHeaders(),
+                .last_part_ended => {
+                    self.state = .done;
+                    return .end;
+                },
+                .done => {
+                    input.* = input.*[input.len..];
+                    return .end;
+                },
+                .headers => {
+                    if (try self.readHead(input)) |head| return .{ .part_begin = head };
+                    return if (last) error.Truncated else .need_input;
+                },
+                .preamble, .body => if (try self.scan(input, last)) |event| return event,
+            }
+        }
+    }
+
+    fn marker(self: *const Reader) []const u8 {
+        return self.marker_buf[0..self.marker_len];
+    }
+
+    fn holdVirtualCrlf(self: *Reader) void {
+        self.held[0..2].* = "\r\n".*;
+        self.held_len = 2;
+        self.virtual_crlf = true;
+    }
+
+    fn beginHeaders(self: *Reader) ReadError!void {
+        if (self.parts >= parts_max) return error.TooManyParts;
+        self.parts += 1;
+        self.head_len = 0;
+        self.line_start = 0;
+        self.state = .headers;
+    }
+
+    /// Looks for a delimiter line in the preamble or in a part body. Returns null when the
+    /// state changed without an event.
+    fn scan(self: *Reader, input: *[]const u8, last: bool) ReadError!?Event {
+        const in_body = self.state == .body;
+        while (true) {
+            if (self.held_len == 0) {
+                // Everything before the next CR is data.
+                const data = input.*[0 .. std.mem.findScalar(u8, input.*, '\r') orelse input.len];
+                input.* = input.*[data.len..];
+                if (in_body and data.len > 0) return .{ .data = data };
+                if (input.len == 0) return if (last) error.Truncated else .need_input;
+                self.held[0] = '\r';
+                self.held_len = 1;
+                self.virtual_crlf = false;
+                input.* = input.*[1..];
+                continue;
+            }
+            if (input.len == 0) {
+                if (!last) return .need_input;
+                // Only the close delimiter may end the input without CRLF.
+                const held = self.held[0..self.held_len];
+                if (held.len < self.marker_len) return error.Truncated;
+                const line = delimiterLineEnd(held, self.marker_len) orelse return error.Truncated;
+                return try self.endLine(line.closing);
+            }
+
+            const c = input.*[0];
+            if (self.held_len < self.marker_len) {
+                if (c == self.marker_buf[self.held_len]) {
+                    self.hold(input);
+                    continue;
+                }
+            } else switch (self.afterMarker(c)) {
+                .partial => {
+                    if (self.held_len - self.marker_len == held_tail_max) return error.MalformedPart;
+                    self.hold(input);
+                    continue;
+                },
+                .complete => {
+                    const closing = std.mem.startsWith(u8, self.held[self.marker_len..self.held_len], "--");
+                    input.* = input.*[1..];
+                    return try self.endLine(closing);
+                },
+                .mismatch => {},
+            }
+
+            // Not a delimiter, so the held bytes are data. A CR is held only first or last
+            // and the last one is not followed by LF, so no other held byte starts a match.
+            const data = self.held[(if (self.virtual_crlf) 2 else 0)..self.held_len];
+            if (in_body and data.len > 0) {
+                self.held_returned = true;
+                return .{ .data = data };
+            }
+            self.held_len = 0;
+        }
+    }
+
+    fn hold(self: *Reader, input: *[]const u8) void {
+        self.held[self.held_len] = input.*[0];
+        self.held_len += 1;
+        input.* = input.*[1..];
+    }
+
+    /// Checks `c` against an optional `--`, SP/HTAB padding and CRLF after the marker.
+    fn afterMarker(self: *const Reader, c: u8) enum { partial, complete, mismatch } {
+        const tail = self.held[self.marker_len..self.held_len];
+        if (tail.len == 0) return switch (c) {
+            '-', ' ', '\t', '\r' => .partial,
+            else => .mismatch,
+        };
+        if (tail.len == 1 and tail[0] == '-') return if (c == '-') .partial else .mismatch;
+        if (tail[tail.len - 1] == '\r') return if (c == '\n') .complete else .mismatch;
+        return switch (c) {
+            ' ', '\t', '\r' => .partial,
+            else => .mismatch,
+        };
+    }
+
+    fn endLine(self: *Reader, closing: bool) ReadError!?Event {
+        const in_body = self.state == .body;
+        // The delimiter may not reuse the CRLF of the blank line that ended the headers.
+        if (in_body and self.virtual_crlf) return error.MalformedPart;
+        self.held_len = 0;
+        self.state = if (closing) .last_part_ended else .part_ended;
+        return if (in_body) .part_end else null;
+    }
+
+    /// Collects header lines until the blank line. Returns null when `input` runs out.
+    fn readHead(self: *Reader, input: *[]const u8) ReadError!?PartHead {
+        while (input.len > 0) {
+            const c = input.*[0];
+            const after_cr = self.head_len > self.line_start and self.head_buf[self.head_len - 1] == '\r';
+            if ((c == '\n') != after_cr) return error.MalformedPart;
+            if (self.head_len == self.head_buf.len) return error.HeadersTooLarge;
+            self.head_buf[self.head_len] = c;
+            self.head_len += 1;
+            input.* = input.*[1..];
+            if (c != '\n') continue;
+
+            const line = self.head_buf[self.line_start..self.head_len];
+            const delim = self.marker()[2..];
+            if (std.mem.startsWith(u8, line, delim) and delimiterLineEnd(line, delim.len) != null) {
+                return error.MalformedPart;
+            }
+            self.line_start = self.head_len;
+            if (line.len > 2) continue;
+
+            var head: PartHead = .{};
+            var lines = std.mem.splitSequence(u8, self.head_buf[0 .. self.head_len - 2], "\r\n");
+            while (lines.next()) |complete| try applyHeaderLine(&head, complete);
+            if (head.name.len == 0) return error.MalformedPart;
+            self.state = .body;
+            self.holdVirtualCrlf();
+            return head;
+        }
+        return null;
     }
 };
 
@@ -794,6 +1049,175 @@ test "fuzz multipart Iterator never crashes" {
                 const p = it.next() catch break;
                 if (p == null) break;
             }
+        }
+    }.run, .{});
+}
+
+/// Runs `Reader` over `body` split into `step`-byte pieces and checks it against `Iterator`.
+fn expectReaderMatchesIterator(boundary: []const u8, body: []const u8, step: usize) !void {
+    var it = try Iterator.init(boundary, body);
+    var reader = try Reader.init(boundary);
+    var expected: ?Part = null;
+    var got: usize = 0;
+    var fed: usize = 0;
+    var input: []const u8 = "";
+    while (true) switch (try reader.next(&input, fed == body.len)) {
+        .need_input => {
+            try std.testing.expectEqual(0, input.len);
+            input = body[fed..@min(fed + step, body.len)];
+            fed += input.len;
+        },
+        .part_begin => |head| {
+            expected = (try it.next()) orelse return error.TestUnexpectedResult;
+            got = 0;
+            try std.testing.expectEqualStrings(expected.?.name, head.name);
+            try std.testing.expectEqualDeep(expected.?.filename, head.filename);
+            try std.testing.expectEqualDeep(expected.?.content_type, head.content_type);
+        },
+        .data => |bytes| {
+            try std.testing.expect(bytes.len > 0 and got + bytes.len <= expected.?.body.len);
+            try std.testing.expectEqualSlices(u8, expected.?.body[got..][0..bytes.len], bytes);
+            got += bytes.len;
+        },
+        .part_end => {
+            try std.testing.expectEqual(expected.?.body.len, got);
+            expected = null;
+        },
+        .end => break,
+    };
+    try std.testing.expect(expected == null);
+    try std.testing.expect((try it.next()) == null);
+}
+
+/// Feeds all of `body` in `step`-byte pieces and discards the events.
+fn drainReader(boundary: []const u8, body: []const u8, step: usize) ReadError!void {
+    var reader = try Reader.init(boundary);
+    var fed: usize = 0;
+    var input: []const u8 = "";
+    while (true) switch (try reader.next(&input, fed == body.len)) {
+        .need_input => {
+            input = body[fed..@min(fed + step, body.len)];
+            fed += input.len;
+        },
+        .end => return,
+        else => {},
+    };
+}
+
+test "multipart Reader yields the same parts at every split size" {
+    var binary: [256]u8 = undefined;
+    for (&binary, 0..) |*b, i| b.* = @intCast(i);
+    const field = "\r\nContent-Disposition: form-data; name=";
+    var buf: [2048]u8 = undefined;
+    const bodies = [_][]const u8{
+        try std.fmt.bufPrint(&buf, "preamble\r\n--b" ++ field ++ "\"title\"\r\n\r\nhello\r\n--b" ++ field ++
+            "\"up\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\nX-Other: 1\r\n\r\n{s}\r\n--b--\r\nepilogue", .{&binary}),
+        "--b" ++ field ++ "\"empty\"\r\n\r\n\r\n--b--",
+        // Near misses of the delimiter stay in the body.
+        "--bX\r\n--b-- no\r\n--b \t" ++ field ++ "\"near\"\r\n\r\n" ++
+            "--b--x\r\r\n\r\n-\r\n--\r\n--bb\r\n--b-\r\n--b \r\r\n--b--\rx\r\n\r\n--b-- \t",
+        "--b--",
+        "no parts\r\n--b--\r\n",
+    };
+    for (bodies) |body| {
+        for (1..body.len + 1) |step| try expectReaderMatchesIterator("b", body, step);
+    }
+    const long: [boundary_bytes_max]u8 = @splat('x');
+    const long_body = "--" ++ long ++ field ++ "\"n\"\r\n\r\n\r\n--" ++ long[1..].* ++ "\r\n--" ++ long ++ "--";
+    for (1..long_body.len + 1) |step| try expectReaderMatchesIterator(&long, long_body, step);
+}
+
+test "multipart Reader streams a part far larger than its own state" {
+    var reader = try Reader.init("b");
+    var input: []const u8 = "--b\r\nContent-Disposition: form-data; name=\"big\"\r\n\r\n";
+    try std.testing.expectEqualStrings("big", (try reader.next(&input, false)).part_begin.name);
+    // Every piece ends inside a possible delimiter.
+    const piece = @as([1021]u8, @splat('z')) ++ "\r\n-";
+    var total: usize = 0;
+    for (0..4096) |_| {
+        input = piece;
+        while (true) switch (try reader.next(&input, false)) {
+            .data => |bytes| total += bytes.len,
+            .need_input => break,
+            else => return error.TestUnexpectedResult,
+        };
+    }
+    input = "\r\n--b--";
+    while (true) switch (try reader.next(&input, true)) {
+        .data => |bytes| total += bytes.len,
+        .part_end => break,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(4096 * piece.len, total);
+    try std.testing.expect(total > 512 * @sizeOf(Reader));
+    try std.testing.expect(try reader.next(&input, true) == .end);
+}
+
+test "multipart Reader rejects bad boundaries, oversized heads and truncated input" {
+    const t = std.testing;
+    try t.expectError(error.InvalidBoundary, Reader.init(""));
+    try t.expectError(error.InvalidBoundary, Reader.init(&@as([boundary_bytes_max + 1]u8, @splat('x'))));
+    try t.expectError(error.InvalidBoundary, Reader.init("a\r\nb"));
+    try t.expectError(error.InvalidBoundary, Reader.init("a "));
+
+    const name = "--b\r\nContent-Disposition: form-data; name=\"n\"\r\n";
+    const whole = name ++ "\r\nvalue\r\n--b--";
+    for (0..whole.len) |len| {
+        for ([_]usize{ 1, whole.len }) |step| try t.expectError(error.Truncated, drainReader("b", whole[0..len], step));
+    }
+    // A plain delimiter needs its CRLF even at the end of the input.
+    try t.expectError(error.Truncated, drainReader("b", name ++ "\r\nv\r\n--b", 1));
+
+    const oversized = name ++ "X-Pad: " ++ @as([part_head_bytes_max]u8, @splat('p')) ++ "\r\n\r\nv\r\n--b--";
+    const padded = name ++ "\r\nv\r\n--b" ++ @as([delimiter_padding_max + 3]u8, @splat(' ')) ++ "\r\n";
+    for ([_]usize{ 1, 7, oversized.len }) |step| {
+        try t.expectError(error.HeadersTooLarge, drainReader("b", oversized, step));
+        try t.expectError(error.MalformedPart, drainReader("b", padded, step));
+        for ([_][]const u8{
+            "--b\r\n\r\nv\r\n--b--",
+            "--b\r\nContent-Type: text/plain\r\n\r\nv\r\n--b--",
+            "--b\r\nContent-Disposition: form-data; name=\"open\r\n\r\nv\r\n--b--",
+            "--b\r\nContent-Disposition: form-data; name=\"a\nb\"\r\n\r\nv\r\n--b--",
+            "--b\r\nX: a\rb\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nv\r\n--b--",
+            "--b\r\nX-Note: 1\r\n--b\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nv\r\n--b--",
+            name ++ "\r\n--b--\r\n",
+            name ++ "\r\n--b-- \t",
+        }) |bad| try t.expectError(error.MalformedPart, drainReader("b", bad, step));
+    }
+
+    // An error is final.
+    var reader = try Reader.init("b");
+    var input: []const u8 = "--b\r\n\r\n";
+    try t.expectError(error.MalformedPart, reader.next(&input, false));
+    input = whole;
+    try t.expectError(error.MalformedPart, reader.next(&input, true));
+}
+
+test "multipart Reader accepts parts_max parts and rejects one more" {
+    const part = "--b\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nv\r\n";
+    var buf: [(parts_max + 1) * part.len + 5]u8 = undefined;
+    for (0..parts_max + 1) |i| buf[i * part.len ..][0..part.len].* = part.*;
+    buf[buf.len - 5 ..].* = "--b--".*;
+    try std.testing.expectError(error.TooManyParts, drainReader("b", &buf, 100));
+    // Dropping the first part leaves exactly the limit.
+    try drainReader("b", buf[part.len..], 100);
+}
+
+test "fuzz multipart Reader agrees with Iterator" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            // Too short to reach the bounds that only `Reader` has.
+            var buf: [64]u8 = undefined;
+            const len = smith.sliceWithHash(&buf, 4);
+            var it = try Iterator.init("b", buf[0..len]);
+            for (0..parts_max) |_| {
+                const part = it.next() catch {
+                    drainReader("b", buf[0..len], 1) catch return;
+                    return error.TestUnexpectedResult;
+                };
+                if (part == null) break;
+            }
+            try expectReaderMatchesIterator("b", buf[0..len], 1);
         }
     }.run, .{});
 }

@@ -1,5 +1,5 @@
 //! http-framing: Zero-allocation, zero-C, zero-network sans-IO HTTP/1.1
-//! request/response parser, outbound request encoder, chunked/SSE decoders,
+//! request/response parser, request/response head encoders, chunked/SSE decoders,
 //! and multipart helpers for offline and no-TLS builds.
 
 const std = @import("std");
@@ -111,6 +111,8 @@ pub const ParsedRequestSpans = struct {
     header_count: u32 = 0,
     content_length: ?u64 = null,
     chunked: bool = false,
+    /// Minor version from the request line: 1 for `HTTP/1.1`, 0 for `HTTP/1.0`.
+    minor_version: u8 = 1,
     early_data: bool = false,
     body_offset: u32 = 0,
 
@@ -148,6 +150,7 @@ pub const ParsedRequestSpans = struct {
             .content_length = self.content_length,
             .chunked = self.chunked,
             .early_data = self.early_data,
+            .minor_version = self.minor_version,
             .body_offset = self.body_offset,
         };
         for (self.headers[0..self.header_count], 0..) |h, i| {
@@ -192,6 +195,8 @@ pub fn ParsedRequestWithLimit(comptime field_limit: usize) type {
         header_count: u32 = 0,
         content_length: ?u64 = null,
         chunked: bool = false,
+        /// Minor version from the request line: 1 for `HTTP/1.1`, 0 for `HTTP/1.0`.
+        minor_version: u8 = 1,
         early_data: bool = false,
         body_offset: u32 = 0,
 
@@ -211,6 +216,12 @@ pub fn ParsedRequestWithLimit(comptime field_limit: usize) type {
                 return self.authority;
             }
             return null;
+        }
+
+        /// True when the client expects this connection to stay open after the response.
+        pub fn wantsKeepAlive(self: *const @This()) bool {
+            assert(self.header_count <= field_limit);
+            return connectionPersists(self.minor_version, self.headers[0..self.header_count]);
         }
 
         /// Returns the origin-form request path, stripping `http://authority` or `https://authority`
@@ -490,6 +501,142 @@ pub fn encodeHttp1RequestHead(req: OutboundRequest, content_length: ?u64, out: [
     return out[0 .. pos + 2];
 }
 
+/// Whether a message's sender keeps the connection open after it (RFC 9112 Section 9.3).
+/// A `close` token in any `Connection` field wins. Otherwise HTTP/1.1 persists by
+/// default and HTTP/1.0 persists only with an explicit `keep-alive` token.
+pub fn connectionPersists(minor_version: u8, headers: []const Header) bool {
+    var keep_alive = minor_version >= 1;
+    for (headers) |hdr| {
+        if (!std.ascii.eqlIgnoreCase(hdr.name, "Connection")) continue;
+        var tokens = std.mem.splitScalar(u8, hdr.value, ',');
+        while (tokens.next()) |raw_token| {
+            const token = std.mem.trim(u8, raw_token, " \t");
+            if (std.ascii.eqlIgnoreCase(token, "close")) return false;
+            if (std.ascii.eqlIgnoreCase(token, "keep-alive")) keep_alive = true;
+        }
+    }
+    return keep_alive;
+}
+
+/// Reason phrase for a response status. Statuses not listed here return `"OK"`.
+pub fn statusReason(status: u16) []const u8 {
+    return switch (status) {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        425 => "Too Early",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        507 => "Insufficient Storage",
+        else => "OK",
+    };
+}
+
+/// True for statuses whose response never has a body (1xx, 204 and 304).
+pub fn isBodylessStatus(status: u16) bool {
+    return (status >= 100 and status < 200) or status == 204 or status == 304;
+}
+
+/// How the receiver finds the end of a response body.
+pub const ResponseFraming = union(enum) {
+    /// No framing field. The body ends when the connection closes, or the status
+    /// (204, 304) has no body.
+    none,
+    content_length: u64,
+    chunked,
+};
+
+pub const OutboundResponse = struct {
+    /// Final status, 200 to 599.
+    status: u16 = 200,
+    /// Replaces the `statusReason` phrase.
+    reason: ?[]const u8 = null,
+    /// `Connection`, `Content-Length` and `Transfer-Encoding` are refused here:
+    /// `keep_alive` and `framing` own them.
+    headers: []const Header = &.{},
+    framing: ResponseFraming = .{ .content_length = 0 },
+    /// Writes `Connection: keep-alive` when true and `Connection: close` when false.
+    keep_alive: bool = false,
+};
+
+pub const ResponseEncodeError = error{
+    BufferTooSmall,
+    InvalidStatus,
+    InvalidReason,
+    InvalidHeader,
+    /// The receiver could not find the end of this body, or the status forbids the field.
+    InvalidFraming,
+};
+
+/// Encodes the status line and headers of a final response. The caller sends the
+/// body in the chosen framing, and closes the connection afterwards unless
+/// `keep_alive` is set. Nothing is escaped: a header or reason holding CR, LF, NUL
+/// or another control character is refused.
+pub fn encodeHttp1ResponseHead(resp: OutboundResponse, out: []u8) ResponseEncodeError![]const u8 {
+    if (resp.status < 200 or resp.status > 599) return error.InvalidStatus;
+    const reason = resp.reason orelse statusReason(resp.status);
+    if (!isFieldValue(reason)) return error.InvalidReason;
+    switch (resp.framing) {
+        // Without a length only the end of the connection ends the body.
+        .none => if (resp.keep_alive and !isBodylessStatus(resp.status)) return error.InvalidFraming,
+        .content_length => if (resp.status == 204) return error.InvalidFraming,
+        .chunked => if (isBodylessStatus(resp.status)) return error.InvalidFraming,
+    }
+
+    var w = std.Io.Writer.fixed(out);
+    writeResponseHead(&w, resp, reason) catch |err| switch (err) {
+        error.WriteFailed => return error.BufferTooSmall,
+        error.InvalidHeader => return error.InvalidHeader,
+    };
+    return w.buffered();
+}
+
+fn writeResponseHead(w: *std.Io.Writer, resp: OutboundResponse, reason: []const u8) (std.Io.Writer.Error || error{InvalidHeader})!void {
+    try w.print("HTTP/1.1 {d} {s}\r\n", .{ resp.status, reason });
+    switch (resp.framing) {
+        .none => {},
+        .content_length => |len| try w.print("Content-Length: {d}\r\n", .{len}),
+        .chunked => try w.writeAll("Transfer-Encoding: chunked\r\n"),
+    }
+    try w.print("Connection: {s}\r\n", .{if (resp.keep_alive) "keep-alive" else "close"});
+    for (resp.headers) |hdr| {
+        if (!isCleanToken(hdr.name) or !isFieldValue(hdr.value)) return error.InvalidHeader;
+        for ([_][]const u8{ "Connection", "Content-Length", "Transfer-Encoding" }) |owned| {
+            if (std.ascii.eqlIgnoreCase(hdr.name, owned)) return error.InvalidHeader;
+        }
+        try w.print("{s}: {s}\r\n", .{ hdr.name, hdr.value });
+    }
+    try w.writeAll("\r\n");
+}
+
 pub const ParsedResponse = struct {
     status: u16,
     http_minor: u8 = 1,
@@ -610,6 +757,7 @@ pub fn parseHttp1HeadSpans(raw: []const u8) ParseError!ParsedRequestSpans {
         .content_length = parsed.content_length,
         .chunked = parsed.chunked,
         .early_data = parsed.early_data,
+        .minor_version = parsed.minor_version,
         .body_offset = parsed.body_offset,
     };
     for (parsed.headers[0..parsed.header_count], 0..) |h, i| {
@@ -664,6 +812,7 @@ pub fn parseHttp1HeadWithLimits(raw: []const u8, comptime byte_limit: usize, com
         .method_token = method_str,
         .path = path,
         .body_offset = @intCast(head_end + 4),
+        .minor_version = if (is_http11) 1 else 0,
     };
 
     const abs_target = try parseAbsoluteRequestTarget(path);
@@ -791,6 +940,115 @@ test "encodeHttp1Request and parseHttp1ResponseHead round-trip and reject header
     try std.testing.expectError(error.AmbiguousFraming, parseHttp1ResponseHead("HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\n"));
     try std.testing.expectError(error.AmbiguousFraming, parseHttp1ResponseHead("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"));
     try std.testing.expectError(error.InvalidHeader, parseHttp1ResponseHead("HTTP/1.1 200 OK\r\nX-Bad: val\x00ue\r\n\r\n"));
+}
+
+test "parsed requests expose the HTTP minor version and connection persistence" {
+    const t = std.testing;
+    const cases = [_]struct { head: []const u8, minor: u8, keep_alive: bool }{
+        .{ .head = "GET / HTTP/1.1\r\nHost: x\r\n\r\n", .minor = 1, .keep_alive = true },
+        .{ .head = "GET / HTTP/1.1\r\nHost: x\r\nConnection: Close\r\n\r\n", .minor = 1, .keep_alive = false },
+        .{ .head = "GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, x-hop , close\r\n\r\n", .minor = 1, .keep_alive = false },
+        .{ .head = "GET / HTTP/1.1\r\nHost: x\r\nConnection: x-close\r\n\r\n", .minor = 1, .keep_alive = true },
+        .{ .head = "GET / HTTP/1.0\r\n\r\n", .minor = 0, .keep_alive = false },
+        .{ .head = "GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n", .minor = 0, .keep_alive = true },
+        .{ .head = "GET / HTTP/1.0\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n", .minor = 0, .keep_alive = false },
+    };
+    for (cases) |case| {
+        const req = try parseHttp1Head(case.head);
+        try t.expectEqual(case.minor, req.minor_version);
+        try t.expectEqual(case.keep_alive, req.wantsKeepAlive());
+        const spans = try parseHttp1HeadSpans(case.head);
+        try t.expectEqual(case.minor, spans.minor_version);
+        try t.expectEqual(case.minor, spans.materialize(case.head).minor_version);
+    }
+    for ([_][]const u8{ "HTTP/1.2", "HTTP/2.0", "HTTP/1", "HTTP/1.", "HTTP/1.10", "HTTP/01.1", "http/1.1", "HTTP/1.1 " }) |version| {
+        var buf: [64]u8 = undefined;
+        const head = try std.fmt.bufPrint(&buf, "GET / {s}\r\nHost: x\r\n\r\n", .{version});
+        try t.expectError(error.InvalidRequestLine, parseHttp1Head(head));
+        try t.expectError(error.InvalidRequestLine, parseHttp1HeadSpans(head));
+    }
+}
+
+test "statusReason returns the registered phrases" {
+    const cases = [_]struct { u16, []const u8 }{
+        .{ 200, "OK" },
+        .{ 302, "Found" },
+        .{ 303, "See Other" },
+        .{ 308, "Permanent Redirect" },
+        .{ 408, "Request Timeout" },
+        .{ 411, "Length Required" },
+        .{ 414, "URI Too Long" },
+        .{ 415, "Unsupported Media Type" },
+        .{ 417, "Expectation Failed" },
+        .{ 502, "Bad Gateway" },
+        .{ 504, "Gateway Timeout" },
+        .{ 507, "Insufficient Storage" },
+        // Unlisted statuses keep the fallback phrase.
+        .{ 299, "OK" },
+        .{ 599, "OK" },
+        .{ 0, "OK" },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case[1], statusReason(case[0]));
+}
+
+test "encodeHttp1ResponseHead writes one connection and framing choice" {
+    const t = std.testing;
+    var buf: [256]u8 = undefined;
+    try t.expectEqualStrings(
+        "HTTP/1.1 201 Created\r\nContent-Length: 5\r\nConnection: keep-alive\r\nContent-Type: text/plain\r\n\r\n",
+        try encodeHttp1ResponseHead(.{
+            .status = 201,
+            .framing = .{ .content_length = 5 },
+            .keep_alive = true,
+            .headers = &.{.{ .name = "Content-Type", .value = "text/plain" }},
+        }, &buf),
+    );
+    try t.expectEqualStrings(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        try encodeHttp1ResponseHead(.{ .framing = .chunked }, &buf),
+    );
+    try t.expectEqualStrings(
+        "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
+        try encodeHttp1ResponseHead(.{ .status = 204, .framing = .none, .keep_alive = true }, &buf),
+    );
+    const custom = try encodeHttp1ResponseHead(.{ .status = 599, .reason = "Custom", .framing = .none }, &buf);
+    try t.expectEqualStrings("HTTP/1.1 599 Custom\r\nConnection: close\r\n\r\n", custom);
+
+    for ([_]bool{ true, false }) |keep_alive| {
+        const parsed = try parseHttp1ResponseHead(try encodeHttp1ResponseHead(.{ .keep_alive = keep_alive }, &buf));
+        try t.expectEqual(keep_alive, connectionPersists(parsed.http_minor, parsed.headers[0..parsed.header_count]));
+        try t.expectEqual(0, parsed.content_length);
+    }
+
+    // Every length short of the exact one is refused, and nothing past it is needed.
+    const exact = (try encodeHttp1ResponseHead(.{}, &buf)).len;
+    for (0..exact) |len| try t.expectError(error.BufferTooSmall, encodeHttp1ResponseHead(.{}, buf[0..len]));
+    _ = try encodeHttp1ResponseHead(.{}, buf[0..exact]);
+}
+
+test "encodeHttp1ResponseHead rejects header injection and unframed persistence" {
+    const t = std.testing;
+    var buf: [512]u8 = undefined;
+    for ([_]Header{
+        .{ .name = "X-A", .value = "a\r\nSet-Cookie: b=1" },
+        .{ .name = "X-A", .value = "a\nb" },
+        .{ .name = "X-A", .value = "a\rb" },
+        .{ .name = "X-A", .value = "a\x00b" },
+        .{ .name = "X-A\r\nX-B", .value = "a" },
+        .{ .name = "X-A: b", .value = "a" },
+        .{ .name = "", .value = "a" },
+        .{ .name = "connection", .value = "close" },
+        .{ .name = "Content-Length", .value = "0" },
+        .{ .name = "TRANSFER-ENCODING", .value = "chunked" },
+    }) |hdr| try t.expectError(error.InvalidHeader, encodeHttp1ResponseHead(.{ .headers = &.{hdr} }, &buf));
+    try t.expectError(error.InvalidReason, encodeHttp1ResponseHead(.{ .reason = "OK\r\nX-A: b" }, &buf));
+
+    for ([_]u16{ 0, 101, 199, 600 }) |status| {
+        try t.expectError(error.InvalidStatus, encodeHttp1ResponseHead(.{ .status = status }, &buf));
+    }
+    try t.expectError(error.InvalidFraming, encodeHttp1ResponseHead(.{ .framing = .none, .keep_alive = true }, &buf));
+    try t.expectError(error.InvalidFraming, encodeHttp1ResponseHead(.{ .status = 204 }, &buf));
+    try t.expectError(error.InvalidFraming, encodeHttp1ResponseHead(.{ .status = 304, .framing = .chunked }, &buf));
 }
 
 test "fuzz parseHttp1Head never crashes" {
