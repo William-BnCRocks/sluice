@@ -36,6 +36,7 @@ pub const StreamResponse = struct {
 /// with an error status (400 or 413 when the request body is at fault, otherwise 500).
 /// Once the response has started, an error or a missing part of `content_length` closes the
 /// connection so that the client sees a truncated response.
+/// On a connection that stays open, the end of the response is sent after the handler returns.
 pub const StreamHandlerFn = *const fn (ctx: ?*anyopaque, exchange: *StreamExchange) anyerror!void;
 
 /// One consumer and one producer copy outside the lock: each only touches its own region
@@ -80,8 +81,9 @@ pub const Channel = struct {
     wants_body: bool = false,
     /// The client accepts another response on this connection.
     keep_alive: bool = false,
-    /// The response head is the first `len` bytes of `resp`.
-    head: ?struct { len: usize, chunked: bool, bodyless: bool, keep_alive: bool } = null,
+    /// The response head is the first `len` bytes of `resp`. `body_len` is null when only the
+    /// end of the exchange delimits the body.
+    head: ?struct { len: usize, chunked: bool, bodyless: bool, keep_alive: bool, body_len: ?u64 } = null,
     /// The connection is gone.
     closed: bool = false,
     /// The handler returned after producing a whole response.
@@ -91,6 +93,8 @@ pub const Channel = struct {
     body_received: u64 = 0,
     continue_pending: bool = false,
     head_sent: bool = false,
+    /// Body bytes not yet sent on a connection that stays open.
+    unsent: ?u64 = null,
     deadline_ns: i64 = 0,
 };
 
@@ -169,7 +173,13 @@ pub const StreamExchange = struct {
             .keep_alive = keep_alive,
         }, ch.resp.buf[0..@min(ch.resp.buf.len, http_wire.header_bytes_max)]);
         ch.resp.commit(head.len);
-        ch.head = .{ .len = head.len, .chunked = framing == .chunked, .bodyless = bodyless, .keep_alive = keep_alive };
+        ch.head = .{
+            .len = head.len,
+            .chunked = framing == .chunked,
+            .bodyless = bodyless,
+            .keep_alive = keep_alive,
+            .body_len = if (bodyless) 0 else resp.content_length,
+        };
         self.started = true;
         self.owed = if (bodyless) null else resp.content_length;
     }

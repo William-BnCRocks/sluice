@@ -94,6 +94,12 @@ fn streamHandler(ctx: ?*anyopaque, ex: *bb.StreamExchange) anyerror!void {
     if (std.mem.eql(u8, path, "/refuse")) {
         return ex.respond(.{ .status = 415, .content_length = 0 });
     }
+    if (std.mem.startsWith(u8, path, "/linger/")) {
+        const body = path["/linger/".len..];
+        try ex.respond(.{ .content_length = body.len });
+        try ex.write(body);
+        return ex.io.sleep(.fromMilliseconds(30), .awake);
+    }
     if (std.mem.eql(u8, path, "/short")) {
         try ex.respond(.{ .content_length = 10 });
         return ex.write("half");
@@ -290,6 +296,28 @@ test "BlockingBridge keeps connections open for buffered, inline and streamed ro
     try t.expectEqualStrings("close", head.getHeader("Connection").?);
     try t.expect(head.content_length == null);
     try expectClosed(&client);
+}
+
+test "BlockingBridge takes the next request after a stream handler that returns late" {
+    var fixture: Fixture = undefined;
+    try fixture.start(.{});
+    defer fixture.stop();
+    var client = try fixture.connect();
+    defer client.close(t.io);
+    var buf: [1024]u8 = undefined;
+    for (0..2) |_| {
+        for ([_]struct { target: []const u8, body: []const u8 }{
+            .{ .target = "GET /linger/ab", .body = "ab" },
+            .{ .target = "GET /linger/a", .body = "a" },
+            .{ .target = "GET /linger/", .body = "" },
+            .{ .target = "HEAD /linger/ab", .body = "" },
+        }) |step| {
+            try client.writeAll(t.io, try std.fmt.bufPrint(&buf, "{s} HTTP/1.1\r\nHost: x\r\n\r\n", .{step.target}));
+            const reply = try readReply(&client, std.mem.startsWith(u8, step.target, "HEAD"), &buf);
+            try t.expectEqualStrings(step.body, reply.body);
+            try t.expect(reply.keep_alive);
+        }
+    }
 }
 
 test "BlockingBridge streamed exchanges report bad, oversized and abandoned bodies" {

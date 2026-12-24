@@ -1025,7 +1025,11 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
             } else if (!ch.head_sent) {
                 const head = ch.head.?;
                 const raw = ch.resp.buf[0..head.len];
-                const begun = if (head.keep_alive and pump.canKeepAliveHttp1(cid))
+                const reusable = head.keep_alive and pump.canKeepAliveHttp1(cid);
+                // A client may send its next request once it has the whole response, so the end
+                // of a reusable response waits until the exchange can finish in the same step.
+                if (reusable and head.body_len == 0 and slot.state != .responding) return;
+                const begun = if (reusable)
                     pump.beginReusablePushResponseHead(cid, raw, head.chunked, head.bodyless)
                 else
                     pump.beginPushResponseHead(cid, raw, head.chunked, head.bodyless);
@@ -1034,19 +1038,24 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                     return self.detachStream(io, slot_idx);
                 };
                 ch.head_sent = true;
+                ch.unsent = if (reusable) head.body_len else null;
                 self.consumeResponse(io, ch, head.len);
             }
 
             while (ch.head_sent) {
                 self.mu.lockUncancelable(io);
-                const bytes = ch.resp.readable();
+                var bytes: []const u8 = ch.resp.readable();
                 self.mu.unlock(io);
+                if (ch.unsent) |unsent| {
+                    if (slot.state != .responding) bytes = bytes[0..@min(bytes.len, unsent - 1)];
+                }
                 if (bytes.len == 0) break;
                 const n = pump.pushResponseBytes(cid, 0, bytes) catch {
                     pump.closeConn(cid);
                     return self.detachStream(io, slot_idx);
                 };
                 if (n == 0) return;
+                if (ch.unsent) |*unsent| unsent.* -= n;
                 self.consumeResponse(io, ch, n);
             }
 
