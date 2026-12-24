@@ -443,6 +443,58 @@ test "serveTlsPumpListener serves concurrent TLS 1.3 requests without blocking o
     try std.testing.expect(std.mem.endsWith(u8, buf[0..@intCast(n)], "\r\n\r\nserve-tls-pump-ok"));
 }
 
+test "serveTlsPumpListener keeps one TLS connection open between HTTP/1.1 requests" {
+    if (builtin.os.tag == .windows or !build_options.enable_tls) return;
+    const io = std.testing.io;
+    const TestApp = http_server.Server(.{ .routes = &.{.{
+        .method = .GET,
+        .path = "/again",
+        .handler = struct {
+            fn handle(_: *const http_server.RequestContext) http_server.Response {
+                return .{ .status = 200, .content_type = "text/plain", .body = .{ .slice = "same-connection" } };
+            }
+        }.handle,
+    }} });
+    var listener = try core_io.os_driver.TcpListener.bind(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 }, 8);
+    defer listener.close(io);
+    var app: TestApp = .{};
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(run_io: std.Io, run_app: *TestApp, run_listener: *core_io.os_driver.TcpListener) void {
+            serveTlsPumpListener(run_io, TestApp, run_app, null, run_listener, .{
+                .serve = .{ .read_timeout_ms = 2_000, .drain_grace_ms = 50 },
+            }) catch {};
+        }
+    }.run, .{ io, &app, &listener });
+    defer {
+        app.beginDrain();
+        srv_thread.join();
+    }
+
+    const ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxFailed;
+    defer c.SSL_CTX_free(ctx);
+    var cli = try core_io.os_driver.TcpStream.connect(io, listener.bound_addr);
+    defer cli.close(io);
+    cli.setTimeouts(3_000, 3_000);
+    var bio_cli = try TestBioClient.init(io, &cli, ctx);
+    defer bio_cli.deinit();
+    try std.testing.expect(bio_cli.connect());
+    for ([_][]const u8{ "", "", "Connection: close\r\n" }) |extra| {
+        var req_buf: [128]u8 = undefined;
+        try std.testing.expect(bio_cli.write(try std.fmt.bufPrint(&req_buf, "GET /again HTTP/1.1\r\nHost: localhost\r\n{s}\r\n", .{extra})));
+        var buf: [512]u8 = undefined;
+        var len: usize = 0;
+        while (!std.mem.endsWith(u8, buf[0..len], "\r\n\r\nsame-connection")) {
+            const n = bio_cli.read(buf[len..]);
+            try std.testing.expect(n > 0);
+            len += @intCast(n);
+        }
+        const connection = if (extra.len == 0) "Connection: keep-alive\r\n" else "Connection: close\r\n";
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..len], connection) != null);
+    }
+    var end: [1]u8 = undefined;
+    try std.testing.expect(bio_cli.read(&end) <= 0);
+}
+
 test "stepChunkedInPlace preserves decoder progress across multi-read chunk boundaries without corrupting read_buf" {
     const head = "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
     const part1 = "4\r\nWiki\r\n";

@@ -123,6 +123,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             http1_sequence: u16 = 0,
             http1_extra_input: bool = false,
             http1_reuse: enum { disabled, pushing, flushing } = .disabled,
+            /// The current request asked for the connection to stay open.
+            http1_keep_alive: bool = false,
             backpressure_paused: bool = false,
             req_chunked: bool = false,
             req_body_streaming: bool = false,
@@ -313,6 +315,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         upload_draining: bool = false,
         stream_request_bodies: bool = false,
         http1_streamed_body_deadline_delegated: bool = false,
+        /// Set by `setHttp1KeepAlive`.
+        http1_keep_alive: bool = false,
         application_body_policy: ?*const fn ([]const u8, []const u8) bool = null,
         stream_h2_at_headers: ?*const H2BodyPolicy = null,
         next_conn_id: ConnId = 1,
@@ -384,6 +388,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.proxy_v2_mode = .off;
             self.stream_request_bodies = false;
             self.http1_streamed_body_deadline_delegated = false;
+            self.http1_keep_alive = false;
             self.application_body_policy = null;
             self.stream_h2_at_headers = null;
             self.upload_notice = null;
@@ -422,6 +427,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.http1_sequence = 0;
                 slot.http1_extra_input = false;
                 slot.http1_reuse = .disabled;
+                slot.http1_keep_alive = false;
                 slot.clearReqBodyStream();
                 slot.backpressure_paused = false;
                 slot.req_chunked = false;
@@ -552,6 +558,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             self.http1_streamed_body_deadline_delegated = true;
         }
 
+        /// Keep HTTP/1 connections open between requests when the client asks for it. Off by
+        /// default. Applies to `respondStream` and `dispatchApp`, and lets a full pump close its
+        /// longest idle connection to accept a new one.
+        pub fn setHttp1KeepAlive(self: *Self, enabled: bool) void {
+            self.http1_keep_alive = enabled;
+        }
+
         /// Install before negotiation. The selector borrows the wire method and target including query.
         pub fn setApplicationBodyPolicy(self: *Self, select: *const fn ([]const u8, []const u8) bool) void {
             self.application_body_policy = select;
@@ -604,6 +617,17 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 if (slot.upstream.deadline_ns > latest) latest = slot.upstream.deadline_ns;
             }
             return latest;
+        }
+
+        /// The connection that has waited longest for its next request, if any.
+        pub fn oldestIdleHttp1(self: *Self) ?*ConnSlot {
+            var oldest: ?*ConnSlot = null;
+            for (&self.slots) |*slot| {
+                if (!slot.active or slot.mode != .http1 or slot.http1_sequence == 0 or slot.req_len != 0 or
+                    slot.hasPendingH1Request() or slot.hasPendingTx()) continue;
+                if (oldest == null or slot.last_activity_ns < oldest.?.last_activity_ns) oldest = slot;
+            }
+            return oldest;
         }
 
         pub fn stopAccepting(self: *Self) void {
@@ -1358,6 +1382,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             return io_ops.respondRawOwned(self, conn_id, raw, ctx, release);
         }
 
+        /// `respondRawOwned` for a connection that stays open. Check `canKeepAliveHttp1` first.
+        /// `raw` must hold exactly one response, framed for the current request.
+        pub fn respondRawOwnedKeepAlive(self: *Self, conn_id: ConnId, raw: []const u8, ctx: *anyopaque, release: *const fn (*anyopaque) void) !void {
+            if (!self.canReuseHttp1(conn_id)) return error.InvalidStreamState;
+            return io_ops.respondRawOwnedKeepAlive(self, conn_id, raw, ctx, release);
+        }
+
         pub fn beginPushResponseHead(self: *Self, conn_id: ConnId, raw_head: []const u8, chunked: bool, bodyless: bool) !void {
             return io_ops.beginPushResponseHead(self, conn_id, raw_head, chunked, bodyless);
         }
@@ -1373,6 +1404,14 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.body_stream != .none or slot.req_body_err) return false;
             if (slot.req_body_streaming) return slot.req_body_eof and slot.req_body_off == slot.req_len;
             return slot.expected_req_len == slot.req_len and slot.ready_raw_len == slot.req_len;
+        }
+
+        /// Whether the connection can stay open after an exactly framed response to its current
+        /// request: the client asked for it, `setHttp1KeepAlive` allows it and the request was
+        /// read completely.
+        pub fn canKeepAliveHttp1(self: *const Self, conn_id: ConnId) bool {
+            if (!self.http1_keep_alive or !self.canReuseHttp1(conn_id)) return false;
+            return self.slots[self.findSlotIndex(conn_id).?].http1_keep_alive;
         }
 
         /// A reusable push, including a bodyless one, must be finished or aborted by the producer.
@@ -1542,6 +1581,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
         /// to stream larger responses. A filter failure closes the connection.
         pub fn respondRaw(self: *Self, conn_id: ConnId, wire_bytes: []const u8) !void {
             return io_ops.respondRaw(self, conn_id, wire_bytes);
+        }
+
+        /// `respondRaw` for a connection that stays open, under the terms of `respondRawOwnedKeepAlive`.
+        pub fn respondRawKeepAlive(self: *Self, conn_id: ConnId, wire_bytes: []const u8) !void {
+            if (!self.canReuseHttp1(conn_id)) return error.InvalidStreamState;
+            return io_ops.respondRawKeepAlive(self, conn_id, wire_bytes);
         }
 
         pub fn upgradeWebSocket(self: *Self, conn_id: ConnId, ws_key: []const u8) !void {

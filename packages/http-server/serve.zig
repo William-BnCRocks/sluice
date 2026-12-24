@@ -149,6 +149,13 @@ pub const ServeConfig = struct {
     total_write_timeout_ms: u32 = 0,
     handle_signals: bool = false,
     drain_grace_ms: u32 = 5_000,
+    /// Lets pump listeners (`serveHttpPump*` / `serveTlsPump*`) serve further HTTP/1 requests on
+    /// a connection whose client asks for that: HTTP/1.1 without `Connection: close`, or HTTP/1.0
+    /// with `Connection: keep-alive`. A connection closes after `read_timeout_ms` without a
+    /// request, after a refused or partly read request, and while draining. When every slot is
+    /// taken, a new client replaces the connection that has been idle longest.
+    /// `serveHttp1*` / `serveTls*` always close.
+    keep_alive: bool = true,
     /// Optional caller-supplied buffers for >64 KiB request bodies or responses
     /// (e.g. multimodal/vision base64 payloads up to 32 MiB).
     external_read_buf: ?[]u8 = null,
@@ -587,6 +594,7 @@ fn runPump(
     config.max_body_bytes = max_body;
     try pump.initInPlace(io, config);
     defer pump.deinit();
+    pump.setHttp1KeepAlive(cfg.keep_alive);
 
     try servePump(pump, io, AppType, app, app_ctx, listener, cfg);
 }
@@ -694,6 +702,8 @@ fn servePump(
             }
             switch (pump.pollEvent() orelse break) {
                 .http_request => |req_ev| {
+                    // The last request answers with `Connection: close`.
+                    if (cfg.max_requests != 0 and handled +| 1 >= cfg.max_requests) pump.setHttp1KeepAlive(false);
                     if (streaming) {
                         // Resumed input may have reset an upload. Its abort or
                         // trace callback can change which requests may run.
@@ -1272,6 +1282,7 @@ test {
     _ = serve_wire;
     _ = serve_tls;
     _ = @import("serve_test.zig");
+    _ = @import("keep_alive_test.zig");
     _ = @import("serve_tls_test.zig");
 }
 

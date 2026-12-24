@@ -5,6 +5,8 @@
 //! with a total body-collection deadline, enforces queued-job expiry on the reactor
 //! and worker pop path, and pins response buffers via `respondRawOwned` until
 //! `StreamPump` finishes handing off the final chunk or closes the connection.
+//! `RouteClass.stream` routes instead read and write bodies of any length in pieces
+//! (`StreamExchange`), using the same slot memory.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -13,8 +15,13 @@ const http_wire = @import("http_wire");
 const http_server = @import("root.zig");
 const stream_pump = @import("stream_pump.zig");
 const serve = @import("serve.zig");
+const bridge_stream = @import("bridge_stream.zig");
 
 pub const ConnId = stream_pump.ConnId;
+pub const StreamExchange = bridge_stream.StreamExchange;
+pub const StreamResponse = bridge_stream.StreamResponse;
+pub const StreamError = bridge_stream.StreamError;
+pub const StreamHandlerFn = bridge_stream.StreamHandlerFn;
 
 pub const BridgeLimits = struct {
     max_conns: u32 = 32,
@@ -24,13 +31,18 @@ pub const BridgeLimits = struct {
     /// Capacity of each slot's stored request head buffer. `HttpPump` enforces
     /// `http_wire.header_bytes_max` on raw wire headers prior to dispatch.
     max_req_head_bytes: u32 = http_wire.header_bytes_max,
+    /// Largest buffered request body, and the read window of a streamed one.
     max_req_body_bytes: u32 = 128 * 1024,
+    /// Largest buffered response, and the write window of a streamed one.
     max_resp_bytes: u32 = 256 * 1024,
 };
 
 pub const RouteClass = enum(u8) {
     inline_fast = 0,
+    /// The worker handler gets the whole request body and returns a whole response.
     offload = 1,
+    /// The handler from `setStreamHandler` reads and writes bodies of any length in pieces.
+    stream = 2,
 };
 
 pub const SlotState = enum(u8) {
@@ -55,12 +67,21 @@ pub const RequestView = struct {
     enqueued_ns: i64,
     deadline_ns: i64,
     stopping: *const std.atomic.Value(bool),
+    /// The client wants another response on this connection and the bridge allows it.
+    keep_alive: bool = false,
 
     /// Returns true once the bridge has been asked to stop. Blocking handlers
     /// should observe this (along with their own external I/O deadlines) so
     /// worker threads exit within `drain_grace_ms`.
     pub fn isStopping(self: *const RequestView) bool {
         return self.stopping.load(.acquire);
+    }
+
+    /// Formats a complete response that keeps the connection open when `keep_alive` allows
+    /// it, without a body for HEAD. Returns its length, or `0` if `out_buf` is too small.
+    pub fn formatResponse(self: *const RequestView, out_buf: []u8, status: u16, content_type: []const u8, body: []const u8) usize {
+        const len = formatWireResponseKeepAlive(out_buf, self.keep_alive, status, content_type, body);
+        return if (len > 0 and self.parsed.method == .HEAD) len - body.len else len;
     }
 };
 
@@ -82,6 +103,14 @@ pub const BridgeConfig = struct {
     idle_timeout_ns: i64 = 10 * std.time.ns_per_s,
     /// Total request-head and streamed request-body collection deadline.
     request_timeout_ns: i64 = 30 * std.time.ns_per_s,
+    /// Serve further requests on a connection when the client asks for it and the response
+    /// allows it: `Connection` must not say `close`, and `Content-Length` must match the body.
+    keep_alive: bool = true,
+    /// Longest streamed request body. The rest of a longer one is refused with 413.
+    max_stream_body_bytes: u64 = 64 * 1024 * 1024,
+    /// Total time for a streamed exchange, from its request head to its last response byte
+    /// (`0` = unlimited). `idle_timeout_ns` still ends one whose connection stays silent.
+    stream_timeout_ns: i64 = 10 * std.time.ns_per_min,
 };
 
 pub const BridgeStats = struct {
@@ -93,6 +122,7 @@ pub const BridgeStats = struct {
     rejected_too_large: u64 = 0,
     expired_body: u64 = 0,
     expired_queued: u64 = 0,
+    expired_stream: u64 = 0,
     orphaned_dropped: u64 = 0,
     slots_released: u64 = 0,
 };
@@ -125,6 +155,40 @@ pub fn formatWireResponse(
     };
     const wire = serve.formatHttp1Response(&resp, out_buf) catch return 0;
     return wire.len;
+}
+
+/// Like `formatWireResponse` for a connection that stays open when `keep_alive` is set. Pass
+/// `RequestView.keep_alive`, or `parsed.wantsKeepAlive()` from an inline handler.
+pub fn formatWireResponseKeepAlive(
+    out_buf: []u8,
+    keep_alive: bool,
+    status: u16,
+    content_type: []const u8,
+    body: []const u8,
+) usize {
+    const no_body = http_wire.isBodylessStatus(status);
+    if (no_body and body.len > 0) return 0;
+    const head = http_wire.encodeHttp1ResponseHead(.{
+        .status = status,
+        .framing = if (no_body) .none else .{ .content_length = body.len },
+        .keep_alive = keep_alive,
+        .headers = &.{.{ .name = "Content-Type", .value = content_type }},
+    }, out_buf) catch return 0;
+    if (body.len > out_buf.len - head.len) return 0;
+    @memcpy(out_buf[head.len..][0..body.len], body);
+    return head.len + body.len;
+}
+
+/// Whether another response may follow `wire` on the connection: its head says so and it
+/// is exactly as long as its framing. An HTTP/1.0 client needs an explicit `keep-alive`.
+fn permitsKeepAlive(wire: []const u8, parsed: *const http_wire.ParsedRequest) bool {
+    const resp = http_wire.parseHttp1ResponseHead(wire) catch return false;
+    if (resp.status < 200) return false;
+    const minor = @min(resp.http_minor, parsed.minor_version);
+    if (!http_wire.connectionPersists(minor, resp.headers[0..resp.header_count])) return false;
+    const no_body = parsed.method == .HEAD or http_wire.isBodylessStatus(resp.status);
+    const body_len = if (no_body) 0 else resp.content_length orelse return false;
+    return wire.len - resp.body_offset == body_len;
 }
 
 const wire_503_overloaded =
@@ -178,14 +242,19 @@ const wire_500_internal =
     "Connection: close\r\n\r\n" ++
     "internal error";
 
+fn wireForMethod(method: ?http_wire.Method, raw_wire: []const u8) []const u8 {
+    if (method != .HEAD) return raw_wire;
+    const head_end = std.mem.indexOf(u8, raw_wire, "\r\n\r\n") orelse return raw_wire;
+    return raw_wire[0 .. head_end + 4];
+}
+
 fn respondWireForMethod(pump: anytype, conn_id: ConnId, method: ?http_wire.Method, raw_wire: []const u8) void {
-    const wire = if (method == .HEAD) blk: {
-        if (std.mem.indexOf(u8, raw_wire, "\r\n\r\n")) |head_end| {
-            break :blk raw_wire[0 .. head_end + 4];
-        }
-        break :blk raw_wire;
-    } else raw_wire;
-    pump.respondRaw(conn_id, wire) catch pump.closeConn(conn_id);
+    pump.respondRaw(conn_id, wireForMethod(method, raw_wire)) catch pump.closeConn(conn_id);
+}
+
+fn expectsContinue(parsed: *const http_wire.ParsedRequest) bool {
+    const value = parsed.getHeader("Expect") orelse return false;
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "100-continue");
 }
 
 pub fn BlockingBridge(comptime limits: BridgeLimits) type {
@@ -226,6 +295,8 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
             resp_len: u32 = 0,
             parsed: http_wire.ParsedRequest = undefined,
             release_ctx: ReleaseCtx = undefined,
+            streaming: bool = false,
+            channel: bridge_stream.Channel = .{},
             head_buf: [limits.max_req_head_bytes]u8 = @splat(0),
             body_buf: [limits.max_req_body_bytes]u8 = @splat(0),
             resp_buf: [limits.max_resp_bytes]u8 = @splat(0),
@@ -242,6 +313,9 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
         inline_handler_fn: InlineHandlerFn,
         worker_handler_fn: WorkerHandlerFn,
         app_ctx: ?*anyopaque = null,
+        stream_handler_fn: ?StreamHandlerFn = null,
+        /// A streamed exchange is in progress, so the reactor must not sleep for long.
+        streaming: bool = false,
 
         draining: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -273,6 +347,8 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
             self.inline_handler_fn = inline_handler_fn;
             self.worker_handler_fn = worker_handler_fn;
             self.app_ctx = app_ctx;
+            self.stream_handler_fn = null;
+            self.streaming = false;
             self.draining = std.atomic.Value(bool).init(false);
             self.stopping = std.atomic.Value(bool).init(false);
             self.stats = .{};
@@ -290,10 +366,17 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                 slot.head_len = 0;
                 slot.body_len = 0;
                 slot.resp_len = 0;
+                slot.streaming = false;
+                slot.channel = .{};
                 @memset(&slot.head_buf, 0);
                 @memset(&slot.body_buf, 0);
                 @memset(&slot.resp_buf, 0);
             }
+        }
+
+        /// Sets the handler for `RouteClass.stream`. Call after `initInPlace` and before serving.
+        pub fn setStreamHandler(self: *Self, handler: StreamHandlerFn) void {
+            self.stream_handler_fn = handler;
         }
 
         pub fn beginDrain(self: *Self) void {
@@ -311,6 +394,9 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
             self.pending_head = 0;
             self.pending_count = 0;
             self.work_cond.broadcast(io);
+            for (&self.slots) |*slot| {
+                if (slot.streaming) slot.channel.changed.broadcast(io);
+            }
             self.mu.unlock(io);
         }
 
@@ -375,6 +461,12 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
 
         fn freeSlotLocked(self: *Self, slot_idx: u16) void {
             const slot = &self.slots[slot_idx];
+            if (slot.streaming) {
+                slot.body_len = @intCast(slot.channel.body.high);
+                slot.resp_len = @intCast(slot.channel.resp.high);
+                slot.streaming = false;
+                slot.channel = .{};
+            }
             const head_n = @min(slot.head_len, limits.max_req_head_bytes);
             const body_n = @min(slot.body_len, limits.max_req_body_bytes);
             const resp_n = @min(slot.resp_len, limits.max_resp_bytes);
@@ -501,6 +593,20 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
         pub fn runJob(self: *Self, io: std.Io, ticket: JobTicket) void {
             if (ticket.slot_idx >= limits.max_slots) return;
             const slot = &self.slots[ticket.slot_idx];
+            if (slot.streaming) {
+                var exchange = StreamExchange{
+                    .head = slot.head_buf[0..slot.head_len],
+                    .parsed = &slot.parsed,
+                    .peer_addr = slot.peer_addr,
+                    .io = io,
+                    .mu = &self.mu,
+                    .channel = &slot.channel,
+                    .stopping = &self.stopping,
+                };
+                const succeeded = if (self.stream_handler_fn.?(self.app_ctx, &exchange)) |_| true else |_| false;
+                exchange.end(succeeded);
+                return self.completeJob(io, ticket, 0);
+            }
             const view = RequestView{
                 .head = slot.head_buf[0..slot.head_len],
                 .parsed = slot.parsed,
@@ -509,6 +615,7 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                 .enqueued_ns = slot.enqueued_ns,
                 .deadline_ns = slot.deadline_ns,
                 .stopping = &self.stopping,
+                .keep_alive = self.cfg.keep_alive and !self.isDraining() and slot.parsed.wantsKeepAlive(),
             };
             var written = self.worker_handler_fn(self.app_ctx, &view, &slot.resp_buf);
             if (written == 0 or written > slot.resp_buf.len) {
@@ -565,7 +672,8 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                 return;
             };
 
-            switch (self.classify_fn(self.app_ctx, &parsed)) {
+            const route = self.classify_fn(self.app_ctx, &parsed);
+            switch (route) {
                 .inline_fast => {
                     var fast_buf: [4096]u8 = undefined;
                     const wire = self.inline_handler_fn(self.app_ctx, &parsed, self.isDraining(), &fast_buf);
@@ -574,11 +682,21 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                         respondWireForMethod(pump, ev.conn_id, parsed.method, wire_500_internal);
                         return;
                     }
-                    respondWireForMethod(pump, ev.conn_id, parsed.method, wire);
+                    const reply = wireForMethod(parsed.method, wire);
+                    if (pump.canKeepAliveHttp1(ev.conn_id) and permitsKeepAlive(reply, &parsed)) {
+                        pump.respondRawKeepAlive(ev.conn_id, reply) catch pump.closeConn(ev.conn_id);
+                    } else {
+                        respondWireForMethod(pump, ev.conn_id, parsed.method, reply);
+                    }
                     self.stats.inline_served += 1;
                     return;
                 },
                 .offload => {},
+                .stream => if (self.stream_handler_fn == null) {
+                    if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
+                    respondWireForMethod(pump, ev.conn_id, parsed.method, wire_500_internal);
+                    return;
+                },
             }
 
             if (self.isDraining()) {
@@ -595,22 +713,23 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                 return;
             }
 
+            const max_body: u64 = if (route == .stream) self.cfg.max_stream_body_bytes else limits.max_req_body_bytes;
             if (ev.content_length) |cl| {
-                if (cl > limits.max_req_body_bytes) {
+                if (cl > max_body) {
                     if (ev.body_streaming) pump.abortRequestBody(ev.conn_id, ev.stream_id);
                     respondWireForMethod(pump, ev.conn_id, parsed.method, wire_413_too_large);
                     self.stats.rejected_too_large += 1;
                     return;
                 }
             }
-            if (!ev.body_streaming and inline_body.len > limits.max_req_body_bytes) {
+            if (!ev.body_streaming and inline_body.len > @min(max_body, limits.max_req_body_bytes)) {
                 respondWireForMethod(pump, ev.conn_id, parsed.method, wire_413_too_large);
                 self.stats.rejected_too_large += 1;
                 return;
             }
 
             var body_deadline_ns: i64 = 0;
-            if (ev.body_streaming and self.cfg.request_timeout_ns > 0) {
+            if (route != .stream and ev.body_streaming and self.cfg.request_timeout_ns > 0) {
                 body_deadline_ns = pump.applicationRequestStartedNs(ev) +| self.cfg.request_timeout_ns;
                 if (now_ns >= body_deadline_ns) {
                     pump.abortRequestBody(ev.conn_id, ev.stream_id);
@@ -651,12 +770,26 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
             slot.resp_len = 0;
             self.stats.offload_admitted += 1;
 
-            if (ev.body_streaming) {
-                if (slot.parsed.getHeader("Expect")) |exp_val| {
-                    if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, exp_val, " \t"), "100-continue")) {
-                        pump.sendInterimContinue(ev.conn_id, ev.stream_id);
-                    }
+            if (route == .stream) {
+                slot.channel = .{
+                    .body = .{ .buf = &slot.body_buf },
+                    .resp = .{ .buf = &slot.resp_buf },
+                    .keep_alive = self.cfg.keep_alive and slot.parsed.wantsKeepAlive(),
+                    .continue_pending = ev.body_streaming and expectsContinue(&slot.parsed),
+                    .deadline_ns = if (self.cfg.stream_timeout_ns > 0) now_ns +| self.cfg.stream_timeout_ns else std.math.maxInt(i64),
+                };
+                if (!ev.body_streaming) {
+                    @memcpy(slot.body_buf[0..inline_body.len], inline_body);
+                    slot.channel.body.commit(inline_body.len);
+                    slot.channel.body_state = .complete;
                 }
+                slot.streaming = true;
+                self.enqueueSlot(io, slot_idx, now_ns);
+                return;
+            }
+
+            if (ev.body_streaming) {
+                if (expectsContinue(&slot.parsed)) pump.sendInterimContinue(ev.conn_id, ev.stream_id);
                 self.drainCollectingSlot(io, pump, slot_idx, now_ns);
             } else {
                 if (inline_body.len > 0) {
@@ -727,6 +860,7 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
 
             const slot_idx = self.findSlotByConnLocked(conn_id) orelse return;
             const slot = &self.slots[slot_idx];
+            if (slot.streaming) return self.detachStreamLocked(io, slot_idx);
             switch (slot.state) {
                 .free, .orphaned_running => {},
                 .collecting_body, .queued => {
@@ -822,6 +956,13 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                     continue;
                 }
 
+                if (slot.streaming) {
+                    // The worker is done with the slot. `advanceStream` sends what is left.
+                    slot.state = .responding;
+                    self.mu.unlock(io);
+                    continue;
+                }
+
                 const cid = slot.conn_id;
                 if (comp.resp_len == 0 or comp.resp_len > limits.max_resp_bytes) {
                     @memcpy(slot.resp_buf[0..wire_500_internal.len], wire_500_internal);
@@ -838,12 +979,13 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                 };
                 self.mu.unlock(io);
 
-                pump.respondRawOwned(
-                    cid,
-                    slot.resp_buf[0..slot.resp_len],
-                    @ptrCast(&slot.release_ctx),
-                    releaseSlotCb,
-                ) catch {
+                const wire = slot.resp_buf[0..slot.resp_len];
+                const release_ctx: *anyopaque = @ptrCast(&slot.release_ctx);
+                const responded = if (pump.canKeepAliveHttp1(cid) and permitsKeepAlive(wire, &slot.parsed))
+                    pump.respondRawOwnedKeepAlive(cid, wire, release_ctx, releaseSlotCb)
+                else
+                    pump.respondRawOwned(cid, wire, release_ctx, releaseSlotCb);
+                responded catch {
                     // Connection already closed before respondRawOwned took ownership.
                     self.freeSlot(io, comp.slot_idx);
                     self.stats.orphaned_dropped += 1;
@@ -853,10 +995,154 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
             }
         }
 
+        /// Moves bytes between one streamed exchange and its connection, and retires it once
+        /// its worker has returned and the response is flushed. Reactor only.
+        fn advanceStream(self: *Self, io: std.Io, pump: *PumpType, slot_idx: u16, now_ns: i64) void {
+            const slot = &self.slots[slot_idx];
+            const ch = &slot.channel;
+            const cid = slot.conn_id;
+            if (now_ns >= ch.deadline_ns) {
+                if (ch.head_sent) {
+                    pump.closeConn(cid);
+                } else {
+                    pump.abortRequestBody(cid, 0);
+                    respondWireForMethod(pump, cid, slot.method, wire_408_timeout);
+                }
+                self.stats.expired_stream += 1;
+                return self.detachStream(io, slot_idx);
+            }
+
+            self.mu.lockUncancelable(io);
+            const started = ch.head != null;
+            const wants_body = ch.wants_body;
+            self.mu.unlock(io);
+            if (!started) {
+                if (wants_body and ch.continue_pending) {
+                    ch.continue_pending = false;
+                    pump.sendInterimContinue(cid, 0);
+                }
+                self.receiveStreamBody(io, pump, slot);
+            } else if (!ch.head_sent) {
+                const head = ch.head.?;
+                const raw = ch.resp.buf[0..head.len];
+                const begun = if (head.keep_alive and pump.canKeepAliveHttp1(cid))
+                    pump.beginReusablePushResponseHead(cid, raw, head.chunked, head.bodyless)
+                else
+                    pump.beginPushResponseHead(cid, raw, head.chunked, head.bodyless);
+                begun catch {
+                    pump.closeConn(cid);
+                    return self.detachStream(io, slot_idx);
+                };
+                ch.head_sent = true;
+                self.consumeResponse(io, ch, head.len);
+            }
+
+            while (ch.head_sent) {
+                self.mu.lockUncancelable(io);
+                const bytes = ch.resp.readable();
+                self.mu.unlock(io);
+                if (bytes.len == 0) break;
+                const n = pump.pushResponseBytes(cid, 0, bytes) catch {
+                    pump.closeConn(cid);
+                    return self.detachStream(io, slot_idx);
+                };
+                if (n == 0) return;
+                self.consumeResponse(io, ch, n);
+            }
+
+            // Only `drainCompletions` enters this state, after the worker let go of the slot.
+            if (slot.state != .responding) return;
+            if (!ch.head_sent) {
+                if (ch.body_state != .complete) pump.abortRequestBody(cid, 0);
+                respondWireForMethod(pump, cid, slot.method, switch (ch.body_state) {
+                    .invalid => wire_400_bad_request,
+                    .too_large => wire_413_too_large,
+                    .open, .complete => wire_500_internal,
+                });
+            } else if (ch.complete) {
+                pump.finishPushResponse(cid, 0) catch pump.closeConn(cid);
+            } else {
+                // Not a clean end: the client must not take the response for a whole one.
+                pump.closeConn(cid);
+            }
+            self.stats.offload_completed += 1;
+            self.freeSlot(io, slot_idx);
+        }
+
+        fn consumeResponse(self: *Self, io: std.Io, ch: *bridge_stream.Channel, n: usize) void {
+            self.mu.lockUncancelable(io);
+            ch.resp.consume(n);
+            ch.changed.broadcast(io);
+            self.mu.unlock(io);
+        }
+
+        fn receiveStreamBody(self: *Self, io: std.Io, pump: *PumpType, slot: *JobSlot) void {
+            const ch = &slot.channel;
+            for (0..64) |_| {
+                self.mu.lockUncancelable(io);
+                const open = ch.body_state == .open;
+                const space = ch.body.writable();
+                self.mu.unlock(io);
+                // A full ring leaves the rest to TCP flow control.
+                if (!open or space.len == 0) return;
+                const result = pump.readRequestBody(slot.conn_id, 0, space);
+                if (result == .would_block) return;
+
+                self.mu.lockUncancelable(io);
+                switch (result) {
+                    .bytes => |n| {
+                        ch.body_received += n;
+                        if (ch.body_received > self.cfg.max_stream_body_bytes) {
+                            ch.body_state = .too_large;
+                        } else {
+                            ch.body.commit(n);
+                            if (slot.parsed.content_length == ch.body_received) ch.body_state = .complete;
+                        }
+                    },
+                    .eof => ch.body_state = .complete,
+                    .err => ch.body_state = .invalid,
+                    .would_block => unreachable,
+                }
+                ch.changed.broadcast(io);
+                self.mu.unlock(io);
+            }
+        }
+
+        /// Gives up on a stream whose connection is finished. The slot is reused only after a
+        /// worker still inside the handler has returned.
+        fn detachStream(self: *Self, io: std.Io, slot_idx: u16) void {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            self.detachStreamLocked(io, slot_idx);
+        }
+
+        fn detachStreamLocked(self: *Self, io: std.Io, slot_idx: u16) void {
+            const slot = &self.slots[slot_idx];
+            if (slot.state != .running) return self.freeSlotLocked(slot_idx);
+            slot.channel.closed = true;
+            slot.channel.changed.broadcast(io);
+            slot.conn_id = 0;
+            slot.state = .orphaned_running;
+        }
+
+        fn advanceStreams(self: *Self, io: std.Io, pump: *PumpType, now_ns: i64) void {
+            var active: [limits.max_slots]u16 = undefined;
+            var count: usize = 0;
+            self.mu.lockUncancelable(io);
+            for (&self.slots, 0..) |*slot, idx| {
+                if (!slot.streaming or slot.state == .free or slot.state == .orphaned_running) continue;
+                active[count] = @intCast(idx);
+                count += 1;
+            }
+            self.mu.unlock(io);
+            self.streaming = count > 0;
+            for (active[0..count]) |slot_idx| self.advanceStream(io, pump, slot_idx, now_ns);
+        }
+
         /// Runs one deterministic reactor step: drains `StreamPump` events, expires
         /// slow streamed bodies (`408`), advances incremental request-body collection,
-        /// expires timed-out queued jobs (`504`), and attaches completed worker
-        /// responses via `respondRawOwned`.
+        /// expires timed-out queued jobs (`504`), attaches completed worker
+        /// responses via `respondRawOwned`, and moves the bytes of streamed exchanges.
         ///
         /// From the first step onward, the bridge owns the pump's streamed HTTP/1
         /// body deadlines after request dispatch. When polling manually, keep
@@ -890,6 +1176,7 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
 
             self.expireQueuedJobs(io, pump, now_ns);
             self.drainCompletions(io, pump);
+            self.advanceStreams(io, pump, now_ns);
         }
 
         fn workerMain(self: *Self, io: std.Io) void {
@@ -931,6 +1218,7 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                 .max_body_bytes = @min(limits.max_req_body_bytes, stream_pump.req_buf_bytes),
             });
             defer pump.deinit();
+            pump.setHttp1KeepAlive(self.cfg.keep_alive);
             pump.setStreamRequestBodies(true);
             pump.delegateHttp1StreamedBodyDeadline();
 
@@ -961,7 +1249,9 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                 }
 
                 const listener_poll = @import("stream_pump_io.zig").ListenerPoll(PumpType){ .pump = pump, .partial = null };
-                _ = listener_poll.poll(io, listener, self.cfg.poll_timeout_ms, now_ns, 0, &.{});
+                // Workers cannot wake the poll, so a stream is revisited every millisecond.
+                const poll_ms = if (self.streaming) @min(1, self.cfg.poll_timeout_ms) else self.cfg.poll_timeout_ms;
+                _ = listener_poll.poll(io, listener, poll_ms, now_ns, 0, &.{});
                 if (pump.isListenerInvalid()) {
                     accept_failed = true;
                     self.beginDrain();
@@ -978,4 +1268,5 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
 
 test {
     _ = @import("blocking_bridge_test.zig");
+    _ = @import("bridge_stream_test.zig");
 }

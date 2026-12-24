@@ -17,29 +17,7 @@ pub const FormatError = error{
     InvalidHeader,
 };
 
-pub fn statusReason(status: u16) []const u8 {
-    return switch (status) {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        206 => "Partial Content",
-        304 => "Not Modified",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        412 => "Precondition Failed",
-        413 => "Payload Too Large",
-        416 => "Range Not Satisfiable",
-        425 => "Too Early",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        503 => "Service Unavailable",
-        else => "OK",
-    };
-}
+pub const statusReason = http_wire.statusReason;
 
 pub fn appendBytes(out_buf: []u8, pos: *usize, bytes: []const u8) FormatError!void {
     if (bytes.len > out_buf.len - pos.*) return error.BufferTooSmall;
@@ -47,9 +25,7 @@ pub fn appendBytes(out_buf: []u8, pos: *usize, bytes: []const u8) FormatError!vo
     pos.* += bytes.len;
 }
 
-pub fn isBodylessStatus(status: u16) bool {
-    return (status >= 100 and status < 200) or status == 204 or status == 304;
-}
+pub const isBodylessStatus = http_wire.isBodylessStatus;
 
 pub fn forbidsContentLengthHeader(status: u16) bool {
     return (status >= 100 and status < 200) or status == 204;
