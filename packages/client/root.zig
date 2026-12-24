@@ -73,6 +73,13 @@ pub const Transport = struct {
     }
 };
 
+const fetch_mod = @import("fetch.zig");
+pub const Url = fetch_mod.Url;
+pub const FetchOptions = fetch_mod.FetchOptions;
+pub const FetchRoots = fetch_mod.Roots;
+/// One-call HTTP and HTTPS client for a URL; pure Zig in every profile.
+pub const fetch = fetch_mod.fetch;
+
 pub const Upload = @import("upload.zig").Upload;
 pub const ResponseProbe = @import("upload.zig").ResponseProbe;
 pub const CancelToken = core_io.CancelToken;
@@ -890,7 +897,9 @@ test {
     _ = budget_mod;
     _ = tls_transport;
     _ = tls_conn;
+    _ = fetch_mod;
     _ = @import("tls_conn_test.zig");
+    _ = @import("fetch_test.zig");
     _ = @import("http_test.zig");
     _ = @import("loopback_test.zig");
     _ = @import("tls_test.zig");
