@@ -188,7 +188,7 @@ pub fn main(init: std.process.Init) !void {
     try ingress.validateUnknownSniStartup(cfg.unknown_sni, cfg.h3_max);
     if (show_help) {
         std.debug.print(
-            "sluice-server — TlsPump-powered single-binary direct-TLS 1.3 (TCP h2+h1+ws+sse, UDP h3+stun, ACME hot-swap, mTLS, Proxy, Static, Admin) server\n" ++
+            "sluice-server: TlsPump-powered single-binary direct-TLS 1.3 (TCP h2+h1+ws+sse, UDP h3+stun, ACME hot-swap, mTLS, Proxy, Static, Admin) server\n" ++
                 "Usage: sluice-server routes diff OLD.json NEW.json\n" ++
                 "       sluice-server [--routes-file TABLE.json --admin-token-file <file>]\n" ++
                 "       sluice-server [--https-bind <ip>] [--port <port>] [--workers <1..16>] [--max-requests <n>] [--h3-max <n>]\n" ++

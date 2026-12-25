@@ -3766,7 +3766,7 @@ test "Scheduler streams 16 MiB fixed-length and 16 MiB chunked request uploads o
 test "origin_queue relays 100 Continue during writing_body and handles early 413 final response without socket reuse" {
     const Pair = @import("core_io").SimStreamPair;
 
-    // Part 1: Expect: 100-continue — client holds body until sendContinue fires.
+    // Part 1: Expect: 100-continue: client holds body until sendContinue fires.
     {
         var storage: [8192]u8 = undefined;
         var pair = try Pair.init(&storage);

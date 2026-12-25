@@ -89,7 +89,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (show_help) {
         std.debug.print(
-            "sluice-client — hardened outbound TLS 1.3 HTTP/1.1 client with SSRF IP guard, Happy Eyeballs v2, CircuitBreaker, ConnectionPool & mTLS\n" ++
+            "sluice-client: hardened outbound TLS 1.3 HTTP/1.1 client with SSRF IP guard, Happy Eyeballs v2, CircuitBreaker, ConnectionPool & mTLS\n" ++
                 "Usage: sluice-client --host <ipv4> --port <port> --path <path> [--sni <name>] [--traceparent <tp>]\n" ++
                 "                     [--fallback-host <ipv4>] [--fallback-port <port>] [--circuit-breaker <n>] [--retries <n>]\n" ++
                 "                     [-n|--requests <n>] [--cacert <pem>] [--cert <pem>] [--key <pem>] [--allow-loopback] [--insecure]\n",

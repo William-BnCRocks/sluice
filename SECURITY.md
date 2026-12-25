@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security fixes are applied to the latest `0.3.x` release line on `main`.
+Security fixes are applied to the latest `0.4.x` release line on `main`.
 
 | Version | Supported |
 | :--- | :--- |
-| `0.3.x` (`main`) | Yes |
-| `< 0.3.0` | No |
+| `0.4.x` (`main`) | Yes |
+| `< 0.4.0` | No |
 
 ## Reporting a Vulnerability
 

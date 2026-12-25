@@ -664,8 +664,8 @@ pub fn SimNet(comptime queue_max: u32) type {
             try self.setLinkPartition(b, a, on);
         }
 
-        /// Isolates or heals an entire node address (all inbound and outbound packets to/from `addr`
-        /// — including packets already in flight when the partition takes effect — are dropped while partitioned).
+        /// Isolates or heals an entire node address (all inbound and outbound packets to/from `addr`,
+        /// including packets already in flight when the partition takes effect, are dropped while partitioned).
         pub fn partitionNode(self: *Self, addr: Address, on: bool) error{FaultTableFull}!void {
             if (self.findNodeEntryMut(addr)) |entry| {
                 entry.partitioned = on;

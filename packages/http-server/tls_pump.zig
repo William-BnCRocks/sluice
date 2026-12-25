@@ -1,4 +1,4 @@
-//! tls_pump: `TlsPump` — `StreamPump(Tls13BioFilter, max_conns, max_events)`
+//! tls_pump: `TlsPump` - `StreamPump(Tls13BioFilter, max_conns, max_events)`
 //! driving AWS-LC TLS 1.3 over in-memory `BIO_new_bio_pair` with optional
 //! ALPN HTTP/2 (`nghttp2`), RFC 6455 WebSocket (`wss://`), SSE, streaming
 //! `BodySource`, zero-downtime certificate hot-swap, deterministic `SimNet`,

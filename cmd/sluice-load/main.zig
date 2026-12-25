@@ -444,7 +444,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (show_help) {
         std.debug.print(
-            "sluice-load — multi-threaded direct-TLS 1.3 HTTP/1.1, HTTP/2 & HTTP/3 load testing CLI\n" ++
+            "sluice-load: multi-threaded direct-TLS 1.3 HTTP/1.1, HTTP/2 & HTTP/3 load testing CLI\n" ++
                 "Usage: sluice-load --host <ipv4> --port <port> --path <path> [--proto h1|h2|h3]\n" ++
                 "                   [-k|--keep-alive] [-c|--concurrency <1..64>] [-n|--requests <n>]\n" ++
                 "                   [--insecure] [--cacert <pem>] [--cert <pem>] [--key <pem>]\n",
