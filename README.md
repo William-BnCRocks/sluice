@@ -10,7 +10,7 @@ All C dependencies (`ztls`/AWS-LC, `nghttp2`, `ngtcp2`, `nghttp3`) are marked `.
 
 | Profile | C Dependencies | Included Transports & Pumps |
 | --- | --- | --- |
-| `-Dprofile=core` (default on Windows) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)` — HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `requestHttp1`, `ChunkedDecoder`, `SseDecoder` |
+| `-Dprofile=core` (default on Windows) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)` — HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `fetch` (HTTP and HTTPS), `requestHttp1`, `ChunkedDecoder`, `SseDecoder` |
 | `-Dprofile=tls` | AWS-LC (`ztls`) only | Everything in `core` + `TlsPump` (`StreamPump(Tls13BioFilter)` — Memory-BIO TLS 1.3, `wss://`, zero-downtime `reloadPemFiles` / `rotateEphemeralLeaf` cert hot-swap, `serveTlsPump`), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
 | `-Dprofile=h2` | AWS-LC + `nghttp2` | Everything in `tls` + ALPN HTTP/2 stream multiplexing & streaming `BodySource` (`nghttp2_data_provider2`) on `TlsPump` |
 | `-Dprofile=full` (default on POSIX) | AWS-LC + `nghttp2` + `ngtcp2` + `nghttp3` | Full stack including QUIC v1 / HTTP/3 |
@@ -66,15 +66,50 @@ Consumers that pin trust to an explicit CA bundle can avoid AWS-LC's default-pat
 | `packages/core-io` | Cross-platform `Poller` (POSIX `poll` + Windows Winsock2 `WSAPoll`), `std.Io.net` TCP/UDP driver (`TCP_NODELAY`, `acceptIfReady`, `LISTEN_FDS` inherited socket adoption), pure-Zig zero-libc `TcpPump` and UDP `SluicePump`, batched sans-IO contract, fixed-capacity `TimerWheel`, deterministic `SimNet`, `PROXY` v2 binary parser, GSO coalescing planner, and QUIC-LB CID + `SO_REUSEPORT_ATTACH_BPF` steering (`/admin/io/offload`). |
 | `packages/tls` | Runtime-swappable atomic `HostTlsPolicy`/`CertBundle`, `RevocationList`, opaque external `Signer` hook (HSM/TPM/KMS), and `secureZero` key wiping. |
 | `packages/pki` | AWS-LC X.509 v3 Root CA -> Intermediate CA -> Server/Client Leaf builder (`BasicConstraints`, `KeyUsage`, `EKU`, `SAN`), BIO PEM export/import codec, SPKI & certificate SHA-256 pin verification (`verifySpkiPin`, `verifyCertPin`), reusable `LoopbackMtlsHarness`, and end-to-end mTLS 1.3 verification. |
-| `packages/http-wire` | Strict RFC 9112 HTTP/1.1 request/response parser (`parseHttp1Head`, `parseHttp1HeadSpans`, `parseHttp1ResponseHead`), outbound request encoder (`encodeHttp1Request`), sans-IO `ChunkedDecoder` and `SseDecoder`, streaming `multipart/form-data` iterator (`POST /upload`), Zig 0.17 `Smith` fuzz targets, unified `nghttp2`/`ngtcp2`/`nghttp3` C core bindings, and live UDP QUIC/HTTP/3 drivers. |
+| `packages/http-wire` | Strict RFC 9112 HTTP/1.1 request/response parser (`parseHttp1Head`, `parseHttp1HeadSpans`, `parseHttp1ResponseHead`), outbound request encoder (`encodeHttp1Request`), keep-alive-aware response head encoder (`encodeHttp1ResponseHead`), sans-IO `ChunkedDecoder` and `SseDecoder`, `multipart/form-data` iterator (`POST /upload`) and incremental `multipart.Reader`, Zig 0.17 `Smith` fuzz targets, unified `nghttp2`/`ngtcp2`/`nghttp3` C core bindings, and live UDP QUIC/HTTP/3 drivers. |
 | `packages/http-middleware` | Traversal-safe static path canonicalizer, `ETag`/`If-None-Match` + HTTP `Range` (`206`), `Accept-Encoding` (`zstd`/`br`/`gzip`), CORS, CSRF `Sec-Fetch-Site`, HSTS/`Alt-Svc` headers, constant-time HTTP request-body HMAC-SHA256 verifier (`verifyHmacSha256Header` with dual-key rotation), and fixed-capacity token-bucket rate limiter. |
 | `packages/http-server` | `comptime`-unrolled `Server` router (`:param`, `/*`, `pre_route` middleware hook, custom `/healthz` & `/readyz`), unified `StreamPump(ByteFilter)`, pure-Zig `HttpPump`, Memory-BIO `TlsPump` (TLS 1.3, ALPN `h2`, `wss://`, SSE, streaming `BodySource`, cert hot-swap), `serveHttpPump`/`serveTlsPump`/`serveHttp1`/`serveTls` runners (with `SIGTERM`/`SIGINT` drain and `>64 KiB` `external_read_buf`), watermark load shedding (`503`), 0-RTT mutation guard (`425`), Admin API, and mTLS `PeerCert` authorization. |
 | `packages/acme` | Sans-IO ACME v2 state machine, signed orders, challenge responders, renewal scheduling and validated certificate activation. The server uses HTTP-01. |
-| `packages/client` | Hardened zero-heap outbound HTTP/1.1 & TLS 1.3 client (`requestHttp1`, `requestTls13`, `executeOnTransport`, `readResponseHead` with automatic `secureZero` wiping of outbound credential headers), `SsrfPolicy` (opt-in loopback/RFC 1918 while blocking `169.254.169.254`), Happy Eyeballs v2 (RFC 8305) interleaver, fixed-capacity connection pool, circuit breaker, SPKI pin verification, and mTLS config. |
+| `packages/client` | One-call HTTP and HTTPS `fetch` with pure-Zig TLS, hardened zero-heap outbound HTTP/1.1 & TLS 1.3 client (`requestHttp1`, `requestTls13`, `executeOnTransport`, `readResponseHead` with automatic `secureZero` wiping of outbound credential headers), `SsrfPolicy` (opt-in loopback/RFC 1918 while blocking `169.254.169.254`), Happy Eyeballs v2 (RFC 8305) interleaver, fixed-capacity connection pool, circuit breaker, SPKI pin verification, and mTLS config. |
 | `packages/telemetry` | Pure-Zig W3C `traceparent` codec, drop-on-full `SpanRing`, fixed-bucket `LatencyHistogram`, multi-threaded `AtomicLatencyHistogram`, Prometheus text exposition formatter with custom metric family grouping (`formatPrometheusWithMetrics`), OTLP/HTTP JSON batch serializer, and opt-in bounded OTLP/HTTP span exporter (`otlp_export.SpanExporter`). |
 | `packages/realtime` | RFC 6455 WebSocket `Sec-WebSocket-Accept` + bounded frame codec, multi-line SSE formatter (`formatSseEvent`, `formatSseComment`, `sse_response_headers`), and WHIP/WHEP (`POST /whip` -> `201 Created`) helpers. |
 | `packages/webrtc` | Sans-IO WebRTC session adapter, STUN Binding responder (`--stun-max`, `--stun-port`) and a loopback TURN fixture (`GET /webrtc/turn-credentials`). The fixture uses a random per-run key and a one-hour lifetime measured from request admission. It does not provision a TURN server. |
 | `packages/cluster` | Multi-node coordination (`/admin/cluster/*`): single-leader ACME renewal leases, 3-slot STEK rotation ring with `secureZero`, and monotonic mTLS revocation delta sync (`/admin/cluster/revoke-sync/:version/:serial`). |
+
+### One-call HTTP and HTTPS client
+
+`sluice.fetch` takes a URL and returns the complete response. It works in every
+profile. TLS is Sluice's verified pure-Zig client, so the `core` profile needs
+no C code.
+
+```zig
+var response: [256 * 1024]u8 = undefined;
+const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
+    .headers = &.{.{ .name = "Accept", .value = "application/json" }},
+}, &response);
+// reply.status, reply.getHeader("content-type"), reply.body
+```
+
+- `response` holds the head and the decoded body. Set `response_sink` to stream
+  a large body to a writer and `upload` to stream a request body.
+- `https` servers are verified against the system trust store and the URL host.
+  To avoid loading the store for each call, load it once with
+  `FetchRoots.system` and pass `.trust = .{ .roots = &roots }`.
+  `FetchRoots.only` trusts a private CA bundle instead.
+- Every resolved address is checked. Loopback and private networks fail with
+  `SsrfBlocked` unless `ssrf_policy` allows them.
+- `connect_timeout_ms` (10 s) covers name resolution, connect and TLS handshake.
+  `read_timeout_ms` (30 s) bounds each wait for the peer and `total_timeout_ms`
+  (60 s) bounds the call. They fail with `ConnectTimeout`, `ReadTimeout` or
+  `WriteTimeout`, and `TotalTimeout`. Builds that resolve names with
+  `getaddrinfo` (glibc and macOS) report a timeout only after a lookup in
+  progress returns.
+- A server can refuse an upload early, for example with `413`. The call then
+  returns that response with `early_upload_response` set and leaves the rest of
+  the body unsent. A success before the whole body was sent fails with
+  `IncompleteUpload`.
+- Redirects are returned, not followed. Each call uses its own connection.
+- `io` must support concurrency, as `std.Io.Threaded` does.
 
 ### Streaming HTTP client bodies
 
@@ -756,6 +791,61 @@ to 32 connections and 64 event slots.
 
 On Linux, run `zig build listener-capacity-test -Dprofile=core -j2 --summary all`
 to verify the 1,024-connection limit.
+
+### HTTP/1.1 keep-alive
+
+Pump listeners (`serveHttpPump`, `serveTlsPump` and their listener variants) and
+`BlockingBridge` serve sequential HTTP/1 requests on one connection. HTTP/1.1
+connections stay open unless the client sends `Connection: close`. HTTP/1.0
+connections stay open only with `Connection: keep-alive`. A connection closes
+after `read_timeout_ms` without a request, after a refused or partly read
+request, and while draining. When every slot is taken, a new client replaces the
+connection that has been idle longest. Set `ServeConfig.keep_alive = false` or
+`BridgeConfig.keep_alive = false` to close after each response. `serveHttp1` and
+`serveTls` always close.
+
+A bridge handler controls its own response bytes. `RequestView.formatResponse`
+keeps the connection open when the client allows it. `formatWireResponse` still
+writes `Connection: close`.
+
+### Streaming through `BlockingBridge`
+
+A route classified as `.stream` runs on a bridge worker and reads the request
+body and writes the response in pieces, with blocking calls. Each exchange uses
+only the buffers of its slot, so a 64 MiB upload takes no more memory than a
+small one.
+
+```zig
+fn copy(_: ?*anyopaque, exchange: *sluice.blocking_bridge.StreamExchange) anyerror!void {
+    var buf: [16 * 1024]u8 = undefined;
+    var total: u64 = 0;
+    while (true) {
+        const n = try exchange.read(&buf); // 0 at the end of the body
+        if (n == 0) break;
+        total += n; // write buf[0..n] to storage here
+    }
+    var text: [32]u8 = undefined;
+    const body = try std.fmt.bufPrint(&text, "{d}\n", .{total});
+    try exchange.respond(.{ .status = 201, .content_length = body.len });
+    try exchange.write(body);
+}
+
+bridge.initInPlace(cfg, classifyRoute, handleInline, handleBlockingWork, null);
+bridge.setStreamHandler(copy);
+```
+
+Leave `StreamResponse.content_length` null to send the response chunked.
+`BridgeConfig.max_stream_body_bytes` (64 MiB) caps the request body and
+`stream_timeout_ns` (10 minutes) bounds the exchange. A handler error before
+`respond` becomes an error status. After `respond` it closes the connection, so
+the client sees a truncated response. To make that certain, the last byte of a
+response with a `content_length` is sent only after the handler returns.
+
+For multipart uploads, feed the pieces to `sluice.multipart.Reader`. It accepts
+input split at any byte and returns part headers and data without buffering the
+parts. For a custom transport, `sluice.encodeHttp1ResponseHead` writes a
+response head with explicit framing and `Connection`, and refuses headers that
+contain CR, LF or other control characters.
 
 ### Streaming request bodies
 

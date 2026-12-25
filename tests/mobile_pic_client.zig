@@ -88,3 +88,11 @@ export fn sluice_mobile_pic_read_response_head(
     ) catch return 0;
     return @as(u32, head.status) +% @as(u32, @truncate(head.initial_body.len));
 }
+
+export fn sluice_mobile_pic_fetch(io_ptr: *const anyopaque, gpa_ptr: *const anyopaque) u32 {
+    const io: *const std.Io = @ptrCast(@alignCast(io_ptr));
+    const gpa: *const std.mem.Allocator = @ptrCast(@alignCast(gpa_ptr));
+    var resp_buf: [1024]u8 = undefined;
+    const resp = client.fetch(io.*, gpa.*, "https://example.com/health", .{}, &resp_buf) catch return 0;
+    return @as(u32, resp.status) +% @as(u32, @truncate(resp.body.len));
+}

@@ -1,6 +1,6 @@
 # core-https
 
-A standalone HTTPS consumer for the `core` profile. The `core` profile has no C dependencies, so it has no AWS-LC TLS. This example adds TLS from the Zig standard library and runs sluice's HTTP/1.1 client over it:
+A standalone HTTPS consumer for the `core` profile. The `core` profile has no C dependencies, so it has no AWS-LC TLS. `sluice.fetch` covers the common case in one call; this example shows the layers below it. It adds TLS from the Zig standard library and runs sluice's HTTP/1.1 client over it:
 
 | Layer | API |
 | --- | --- |

@@ -24,6 +24,7 @@ pub fn main(init: std.process.Init) !void {
 
     var app: App = .{};
     try sluice.PumpServer(capacity).serveHttpListener(io, App, &app, null, &listener, .{
+        .keep_alive = false,
         .max_requests = capacity + 1,
         .read_timeout_ms = 120_000,
         .total_read_timeout_ms = 120_000,

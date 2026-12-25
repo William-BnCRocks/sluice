@@ -24,6 +24,8 @@ const CloseReason = wire.CloseReason;
 const req_buf_bytes = wire.req_buf_bytes;
 const tx_buf_bytes = wire.tx_buf_bytes;
 const h1_resp_head_bytes = wire.h1_resp_head_bytes;
+/// Longer `.slice` bodies are borrowed until sent. Shorter ones are copied with the head.
+const inline_body_bytes = 8192;
 const isHeadRequestBytes = wire.isHeadRequestBytes;
 const isBodylessStatus = wire.isBodylessStatus;
 const formatResponseHead = wire.formatResponseHead;
@@ -225,6 +227,48 @@ pub fn Ops(comptime Self: type) type {
             return n;
         }
 
+        /// Formats a head for a connection that stays open, or null when the response needs the
+        /// closing path: it is malformed, or a body that must be copied now would not fit.
+        fn reusableHead(resp: *const http_server.Response, buf: *[h1_resp_head_bytes]u8) ?[]const u8 {
+            if (resp.status < 200) return null;
+            const head = wire.formatResponseHeadFor(resp, true, buf) catch return null;
+            return switch (resp.body) {
+                .slice => |s| if (s.len <= inline_body_bytes and s.len > buf.len - head.len) null else head,
+                .file_region => |fr| if (builtin.os.tag == .windows and fr.len > 0) null else head,
+                .empty, .stream => head,
+            };
+        }
+
+        // The request stays dispatched until the last response byte is flushed. Then
+        // `drainFilterIntoTx` readies the slot for the next request.
+        fn respondKeepAlive(self: *Self, slot: *ConnSlot, resp: *const http_server.Response, buf: []u8, head: []const u8, bodyless: bool) !void {
+            slot.http1_reuse = .pushing;
+            slot.close_reason = .response_sent;
+            var first = head;
+            var body: wire.BodyStreamState = .none;
+            if (bodyless) {
+                releaseResponseBodyIfStream(resp);
+            } else switch (resp.body) {
+                .empty => {},
+                .slice => |s| if (s.len <= inline_body_bytes) {
+                    @memcpy(buf[head.len..][0..s.len], s);
+                    first = buf[0 .. head.len + s.len];
+                } else {
+                    body = .{ .slice = .{ .data = s, .off = 0 } };
+                },
+                .file_region => |fr| body = .{ .file_region = .{ .fd = fr.fd, .offset = fr.offset, .remaining = fr.len } },
+                .stream => |st| body = .{ .stream = .{ .ctx = st.ctx, .nextFn = st.nextFn, .releaseFn = st.releaseFn } },
+            }
+            slot.body_stream = body;
+            try writePush(self, slot, first);
+            if (body == .none) finishBodyStream(slot);
+            pumpBodyStream(self, slot);
+            if (slot.active) {
+                drainFilterIntoTx(self, slot);
+                self.flushPendingEvents();
+            }
+        }
+
         /// Alias for `drainRaw` preserving `TlsPump` ergonomics.
         pub fn respondHttp1WithStatus(self: *Self, conn_id: ConnId, resp: *const http_server.Response) !u16 {
             const status = resp.status;
@@ -234,6 +278,12 @@ pub fn Ops(comptime Self: type) type {
 
             var head_buf: [h1_resp_head_bytes]u8 = undefined;
             const is_head_req = if (slot.req_spans) |*parsed| parsed.method == .HEAD else isHeadRequestBytes(slot.req_buf[0..slot.req_len]);
+            const keep_alive = self.canKeepAliveHttp1(conn_id) and wire.permitsKeepAlive(resp, slot.req_spans.?.minor_version);
+            const reusable_head = if (keep_alive) reusableHead(resp, &head_buf) else null;
+            if (reusable_head) |head| {
+                try respondKeepAlive(self, slot, resp, &head_buf, head, is_head_req or isBodylessStatus(status));
+                return status;
+            }
             const head = formatResponseHead(resp, &head_buf) catch {
                 releaseResponseBodyIfStream(resp);
                 const err_500_wire = if (is_head_req)
@@ -268,7 +318,7 @@ pub fn Ops(comptime Self: type) type {
                     slot.close_reason = .response_sent;
                 },
                 .slice => |s| {
-                    if (s.len <= 8192 and head.len + s.len <= head_buf.len) {
+                    if (s.len <= inline_body_bytes and head.len + s.len <= head_buf.len) {
                         @memcpy(head_buf[head.len .. head.len + s.len], s);
                         slot.filter.writePlain(head_buf[0 .. head.len + s.len]);
                         slot.filter.shutdown();
@@ -339,6 +389,27 @@ pub fn Ops(comptime Self: type) type {
             if (slot.active) drainFilterIntoTx(self, slot);
         }
 
+        pub fn respondRawOwnedKeepAlive(self: *Self, conn_id: ConnId, raw_wire: []const u8, ctx: *anyopaque, releaseFn: *const fn (*anyopaque) void) !void {
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            slot.http1_reuse = .pushing;
+            slot.close_reason = .response_sent;
+            slot.body_stream = .{ .slice = .{ .data = raw_wire, .off = 0, .owner = .{ .ctx = ctx, .releaseFn = releaseFn } } };
+            pumpBodyStream(self, slot);
+            if (slot.active) drainFilterIntoTx(self, slot);
+        }
+
+        pub fn respondRawKeepAlive(self: *Self, conn_id: ConnId, wire_bytes: []const u8) !void {
+            if (wire_bytes.len > tx_buf_bytes) return error.BufferTooSmall;
+            const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
+            const slot = &self.slots[idx];
+            slot.http1_reuse = .pushing;
+            slot.close_reason = .response_sent;
+            try writePush(self, slot, wire_bytes);
+            finishBodyStream(slot);
+            drainFilterIntoTx(self, slot);
+        }
+
         pub fn respondRaw(self: *Self, conn_id: ConnId, wire_bytes: []const u8) !void {
             const idx = self.findSlotIndex(conn_id) orelse return error.UnknownConn;
             const slot = &self.slots[idx];
@@ -401,7 +472,11 @@ pub fn Ops(comptime Self: type) type {
             if (comptime @hasDecl(@TypeOf(slot.filter), "writePlainPartial")) {
                 var off: usize = 0;
                 while (off < bytes.len) {
-                    const n = try slot.filter.writePlainPartial(bytes[off..]);
+                    var n = try slot.filter.writePlainPartial(bytes[off..]);
+                    if (n == 0) {
+                        drainFilterIntoTx(self, slot);
+                        n = try slot.filter.writePlainPartial(bytes[off..]);
+                    }
                     if (n == 0) return error.TlsWriteFailed;
                     off += n;
                 }
@@ -525,12 +600,7 @@ pub fn Ops(comptime Self: type) type {
                 drainFilterIntoTx(self, slot);
                 try writePush(self, slot, out[0..pos]);
             }
-            if (slot.http1_reuse == .pushing) {
-                slot.body_stream.clear();
-                slot.http1_reuse = .flushing;
-            } else {
-                finishBodyStream(slot);
-            }
+            finishBodyStream(slot);
             drainFilterIntoTx(self, slot);
         }
 
@@ -913,11 +983,17 @@ pub fn Ops(comptime Self: type) type {
             slot.retained_for_drain = false;
             slot.backpressure_paused = false;
             slot.http1_reuse = .disabled;
+            slot.http1_keep_alive = false;
         }
 
         pub fn finishBodyStream(slot: *ConnSlot) void {
             var bs = slot.body_stream;
             slot.body_stream = .none;
+            if (slot.http1_reuse == .pushing) {
+                slot.http1_reuse = .flushing;
+                bs.clear();
+                return;
+            }
             clearHttp1Request(slot);
             slot.filter.shutdown();
             slot.close_after_flush = true;
@@ -950,7 +1026,7 @@ pub fn Ops(comptime Self: type) type {
                         return;
                     }
                     const n = @min(rem, 4096);
-                    slot.filter.writePlain(sl.data[sl.off .. sl.off + n]);
+                    writePush(self, slot, sl.data[sl.off .. sl.off + n]) catch return;
                     sl.off += n;
                     if (sl.off >= sl.data.len) {
                         finishBodyStream(slot);
@@ -983,7 +1059,7 @@ pub fn Ops(comptime Self: type) type {
                         return;
                     }
                     const got: usize = @intCast(r);
-                    slot.filter.writePlain(chunk[0..got]);
+                    writePush(self, slot, chunk[0..got]) catch return;
                     fr.offset += got;
                     fr.remaining -= got;
                     if (fr.remaining == 0) {
@@ -1008,13 +1084,13 @@ pub fn Ops(comptime Self: type) type {
                                 abortBodyStream(self, slot);
                                 return;
                             };
-                            slot.filter.writePlain(ch_hdr);
-                            slot.filter.writePlain(payload[0..n]);
-                            slot.filter.writePlain("\r\n");
+                            writePush(self, slot, ch_hdr) catch return;
+                            writePush(self, slot, payload[0..n]) catch return;
+                            writePush(self, slot, "\r\n") catch return;
                             return;
                         }
                     }
-                    slot.filter.writePlain("0\r\n\r\n");
+                    writePush(self, slot, "0\r\n\r\n") catch return;
                     finishBodyStream(slot);
                 },
                 .push => {},
@@ -1041,6 +1117,7 @@ pub fn Ops(comptime Self: type) type {
                 return;
             }
             clearHttp1Request(slot);
+            slot.response_deadline_ns = null;
             slot.http1_sequence += 1;
         }
 
@@ -1249,6 +1326,7 @@ pub fn Ops(comptime Self: type) type {
                         };
 
                         const parsed = slot.req_spans.?.materialize(head_slice);
+                        slot.http1_keep_alive = parsed.wantsKeepAlive();
                         const expect_continue = if (parsed.getHeader("Expect")) |exp_val|
                             std.ascii.eqlIgnoreCase(std.mem.trim(u8, exp_val, " \t"), "100-continue")
                         else
@@ -1423,9 +1501,13 @@ pub fn Ops(comptime Self: type) type {
             const listener_token = std.math.maxInt(usize);
             var p = core_io.poller.Poller(2 * max_conns + 1 + wake_capacity){};
             const in_backoff = before_wait_ns < self.accept_backoff_until_ns;
-            const can_accept = self.accept_enabled and !self.isListenerInvalid() and !in_backoff and self.active_conns < max_conns and self.ev_count < max_events and core_io.poller.isValid(listen_fd);
+            const full = self.active_conns >= max_conns;
+            const can_accept = self.accept_enabled and !self.isListenerInvalid() and !in_backoff and
+                (!full or (self.http1_keep_alive and self.oldestIdleHttp1() != null)) and self.ev_count < max_events and core_io.poller.isValid(listen_fd);
             const batch_accepts = self.application_body_policy != null;
-            if (can_accept and !batch_accepts) {
+            // At capacity an accept closes an idle connection. Look for its next request first.
+            const accept_last = batch_accepts or full;
+            if (can_accept and !accept_last) {
                 _ = p.add(listen_fd, listener_token, true, false);
             }
 
@@ -1489,7 +1571,7 @@ pub fn Ops(comptime Self: type) type {
             }
 
             // Give established sockets first use of the event queue before a batch of connects.
-            if (can_accept and batch_accepts) {
+            if (can_accept and accept_last) {
                 _ = p.add(listen_fd, listener_token, true, false);
             }
             const pump_fds = p.len;
@@ -1528,9 +1610,13 @@ pub fn Ops(comptime Self: type) type {
                         const ev = p.entry(fi);
                         if (ev.token == listener_token) {
                             if (!ev.readable and !ev.err) continue;
-                            const limit: usize = if (batch_accepts) 16 else 1;
+                            const limit: usize = if (batch_accepts and !full) 16 else 1;
                             for (0..limit) |_| {
-                                if (!self.accept_enabled or self.active_conns >= max_conns or self.ev_count >= max_events) break;
+                                if (!self.accept_enabled or self.ev_count >= max_events) break;
+                                if (self.active_conns >= max_conns) {
+                                    if (!full) break;
+                                    self.releaseSlot(self.oldestIdleHttp1() orelse break, true, .idle_timeout);
+                                }
                                 switch (core_io.poller.acceptPeerNonBlocking(listen_fd)) {
                                     .accepted => |peer| {
                                         made_progress = true;

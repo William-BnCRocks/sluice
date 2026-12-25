@@ -358,38 +358,9 @@ pub const PassThroughFilter = struct {
     };
 };
 
-pub fn statusReason(status: u16) []const u8 {
-    return switch (status) {
-        200 => "OK",
-        201 => "Created",
-        202 => "Accepted",
-        204 => "No Content",
-        206 => "Partial Content",
-        304 => "Not Modified",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        412 => "Precondition Failed",
-        413 => "Payload Too Large",
-        415 => "Unsupported Media Type",
-        416 => "Range Not Satisfiable",
-        425 => "Too Early",
-        428 => "Precondition Required",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        501 => "Not Implemented",
-        503 => "Service Unavailable",
-        else => "OK",
-    };
-}
+pub const statusReason = http_wire.statusReason;
 
-pub fn isBodylessStatus(status: u16) bool {
-    return (status >= 100 and status < 200) or status == 204 or status == 304;
-}
+pub const isBodylessStatus = http_wire.isBodylessStatus;
 
 pub fn forbidsContentLengthHeader(status: u16) bool {
     return (status >= 100 and status < 200) or status == 204;
@@ -412,7 +383,22 @@ pub fn isHeadRequestBytes(raw_req: []const u8) bool {
     return raw_req.len >= 5 and std.mem.eql(u8, raw_req[0..5], "HEAD ");
 }
 
+/// Whether another response may follow `resp` on the connection: the application did not ask
+/// to close it, and an HTTP/1.0 client, which has no chunked framing, can find the body end.
+pub fn permitsKeepAlive(resp: *const http_server.Response, minor_version: u8) bool {
+    if (minor_version == 0 and resp.body == .stream) return false;
+    for (resp.headerSlice()) |hdr| {
+        if (!http_wire.connectionPersists(1, &.{.{ .name = hdr.name, .value = hdr.value }})) return false;
+    }
+    return true;
+}
+
 pub fn formatResponseHead(resp: *const http_server.Response, out_buf: []u8) ![]const u8 {
+    return formatResponseHeadFor(resp, false, out_buf);
+}
+
+pub fn formatResponseHeadFor(resp: *const http_server.Response, keep_alive: bool, out_buf: []u8) ![]const u8 {
+    const connection = if (keep_alive) "keep-alive" else "close";
     assert(resp.header_count <= http_server.response_headers_max);
     var pos: usize = 0;
     const explicit_cl = !forbidsContentLengthHeader(resp.status) and hasExplicitContentLength(resp);
@@ -420,59 +406,59 @@ pub fn formatResponseHead(resp: *const http_server.Response, out_buf: []u8) ![]c
     const head_line = if (forbidsContentLengthHeader(resp.status))
         std.fmt.bufPrint(
             out_buf[pos..],
-            "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
-            .{ resp.status, statusReason(resp.status) },
+            "HTTP/1.1 {d} {s}\r\nConnection: {s}\r\n",
+            .{ resp.status, statusReason(resp.status), connection },
         ) catch return error.BufferTooSmall
     else if (resp.status == 304) switch (resp.body) {
         .empty, .stream => std.fmt.bufPrint(
             out_buf[pos..],
-            "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
-            .{ resp.status, statusReason(resp.status) },
+            "HTTP/1.1 {d} {s}\r\nConnection: {s}\r\n",
+            .{ resp.status, statusReason(resp.status), connection },
         ) catch return error.BufferTooSmall,
         .slice => |s| if (s.len == 0 or explicit_cl)
             std.fmt.bufPrint(
                 out_buf[pos..],
-                "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
-                .{ resp.status, statusReason(resp.status) },
+                "HTTP/1.1 {d} {s}\r\nConnection: {s}\r\n",
+                .{ resp.status, statusReason(resp.status), connection },
             ) catch return error.BufferTooSmall
         else
             std.fmt.bufPrint(
                 out_buf[pos..],
-                "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
-                .{ resp.status, statusReason(resp.status), s.len },
+                "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: {s}\r\n",
+                .{ resp.status, statusReason(resp.status), s.len, connection },
             ) catch return error.BufferTooSmall,
         .file_region => |fr| if (fr.len == 0 or explicit_cl)
             std.fmt.bufPrint(
                 out_buf[pos..],
-                "HTTP/1.1 {d} {s}\r\nConnection: close\r\n",
-                .{ resp.status, statusReason(resp.status) },
+                "HTTP/1.1 {d} {s}\r\nConnection: {s}\r\n",
+                .{ resp.status, statusReason(resp.status), connection },
             ) catch return error.BufferTooSmall
         else
             std.fmt.bufPrint(
                 out_buf[pos..],
-                "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
-                .{ resp.status, statusReason(resp.status), fr.len },
+                "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: {s}\r\n",
+                .{ resp.status, statusReason(resp.status), fr.len, connection },
             ) catch return error.BufferTooSmall,
     } else switch (resp.body) {
         .empty => std.fmt.bufPrint(
             out_buf[pos..],
-            "HTTP/1.1 {d} {s}\r\nContent-Length: 0\r\nConnection: close\r\n",
-            .{ resp.status, statusReason(resp.status) },
+            "HTTP/1.1 {d} {s}\r\nContent-Length: 0\r\nConnection: {s}\r\n",
+            .{ resp.status, statusReason(resp.status), connection },
         ) catch return error.BufferTooSmall,
         .slice => |s| std.fmt.bufPrint(
             out_buf[pos..],
-            "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
-            .{ resp.status, statusReason(resp.status), s.len },
+            "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: {s}\r\n",
+            .{ resp.status, statusReason(resp.status), s.len, connection },
         ) catch return error.BufferTooSmall,
         .file_region => |fr| std.fmt.bufPrint(
             out_buf[pos..],
-            "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
-            .{ resp.status, statusReason(resp.status), fr.len },
+            "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: {s}\r\n",
+            .{ resp.status, statusReason(resp.status), fr.len, connection },
         ) catch return error.BufferTooSmall,
         .stream => std.fmt.bufPrint(
             out_buf[pos..],
-            "HTTP/1.1 {d} {s}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n",
-            .{ resp.status, statusReason(resp.status) },
+            "HTTP/1.1 {d} {s}\r\nTransfer-Encoding: chunked\r\nConnection: {s}\r\n",
+            .{ resp.status, statusReason(resp.status), connection },
         ) catch return error.BufferTooSmall,
     };
     pos += head_line.len;

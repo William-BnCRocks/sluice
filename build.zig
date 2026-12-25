@@ -292,6 +292,9 @@ pub fn build(b: *std.Build) !void {
         .http_framing = http_framing_mod,
         .http_wire = http_wire_mod,
         .client = client_mod,
+        .certificate_policy = certificate_policy,
+        .ip_identity = ip_identity,
+        .verified_tls_client = b.modules.get("verified_tls_client").?,
     };
     client_modules.addImports(build_options_mod);
 
@@ -1127,6 +1130,9 @@ const ClientModules = struct {
     http_framing: *std.Build.Module,
     http_wire: *std.Build.Module,
     client: *std.Build.Module,
+    certificate_policy: *std.Build.Module,
+    ip_identity: *std.Build.Module,
+    verified_tls_client: *std.Build.Module,
 
     fn addImports(mods: ClientModules, options: *std.Build.Module) void {
         mods.tls.addImport("core_io", mods.core_io);
@@ -1141,6 +1147,7 @@ const ClientModules = struct {
         mods.client.addImport("tls", mods.tls);
         mods.client.addImport("pki", mods.pki);
         mods.client.addImport("http_wire", mods.http_wire);
+        mods.client.addImport("verified_tls_client", mods.verified_tls_client);
         mods.client.addImport("build_options", options);
     }
 
@@ -1161,6 +1168,8 @@ const ClientModules = struct {
                 .pic = pic,
             });
         }
+        core.verified_tls_client.addImport("certificate_policy", core.certificate_policy);
+        core.verified_tls_client.addImport("ip_identity", core.ip_identity);
         core.addImports(options);
         return core;
     }
