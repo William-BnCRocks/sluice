@@ -1,6 +1,6 @@
 .{
     .name = .sluice,
-    .version = "0.3.0",
+    .version = "0.4.0",
     .fingerprint = 0x8594932b3ccec66,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
@@ -25,8 +25,8 @@
             .lazy = true,
         },
         .sinebar = .{
-            .url = "https://github.com/William-BnCRocks/sinebar/archive/b2d2894886daabe367112db15bcc7fbe7a1782d2.tar.gz",
-            .hash = "sinebar-0.1.0-X9PGUZVJCwCBFnPInKTPe68JhRE5IL7-TOsySPr80kKC",
+            .url = "https://github.com/William-BnCRocks/sinebar/archive/refs/tags/v0.2.0.tar.gz",
+            .hash = "sinebar-0.2.0-X9PGUchHHQDFapNBSFnS5Rco1_pngcxJVVt1A2P4g3Ae",
             .lazy = true,
         },
     },

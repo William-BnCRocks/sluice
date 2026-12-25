@@ -1,17 +1,17 @@
 # sluice
 
-Composable, single-binary Zig 0.17+ networking and application server stack (`v0.3.0`).
+Composable, single-binary Zig 0.17+ networking and application server stack (`v0.4.0`).
 
-`sluice` gives you a single-threaded, zero-allocation-hot-path event pump architecture (`StreamPump(comptime ByteFilter)`, `TcpPump`, and UDP `SluicePump`) with opt-in C protocol cores. Downstream projects can pick only the transport tier they need — from pure Zig with zero C dependencies and zero libc (`-Dprofile=core`, the default on Windows) up to full in-process TLS 1.3 + HTTP/2 + QUIC/HTTP/3 (`-Dprofile=full`, the default on POSIX) — while keeping deterministic `SimNet` replay and live `Poller` (`poll` / `WSAPoll`) on the same state machine.
+`sluice` gives you a single-threaded, zero-allocation-hot-path event pump architecture (`StreamPump(comptime ByteFilter)`, `TcpPump`, and UDP `SluicePump`) with opt-in C protocol cores. Downstream projects can pick only the transport tier they need, from pure Zig with zero C dependencies and zero libc (`-Dprofile=core`, the default on Windows) up to full in-process TLS 1.3 + HTTP/2 + QUIC/HTTP/3 (`-Dprofile=full`, the default on POSIX), while keeping deterministic `SimNet` replay and live `Poller` (`poll` / `WSAPoll`) on the same state machine.
 
-## Opt-In Transport Profiles (`v0.3.0`)
+## Opt-In Transport Profiles (`v0.4.0`)
 
 All C dependencies (`ztls`/AWS-LC, `nghttp2`, `ngtcp2`, `nghttp3`) are marked `.lazy = true` in `build.zig.zon` and only fetched/compiled when enabled by `-Dprofile` (or granular `-Dc_cores`, `-Dtls`, `-Dh2`, `-Dquic` overrides):
 
 | Profile | C Dependencies | Included Transports & Pumps |
 | --- | --- | --- |
-| `-Dprofile=core` (default on Windows) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)` — HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `fetch` (HTTP and HTTPS), `requestHttp1`, `ChunkedDecoder`, `SseDecoder` |
-| `-Dprofile=tls` | AWS-LC (`ztls`) only | Everything in `core` + `TlsPump` (`StreamPump(Tls13BioFilter)` — Memory-BIO TLS 1.3, `wss://`, zero-downtime `reloadPemFiles` / `rotateEphemeralLeaf` cert hot-swap, `serveTlsPump`), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
+| `-Dprofile=core` (default on Windows) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)`: HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `fetch` (HTTP and HTTPS), `requestHttp1`, `ChunkedDecoder`, `SseDecoder` |
+| `-Dprofile=tls` | AWS-LC (`ztls`) only | Everything in `core` + `TlsPump` (`StreamPump(Tls13BioFilter)`: Memory-BIO TLS 1.3, `wss://`, zero-downtime `reloadPemFiles` / `rotateEphemeralLeaf` cert hot-swap, `serveTlsPump`), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
 | `-Dprofile=h2` | AWS-LC + `nghttp2` | Everything in `tls` + ALPN HTTP/2 stream multiplexing & streaming `BodySource` (`nghttp2_data_provider2`) on `TlsPump` |
 | `-Dprofile=full` (default on POSIX) | AWS-LC + `nghttp2` + `ngtcp2` + `nghttp3` | Full stack including QUIC v1 / HTTP/3 |
 
@@ -44,7 +44,7 @@ ZIG_GLOBAL_CACHE_DIR=/opt/zig-cache zig build test -Dprofile=full --summary all
 
 Static `musl` release builds (for example `-Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe -Dprofile=tls`) are the supported production form; native glibc builds link `libc` dynamically and are intended for local development.
 
-Passing `-Daws-lc-no-getenv=true` (enabled by default on static `musl` release builds, overridable on any target) compiles out every `getenv()` read inside the bundled AWS-LC `libcrypto` and `libssl` archives — including `OPENSSL_ia32cap` / `OPENSSL_armcap` / `OPENSSL_ppccap` CPU capability overrides, `SSL_CERT_FILE` / `SSL_CERT_DIR` default-location lookups, the `openssl_console_open` TTY-detection override, and `AWSLC_CRYPTO_POLICY_FILE` — while keeping the X.509 default-path functions callable without consulting the process environment. Verify both ELF symbol elimination and `SSL_CERT_FILE` / `SSL_CERT_DIR` isolation with:
+Passing `-Daws-lc-no-getenv=true` (enabled by default on static `musl` release builds, overridable on any target) compiles out every `getenv()` read inside the bundled AWS-LC `libcrypto` and `libssl` archives (including `OPENSSL_ia32cap` / `OPENSSL_armcap` / `OPENSSL_ppccap` CPU capability overrides, `SSL_CERT_FILE` / `SSL_CERT_DIR` default-location lookups, the `openssl_console_open` TTY-detection override, and `AWSLC_CRYPTO_POLICY_FILE`) while keeping the X.509 default-path functions callable without consulting the process environment. Verify both ELF symbol elimination and `SSL_CERT_FILE` / `SSL_CERT_DIR` isolation with:
 
 ```bash
 zig build aws-lc-no-getenv-test -Dprofile=tls -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
@@ -769,7 +769,7 @@ For managed routes and runtime SNI, follow [Replacing a live HTTPS process on Li
 3. Because the supervisor still holds the kernel listening sockets open, incoming TCP handshakes and queued requests remain in the kernel accept queue with zero `ECONNREFUSED` window.
 4. The supervisor starts the new `sluice-server` process with `LISTEN_PID`, `LISTEN_FDS`, and `LISTEN_FDNAMES` pointing to the same sockets; the new process adopts all roles and immediately drains the queued connections.
 
-Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project — see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, [`examples/stream-upload/`](#streaming-request-bodies) for streaming request bodies, [`examples/core-https/`](examples/core-https/) for an HTTPS client on the zero-C-dependency `core` profile using the Zig standard-library TLS client, and [`examples/systemd/`](examples/systemd/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).
+Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project: see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, [`examples/stream-upload/`](#streaming-request-bodies) for streaming request bodies, [`examples/core-https/`](examples/core-https/) for an HTTPS client on the zero-C-dependency `core` profile using the Zig standard-library TLS client, and [`examples/systemd/`](examples/systemd/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).
 
 ### Application listener capacity
 
