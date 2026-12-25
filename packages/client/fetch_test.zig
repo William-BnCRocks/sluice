@@ -235,6 +235,75 @@ test "fetch sends a body larger than its buffers and bounds the response" {
     }
 }
 
+/// More than the socket buffers of both ends hold, so an unread upload stalls.
+const unread_body_bytes = 32 * 1024 * 1024;
+
+test "fetch returns an early rejection while the server leaves the upload unread" {
+    var peer: Peer = undefined;
+    try peer.start(struct {
+        fn serve(io: Io, stream: net.Stream) anyerror!void {
+            var in: [2048]u8 = undefined;
+            var reader = stream.reader(io, &in);
+            _ = try readHead(&reader.interface);
+            // Let the upload fill the socket buffers first.
+            try io.sleep(.fromMilliseconds(100), .awake);
+            var writer = stream.writer(io, &.{});
+            try writer.interface.writeAll("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\n\r\ntoo large");
+            try io.sleep(.fromSeconds(60), .awake);
+        }
+    }.serve);
+    defer peer.stop();
+    const body = try testing.allocator.alloc(u8, unread_body_bytes);
+    defer testing.allocator.free(body);
+    @memset(body, 'u');
+    var url_buf: [96]u8 = undefined;
+    var response: [1024]u8 = undefined;
+    var options = with(.{ .method = http_wire.Method.POST });
+    options.body = body;
+    const reply = try root.fetch(testing.io, testing.allocator, peer.url(&url_buf, "http", "/"), options, &response);
+    try testing.expectEqual(@as(u16, 413), reply.status);
+    try testing.expectEqualStrings("too large", reply.body);
+    try testing.expect(reply.early_upload_response);
+}
+
+test "fetch dials a permitted address that follows more refused ones than it dials" {
+    const Resolver = struct {
+        fn lookup(_: ?*anyopaque, _: net.HostName, results: *Io.Queue(net.HostName.LookupResult), options: net.HostName.LookupOptions) net.HostName.LookupError!void {
+            defer results.close(testing.io);
+            for (0..fetch_mod.addresses_max + 1) |i| {
+                const bytes: [4]u8 = if (i == fetch_mod.addresses_max) .{ 127, 0, 0, 1 } else .{ 10, 0, 0, @intCast(i + 1) };
+                results.putOneUncancelable(testing.io, .{ .address = .{ .ip4 = .{ .bytes = bytes, .port = options.port } } }) catch unreachable;
+            }
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.netLookup = Resolver.lookup;
+    const io: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+
+    var peer: Peer = undefined;
+    try peer.start(struct {
+        fn serve(task_io: Io, stream: net.Stream) anyerror!void {
+            var in: [2048]u8 = undefined;
+            var reader = stream.reader(task_io, &in);
+            _ = try readHead(&reader.interface);
+            var writer = stream.writer(task_io, &.{});
+            try writer.interface.writeAll("HTTP/1.1 204 No Content\r\n\r\n");
+        }
+    }.serve);
+    var url_buf: [96]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://many.test:{d}/", .{peer.server.socket.address.getPort()});
+    var response: [1024]u8 = undefined;
+    const reply = root.fetch(io, testing.allocator, url, local, &response) catch |err| {
+        peer.stop();
+        return err;
+    };
+    try peer.finish();
+    try testing.expectEqual(@as(u16, 204), reply.status);
+
+    // Without the loopback permission every result is refused.
+    try testing.expectError(error.SsrfBlocked, root.fetch(io, testing.allocator, url, .{}, &response));
+}
+
 test "fetch enforces connect, read and total timeouts on a stalled server" {
     const Case = struct { scheme: enum { http, https }, options: root.FetchOptions, expected: anyerror };
     var empty_roots = testRoots();
@@ -332,7 +401,7 @@ test "an https fetch verifies the chain and the URL host" {
     const gpa = testing.allocator;
 
     const Server = struct {
-        fn run(task_io: Io, server: *net.Server, ssl_ctx: *c.SSL_CTX) void {
+        fn run(task_io: Io, server: *net.Server, ssl_ctx: *c.SSL_CTX, refused: *Io.Event) void {
             while (true) {
                 const stream = server.accept(task_io) catch return;
                 defer stream.close(task_io);
@@ -345,6 +414,14 @@ test "an https fetch verifies the chain and the URL host" {
                 }
                 var request: [1024]u8 = undefined;
                 if (c.SSL_read(ssl, &request, request.len) <= 0) continue;
+                if (std.mem.startsWith(u8, &request, "POST ")) {
+                    // Refuses the upload and leaves it unread until the client is done.
+                    task_io.sleep(.fromMilliseconds(100), .awake) catch return;
+                    const refusal = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\n\r\ntoo large";
+                    _ = c.SSL_write(ssl, refusal, refusal.len);
+                    refused.wait(task_io) catch return;
+                    continue;
+                }
                 const reply = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure";
                 _ = c.SSL_write(ssl, reply, reply.len);
                 _ = c.SSL_shutdown(ssl);
@@ -379,7 +456,8 @@ test "an https fetch verifies the chain and the URL host" {
     const any: net.IpAddress = .{ .ip4 = .loopback(0) };
     var server = try any.listen(io, .{});
     defer server.deinit(io);
-    var task = try io.concurrent(Server.run, .{ io, &server, ssl_ctx });
+    var refused: Io.Event = .unset;
+    var task = try io.concurrent(Server.run, .{ io, &server, ssl_ctx, &refused });
     defer task.cancel(io);
 
     var trusted = try Server.anchors(@ptrCast(@alignCast(ca.cert)));
@@ -396,6 +474,19 @@ test "an https fetch verifies the chain and the URL host" {
     const reply = try root.fetch(io, gpa, by_name, options, &response);
     try testing.expectEqual(@as(u16, 200), reply.status);
     try testing.expectEqualStrings("secure", reply.body);
+
+    const body = try gpa.alloc(u8, unread_body_bytes);
+    defer gpa.free(body);
+    @memset(body, 'u');
+    options.method = .POST;
+    options.body = body;
+    const refusal = root.fetch(io, gpa, by_name, options, &response);
+    refused.set(io);
+    try testing.expectEqual(@as(u16, 413), (try refusal).status);
+    try testing.expectEqualStrings("too large", (try refusal).body);
+    try testing.expect((try refusal).early_upload_response);
+    options.method = .GET;
+    options.body = "";
 
     options.trust = .{ .roots = &untrusted };
     try testing.expectError(error.TlsCertificateNotVerified, root.fetch(io, gpa, by_name, options, &response));

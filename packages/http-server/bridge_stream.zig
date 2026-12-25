@@ -36,7 +36,8 @@ pub const StreamResponse = struct {
 /// with an error status (400 or 413 when the request body is at fault, otherwise 500).
 /// Once the response has started, an error or a missing part of `content_length` closes the
 /// connection so that the client sees a truncated response.
-/// On a connection that stays open, the end of the response is sent after the handler returns.
+/// The last byte of a response with a `content_length`, or the whole response when it has no
+/// body, is sent after the handler returns.
 pub const StreamHandlerFn = *const fn (ctx: ?*anyopaque, exchange: *StreamExchange) anyerror!void;
 
 /// One consumer and one producer copy outside the lock: each only touches its own region
@@ -93,7 +94,7 @@ pub const Channel = struct {
     body_received: u64 = 0,
     continue_pending: bool = false,
     head_sent: bool = false,
-    /// Body bytes not yet sent on a connection that stays open.
+    /// Body bytes not yet sent, when the response declares their number.
     unsent: ?u64 = null,
     deadline_ns: i64 = 0,
 };

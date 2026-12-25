@@ -100,6 +100,14 @@ fn streamHandler(ctx: ?*anyopaque, ex: *bb.StreamExchange) anyerror!void {
         try ex.write(body);
         return ex.io.sleep(.fromMilliseconds(30), .awake);
     }
+    if (std.mem.startsWith(u8, path, "/fail/")) {
+        const body = path["/fail/".len..];
+        try ex.respond(.{ .content_length = body.len });
+        try ex.write(body);
+        // Time for the reactor to send what it has.
+        try ex.io.sleep(.fromMilliseconds(30), .awake);
+        return error.Late;
+    }
     if (std.mem.eql(u8, path, "/short")) {
         try ex.respond(.{ .content_length = 10 });
         return ex.write("half");
@@ -320,6 +328,49 @@ test "BlockingBridge takes the next request after a stream handler that returns 
     }
 }
 
+test "BlockingBridge truncates a response whose handler fails after writing all of it" {
+    var fixture: Fixture = undefined;
+    try fixture.start(.{});
+    defer fixture.stop();
+    var buf: [1024]u8 = undefined;
+    for ([_][]const u8{ "close", "keep-alive" }) |connection| {
+        for ([_][]const u8{ "GET /fail/ab", "GET /fail/a", "GET /fail/", "HEAD /fail/ab" }) |target| {
+            var client = try fixture.connect();
+            defer client.close(t.io);
+            try client.writeAll(t.io, try std.fmt.bufPrint(&buf, "{s} HTTP/1.1\r\nHost: x\r\nConnection: {s}\r\n\r\n", .{ target, connection }));
+            if (readReply(&client, std.mem.startsWith(u8, target, "HEAD"), &buf)) |_| {
+                std.debug.print("whole response: {s}, {s}\n", .{ target, connection });
+                return error.TestUnexpectedResult;
+            } else |err| try t.expectEqual(error.UnexpectedEof, err);
+        }
+    }
+}
+
+test "BlockingBridge wipes the bytes of a streamed body that exceed its limit" {
+    var fixture: Fixture = undefined;
+    try fixture.start(.{ .max_stream_body_bytes = 8 });
+    defer fixture.stop();
+    var client = try fixture.connect();
+    defer client.close(t.io);
+    var buf: [1024]u8 = undefined;
+    try client.writeAll(t.io, "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n");
+    var interim: ["HTTP/1.1 100 Continue\r\n\r\n".len]u8 = undefined;
+    var got: usize = 0;
+    while (got < interim.len) {
+        const n = try client.read(t.io, interim[got..]);
+        try t.expect(n > 0);
+        got += n;
+    }
+    try client.writeAll(t.io, "20\r\n0123456789abcdef0123456789abcdef\r\n0\r\n\r\n");
+    try t.expectEqual(413, (try readReply(&client, false, &buf)).status);
+    for (0..500) |_| {
+        if (fixture.bridge.activeSlotCount(t.io) == 0) break;
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try t.expectEqual(0, fixture.bridge.activeSlotCount(t.io));
+    for (&fixture.bridge.slots) |*slot| try t.expect(std.mem.allEqual(u8, &slot.body_buf, 0));
+}
+
 test "BlockingBridge streamed exchanges report bad, oversized and abandoned bodies" {
     var fixture: Fixture = undefined;
     try fixture.start(.{ .max_stream_body_bytes = 40_000 });
@@ -423,6 +474,39 @@ test "BlockingBridge ends a streamed exchange at stream_timeout_ns and on stop" 
         try t.io.sleep(.fromMilliseconds(5), .awake);
     }
     try t.expectEqual(.running, fixture.bridge.slotState(t.io, 0));
+}
+
+test "stream_timeout_ns applies until the last response byte is sent" {
+    const limit = 1_000_000;
+    for ([_][]const u8{ "close", "keep-alive" }) |connection| {
+        for ([_]bool{ true, false }) |stalled| {
+            const bridge = try t.allocator.create(Bridge);
+            defer t.allocator.destroy(bridge);
+            bridge.initInPlace(.{ .stream_timeout_ns = limit }, classify, inlineHandler, worker, null);
+            bridge.setStreamHandler(streamHandler);
+            const pump = try t.allocator.create(Bridge.PumpType);
+            defer t.allocator.destroy(pump);
+            try pump.initInPlace(t.io, .{});
+            defer pump.deinit();
+            pump.setHttp1KeepAlive(true);
+
+            const cid = try pump.openConn(0);
+            var buf: [1024]u8 = undefined;
+            _ = try pump.feedRaw(cid, try std.fmt.bufPrint(&buf, "GET /order HTTP/1.1\r\nHost: x\r\nConnection: {s}\r\n\r\n", .{connection}), 0);
+            bridge.stepReactor(t.io, pump, 0);
+            bridge.runJob(t.io, bridge.tryPopJob(t.io, 0) orelse return error.MissingJob);
+            // The exchange is over, but its response is still in the pump.
+            bridge.stepReactor(t.io, pump, 0);
+            try t.expectEqual(0, bridge.activeSlotCount(t.io));
+            try t.expectEqual(0, pump.tick(limit - 1));
+            try t.expectEqual(1, pump.activeCount());
+            if (!stalled) while (pump.drainRaw(cid, &buf) != 0) {};
+            // A connection that got its response and stays open is no longer limited.
+            const open: u32 = if (stalled or std.mem.eql(u8, connection, "close")) 0 else 1;
+            _ = pump.tick(limit);
+            try t.expectEqual(open, pump.activeCount());
+        }
+    }
 }
 
 test "bridge Ring keeps order across wraps and tracks what it wrote" {

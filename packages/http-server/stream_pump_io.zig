@@ -1117,6 +1117,7 @@ pub fn Ops(comptime Self: type) type {
                 return;
             }
             clearHttp1Request(slot);
+            slot.response_deadline_ns = null;
             slot.http1_sequence += 1;
         }
 

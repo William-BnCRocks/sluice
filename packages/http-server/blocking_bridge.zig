@@ -1015,6 +1015,9 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
             self.mu.lockUncancelable(io);
             const started = ch.head != null;
             const wants_body = ch.wants_body;
+            // Only `drainCompletions` enters this state, after the worker let go of the slot.
+            const finished = slot.state == .responding;
+            const whole = finished and ch.complete;
             self.mu.unlock(io);
             if (!started) {
                 if (wants_body and ch.continue_pending) {
@@ -1026,9 +1029,15 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                 const head = ch.head.?;
                 const raw = ch.resp.buf[0..head.len];
                 const reusable = head.keep_alive and pump.canKeepAliveHttp1(cid);
-                // A client may send its next request once it has the whole response, so the end
-                // of a reusable response waits until the exchange can finish in the same step.
-                if (reusable and head.body_len == 0 and slot.state != .responding) return;
+                // Until the handler succeeds, the client must not get a whole response: the
+                // handler may still fail, and a client may send its next request at once. So the
+                // end of a response whose length is known waits for the step that finishes it.
+                if (head.body_len == 0 and !whole) {
+                    if (!finished) return;
+                    pump.closeConn(cid);
+                    self.stats.offload_completed += 1;
+                    return self.freeSlot(io, slot_idx);
+                }
                 const begun = if (reusable)
                     pump.beginReusablePushResponseHead(cid, raw, head.chunked, head.bodyless)
                 else
@@ -1038,7 +1047,7 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                     return self.detachStream(io, slot_idx);
                 };
                 ch.head_sent = true;
-                ch.unsent = if (reusable) head.body_len else null;
+                ch.unsent = head.body_len;
                 self.consumeResponse(io, ch, head.len);
             }
 
@@ -1047,7 +1056,7 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                 var bytes: []const u8 = ch.resp.readable();
                 self.mu.unlock(io);
                 if (ch.unsent) |unsent| {
-                    if (slot.state != .responding) bytes = bytes[0..@min(bytes.len, unsent - 1)];
+                    if (!whole) bytes = bytes[0..@min(bytes.len, unsent - 1)];
                 }
                 if (bytes.len == 0) break;
                 const n = pump.pushResponseBytes(cid, 0, bytes) catch {
@@ -1059,8 +1068,9 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                 self.consumeResponse(io, ch, n);
             }
 
-            // Only `drainCompletions` enters this state, after the worker let go of the slot.
-            if (slot.state != .responding) return;
+            if (!finished) return;
+            // The slot is free from here on, so the pump enforces what is left of the time limit.
+            pump.setResponseDeadline(cid, ch.deadline_ns);
             if (!ch.head_sent) {
                 if (ch.body_state != .complete) pump.abortRequestBody(cid, 0);
                 respondWireForMethod(pump, cid, slot.method, switch (ch.body_state) {
@@ -1102,6 +1112,8 @@ pub fn BlockingBridge(comptime limits: BridgeLimits) type {
                     .bytes => |n| {
                         ch.body_received += n;
                         if (ch.body_received > self.cfg.max_stream_body_bytes) {
+                            // Never committed, so `freeSlotLocked` would leave these bytes behind.
+                            std.crypto.secureZero(u8, space[0..n]);
                             ch.body_state = .too_large;
                         } else {
                             ch.body.commit(n);

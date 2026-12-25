@@ -149,6 +149,8 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             close_reason: CloseReason = .response_sent,
             last_activity_ns: i64 = 0,
             request_started_ns: ?i64 = null,
+            /// See `setResponseDeadline`.
+            response_deadline_ns: ?i64 = null,
             body_stream: BodyStreamState = .none,
             req_buf: [req_buf_bytes]u8 = @splat(0),
             req_len: u32 = 0,
@@ -440,6 +442,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                 slot.close_reason = .app_closed;
                 slot.last_activity_ns = 0;
                 slot.request_started_ns = null;
+                slot.response_deadline_ns = null;
                 if (comptime use_h2) {
                     slot.h2_sess = null;
                     slot.h2_cb_ctx = .{};
@@ -1189,6 +1192,13 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             if (now_ns > slot.last_activity_ns) slot.last_activity_ns = now_ns;
         }
 
+        /// Makes `tick` close an HTTP/1 connection whose current response is not fully sent by
+        /// `deadline_ns`. Call it before the response is finished.
+        pub fn setResponseDeadline(self: *Self, conn_id: ConnId, deadline_ns: i64) void {
+            const idx = self.findSlotIndex(conn_id) orelse return;
+            self.slots[idx].response_deadline_ns = deadline_ns;
+        }
+
         pub fn closeConn(self: *Self, conn_id: ConnId) void {
             const idx = self.findSlotIndex(conn_id) orelse return;
             self.releaseSlot(&self.slots[idx], true, .app_closed);
@@ -1277,6 +1287,14 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     self.rr_cursor = @intCast((idx + 1) % max_conns);
                     evicted += 1;
                     continue;
+                }
+                if (slot.response_deadline_ns) |deadline_ns| {
+                    if (now_ns >= deadline_ns) {
+                        self.releaseSlot(slot, true, .request_timeout);
+                        self.rr_cursor = @intCast((idx + 1) % max_conns);
+                        evicted += 1;
+                        continue;
+                    }
                 }
                 // Control traffic must not keep a handshake reservation forever.
                 if (comptime use_h2) {

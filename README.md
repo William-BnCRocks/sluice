@@ -104,6 +104,10 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
   `WriteTimeout`, and `TotalTimeout`. Builds that resolve names with
   `getaddrinfo` (glibc and macOS) report a timeout only after a lookup in
   progress returns.
+- A server can refuse an upload early, for example with `413`. The call then
+  returns that response with `early_upload_response` set and leaves the rest of
+  the body unsent. A success before the whole body was sent fails with
+  `IncompleteUpload`.
 - Redirects are returned, not followed. Each call uses its own connection.
 - `io` must support concurrency, as `std.Io.Threaded` does.
 
@@ -834,7 +838,8 @@ Leave `StreamResponse.content_length` null to send the response chunked.
 `BridgeConfig.max_stream_body_bytes` (64 MiB) caps the request body and
 `stream_timeout_ns` (10 minutes) bounds the exchange. A handler error before
 `respond` becomes an error status. After `respond` it closes the connection, so
-the client sees a truncated response.
+the client sees a truncated response. To make that certain, the last byte of a
+response with a `content_length` is sent only after the handler returns.
 
 For multipart uploads, feed the pieces to `sluice.multipart.Reader`. It accepts
 input split at any byte and returns part headers and data without buffering the
