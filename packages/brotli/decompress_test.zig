@@ -267,6 +267,15 @@ test "output limit is exact and applies before allocation" {
     try testing.expectEqual(error.OutputLimitExceeded, decompress.err.?);
 }
 
+test "expansion limit is exact" {
+    // 10 bytes become 64, a ratio of 6.4.
+    const stream = [_]u8{ 0xe2, 0x07, 0x00, 0x00, 0x44, 0x50, 0xa0, 0x14, 0x80, 0x03 };
+    try expectFailure(error.ExpansionLimitExceeded, &stream, .{ .expansion_floor_bytes = 0, .max_expansion = 6 });
+    const out = try brotli.decompressAlloc(testing.allocator, &stream, .{ .expansion_floor_bytes = 0, .max_expansion = 7 });
+    defer testing.allocator.free(out);
+    try testing.expectEqual(64, out.len);
+}
+
 test "expansion limit stops bombs above the floor only" {
     // 13 bytes become 256 KiB, a ratio of 20164.
     try expectFailure(error.ExpansionLimitExceeded, vector("zeros"), .{ .expansion_floor_bytes = 1024 });

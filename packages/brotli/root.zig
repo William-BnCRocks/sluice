@@ -379,7 +379,7 @@ pub const Decompress = struct {
     fn checkExpansion(self: *const Decompress) Error!void {
         const ratio = self.options.max_expansion;
         if (ratio == 0 or self.produced <= self.options.expansion_floor_bytes) return;
-        if (self.produced / ratio > self.consumed) return error.ExpansionLimitExceeded;
+        if (self.produced > self.consumed *| ratio) return error.ExpansionLimitExceeded;
     }
 
     /// Wraps the ring when it is full and returns where to pause decoding.
