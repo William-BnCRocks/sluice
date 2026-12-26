@@ -326,9 +326,16 @@ pub const Decompress = struct {
         return n;
     }
 
+    /// Takes one decoding step. The only caller of `decode`, so that no output
+    /// of any kind is delivered before the limits are checked.
+    fn advance(self: *Decompress) Error!void {
+        try self.decode();
+        try self.checkLimits();
+    }
+
     /// Decodes until there is output or the state changes. All earlier output
     /// has been delivered, so waiting for input here holds nothing back.
-    fn advance(self: *Decompress) Error!void {
+    fn decode(self: *Decompress) Error!void {
         assert(self.delivered == self.position);
         switch (self.state) {
             .stream_header => try self.readStreamHeader(),
@@ -358,7 +365,6 @@ pub const Decompress = struct {
                     }
                 }
                 if (self.bodyDone()) self.finishMetaBlock();
-                try self.checkExpansion();
             },
             .trailer => {
                 // The rest of the last byte is zero.
@@ -376,7 +382,8 @@ pub const Decompress = struct {
         }
     }
 
-    fn checkExpansion(self: *const Decompress) Error!void {
+    fn checkLimits(self: *const Decompress) Error!void {
+        if (self.produced > self.options.max_output_bytes) return error.OutputLimitExceeded;
         const ratio = self.options.max_expansion;
         if (ratio == 0 or self.produced <= self.options.expansion_floor_bytes) return;
         if (self.produced > self.consumed *| ratio) return error.ExpansionLimitExceeded;

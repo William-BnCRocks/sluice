@@ -276,6 +276,46 @@ test "expansion limit is exact" {
     try testing.expectEqual(64, out.len);
 }
 
+test "expansion limit covers stored meta-blocks" {
+    // A compressed meta-block with 64 bytes, then `B` in a stored one.
+    const bomb = [_]u8{ 0xf0, 0x03, 0x00, 0x00, 0x44, 0x50, 0x88, 0x10, 0x00, 0x00, 0x00, 0x02, 0x42, 0x03 };
+    const decoded: [65]u8 = @as([64]u8, @splat('A')) ++ "B".*;
+    // 14 bytes become 65, a ratio of 4.6. The input used at byte 65 is 13 bytes,
+    // which a ratio of 5 just covers.
+    for ([_]struct { u64, u32, bool }{
+        .{ 65, 1, true },
+        .{ 64, 1, false },
+        .{ 64, 4, false },
+        .{ 64, 5, true },
+    }) |case| {
+        const options: brotli.Options = .{ .expansion_floor_bytes = case[0], .max_expansion = case[1] };
+        if (case[2]) {
+            const out = try brotli.decompressAlloc(testing.allocator, &bomb, options);
+            defer testing.allocator.free(out);
+            try testing.expectEqualStrings(&decoded, out);
+            continue;
+        }
+        var input: Reader = .fixed(&bomb);
+        var decompress: Decompress = .init(&input, testing.allocator, &.{}, options);
+        defer decompress.deinit();
+        var out: [66]u8 = undefined;
+        var w: Io.Writer = .fixed(&out);
+        try testing.expectError(error.ReadFailed, decompress.reader.streamRemaining(&w));
+        try testing.expectEqual(error.ExpansionLimitExceeded, decompress.err.?);
+        try testing.expectEqualStrings(decoded[0..64], w.buffered());
+    }
+    // Stored data alone never expands.
+    var bits: Bits = .{};
+    bits.add(0, 1);
+    bits.storedHeader(200);
+    const text: [200]u8 = @splat('x');
+    bits.addBytes(&text);
+    bits.add(0b11, 2);
+    const out = try brotli.decompressAlloc(testing.allocator, bits.bytes(), .{ .expansion_floor_bytes = 0, .max_expansion = 1 });
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings(&text, out);
+}
+
 test "expansion limit stops bombs above the floor only" {
     // 13 bytes become 256 KiB, a ratio of 20164.
     try expectFailure(error.ExpansionLimitExceeded, vector("zeros"), .{ .expansion_floor_bytes = 1024 });
@@ -344,8 +384,8 @@ test "output inside a meta-block is delivered before waiting for more input" {
     var out: [843]u8 = undefined;
     var w: Io.Writer = .fixed(&out);
     try testing.expectError(error.ReadFailed, decompress.reader.streamRemaining(&w));
-    // All but what the last few bytes of input would add.
-    try testing.expect(w.end > 400);
+    // As much as the reference decoder gets from these 300 bytes.
+    try testing.expectEqual(538, w.end);
     try testing.expectEqualStrings(whole[0..w.end], w.buffered());
 }
 
