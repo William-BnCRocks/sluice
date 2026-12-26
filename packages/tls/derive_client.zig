@@ -3,7 +3,8 @@
 //! decoded and checked by `certificate_policy.zig` first, for an explicit CA
 //! bundle and for the Windows system-root refresh alike. RSA handshake
 //! signatures must be as long as the modulus, and Ed25519 server keys reach
-//! the Ed25519 verifier the audited source already contains.
+//! the Ed25519 verifier the audited source already contains. ECDH multiplies
+//! by its secret scalar in constant time.
 
 const std = @import("std");
 
@@ -168,6 +169,16 @@ const edits = [_]Edit{
         \\                            .certificate => return error.TlsCertificateNotVerified, // sluice
         ,
     },
+    // The ephemeral ECDH scalar is secret. The stock source passes it to
+    // `mulPublic`, which std documents as variable-time and for public scalars.
+    .{
+        .find = "                const mul = pk.p.mulPublic(ks.secp256r1_kp.secret_key.bytes, .big) catch",
+        .replace = "                const mul = pk.p.mul(ks.secp256r1_kp.secret_key.bytes, .big) catch // sluice",
+    },
+    .{
+        .find = "                const mul = pk.p.mulPublic(ks.secp384r1_kp.secret_key.bytes, .big) catch",
+        .replace = "                const mul = pk.p.mul(ks.secp384r1_kp.secret_key.bytes, .big) catch // sluice",
+    },
     .{
         // The audited verifier below has an Ed25519 branch, but the stock key
         // category check rejects the scheme before reaching it.
@@ -269,6 +280,47 @@ const license_header =
     \\
 ;
 
+/// Appended to the derived source, where these tests reach the private
+/// `KeyShare`. The first two vectors are COUNT = 0 of P-256 and P-384 in NIST
+/// CAVP `KAS_ECC_CDH_PrimitiveTest`, the last is from RFC 7748 section 6.1.
+const derived_tests =
+    \\
+    \\test "ECDH known answers" { // sluice
+    \\    const hex = struct {
+    \\        fn hex(comptime text: []const u8) [text.len / 2]u8 {
+    \\            var out: [text.len / 2]u8 = undefined;
+    \\            _ = std.fmt.hexToBytes(&out, text) catch unreachable;
+    \\            return out;
+    \\        }
+    \\    }.hex;
+    \\    var ks: KeyShare = try .init(&@as([176]u8, @splat(7)));
+    \\    ks.secp256r1_kp.secret_key.bytes = hex("7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534");
+    \\    const p256 = hex("04" ++
+    \\        "700c48f77f56584c5cc632ca65640db91b6bacce3a4df6b42ce7cc838833d287" ++
+    \\        "db71e509e3fd9b060ddb20ba5c51dcc5948d46fbf640dfe0441782cab85fa4ac");
+    \\    try ks.exchange(.secp256r1, &p256);
+    \\    try std.testing.expectEqualSlices(u8, &hex("46fc62106420ff012e54a434fbdd2d25ccc5852060561e68040dd7778997bd7b"), ks.getSharedSecret().?);
+    \\    ks.secp384r1_kp.secret_key.bytes = hex("3cc3122a68f0d95027ad38c067916ba0eb8c38894d22e1b1" ++
+    \\        "5618b6818a661774ad463b205da88cf699ab4d43c9cf98a1");
+    \\    const p384 = hex("04" ++
+    \\        "a7c76b970c3b5fe8b05d2838ae04ab47697b9eaf52e764592efda27fe7513272734466b400091adbf2d68c58e0c50066" ++
+    \\        "ac68f19f2e1cb879aed43a9969b91a0839c4c38a49749b661efedf243451915ed0905a32b060992b468c64766fc8437a");
+    \\    try ks.exchange(.secp384r1, &p384);
+    \\    try std.testing.expectEqualSlices(u8, &hex("5f9d29dc5e31a163060356213669c8ce132e22f57c9a04f4" ++
+    \\        "0ba7fcead493b457e5621e766c40a2e3d4d6a04b25e533f1"), ks.getSharedSecret().?);
+    \\    ks.x25519_kp.secret_key = hex("5dab087e624a8a4b79e17f8b83800ee6" ++ "6f3bb1292618b6fd1c2f8b27ff88e0eb");
+    \\    try ks.exchange(.x25519, &hex("8520f0098930a754748b7ddcb43ef75a" ++ "0dbf3a0d26381af4eba4a98eaa9b4e6a"));
+    \\    try std.testing.expectEqualSlices(u8, &hex("4a5d9d5ba4ce2de1728e3bf480350f25" ++ "e07e21c947d19e3376f09b3c1e161742"), ks.getSharedSecret().?);
+    \\    // Points off the curve and zero scalars never produce a secret.
+    \\    var off = p256;
+    \\    off[64] ^= 1;
+    \\    try std.testing.expectError(error.TlsDecryptFailure, ks.exchange(.secp256r1, &off));
+    \\    ks.secp256r1_kp.secret_key.bytes = @splat(0);
+    \\    try std.testing.expectError(error.TlsDecryptFailure, ks.exchange(.secp256r1, &p256));
+    \\}
+    \\
+;
+
 pub const DeriveError = error{ UnauditedSource, EditNotUnique } || std.mem.Allocator.Error;
 
 /// Returns the derived source, owned by `gpa`. `diagnostic` receives the
@@ -297,6 +349,7 @@ pub fn derive(gpa: std.mem.Allocator, source: []const u8, diagnostic: *[Sha256.d
         rest = rest[at + edit.find.len ..];
     }
     try out.appendSlice(gpa, rest);
+    try out.appendSlice(gpa, derived_tests);
     return out.toOwnedSlice(gpa);
 }
 
@@ -382,4 +435,9 @@ test "the compiler's std client derives with a single guarded certificate path" 
     // RSA handshake signatures are length-checked before the fixed-size copy.
     try std.testing.expectEqual(@as(usize, 1), count(derived, "RsaSignature.fromBytes("));
     try std.testing.expectEqual(@as(usize, 1), count(derived, "if (!policy.rsaHandshakeSignature(modulus_len, encoded_sig.len))"));
+    // No secret scalar reaches the variable-time multiplication.
+    try std.testing.expectEqual(@as(usize, 2), count(source, "mulPublic"));
+    try std.testing.expectEqual(@as(usize, 0), count(derived, "mulPublic"));
+    try std.testing.expectEqual(@as(usize, 1), count(derived, "pk.p.mul(ks.secp256r1_kp.secret_key.bytes, .big)"));
+    try std.testing.expectEqual(@as(usize, 1), count(derived, "pk.p.mul(ks.secp384r1_kp.secret_key.bytes, .big)"));
 }

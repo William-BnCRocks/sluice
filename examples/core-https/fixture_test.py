@@ -148,9 +148,15 @@ ROUTES = {
 class Fixture:
     """Single-threaded HTTPS responder that records every connection it accepts."""
 
-    def __init__(self, cert, key):
+    def __init__(self, cert, key, group=None, version=None):
         # `cert` may hold the leaf followed by the intermediates the server sends.
+        # `group` and `version` restrict the server to one key exchange group
+        # and one TLS version.
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        if group:
+            self.context.set_ecdh_curve(group)
+        if version:
+            self.context.minimum_version = self.context.maximum_version = version
         self.context.load_cert_chain(str(cert), str(key))
         self.context.sni_callback = self._sni
         self.lock = Lock()
@@ -422,6 +428,14 @@ def main():
             print("accepted: CA -> Ed25519 server (TLS 1.3 CertificateVerify)")
             rejected("Ed25519 server under an unrelated CA", HOST, other_ca, "TlsCertificateNotVerified",
                      server=ed_server)
+
+            # Each NIST curve carries a key exchange in both protocol versions.
+            chain = directory / "chain.chain.pem"
+            for group in ("prime256v1", "secp384r1"):
+                for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+                    with Fixture(chain, chain_key, group, version) as server:
+                        accepted("/hello", "GET /hello HTTP/1.1", hello(server), server=server)
+                    print(f"accepted: ECDH over {group}, {version.name}")
 
             # Certificate paths through an intermediate CA, matching the oracle above.
             accepted("/hello", "GET /hello HTTP/1.1", hello(chain_server), server=chain_server)
