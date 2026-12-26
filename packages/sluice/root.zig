@@ -1,4 +1,4 @@
-//! sluice: Unified umbrella module re-exporting all 13 composable networking
+//! sluice: Unified umbrella module re-exporting the composable networking
 //! packages plus top-level ergonomic aliases for downstream Zig consumers.
 
 const std = @import("std");
@@ -9,6 +9,7 @@ pub const core_io = @import("core_io");
 pub const tls = @import("tls");
 pub const pki = @import("pki");
 pub const http_framing = @import("http_framing");
+pub const brotli = @import("brotli");
 pub const http_wire = @import("http_wire");
 pub const http_middleware = @import("http_middleware");
 pub const acme = @import("acme");
