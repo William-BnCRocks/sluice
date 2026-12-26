@@ -77,8 +77,8 @@ const Origin = struct {
     }
 
     fn finish(self: *Origin) void {
-        // The client may stop reading early, which can fail the write.
-        self.task.await(testing.io) catch {};
+        // The client may never have connected, or have stopped reading early.
+        self.task.cancel(testing.io) catch {};
         self.server.deinit(testing.io);
         testing.allocator.free(self.response);
     }
@@ -98,11 +98,15 @@ const Origin = struct {
     }
 
     fn fetch(self: *Origin, options: root.FetchOptions, response_buf: []u8) anyerror!root.ClientResponse {
+        return self.fetchWith(testing.io, options, response_buf);
+    }
+
+    fn fetchWith(self: *Origin, io: Io, options: root.FetchOptions, response_buf: []u8) anyerror!root.ClientResponse {
         var url_buf: [64]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{self.server.socket.address.getPort()});
         var with = options;
         with.ssrf_policy.allow_loopback = true;
-        return root.fetch(testing.io, testing.allocator, url, with, response_buf);
+        return root.fetch(io, testing.allocator, url, with, response_buf);
     }
 };
 
@@ -454,16 +458,17 @@ const Script = struct {
 };
 
 test "a cancellation after the last output is reported" {
-    // The read that finds the end of the stream follows the gzip footer.
-    const message = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n" ++ hello_gz;
-    for ([_]bool{ false, true }) |cancel| {
-        var script: Script = .{ .data = message, .size = 4096, .cancel_at_end = cancel };
+    // The read that finds the end of the stream follows the gzip footer. After
+    // that of an empty body the decoder has no more work, and no more checks.
+    const head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n";
+    for ([_][2][]const u8{ .{ head ++ hello_gz, hello }, .{ head, "" } }) |case| for ([_]bool{ false, true }) |cancel| {
+        var script: Script = .{ .data = case[0], .size = 4096, .cancel_at_end = cancel };
         var scratch: [1024]u8 = undefined;
         var response_buf: [1024]u8 = undefined;
         const result = root.executeOnTransport(script.transport(), .{ .content_decoding = .{ .gpa = testing.allocator } }, &scratch, &response_buf);
-        if (cancel) try testing.expectError(error.Canceled, result) else try testing.expectEqualStrings(hello, (try result).body);
+        if (cancel) try testing.expectError(error.Canceled, result) else try testing.expectEqualStrings(case[1], (try result).body);
         try testing.expect(script.ended);
-    }
+    };
 }
 
 test "activity is checked while received data gives no output" {
@@ -484,15 +489,36 @@ test "activity is checked while received data gives no output" {
     try testing.expect(script.checks > runs);
 }
 
+/// `testing.io` with a clock that a test can move forward.
+const Clock = struct {
+    var vtable: Io.VTable = undefined;
+    var ahead_ns: std.atomic.Value(i64) = .init(0);
+
+    fn init() Io {
+        vtable = testing.io.vtable.*;
+        vtable.now = now;
+        ahead_ns.store(0, .monotonic);
+        return .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    }
+
+    fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+        const real = testing.io.vtable.now(userdata, clock);
+        return .{ .nanoseconds = real.nanoseconds + ahead_ns.load(.monotonic) };
+    }
+};
+
 /// Writer that holds the first piece of a body until the exchange has to end,
 /// as slow decoding of received data would.
 const Holding = struct {
     writer: Io.Writer,
-    until: enum { canceled, deadline },
+    until: enum { canceled, clock },
     entered: Io.Event = .unset,
+    /// The exchange had to end while the writer held the piece.
+    due: bool = false,
     written: usize = 0,
 
-    const total_timeout_ms = 60;
+    /// Ends a test that would otherwise wait forever.
+    const patience: Io.Clock.Duration = .{ .raw = .fromSeconds(60), .clock = .awake };
 
     fn init(until: @FieldType(Holding, "until")) Holding {
         return .{ .writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } }, .until = until };
@@ -517,38 +543,52 @@ const Holding = struct {
         self.entered.set(io);
         switch (self.until) {
             // Leaves the request pending for the client to notice.
-            .canceled => while (true) {
-                io.checkCancel() catch {
-                    io.recancel();
-                    break;
-                };
-                std.atomic.spinLoopHint();
-            },
-            // Hides the request, so that only the clock tells.
-            .deadline => {
-                _ = io.swapCancelProtection(.blocked);
+            .canceled => {
                 const start = Io.Clock.awake.now(io);
-                while (start.durationTo(Io.Clock.awake.now(io)).toMilliseconds() <= total_timeout_ms) std.atomic.spinLoopHint();
+                while (start.durationTo(Io.Clock.awake.now(io)).nanoseconds < patience.raw.nanoseconds) {
+                    io.checkCancel() catch {
+                        io.recancel();
+                        self.due = true;
+                        break;
+                    };
+                    std.atomic.spinLoopHint();
+                }
+            },
+            // Only the clock tells: the caller of the exchange still waits.
+            .clock => {
+                Clock.ahead_ns.store(2 * std.time.ns_per_hour, .monotonic);
+                self.due = true;
             },
         }
         return n;
     }
+
+    /// Nothing was decoded after the exchange had to end.
+    fn expectStopped(self: *const Holding) !void {
+        try testing.expect(self.entered.isSet());
+        try testing.expect(self.due);
+        try testing.expectEqual(1, self.written);
+    }
 };
 
 test "fetch ends at the total timeout while it decodes received data" {
-    for ([_]Holding{ .init(.canceled), .init(.deadline) }) |initial| {
-        var holding = initial;
+    for ([_]struct { Holding, u32 }{
+        // Ample time to reach the sink, which then waits for the real timeout.
+        .{ .init(.canceled), 3_000 },
+        .{ .init(.clock), std.time.ms_per_hour },
+    }) |case| {
+        var holding = case[0];
         var origin: Origin = undefined;
         try origin.start("200 OK", "Content-Encoding: gzip\r\n", hello_gz, .fixed);
         defer origin.finish();
         var response_buf: [1024]u8 = undefined;
-        try testing.expectError(error.TotalTimeout, origin.fetch(.{
+        const result = origin.fetchWith(Clock.init(), .{
             .content_decoding = .{},
             .response_sink = holding.sink(),
-            .total_timeout_ms = Holding.total_timeout_ms,
-        }, &response_buf));
-        // Nothing was decoded after it.
-        try testing.expectEqual(1, holding.written);
+            .total_timeout_ms = case[1],
+        }, &response_buf);
+        try holding.expectStopped();
+        try testing.expectError(error.TotalTimeout, result);
     }
 }
 
@@ -565,9 +605,17 @@ test "canceling the caller ends a fetch that decodes received data" {
         .total_timeout_ms = 0,
         .read_timeout_ms = 0,
     }, &response_buf });
-    holding.entered.waitUncancelable(io);
-    try testing.expectError(error.Canceled, task.cancel(io));
-    try testing.expectEqual(1, holding.written);
+    const entered = holding.entered.waitTimeout(io, .{ .duration = Holding.patience });
+    const result = task.cancel(io);
+    try entered;
+    try holding.expectStopped();
+    try testing.expectError(error.Canceled, result);
+}
+
+test "an origin that nobody connects to can be finished" {
+    var origin: Origin = undefined;
+    try origin.start("200 OK", "", "", .fixed);
+    origin.finish();
 }
 
 test "a connection that ends early is incomplete and not a coding error" {

@@ -416,7 +416,8 @@ test "a failing source is not a truncated body" {
     }
 }
 
-/// Source that counts the calls of `Decoder.check` and fails one of them.
+/// Source that counts the calls of `Decoder.check` and fails one of them. The
+/// calls after it pass.
 const Checked = struct {
     reader: Reader,
     data: Reader,
@@ -435,9 +436,36 @@ const Checked = struct {
     fn check(r: *Reader) error{ReadFailed}!void {
         const self: *Checked = @alignCast(@fieldParentPtr("reader", r));
         self.calls += 1;
-        if (self.calls >= self.fail_at) return error.ReadFailed;
+        if (self.calls == self.fail_at) return error.ReadFailed;
     }
 };
+
+test "a failed check ends decoding for good" {
+    const rows = try rowsAlloc();
+    defer testing.allocator.free(rows);
+    for ([_]struct { []const u8, []const Coding }{
+        .{ rows, &.{} },
+        .{ vector("rows.gz"), &.{.gzip} },
+        .{ vector("rows.zst"), &.{.zstd} },
+        .{ vector("rows.br"), &.{.br} },
+        .{ vector("rows.gz.br"), &.{ .gzip, .br } },
+    }) |case| for (1..4) |fail_at| {
+        var input: Checked = .init(case[0]);
+        input.fail_at = fail_at;
+        const decoder: *Decoder = try .create(testing.allocator, &input.reader, case[1], .{});
+        defer decoder.destroy();
+        decoder.check = Checked.check;
+        var w: Writer.Allocating = .init(testing.allocator);
+        defer w.deinit();
+        try testing.expectError(error.ReadFailed, decoder.reader.streamRemaining(&w.writer));
+        const written = w.written().len;
+        try testing.expectEqualSlices(u8, rows[0..written], w.written());
+        for (0..3) |_| try testing.expectError(error.ReadFailed, decoder.reader.stream(&w.writer, .unlimited));
+        try testing.expectEqual(written, w.written().len);
+        try testing.expectEqual(error.ReadFailed, decoder.err.?);
+        try testing.expectEqual(fail_at, input.calls);
+    };
+}
 
 test "work without output is interrupted" {
     const size = 1 << 20;
@@ -446,6 +474,7 @@ test "work without output is interrupted" {
     const empty_gzip = [_]u8{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255, 3, 0 } ++ zeros(8);
     for ([_]struct { []const u8, Coding }{
         .{ &.{ 0, 0, 0, 0xff, 0xff }, .deflate }, // empty stored blocks
+        .{ &.{ 0x02, 0x08, 0x20, 0x80, 0 }, .deflate }, // four empty fixed blocks
         .{ &empty_gzip, .gzip },
         .{ "\x50\x2a\x4d\x18\x00\x00\x00\x00", .zstd }, // empty skippable frames
         .{ "\x28\xb5\x2f\xfd\x20\x00\x01\x00\x00", .zstd }, // empty frames

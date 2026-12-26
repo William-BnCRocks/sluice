@@ -188,6 +188,14 @@ pub const Decoder = struct {
 
     fn stream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
         const self: *Decoder = @alignCast(@fieldParentPtr("reader", r));
+        if (self.err != null) return error.ReadFailed;
+        return self.decode(w, limit) catch |err| {
+            if (err == error.ReadFailed and self.err == null) self.err = error.ReadFailed;
+            return err;
+        };
+    }
+
+    fn decode(self: *Decoder, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
         if (self.layers_len != 0) return self.layers[self.layers_len - 1].reader.stream(w, limit);
         // Without a coding only the output limit applies.
         const input = &self.source.reader;
