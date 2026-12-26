@@ -216,8 +216,9 @@ fn workerH3(ctx: WorkerCtx) void {
             .verify_peer = ctx.verify_peer,
             .insecure_skip_verify = !ctx.verify_peer,
             .client_ctx = ctx.h3_ctx,
-        }) catch {
+        }) catch |err| {
             _ = g_errors.fetchAdd(1, .monotonic);
+            if (err == error.Canceled) break;
             continue;
         };
         const t1 = std.Io.Clock.awake.now(ctx.io);

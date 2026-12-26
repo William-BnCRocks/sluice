@@ -16,16 +16,6 @@ const randCb = wire.randCb;
 const getNewCidCb = wire.getNewCidCb;
 const alpnSelectH3 = wire.alpnSelectH3;
 const generateSelfSignedP256 = wire.generateSelfSignedP256;
-const makeH3Nv = wire.makeH3Nv;
-const h3SrvRecvHeader = wire.h3SrvRecvHeader;
-const h3SrvEndStream = wire.h3SrvEndStream;
-const h3CliRecvHeader = wire.h3CliRecvHeader;
-const h3CliRecvData = wire.h3CliRecvData;
-const h3CliEndStream = wire.h3CliEndStream;
-const quicRecvStreamData = wire.quicRecvStreamData;
-const quicAckedStreamDataOffset = wire.quicAckedStreamDataOffset;
-const responseStreamClosed = wire.responseStreamClosed;
-const streamCreditExtended = wire.streamCreditExtended;
 const bindH3ControlStreams = wire.bindH3ControlStreams;
 const accountStreamWrite = wire.accountStreamWrite;
 const flushPeerToUdp = wire.flushPeerToUdp;
@@ -59,6 +49,8 @@ const initH3ClientContext = client.initH3ClientContext;
 const deinitH3ClientContext = client.deinitH3ClientContext;
 const h3GetOverUdp = client.h3GetOverUdp;
 const h3GetWithOptions = client.h3GetWithOptions;
+
+const healthz_request = @import("quic_h3_test.zig").healthz_request;
 
 test "serveH3WithSource isolates a stalled QUIC peer from a healthy peer and exits on quota" {
     if (!build_options.enable_quic) return;
@@ -259,8 +251,7 @@ test "serveOneH3WithSource drains a concurrent healthy peer with 8 SCIDs after a
     cli_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     cli_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     cli_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
-    cli_cbs.recv_stream_data = quicRecvStreamData;
-    cli_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+    wire.setStreamCallbacks(&cli_cbs);
 
     var settings = std.mem.zeroes(c.ngtcp2_settings);
     c.ngtcp2_settings_default(&settings);
@@ -293,16 +284,8 @@ test "serveOneH3WithSource drains a concurrent healthy peer with 8 SCIDs after a
     defer c.ngtcp2_conn_del(peer_a.conn);
     c.ngtcp2_conn_set_tls_native_handle(peer_a.conn, peer_a.ssl);
 
-    var h3_cbs = std.mem.zeroes(c.nghttp3_callbacks);
-    h3_cbs.recv_header = h3CliRecvHeader;
-    h3_cbs.recv_data = h3CliRecvData;
-    h3_cbs.end_stream = h3CliEndStream;
-    var h3_settings = std.mem.zeroes(c.nghttp3_settings);
-    c.nghttp3_settings_default(&h3_settings);
-    if (c.nghttp3_conn_client_new(&peer_a.h3, &h3_cbs, &h3_settings, null, &peer_a) != 0) {
-        return error.H3ClientInitFailed;
-    }
-    defer c.nghttp3_conn_del(peer_a.h3);
+    try peer_a.initH3();
+    defer peer_a.deinitH3();
 
     var tx_buf: [1452]u8 = undefined;
     var rx_buf: [2048]u8 = undefined;
@@ -350,13 +333,7 @@ test "serveOneH3WithSource drains a concurrent healthy peer with 8 SCIDs after a
         if (peer_a.h3_bound and !req_submitted) {
             var sid: i64 = -1;
             try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_bidi_stream(peer_a.conn, &sid, null));
-            const nvs = [_]c.nghttp3_nv{
-                makeH3Nv(":method", "GET"),
-                makeH3Nv(":scheme", "https"),
-                makeH3Nv(":authority", "localhost"),
-                makeH3Nv(":path", "/healthz"),
-            };
-            try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_submit_request(peer_a.h3, sid, &nvs, nvs.len, null, null));
+            try peer_a.sendRequest(sid, &healthz_request);
             req_submitted = true;
         }
         try flushPeerToUdp(io, &peer_a, &cli_a, srv_addr, now_ns);
@@ -775,8 +752,7 @@ test "serveH3WithSource keeps an active handshake intact when a corrupted Initia
     cli_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     cli_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     cli_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
-    cli_cbs.recv_stream_data = quicRecvStreamData;
-    cli_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+    wire.setStreamCallbacks(&cli_cbs);
 
     var settings = std.mem.zeroes(c.ngtcp2_settings);
     c.ngtcp2_settings_default(&settings);
@@ -808,14 +784,8 @@ test "serveH3WithSource keeps an active handshake intact when a corrupted Initia
     defer c.ngtcp2_conn_del(peer_a.conn);
     c.ngtcp2_conn_set_tls_native_handle(peer_a.conn, peer_a.ssl);
 
-    var h3_cbs = std.mem.zeroes(c.nghttp3_callbacks);
-    h3_cbs.recv_header = h3CliRecvHeader;
-    h3_cbs.recv_data = h3CliRecvData;
-    h3_cbs.end_stream = h3CliEndStream;
-    var h3_settings = std.mem.zeroes(c.nghttp3_settings);
-    c.nghttp3_settings_default(&h3_settings);
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_client_new(&peer_a.h3, &h3_cbs, &h3_settings, null, &peer_a));
-    defer c.nghttp3_conn_del(peer_a.h3);
+    try peer_a.initH3();
+    defer peer_a.deinitH3();
 
     var tx_buf: [1452]u8 = undefined;
     var rx_buf: [2048]u8 = undefined;
@@ -908,13 +878,7 @@ test "serveH3WithSource keeps an active handshake intact when a corrupted Initia
         if (peer_a.h3_bound and !req_submitted) {
             var sid: i64 = -1;
             try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_bidi_stream(peer_a.conn, &sid, null));
-            const nvs = [_]c.nghttp3_nv{
-                makeH3Nv(":method", "GET"),
-                makeH3Nv(":scheme", "https"),
-                makeH3Nv(":authority", "localhost"),
-                makeH3Nv(":path", "/healthz"),
-            };
-            try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_submit_request(peer_a.h3, sid, &nvs, nvs.len, null, null));
+            try peer_a.sendRequest(sid, &healthz_request);
             req_submitted = true;
         }
         try flushPeerToUdp(io, &peer_a, &cli_a, srv_addr, now_ns);
@@ -1008,8 +972,7 @@ test "serveH3WithSource protects an active handshake under rotating-port Initial
     cli_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     cli_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     cli_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
-    cli_cbs.recv_stream_data = quicRecvStreamData;
-    cli_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+    wire.setStreamCallbacks(&cli_cbs);
 
     var settings = std.mem.zeroes(c.ngtcp2_settings);
     c.ngtcp2_settings_default(&settings);
@@ -1041,14 +1004,8 @@ test "serveH3WithSource protects an active handshake under rotating-port Initial
     defer c.ngtcp2_conn_del(peer_a.conn);
     c.ngtcp2_conn_set_tls_native_handle(peer_a.conn, peer_a.ssl);
 
-    var h3_cbs = std.mem.zeroes(c.nghttp3_callbacks);
-    h3_cbs.recv_header = h3CliRecvHeader;
-    h3_cbs.recv_data = h3CliRecvData;
-    h3_cbs.end_stream = h3CliEndStream;
-    var h3_settings = std.mem.zeroes(c.nghttp3_settings);
-    c.nghttp3_settings_default(&h3_settings);
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_client_new(&peer_a.h3, &h3_cbs, &h3_settings, null, &peer_a));
-    defer c.nghttp3_conn_del(peer_a.h3);
+    try peer_a.initH3();
+    defer peer_a.deinitH3();
 
     var tx_buf: [1452]u8 = undefined;
     var rx_buf: [2048]u8 = undefined;
@@ -1085,13 +1042,7 @@ test "serveH3WithSource protects an active handshake under rotating-port Initial
         if (peer_a.h3_bound and !req_submitted) {
             var sid: i64 = -1;
             try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_bidi_stream(peer_a.conn, &sid, null));
-            const nvs = [_]c.nghttp3_nv{
-                makeH3Nv(":method", "GET"),
-                makeH3Nv(":scheme", "https"),
-                makeH3Nv(":authority", "localhost"),
-                makeH3Nv(":path", "/healthz"),
-            };
-            try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_submit_request(peer_a.h3, sid, &nvs, nvs.len, null, null));
+            try peer_a.sendRequest(sid, &healthz_request);
             req_submitted = true;
         }
         try flushPeerToUdp(io, &peer_a, &cli_a, srv_addr, now_ns);

@@ -1,5 +1,5 @@
 //! quic_h3: Full bidirectional QUIC v1 (RFC 9000, ngtcp2 + ngtcp2_crypto_boringssl)
-//! handshake + HTTP/3 (RFC 9114, nghttp3) GET /healthz -> 200 ok-h3 exchange
+//! handshake + HTTP/3 (RFC 9114, h3_session) GET /healthz -> 200 ok-h3 exchange
 //! over in-memory QUIC UDP datagrams using one shared AWS-LC build.
 
 const std = @import("std");
@@ -8,6 +8,9 @@ const build_options = @import("build_options");
 const tls = @import("tls");
 const c_cores = @import("c_cores.zig");
 const c = c_cores.c;
+const h3_session = @import("http_framing").h3_session;
+
+pub const Field = h3_session.Field;
 
 /// Optional response storage retained until the QUIC sender releases the stream.
 pub const OwnedBody = struct { bytes: []const u8, ctx: *anyopaque, release: *const fn (*anyopaque) void };
@@ -49,27 +52,26 @@ pub const H3Request = struct {
 
 pub const H3RequestFn = *const fn (?*anyopaque, H3Request, *[8]u8, []u8) H3DispatchResult;
 
+/// One request field kept until the request ends, or the fact that it came twice.
 pub const RequestField = struct {
-    buffer: ?*c.nghttp3_rcbuf = null,
+    bytes: ?[]u8 = null,
     duplicate: bool = false,
 
-    fn set(self: *RequestField, field: *c.nghttp3_rcbuf) void {
-        if (self.buffer != null) {
+    /// The session bounds the field, so the copy is bounded too.
+    fn set(self: *RequestField, bytes: []const u8) error{OutOfMemory}!void {
+        if (self.bytes != null) {
             self.duplicate = true;
             return;
         }
-        c.nghttp3_rcbuf_incref(field);
-        self.buffer = field;
+        self.bytes = try std.heap.c_allocator.dupe(u8, bytes);
     }
 
     fn value(self: RequestField) ?[]const u8 {
-        if (self.duplicate) return null;
-        const bytes = c.nghttp3_rcbuf_get_buf(self.buffer orelse return null);
-        return bytes.base[0..bytes.len];
+        return if (self.duplicate) null else self.bytes;
     }
 
     pub fn deinit(self: *RequestField) void {
-        if (self.buffer) |buffer| c.nghttp3_rcbuf_decref(buffer);
+        if (self.bytes) |bytes| std.heap.c_allocator.free(bytes);
         self.* = .{};
     }
 };
@@ -77,16 +79,20 @@ pub const RequestField = struct {
 pub const PeerCtx = struct {
     io: ?std.Io = null,
     conn: ?*c.ngtcp2_conn = null,
-    h3: ?*c.nghttp3_conn = null,
+    h3: ?*h3_session.Connection = null,
     ssl: ?*c.SSL = null,
     conn_ref: c.ngtcp2_crypto_conn_ref = undefined,
     is_server: bool = false,
     h3_bound: bool = false,
+    /// The connection window, not a stream's, stopped the last write.
+    connection_blocked: bool = false,
 
     dispatch_fn: ?H3DispatchFn = null,
     request_fn: ?H3RequestFn = null,
     dispatch_ctx: ?*anyopaque = null,
     request_stream: ?i64 = null,
+    /// The request stream was reset, so no response will finish it.
+    request_failed: bool = false,
     invalid_target: bool = false,
     authority: RequestField = .{},
     host: RequestField = .{},
@@ -115,6 +121,27 @@ pub const PeerCtx = struct {
     resp_done: bool = false,
     resp_body_overflow: bool = false,
     discard_body: bool = false,
+    /// The response stream failed, or the server will not process the request.
+    resp_failed: bool = false,
+
+    pub fn initH3(peer: *PeerCtx) error{OutOfMemory}!void {
+        // The transport admits one request stream per connection.
+        peer.h3 = try h3_session.Connection.create(std.heap.c_allocator, if (peer.is_server) .server else .client, .{});
+    }
+
+    pub fn deinitH3(peer: *PeerCtx) void {
+        if (peer.h3) |h3| h3.destroy();
+        peer.h3 = null;
+        for ([_]*RequestField{ &peer.authority, &peer.host, &peer.authorization, &peer.traceparent, &peer.fetch_site, &peer.origin }) |field| {
+            field.deinit();
+        }
+    }
+
+    /// Sends a request without a body on a stream that the transport opened.
+    pub fn sendRequest(peer: *PeerCtx, stream_id: i64, fields: []const Field) h3_session.OpenError!void {
+        try peer.h3.?.sendRequest(@intCast(stream_id), fields, true);
+        peer.request_stream = stream_id;
+    }
 };
 
 pub fn getConnRef(conn_ref: [*c]c.ngtcp2_crypto_conn_ref) callconv(.c) ?*c.ngtcp2_conn {
@@ -190,33 +217,7 @@ pub fn generateSelfSignedP256() !struct { pkey: *c.EVP_PKEY, cert: *c.X509 } {
     return .{ .pkey = pkey, .cert = cert };
 }
 
-pub fn makeH3Nv(name: []const u8, value: []const u8) c.nghttp3_nv {
-    return .{
-        .name = @constCast(name.ptr),
-        .value = @constCast(value.ptr),
-        .namelen = name.len,
-        .valuelen = value.len,
-        .flags = c.NGHTTP3_NV_FLAG_NONE,
-    };
-}
-
-pub fn h3SrvRecvHeader(
-    _: ?*c.nghttp3_conn,
-    stream_id: i64,
-    _: i32,
-    name: ?*c.nghttp3_rcbuf,
-    value: ?*c.nghttp3_rcbuf,
-    _: u8,
-    conn_user_data: ?*anyopaque,
-    _: ?*anyopaque,
-) callconv(.c) c_int {
-    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
-    const nbuf = c.nghttp3_rcbuf_get_buf(name);
-    const vbuf = c.nghttp3_rcbuf_get_buf(value);
-    if (peer.request_stream == null) peer.request_stream = stream_id;
-    if (peer.request_stream.? != stream_id or peer.response_submitted) return 0;
-    const key = nbuf.base[0..nbuf.len];
-    const val = vbuf.base[0..vbuf.len];
+fn storeRequestField(peer: *PeerCtx, key: []const u8, val: []const u8) error{OutOfMemory}!void {
     if (std.mem.eql(u8, key, ":method")) {
         if (val.len == 0 or val.len > peer.req_method.len) {
             peer.invalid_target = true;
@@ -232,16 +233,15 @@ pub fn h3SrvRecvHeader(
             peer.req_path_len = val.len;
         }
     } else if (peer.request_fn != null) {
-        if (std.mem.eql(u8, key, ":authority")) peer.authority.set(value.?);
-        if (std.mem.eql(u8, key, "host")) peer.host.set(value.?);
-        if (std.mem.eql(u8, key, "authorization")) peer.authorization.set(value.?);
-        if (std.mem.eql(u8, key, "traceparent")) peer.traceparent.set(value.?);
-        if (std.mem.eql(u8, key, "sec-fetch-site")) peer.fetch_site.set(value.?);
-        if (std.mem.eql(u8, key, "origin")) peer.origin.set(value.?);
+        if (std.mem.eql(u8, key, ":authority")) try peer.authority.set(val);
+        if (std.mem.eql(u8, key, "host")) try peer.host.set(val);
+        if (std.mem.eql(u8, key, "authorization")) try peer.authorization.set(val);
+        if (std.mem.eql(u8, key, "traceparent")) try peer.traceparent.set(val);
+        if (std.mem.eql(u8, key, "sec-fetch-site")) try peer.fetch_site.set(val);
+        if (std.mem.eql(u8, key, "origin")) try peer.origin.set(val);
         if (std.mem.eql(u8, key, "access-control-request-method")) peer.preflight = true;
         if (std.mem.eql(u8, key, "early-data") and std.mem.eql(u8, val, "1")) peer.early_data = true;
     }
-    return 0;
 }
 
 pub fn responseBody(peer: *const PeerCtx) []const u8 {
@@ -251,34 +251,44 @@ pub fn responseBody(peer: *const PeerCtx) []const u8 {
         "ok-h3";
 }
 
-pub fn h3SrvReadData(
-    _: ?*c.nghttp3_conn,
-    _: i64,
-    vec: [*c]c.nghttp3_vec,
-    veccnt: usize,
-    pflags: [*c]u32,
-    conn_user_data: ?*anyopaque,
-    _: ?*anyopaque,
-) callconv(.c) isize {
-    if (veccnt == 0) return 0;
-    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
-    const body = responseBody(peer);
-    vec[0].base = @constCast(body.ptr);
-    vec[0].len = body.len;
-    pflags.* |= c.NGHTTP3_DATA_FLAG_EOF;
-    return 1;
-}
-
-pub fn responseStreamClosed(_: ?*c.ngtcp2_conn, _: u32, stream_id: i64, _: u64, ctx: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+pub fn quicStreamClosed(_: ?*c.ngtcp2_conn, _: u32, stream_id: i64, _: u64, ctx: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
     const peer: *PeerCtx = @ptrCast(@alignCast(ctx.?));
     if (peer.request_stream == stream_id) peer.response_stream_closed = true;
+    const h3 = peer.h3 orelse return 0;
+    h3.streamClosed(@intCast(stream_id)) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    return 0;
+}
+
+pub fn quicStreamReset(_: ?*c.ngtcp2_conn, stream_id: i64, _: u64, _: u64, ctx: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+    const peer: *PeerCtx = @ptrCast(@alignCast(ctx.?));
+    const h3 = peer.h3 orelse return 0;
+    const incomplete = h3.peerReset(@intCast(stream_id)) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    if (incomplete) failStream(peer, stream_id, .request_cancelled) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    return 0;
+}
+
+/// ngtcp2 resets the stream itself. A critical stream must not end that way.
+pub fn quicStopSending(_: ?*c.ngtcp2_conn, stream_id: i64, _: u64, ctx: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+    const peer: *PeerCtx = @ptrCast(@alignCast(ctx.?));
+    const h3 = peer.h3 orelse return 0;
+    h3.writeShut(@intCast(stream_id)) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
     return 0;
 }
 
 pub fn streamCreditExtended(_: ?*c.ngtcp2_conn, stream_id: i64, _: u64, ctx: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
     const peer: *PeerCtx = @ptrCast(@alignCast(ctx.?));
-    if (peer.h3) |h3| _ = c.nghttp3_conn_unblock_stream(h3, stream_id);
+    if (peer.h3) |h3| h3.unblocked(@intCast(stream_id));
     return 0;
+}
+
+/// Installs the callbacks that connect ngtcp2 streams to the HTTP/3 session.
+pub fn setStreamCallbacks(cbs: *c.ngtcp2_callbacks) void {
+    cbs.recv_stream_data = quicRecvStreamData;
+    cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+    cbs.stream_close = quicStreamClosed;
+    cbs.stream_reset = quicStreamReset;
+    cbs.recv_stop_sending = quicStopSending;
+    cbs.extend_max_stream_data = streamCreditExtended;
 }
 
 fn requestAuthority(authority: ?[]const u8, host: ?[]const u8) ?[]const u8 {
@@ -303,18 +313,49 @@ test "HTTP/3 resolves one valid authority before dispatch" {
     try t.expect(requestAuthority(null, null) == null);
 }
 
-pub fn h3SrvEndStream(
-    h3: ?*c.nghttp3_conn,
-    stream_id: i64,
-    conn_user_data: ?*anyopaque,
-    _: ?*anyopaque,
-) callconv(.c) c_int {
-    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
-    // The one-request listener owns one response buffer until its DATA is flushed.
-    if (peer.request_stream != stream_id or peer.response_submitted) {
-        var busy = [_]c.nghttp3_nv{makeH3Nv(":status", "503")};
-        return if (c.nghttp3_conn_submit_response(h3, stream_id, &busy, busy.len, null) == 0) 0 else c.NGHTTP3_ERR_CALLBACK_FAILURE;
+const EventError = error{ CallbackFailure, OutOfMemory };
+
+/// Resets one stream in both directions. The connection goes on.
+fn failStream(peer: *PeerCtx, stream_id: i64, code: h3_session.ErrorCode) EventError!void {
+    if (peer.request_stream == null) peer.request_stream = stream_id;
+    if (peer.request_stream == stream_id) {
+        if (peer.is_server) peer.request_failed = true else peer.resp_failed = true;
     }
+    if (c.ngtcp2_conn_shutdown_stream(peer.conn, 0, stream_id, @backingInt(code)) != 0) return error.CallbackFailure;
+}
+
+fn serverEvent(peer: *PeerCtx, event: h3_session.Event) EventError!void {
+    switch (event) {
+        .field => |field| {
+            if (peer.request_stream == null) peer.request_stream = @intCast(field.stream);
+            if (field.section == .head) try storeRequestField(peer, field.name, field.value);
+        },
+        .end => |end| try respond(peer, end.stream),
+        .section_too_large => |refused| {
+            peer.request_stream = @intCast(refused.stream);
+            peer.response_submitted = true;
+            peer.h3.?.sendResponse(refused.stream, &.{.{ .name = ":status", .value = "431" }}, true) catch
+                return failStream(peer, @intCast(refused.stream), .excessive_load);
+            // The response does not depend on the rest of the request.
+            if (c.ngtcp2_conn_shutdown_stream_read(peer.conn, 0, @intCast(refused.stream), @backingInt(h3_session.ErrorCode.no_error)) != 0)
+                return error.CallbackFailure;
+        },
+        .stream_error => |failed| try failStream(peer, @intCast(failed.stream), failed.code),
+        .stop_sending => |unwanted| try stopSending(peer, unwanted.stream, unwanted.code),
+        // Request bodies are not used, and their flow control credit is not
+        // returned: a body beyond the initial window waits for the deadline.
+        .data, .section_end, .settings, .goaway => {},
+    }
+}
+
+fn stopSending(peer: *PeerCtx, stream: h3_session.StreamId, code: h3_session.ErrorCode) EventError!void {
+    if (c.ngtcp2_conn_shutdown_stream_read(peer.conn, 0, @intCast(stream), @backingInt(code)) != 0) return error.CallbackFailure;
+}
+
+/// Answers the connection's request, which is complete.
+fn respond(peer: *PeerCtx, stream: h3_session.StreamId) EventError!void {
+    const h3 = peer.h3.?;
+    assert(peer.request_stream == @as(i64, stream) and !peer.response_submitted);
     peer.response_submitted = true;
     const method = peer.req_method[0..peer.req_method_len];
     const path = peer.req_path[0..peer.req_path_len];
@@ -329,7 +370,7 @@ pub fn h3SrvEndStream(
         peer.invalid_target = true;
         status_slice = "400";
     } else if (peer.request_fn) |request_fn| {
-        const ssl = peer.ssl orelse return c.NGHTTP3_ERR_CALLBACK_FAILURE;
+        const ssl = peer.ssl orelse return error.CallbackFailure;
         if (c.SSL_is_init_finished(ssl) == 0) {
             status_slice = "425";
         } else {
@@ -356,102 +397,78 @@ pub fn h3SrvEndStream(
         metadata = out;
     }
     peer.external_body = metadata.external_body;
-    var headers: [7]c.nghttp3_nv = undefined;
+    var fields: [7]Field = undefined;
     var count: usize = 2;
-    headers[0] = makeH3Nv(":status", status_slice);
-    headers[1] = makeH3Nv("content-type", "text/plain");
+    fields[0] = .{ .name = ":status", .value = status_slice };
+    fields[1] = .{ .name = "content-type", .value = "text/plain" };
     if (metadata.challenge_bearer) {
-        headers[count] = makeH3Nv("www-authenticate", "Bearer");
+        fields[count] = .{ .name = "www-authenticate", .value = "Bearer" };
         count += 1;
     }
     if (metadata.allow_origin) |origin| {
-        headers[count] = makeH3Nv("access-control-allow-origin", origin);
+        fields[count] = .{ .name = "access-control-allow-origin", .value = origin };
         count += 1;
     }
     if (metadata.preflight) {
-        headers[count] = makeH3Nv("access-control-allow-headers", "Authorization");
+        fields[count] = .{ .name = "access-control-allow-headers", .value = "Authorization" };
         count += 1;
-        headers[count] = makeH3Nv("access-control-allow-methods", "GET, POST, OPTIONS");
+        fields[count] = .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" };
         count += 1;
     }
     if (metadata.retry_after_one_second) {
-        headers[count] = makeH3Nv("retry-after", "1");
+        fields[count] = .{ .name = "retry-after", .value = "1" };
         count += 1;
     }
-    var dr = c.nghttp3_data_reader{
-        .read_data = h3SrvReadData,
-    };
-    const rc = c.nghttp3_conn_submit_response(h3, stream_id, &headers, count, &dr);
-    if (metadata.on_handoff) |finish| finish(peer.dispatch_ctx, rc == 0);
-    if (rc != 0) return c.NGHTTP3_ERR_CALLBACK_FAILURE;
-    return 0;
+    // A HEAD response has no body, whatever the handler returned.
+    const body = if (std.mem.eql(u8, method, "HEAD")) "" else responseBody(peer);
+    const sent = if (h3.sendResponse(stream, fields[0..count], false)) h3.sendBody(stream, body, true) else |err| err;
+    if (metadata.on_handoff) |finish| finish(peer.dispatch_ctx, if (sent) true else |_| false);
+    sent catch return failStream(peer, @intCast(stream), .internal_error);
+    announceLastRequest(peer);
 }
 
-pub fn h3CliRecvHeader(
-    _: ?*c.nghttp3_conn,
-    _: i64,
-    _: i32,
-    name: ?*c.nghttp3_rcbuf,
-    value: ?*c.nghttp3_rcbuf,
-    _: u8,
-    conn_user_data: ?*anyopaque,
-    _: ?*anyopaque,
-) callconv(.c) c_int {
-    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
-    const nbuf = c.nghttp3_rcbuf_get_buf(name);
-    const vbuf = c.nghttp3_rcbuf_get_buf(value);
-    if (std.mem.eql(u8, nbuf.base[0..nbuf.len], ":status")) {
-        const n = @min(vbuf.len, peer.resp_status.len);
-        @memcpy(peer.resp_status[0..n], vbuf.base[0..n]);
-        peer.resp_status_len = n;
+/// The transport admits one request per connection. This tells the client to
+/// open a new connection for the next one instead of waiting for stream credit.
+fn announceLastRequest(peer: *PeerCtx) void {
+    const h3 = peer.h3.?;
+    if (!peer.is_server or !peer.h3_bound or !peer.response_submitted or h3.own_goaway != null) return;
+    // Only a full control stream stops it, and then the client learns nothing.
+    h3.sendGoaway(h3.next_request) catch {};
+}
+
+pub fn clientEvent(peer: *PeerCtx, event: h3_session.Event) (EventError || error{H3ResponseTooLarge})!void {
+    switch (event) {
+        .field => |field| if (field.section == .head and std.mem.eql(u8, field.name, ":status")) {
+            const n = @min(field.value.len, peer.resp_status.len);
+            @memcpy(peer.resp_status[0..n], field.value[0..n]);
+            peer.resp_status_len = n;
+        },
+        .data => |data| {
+            if (!peer.discard_body) {
+                if (data.bytes.len > peer.resp_body.len - peer.resp_body_len) {
+                    peer.resp_body_overflow = true;
+                    return error.H3ResponseTooLarge;
+                }
+                @memcpy(peer.resp_body[peer.resp_body_len..][0..data.bytes.len], data.bytes);
+                peer.resp_body_len += data.bytes.len;
+            }
+            try returnCredit(peer, @intCast(data.stream), data.bytes.len);
+        },
+        .end => peer.resp_done = true,
+        .stream_error => |failed| try failStream(peer, @intCast(failed.stream), failed.code),
+        .stop_sending => |unwanted| try stopSending(peer, unwanted.stream, unwanted.code),
+        .goaway => |goaway| if (peer.request_stream) |stream| {
+            if (stream >= goaway.id) peer.resp_failed = true;
+        },
+        .section_end, .section_too_large, .settings => {},
     }
-    return 0;
 }
 
-// nghttp3_conn_read_stream excludes DATA and bytes held for QPACK synchronization.
-pub fn h3CliConsumed(
-    _: ?*c.nghttp3_conn,
-    stream_id: i64,
-    len: usize,
-    conn_user_data: ?*anyopaque,
-    _: ?*anyopaque,
-) callconv(.c) c_int {
-    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
-    const conn = peer.conn orelse return 0;
-    if (c.ngtcp2_conn_extend_max_stream_offset(conn, stream_id, len) != 0) return c.NGHTTP3_ERR_CALLBACK_FAILURE;
+/// Lets the peer send `len` more octets, now that these are consumed.
+fn returnCredit(peer: *PeerCtx, stream_id: i64, len: usize) error{CallbackFailure}!void {
+    const conn = peer.conn orelse return;
+    if (c.ngtcp2_conn_extend_max_stream_offset(conn, stream_id, len) != 0) return error.CallbackFailure;
     c.ngtcp2_conn_extend_max_offset(conn, len);
-    return 0;
-}
-
-pub fn h3CliRecvData(
-    h3: ?*c.nghttp3_conn,
-    stream_id: i64,
-    data: [*c]const u8,
-    datalen: usize,
-    conn_user_data: ?*anyopaque,
-    stream_user_data: ?*anyopaque,
-) callconv(.c) c_int {
-    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
-    if (!peer.discard_body) {
-        if (datalen > peer.resp_body.len - peer.resp_body_len) {
-            peer.resp_body_overflow = true;
-            return c.NGHTTP3_ERR_CALLBACK_FAILURE;
-        }
-        @memcpy(peer.resp_body[peer.resp_body_len..][0..datalen], data[0..datalen]);
-        peer.resp_body_len += datalen;
-    }
-    return h3CliConsumed(h3, stream_id, datalen, conn_user_data, stream_user_data);
-}
-
-pub fn h3CliEndStream(
-    _: ?*c.nghttp3_conn,
-    _: i64,
-    conn_user_data: ?*anyopaque,
-    _: ?*anyopaque,
-) callconv(.c) c_int {
-    const peer: *PeerCtx = @ptrCast(@alignCast(conn_user_data.?));
-    peer.resp_done = true;
-    return 0;
 }
 
 pub fn quicRecvStreamData(
@@ -466,11 +483,13 @@ pub fn quicRecvStreamData(
 ) callconv(.c) c_int {
     const peer: *PeerCtx = @ptrCast(@alignCast(user_data.?));
     const h3 = peer.h3 orelse return 0;
-    const fin: c_int = if ((flags & c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0) 1 else 0;
-    const consumed = c.nghttp3_conn_read_stream(h3, stream_id, data, datalen, fin);
-    if (consumed < 0) return c.NGTCP2_ERR_CALLBACK_FAILURE;
-    _ = c.ngtcp2_conn_extend_max_stream_offset(conn, stream_id, @intCast(consumed));
-    c.ngtcp2_conn_extend_max_offset(conn, @intCast(consumed));
+    const bytes: []const u8 = if (datalen == 0) "" else data[0..datalen];
+    const fin = flags & c.NGTCP2_STREAM_DATA_FLAG_FIN != 0;
+    var incoming = h3.receive(c.ngtcp2_conn_get_timestamp(conn), @intCast(stream_id), bytes, fin);
+    while (incoming.next() catch return c.NGTCP2_ERR_CALLBACK_FAILURE) |event| {
+        (if (peer.is_server) serverEvent(peer, event) else clientEvent(peer, event)) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    returnCredit(peer, stream_id, datalen - incoming.data_octets) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
     return 0;
 }
 
@@ -484,9 +503,8 @@ pub fn quicAckedStreamDataOffset(
 ) callconv(.c) c_int {
     const peer: *PeerCtx = @ptrCast(@alignCast(user_data.?));
     const h3 = peer.h3 orelse return 0;
-    if (c.nghttp3_conn_add_ack_offset(h3, stream_id, datalen) != 0) {
-        return c.NGTCP2_ERR_CALLBACK_FAILURE;
-    }
+    // Response bodies are released with the connection, not piece by piece.
+    _ = h3.acknowledged(@intCast(stream_id), datalen);
     return 0;
 }
 
@@ -495,34 +513,52 @@ pub fn bindH3ControlStreams(peer: *PeerCtx) !void {
     const conn = peer.conn.?;
     const h3 = peer.h3.?;
 
-    var ctrl_id: i64 = 0;
-    var qenc_id: i64 = 0;
-    var qdec_id: i64 = 0;
-    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_uni_stream(conn, &ctrl_id, null));
-    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_uni_stream(conn, &qenc_id, null));
-    try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_uni_stream(conn, &qdec_id, null));
-
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_bind_control_stream(h3, ctrl_id));
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_bind_qpack_streams(h3, qenc_id, qdec_id));
+    var ids: [3]i64 = undefined;
+    for (&ids) |*id| if (c.ngtcp2_conn_open_uni_stream(conn, id, null) != 0) return error.QuicStreamOpenFailed;
+    h3.bind(@intCast(ids[0]), @intCast(ids[1]), @intCast(ids[2]));
     peer.h3_bound = true;
+    announceLastRequest(peer);
 }
 
 pub fn accountStreamWrite(peer: *PeerCtx, stream_id: i64, result: isize, consumed: isize) !void {
     if (result < 0 and stream_id < 0) return error.QuicWriteFailed;
+    const h3 = peer.h3.?;
     switch (result) {
-        c.NGTCP2_ERR_STREAM_DATA_BLOCKED => c.nghttp3_conn_block_stream(peer.h3, stream_id),
+        // Only a stream that ran out of its own credit hears of new credit.
+        c.NGTCP2_ERR_STREAM_DATA_BLOCKED => if (peer.conn != null and c.ngtcp2_conn_get_max_data_left2(peer.conn) == 0) {
+            peer.connection_blocked = true;
+        } else h3.blocked(@intCast(stream_id)),
         c.NGTCP2_ERR_STREAM_SHUT_WR, c.NGTCP2_ERR_STREAM_NOT_FOUND => {
-            c.nghttp3_conn_shutdown_stream_write(peer.h3, stream_id);
+            h3.writeShut(@intCast(stream_id)) catch return error.H3WriteFailed;
             if (peer.request_stream == stream_id) peer.response_stream_closed = true;
         },
         else => {
             if (result < 0 and result != c.NGTCP2_ERR_WRITE_MORE) return error.QuicWriteFailed;
-            if (stream_id >= 0 and consumed >= 0 and result != 0) {
-                if (c.nghttp3_conn_add_write_offset(peer.h3, stream_id, @intCast(consumed)) != 0)
-                    return error.H3WriteFailed;
-            }
+            if (stream_id >= 0 and consumed >= 0 and result != 0) h3.wrote(@intCast(stream_id), @intCast(consumed));
         },
     }
+}
+
+/// Writes one packet with HTTP/3 octets if there are any, and accounts for
+/// them. Returns its length, or null when a stream could not be written and the
+/// caller should try again.
+pub fn writePacket(peer: *PeerCtx, packet: []u8, ts: u64) !?usize {
+    var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
+    var slices: [4][]const u8 = undefined;
+    const write = if (peer.h3_bound and !peer.connection_blocked) peer.h3.?.nextWrite(&slices) else null;
+    const w = write orelse {
+        const n = c.ngtcp2_conn_write_pkt(peer.conn, null, &pi, packet.ptr, packet.len, ts);
+        if (n < 0) return error.QuicWriteFailed;
+        return @intCast(n);
+    };
+    var vectors: [slices.len]c.ngtcp2_vec = undefined;
+    for (vectors[0..w.count], slices[0..w.count]) |*vector, slice| vector.* = .{ .base = @constCast(slice.ptr), .len = slice.len };
+    const flags: u32 = if (w.fin) c.NGTCP2_WRITE_STREAM_FLAG_FIN else c.NGTCP2_WRITE_STREAM_FLAG_NONE;
+    const stream_id: i64 = @intCast(w.stream);
+    var consumed: isize = -1;
+    const n = c.ngtcp2_conn_writev_stream(peer.conn, null, &pi, packet.ptr, packet.len, &consumed, flags, stream_id, &vectors, w.count, ts);
+    try accountStreamWrite(peer, stream_id, n, consumed);
+    return if (n < 0) null else @intCast(n);
 }
 
 pub fn flushPeerToUdp(
@@ -534,48 +570,23 @@ pub fn flushPeerToUdp(
 ) !void {
     const core_io = @import("core_io");
     var pkt_buf: [1500]u8 = undefined;
-    var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
-
+    peer.connection_blocked = false;
     for (0..16) |_| {
-        var stream_id: i64 = -1;
-        var fin: c_int = 0;
-        var vecs: [4]c.nghttp3_vec = undefined;
-        var veccnt: usize = 0;
-
-        if (peer.h3_bound and peer.h3 != null) {
-            const sv = c.nghttp3_conn_writev_stream(peer.h3, &stream_id, &fin, &vecs, vecs.len);
-            if (sv < 0) return error.H3WriteFailed;
-            veccnt = @intCast(sv);
-        }
-
-        var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
-        if (fin != 0) flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
-
-        var pdatalen: isize = -1;
-        const n = if (stream_id >= 0 and (veccnt > 0 or fin != 0))
-            c.ngtcp2_conn_writev_stream(
-                peer.conn,
-                null,
-                &pi,
-                &pkt_buf,
-                pkt_buf.len,
-                &pdatalen,
-                flags,
-                stream_id,
-                @as([*c]const c.ngtcp2_vec, @ptrCast(&vecs)),
-                veccnt,
-                ts,
-            )
-        else
-            c.ngtcp2_conn_write_pkt(peer.conn, null, &pi, &pkt_buf, pkt_buf.len, ts);
-
-        try accountStreamWrite(peer, stream_id, n, pdatalen);
-        if (n < 0) continue;
-        if (n == 0) break;
-
-        const dg = [_]core_io.Datagram{.{ .peer = dest_addr, .data = pkt_buf[0..@intCast(n)] }};
+        const len = try writePacket(peer, &pkt_buf, ts) orelse continue;
+        if (len == 0) break;
+        const dg = [_]core_io.Datagram{.{ .peer = dest_addr, .data = pkt_buf[0..len] }};
         _ = try sock.sendBatch(io, &dg);
     }
+}
+
+/// The reason to close with, once the HTTP/3 session has failed.
+pub fn h3CloseReason(peer: *const PeerCtx) ?c.ngtcp2_ccerr {
+    const h3 = peer.h3 orelse return null;
+    const code = h3.failure orelse return null;
+    var reason: c.ngtcp2_ccerr = undefined;
+    c.ngtcp2_ccerr_default(&reason);
+    c.ngtcp2_ccerr_set_application_error(&reason, @backingInt(code), null, 0);
+    return reason;
 }
 
 pub const quic_min_initial_datagram_bytes: usize = 1200;

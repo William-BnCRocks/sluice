@@ -4,8 +4,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // `core` keeps sluice free of C dependencies (no AWS-LC, nghttp2, ngtcp2 or
-    // nghttp3), so nothing is fetched or compiled besides Zig sources.
+    // `core` keeps sluice free of C dependencies (no AWS-LC, nghttp2 or
+    // ngtcp2), so nothing is fetched or compiled besides Zig sources.
     const sluice_dep = b.dependency("sluice", .{
         .target = target,
         .optimize = optimize,

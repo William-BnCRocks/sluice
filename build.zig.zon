@@ -4,11 +4,6 @@
     .fingerprint = 0x8594932b3ccec66,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .nghttp3 = .{
-            .url = "https://github.com/ngtcp2/nghttp3/releases/download/v1.19.0/nghttp3-1.19.0.tar.xz",
-            .hash = "N-V-__8AADZuMgDspY43u-br5xyrGgNLZCjutg-0FQsWhtfl",
-            .lazy = true,
-        },
         // AWS-LC v5.15.0, built by vendor/aws-lc/recipe.zig.
         .aws_lc = .{
             .url = "https://github.com/aws/aws-lc/archive/refs/tags/v5.15.0.tar.gz",

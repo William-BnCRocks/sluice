@@ -17,12 +17,6 @@ const randCb = wire.randCb;
 const getNewCidCb = wire.getNewCidCb;
 const global_cid_seq = &wire.global_cid_seq;
 const alpnSelectH3 = wire.alpnSelectH3;
-const h3SrvRecvHeader = wire.h3SrvRecvHeader;
-const h3SrvEndStream = wire.h3SrvEndStream;
-const quicRecvStreamData = wire.quicRecvStreamData;
-const quicAckedStreamDataOffset = wire.quicAckedStreamDataOffset;
-const responseStreamClosed = wire.responseStreamClosed;
-const streamCreditExtended = wire.streamCreditExtended;
 const bindH3ControlStreams = wire.bindH3ControlStreams;
 const flushPeerToUdp = wire.flushPeerToUdp;
 const quic_min_initial_datagram_bytes = wire.quic_min_initial_datagram_bytes;
@@ -168,16 +162,10 @@ pub const H3PeerSlot = struct {
 
     pub fn deinit(self: *H3PeerSlot) void {
         if (!self.active) return;
-        if (self.peer.h3) |h3| c.nghttp3_conn_del(h3);
         if (self.peer.conn) |conn| c.ngtcp2_conn_del(conn);
+        self.peer.deinitH3();
         if (self.peer.ssl) |ssl| c.SSL_free(ssl);
         if (self.peer.external_body) |body| body.release(body.ctx);
-        self.peer.authority.deinit();
-        self.peer.host.deinit();
-        self.peer.authorization.deinit();
-        self.peer.fetch_site.deinit();
-        self.peer.origin.deinit();
-        self.peer.traceparent.deinit();
         self.* = .{};
     }
 
@@ -327,14 +315,7 @@ pub const H3PeerSlot = struct {
         ) != 0) return error.QuicServerInitFailed;
         c.ngtcp2_conn_set_tls_native_handle(self.peer.conn, self.peer.ssl);
 
-        var h3_settings: c.nghttp3_settings = undefined;
-        c.nghttp3_settings_default(&h3_settings);
-        var h3_cbs = std.mem.zeroes(c.nghttp3_callbacks);
-        h3_cbs.recv_header = h3SrvRecvHeader;
-        h3_cbs.end_stream = h3SrvEndStream;
-        if (c.nghttp3_conn_server_new(&self.peer.h3, &h3_cbs, &h3_settings, null, &self.peer) != 0) {
-            return error.H3InitFailed;
-        }
+        self.peer.initH3() catch return error.H3InitFailed;
     }
 };
 
@@ -525,6 +506,26 @@ fn flushSlotOrClose(
     return true;
 }
 
+/// Tells the peer why its connection ends and frees the slot. Delivery is best
+/// effort; only cancelation is reported.
+fn closeSlot(
+    io: std.Io,
+    slot: *H3PeerSlot,
+    srv_sock: *const @import("core_io").os_driver.UdpSocket,
+    reason: *const c.ngtcp2_ccerr,
+    ts: u64,
+) error{Canceled}!void {
+    var close_packet: [1452]u8 = undefined;
+    const len = c.ngtcp2_conn_write_connection_close(slot.peer.conn, null, null, &close_packet, close_packet.len, reason, ts);
+    const dest = slot.peer_addr;
+    slot.deinit();
+    if (len <= 0) return;
+    _ = srv_sock.sendBatch(io, &.{.{ .peer = dest, .data = close_packet[0..@intCast(len)] }}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => {},
+    };
+}
+
 /// Serves one completed HTTP/3 exchange while keeping per-peer receive and
 /// timeout state isolated so a stalled peer cannot block a healthy peer.
 pub fn serveOneH3WithSource(
@@ -572,10 +573,7 @@ pub fn serveH3WithSource(
     srv_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     srv_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     srv_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
-    srv_cbs.recv_stream_data = quicRecvStreamData;
-    srv_cbs.stream_close = responseStreamClosed;
-    srv_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
-    srv_cbs.extend_max_stream_data = streamCreditExtended;
+    wire.setStreamCallbacks(&srv_cbs);
 
     // Reserve one extra staging slot so a replacement Initial is decrypted and
     // validated via `ngtcp2_conn_read_pkt` before any occupied slot is evicted.
@@ -700,15 +698,13 @@ pub fn serveH3WithSource(
                 var reason: c.ngtcp2_ccerr = undefined;
                 c.ngtcp2_ccerr_default(&reason);
                 c.ngtcp2_ccerr_set_tls_alert(&reason, c.ngtcp2_conn_get_tls_alert(slot.peer.conn), null, 0);
-                var close_packet: [1452]u8 = undefined;
-                const len = c.ngtcp2_conn_write_connection_close(slot.peer.conn, null, null, &close_packet, close_packet.len, &reason, ts);
-                if (len > 0) {
-                    _ = srv_sock.sendBatch(io, &.{.{ .peer = slot.peer_addr, .data = close_packet[0..@intCast(len)] }}) catch |err| switch (err) {
-                        error.Canceled => return error.Canceled,
-                        else => {},
-                    };
-                }
-                slot.deinit();
+                try closeSlot(io, slot, srv_sock, &reason, ts);
+                continue;
+            }
+            if (wire.h3CloseReason(&slot.peer)) |reason| {
+                const submitted = slot.peer.response_submitted;
+                try closeSlot(io, slot, srv_sock, &reason, ts);
+                if (submitted) served +|= 1;
                 continue;
             }
             if (rrc == c.NGTCP2_ERR_DRAINING or rrc == c.NGTCP2_ERR_CLOSING) {
@@ -728,9 +724,10 @@ pub fn serveH3WithSource(
             }
             if (!try flushSlotOrClose(io, slot, srv_sock, ts)) continue;
             // QUIC stream closure includes the response headers and FIN, even for an empty body.
-            if (slot.peer.response_submitted and slot.peer.response_stream_closed) {
+            if (slot.peer.response_stream_closed and (slot.peer.response_submitted or slot.peer.request_failed)) {
+                const submitted = slot.peer.response_submitted;
                 slot.deinit();
-                served +|= 1;
+                if (submitted) served +|= 1;
             }
             continue;
         }

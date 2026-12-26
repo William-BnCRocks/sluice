@@ -9,6 +9,9 @@ pub const huffman = @import("huffman.zig");
 pub const prefix_coding = @import("prefix_coding.zig");
 pub const hpack = @import("hpack.zig");
 pub const h2_frame = @import("h2_frame.zig");
+pub const qpack = @import("qpack.zig");
+pub const h3_frame = @import("h3_frame.zig");
+pub const h3_session = @import("h3_session.zig");
 pub const field_rules = @import("field_rules.zig");
 pub const ChunkedDecoder = streaming.ChunkedDecoder;
 pub const SseDecoder = streaming.SseDecoder;
@@ -1073,6 +1076,9 @@ test {
     _ = prefix_coding;
     _ = hpack;
     _ = h2_frame;
+    _ = qpack;
+    _ = h3_frame;
+    _ = h3_session;
     _ = field_rules;
 }
 

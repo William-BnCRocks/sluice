@@ -117,10 +117,14 @@ pub const Message = struct {
         if (std.mem.eql(u8, name, "te")) {
             if (!std.ascii.eqlIgnoreCase(value, "trailers")) return error.Malformed;
         }
-        if (message.stage == .trailers) return .keep;
-        if (std.mem.eql(u8, name, "content-length")) return message.contentLength(value);
+        const in_trailers = message.stage == .trailers;
+        if (std.mem.eql(u8, name, "content-length")) {
+            // It frames nothing here (RFC 9110 Section 6.5.1).
+            return if (in_trailers) .drop else message.contentLength(value);
+        }
         if (message.kind == .request and std.mem.eql(u8, name, "host")) {
-            if (message.has_host or !isAuthority(value)) return error.Malformed;
+            // Like :authority, it must not be empty (RFC 9114 Section 4.3.1).
+            if (message.has_host or value.len == 0 or !isAuthority(value)) return error.Malformed;
             message.has_host = true;
         }
         return .keep;
@@ -329,6 +333,7 @@ test "request heads" {
         .{ "te", "gzip" },
         .{ "te", "trailers, gzip" },
         .{ "host", "user@example.com" },
+        .{ "host", "" },
         .{ "content-length", "" },
         .{ "content-length", "+1" },
         .{ "content-length", "1, 1" },
@@ -387,6 +392,8 @@ test "informational responses, bodies and trailers" {
     try testing.expectError(error.Malformed, message.field(":status", "200"));
     try testing.expectError(error.Malformed, message.field("connection", "close"));
     try testing.expectEqual(.keep, try message.field("grpc-status", "0"));
+    // A length after the body changes nothing.
+    try testing.expectEqual(.drop, try message.field("content-length", "7"));
     try testing.expectError(error.Malformed, message.data(0));
     try message.finish();
 
@@ -395,6 +402,13 @@ test "informational responses, bodies and trailers" {
     _ = try message.field("content-length", "5");
     _ = try message.finishHead();
     try testing.expectError(error.Malformed, message.data(6));
+
+    message = .init(.{ .request = .{} });
+    for (get) |pair| _ = try message.field(pair[0], pair[1]);
+    _ = try message.finishHead();
+    try message.beginTrailers();
+    try testing.expectEqual(.keep, try message.field("host", "example.com"));
+    try testing.expectError(error.Malformed, message.field("host", "example.com"));
 }
 
 test "responses without a body ignore the length that a GET would have" {
