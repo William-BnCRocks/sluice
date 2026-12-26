@@ -65,7 +65,7 @@ Consumers that pin trust to an explicit CA bundle can avoid AWS-LC's default-pat
 
 ### WebAssembly
 
-The `certificate_policy`, `http_framing`, `ip_identity`, `realtime` and `verified_tls_client` modules need no sockets, libc or C. There is no socket or transport layer on WebAssembly: move the bytes with your host's APIs.
+The `brotli`, `certificate_policy`, `client_handshake`, `content_coding`, `http_framing`, `ip_identity`, `realtime` and `verified_tls_client` modules need no sockets, libc or C. There is no socket or transport layer on WebAssembly: move the bytes with your host's APIs.
 
 ```bash
 zig build wasm-check                      # .wasm files in zig-out/wasm-check
@@ -85,6 +85,7 @@ zig build -Dtarget=wasm32-freestanding    # the same check, and nothing else is 
 | `packages/pki` | AWS-LC X.509 v3 Root CA -> Intermediate CA -> Server/Client Leaf builder (`BasicConstraints`, `KeyUsage`, `EKU`, `SAN`), BIO PEM export/import codec, SPKI & certificate SHA-256 pin verification (`verifySpkiPin`, `verifyCertPin`), reusable `LoopbackMtlsHarness`, and end-to-end mTLS 1.3 verification. |
 | `packages/http-wire` | Strict RFC 9112 HTTP/1.1 request/response parser (`parseHttp1Head`, `parseHttp1HeadSpans`, `parseHttp1ResponseHead`), outbound request encoder (`encodeHttp1Request`), keep-alive-aware response head encoder (`encodeHttp1ResponseHead`), sans-IO `ChunkedDecoder` and `SseDecoder`, `multipart/form-data` iterator (`POST /upload`) and incremental `multipart.Reader`, C-free HPACK (`hpack`), HTTP/2 frame (`h2_frame`) and field-section (`field_rules`) codecs, Zig 0.17 `Smith` fuzz targets, unified `nghttp2`/`ngtcp2`/`nghttp3` C core bindings, and live UDP QUIC/HTTP/3 drivers. |
 | `packages/brotli` | Pure-Zig streaming brotli (RFC 7932) decoder as a `std.Io.Reader`, with limits on output bytes, expansion ratio and window. It has no socket, file or C dependency. The static dictionary comes from google/brotli (`licenses/brotli/LICENSE`). |
+| `packages/content-coding` | Bounded decoding of `gzip`, `deflate`, `br` and `zstd` bodies over any `std.Io.Reader`, independent of the HTTP version. It checks headers and checksums that `std.compress` does not, and limits output, expansion ratio, window and stacked codings. |
 | `packages/http-middleware` | Traversal-safe static path canonicalizer, `ETag`/`If-None-Match` + HTTP `Range` (`206`), `Accept-Encoding` (`zstd`/`br`/`gzip`), CORS, CSRF `Sec-Fetch-Site`, HSTS/`Alt-Svc` headers, constant-time HTTP request-body HMAC-SHA256 verifier (`verifyHmacSha256Header` with dual-key rotation), and fixed-capacity token-bucket rate limiter. |
 | `packages/http-server` | `comptime`-unrolled `Server` router (`:param`, `/*`, `pre_route` middleware hook, custom `/healthz` & `/readyz`), unified `StreamPump(ByteFilter)`, pure-Zig `HttpPump`, Memory-BIO `TlsPump` (TLS 1.3, ALPN `h2`, `wss://`, SSE, streaming `BodySource`, cert hot-swap), `serveHttpPump`/`serveTlsPump`/`serveHttp1`/`serveTls` runners (with `SIGTERM`/`SIGINT` drain and `>64 KiB` `external_read_buf`), watermark load shedding (`503`), 0-RTT mutation guard (`425`), Admin API, and mTLS `PeerCert` authorization. |
 | `packages/acme` | Sans-IO ACME v2 state machine, signed orders, challenge responders, renewal scheduling and validated certificate activation. The server uses HTTP-01. |
@@ -131,6 +132,9 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
   returns that response with `early_upload_response` set and leaves the rest of
   the body unsent. A success before the whole body was sent fails with
   `IncompleteUpload`.
+- `.content_decoding = .{}` decodes compressed responses; see
+  [Compressed responses](#compressed-responses). Without it a body arrives as
+  sent.
 - Redirects are returned, not followed. Each call uses its own connection.
 - `io` must support concurrency, as `std.Io.Threaded` does.
 
@@ -149,6 +153,44 @@ const protocol = conn.negotiatedProtocol() orelse "http/1.1";
 ```
 
 A `Connection` has no time limits. Run its use in a task and cancel that task.
+
+### Compressed responses
+
+Set `content_decoding` in `FetchOptions` or `RequestOptions` to receive
+responses in `gzip` (also `x-gzip`), `deflate`, `br` and `zstd`, and up to three
+of them on top of each other. It is off by default.
+
+- The request offers all four codings. An `Accept-Encoding` in `headers` is sent
+  instead when there is one. A request with a `Range` asks for `identity`,
+  because a part of an encoded body cannot be decoded.
+- The headers stay as received: `Content-Encoding` names the original coding and
+  `Content-Length` is the size before decoding. `ClientResponse.decoded` tells
+  that the body was decoded, from which codings and from how many bytes.
+- A body with any unsupported coding, at any place in the list, and the body of a
+  206 response are passed on undecoded, with `decoded` null. More than three
+  supported codings fail with `TooManyContentEncodings`. HEAD, 204 and 304
+  responses have no body to decode. An empty body stays empty.
+- `max_body_bytes` bounds the body as received and as completely decoded. The data
+  between stacked codings is only held to the `content_coding.Options` limits,
+  such as `max_output_bytes`. Decoding also fails above 1000 times the received
+  size once the output exceeds 1 MiB (`ContentExpansionTooLarge`), and for windows above 8 MiB with `zstd` (RFC 9659)
+  or 16 MiB with `br` (`ContentWindowTooLarge`). `content_coding.Options` changes
+  these limits.
+- Checksums and sizes are verified. Damaged bodies fail with `ContentTruncated`,
+  `ContentCorrupt` or `ContentChecksumMismatch`, and data after the end with
+  `ContentTrailingData` unless `trailing_data = .ignore`. A `response_sink` may have
+  received a part of the body by then.
+- `deflate` means the zlib format. Bare deflate data, which some servers send, is
+  recognized and accepted.
+- `zstd` uses the decoder of the Zig standard library, which has two limits. It
+  is slow on literal-heavy data: about 12 MB/s in ReleaseFast for a file
+  compressed at level 1, where libzstd reached over 600 MB/s. And a damaged frame
+  without a checksum can decode to wrong bytes instead of failing. To leave `zstd`
+  out, send your own `Accept-Encoding`, such as `gzip, deflate, br`.
+
+`sluice.content_coding.Decoder` does this for any `std.Io.Reader` and does not
+depend on the client or on the HTTP version. `sluice.brotli.Decompress` decodes
+brotli alone.
 
 ### Streaming HTTP client bodies
 

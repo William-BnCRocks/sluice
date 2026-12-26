@@ -13,7 +13,7 @@ Sluice is MIT licensed (see [LICENSE](LICENSE)). This file lists the third-party
 
 `-Dtls=true` adds AWS-LC, `-Dh2=true` adds nghttp2 and sfparse, `-Dquic=true` adds ngtcp2, nghttp3 and sfparse, and `-Dc_cores=true` is everything in `full`.
 
-The `brotli` module is Zig source in every profile. A binary that decodes brotli also carries google/brotli's static dictionary.
+The `brotli` module is Zig source in every profile. A binary that uses it also carries google/brotli's static dictionary. The HTTP client refers to it, so a binary with the client can carry the dictionary even when it never turns on content decoding; the optimizer removes it from some builds.
 
 ## Zig
 
@@ -25,7 +25,7 @@ The other runtimes Zig can link, libc++ with its C++ ABI and unwinder for libssl
 
 ## google/brotli
 
-The static dictionary `packages/brotli/dictionary.bin`, taken from [v1.2.0](https://github.com/google/brotli/tree/v1.2.0). Carried by any binary that decodes brotli, in every profile.
+The static dictionary `packages/brotli/dictionary.bin`, taken from [v1.2.0](https://github.com/google/brotli/tree/v1.2.0). Carried by any binary with the `brotli` module's decoder, including through the HTTP client, in every profile. Some of the test vectors in `packages/brotli/testdata` are from the same release; no binary carries them.
 
 - MIT: [licenses/brotli/LICENSE](licenses/brotli/LICENSE)
 

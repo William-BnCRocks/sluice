@@ -11,8 +11,11 @@
 *.ico binary
 *.jpg binary
 *.png binary
+*.raw binary
 *.wasm binary
 *.woff2 binary
+*.zlib binary
+*.zst binary
 
 # Third-party license texts are copied byte for byte.
 licenses/** -whitespace
