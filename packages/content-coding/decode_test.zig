@@ -136,6 +136,11 @@ test "field values list codings in order" {
     try testing.expectError(error.TooManyContentEncodings, codings.add("deflate"));
     var unknown: Codings = .{};
     try testing.expectError(error.UnsupportedContentEncoding, unknown.add("gzip, compress"));
+    // An unsupported coding is reported whatever the number of codings.
+    try testing.expectError(error.UnsupportedContentEncoding, codings.add("deflate, compress"));
+    try testing.expectError(error.UnsupportedContentEncoding, codings.add("compress"));
+    try testing.expectError(error.TooManyContentEncodings, codings.add("deflate, br"));
+    try testing.expectEqualSlices(Coding, &.{ .gzip, .br, .zstd }, codings.slice());
     var none: Codings = .{};
     try none.add("identity");
     try none.add("");

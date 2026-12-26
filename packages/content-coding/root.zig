@@ -50,17 +50,24 @@ pub const Codings = struct {
     pub const AddError = error{ UnsupportedContentEncoding, TooManyContentEncodings };
 
     /// Adds the codings of one `Content-Encoding` field value. Call it for each
-    /// such field in order. `identity` and empty list members add nothing.
+    /// such field in order. `identity` and empty list members add nothing. An
+    /// unsupported coding is reported even when there are too many, and also by
+    /// calls after `TooManyContentEncodings`.
     pub fn add(self: *Codings, value: []const u8) AddError!void {
+        var too_many = false;
         var names = std.mem.splitScalar(u8, value, ',');
         while (names.next()) |raw| {
             const name = std.mem.trim(u8, raw, " \t");
             if (name.len == 0 or std.ascii.eqlIgnoreCase(name, "identity")) continue;
             const coding = Coding.parse(name) orelse return error.UnsupportedContentEncoding;
-            if (self.len == codings_max) return error.TooManyContentEncodings;
+            if (self.len == codings_max) {
+                too_many = true;
+                continue;
+            }
             self.buffer[self.len] = coding;
             self.len += 1;
         }
+        if (too_many) return error.TooManyContentEncodings;
     }
 
     pub fn slice(self: *const Codings) []const Coding {

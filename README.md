@@ -166,12 +166,14 @@ of them on top of each other. It is off by default.
 - The headers stay as received: `Content-Encoding` names the original coding and
   `Content-Length` is the size before decoding. `ClientResponse.decoded` tells
   that the body was decoded, from which codings and from how many bytes.
-- A body with any unsupported coding and the body of a 206 response are passed on
-  undecoded, with `decoded` null. HEAD, 204 and 304 responses have no body to
-  decode. An empty body stays empty.
-- `max_body_bytes` bounds the body as received and as decoded. Decoding also fails
-  above 1000 times the received size once the output exceeds 1 MiB
-  (`ContentExpansionTooLarge`), and for windows above 8 MiB with `zstd` (RFC 9659)
+- A body with any unsupported coding, at any place in the list, and the body of a
+  206 response are passed on undecoded, with `decoded` null. More than three
+  supported codings fail with `TooManyContentEncodings`. HEAD, 204 and 304
+  responses have no body to decode. An empty body stays empty.
+- `max_body_bytes` bounds the body as received and as completely decoded. The data
+  between stacked codings is only held to the `content_coding.Options` limits,
+  such as `max_output_bytes`. Decoding also fails above 1000 times the received
+  size once the output exceeds 1 MiB (`ContentExpansionTooLarge`), and for windows above 8 MiB with `zstd` (RFC 9659)
   or 16 MiB with `br` (`ContentWindowTooLarge`). `content_coding.Options` changes
   these limits.
 - Checksums and sizes are verified. Damaged bodies fail with `ContentTruncated`,

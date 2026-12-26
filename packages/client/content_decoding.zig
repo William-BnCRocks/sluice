@@ -20,8 +20,8 @@ const Writer = std.Io.Writer;
 pub const ContentDecoding = struct {
     /// Holds the decoder and its window for the length of the exchange.
     gpa: std.mem.Allocator,
-    /// `max_output_bytes` applies together with the body limit of the request,
-    /// which bounds the received and the decoded body.
+    /// These limits apply to every coding of a body. The body limit of the
+    /// request bounds the received body and the completely decoded one.
     options: content_coding.Options = .{},
 };
 
@@ -35,7 +35,8 @@ pub const DecodedBody = struct {
 };
 
 pub const DecodeError = error{
-    /// The decoded body is larger than the body limit or the response buffer.
+    /// The decoded body is larger than the body limit or the response buffer, or
+    /// the output of one coding is larger than `max_output_bytes`.
     PayloadTooLarge,
     /// The decoded body is larger than `max_expansion` permits.
     ContentExpansionTooLarge,
@@ -68,13 +69,16 @@ pub fn offerCodings(gpa: std.mem.Allocator, headers: []const http_wire.Header) s
 pub fn codingsToRemove(head: *const root.ResponseHead) error{TooManyContentEncodings}!?Codings {
     if (head.isBodyless() or head.status == 206) return null;
     var codings: Codings = .{};
+    var too_many = false;
     for (head.parsed.headers[0..head.parsed.header_count]) |header| {
         if (!std.ascii.eqlIgnoreCase(header.name, "Content-Encoding")) continue;
         codings.add(header.value) catch |err| switch (err) {
             error.UnsupportedContentEncoding => return null,
-            error.TooManyContentEncodings => |e| return e,
+            // A later field can name an unsupported coding.
+            error.TooManyContentEncodings => too_many = true,
         };
     }
+    if (too_many) return error.TooManyContentEncodings;
     return if (codings.len == 0) null else codings;
 }
 
@@ -100,7 +104,8 @@ const Wire = struct {
 };
 
 /// Decodes the rest of the message body into `writer` and returns the number of
-/// bytes written.
+/// bytes written, at most `limit`. The writer has received up to that many when
+/// this fails.
 pub fn writeDecoded(
     blocks: root.BodyBlocks,
     writer: *Writer,
@@ -113,13 +118,15 @@ pub fn writeDecoded(
         .reader = .{ .vtable = &.{ .stream = Wire.stream }, .buffer = &.{}, .seek = 0, .end = 0 },
         .blocks = blocks,
     };
-    var options = decoding.options;
-    options.max_output_bytes = @min(options.max_output_bytes, limit);
-    const decoder = try content_coding.Decoder.create(decoding.gpa, &wire.reader, codings.slice(), options);
+    const decoder = try content_coding.Decoder.create(decoding.gpa, &wire.reader, codings.slice(), decoding.options);
     defer decoder.destroy();
     var written: u64 = 0;
     while (true) {
-        const n = decoder.reader.stream(writer, .unlimited) catch |err| switch (err) {
+        const left = limit - written;
+        // At the limit only the end of the body may follow, checksums included.
+        var extra: [1]u8 = undefined;
+        var probe: Writer = .fixed(&extra);
+        const n = decoder.reader.stream(if (left == 0) &probe else writer, .limited64(@max(left, 1))) catch |err| switch (err) {
             error.EndOfStream => break,
             error.WriteFailed => |e| return e,
             error.ReadFailed => return switch (decoder.err.?) {
@@ -134,6 +141,7 @@ pub fn writeDecoded(
                 error.ReadFailed => wire.err.?,
             },
         };
+        if (n > left) return error.PayloadTooLarge;
         written += n;
         if (n != 0) try wire.blocks.transport.checkActive();
     }

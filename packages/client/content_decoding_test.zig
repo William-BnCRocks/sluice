@@ -19,6 +19,11 @@ const hello_zst = @embedFile("testdata/hello.zst");
 /// 4 MiB of zeros in 4098 bytes.
 const zeros_gz = @embedFile("testdata/zeros.gz");
 
+/// `hello` 40 times, as gzip with 2000 bytes of zero padding, as brotli.
+const stacked = @embedFile("testdata/stacked.gz.br");
+const stacked_text_bytes = 40 * hello.len;
+const stacked_gzip_bytes = 2046;
+
 const Framing = enum { fixed, chunked, close };
 
 /// One-connection server that records the request head and sends fixed bytes.
@@ -207,6 +212,11 @@ test "bodies that cannot be decoded arrive as sent" {
     for ([_]struct { []const u8, []const u8 }{
         .{ "200 OK", "Content-Encoding: compress\r\n" },
         .{ "200 OK", "Content-Encoding: gzip, aes128gcm\r\n" },
+        // Whatever the number of codings and the place of the unknown one.
+        .{ "200 OK", "Content-Encoding: gzip, gzip, gzip, gzip, custom\r\n" },
+        .{ "200 OK", "Content-Encoding: custom, gzip, gzip, gzip, gzip\r\n" },
+        .{ "200 OK", "Content-Encoding: gzip, br, gzip, br\r\nContent-Encoding: custom\r\n" },
+        .{ "200 OK", "Content-Encoding: gzip, gzip\r\nContent-Encoding: gzip, gzip, gzip\r\nContent-Encoding: gzip, custom, gzip\r\n" },
         .{ "200 OK", "Content-Encoding: identity\r\n" },
         .{ "200 OK", "" },
         .{ "206 Partial Content", "Content-Encoding: gzip\r\nContent-Range: bytes 0-35/36\r\n" },
@@ -300,6 +310,78 @@ test "the received size is limited even when the decoded body is smaller" {
     };
 }
 
+test "the body limit applies to the text and not between stacked codings" {
+    comptime std.debug.assert(stacked.len < stacked_text_bytes - 1 and stacked_text_bytes < stacked_gzip_bytes);
+    const repeated: [40][hello.len]u8 = @splat(hello.*);
+    const text: []const u8 = @ptrCast(&repeated);
+    const Limits = struct { body: u64 = 64 * 1024, buffer: usize = 64 * 1024, coding: u64 = 64 * 1024, fits: bool };
+    for ([_]Limits{
+        .{ .body = text.len, .fits = true },
+        .{ .body = text.len - 1, .fits = false },
+        .{ .buffer = text.len, .fits = true },
+        .{ .buffer = text.len - 1, .fits = false },
+        // The gzip data between the codings has its own limit.
+        .{ .coding = stacked_gzip_bytes, .fits = true },
+        .{ .coding = stacked_gzip_bytes - 1, .fits = false },
+        .{ .body = text.len, .coding = stacked_gzip_bytes - 1, .fits = false },
+    }) |limits| for (std.enums.values(Framing)) |framing| for ([_]bool{ false, true }) |streamed| {
+        if (streamed and limits.buffer == text.len - 1) continue;
+        var origin: Origin = undefined;
+        try origin.start("200 OK", "Content-Encoding: gzip, br\r\n", stacked, framing);
+        defer origin.finish();
+        var sink: Sink = .{ .writer = .init(testing.allocator) };
+        defer sink.writer.deinit();
+        const head_bytes = std.mem.indexOf(u8, origin.response, "\r\n\r\n").? + 4;
+        const response_buf = try testing.allocator.alloc(u8, head_bytes + limits.buffer);
+        defer testing.allocator.free(response_buf);
+        const result = origin.fetch(.{
+            .max_body_bytes = limits.body,
+            .content_decoding = .{ .max_output_bytes = limits.coding },
+            .response_sink = if (streamed) sink.sink() else null,
+        }, response_buf);
+        if (limits.fits) {
+            const response = try result;
+            try testing.expectEqualStrings(text, if (streamed) sink.writer.written() else response.body);
+            try testing.expectEqualSlices(Coding, &.{ .gzip, .br }, response.decoded.?.codings.slice());
+            try testing.expectEqual(stacked.len, response.decoded.?.wire_bytes);
+        } else {
+            try testing.expectError(error.PayloadTooLarge, result);
+            // The sink gets the text up to the limit and nothing after it.
+            if (streamed and limits.coding > stacked_gzip_bytes) try testing.expectEqualStrings(text[0..@intCast(limits.body)], sink.writer.written());
+        }
+    };
+}
+
+test "a text that ends at the limit is still verified" {
+    var wrong_crc = hello_gz.*;
+    wrong_crc[wrong_crc.len - 8] ^= 1;
+    const head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n";
+    for ([_]struct { []const u8, anyerror }{
+        .{ &wrong_crc, error.ContentChecksumMismatch },
+        .{ hello_gz[0 .. hello_gz.len - 1], error.ContentTruncated },
+        .{ hello_gz ++ "x", error.ContentTrailingData },
+    }) |case| {
+        var message_buf: [128]u8 = undefined;
+        var script: Script = .{ .data = try std.fmt.bufPrint(&message_buf, "{s}{s}", .{ head, case[0] }), .size = 4096 };
+        var scratch: [1024]u8 = undefined;
+        var response_buf: [head.len + hello.len]u8 = undefined;
+        try testing.expectError(case[1], root.executeOnTransport(script.transport(), .{ .content_decoding = .{ .gpa = testing.allocator } }, &scratch, &response_buf));
+    }
+}
+
+test "a body limit of zero permits an empty text only" {
+    // An empty stored deflate block, and one with a byte.
+    for ([_]struct { []const u8, bool }{ .{ "\x01\x00\x00\xff\xff", true }, .{ "\x01\x01\x00\xfe\xffA", false } }) |case| {
+        const head = "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nConnection: close\r\n\r\n";
+        var message_buf: [128]u8 = undefined;
+        var script: Script = .{ .data = try std.fmt.bufPrint(&message_buf, "{s}{s}", .{ head, case[0] }), .size = 4096 };
+        var scratch: [1024]u8 = undefined;
+        var response_buf: [head.len]u8 = undefined;
+        const result = root.executeOnTransport(script.transport(), .{ .content_decoding = .{ .gpa = testing.allocator } }, &scratch, &response_buf);
+        if (case[1]) try testing.expectEqual(0, (try result).body.len) else try testing.expectError(error.PayloadTooLarge, result);
+    }
+}
+
 test "damaged bodies fail with the cause" {
     var wrong_crc = hello_gz.*;
     wrong_crc[wrong_crc.len - 8] ^= 1;
@@ -313,6 +395,7 @@ test "damaged bodies fail with the cause" {
         .{ "br", hello_br ++ "x", error.ContentTrailingData },
         .{ "zstd", @embedFile("testdata/wide.zst"), error.ContentWindowTooLarge },
         .{ "gzip, gzip, gzip, gzip", hello_gz, error.TooManyContentEncodings },
+        .{ "gzip, br\r\nContent-Encoding: gzip, br, br", hello_gz, error.TooManyContentEncodings },
     }) |case| for ([_]Framing{ .fixed, .chunked }) |framing| for ([_]bool{ false, true }) |streamed| {
         var headers_buf: [64]u8 = undefined;
         const headers = try std.fmt.bufPrint(&headers_buf, "Content-Encoding: {s}\r\n", .{case[0]});
