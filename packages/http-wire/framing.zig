@@ -5,6 +5,11 @@
 const std = @import("std");
 pub const multipart = @import("multipart.zig");
 pub const streaming = @import("streaming.zig");
+pub const huffman = @import("huffman.zig");
+pub const prefix_coding = @import("prefix_coding.zig");
+pub const hpack = @import("hpack.zig");
+pub const h2_frame = @import("h2_frame.zig");
+pub const field_rules = @import("field_rules.zig");
 pub const ChunkedDecoder = streaming.ChunkedDecoder;
 pub const SseDecoder = streaming.SseDecoder;
 pub const SseEvent = streaming.SseEvent;
@@ -1064,6 +1069,11 @@ test "fuzz parseHttp1Head never crashes" {
 test {
     _ = multipart;
     _ = streaming;
+    _ = huffman;
+    _ = prefix_coding;
+    _ = hpack;
+    _ = h2_frame;
+    _ = field_rules;
 }
 
 test "parseAuthority and parseHttp1Head validate canonical authority and reject ambiguous Host headers" {
