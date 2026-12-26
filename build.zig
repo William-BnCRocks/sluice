@@ -220,6 +220,13 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
 
+    // Pure RFC 7932 decoder without sockets, files or C code.
+    const brotli_mod = b.addModule("brotli", .{
+        .root_source_file = b.path("packages/brotli/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const any_c_proto = enable_tls or enable_h2 or enable_quic;
     const http_wire_mod = b.addModule("http_wire", .{
         .root_source_file = b.path("packages/http-wire/root.zig"),
@@ -380,6 +387,7 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "tls", .module = tls_mod },
             .{ .name = "pki", .module = pki_mod },
             .{ .name = "http_framing", .module = http_framing_mod },
+            .{ .name = "brotli", .module = brotli_mod },
             .{ .name = "http_wire", .module = http_wire_mod },
             .{ .name = "http_middleware", .module = http_middleware_mod },
             .{ .name = "acme", .module = acme_mod },
@@ -789,6 +797,7 @@ pub fn build(b: *std.Build) !void {
         .{ .step_name = "test-tls", .desc = "Run tls package unit tests", .mod = tls_mod },
         .{ .step_name = "test-pki", .desc = "Run pki package unit tests", .mod = pki_mod },
         .{ .step_name = "test-http-framing", .desc = "Run offline zero-C http-framing codec tests", .mod = http_framing_mod },
+        .{ .step_name = "test-brotli", .desc = "Run brotli decoder tests", .mod = brotli_mod },
         .{ .step_name = "test-http-wire", .desc = "Run http-wire parser and framing tests", .mod = http_wire_mod },
         .{
             .step_name = "test-telemetry",
