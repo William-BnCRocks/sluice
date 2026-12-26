@@ -12,11 +12,6 @@
 #include <openssl/x509v3.h>
 #endif
 
-#ifdef SLUICE_ENABLE_H2
-#define NGHTTP2_STATICLIB 1
-#include <nghttp2/nghttp2.h>
-#endif
-
 #ifdef SLUICE_ENABLE_QUIC
 #include <openssl/rand.h>
 #define NGTCP2_STATICLIB 1

@@ -8,10 +8,10 @@ Sluice is MIT licensed (see [LICENSE](LICENSE)). This file lists the third-party
 | --- | --- |
 | `-Dprofile=core` (default) | Zig |
 | `-Dprofile=tls` | Zig, AWS-LC |
-| `-Dprofile=h2` | Zig, AWS-LC, nghttp2, sfparse |
-| `-Dprofile=full` | Zig, AWS-LC, nghttp2, ngtcp2, nghttp3, sfparse |
+| `-Dprofile=h2` | Zig, AWS-LC |
+| `-Dprofile=full` | Zig, AWS-LC, ngtcp2, nghttp3, sfparse |
 
-`-Dtls=true` adds AWS-LC, `-Dh2=true` adds nghttp2 and sfparse, `-Dquic=true` adds ngtcp2, nghttp3 and sfparse, and `-Dc_cores=true` is everything in `full`.
+`-Dtls=true` adds AWS-LC, `-Dh2=true` adds nothing (HTTP/2 is Zig), `-Dquic=true` adds ngtcp2, nghttp3 and sfparse, and `-Dc_cores=true` is everything in `full`.
 
 The `brotli` module is Zig source in every profile. A binary that decodes brotli also carries google/brotli's static dictionary.
 
@@ -46,12 +46,6 @@ The jitterentropy library named in AWS-LC's LICENSE is not compiled: these build
 
 - MIT: [vendor/aws-lc/LICENSE](vendor/aws-lc/LICENSE)
 
-## nghttp2
-
-[v1.71.0](https://github.com/nghttp2/nghttp2/tree/v1.71.0). Linked by `h2` and `full`.
-
-- MIT: [licenses/nghttp2/COPYING](licenses/nghttp2/COPYING)
-
 ## ngtcp2
 
 [v1.26.0](https://github.com/ngtcp2/ngtcp2/tree/v1.26.0), with its BoringSSL crypto glue. Linked by `full`.
@@ -67,7 +61,7 @@ The jitterentropy library named in AWS-LC's LICENSE is not compiled: these build
 
 ## sfparse
 
-The structured field parser that nghttp2 and nghttp3 each carry in their own sources. Linked by `h2` and `full`.
+The structured field parser that nghttp3 carries in its own sources. Linked by `full`.
 
 - MIT: [licenses/sfparse/COPYING](licenses/sfparse/COPYING)
 - The notice from `sfparse.c`: [licenses/sfparse/sfparse.c-header](licenses/sfparse/sfparse.c-header)

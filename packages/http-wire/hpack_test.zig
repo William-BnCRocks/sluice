@@ -12,7 +12,10 @@ fn expectBlock(decoder: *Decoder, block: []const u8, expected: []const Field) !v
     var scratch: [4096]u8 = undefined;
     var rest = block;
     for (expected) |field| {
-        const actual = (try decoder.next(&rest, &scratch)) orelse return error.TestExpectedEqual;
+        const decoded = (try decoder.next(&rest, &scratch)) orelse return error.TestExpectedEqual;
+        try testing.expect(!decoded.truncated);
+        try testing.expectEqual(field.size(), decoded.size);
+        const actual = decoded.field;
         try testing.expectEqualStrings(field.name, actual.name);
         try testing.expectEqualStrings(field.value, actual.value);
         try testing.expectEqual(field.never_index, actual.never_index);
@@ -54,7 +57,7 @@ test "RFC 7541 Appendix C.2: field representations" {
     };
     for (cases) |case| {
         var storage: Storage = .{};
-        var decoder: Decoder = .init(storage.storage(), .{});
+        var decoder: Decoder = .init(storage.storage());
         try expectBlock(&decoder, case[0], &.{case[1]});
         try testing.expectEqual(case[2], decoder.table.size);
     }
@@ -102,7 +105,7 @@ test "RFC 7541 Appendix C.3 and C.4: requests without and with Huffman coding" {
     };
     for ([_][]const []const u8{ &plain, &coded }) |blocks| {
         var storage: Storage = .{};
-        var decoder: Decoder = .init(storage.storage(), .{});
+        var decoder: Decoder = .init(storage.storage());
         for (blocks, requests, request_sizes, request_tables) |block, fields, size, table| {
             try expectBlock(&decoder, block, fields);
             try expectTable(&decoder.table, size, table);
@@ -161,7 +164,7 @@ test "RFC 7541 Appendix C.5 and C.6: responses that evict from a 256-octet table
     };
     for ([_][]const []const u8{ &plain, &coded }) |blocks| {
         var storage: Storage = .{};
-        var decoder: Decoder = .init(storage.storage(), .{});
+        var decoder: Decoder = .init(storage.storage());
         // The examples fix the capacity out of band.
         decoder.table.setCapacity(256);
         for (blocks, responses, sizes, tables) |block, fields, size, table| {
@@ -177,80 +180,122 @@ fn encodeBlock(encoder: *Encoder, fields: []const Field, out: []u8) ![]u8 {
     return out[0..len];
 }
 
-fn expectDecodeError(expected: hpack.DecodeError, options: Decoder.Options, block: []const u8) !void {
-    var storage: Storage = .{};
-    var decoder: Decoder = .init(storage.storage(), options);
-    var scratch: [64]u8 = undefined;
-    var rest = block;
-    while (true) {
-        const field = decoder.next(&rest, &scratch) catch |err| {
-            try testing.expectEqual(expected, err);
-            break;
-        };
-        try testing.expect(field != null);
+fn expectDecodeError(expected: hpack.DecodeError, block: []const u8) !void {
+    // Whole, then an octet at a time.
+    for ([_]usize{ block.len, 1 }) |piece_len| {
+        var storage: Storage = .{};
+        var decoder: Decoder = .init(storage.storage());
+        var scratch: [4096]u8 = undefined;
+        try testing.expectError(expected, decodePieces(&decoder, block, piece_len, &scratch));
+        // The table is lost, so nothing more may be decoded.
+        var rest: []const u8 = &.{0x82};
+        try testing.expectError(error.DecoderFailed, decoder.next(&rest, &scratch));
+        try testing.expectError(error.DecoderFailed, decoder.finishBlock());
     }
-    // The table is lost, so nothing more may be decoded.
-    if (expected == error.Truncated) return;
-    rest = &.{0x82};
-    try testing.expectError(error.DecoderFailed, decoder.next(&rest, &scratch));
-    try testing.expectError(error.DecoderFailed, decoder.finishBlock());
+}
+
+fn decodePieces(decoder: *Decoder, block: []const u8, piece_len: usize, scratch: []u8) !void {
+    var pieces = std.mem.window(u8, block, piece_len, piece_len);
+    while (pieces.next()) |piece| {
+        var rest = piece;
+        while (try decoder.next(&rest, scratch)) |_| {}
+        try testing.expectEqual(0, rest.len);
+    }
+    try decoder.finishBlock();
 }
 
 test "invalid blocks are refused for good" {
-    try expectDecodeError(error.InvalidIndex, .{}, &.{0x80});
-    try expectDecodeError(error.InvalidIndex, .{}, &.{0xbe}); // 62, with an empty table
-    try expectDecodeError(error.InvalidIndex, .{}, &.{ 0x7e, 0x01, 'a' });
-    try expectDecodeError(error.InvalidIndex, .{}, &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0x0e });
-    try expectDecodeError(error.InvalidInteger, .{}, &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f });
-    try expectDecodeError(error.InvalidHuffman, .{}, &.{ 0x00, 0x81, 0xff, 0x00 });
-    try expectDecodeError(error.InvalidTableSize, .{}, &.{ 0x82, 0x20 }); // not at the start
-    try expectDecodeError(error.InvalidTableSize, .{}, &.{ 0x3f, 0xe2, 0x1f }); // 4097
-    try expectDecodeError(error.FieldTooLarge, .{ .field_bytes_max = 3 }, "\x00\x01a\x04");
-    try expectDecodeError(error.FieldTooLarge, .{}, "\x00\x01a\xc0" ++ repeat(0, 64));
-    try expectDecodeError(error.Truncated, .{}, &.{ 0x82, 0x00 });
+    try expectDecodeError(error.InvalidIndex, &.{0x80});
+    try expectDecodeError(error.InvalidIndex, &.{0xbe}); // 62, with an empty table
+    try expectDecodeError(error.InvalidIndex, &.{ 0x7e, 0x01, 'a' });
+    try expectDecodeError(error.InvalidIndex, &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0x0e });
+    try expectDecodeError(error.InvalidInteger, &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f });
+    try expectDecodeError(error.InvalidHuffman, &.{ 0x00, 0x81, 0xff, 0x00 });
+    try expectDecodeError(error.InvalidHuffman, &.{ 0x00, 0x01, 'a', 0x81, 0x18 });
+    try expectDecodeError(error.InvalidTableSize, &.{ 0x82, 0x20 }); // not at the start
+    try expectDecodeError(error.InvalidTableSize, &.{ 0x3f, 0xe2, 0x1f }); // 4097
+    for ([_][]const u8{ &.{ 0x82, 0x00 }, "\x00\x02a", "\x00\x01a", "\x00\x01a\x02b", &.{0xff}, &.{0x3f} }) |block| {
+        try expectDecodeError(error.Truncated, block);
+    }
 }
 
-test "the decoded list is bounded however small its encoding is" {
-    // Four references to a 38-octet entry.
-    const block = "\x40\x01a\x05bbbbb" ++ repeat(0xbe, 4);
-    const entry = 38;
-    var storage: Storage = .{};
-    var decoder: Decoder = .init(storage.storage(), .{ .list_size_max = 5 * entry, .field_count_max = 5 });
-    const field: Field = .{ .name = "a", .value = "bbbbb" };
-    // The budget is per block.
-    for (0..3) |_| try expectBlock(&decoder, block, &@as([5]Field, @splat(field)));
-    try expectDecodeError(error.HeaderListTooLarge, .{ .list_size_max = 5 * entry - 1 }, block);
-    try expectDecodeError(error.HeaderListTooLarge, .{ .field_count_max = 4 }, block);
+test "text beyond the scratch buffer is measured and leaves the table in step" {
+    const long = &repeat('v', 9000);
+    const long_name = &repeat('n', 5000);
+    const Case = struct { field: Field, name_len: usize, value_len: usize };
+    const cases = [_]Case{
+        .{ .field = .{ .name = ":path", .value = long }, .name_len = 5, .value_len = 4091 },
+        .{ .field = .{ .name = "x-long", .value = long }, .name_len = 6, .value_len = 4090 },
+        .{ .field = .{ .name = long_name, .value = "b" }, .name_len = 4096, .value_len = 0 },
+        .{ .field = .{ .name = "x-long", .value = long[0..4090] }, .name_len = 6, .value_len = 4090 },
+    };
+    for (cases) |case| for ([_]bool{ true, false }) |insert| for ([_]usize{ 20_000, 7, 1 }) |piece_len| {
+        var storage: Storage = .{};
+        var decoder: Decoder = .init(storage.storage());
+        var scratch: [4096]u8 = undefined;
+        // "first" is indexed, then the long field, then "first" is named again.
+        var block: [20_000]u8 = undefined;
+        var len: usize = 0;
+        @memcpy(block[0..9], "\x40\x05first\x01a");
+        len += 9;
+        block[len] = if (insert) 0x40 else 0x00;
+        len += 1;
+        len += prefix_coding.encodeString(7, 0, case.field.name, block[len..]);
+        len += prefix_coding.encodeString(7, 0, case.field.value, block[len..]);
+        const reuse = len;
+        block[len] = 0xbe;
+        len += 1;
+
+        var seen: usize = 0;
+        var pieces = std.mem.window(u8, block[0..reuse], piece_len, piece_len);
+        while (pieces.next()) |piece| {
+            var rest = piece;
+            while (try decoder.next(&rest, &scratch)) |decoded| : (seen += 1) if (seen == 1) {
+                try testing.expectEqual(case.field.size(), decoded.size);
+                const whole = case.name_len == case.field.name.len and case.value_len == case.field.value.len;
+                try testing.expectEqual(!whole, decoded.truncated);
+                try testing.expectEqualStrings(case.field.name[0..case.name_len], decoded.field.name);
+                try testing.expectEqualStrings(case.field.value[0..case.value_len], decoded.field.value);
+            };
+        }
+        try testing.expectEqual(2, seen);
+        // Inserting a field larger than the table empties it.
+        try testing.expectEqual(@as(usize, if (insert) 0 else 1), decoder.table.count);
+        var rest: []const u8 = block[reuse..len];
+        if (insert) {
+            try testing.expectError(error.InvalidIndex, decoder.next(&rest, &scratch));
+        } else {
+            try testing.expectEqualStrings("first", (try decoder.next(&rest, &scratch)).?.field.name);
+            try decoder.finishBlock();
+        }
+    };
 }
 
 test "a block may arrive in pieces cut anywhere" {
     const block = fromHex("828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf");
-    for (0..block.len + 1) |cut| {
+    for (0..block.len + 1) |first| for (first..block.len + 1) |second| {
         var storage: Storage = .{};
-        var decoder: Decoder = .init(storage.storage(), .{});
+        var decoder: Decoder = .init(storage.storage());
         decoder.table.insert(":authority", "www.example.com");
         decoder.table.insert("cache-control", "no-cache");
-        var scratch: [64]u8 = undefined;
-        var rest: []const u8 = block[0..cut];
+        var scratch: [4096]u8 = undefined;
         var count: usize = 0;
-        while (decoder.next(&rest, &scratch) catch |err| switch (err) {
-            error.Truncated => null,
-            else => return err,
-        }) |_| count += 1;
-        // Continue from the start of the unfinished field.
-        rest = block[cut - rest.len ..];
-        while (try decoder.next(&rest, &scratch)) |field| : (count += 1) {
-            try testing.expectEqualStrings(requests[2][count].value, field.value);
+        for ([_][]const u8{ block[0..first], block[first..second], block[second..] }) |piece| {
+            var rest = piece;
+            while (try decoder.next(&rest, &scratch)) |decoded| : (count += 1) {
+                try testing.expectEqualStrings(requests[2][count].name, decoded.field.name);
+                try testing.expectEqualStrings(requests[2][count].value, decoded.field.value);
+            }
         }
         try decoder.finishBlock();
         try testing.expectEqual(5, count);
         try testing.expectEqual(3, decoder.table.count);
-    }
+    };
 }
 
 test "a lowered limit must be announced before the next field" {
     var storage: Storage = .{};
-    var scratch: [64]u8 = undefined;
+    var scratch: [4096]u8 = undefined;
     for ([_]struct { []const u8, bool }{
         .{ &.{ 0x3f, 0x45, 0x82 }, true }, // 100
         .{ &.{ 0x20, 0x3f, 0x89, 0x01, 0x82 }, true }, // 0, then 168
@@ -259,7 +304,7 @@ test "a lowered limit must be announced before the next field" {
         .{ &.{ 0x3f, 0x46, 0x82 }, false }, // 101
         .{ &.{ 0x20, 0x3f, 0xaa, 0x01, 0x82 }, false }, // 0, then 201
     }) |case| {
-        var decoder: Decoder = .init(storage.storage(), .{});
+        var decoder: Decoder = .init(storage.storage());
         decoder.table.insert("a", "b");
         // Only the smallest value binds the first update.
         decoder.setCapacityLimit(100);
@@ -273,12 +318,12 @@ test "a lowered limit must be announced before the next field" {
         if (case[1]) try result else try testing.expectError(error.InvalidTableSize, result);
     }
     // The field before the missing update must not reach the caller.
-    var late: Decoder = .init(storage.storage(), .{});
+    var late: Decoder = .init(storage.storage());
     late.setCapacityLimit(100);
     var block: []const u8 = &.{ 0x82, 0x3f, 0x45 };
     try testing.expectError(error.InvalidTableSize, late.next(&block, &scratch));
     // A raised limit obliges the peer to nothing.
-    var decoder: Decoder = .init(storage.storage(), .{});
+    var decoder: Decoder = .init(storage.storage());
     decoder.setCapacityLimit(4096);
     try expectBlock(&decoder, &.{0x82}, &.{requests[0][0]});
 }
@@ -354,7 +399,7 @@ test "without room nothing is written and the table is unchanged" {
 
 test "a name taken from an entry that the insertion evicts survives" {
     var storage: Storage = .{};
-    var decoder: Decoder = .init(storage.storage(), .{});
+    var decoder: Decoder = .init(storage.storage());
     decoder.table.setCapacity(64);
     const name = &repeat('x', 20);
     decoder.table.insert(name, "first");
@@ -368,7 +413,7 @@ test "a name taken from an entry that the insertion evicts survives" {
 
 test "a name survives when the insertion moves the table's text over it" {
     var storage: Storage = .{};
-    var decoder: Decoder = .init(storage.storage(), .{});
+    var decoder: Decoder = .init(storage.storage());
     // The named entry ends up alone in the middle of the text buffer, with too
     // little room behind it.
     decoder.table.insert("filler", &repeat('a', 3994));
@@ -471,7 +516,7 @@ test "random blocks round trip and leave both tables equal" {
         var encoder_storage: Storage = .{};
         var decoder_storage: Storage = .{};
         var encoder: Encoder = .init(encoder_storage.storage(), random.uintAtMost(u32, 4096));
-        var decoder: Decoder = .init(decoder_storage.storage(), .{});
+        var decoder: Decoder = .init(decoder_storage.storage());
         for (0..40) |_| {
             for (0..random.uintLessThan(u8, 3)) |_| {
                 const limit = random.uintAtMost(u32, if (random.boolean()) 200 else 4096);
@@ -481,10 +526,10 @@ test "random blocks round trip and leave both tables equal" {
             const fields = set.draw(random);
             var out: [4096]u8 = undefined;
             const block = try encodeBlock(&encoder, fields, &out);
-            var scratch: [512]u8 = undefined;
+            var scratch: [4096]u8 = undefined;
             var rest: []const u8 = block;
             for (fields) |field| {
-                const actual = (try decoder.next(&rest, &scratch)).?;
+                const actual = (try decoder.next(&rest, &scratch)).?.field;
                 try testing.expectEqualStrings(field.name, actual.name);
                 try testing.expectEqualSlices(u8, field.value, actual.value);
                 try testing.expectEqual(hpack.chooseIndexing(field, encoder.table.capacity) == .never, actual.never_index);
@@ -506,26 +551,28 @@ test "mutated and random blocks never break the decoder's bounds" {
     var decoder_storage: Storage = .{};
     for (0..4000) |_| {
         var encoder: Encoder = .init(encoder_storage.storage(), 4096);
-        var decoder: Decoder = .init(decoder_storage.storage(), .{ .list_size_max = 1500, .field_count_max = 20 });
+        var decoder: Decoder = .init(decoder_storage.storage());
         blocks: for (0..6) |_| {
             var out: [4096]u8 = undefined;
             var block = try encodeBlock(&encoder, set.draw(random), &out);
             for (0..random.uintLessThan(u8, 4)) |_| if (block.len > 0) {
                 block[random.uintLessThan(usize, block.len)] = random.int(u8);
             };
-            var scratch: [256]u8 = undefined;
+            var scratch: [4096]u8 = undefined;
             var rest: []const u8 = block[0 .. block.len - random.uintAtMost(usize, block.len) % 3];
-            var size: usize = 0;
             while (decoder.next(&rest, &scratch) catch {
                 failures += 1;
                 break :blocks;
-            }) |field| {
-                size += field.size();
+            }) |decoded| {
+                const field = decoded.field;
+                try testing.expect(!decoded.truncated and decoded.size == field.size());
                 std.mem.doNotOptimizeAway(std.hash.Wyhash.hash(0, field.name) +% std.hash.Wyhash.hash(0, field.value));
             }
-            try testing.expect(size <= 1500);
             try testing.expect(decoder.table.size <= 4096);
-            decoder.finishBlock() catch break;
+            decoder.finishBlock() catch {
+                failures += 1;
+                break;
+            };
         }
     }
     try testing.expect(failures > 1000);

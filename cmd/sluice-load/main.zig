@@ -1,5 +1,5 @@
 //! sluice-load: Multi-threaded single-binary direct-TLS 1.3 load testing CLI
-//! supporting HTTP/1.1, HTTP/2 (ALPN `h2` via nghttp2), and HTTP/3 / QUIC v1
+//! supporting HTTP/1.1, HTTP/2 (ALPN `h2`), and HTTP/3 / QUIC v1
 //! over UDP (`--proto h3`), persistent connection reuse (`--keep-alive`),
 //! optional mTLS client certificates, atomic request work-stealing, and
 //! real-time p50/p95/p99 latency reporting via `telemetry.LatencyHistogram`.
@@ -64,91 +64,57 @@ fn parseIpv4(raw: []const u8) ![4]u8 {
     return out;
 }
 
-const H2ClientState = struct {
-    status: u16 = 0,
-    done: bool = false,
-};
+const h2 = http_wire.h2_session;
 
-fn h2CliOnHeader(
-    _: ?*c.nghttp2_session,
-    frame: [*c]const c.nghttp2_frame,
-    name: [*c]const u8,
-    namelen: usize,
-    value: [*c]const u8,
-    valuelen: usize,
-    _: u8,
-    user_data: ?*anyopaque,
-) callconv(.c) c_int {
-    if (frame.*.hd.type != c.NGHTTP2_HEADERS) return 0;
-    const st: *H2ClientState = @ptrCast(@alignCast(user_data.?));
-    if (std.mem.eql(u8, name[0..namelen], ":status")) {
-        st.status = std.fmt.parseInt(u16, value[0..valuelen], 10) catch 0;
-    }
-    return 0;
+fn createH2Session() !*h2.Session {
+    return .create(std.heap.smp_allocator, .client, .{
+        .settings = &.{.{ .id = .enable_push, .value = 0 }},
+        .streams_max = 1,
+    });
 }
 
-fn h2CliOnStreamClose(
-    _: ?*c.nghttp2_session,
-    _: i32,
-    _: u32,
-    user_data: ?*anyopaque,
-) callconv(.c) c_int {
-    const st: *H2ClientState = @ptrCast(@alignCast(user_data.?));
-    st.done = true;
-    return 0;
-}
-
-fn makeH2Nv(name: []const u8, value: []const u8) c.nghttp2_nv {
-    return .{
-        .name = @constCast(name.ptr),
-        .value = @constCast(value.ptr),
-        .namelen = name.len,
-        .valuelen = value.len,
-        .flags = c.NGHTTP2_NV_FLAG_NONE,
+fn runOneH2OnSession(session: *h2.Session, ssl: *c.SSL, sni: []const u8, path: []const u8) u16 {
+    const NoBody = struct {
+        pub fn read(_: @This(), _: h2.StreamId, _: []u8) h2.Read {
+            return .failed;
+        }
     };
-}
+    const id = session.request(&.{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = sni },
+        .{ .name = ":path", .value = path },
+    }, .{}) catch return 0;
 
-fn runOneH2OnSession(sess: ?*c.nghttp2_session, ssl: *c.SSL, st: *H2ClientState, sni: []const u8, path: []const u8) u16 {
-    st.status = 0;
-    st.done = false;
-    var hdrs = [_]c.nghttp2_nv{
-        makeH2Nv(":method", "GET"),
-        makeH2Nv(":scheme", "https"),
-        makeH2Nv(":authority", sni),
-        makeH2Nv(":path", path),
-    };
-    if (c.nghttp2_submit_request2(sess, null, &hdrs, hdrs.len, null, null) < 0) return 0;
-
+    var status: u16 = 0;
     var rx_buf: [8192]u8 = undefined;
     for (0..32) |_| {
         while (true) {
-            var out_ptr: [*c]const u8 = null;
-            const n = c.nghttp2_session_mem_send2(sess, &out_ptr);
-            if (n <= 0) break;
-            if (c.SSL_write(ssl, out_ptr, @intCast(n)) <= 0) return st.status;
+            const bytes = session.output(NoBody{}) catch return status;
+            if (bytes.len == 0) break;
+            const n = c.SSL_write(ssl, bytes.ptr, @intCast(bytes.len));
+            if (n <= 0) return status;
+            session.sent(@intCast(n));
+            while (session.takeEvent()) |event| if (event == .closed and event.closed.stream == id) return status;
         }
-        if (st.done) break;
-        const r = c.SSL_read(ssl, &rx_buf, rx_buf.len);
-        if (r <= 0) break;
-        if (c.nghttp2_session_mem_recv2(sess, &rx_buf, @intCast(r)) < 0) break;
+        const n = c.SSL_read(ssl, &rx_buf, rx_buf.len);
+        if (n <= 0) break;
+        var input: []const u8 = rx_buf[0..@intCast(n)];
+        while (session.receive(&input) catch return status) |event| switch (event) {
+            .field => |field| if (field.stream == id and std.mem.eql(u8, field.name, ":status")) {
+                status = std.fmt.parseInt(u16, field.value, 10) catch 0;
+            },
+            .closed => |closed| if (closed.stream == id) return status,
+            else => {},
+        };
     }
-    return st.status;
+    return status;
 }
 
 fn runOneH2(ssl: *c.SSL, sni: []const u8, path: []const u8) u16 {
-    var st = H2ClientState{};
-    var cbs: ?*c.nghttp2_session_callbacks = null;
-    if (c.nghttp2_session_callbacks_new(&cbs) != 0) return 0;
-    defer c.nghttp2_session_callbacks_del(cbs);
-    c.nghttp2_session_callbacks_set_on_header_callback(cbs, h2CliOnHeader);
-    c.nghttp2_session_callbacks_set_on_stream_close_callback(cbs, h2CliOnStreamClose);
-
-    var sess: ?*c.nghttp2_session = null;
-    if (c.nghttp2_session_client_new(&sess, cbs, &st) != 0) return 0;
-    defer c.nghttp2_session_del(sess);
-
-    _ = c.nghttp2_submit_settings(sess, c.NGHTTP2_FLAG_NONE, null, 0);
-    return runOneH2OnSession(sess, ssl, &st, sni, path);
+    const session = createH2Session() catch return 0;
+    defer session.release();
+    return runOneH2OnSession(session, ssl, sni, path);
 }
 
 fn resolveVerifyName(host: []const u8, sni: []const u8, sni_explicit: bool) []const u8 {
@@ -265,24 +231,15 @@ fn workerKeepAlive(ctx: WorkerCtx) bool {
     if (ctx.proto == .h1 and !stream.setNonBlocking()) return false;
 
     if (build_options.enable_h2 and ctx.proto == .h2) {
-        var st = H2ClientState{};
-        var cbs: ?*c.nghttp2_session_callbacks = null;
-        if (c.nghttp2_session_callbacks_new(&cbs) != 0) return false;
-        defer c.nghttp2_session_callbacks_del(cbs);
-        c.nghttp2_session_callbacks_set_on_header_callback(cbs, h2CliOnHeader);
-        c.nghttp2_session_callbacks_set_on_stream_close_callback(cbs, h2CliOnStreamClose);
-
-        var sess: ?*c.nghttp2_session = null;
-        if (c.nghttp2_session_client_new(&sess, cbs, &st) != 0) return false;
-        defer c.nghttp2_session_del(sess);
-        _ = c.nghttp2_submit_settings(sess, c.NGHTTP2_FLAG_NONE, null, 0);
+        const session = createH2Session() catch return false;
+        defer session.release();
 
         while (true) {
             const idx = g_next_req.fetchAdd(1, .acq_rel);
             if (idx >= ctx.total_requests) break;
 
             const t0 = std.Io.Clock.awake.now(ctx.io);
-            const status = runOneH2OnSession(sess, ssl, &st, ctx.verify_name, ctx.path);
+            const status = runOneH2OnSession(session, ssl, ctx.verify_name, ctx.path);
             const t1 = std.Io.Clock.awake.now(ctx.io);
             const dur_ns: u64 = @intCast(@max(1, t0.durationTo(t1).nanoseconds));
             recordSample(status, dur_ns);

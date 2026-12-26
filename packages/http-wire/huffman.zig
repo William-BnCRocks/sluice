@@ -92,44 +92,61 @@ pub fn decodedLenMax(encoded_len: usize) usize {
 
 /// Decodes a complete string and returns the written part of `out`.
 pub fn decode(in: []const u8, out: []u8) DecodeError![]u8 {
-    var written: usize = 0;
-    var read: usize = 0;
-    // Unconsumed input, left-aligned; bits below `available` are zero.
-    var window: u64 = 0;
-    var available: u7 = 0;
-    while (true) {
-        while (available <= 56 and read < in.len) : (read += 1) {
-            window |= @as(u64, in[read]) << @intCast(56 - available);
-            available += 8;
-        }
-        if (available == 0) return out[0..written];
-
-        const short = tables.short[@intCast(window >> 56)];
-        var bits: u7 = @intCast(short.bits);
-        var symbol: u16 = short.symbol;
-        if (bits == 0) {
-            const next = window >> 32;
-            bits = 10;
-            while (next >= tables.limit[bits]) bits += 1;
-            const code: u32 = @intCast(next >> @intCast(32 - bits));
-            symbol = tables.ordered[tables.first_position[bits] + (code - tables.first_code[bits])];
-        }
-        if (bits > available) {
-            // No complete code is left, so the rest must be padding. Codes are
-            // prefix-free: the zero bits below the window cannot hide a symbol.
-            const padding = window >> @intCast(64 - @as(u8, available));
-            const ones = (@as(u64, 1) << @intCast(available)) - 1;
-            if (available > 7 or padding != ones) return error.InvalidHuffman;
-            return out[0..written];
-        }
-        if (symbol == end_of_string) return error.InvalidHuffman;
-        if (written == out.len) return error.NoSpaceLeft;
-        out[written] = @intCast(symbol);
-        written += 1;
-        window <<= @intCast(bits);
-        available -= bits;
-    }
+    var decoder: Decoder = .{};
+    try decoder.feed(in, out);
+    try decoder.finish();
+    if (decoder.len > out.len) return error.NoSpaceLeft;
+    return out[0..decoder.len];
 }
+
+/// Decodes one string that arrives in pieces. The state is a few octets, and a
+/// string longer than the output is still checked and measured to its end.
+pub const Decoder = struct {
+    /// Decoded length so far, which may exceed the output.
+    len: usize = 0,
+    /// Unconsumed input, left-aligned; bits below `available` are zero.
+    window: u64 = 0,
+    available: u7 = 0,
+
+    /// Decodes the next piece. `out` must be the same buffer in every call.
+    pub fn feed(decoder: *Decoder, in: []const u8, out: []u8) error{InvalidHuffman}!void {
+        var read: usize = 0;
+        while (true) {
+            while (decoder.available <= 56 and read < in.len) : (read += 1) {
+                decoder.window |= @as(u64, in[read]) << @intCast(56 - decoder.available);
+                decoder.available += 8;
+            }
+            if (decoder.available == 0) return;
+
+            const short = tables.short[@intCast(decoder.window >> 56)];
+            var bits: u7 = @intCast(short.bits);
+            var symbol: u16 = short.symbol;
+            if (bits == 0) {
+                const next = decoder.window >> 32;
+                bits = 10;
+                while (next >= tables.limit[bits]) bits += 1;
+                const code: u32 = @intCast(next >> @intCast(32 - bits));
+                symbol = tables.ordered[tables.first_position[bits] + (code - tables.first_code[bits])];
+            }
+            // Codes are prefix-free: the zero bits below the window cannot hide
+            // a symbol, so the rest is an unfinished code or padding.
+            if (bits > decoder.available) return;
+            if (symbol == end_of_string) return error.InvalidHuffman;
+            if (decoder.len < out.len) out[decoder.len] = @intCast(symbol);
+            decoder.len += 1;
+            decoder.window <<= @intCast(bits);
+            decoder.available -= bits;
+        }
+    }
+
+    /// Ends the string. What is left must be at most seven one bits.
+    pub fn finish(decoder: *const Decoder) error{InvalidHuffman}!void {
+        if (decoder.available == 0) return;
+        if (decoder.available > 7) return error.InvalidHuffman;
+        const padding = decoder.window >> @intCast(64 - @as(u8, decoder.available));
+        if (padding != (@as(u64, 1) << @intCast(decoder.available)) - 1) return error.InvalidHuffman;
+    }
+};
 
 pub fn encodedLen(in: []const u8) usize {
     var bits: u64 = 0;

@@ -160,6 +160,13 @@ jobs:
       - name: Verify static CORS over HTTP/1.1, HTTP/2 and the browser cache
         run: python3 tests/static_cors.py zig-out/bin/sluice-server --browser google-chrome
 
+      - name: Verify HTTP/2 abuse limits and RFC 9113 conformance
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/h2spec.tar.gz" https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz
+          echo "157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318  $RUNNER_TEMP/h2spec.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/h2spec.tar.gz" -C "$RUNNER_TEMP" h2spec
+          python3 tests/h2_abuse.py zig-out/bin/sluice-server --h2spec "$RUNNER_TEMP/h2spec"
+
       - name: Verify queued proxy scheduling, HTTP/3 route metrics, OTLP span push and UDP shutdown
         run: |
           python3 -m venv "$RUNNER_TEMP/route-tests"

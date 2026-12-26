@@ -178,7 +178,10 @@ pub fn Ops(comptime Self: type) type {
                     if (slot.mode == .http1 and slot.hasPendingH1Request() and (!slot.req_body_streaming or slot.req_body_eof)) {
                         slot.http1_extra_input = true;
                     }
-                    slot.last_activity_ns = now_ns;
+                    // Input after an HTTP/2 connection error is only discarded, and must
+                    // not keep a peer alive that never reads our GOAWAY.
+                    const failed = if (comptime use_h2) (if (slot.h2_sess) |session| session.hasFailed() else false) else false;
+                    if (!failed) slot.last_activity_ns = now_ns;
                     if (comptime use_h2) {
                         if (slot.handshake_done and slot.mode == .http2 and !slot.hasAnyActiveH2Stream() and slot.request_started_ns == null) {
                             slot.request_started_ns = now_ns;

@@ -12,6 +12,8 @@ pub const prefix_coding = framing.prefix_coding;
 pub const hpack = framing.hpack;
 pub const h2_frame = framing.h2_frame;
 pub const field_rules = framing.field_rules;
+pub const h2_session = framing.h2_session;
+pub const h2_test_peer = framing.h2_test_peer;
 pub const ChunkedDecoder = framing.ChunkedDecoder;
 pub const SseDecoder = framing.SseDecoder;
 pub const SseEvent = framing.SseEvent;
@@ -51,12 +53,10 @@ pub const parseHttp1ResponseHead = framing.parseHttp1ResponseHead;
 pub const parseHttp1HeadSpans = framing.parseHttp1HeadSpans;
 pub const parseHttp1Head = framing.parseHttp1Head;
 
-pub const h2_driver = @import("h2_driver.zig");
 pub const quic_h3 = @import("quic_h3.zig");
 
 test {
     _ = framing;
     _ = c_cores;
-    _ = h2_driver;
     _ = quic_h3;
 }
