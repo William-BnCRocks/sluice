@@ -1,12 +1,12 @@
-//! Cleartext HTTP/2 prior-knowledge (h2c) upstream client session backed by
-//! nghttp2 with explicit flow-control backpressure and HTTP/2 trailer capture
+//! Cleartext HTTP/2 prior-knowledge (h2c) upstream client session
+//! with explicit flow-control backpressure and HTTP/2 trailer capture
 //! for gRPC and HTTP/2 origin backends.
 const std = @import("std");
-const build_options = @import("build_options");
+const builtin = @import("builtin");
 const http = @import("http_server");
 const wire = @import("http_wire");
 
-const c = if (build_options.enable_h2) wire.c_cores.c else struct {};
+const h2 = wire.h2_session;
 
 pub const rx_data_cap: usize = 16384;
 pub const tx_buf_cap: usize = 32768;
@@ -17,7 +17,6 @@ const forwarded_fields_max = wire.headers_max + 2 + 7;
 pub const trailers_buf_cap: usize = 2048;
 pub const trailers_max_count: usize = 64;
 pub const trailer_name_max: usize = 64;
-const min_tx_headroom: usize = 16400;
 
 pub const H2cResponseHead = struct {
     status: u16,
@@ -27,63 +26,14 @@ pub const H2cResponseHead = struct {
     bodyless: bool,
 };
 
-pub const H2cClient = if (!build_options.enable_h2) struct {
-    stream_closed: bool = false,
-    stream_rst_code: u32 = 0,
-    resp_headers_done: bool = false,
-    resp_end_stream: bool = false,
-    resp_head_err: bool = false,
-    session_closed: bool = true,
-    req_eof: bool = true,
+const session_allocator = if (builtin.single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
 
-    pub fn deinit(_: *@This()) void {}
-    pub fn initSession(_: *@This()) !void {
-        return error.H2Disabled;
-    }
-    pub fn submitRequest(_: *@This(), _: []const u8, _: bool, _: bool) !void {
-        return error.H2Disabled;
-    }
-    pub fn drainTx(_: *@This()) !void {}
-    pub fn txPending(_: *const @This()) []const u8 {
-        return "";
-    }
-    pub fn advanceTx(_: *@This(), _: usize) void {}
-    pub fn feedRx(_: *@This(), _: []const u8) !void {
-        return error.H2Disabled;
-    }
-    pub fn reqAvailableSpace(_: *const @This()) usize {
-        return 0;
-    }
-    pub fn supplyReqBody(_: *@This(), _: []const u8, _: bool) !void {
-        return error.H2Disabled;
-    }
-    pub fn rxPending(_: *const @This()) []const u8 {
-        return "";
-    }
-    pub fn rxSpace(_: *const @This()) usize {
-        return 0;
-    }
-    pub fn consumeRespBody(_: *@This(), _: usize) void {}
-    pub fn trailers(_: *const @This()) []const u8 {
-        return "";
-    }
-    pub fn responseHead(_: *const @This(), _: wire.Method) H2cResponseHead {
-        return .{ .status = 502, .raw_head = "", .content_length = null, .chunked = false, .bodyless = true };
-    }
-    pub fn canReuse(_: *const @This()) bool {
-        return false;
-    }
-    pub fn cancelStream(_: *@This()) void {}
-    pub fn takeContinuePending(_: *@This()) bool {
-        return false;
-    }
-    pub fn resetStream(_: *@This()) void {}
-} else struct {
-    sess: ?*c.nghttp2_session = null,
-    stream_id: i32 = 0,
+pub const H2cClient = struct {
+    sess: ?*h2.Session = null,
+    stream_id: h2.StreamId = 0,
     session_closed: bool = false,
     stream_closed: bool = false,
-    stream_rst_code: u32 = 0,
+    stream_rst_code: h2.ErrorCode = .no_error,
     resp_headers_done: bool = false,
     resp_end_stream: bool = false,
     resp_status: u16 = 0,
@@ -112,13 +62,12 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
     req_off: usize = 0,
     req_len: usize = 0,
     req_eof: bool = false,
-    req_deferred: bool = false,
 
     const Self = @This();
 
     pub fn deinit(self: *Self) void {
         if (self.sess) |s| {
-            c.nghttp2_session_del(s);
+            s.release();
             self.sess = null;
         }
         std.crypto.secureZero(u8, &self.req_buf);
@@ -130,7 +79,7 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
         self.stream_id = 0;
         self.session_closed = false;
         self.stream_closed = false;
-        self.stream_rst_code = 0;
+        self.stream_rst_code = .no_error;
         self.resp_headers_done = false;
         self.resp_end_stream = false;
         self.resp_status = 0;
@@ -153,10 +102,13 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
         self.req_off = 0;
         self.req_len = 0;
         self.req_eof = false;
-        self.req_deferred = false;
     }
 
     pub fn resetStream(self: *Self) void {
+        // Octets nobody will read any more still count against the connection.
+        if (self.sess) |sess| sess.consumeConnection(self.rx_data_len - self.rx_data_off) catch {
+            self.session_closed = true;
+        };
         std.crypto.secureZero(u8, &self.req_buf);
         std.crypto.secureZero(u8, &self.rx_data);
         std.crypto.secureZero(u8, &self.resp_head_buf);
@@ -164,7 +116,7 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
         std.crypto.secureZero(u8, &self.trailers_buf);
         self.stream_id = 0;
         self.stream_closed = false;
-        self.stream_rst_code = 0;
+        self.stream_rst_code = .no_error;
         self.resp_headers_done = false;
         self.resp_end_stream = false;
         self.resp_status = 0;
@@ -185,39 +137,31 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
         self.req_off = 0;
         self.req_len = 0;
         self.req_eof = false;
-        self.req_deferred = false;
     }
 
     pub fn initSession(self: *Self) !void {
         self.deinit();
-        var cbs: ?*c.nghttp2_session_callbacks = null;
-        if (c.nghttp2_session_callbacks_new(&cbs) != 0) return error.H2InitFailed;
-        defer c.nghttp2_session_callbacks_del(cbs);
-
-        c.nghttp2_session_callbacks_set_on_begin_headers_callback(cbs, onBeginHeaders);
-        c.nghttp2_session_callbacks_set_on_header_callback(cbs, onHeader);
-        c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, onDataChunk);
-        c.nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, onFrameRecv);
-        c.nghttp2_session_callbacks_set_on_stream_close_callback(cbs, onStreamClose);
-
-        var opt: ?*c.nghttp2_option = null;
-        if (c.nghttp2_option_new(&opt) != 0) return error.H2InitFailed;
-        defer c.nghttp2_option_del(opt);
-        c.nghttp2_option_set_no_auto_window_update(opt, 1);
-
-        var sess: ?*c.nghttp2_session = null;
-        if (c.nghttp2_session_client_new2(&sess, cbs, self, opt) != 0) return error.H2InitFailed;
-        self.sess = sess;
+        self.sess = try .create(session_allocator, .client, .{
+            .settings = &.{
+                .{ .id = .enable_push, .value = 0 },
+                .{ .id = .initial_window_size, .value = rx_data_cap },
+            },
+            .streams_max = 1,
+            .auto_credit = false,
+            .drop_invalid_fields = true,
+            // `resp_hdr_lines` is the limit on response fields. These only
+            // bound the work before it is reached.
+            .field_bytes_max = wire.header_bytes_max + 256,
+            .header_list_max = 8 * wire.header_bytes_max,
+            .fields_max = wire.header_bytes_max / 4,
+        });
         errdefer self.deinit();
-
-        const settings = [_]c.nghttp2_settings_entry{
-            .{ .settings_id = c.NGHTTP2_SETTINGS_ENABLE_PUSH, .value = 0 },
-            .{ .settings_id = c.NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, .value = rx_data_cap },
-        };
-        if (c.nghttp2_submit_settings(sess, c.NGHTTP2_FLAG_NONE, &settings, settings.len) != 0) {
-            return error.H2InitFailed;
-        }
         try self.drainTx();
+    }
+
+    /// Time for the session's limits, which last as long as the connection.
+    pub fn setTime(self: *Self, now_ns: i64) void {
+        if (self.sess) |sess| sess.now_ns = now_ns;
     }
 
     pub fn submitRequest(self: *Self, raw_forwarded: []const u8, req_body_streaming: bool, req_body_chunked: bool) !void {
@@ -231,19 +175,19 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
         const path_str = head.path;
         const authority = head.authority orelse return error.InvalidRequest;
 
-        var nvs: [forwarded_fields_max + 5]c.nghttp2_nv = undefined;
+        var fields: [forwarded_fields_max + 5]h2.Field = undefined;
         var lower_names: [req_buf_cap]u8 = undefined;
         var nv_count: usize = 0;
 
-        nvs[nv_count] = makeNv(":method", method_str);
+        fields[nv_count] = .{ .name = ":method", .value = method_str };
         nv_count += 1;
-        nvs[nv_count] = makeNv(":scheme", "http");
+        fields[nv_count] = .{ .name = ":scheme", .value = "http" };
         nv_count += 1;
-        nvs[nv_count] = makeNv(":authority", authority);
+        fields[nv_count] = .{ .name = ":authority", .value = authority };
         nv_count += 1;
-        nvs[nv_count] = makeNv(":path", path_str);
+        fields[nv_count] = .{ .name = ":path", .value = path_str };
         nv_count += 1;
-        nvs[nv_count] = makeNv("te", "trailers");
+        fields[nv_count] = .{ .name = "te", .value = "trailers" };
         nv_count += 1;
 
         var lower_idx: usize = 0;
@@ -260,16 +204,16 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
                 continue;
             }
             if (req_body_chunked and std.ascii.eqlIgnoreCase(h.name, "content-length")) continue;
-            if (h.name.len > lower_names.len - lower_idx or nv_count >= nvs.len) return error.InvalidRequest;
+            if (h.name.len > lower_names.len - lower_idx or nv_count >= fields.len) return error.InvalidRequest;
             const name = lower_names[lower_idx..][0..h.name.len];
             for (h.name, name) |ch, *dst| dst.* = std.ascii.toLower(ch);
-            nvs[nv_count] = makeNv(name, h.value);
+            fields[nv_count] = .{ .name = name, .value = h.value };
             nv_count += 1;
             lower_idx += name.len;
         }
 
         const initial_body = if (head.body_offset <= raw_forwarded.len) raw_forwarded[head.body_offset..] else "";
-        const has_body_provider = req_body_streaming or initial_body.len > 0;
+        const has_body = req_body_streaming or initial_body.len > 0;
         if (initial_body.len > self.req_buf.len) return error.RequestTooLarge;
         if (initial_body.len > 0) {
             @memcpy(self.req_buf[0..initial_body.len], initial_body);
@@ -278,35 +222,22 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
         }
         self.req_eof = !req_body_streaming;
 
-        var prd = c.nghttp2_data_provider2{
-            .source = .{ .ptr = self },
-            .read_callback = reqDataReadCb,
-        };
-        const prd_ptr: [*c]const c.nghttp2_data_provider2 = if (has_body_provider) &prd else null;
-        const sid = c.nghttp2_submit_request2(sess, null, &nvs, nv_count, prd_ptr, null);
-        if (sid < 0) return error.H2SubmitFailed;
-        self.stream_id = sid;
+        const id = sess.request(fields[0..nv_count], .{ .body = if (has_body) .source else .none }) catch return error.H2SubmitFailed;
+        self.stream_id = id;
         try self.drainTx();
     }
 
     pub fn drainTx(self: *Self) !void {
         const sess = self.sess orelse return;
         self.compactTx();
-        while (self.tx_buf.len - self.tx_len >= min_tx_headroom) {
-            var out_ptr: [*c]const u8 = null;
-            const n = c.nghttp2_session_mem_send2(sess, &out_ptr);
-            if (n < 0) {
-                self.session_closed = true;
-                return error.H2ProtocolError;
-            }
-            if (n == 0) break;
-            const len: usize = @intCast(n);
-            if (self.tx_len + len > self.tx_buf.len) {
-                self.session_closed = true;
-                return error.H2TxOverflow;
-            }
-            @memcpy(self.tx_buf[self.tx_len .. self.tx_len + len], out_ptr[0..len]);
+        while (self.tx_len < self.tx_buf.len) {
+            const bytes = sess.output(self) catch return self.endSession() catch error.H2ProtocolError;
+            if (bytes.len == 0) break;
+            const len = @min(bytes.len, self.tx_buf.len - self.tx_len);
+            @memcpy(self.tx_buf[self.tx_len..][0..len], bytes[0..len]);
             self.tx_len += len;
+            sess.sent(len);
+            while (sess.takeEvent()) |event| try self.onEvent(event);
         }
     }
 
@@ -335,12 +266,17 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
     pub fn feedRx(self: *Self, bytes: []const u8) !void {
         const sess = self.sess orelse return error.H2SessionClosed;
         if (bytes.len == 0) return;
-        const n = c.nghttp2_session_mem_recv2(sess, bytes.ptr, bytes.len);
-        if (n < 0 or self.resp_head_err) {
-            self.session_closed = true;
-            return error.InvalidResponse;
-        }
+        var input = bytes;
+        while (sess.receive(&input) catch return self.endSession()) |event| try self.onEvent(event);
+        if (sess.hasFailed()) try self.endSession();
         try self.drainTx();
+    }
+
+    /// The connection is of no more use. A response that was complete before
+    /// it broke still is.
+    fn endSession(self: *Self) error{InvalidResponse}!void {
+        self.session_closed = true;
+        if (!self.resp_end_stream or self.resp_head_err) return error.InvalidResponse;
     }
 
     pub fn reqAvailableSpace(self: *const Self) usize {
@@ -363,13 +299,8 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
             self.req_len += data.len;
         }
         if (eof) self.req_eof = true;
-        if (self.req_deferred and (self.req_len > self.req_off or self.req_eof)) {
-            self.req_deferred = false;
-            if (self.sess) |sess| {
-                if (self.stream_id > 0) {
-                    _ = c.nghttp2_session_resume_data(sess, self.stream_id);
-                }
-            }
+        if (self.req_len > self.req_off or self.req_eof) {
+            if (self.sess) |sess| sess.resumeBody(self.stream_id);
         }
         try self.drainTx();
     }
@@ -395,9 +326,9 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
             self.rx_data_len = rem;
         }
         if (self.sess) |sess| {
-            if (self.stream_id > 0) {
-                _ = c.nghttp2_session_consume(sess, self.stream_id, n);
-            }
+            sess.consume(self.stream_id, n) catch {
+                self.session_closed = true;
+            };
         }
     }
 
@@ -423,15 +354,15 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
     pub fn canReuse(self: *const Self) bool {
         const sess = self.sess orelse return false;
         if (self.session_closed or self.resp_head_err) return false;
-        if (!self.stream_closed or !self.req_eof or !self.resp_end_stream or self.stream_rst_code != 0) return false;
-        return c.nghttp2_session_want_read(sess) != 0;
+        if (!self.stream_closed or !self.req_eof or !self.resp_end_stream or self.stream_rst_code != .no_error) return false;
+        return sess.acceptsRequests();
     }
 
     pub fn cancelStream(self: *Self) void {
         self.req_eof = true;
         if (self.sess) |sess| {
             if (self.stream_id > 0 and !self.stream_closed) {
-                _ = c.nghttp2_submit_rst_stream(sess, c.NGHTTP2_FLAG_NONE, self.stream_id, c.NGHTTP2_CANCEL);
+                sess.reset(self.stream_id, .cancel) catch {};
                 self.drainTx() catch {};
             }
         }
@@ -443,60 +374,55 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
         return true;
     }
 
-    fn makeNv(name: []const u8, value: []const u8) c.nghttp2_nv {
-        return .{
-            .name = @constCast(name.ptr),
-            .value = @constCast(value.ptr),
-            .namelen = name.len,
-            .valuelen = value.len,
-            .flags = c.NGHTTP2_NV_FLAG_NONE,
-        };
-    }
-
-    fn reqDataReadCb(
-        _: ?*c.nghttp2_session,
-        stream_id: i32,
-        buf: [*c]u8,
-        length: usize,
-        data_flags: [*c]u32,
-        source: [*c]c.nghttp2_data_source,
-        _: ?*anyopaque,
-    ) callconv(.c) isize {
-        const ptr = source.*.ptr orelse {
-            data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
-            return 0;
-        };
-        const self: *Self = @ptrCast(@alignCast(ptr));
-        if (stream_id != self.stream_id) return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+    /// Provides request body octets to the session.
+    pub fn read(self: *Self, stream_id: h2.StreamId, out: []u8) h2.Read {
+        if (stream_id != self.stream_id) return .failed;
         const avail = self.req_len - self.req_off;
-        if (avail > 0) {
-            const n = @min(avail, length);
-            @memcpy(buf[0..n], self.req_buf[self.req_off .. self.req_off + n]);
-            self.req_off += n;
-            if (self.req_off >= self.req_len) {
-                self.req_off = 0;
-                self.req_len = 0;
-            }
-            if (self.req_off >= self.req_len and self.req_eof) {
-                data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
-            }
-            return @intCast(n);
-        }
-        if (self.req_eof) {
-            data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
-            return 0;
-        }
-        self.req_deferred = true;
-        return c.NGHTTP2_ERR_DEFERRED;
+        if (avail == 0 and !self.req_eof) return .blocked;
+        const n = @min(avail, out.len);
+        @memcpy(out[0..n], self.req_buf[self.req_off..][0..n]);
+        self.req_off += n;
+        if (n < avail) return .{ .data = .{ .len = n, .end = .more } };
+        self.req_off = 0;
+        self.req_len = 0;
+        return .{ .data = .{ .len = n, .end = if (self.req_eof) .stream else .more } };
     }
 
-    fn onBeginHeaders(
-        _: ?*c.nghttp2_session,
-        frame: [*c]const c.nghttp2_frame,
-        user_data: ?*anyopaque,
-    ) callconv(.c) c_int {
-        const self: *Self = @ptrCast(@alignCast(user_data orelse return 0));
-        if (frame.*.hd.type != c.NGHTTP2_HEADERS or frame.*.hd.stream_id != self.stream_id) return 0;
+    /// Records a session event. After an error the response is unusable, and
+    /// so is the connection.
+    fn onEvent(self: *Self, event: h2.Event) error{InvalidResponse}!void {
+        self.record(event) catch |err| {
+            self.resp_head_err = true;
+            self.session_closed = true;
+            return err;
+        };
+    }
+
+    fn record(self: *Self, event: h2.Event) error{InvalidResponse}!void {
+        switch (event) {
+            .head => |head| if (head.stream == self.stream_id) self.beginHead(),
+            .field => |field| if (field.stream == self.stream_id) try self.recordField(field.name, field.value),
+            .head_end => |head| if (head.stream == self.stream_id) {
+                try self.endHead();
+                if (head.end_stream) self.resp_end_stream = true;
+            },
+            .data => |data| if (data.stream == self.stream_id) try self.recordData(data.bytes),
+            .data_end => |end| if (end.stream == self.stream_id) {
+                self.resp_end_stream = true;
+            },
+            .closed => |closed| if (closed.stream == self.stream_id) {
+                self.stream_closed = true;
+                self.stream_rst_code = closed.code;
+                // The session found a field section over its limits. Another
+                // attempt would get the same one.
+                if (!closed.by_peer and closed.code == .enhance_your_calm) return error.InvalidResponse;
+            },
+            // `canReuse` asks the session about GOAWAY.
+            .goaway, .reset, .end_sent, .settings_acknowledged => {},
+        }
+    }
+
+    fn beginHead(self: *Self) void {
         if (self.resp_headers_done) {
             self.receiving_trailers = true;
         } else {
@@ -506,39 +432,15 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
             self.resp_hdr_lines_len = 0;
             self.resp_content_length = null;
         }
-        return 0;
     }
 
-    fn onHeader(
-        _: ?*c.nghttp2_session,
-        frame: [*c]const c.nghttp2_frame,
-        name: [*c]const u8,
-        namelen: usize,
-        value: [*c]const u8,
-        valuelen: usize,
-        _: u8,
-        user_data: ?*anyopaque,
-    ) callconv(.c) c_int {
-        const self: *Self = @ptrCast(@alignCast(user_data orelse return 0));
-        if (frame.*.hd.type != c.NGHTTP2_HEADERS or frame.*.hd.stream_id != self.stream_id) return 0;
-        const k = name[0..namelen];
-        const v = value[0..valuelen];
-
+    fn recordField(self: *Self, k: []const u8, v: []const u8) error{InvalidResponse}!void {
         if (self.receiving_trailers) {
-            if (k.len == 0 or k[0] == ':') return 0;
-            if (k.len > trailer_name_max or self.trailers_count >= trailers_max_count) {
-                self.resp_head_err = true;
-                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-            }
-            if (!http.isCleanHeaderToken(k) or !http.isCleanHeaderValue(v)) {
-                self.resp_head_err = true;
-                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-            }
+            if (k.len == 0 or k[0] == ':') return;
+            if (k.len > trailer_name_max or self.trailers_count >= trailers_max_count) return error.InvalidResponse;
+            if (!http.isCleanHeaderToken(k) or !http.isCleanHeaderValue(v)) return error.InvalidResponse;
             const need = k.len + 2 + v.len + 2;
-            if (self.trailers_len + need > self.trailers_buf.len) {
-                self.resp_head_err = true;
-                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-            }
+            if (self.trailers_len + need > self.trailers_buf.len) return error.InvalidResponse;
             var pos: usize = self.trailers_len;
             @memcpy(self.trailers_buf[pos .. pos + k.len], k);
             pos += k.len;
@@ -552,65 +454,38 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
             pos += 2;
             self.trailers_len = @intCast(pos);
             self.trailers_count += 1;
-            return 0;
+            return;
         }
 
         if (std.mem.eql(u8, k, ":status")) {
-            if (self.saw_status_in_block) {
-                self.resp_head_err = true;
-                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-            }
+            if (self.saw_status_in_block) return error.InvalidResponse;
             self.saw_status_in_block = true;
-            const status = std.fmt.parseInt(u16, v, 10) catch {
-                self.resp_head_err = true;
-                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-            };
-            if (status < 100 or status > 599) {
-                self.resp_head_err = true;
-                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-            }
+            const status = std.fmt.parseInt(u16, v, 10) catch return error.InvalidResponse;
+            if (status < 100 or status > 599) return error.InvalidResponse;
             if (status < 200) {
-                if (status == 101 or self.interim_count >= 8) {
-                    self.resp_head_err = true;
-                    return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-                }
+                if (status == 101 or self.interim_count >= 8) return error.InvalidResponse;
                 self.interim_count += 1;
                 self.in_interim_headers = true;
                 self.interim_status = status;
-                return 0;
+                return;
             }
             self.resp_status = status;
-            return 0;
+            return;
         }
 
-        if (self.in_interim_headers) return 0;
-        if (k.len == 0 or k[0] == ':') {
-            self.resp_head_err = true;
-            return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-        }
-        if (!http.isCleanHeaderToken(k) or !http.isCleanHeaderValue(v)) {
-            self.resp_head_err = true;
-            return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-        }
+        if (self.in_interim_headers) return;
+        if (k.len == 0 or k[0] == ':') return error.InvalidResponse;
+        if (!http.isCleanHeaderToken(k) or !http.isCleanHeaderValue(v)) return error.InvalidResponse;
         if (std.ascii.eqlIgnoreCase(k, "content-length")) {
-            const parsed_cl = std.fmt.parseInt(u64, std.mem.trim(u8, v, " \t"), 10) catch {
-                self.resp_head_err = true;
-                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-            };
+            const parsed_cl = std.fmt.parseInt(u64, std.mem.trim(u8, v, " \t"), 10) catch return error.InvalidResponse;
             if (self.resp_content_length) |prev| {
-                if (prev != parsed_cl) {
-                    self.resp_head_err = true;
-                    return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-                }
+                if (prev != parsed_cl) return error.InvalidResponse;
             } else {
                 self.resp_content_length = parsed_cl;
             }
         }
         const need = k.len + 2 + v.len + 2;
-        if (self.resp_hdr_lines_len + need > self.resp_hdr_lines.len) {
-            self.resp_head_err = true;
-            return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-        }
+        if (self.resp_hdr_lines_len + need > self.resp_hdr_lines.len) return error.InvalidResponse;
         var pos = self.resp_hdr_lines_len;
         @memcpy(self.resp_hdr_lines[pos .. pos + k.len], k);
         pos += k.len;
@@ -623,19 +498,26 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
         self.resp_hdr_lines[pos + 1] = '\n';
         pos += 2;
         self.resp_hdr_lines_len = pos;
-        return 0;
     }
 
-    fn onDataChunk(
-        _: ?*c.nghttp2_session,
-        _: u8,
-        stream_id: i32,
-        data: [*c]const u8,
-        len: usize,
-        user_data: ?*anyopaque,
-    ) callconv(.c) c_int {
-        const self: *Self = @ptrCast(@alignCast(user_data orelse return 0));
-        if (stream_id != self.stream_id or len == 0) return 0;
+    fn endHead(self: *Self) error{InvalidResponse}!void {
+        if (self.receiving_trailers) return;
+        if (self.in_interim_headers) {
+            self.in_interim_headers = false;
+            if (self.interim_status == 100) self.continue_pending = true;
+            self.interim_status = 0;
+            return;
+        }
+        if (!self.saw_status_in_block or self.resp_status < 200) return error.InvalidResponse;
+        self.resp_head_len = (std.fmt.bufPrint(&self.resp_head_buf, "HTTP/1.1 {d} {s}\r\n{s}\r\n", .{
+            self.resp_status,
+            reasonPhrase(self.resp_status),
+            self.resp_hdr_lines[0..self.resp_hdr_lines_len],
+        }) catch return error.InvalidResponse).len;
+        self.resp_headers_done = true;
+    }
+
+    fn recordData(self: *Self, data: []const u8) error{InvalidResponse}!void {
         if (self.rx_data_off > 0) {
             const rem = self.rx_data_len - self.rx_data_off;
             if (rem > 0) {
@@ -644,80 +526,9 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
             self.rx_data_off = 0;
             self.rx_data_len = rem;
         }
-        if (len > self.rx_data.len - self.rx_data_len) {
-            self.resp_head_err = true;
-            return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-        }
-        @memcpy(self.rx_data[self.rx_data_len .. self.rx_data_len + len], data[0..len]);
-        self.rx_data_len += len;
-        return 0;
-    }
-
-    fn onFrameRecv(
-        _: ?*c.nghttp2_session,
-        frame: [*c]const c.nghttp2_frame,
-        user_data: ?*anyopaque,
-    ) callconv(.c) c_int {
-        const self: *Self = @ptrCast(@alignCast(user_data orelse return 0));
-        if (frame.*.hd.type == c.NGHTTP2_GOAWAY) {
-            self.session_closed = true;
-            return 0;
-        }
-        if (frame.*.hd.stream_id != self.stream_id) return 0;
-        if (frame.*.hd.type == c.NGHTTP2_HEADERS) {
-            if (self.receiving_trailers) {
-                if ((frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) != 0) {
-                    self.resp_end_stream = true;
-                }
-                return 0;
-            }
-            if (self.in_interim_headers) {
-                self.in_interim_headers = false;
-                if (self.interim_status == 100) self.continue_pending = true;
-                self.interim_status = 0;
-                return 0;
-            }
-            if (!self.saw_status_in_block or self.resp_status < 200) {
-                self.resp_head_err = true;
-                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-            }
-            var w = std.Io.Writer.fixed(&self.resp_head_buf);
-            w.print("HTTP/1.1 {d} {s}\r\n", .{ self.resp_status, reasonPhrase(self.resp_status) }) catch {
-                self.resp_head_err = true;
-                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-            };
-            w.writeAll(self.resp_hdr_lines[0..self.resp_hdr_lines_len]) catch {
-                self.resp_head_err = true;
-                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-            };
-            w.writeAll("\r\n") catch {
-                self.resp_head_err = true;
-                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-            };
-            self.resp_head_len = w.buffered().len;
-            self.resp_headers_done = true;
-            if ((frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) != 0) {
-                self.resp_end_stream = true;
-            }
-        } else if (frame.*.hd.type == c.NGHTTP2_DATA) {
-            if ((frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) != 0) {
-                self.resp_end_stream = true;
-            }
-        }
-        return 0;
-    }
-
-    fn onStreamClose(
-        _: ?*c.nghttp2_session,
-        stream_id: i32,
-        error_code: u32,
-        user_data: ?*anyopaque,
-    ) callconv(.c) c_int {
-        const self: *Self = @ptrCast(@alignCast(user_data orelse return 0));
-        if (stream_id != self.stream_id) return 0;
-        self.stream_closed = true;
-        self.stream_rst_code = error_code;
-        return 0;
+        if (data.len > self.rx_data.len - self.rx_data_len) return error.InvalidResponse;
+        @memcpy(self.rx_data[self.rx_data_len..][0..data.len], data);
+        self.rx_data_len += data.len;
     }
 
     fn reasonPhrase(status: u16) []const u8 {
@@ -750,167 +561,84 @@ pub const H2cClient = if (!build_options.enable_h2) struct {
     }
 };
 
-test "origin_h2c exchanges gRPC DATA + trailers, Trailers-Only, and reuses persistent h2c session" {
-    if (comptime !build_options.enable_h2) return;
+fn exchangeForTest(client: *H2cClient, server: anytype) !void {
+    for (0..16) |_| {
+        try client.drainTx();
+        const request = client.txPending();
+        try server.receive(request);
+        client.advanceTx(request.len);
+        const response = try server.output();
+        try client.feedRx(response);
+        try server.sent(response.len);
+        if (request.len == 0 and response.len == 0) break;
+    }
+}
 
-    const SrvState = struct {
+test "origin_h2c exchanges gRPC DATA + trailers, Trailers-Only, and reuses persistent h2c session" {
+    const Origin = struct {
         mode: enum { grpc_trailers, trailers_only } = .grpc_trailers,
         saw_te_trailers: bool = false,
         saw_path: [64]u8 = @splat(0),
         saw_path_len: usize = 0,
         req_body: [64]u8 = @splat(0),
         req_body_len: usize = 0,
-        resp_body: []const u8 = "\x00\x00\x00\x00\x05hello",
-        resp_off: usize = 0,
+        session: ?*h2.Session = null,
 
-        fn onHeader(
-            _: ?*c.nghttp2_session,
-            frame: [*c]const c.nghttp2_frame,
-            name: [*c]const u8,
-            namelen: usize,
-            value: [*c]const u8,
-            valuelen: usize,
-            _: u8,
-            ud: ?*anyopaque,
-        ) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            if (frame.*.hd.type != c.NGHTTP2_HEADERS) return 0;
-            const k = name[0..namelen];
-            const v = value[0..valuelen];
-            if (std.mem.eql(u8, k, ":path")) {
-                const n = @min(v.len, st.saw_path.len);
-                @memcpy(st.saw_path[0..n], v[0..n]);
-                st.saw_path_len = n;
-            } else if (std.mem.eql(u8, k, "te") and std.mem.eql(u8, v, "trailers")) {
-                st.saw_te_trailers = true;
+        pub fn onField(origin: *@This(), name: []const u8, value: []const u8) !void {
+            if (std.mem.eql(u8, name, ":path")) {
+                @memcpy(origin.saw_path[0..value.len], value);
+                origin.saw_path_len = value.len;
+            } else if (std.mem.eql(u8, name, "te") and std.mem.eql(u8, value, "trailers")) {
+                origin.saw_te_trailers = true;
             }
-            return 0;
         }
 
-        fn onData(
-            _: ?*c.nghttp2_session,
-            _: u8,
-            _: i32,
-            data: [*c]const u8,
-            len: usize,
-            ud: ?*anyopaque,
-        ) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            const n = @min(len, st.req_body.len - st.req_body_len);
-            @memcpy(st.req_body[st.req_body_len .. st.req_body_len + n], data[0..n]);
-            st.req_body_len += n;
-            return 0;
+        pub fn onData(origin: *@This(), data: []const u8) !void {
+            @memcpy(origin.req_body[origin.req_body_len..][0..data.len], data);
+            origin.req_body_len += data.len;
         }
 
-        fn dataRead(
-            session: ?*c.nghttp2_session,
-            stream_id: i32,
-            buf: [*c]u8,
-            length: usize,
-            data_flags: [*c]u32,
-            source: [*c]c.nghttp2_data_source,
-            _: ?*anyopaque,
-        ) callconv(.c) isize {
-            const st: *@This() = @ptrCast(@alignCast(source.*.ptr.?));
-            const rem = st.resp_body.len - st.resp_off;
-            const n = @min(rem, length);
-            if (n > 0) {
-                @memcpy(buf[0..n], st.resp_body[st.resp_off .. st.resp_off + n]);
-                st.resp_off += n;
+        pub fn onRequest(origin: *@This(), session: *h2.Session, id: h2.StreamId) !void {
+            origin.session = session;
+            const fields = [_]h2.Field{
+                .{ .name = ":status", .value = "200" },
+                .{ .name = "content-type", .value = "application/grpc" },
+                .{ .name = "grpc-status", .value = "12" },
+                .{ .name = "grpc-message", .value = "unimplemented" },
+            };
+            switch (origin.mode) {
+                .grpc_trailers => try session.respond(id, fields[0..2], .source),
+                .trailers_only => try session.respond(id, &fields, .none),
             }
-            if (st.resp_off >= st.resp_body.len) {
-                var tr = [_]c.nghttp2_nv{
-                    H2cClient.makeNv("grpc-status", "0"),
-                    H2cClient.makeNv("grpc-message", "ok"),
-                };
-                _ = c.nghttp2_submit_trailer(session, stream_id, &tr, tr.len);
-                data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF | c.NGHTTP2_DATA_FLAG_NO_END_STREAM;
-            }
-            return @intCast(n);
         }
 
-        fn onFrameRecv(
-            session: ?*c.nghttp2_session,
-            frame: [*c]const c.nghttp2_frame,
-            ud: ?*anyopaque,
-        ) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            if ((frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0) return 0;
-            if (frame.*.hd.type != c.NGHTTP2_HEADERS and frame.*.hd.type != c.NGHTTP2_DATA) return 0;
-            st.resp_off = 0;
-            if (st.mode == .grpc_trailers) {
-                var hdrs = [_]c.nghttp2_nv{
-                    H2cClient.makeNv(":status", "200"),
-                    H2cClient.makeNv("content-type", "application/grpc"),
-                };
-                var prd = c.nghttp2_data_provider2{
-                    .source = .{ .ptr = st },
-                    .read_callback = dataRead,
-                };
-                _ = c.nghttp2_submit_response2(session, frame.*.hd.stream_id, &hdrs, hdrs.len, &prd);
-            } else {
-                var hdrs = [_]c.nghttp2_nv{
-                    H2cClient.makeNv(":status", "200"),
-                    H2cClient.makeNv("content-type", "application/grpc"),
-                    H2cClient.makeNv("grpc-status", "12"),
-                    H2cClient.makeNv("grpc-message", "unimplemented"),
-                };
-                _ = c.nghttp2_submit_response2(session, frame.*.hd.stream_id, &hdrs, hdrs.len, null);
-            }
-            return 0;
+        pub fn read(origin: *@This(), id: h2.StreamId, out: []u8) h2.Read {
+            const body = "\x00\x00\x00\x00\x05hello";
+            @memcpy(out[0..body.len], body);
+            origin.session.?.sendTrailers(id, &.{
+                .{ .name = "grpc-status", .value = "0" },
+                .{ .name = "grpc-message", .value = "ok" },
+            }) catch return .failed;
+            return .{ .data = .{ .len = body.len, .end = .body } };
         }
     };
 
-    var srv_state: SrvState = .{};
-    var srv_cbs: ?*c.nghttp2_session_callbacks = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&srv_cbs));
-    defer c.nghttp2_session_callbacks_del(srv_cbs);
-    c.nghttp2_session_callbacks_set_on_header_callback(srv_cbs, SrvState.onHeader);
-    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(srv_cbs, SrvState.onData);
-    c.nghttp2_session_callbacks_set_on_frame_recv_callback(srv_cbs, SrvState.onFrameRecv);
-
-    var srv_sess: ?*c.nghttp2_session = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_server_new(&srv_sess, srv_cbs, &srv_state));
-    defer c.nghttp2_session_del(srv_sess);
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(srv_sess, c.NGHTTP2_FLAG_NONE, null, 0));
+    var origin: Origin = .{};
+    var server: wire.h2_test_peer.TestServer(Origin) = try .init(std.testing.allocator, &origin, .{});
+    defer server.deinit();
 
     var client: H2cClient = .{};
     defer client.deinit();
     try client.initSession();
 
-    const pump = struct {
-        fn exchange(cli: *H2cClient, srv: *c.nghttp2_session) !void {
-            var rounds: usize = 0;
-            while (rounds < 16) : (rounds += 1) {
-                var moved = false;
-                try cli.drainTx();
-                const c_tx = cli.txPending();
-                if (c_tx.len > 0) {
-                    const rn = c.nghttp2_session_mem_recv2(srv, c_tx.ptr, c_tx.len);
-                    try std.testing.expect(rn >= 0);
-                    cli.advanceTx(c_tx.len);
-                    moved = true;
-                }
-                var s_ptr: [*c]const u8 = null;
-                const sn = c.nghttp2_session_mem_send2(srv, &s_ptr);
-                try std.testing.expect(sn >= 0);
-                if (sn > 0) {
-                    try cli.feedRx(s_ptr[0..@intCast(sn)]);
-                    moved = true;
-                }
-                if (!moved) break;
-            }
-        }
-    }.exchange;
-
     // 1. Unary gRPC request with DATA + trailing grpc-status/grpc-message.
     const req1 = "POST /echo.Echo/Say HTTP/1.1\r\nHost: grpc.local:9020\r\nContent-Type: application/grpc\r\nContent-Length: 10\r\n\r\n\x00\x00\x00\x00\x05world";
     try client.submitRequest(req1, false, false);
-    try pump(&client, srv_sess.?);
+    try exchangeForTest(&client, &server);
 
-    try std.testing.expect(srv_state.saw_te_trailers);
-    try std.testing.expectEqualStrings("/echo.Echo/Say", srv_state.saw_path[0..srv_state.saw_path_len]);
-    try std.testing.expectEqualStrings("\x00\x00\x00\x00\x05world", srv_state.req_body[0..srv_state.req_body_len]);
+    try std.testing.expect(origin.saw_te_trailers);
+    try std.testing.expectEqualStrings("/echo.Echo/Say", origin.saw_path[0..origin.saw_path_len]);
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00\x05world", origin.req_body[0..origin.req_body_len]);
     try std.testing.expect(client.resp_headers_done);
     try std.testing.expect(client.resp_end_stream);
     try std.testing.expectEqual(@as(u16, 200), client.resp_status);
@@ -921,11 +649,11 @@ test "origin_h2c exchanges gRPC DATA + trailers, Trailers-Only, and reuses persi
     try std.testing.expect(client.canReuse());
 
     // 2. Reuse the same h2c session for a Trailers-Only gRPC error response.
-    srv_state.mode = .trailers_only;
+    origin.mode = .trailers_only;
     const req2 = "POST /echo.Echo/Unknown HTTP/1.1\r\nHost: grpc.local:9020\r\nContent-Type: application/grpc\r\n\r\n";
     try client.submitRequest(req2, false, false);
-    try std.testing.expectEqual(@as(i32, 3), client.stream_id);
-    try pump(&client, srv_sess.?);
+    try std.testing.expectEqual(3, client.stream_id);
+    try exchangeForTest(&client, &server);
 
     try std.testing.expect(client.resp_headers_done);
     try std.testing.expect(client.resp_end_stream);
@@ -935,49 +663,214 @@ test "origin_h2c exchanges gRPC DATA + trailers, Trailers-Only, and reuses persi
     try std.testing.expect(std.mem.indexOf(u8, head2.raw_head, "grpc-message: unimplemented\r\n") != null);
 }
 
-test "origin_h2c surfaces 100 Continue, accurate reason phrases, preserves long header names, and zeroes buffers" {
-    if (comptime !build_options.enable_h2) return;
-
-    const SrvState = struct {
-        var saw_long_name = false;
-
-        fn onHeader(_: ?*c.nghttp2_session, _: [*c]const c.nghttp2_frame, name: [*c]const u8, namelen: usize, value: [*c]const u8, valuelen: usize, _: u8, _: ?*anyopaque) callconv(.c) c_int {
-            const expected: [65]u8 = @splat('x');
-            if (std.mem.eql(u8, name[0..namelen], &expected) and std.mem.eql(u8, value[0..valuelen], "val")) saw_long_name = true;
-            return 0;
+test "response octets that nobody read do not use up a reused connection" {
+    const Origin = struct {
+        pub fn onRequest(_: *@This(), session: *h2.Session, id: h2.StreamId) !void {
+            try session.respond(id, &.{.{ .name = ":status", .value = "200" }}, .source);
         }
 
-        fn onFrameRecv(
-            session: ?*c.nghttp2_session,
-            frame: [*c]const c.nghttp2_frame,
-            _: ?*anyopaque,
-        ) callconv(.c) c_int {
-            if ((frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0) return 0;
-            if (frame.*.hd.type != c.NGHTTP2_HEADERS and frame.*.hd.type != c.NGHTTP2_DATA) return 0;
-            var interim = [_]c.nghttp2_nv{
-                H2cClient.makeNv(":status", "100"),
-            };
-            _ = c.nghttp2_submit_headers(session, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, null, &interim, interim.len, null);
-            var final_hdrs = [_]c.nghttp2_nv{
-                H2cClient.makeNv(":status", "404"),
-                H2cClient.makeNv("content-type", "text/plain"),
-            };
-            _ = c.nghttp2_submit_response2(session, frame.*.hd.stream_id, &final_hdrs, final_hdrs.len, null);
-            return 0;
+        pub fn read(_: *@This(), _: h2.StreamId, out: []u8) h2.Read {
+            @memset(out[0..10_000], 'x');
+            return .{ .data = .{ .len = 10_000, .end = .stream } };
         }
     };
+    var origin: Origin = .{};
+    var server: wire.h2_test_peer.TestServer(Origin) = try .init(std.testing.allocator, &origin, .{});
+    defer server.deinit();
+    var client: H2cClient = .{};
+    defer client.deinit();
+    try client.initSession();
+    for (0..20) |_| {
+        try client.submitRequest("GET / HTTP/1.1\r\nHost: origin\r\n\r\n", false, false);
+        try exchangeForTest(&client, &server);
+        try std.testing.expectEqual(10_000, client.rxPending().len);
+        try std.testing.expect(client.canReuse());
+    }
+}
 
-    var srv_cbs: ?*c.nghttp2_session_callbacks = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&srv_cbs));
-    defer c.nghttp2_session_callbacks_del(srv_cbs);
-    c.nghttp2_session_callbacks_set_on_frame_recv_callback(srv_cbs, SrvState.onFrameRecv);
-    SrvState.saw_long_name = false;
-    c.nghttp2_session_callbacks_set_on_header_callback(srv_cbs, SrvState.onHeader);
+test "an origin can send no more than the response buffer holds until it is read" {
+    const Origin = struct {
+        left: usize = 100_000,
 
-    var srv_sess: ?*c.nghttp2_session = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_server_new(&srv_sess, srv_cbs, null));
-    defer c.nghttp2_session_del(srv_sess);
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(srv_sess, c.NGHTTP2_FLAG_NONE, null, 0));
+        pub fn onRequest(_: *@This(), session: *h2.Session, id: h2.StreamId) !void {
+            try session.respond(id, &.{.{ .name = ":status", .value = "200" }}, .source);
+        }
+
+        pub fn read(origin: *@This(), _: h2.StreamId, out: []u8) h2.Read {
+            const len = @min(origin.left, out.len);
+            @memset(out[0..len], 'x');
+            origin.left -= len;
+            return .{ .data = .{ .len = len, .end = if (origin.left == 0) .stream else .more } };
+        }
+    };
+    var origin: Origin = .{};
+    var server: wire.h2_test_peer.TestServer(Origin) = try .init(std.testing.allocator, &origin, .{});
+    defer server.deinit();
+    var client: H2cClient = .{};
+    defer client.deinit();
+    try client.initSession();
+    try client.submitRequest("GET / HTTP/1.1\r\nHost: origin\r\n\r\n", false, false);
+    var received: usize = 0;
+    while (!client.resp_end_stream or client.rxPending().len > 0) {
+        try exchangeForTest(&client, &server);
+        const len = client.rxPending().len;
+        try std.testing.expect(len > 0);
+        client.consumeRespBody(len);
+        received += len;
+    }
+    try std.testing.expectEqual(100_000, received);
+}
+
+test "an origin's PING frames are limited by rate and not by the age of its connection" {
+    for ([_]bool{ true, false }) |slow| {
+        var client: H2cClient = .{};
+        defer client.deinit();
+        try client.initSession();
+        try client.feedRx("\x00\x00\x00\x04\x00\x00\x00\x00\x00");
+        const pings: [100][17]u8 = @splat("\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678".*);
+        const result = for (0..150) |second| {
+            client.setTime(if (slow) @intCast(second * std.time.ns_per_s) else 0);
+            client.advanceTx(client.txPending().len);
+            client.feedRx(@ptrCast(&pings)) catch |err| break err;
+        } else {};
+        if (slow) try result else try std.testing.expectError(error.InvalidResponse, result);
+    }
+}
+
+/// A client that has sent one request, and SETTINGS from its origin.
+fn requestForTest(client: *H2cClient) !void {
+    try client.initSession();
+    try client.submitRequest("GET / HTTP/1.1\r\nHost: origin\r\n\r\n", false, false);
+    client.advanceTx(client.txPending().len);
+    try client.feedRx("\x00\x00\x00\x04\x00\x00\x00\x00\x00");
+}
+
+test "an invalid field from an origin is dropped and the response delivered" {
+    const Case = struct { []const u8, []const u8 };
+    for ([_]Case{
+        .{ "\x00\x01x\x02a ", "HTTP/1.1 200 OK\r\nz: 1\r\n\r\n" },
+        .{ "\x00\x01x\x02a\x01", "HTTP/1.1 200 OK\r\nz: 1\r\n\r\n" },
+        .{ "\x00\x01x\x02ab", "HTTP/1.1 200 OK\r\nx: ab\r\nz: 1\r\n\r\n" },
+        // Uppercase, and a field of HTTP/1.1.
+        .{ "\x00\x01X\x02ab", "" },
+        .{ "\x00\x07upgrade\x01x", "" },
+    }) |case| {
+        errdefer std.debug.print("case: {x}\n", .{case[0]});
+        var client: H2cClient = .{};
+        defer client.deinit();
+        try requestForTest(&client);
+        const tail = "\x00\x01z\x011";
+        try client.feedRx(&.{ 0, 0, @intCast(1 + case[0].len + tail.len), 1, 5, 0, 0, 0, 1, 0x88 });
+        try client.feedRx(case[0]);
+        try client.feedRx(tail);
+        const delivered = case[1].len > 0;
+        try std.testing.expectEqual(delivered, client.resp_headers_done);
+        try std.testing.expectEqual(if (delivered) h2.ErrorCode.no_error else .protocol_error, client.stream_rst_code);
+        if (delivered) try std.testing.expectEqualStrings(case[1], client.responseHead(.GET).raw_head);
+        try std.testing.expectEqual(delivered, client.canReuse());
+    }
+}
+
+test "an origin's fields over the session's limits fail the response" {
+    // Invalid fields are dropped before they count towards our own limits.
+    const count = wire.header_bytes_max / 4 + 1;
+    const fields: [count][5]u8 = @splat("\x00\x01x\x01\x01".*);
+    for ([_]enum { interim, trailers }{ .interim, .trailers }) |kind| {
+        var client: H2cClient = .{};
+        defer client.deinit();
+        try requestForTest(&client);
+        const head = "\x00\x00\x01\x01\x04\x00\x00\x00\x01\x88";
+        const interim = "\x00\x00\x05\x01\x00\x00\x00\x00\x01\x08\x03103";
+        try client.feedRx(if (kind == .trailers) head else interim);
+        var rest: []const u8 = @ptrCast(&fields);
+        var first = kind == .trailers;
+        const result = while (rest.len > 0) {
+            const len = @min(rest.len, 16_000);
+            const flags: u8 = if (len == rest.len) 4 else 0;
+            const header = [9]u8{ 0, @intCast(len >> 8), @truncate(len), if (first) 1 else 9, flags | @intFromBool(first), 0, 0, 0, 1 };
+            first = false;
+            client.feedRx(&header) catch |err| break err;
+            client.feedRx(rest[0..len]) catch |err| break err;
+            rest = rest[len..];
+        } else {};
+        try std.testing.expectError(error.InvalidResponse, result);
+        try std.testing.expect(!client.resp_end_stream and client.resp_head_err and !client.canReuse());
+    }
+}
+
+test "a complete response is used even if its connection breaks in the same read" {
+    const head = "\x00\x00\x01\x01\x04\x00\x00\x00\x01\x88";
+    const bad_ping = "\x00\x00\x08\x06\x00\x00\x00\x00\x0112345678";
+    const flood: [1100][17]u8 = @splat("\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678".*);
+    for ([_][]const u8{ bad_ping, @ptrCast(&flood) }) |breaks| for ([_]bool{ true, false }) |complete| {
+        var client: H2cClient = .{};
+        defer client.deinit();
+        try requestForTest(&client);
+        var input: [20_000]u8 = undefined;
+        const data = if (complete) "\x00\x00\x02\x00\x01\x00\x00\x00\x01ok" else "\x00\x00\x02\x00\x00\x00\x00\x00\x01ok";
+        const bytes = try std.fmt.bufPrint(&input, "{s}{s}{s}", .{ head, data, breaks });
+        const result = client.feedRx(bytes);
+        try std.testing.expect(!client.canReuse());
+        if (!complete) {
+            try std.testing.expectError(error.InvalidResponse, result);
+            continue;
+        }
+        try result;
+        try std.testing.expectEqualStrings("ok", client.rxPending());
+        try std.testing.expectEqual(200, client.responseHead(.GET).status);
+        // The relay goes on with the connection until it has delivered these.
+        client.consumeRespBody(2);
+        try client.drainTx();
+        try client.feedRx("more");
+    };
+}
+
+test "an origin connection that is closing is not used again" {
+    for ([_]bool{ true, false }) |closing| {
+        var client: H2cClient = .{};
+        defer client.deinit();
+        try requestForTest(&client);
+        if (closing) try client.feedRx("\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00");
+        try client.feedRx("\x00\x00\x01\x01\x05\x00\x00\x00\x01\x88");
+        try std.testing.expect(client.resp_headers_done and client.stream_closed);
+        try std.testing.expectEqual(!closing, client.canReuse());
+    }
+}
+
+test "a cancelled request is reset at the origin" {
+    var client: H2cClient = .{};
+    defer client.deinit();
+    try requestForTest(&client);
+    client.advanceTx(client.txPending().len);
+    client.cancelStream();
+    try std.testing.expectEqualStrings("\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x08", client.txPending());
+    try std.testing.expect(!client.canReuse());
+}
+
+test "origin_h2c surfaces 100 Continue, accurate reason phrases, preserves long header names, and zeroes buffers" {
+    const Origin = struct {
+        saw_long_name: bool = false,
+
+        pub fn onField(origin: *@This(), name: []const u8, value: []const u8) !void {
+            const expected: [65]u8 = @splat('x');
+            if (std.mem.eql(u8, name, &expected) and std.mem.eql(u8, value, "val")) origin.saw_long_name = true;
+        }
+
+        pub fn onRequest(_: *@This(), session: *h2.Session, id: h2.StreamId) !void {
+            try session.respondInterim(id, &.{.{ .name = ":status", .value = "100" }});
+            try session.respond(id, &.{
+                .{ .name = ":status", .value = "404" },
+                .{ .name = "content-type", .value = "text/plain" },
+            }, .none);
+        }
+
+        pub fn read(_: *@This(), _: h2.StreamId, _: []u8) h2.Read {
+            return .failed;
+        }
+    };
+    var origin: Origin = .{};
+    var server: wire.h2_test_peer.TestServer(Origin) = try .init(std.testing.allocator, &origin, .{});
+    defer server.deinit();
 
     var client: H2cClient = .{};
     try client.initSession();
@@ -987,27 +880,9 @@ test "origin_h2c surfaces 100 Continue, accurate reason phrases, preserves long 
         "Xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: val\r\n\r\n";
     try client.submitRequest(ok_req, false, false);
 
-    var rounds: usize = 0;
-    while (rounds < 16) : (rounds += 1) {
-        var moved = false;
-        try client.drainTx();
-        const c_tx = client.txPending();
-        if (c_tx.len > 0) {
-            try std.testing.expect(c.nghttp2_session_mem_recv2(srv_sess, c_tx.ptr, c_tx.len) >= 0);
-            client.advanceTx(c_tx.len);
-            moved = true;
-        }
-        var s_ptr: [*c]const u8 = null;
-        const sn = c.nghttp2_session_mem_send2(srv_sess, &s_ptr);
-        try std.testing.expect(sn >= 0);
-        if (sn > 0) {
-            try client.feedRx(s_ptr[0..@intCast(sn)]);
-            moved = true;
-        }
-        if (!moved) break;
-    }
+    try exchangeForTest(&client, &server);
 
-    try std.testing.expect(SrvState.saw_long_name);
+    try std.testing.expect(origin.saw_long_name);
     try std.testing.expect(client.takeContinuePending());
     try std.testing.expect(!client.takeContinuePending());
     try std.testing.expect(client.resp_headers_done);
@@ -1022,7 +897,6 @@ test "origin_h2c surfaces 100 Continue, accurate reason phrases, preserves long 
 }
 
 test "h2c accepts the generated fields beyond both downstream limits" {
-    if (comptime !build_options.enable_h2) return;
     const t = std.testing;
     const Origin = struct {
         small: usize = 0,
@@ -1030,30 +904,23 @@ test "h2c accepts the generated fields beyond both downstream limits" {
         via: bool = false,
         complete: bool = false,
 
-        fn onHeader(_: ?*c.nghttp2_session, _: [*c]const c.nghttp2_frame, name: [*c]const u8, namelen: usize, value: [*c]const u8, valuelen: usize, _: u8, ctx: ?*anyopaque) callconv(.c) c_int {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            const key = name[0..namelen];
-            const val = value[0..valuelen];
+        pub fn onField(self: *@This(), key: []const u8, val: []const u8) !void {
             if (std.mem.eql(u8, key, "x-small") and std.mem.eql(u8, val, "ok")) self.small += 1;
             if (std.mem.eql(u8, key, "via")) self.via = std.mem.eql(u8, val, "1.1 sluice");
             if (std.mem.eql(u8, key, "x-last")) {
-                if (self.last == null or !std.mem.eql(u8, val, self.last.?)) return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+                try t.expectEqualStrings(self.last.?, val);
                 self.last = null;
             }
-            return 0;
         }
 
-        fn onFrame(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, ctx: ?*anyopaque) callconv(.c) c_int {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (frame.*.hd.type == c.NGHTTP2_HEADERS and frame.*.hd.stream_id == 1) self.complete = true;
-            return 0;
+        pub fn onRequest(self: *@This(), _: *h2.Session, id: h2.StreamId) !void {
+            if (id == 1) self.complete = true;
+        }
+
+        pub fn read(_: *@This(), _: h2.StreamId, _: []u8) h2.Read {
+            return .failed;
         }
     };
-    var callbacks: ?*c.nghttp2_session_callbacks = null;
-    try t.expectEqual(0, c.nghttp2_session_callbacks_new(&callbacks));
-    defer c.nghttp2_session_callbacks_del(callbacks);
-    c.nghttp2_session_callbacks_set_on_header_callback(callbacks, Origin.onHeader);
-    c.nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, Origin.onFrame);
     for ([_]usize{ 58, 64 }) |fields| {
         var request: [wire.header_bytes_max]u8 = undefined;
         var w = std.Io.Writer.fixed(&request);
@@ -1079,14 +946,13 @@ test "h2c accepts the generated fields beyond both downstream limits" {
         try client.submitRequest(forwarded, false, false);
         try t.expectEqual(1, client.stream_id);
         var origin = Origin{ .last = head.getHeader("X-Last").? };
-        var server: ?*c.nghttp2_session = null;
-        try t.expectEqual(0, c.nghttp2_session_server_new(&server, callbacks, &origin));
-        defer c.nghttp2_session_del(server);
+        var server: wire.h2_test_peer.TestServer(Origin) = try .init(t.allocator, &origin, .{});
+        defer server.deinit();
         while (true) {
             try client.drainTx();
             const bytes = client.txPending();
             if (bytes.len == 0) break;
-            try t.expectEqual(@as(isize, @intCast(bytes.len)), c.nghttp2_session_mem_recv2(server, bytes.ptr, bytes.len));
+            try server.receive(bytes);
             client.advanceTx(bytes.len);
         }
         try t.expect(origin.complete and origin.via and origin.last == null);

@@ -16,7 +16,7 @@ pub const h1_cors_origin_bytes_max = @min(
     (http_wire.header_bytes_max - 1024) / 2,
     http_server.stream_pump.h1_resp_head_bytes - 4096,
 );
-pub const cors_origin_bytes_max: usize = if (build_options.enable_h2)
+pub const cors_origin_bytes_max: usize = if (build_options.enable_h2 and build_options.enable_tls)
     // Keep the established H2 configuration limit independent of pump storage.
     @min(h1_cors_origin_bytes_max, 384)
 else

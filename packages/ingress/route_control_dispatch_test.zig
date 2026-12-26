@@ -380,8 +380,8 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
 }
 
 test "dispatch /admin/routes keeps small replies available under buffer pressure with delayed reads, concurrent apply, and CORS on HTTP/2" {
-    if (!build_options.enable_h2) return;
-    if (comptime build_options.enable_h2) {
+    if (!build_options.enable_tls or !build_options.enable_h2) return;
+    if (comptime build_options.enable_tls and build_options.enable_h2) {
         const c = http_wire.c_cores.c;
         const t = std.testing;
         const io = t.io;
@@ -488,120 +488,13 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
             server_thread.join();
         }
 
-        const H2Resp = struct {
-            status: u16 = 0,
-            acao: [64]u8 = undefined,
-            acao_len: usize = 0,
-            aceh: [64]u8 = undefined,
-            aceh_len: usize = 0,
-            etag: [64]u8 = undefined,
-            etag_len: usize = 0,
-            body: [16384]u8 = undefined,
-            body_len: usize = 0,
-            closed: bool = false,
-            req_body: []const u8 = "",
-            req_off: usize = 0,
-
-            fn dataReadCb(
-                _: ?*c.nghttp2_session,
-                _: i32,
-                buf: [*c]u8,
-                length: usize,
-                data_flags: [*c]u32,
-                source: [*c]c.nghttp2_data_source,
-                _: ?*anyopaque,
-            ) callconv(.c) isize {
-                const self: *@This() = @ptrCast(@alignCast(source.*.ptr));
-                const rem = self.req_body.len - self.req_off;
-                const n = @min(rem, length);
-                if (n > 0) {
-                    @memcpy(buf[0..n], self.req_body[self.req_off .. self.req_off + n]);
-                    self.req_off += n;
-                }
-                if (self.req_off >= self.req_body.len) data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
-                return @intCast(n);
-            }
-        };
-
+        const TestClient = http_wire.h2_test_peer.TestClient;
         const H2Session = struct {
-            const max_streams = 8;
             stream: core_io.os_driver.TcpStream,
             ssl_ctx: *c.SSL_CTX,
             ssl: *c.SSL,
             net_bio: *c.BIO,
-            sess: *c.nghttp2_session,
-            ids: [max_streams]i32 = @splat(0),
-            resps: [max_streams]H2Resp = @splat(.{}),
-
-            fn find(self: *@This(), sid: i32) ?*H2Resp {
-                for (&self.ids, 0..) |id, idx| {
-                    if (id == sid) return &self.resps[idx];
-                }
-                return null;
-            }
-
-            fn onHeader(
-                _: ?*c.nghttp2_session,
-                frame: [*c]const c.nghttp2_frame,
-                name_ptr: [*c]const u8,
-                namelen: usize,
-                val_ptr: [*c]const u8,
-                valuelen: usize,
-                _: u8,
-                ud: ?*anyopaque,
-            ) callconv(.c) c_int {
-                const self: *@This() = @ptrCast(@alignCast(ud));
-                const r = self.find(frame.*.hd.stream_id) orelse return 0;
-                const name = name_ptr[0..namelen];
-                const val = val_ptr[0..valuelen];
-                if (std.mem.eql(u8, name, ":status")) {
-                    r.status = std.fmt.parseInt(u16, val, 10) catch 0;
-                } else if (std.mem.eql(u8, name, "access-control-allow-origin") and val.len <= r.acao.len) {
-                    @memcpy(r.acao[0..val.len], val);
-                    r.acao_len = val.len;
-                } else if (std.mem.eql(u8, name, "access-control-expose-headers") and val.len <= r.aceh.len) {
-                    @memcpy(r.aceh[0..val.len], val);
-                    r.aceh_len = val.len;
-                } else if (std.mem.eql(u8, name, "etag") and val.len <= r.etag.len) {
-                    @memcpy(r.etag[0..val.len], val);
-                    r.etag_len = val.len;
-                }
-                return 0;
-            }
-
-            fn onData(
-                _: ?*c.nghttp2_session,
-                _: u8,
-                stream_id: i32,
-                data: [*c]const u8,
-                len: usize,
-                ud: ?*anyopaque,
-            ) callconv(.c) c_int {
-                const self: *@This() = @ptrCast(@alignCast(ud));
-                const r = self.find(stream_id) orelse return 0;
-                const take = @min(len, r.body.len - r.body_len);
-                if (take > 0) {
-                    @memcpy(r.body[r.body_len .. r.body_len + take], data[0..take]);
-                    r.body_len += take;
-                }
-                return 0;
-            }
-
-            fn onClose(_: ?*c.nghttp2_session, stream_id: i32, _: u32, ud: ?*anyopaque) callconv(.c) c_int {
-                const self: *@This() = @ptrCast(@alignCast(ud));
-                if (self.find(stream_id)) |r| r.closed = true;
-                return 0;
-            }
-
-            fn nv(name: []const u8, value: []const u8) c.nghttp2_nv {
-                return .{
-                    .name = @constCast(name.ptr),
-                    .value = @constCast(value.ptr),
-                    .namelen = name.len,
-                    .valuelen = value.len,
-                    .flags = c.NGHTTP2_NV_FLAG_NONE,
-                };
-            }
+            client: *TestClient,
 
             fn drainCipher(self: *@This(), io_val: std.Io) !void {
                 var wire: [4096]u8 = undefined;
@@ -657,11 +550,8 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
 
             fn flushAll(self: *@This(), io_val: std.Io) !void {
                 while (true) {
-                    var out_ptr: [*c]const u8 = null;
-                    const sn = c.nghttp2_session_mem_send2(self.sess, &out_ptr);
-                    if (sn < 0) return error.H2SendFailed;
-                    if (sn == 0) break;
-                    const slice = out_ptr[0..@intCast(sn)];
+                    const slice = try self.client.output();
+                    if (slice.len == 0) break;
                     var off: usize = 0;
                     while (off < slice.len) {
                         const w = c.SSL_write(self.ssl, slice[off..].ptr, @intCast(slice.len - off));
@@ -673,19 +563,19 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
                             _ = try self.feedSocket(io_val);
                         }
                     }
+                    try self.client.sent(slice.len);
                 }
                 try self.drainCipher(io_val);
             }
 
-            fn pumpUntil(self: *@This(), io_val: std.Io, target: *const H2Resp) !void {
+            fn pumpUntil(self: *@This(), io_val: std.Io, target: *const TestClient.Exchange) !void {
                 var plain: [4096]u8 = undefined;
                 var attempts: usize = 0;
-                while (!target.closed and attempts < 4000) : (attempts += 1) {
+                while (target.closed == null and attempts < 4000) : (attempts += 1) {
                     try self.flushAll(io_val);
                     const n = c.SSL_read(self.ssl, &plain, @intCast(plain.len));
                     if (n > 0) {
-                        const rn = c.nghttp2_session_mem_recv2(self.sess, &plain, @intCast(n));
-                        if (rn < 0) return error.H2RecvFailed;
+                        try self.client.receive(plain[0..@intCast(n)]);
                     } else {
                         try self.drainCipher(io_val);
                         const err = c.SSL_get_error(self.ssl, n);
@@ -694,51 +584,34 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
                         } else break;
                     }
                 }
-                try t.expect(target.closed);
+                try t.expect(target.closed != null);
             }
 
             fn submit(
                 self: *@This(),
-                slot_idx: usize,
                 method: []const u8,
                 path: []const u8,
                 if_match: ?[]const u8,
                 idem: ?[]const u8,
                 body: []const u8,
-            ) !*H2Resp {
-                const r = &self.resps[slot_idx];
-                r.* = .{ .req_body = body };
-                var nvs: [10]c.nghttp2_nv = undefined;
-                var cnt: usize = 0;
-                nvs[cnt] = nv(":method", method);
-                cnt += 1;
-                nvs[cnt] = nv(":path", path);
-                cnt += 1;
-                nvs[cnt] = nv(":scheme", "https");
-                cnt += 1;
-                nvs[cnt] = nv(":authority", "localhost");
-                cnt += 1;
-                nvs[cnt] = nv("authorization", "Bearer " ++ token);
-                cnt += 1;
-                nvs[cnt] = nv("origin", origin);
-                cnt += 1;
-                if (if_match) |im| {
-                    nvs[cnt] = nv("if-match", im);
-                    cnt += 1;
+            ) !*TestClient.Exchange {
+                var fields: [4]http_wire.h2_session.Field = undefined;
+                fields[0] = .{ .name = "authorization", .value = "Bearer " ++ token };
+                fields[1] = .{ .name = "origin", .value = origin };
+                var count: usize = 2;
+                if (if_match) |value| {
+                    fields[count] = .{ .name = "if-match", .value = value };
+                    count += 1;
                 }
-                if (idem) |ik| {
-                    nvs[cnt] = nv("idempotency-key", ik);
-                    cnt += 1;
+                if (idem) |value| {
+                    fields[count] = .{ .name = "idempotency-key", .value = value };
+                    count += 1;
                 }
-                var prd = c.nghttp2_data_provider2{
-                    .source = .{ .ptr = r },
-                    .read_callback = H2Resp.dataReadCb,
-                };
-                const prd_ptr: [*c]const c.nghttp2_data_provider2 = if (body.len > 0) &prd else null;
-                const sid = c.nghttp2_submit_request2(self.sess, null, &nvs, cnt, prd_ptr, null);
-                try t.expect(sid > 0);
-                self.ids[slot_idx] = sid;
-                return r;
+                const id = try self.client.request(method, path, .{
+                    .fields = fields[0..count],
+                    .upload = if (body.len > 0) body else null,
+                });
+                return self.client.exchange(id);
             }
         };
 
@@ -760,73 +633,64 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
         c.SSL_set_bio(ssl, int_bio, int_bio);
         c.SSL_set_connect_state(ssl);
 
-        var cbs: ?*c.nghttp2_session_callbacks = null;
-        try t.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cbs));
-        defer c.nghttp2_session_callbacks_del(cbs);
-        c.nghttp2_session_callbacks_set_on_header_callback(cbs, H2Session.onHeader);
-        c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, H2Session.onData);
-        c.nghttp2_session_callbacks_set_on_stream_close_callback(cbs, H2Session.onClose);
-
         const h2 = try t.allocator.create(H2Session);
         defer t.allocator.destroy(h2);
-        var sess_ptr: ?*c.nghttp2_session = null;
-        try t.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&sess_ptr, cbs, h2));
+        const h2_client: *TestClient = try .create(t.allocator, .{});
+        defer h2_client.destroy();
         h2.* = .{
             .stream = tcp,
             .ssl_ctx = ssl_ctx,
             .ssl = ssl,
             .net_bio = net_bio.?,
-            .sess = sess_ptr.?,
+            .client = h2_client,
         };
         h2_owned = true;
         defer {
-            c.nghttp2_session_del(h2.sess);
             c.SSL_free(h2.ssl);
             _ = c.BIO_free(h2.net_bio);
             c.SSL_CTX_free(h2.ssl_ctx);
             h2.stream.close(io);
         }
         try h2.handshake(io);
-        try t.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(h2.sess, c.NGHTTP2_FLAG_NONE, null, 0));
         try h2.flushAll(io);
 
         // 1. Small GET /admin/routes under full pool saturation succeeds with CORS headers.
-        const r0 = try h2.submit(0, "GET", "/admin/routes", null, null, "");
+        const r0 = try h2.submit("GET", "/admin/routes", null, null, "");
         try h2.pumpUntil(io, r0);
         try t.expectEqual(@as(u16, 200), r0.status);
-        try t.expectEqualStrings(initial, r0.body[0..r0.body_len]);
-        try t.expectEqualStrings(origin, r0.acao[0..r0.acao_len]);
-        try t.expectEqualStrings("ETag, Idempotency-Key", r0.aceh[0..r0.aceh_len]);
-        const etag0 = r0.etag[0..r0.etag_len];
+        try t.expectEqualStrings(initial, r0.body.items);
+        try t.expectEqualStrings(origin, r0.field("access-control-allow-origin").?);
+        try t.expectEqualStrings("ETag, Idempotency-Key", r0.field("access-control-expose-headers").?);
+        const etag0 = r0.field("etag").?;
 
         // 2. Pipeline GET /admin/routes (stream A) + POST /admin/routes/apply (stream B) back-to-back
         //    under full pool saturation: both succeed, and stream A retains its own copy cleanly.
-        const r_get = try h2.submit(1, "GET", "/admin/routes", null, null, "");
-        const r_apply = try h2.submit(2, "POST", "/admin/routes/apply", etag0, "h2-op-1", updated);
+        const r_get = try h2.submit("GET", "/admin/routes", null, null, "");
+        const r_apply = try h2.submit("POST", "/admin/routes/apply", etag0, "h2-op-1", updated);
         try h2.pumpUntil(io, r_get);
         try h2.pumpUntil(io, r_apply);
         try t.expectEqual(@as(u16, 200), r_get.status);
-        try t.expectEqualStrings(initial, r_get.body[0..r_get.body_len]);
+        try t.expectEqualStrings(initial, r_get.body.items);
         try t.expectEqual(@as(u16, 200), r_apply.status);
-        try t.expectEqualStrings("{\"result\":\"confirmed\"}", r_apply.body[0..r_apply.body_len]);
-        try t.expectEqualStrings(origin, r_apply.acao[0..r_apply.acao_len]);
-        const etag1 = r_apply.etag[0..r_apply.etag_len];
+        try t.expectEqualStrings("{\"result\":\"confirmed\"}", r_apply.body.items);
+        try t.expectEqualStrings(origin, r_apply.field("access-control-allow-origin").?);
+        const etag1 = r_apply.field("etag").?;
 
         // 3. Apply a table > h2_resp_buf_bytes (4096 bytes) under full pool saturation: POST succeeds!
         var large_buf: [8192]u8 = undefined;
         const large_h2 = try buildLargeRouteTable(&large_buf, 60);
         try t.expect(large_h2.len > http_server.stream_pump.h2_resp_buf_bytes);
-        const r_apply_large = try h2.submit(3, "POST", "/admin/routes/apply", etag1, "h2-op-large", large_h2);
+        const r_apply_large = try h2.submit("POST", "/admin/routes/apply", etag1, "h2-op-large", large_h2);
         try h2.pumpUntil(io, r_apply_large);
         try t.expectEqual(@as(u16, 200), r_apply_large.status);
-        try t.expectEqualStrings("{\"result\":\"confirmed\"}", r_apply_large.body[0..r_apply_large.body_len]);
+        try t.expectEqualStrings("{\"result\":\"confirmed\"}", r_apply_large.body.items);
 
         // 4. Large GET /admin/routes (> 4096 bytes) while all 16 slots are held returns 503 with CORS.
-        const r_busy = try h2.submit(4, "GET", "/admin/routes", null, null, "");
+        const r_busy = try h2.submit("GET", "/admin/routes", null, null, "");
         try h2.pumpUntil(io, r_busy);
         try t.expectEqual(@as(u16, 503), r_busy.status);
-        try t.expectEqualStrings(origin, r_busy.acao[0..r_busy.acao_len]);
-        try t.expectEqualStrings("ETag, Idempotency-Key", r_busy.aceh[0..r_busy.aceh_len]);
+        try t.expectEqualStrings(origin, r_busy.field("access-control-allow-origin").?);
+        try t.expectEqualStrings("ETag, Idempotency-Key", r_busy.field("access-control-expose-headers").?);
 
         // 5. Release one slot on the pump thread: large GET /admin/routes now succeeds with the full table.
         release_slot_req.store(true, .release);
@@ -836,9 +700,9 @@ test "dispatch /admin/routes keeps small replies available under buffer pressure
         }
         try t.expect(release_slot_ack.load(.acquire));
         held_slots[0] = null;
-        const r_large_ok = try h2.submit(5, "GET", "/admin/routes", null, null, "");
+        const r_large_ok = try h2.submit("GET", "/admin/routes", null, null, "");
         try h2.pumpUntil(io, r_large_ok);
         try t.expectEqual(@as(u16, 200), r_large_ok.status);
-        try t.expectEqualStrings(large_h2, r_large_ok.body[0..r_large_ok.body_len]);
+        try t.expectEqualStrings(large_h2, r_large_ok.body.items);
     }
 }

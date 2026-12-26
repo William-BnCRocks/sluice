@@ -1,15 +1,14 @@
 //! Unified C protocol core bindings (Milestone 1 proof):
-//! Links nghttp2 (HTTP/2), ngtcp2 + ngtcp2_crypto_boringssl (QUIC), nghttp3 (HTTP/3),
+//! Links ngtcp2 + ngtcp2_crypto_boringssl (QUIC) and nghttp3 (HTTP/3),
 //! all against ONE shared AWS-LC libcrypto/libssl build.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const build_options = @import("build_options");
 
-pub const c = if (build_options.enable_tls or build_options.enable_h2 or build_options.enable_quic) @import("c_proto") else struct {};
+pub const c = if (build_options.enable_tls or build_options.enable_quic) @import("c_proto") else struct {};
 
 pub const Versions = struct {
-    nghttp2: []const u8,
     ngtcp2: []const u8,
     nghttp3: []const u8,
 };
@@ -17,7 +16,6 @@ pub const Versions = struct {
 pub fn linkedVersions() Versions {
     const quic_linked = build_options.enable_quic and build_options.enable_tls;
     return .{
-        .nghttp2 = if (build_options.enable_h2 and @hasDecl(c, "nghttp2_version")) std.mem.span(c.nghttp2_version(0).*.version_str) else "disabled",
         .ngtcp2 = if (quic_linked and @hasDecl(c, "ngtcp2_version")) std.mem.span(c.ngtcp2_version(0).*.version_str) else "disabled",
         .nghttp3 = if (quic_linked and @hasDecl(c, "nghttp3_version")) std.mem.span(c.nghttp3_version(0).*.version_str) else "disabled",
     };
@@ -83,11 +81,10 @@ fn pumpBio(src_net: *c.BIO, dst_net: *c.BIO) void {
     }
 }
 
-test "M1 unified proof: AWS-LC TLS 1.3 + ALPN h2 + nghttp2 + ngtcp2 + nghttp3" {
+test "M1 unified proof: AWS-LC TLS 1.3 + ALPN h2 + ngtcp2 + nghttp3" {
     if (!build_options.enable_c_cores) return;
 
     const vers = linkedVersions();
-    try std.testing.expect(vers.nghttp2.len > 0);
     try std.testing.expect(vers.ngtcp2.len > 0);
     try std.testing.expect(vers.nghttp3.len > 0);
 
@@ -146,22 +143,7 @@ test "M1 unified proof: AWS-LC TLS 1.3 + ALPN h2 + nghttp2 + ngtcp2 + nghttp3" {
     c.SSL_get0_alpn_selected(cli_ssl, &selected_ptr, &selected_len);
     try std.testing.expectEqualStrings("h2", selected_ptr[0..selected_len]);
 
-    // 4. Verify nghttp2 server session with Rapid Reset + CONTINUATION limits.
-    var h2_opts: ?*c.nghttp2_option = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_option_new(&h2_opts));
-    defer c.nghttp2_option_del(h2_opts);
-    c.nghttp2_option_set_stream_reset_rate_limit(h2_opts, 50, 10);
-    c.nghttp2_option_set_max_continuations(h2_opts, 8);
-
-    var h2_cbs: ?*c.nghttp2_session_callbacks = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&h2_cbs));
-    defer c.nghttp2_session_callbacks_del(h2_cbs);
-
-    var h2_sess: ?*c.nghttp2_session = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_server_new2(&h2_sess, h2_cbs, null, h2_opts));
-    defer c.nghttp2_session_del(h2_sess);
-
-    // 5. Verify QUIC (ngtcp2 + ngtcp2_crypto_boringssl) & HTTP/3 (nghttp3) on the same AWS-LC.
+    // 4. Verify QUIC (ngtcp2 + ngtcp2_crypto_boringssl) & HTTP/3 (nghttp3) on the same AWS-LC.
     const quic_srv_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
     defer c.SSL_CTX_free(quic_srv_ctx);
     try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_crypto_boringssl_configure_server_context(quic_srv_ctx));

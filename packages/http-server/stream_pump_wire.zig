@@ -10,7 +10,7 @@ const realtime = @import("realtime");
 const tls = @import("tls");
 const http_server = @import("root.zig");
 
-pub const c = if (build_options.enable_h2) http_wire.c_cores.c else struct {};
+const h2 = http_wire.h2_session;
 
 pub const ConnId = u32;
 pub const conns_max_cap: u32 = 1024;
@@ -87,7 +87,7 @@ pub const H2EarlyWindow = struct {
         self.claimed = false;
     }
 
-    /// The read pump feeds nghttp2 at most one page per call. Move the
+    /// The read pump feeds the session at most one page per call. Move the
     /// oldest complete page out of the stream, keeping its suffix in order.
     pub fn spill(self: *H2EarlyWindow, st: *H2StreamSlot, data: []const u8) bool {
         assert(st.body_off == 0 and st.body_len + data.len > st.bodyBuffer().len);
@@ -1049,16 +1049,6 @@ test "HTTP/2 translates Host and authority to one routing field" {
     try std.testing.expect(st.framing_error);
 }
 
-pub fn makeNv(name: []const u8, value: []const u8) c.nghttp2_nv {
-    return .{
-        .name = @constCast(name.ptr),
-        .value = @constCast(value.ptr),
-        .namelen = name.len,
-        .valuelen = value.len,
-        .flags = c.NGHTTP2_NV_FLAG_NONE,
-    };
-}
-
 pub const h2_trailers_max: usize = 64;
 pub const h2_trailer_name_max: usize = 64;
 
@@ -1098,17 +1088,13 @@ pub fn validateH2Trailers(raw_trailers: []const u8) bool {
     return true;
 }
 
-fn finishPushEofWithOptionalTrailers(
-    session: ?*c.nghttp2_session,
-    stream_id: i32,
-    st: *H2StreamSlot,
-    data_flags: [*c]u32,
-) bool {
+/// Ends a pushed body after `len` more octets, with trailers if there are any.
+fn finishPushedBody(st: *H2StreamSlot, session: ?*h2.Session, stream_id: h2.StreamId, len: usize) h2.Read {
     st.body_stream = .none;
-    if (st.trailer_len > 0 and !st.trailers_submitted and session != null) {
-        var nvs: [h2_trailers_max]c.nghttp2_nv = undefined;
+    if (session != null and st.trailer_len > 0 and !st.trailers_submitted) {
+        var fields: [h2_trailers_max]h2.Field = undefined;
         var lower_names: [h2_trailers_max][h2_trailer_name_max]u8 = undefined;
-        var nv_count: usize = 0;
+        var count: usize = 0;
         var it = std.mem.splitSequence(u8, st.trailer_buf[0..st.trailer_len], "\r\n");
         while (it.next()) |line| {
             if (line.len == 0) continue;
@@ -1116,149 +1102,94 @@ fn finishPushEofWithOptionalTrailers(
             const raw_name = std.mem.trim(u8, line[0..colon], " \t");
             const raw_val = std.mem.trim(u8, line[colon + 1 ..], " \t");
             if (raw_name.len == 0 or raw_name[0] == ':') continue;
-            if (raw_name.len > h2_trailer_name_max) {
-                return false;
-            }
+            if (raw_name.len > h2_trailer_name_max) return .failed;
             if (!http_server.isCleanHeaderToken(raw_name) or !http_server.isCleanHeaderValue(raw_val)) continue;
             if (isForbiddenTrailer(raw_name)) continue;
-            if (nv_count >= nvs.len) {
-                return false;
-            }
+            if (count >= fields.len) return .failed;
             for (raw_name, 0..) |ch, ci| {
-                lower_names[nv_count][ci] = std.ascii.toLower(ch);
+                lower_names[count][ci] = std.ascii.toLower(ch);
             }
-            nvs[nv_count] = makeNv(lower_names[nv_count][0..raw_name.len], raw_val);
-            nv_count += 1;
+            fields[count] = .{ .name = lower_names[count][0..raw_name.len], .value = raw_val };
+            count += 1;
         }
-        if (nv_count > 0) {
+        if (count > 0) {
             st.trailers_submitted = true;
-            if (c.nghttp2_submit_trailer(session, stream_id, &nvs, nv_count) == 0) {
-                data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF | c.NGHTTP2_DATA_FLAG_NO_END_STREAM;
-                return true;
-            }
-            return false;
+            session.?.sendTrailers(stream_id, fields[0..count]) catch return .failed;
+            return .{ .data = .{ .len = len, .end = .body } };
         }
     }
-    data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
-    return true;
+    return .{ .data = .{ .len = len, .end = .stream } };
 }
 
-pub fn h2DataReadCb(
-    session: ?*c.nghttp2_session,
-    stream_id: i32,
-    buf: [*c]u8,
-    length: usize,
-    data_flags: [*c]u32,
-    source: [*c]c.nghttp2_data_source,
-    _: ?*anyopaque,
-) callconv(.c) isize {
-    const ptr = source.*.ptr orelse {
-        data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
-        return 0;
-    };
-    const st: *H2StreamSlot = @ptrCast(@alignCast(ptr));
-    if (!st.active or st.stream_id != stream_id) return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+/// Reads response body octets for the session. `st.body_stream` callbacks may
+/// close the stream or its connection, so `st` is checked after each of them.
+pub fn readH2Body(st: *H2StreamSlot, session: ?*h2.Session, stream_id: h2.StreamId, out: []u8) h2.Read {
+    if (!st.active or st.stream_id != stream_id) return .failed;
     if (st.resp_off < st.resp_len) {
-        const rem: usize = st.resp_len - st.resp_off;
-        const n = @min(length, rem);
-        if (n > 0) {
-            @memcpy(buf[0..n], st.resp_buf[st.resp_off .. st.resp_off + n]);
-            st.resp_off += @intCast(n);
-        }
-        if (st.resp_off >= st.resp_len) {
-            switch (st.body_stream) {
-                .none => data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF,
-                .push => |p| if (p.eof) {
-                    if (!finishPushEofWithOptionalTrailers(session, stream_id, st, data_flags)) {
-                        return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-                    }
-                },
-                else => {},
-            }
-        }
-        return @intCast(n);
+        const n = @min(out.len, st.resp_len - st.resp_off);
+        @memcpy(out[0..n], st.resp_buf[st.resp_off..][0..n]);
+        st.resp_off += @intCast(n);
+        if (st.resp_off == st.resp_len) switch (st.body_stream) {
+            .none => return .{ .data = .{ .len = n, .end = .stream } },
+            .push => |push| if (push.eof) return finishPushedBody(st, session, stream_id, n),
+            else => {},
+        };
+        return .{ .data = .{ .len = n, .end = .more } };
     }
 
     switch (st.body_stream) {
-        .none => {
-            data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
-            return 0;
+        .none => return .{ .data = .{ .len = 0, .end = .stream } },
+        .slice => |*slice| {
+            const rest = slice.data[slice.off..];
+            const n = @min(out.len, rest.len);
+            @memcpy(out[0..n], rest[0..n]);
+            slice.off += n;
+            if (n < rest.len) return .{ .data = .{ .len = n, .end = .more } };
+            st.body_stream = .none;
+            return .{ .data = .{ .len = n, .end = .stream } };
         },
-        .slice => |*sl| {
-            const rem = sl.data.len - sl.off;
-            const n = @min(length, rem);
-            if (n > 0) {
-                @memcpy(buf[0..n], sl.data[sl.off .. sl.off + n]);
-                sl.off += n;
-            }
-            if (sl.off >= sl.data.len) {
-                st.body_stream = .none;
-                data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
-            }
-            return @intCast(n);
-        },
-        .file_region => |*fr| {
-            if (fr.remaining == 0) {
+        .file_region => |*region| {
+            if (region.remaining == 0) {
                 st.body_stream.clear();
-                data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
-                return 0;
+                return .{ .data = .{ .len = 0, .end = .stream } };
             }
             if (comptime builtin.os.tag == .windows) {
                 st.body_stream.clear();
-                return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+                return .failed;
             }
-            if (fr.offset > std.math.maxInt(i64)) {
+            if (region.offset > std.math.maxInt(i64)) {
                 st.body_stream.clear();
-                return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+                return .failed;
             }
-            const want: usize = @intCast(@min(fr.remaining, @min(length, 4096)));
-            var r: isize = 0;
-            while (true) {
-                const rc = std.posix.system.pread(fr.fd, buf[0..want].ptr, want, @intCast(fr.offset));
-                r = @bitCast(rc);
+            const want: usize = @intCast(@min(region.remaining, out.len, 4096));
+            const got: usize = while (true) {
+                const rc = std.posix.system.pread(region.fd, out.ptr, want, @intCast(region.offset));
+                const r: isize = @bitCast(rc);
+                if (r > 0) break @intCast(r);
                 if (r < 0 and std.posix.errno(rc) == .INTR) continue;
-                break;
-            }
-            if (r <= 0) {
                 st.body_stream.clear();
-                return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-            }
-            const got: usize = @intCast(r);
-            fr.offset += got;
-            fr.remaining -= got;
-            if (fr.remaining == 0) {
-                st.body_stream.clear();
-                data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
-            }
-            return @intCast(got);
-        },
-        .stream => |bs| {
-            const want = @min(length, 4096);
-            const maybe_n = bs.nextFn(bs.ctx, buf[0..want]) catch {
-                st.body_stream.clear();
-                return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+                return .failed;
             };
-            if (maybe_n) |n_u32| {
-                const n: usize = @intCast(n_u32);
-                if (n > want) {
-                    st.body_stream.clear();
-                    return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-                }
-                if (n > 0) return @intCast(n);
-            }
+            region.offset += got;
+            region.remaining -= got;
+            if (region.remaining > 0) return .{ .data = .{ .len = got, .end = .more } };
             st.body_stream.clear();
-            data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
-            return 0;
+            return .{ .data = .{ .len = got, .end = .stream } };
         },
-        .push => |p| {
-            if (p.eof) {
-                if (!finishPushEofWithOptionalTrailers(session, stream_id, st, data_flags)) {
-                    return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-                }
-                return 0;
-            }
-            return c.NGHTTP2_ERR_DEFERRED;
+        .stream => |body| {
+            const want = @min(out.len, 4096);
+            var failed = false;
+            const len = body.nextFn(body.ctx, out[0..want]) catch blk: {
+                failed = true;
+                break :blk null;
+            } orelse 0;
+            if (len > want) failed = true;
+            if (!failed and len > 0) return .{ .data = .{ .len = len, .end = .more } };
+            // The callback may have released this stream and its body already.
+            if (st.active and st.stream_id == stream_id) st.body_stream.clear();
+            return if (failed) .failed else .{ .data = .{ .len = 0, .end = .stream } };
         },
+        .push => |push| return if (push.eof) finishPushedBody(st, session, stream_id, 0) else .blocked,
     }
 }
 

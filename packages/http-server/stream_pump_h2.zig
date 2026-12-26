@@ -1,4 +1,4 @@
-//! stream_pump_h2: HTTP/2 session lifecycle, nghttp2 callbacks, and response submission for `StreamPump`.
+//! stream_pump_h2: HTTP/2 session lifecycle, request events, and response submission for `StreamPump`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -8,7 +8,7 @@ const http_wire = @import("http_wire");
 const http_server = @import("root.zig");
 const wire = @import("stream_pump_wire.zig");
 
-const c = wire.c;
+const h2 = http_wire.h2_session;
 const ConnId = wire.ConnId;
 const ConnMode = wire.ConnMode;
 const CloseReason = wire.CloseReason;
@@ -23,8 +23,32 @@ const isBodylessStatus = wire.isBodylessStatus;
 const forbidsContentLengthHeader = wire.forbidsContentLengthHeader;
 const hasExplicitContentLength = wire.hasExplicitContentLength;
 const releaseResponseBodyIfStream = wire.releaseResponseBodyIfStream;
-const makeNv = wire.makeNv;
-const h2DataReadCb = wire.h2DataReadCb;
+
+/// Largest response head, counted before compression.
+const response_head_bytes_max = 64 * 1024;
+
+// Sessions outlive no pump, but a pump has no allocator of its own.
+const session_allocator = if (builtin.single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
+
+const session_settings = [_]http_wire.h2_frame.SettingValue{
+    .{ .id = .max_concurrent_streams, .value = h2_streams_max },
+    .{ .id = .max_header_list_size, .value = wire.h2_list_bytes },
+    // Only when the application returns credit itself.
+    .{ .id = .initial_window_size, .value = wire.h2_body_bytes + wire.h2_body_lookahead_bytes },
+};
+
+/// The stream slot enforces its own, tighter budgets with 414 and 431.
+const session_options: h2.Options = .{
+    .streams_max = h2_streams_max,
+    .field_bytes_max = http_wire.header_bytes_max + 256,
+    .header_list_max = 4 * http_wire.header_bytes_max,
+    .fields_max = 4 * http_wire.headers_max,
+};
+comptime {
+    assert(session_options.field_bytes_max > wire.h2_path_bytes + ":path".len);
+    assert(session_options.header_list_max >= wire.h2_list_bytes);
+    assert(session_options.fields_max > http_wire.headers_max + 4);
+}
 
 fn representationLength(resp: *const http_server.Response, is_head: bool) ?u64 {
     if ((!is_head and resp.status != 304) or forbidsContentLengthHeader(resp.status) or hasExplicitContentLength(resp)) return null;
@@ -37,7 +61,7 @@ fn representationLength(resp: *const http_server.Response, is_head: bool) ?u64 {
     };
 }
 
-fn appendResponseFields(resp: *const http_server.Response, nvs: []c.nghttp2_nv, start: usize, lower_names: []u8) !usize {
+fn appendResponseFields(resp: *const http_server.Response, fields: []h2.Field, start: usize, lower_names: []u8) !usize {
     var used: usize = 0;
     var nv_count = start;
     for (resp.headerSlice()) |hdr| {
@@ -57,35 +81,29 @@ fn appendResponseFields(resp: *const http_server.Response, nvs: []c.nghttp2_nv, 
         const name = lower_names[used..][0..hdr.name.len];
         for (hdr.name, name) |ch, *dst| dst.* = std.ascii.toLower(ch);
         used += name.len;
-        nvs[nv_count] = makeNv(name, hdr.value);
+        fields[nv_count] = .{ .name = name, .value = hdr.value };
         nv_count += 1;
     }
 
-    // nghttp2 checks this bound only while packing HEADERS, after submit
-    // has returned success. Include generated fields and the priority reserve.
-    var bound: usize = 12 + 5 + 12 * nv_count;
-    for (nvs[0..nv_count]) |nv| {
-        bound +|= nv.namelen;
-        bound +|= nv.valuelen;
-    }
-    if (bound > 64 * 1024) return error.BufferTooSmall;
+    var bound: usize = 17 + 12 * nv_count;
+    for (fields[0..nv_count]) |field| bound +|= field.name.len +| field.value.len;
+    if (bound > response_head_bytes_max) return error.BufferTooSmall;
     return nv_count;
 }
 
 pub fn Ops(comptime Self: type) type {
     const use_h2 = Self.use_h2;
     const ConnSlot = Self.ConnSlot;
-    const H2CbCtx = Self.H2CbCtx;
     const max_events = Self.max_events_count;
 
     return struct {
         fn claimEarly(self: *Self, slot: *ConnSlot, now_ns: i64) bool {
-            assert(slot.h2_cb_ctx.early_index == null);
+            assert(slot.h2_state.early_index == null);
             for (&self.h2_early_windows, 0..) |*window, i| {
                 if (window.claimed) continue;
                 window.claimed = true;
-                slot.h2_cb_ctx.early_index = @intCast(i);
-                slot.h2_cb_ctx.early_reserved_ns = now_ns;
+                slot.h2_state.early_index = @intCast(i);
+                slot.h2_state.early_reserved_ns = now_ns;
                 return true;
             }
             self.h2_early_rejections +|= 1;
@@ -103,7 +121,7 @@ pub fn Ops(comptime Self: type) type {
 
         fn earlyWindow(self: *Self, slot: *ConnSlot) ?*wire.H2EarlyWindow {
             if (comptime !use_h2) return null;
-            const index = slot.h2_cb_ctx.early_index orelse return null;
+            const index = slot.h2_state.early_index orelse return null;
             const window = &self.h2_early_windows[index];
             assert(window.claimed);
             return window;
@@ -112,12 +130,12 @@ pub fn Ops(comptime Self: type) type {
         pub fn releaseEarly(self: *Self, slot: *ConnSlot) void {
             const window = earlyWindow(self, slot) orelse return;
             window.release();
-            slot.h2_cb_ctx.early_index = null;
+            slot.h2_state.early_index = null;
         }
 
         fn releaseIfDrained(self: *Self, slot: *ConnSlot) void {
             const window = earlyWindow(self, slot) orelse return;
-            if (slot.h2_cb_ctx.window_acknowledged and !window.pending()) releaseEarly(self, slot);
+            if (slot.h2_state.window_acknowledged and !window.pending()) releaseEarly(self, slot);
         }
 
         pub fn discardEarly(self: *Self, slot: *ConnSlot, stream_id: i32) void {
@@ -129,7 +147,7 @@ pub fn Ops(comptime Self: type) type {
         fn appendBody(self: *Self, slot: *ConnSlot, st: *H2StreamSlot, data: []const u8) bool {
             st.compactBodyBuf();
             if (data.len > st.bodyBuffer().len - st.body_len) {
-                if (slot.h2_cb_ctx.window_acknowledged) return false;
+                if (slot.h2_state.window_acknowledged) return false;
                 const window = earlyWindow(self, slot) orelse return false;
                 return window.spill(st, data);
             }
@@ -173,14 +191,14 @@ pub fn Ops(comptime Self: type) type {
             var status_buf: [8]u8 = undefined;
             const status_str = std.fmt.bufPrint(&status_buf, "{d}", .{status}) catch unreachable;
 
-            var nvs: [http_server.response_headers_max + 4]c.nghttp2_nv = undefined;
+            var fields: [http_server.response_headers_max + 4]h2.Field = undefined;
             var nv_count: usize = 0;
-            nvs[nv_count] = makeNv(":status", status_str);
+            fields[nv_count] = .{ .name = ":status", .value = status_str };
             nv_count += 1;
 
             if (resp.content_type) |ct| {
                 if (http_server.isCleanHeaderValue(ct)) {
-                    nvs[nv_count] = makeNv("content-type", ct);
+                    fields[nv_count] = .{ .name = "content-type", .value = ct };
                     nv_count += 1;
                 }
             }
@@ -188,7 +206,7 @@ pub fn Ops(comptime Self: type) type {
             var ra_buf: [16]u8 = undefined;
             if (resp.retry_after_sec) |sec| {
                 if (std.fmt.bufPrint(&ra_buf, "{d}", .{sec})) |ra_str| {
-                    nvs[nv_count] = makeNv("retry-after", ra_str);
+                    fields[nv_count] = .{ .name = "retry-after", .value = ra_str };
                     nv_count += 1;
                 } else |_| {}
             }
@@ -196,12 +214,12 @@ pub fn Ops(comptime Self: type) type {
             var length_buf: [20]u8 = undefined;
             if (representationLength(resp, is_head_req)) |len| {
                 const value = std.fmt.bufPrint(&length_buf, "{d}", .{len}) catch unreachable;
-                nvs[nv_count] = makeNv("content-length", value);
+                fields[nv_count] = .{ .name = "content-length", .value = value };
                 nv_count += 1;
             }
 
             var lower_names: [http_wire.header_bytes_max]u8 = undefined;
-            nv_count = appendResponseFields(resp, nvs[0..], nv_count, &lower_names) catch
+            nv_count = appendResponseFields(resp, &fields, nv_count, &lower_names) catch
                 return replaceInvalidResponse(self, conn_id, stream_id, resp, flush_now);
 
             st.resp_len = 0;
@@ -226,7 +244,7 @@ pub fn Ops(comptime Self: type) type {
                     if (comptime builtin.os.tag == .windows) {
                         if (fr.len > 0) {
                             st.request_dispatched = false;
-                            _ = c.nghttp2_submit_rst_stream(h2_sess, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_INTERNAL_ERROR);
+                            resetStream(h2_sess, stream_id, .internal_error);
                             if (flush_now) {
                                 flushH2Tx(self, slot);
                                 Self.io_ops.drainFilterIntoTx(self, slot);
@@ -241,16 +259,10 @@ pub fn Ops(comptime Self: type) type {
                 },
             };
 
-            var provider = c.nghttp2_data_provider2{
-                .source = .{ .ptr = st },
-                .read_callback = h2DataReadCb,
-            };
-            const provider_ptr: [*c]const c.nghttp2_data_provider2 = if (suppress_body) null else &provider;
-            const rc = c.nghttp2_submit_response2(h2_sess, stream_id, &nvs, nv_count, provider_ptr);
-            if (rc != 0) {
+            h2_sess.respond(@intCast(stream_id), fields[0..nv_count], if (suppress_body) .none else .source) catch {
                 st.body_stream.clear();
                 return error.H2SubmitFailed;
-            }
+            };
             st.response_submitted = true;
 
             if (flush_now) {
@@ -299,14 +311,14 @@ pub fn Ops(comptime Self: type) type {
             var status_buf: [8]u8 = undefined;
             const status_str = std.fmt.bufPrint(&status_buf, "{d}", .{resp.status}) catch "500";
 
-            var nvs: [http_server.response_headers_max + 4]c.nghttp2_nv = undefined;
+            var fields: [http_server.response_headers_max + 4]h2.Field = undefined;
             var nv_count: usize = 0;
-            nvs[nv_count] = makeNv(":status", status_str);
+            fields[nv_count] = .{ .name = ":status", .value = status_str };
             nv_count += 1;
 
             if (resp.content_type) |ct| {
                 if (http_server.isCleanHeaderValue(ct)) {
-                    nvs[nv_count] = makeNv("content-type", ct);
+                    fields[nv_count] = .{ .name = "content-type", .value = ct };
                     nv_count += 1;
                 }
             }
@@ -314,7 +326,7 @@ pub fn Ops(comptime Self: type) type {
             var ra_buf: [16]u8 = undefined;
             if (resp.retry_after_sec) |sec| {
                 if (std.fmt.bufPrint(&ra_buf, "{d}", .{sec})) |ra_str| {
-                    nvs[nv_count] = makeNv("retry-after", ra_str);
+                    fields[nv_count] = .{ .name = "retry-after", .value = ra_str };
                     nv_count += 1;
                 } else |_| {}
             }
@@ -322,12 +334,12 @@ pub fn Ops(comptime Self: type) type {
             var length_buf: [20]u8 = undefined;
             if (representationLength(resp, is_head_req)) |len| {
                 const value = std.fmt.bufPrint(&length_buf, "{d}", .{len}) catch unreachable;
-                nvs[nv_count] = makeNv("content-length", value);
+                fields[nv_count] = .{ .name = "content-length", .value = value };
                 nv_count += 1;
             }
 
             var lower_names: [http_wire.header_bytes_max]u8 = undefined;
-            nv_count = try appendResponseFields(resp, nvs[0..], nv_count, &lower_names);
+            nv_count = try appendResponseFields(resp, &fields, nv_count, &lower_names);
 
             st.resp_len = 0;
             st.resp_off = 0;
@@ -336,16 +348,10 @@ pub fn Ops(comptime Self: type) type {
                 st.body_stream = .{ .push = .{ .chunked = false, .eof = false } };
             }
 
-            var provider = c.nghttp2_data_provider2{
-                .source = .{ .ptr = st },
-                .read_callback = h2DataReadCb,
-            };
-            const provider_ptr: [*c]const c.nghttp2_data_provider2 = if (suppress_body) null else &provider;
-            const rc = c.nghttp2_submit_response2(h2_sess, stream_id, &nvs, nv_count, provider_ptr);
-            if (rc != 0) {
+            h2_sess.respond(@intCast(stream_id), fields[0..nv_count], if (suppress_body) .none else .source) catch {
                 st.body_stream.clear();
                 return error.H2SubmitFailed;
-            }
+            };
             st.response_submitted = true;
             flushH2Tx(self, slot);
             Self.io_ops.drainFilterIntoTx(self, slot);
@@ -387,7 +393,7 @@ pub fn Ops(comptime Self: type) type {
             @memcpy(st.resp_buf[0..n], data[0..n]);
             st.resp_off = 0;
             st.resp_len = @intCast(n);
-            _ = c.nghttp2_session_resume_data(h2_sess, stream_id);
+            h2_sess.resumeBody(@intCast(stream_id));
             flushH2Tx(self, slot);
             return n;
         }
@@ -415,7 +421,7 @@ pub fn Ops(comptime Self: type) type {
             }
             st.trailers_submitted = false;
             st.body_stream.push.eof = true;
-            _ = c.nghttp2_session_resume_data(h2_sess, stream_id);
+            h2_sess.resumeBody(@intCast(stream_id));
             flushH2Tx(self, slot);
         }
 
@@ -431,7 +437,7 @@ pub fn Ops(comptime Self: type) type {
             st.resp_off = 0;
             st.trailer_len = 0;
             st.trailers_submitted = false;
-            _ = c.nghttp2_submit_rst_stream(h2_sess, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_INTERNAL_ERROR);
+            resetStream(h2_sess, stream_id, .internal_error);
             flushH2Tx(self, slot);
         }
 
@@ -461,9 +467,9 @@ pub fn Ops(comptime Self: type) type {
             if (src.len > 0) {
                 const n = @min(src.len, dst.len);
                 // Return stream credit only as the application frees storage.
-                if (slot.h2_cb_ctx.manual_credit and !st.body_eof) {
+                if (slot.h2_state.manual_credit and !st.body_eof) {
                     const hs = slot.h2_sess orelse return .err;
-                    if (c.nghttp2_session_consume_stream(hs, stream_id, n) != 0) return .err;
+                    hs.consumeStream(@intCast(stream_id), n) catch return .err;
                 }
                 if (n != 0) st.body_started = true;
                 @memcpy(dst[0..n], src[0..n]);
@@ -486,10 +492,16 @@ pub fn Ops(comptime Self: type) type {
             return .would_block;
         }
 
-        fn submitBodyReset(hs: *c.nghttp2_session, st: *H2StreamSlot, now_ns: i64) void {
+        /// If the session cannot queue the frame, its next receive or flush
+        /// reports that and closes the connection.
+        fn resetStream(hs: *h2.Session, stream_id: i32, code: h2.ErrorCode) void {
+            hs.reset(@intCast(stream_id), code) catch {};
+        }
+
+        fn submitBodyReset(hs: *h2.Session, st: *H2StreamSlot, now_ns: i64) void {
             st.rst_submitted = true;
             st.started_ns = now_ns;
-            _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, st.stream_id, c.NGHTTP2_NO_ERROR);
+            resetStream(hs, st.stream_id, .no_error);
         }
 
         pub fn abortRequestBodyH2(self: *Self, conn_id: ConnId, stream_id: i32) void {
@@ -506,7 +518,7 @@ pub fn Ops(comptime Self: type) type {
             st.body_len = 0;
             if (st.resp_end_stream_sent and !st.rst_submitted) {
                 if (slot.h2_sess) |hs| {
-                    submitBodyReset(hs, st, slot.h2_cb_ctx.now_ns);
+                    submitBodyReset(hs, st, slot.h2_state.now_ns);
                     flushH2Tx(self, slot);
                     Self.io_ops.drainFilterIntoTx(self, slot);
                 }
@@ -521,16 +533,7 @@ pub fn Ops(comptime Self: type) type {
             const h2_sess = slot.h2_sess orelse return;
             const st = slot.findH2Stream(stream_id) orelse return;
             if (st.response_submitted or st.rst_submitted or st.body_aborted) return;
-            const status_name = ":status";
-            const status_val = "100";
-            var nv = [1]c.nghttp2_nv{.{
-                .name = @constCast(status_name.ptr),
-                .value = @constCast(status_val.ptr),
-                .namelen = status_name.len,
-                .valuelen = status_val.len,
-                .flags = c.NGHTTP2_NV_FLAG_NONE,
-            }};
-            _ = c.nghttp2_submit_headers(h2_sess, c.NGHTTP2_FLAG_NONE, stream_id, null, &nv, 1, null);
+            h2_sess.respondInterim(@intCast(stream_id), &.{.{ .name = ":status", .value = "100" }}) catch return;
             flushH2Tx(self, slot);
             Self.io_ops.drainFilterIntoTx(self, slot);
         }
@@ -558,9 +561,9 @@ pub fn Ops(comptime Self: type) type {
 
             // A local handler buffers up to its limit and discards excess
             // through FIN, without subsequent readRequestBodyH2 calls.
-            if (slot.h2_cb_ctx.manual_credit and st.body_len > 0 and !st.body_eof) {
+            if (slot.h2_state.manual_credit and st.body_len > 0 and !st.body_eof) {
                 const hs = slot.h2_sess orelse return error.InvalidConnMode;
-                if (c.nghttp2_session_consume_stream(hs, stream_id, st.body_len) != 0) return error.InvalidStreamState;
+                hs.consumeStream(@intCast(stream_id), st.body_len) catch return error.InvalidStreamState;
             }
             sendH2Continue(self, conn_id, stream_id);
             st.body_streaming = false;
@@ -581,89 +584,78 @@ pub fn Ops(comptime Self: type) type {
             }
         }
 
-        pub fn h2OnBeginHeaders(
-            _: ?*c.nghttp2_session,
-            frame: [*c]const c.nghttp2_frame,
-            user_data: ?*anyopaque,
-        ) callconv(.c) c_int {
-            if (frame.*.hd.type != c.NGHTTP2_HEADERS or frame.*.headers.cat != c.NGHTTP2_HCAT_REQUEST) return 0;
-            const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
-            const self = cb_ctx.pump orelse return 0;
-            const slot = &self.slots[cb_ctx.slot_idx];
-            if (self.draining or self.upload_draining or (self.handover_draining and cb_ctx.last_accepted_stream_id != 0)) {
-                if (slot.h2_sess) |hs| {
-                    _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
-                }
-                return 0;
-            }
-            if (slot.getOrAllocH2Stream(frame.*.hd.stream_id, cb_ctx.now_ns)) |_| {
-                cb_ctx.last_accepted_stream_id = frame.*.hd.stream_id;
-                slot.request_started_ns = null;
-            } else {
-                if (cb_ctx.last_refused_stream_id != frame.*.hd.stream_id) {
-                    cb_ctx.last_refused_stream_id = frame.*.hd.stream_id;
-                    if (slot.h2_sess) |hs| {
-                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
+        /// Handles one session event. An error closes the connection.
+        fn handleEvent(self: *Self, slot: *ConnSlot, event: h2.Event) error{ OutputFlood, OutOfMemory, EarlyWindowExceeded }!void {
+            switch (event) {
+                .head => |head| if (head.kind == .request) beginRequest(self, slot, head.stream),
+                .field => |field| recordField(self, slot, field.stream, field.name, field.value),
+                .head_end => |head| {
+                    if (slot.findH2Stream(head.stream)) |st| {
+                        if (head.kind == .request) {
+                            if (head.too_large) st.fields_too_large = true;
+                            try admitRequest(self, slot, st, !head.end_stream);
+                        }
                     }
-                }
-                if (!slot.hasAnyActiveH2Stream() and slot.request_started_ns == null) {
-                    slot.request_started_ns = cb_ctx.now_ns;
-                }
+                    if (head.end_stream) endRequest(self, slot, head.stream);
+                },
+                .data => |data| try receiveBody(self, slot, data.stream, data.bytes),
+                .data_end => |end| endRequest(self, slot, end.stream),
+                // `closed` follows with the peer's error code.
+                .reset => |reset| if (self.upload_notice != null) {
+                    if (slot.findH2Stream(reset.stream)) |st| st.body_aborted = true;
+                },
+                .settings_acknowledged => {
+                    const state = &slot.h2_state;
+                    if (!state.manual_credit or state.window_acknowledged) return;
+                    if (slot.h2_sess) |hs| try hs.consumeConnection(state.early_withheld);
+                    state.early_withheld = 0;
+                    state.window_acknowledged = true;
+                    releaseIfDrained(self, slot);
+                },
+                .end_sent => |end| {
+                    const st = slot.findH2Stream(end.stream) orelse return;
+                    st.resp_end_stream_sent = true;
+                    if (st.body_aborted and !st.rst_submitted) {
+                        if (slot.h2_sess) |hs| submitBodyReset(hs, st, slot.h2_state.now_ns);
+                    }
+                },
+                .closed => |closed| closeStream(self, slot, closed.stream, closed.code, closed.by_peer),
+                .goaway => {},
             }
-            return 0;
         }
 
-        pub fn h2OnHeader(
-            _: ?*c.nghttp2_session,
-            frame: [*c]const c.nghttp2_frame,
-            name: [*c]const u8,
-            namelen: usize,
-            value: [*c]const u8,
-            valuelen: usize,
-            _: u8,
-            user_data: ?*anyopaque,
-        ) callconv(.c) c_int {
-            if (frame.*.hd.type != c.NGHTTP2_HEADERS or frame.*.headers.cat != c.NGHTTP2_HCAT_REQUEST) return 0;
-            const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
-            const self = cb_ctx.pump orelse return 0;
-            const slot = &self.slots[cb_ctx.slot_idx];
-            if (self.upload_draining) return 0;
-            if (self.draining) {
-                if (slot.findH2Stream(frame.*.hd.stream_id)) |existing| {
-                    if (!existing.request_dispatched and !existing.request_ready) {
-                        discardEarly(self, slot, existing.stream_id);
-                        existing.reset();
-                        if (slot.h2_sess) |hs| {
-                            _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
-                        }
-                        return 0;
-                    }
-                } else {
-                    if (slot.h2_sess) |hs| {
-                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
-                    }
-                    return 0;
-                }
+        fn beginRequest(self: *Self, slot: *ConnSlot, stream_id: i32) void {
+            const state = &slot.h2_state;
+            const hs = slot.h2_sess orelse return;
+            if (self.draining or self.upload_draining or (self.handover_draining and state.last_accepted_stream_id != 0)) {
+                resetStream(hs, stream_id, .refused_stream);
+                return;
             }
-            // Do not recreate a stream refused by h2OnBeginHeaders during handover.
-            if (self.handover_draining and slot.findH2Stream(frame.*.hd.stream_id) == null) return 0;
-            const st = slot.getOrAllocH2Stream(frame.*.hd.stream_id, cb_ctx.now_ns) orelse {
-                if (cb_ctx.last_refused_stream_id != frame.*.hd.stream_id) {
-                    cb_ctx.last_refused_stream_id = frame.*.hd.stream_id;
-                    if (slot.h2_sess) |hs| {
-                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
-                    }
-                }
-                return 0;
-            };
-            const k = name[0..namelen];
-            const v = value[0..valuelen];
-            if (!st.account(k, v)) return 0;
+            if (slot.getOrAllocH2Stream(stream_id, state.now_ns)) |_| {
+                state.last_accepted_stream_id = stream_id;
+                slot.request_started_ns = null;
+                return;
+            }
+            resetStream(hs, stream_id, .refused_stream);
+            if (!slot.hasAnyActiveH2Stream() and slot.request_started_ns == null) slot.request_started_ns = state.now_ns;
+        }
+
+        fn recordField(self: *Self, slot: *ConnSlot, stream_id: i32, k: []const u8, v: []const u8) void {
+            // A field of trailers, or of a stream refused by `beginRequest`.
+            const st = slot.findH2Stream(stream_id) orelse return;
+            if (st.headers_done or st.body_aborted or self.upload_draining) return;
+            if (self.draining and !st.request_dispatched and !st.request_ready) {
+                discardEarly(self, slot, stream_id);
+                st.reset();
+                if (slot.h2_sess) |hs| resetStream(hs, stream_id, .refused_stream);
+                return;
+            }
+            if (!st.account(k, v)) return;
             if (std.mem.eql(u8, k, ":method")) {
                 // Reject empty or overlong :method whole instead of truncating into a different token.
                 if (st.method_len != 0 or !http_wire.isValidMethodToken(v)) {
                     st.framing_error = true;
-                    return 0;
+                    return;
                 }
                 @memcpy(st.method[0..v.len], v);
                 st.method_len = @intCast(v.len);
@@ -681,423 +673,324 @@ pub fn Ops(comptime Self: type) type {
                     const trimmed = std.mem.trim(u8, v, " \t");
                     for (trimmed) |ch| if (!std.ascii.isDigit(ch)) {
                         st.framing_error = true;
-                        return 0;
+                        return;
                     };
                     const parsed_cl = std.fmt.parseInt(u64, trimmed, 10) catch {
                         st.framing_error = true;
-                        return 0;
+                        return;
                     };
                     if (st.content_length_hdr != null) st.framing_error = true;
                     st.content_length_hdr = parsed_cl;
-                    return 0;
+                    return;
                 }
                 if (std.ascii.eqlIgnoreCase(k, "expect") and std.ascii.eqlIgnoreCase(std.mem.trim(u8, v, " \t"), "100-continue")) {
                     st.expect_continue = true;
                 }
                 st.recordField(k, v);
             }
-            return 0;
         }
 
-        pub fn h2OnDataChunk(
-            session: ?*c.nghttp2_session,
-            _: u8,
-            stream_id: i32,
-            data: [*c]const u8,
-            len: usize,
-            user_data: ?*anyopaque,
-        ) callconv(.c) c_int {
-            const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
-            const self = cb_ctx.pump orelse return 0;
-            const slot = &self.slots[cb_ctx.slot_idx];
+        fn receiveBody(self: *Self, slot: *ConnSlot, stream_id: i32, data: []const u8) error{ OutputFlood, OutOfMemory, EarlyWindowExceeded }!void {
+            const state = &slot.h2_state;
+            const session = slot.h2_sess orelse return;
             // Count every DATA payload, even on rejected or local requests.
-            // nghttp2 accounts for padding itself. Until the SETTINGS ACK,
+            // The session accounts for padding itself. Until the SETTINGS ACK,
             // returning payload credit could overrun the reserved window.
             // Credit belongs to the connection even if an upload was refused.
-            if (cb_ctx.manual_credit) {
-                if (!cb_ctx.window_acknowledged) {
-                    if (len > wire.H2EarlyWindow.capacity - cb_ctx.early_withheld) return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-                    cb_ctx.early_withheld += @intCast(len);
-                } else if (c.nghttp2_session_consume_connection(session, len) != 0) {
-                    return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-                }
+            if (state.manual_credit) {
+                if (!state.window_acknowledged) {
+                    if (data.len > wire.H2EarlyWindow.capacity - state.early_withheld) return error.EarlyWindowExceeded;
+                    state.early_withheld += @intCast(data.len);
+                } else try session.consumeConnection(data.len);
             }
-            const st = slot.findH2Stream(stream_id) orelse return 0;
-            if (cb_ctx.manual_credit and st.local_buffered_only and c.nghttp2_session_consume_stream(session, stream_id, len) != 0)
-                return c.NGHTTP2_ERR_CALLBACK_FAILURE;
+            const st = slot.findH2Stream(stream_id) orelse return;
+            if (state.manual_credit and st.local_buffered_only) try session.consumeStream(@intCast(stream_id), data.len);
             if (!st.acceptsRequestBody()) {
                 if (st.body_aborted and st.resp_end_stream_sent and !st.rst_submitted) {
-                    if (slot.h2_sess) |hs| {
-                        submitBodyReset(hs, st, slot.h2_cb_ctx.now_ns);
-                    }
+                    submitBodyReset(session, st, state.now_ns);
                 }
-                return 0;
+                return;
             }
-            if (self.draining and !st.request_dispatched and !st.request_ready) return 0;
+            if (self.draining and !st.request_dispatched and !st.request_ready) return;
             if (st.body_streaming) {
-                if (st.body_eof or st.body_err) return 0;
-                st.body_received +|= len;
+                if (st.body_eof or st.body_err) return;
+                st.body_received +|= data.len;
                 if (st.content_length_hdr) |cl| {
                     if (st.body_received > cl) {
                         st.body_err = true;
-                        return 0;
+                        return;
                     }
                 }
-                if (len > 0 and !appendBody(self, slot, st, data[0..len])) st.body_err = true;
-                return 0;
+                if (data.len > 0 and !appendBody(self, slot, st, data)) st.body_err = true;
+                return;
             }
             const avail = st.bodyBuffer().len - st.body_len;
             const limit: usize = @min(@as(usize, self.cfg.max_body_bytes), wire.h2_body_bytes);
-            if (len > avail or @as(u64, st.body_len) + len > limit) {
-                if (!cb_ctx.manual_credit or st.local_buffered_only) {
+            if (data.len > avail or @as(u64, st.body_len) + data.len > limit) {
+                if (!state.manual_credit or st.local_buffered_only) {
                     st.body_overflow = true;
-                    return 0;
+                    return;
                 }
-                st.body_received = @as(u64, st.body_len) + len;
-                if (!appendBody(self, slot, st, data[0..len])) {
+                st.body_received = @as(u64, st.body_len) + data.len;
+                if (!appendBody(self, slot, st, data)) {
                     st.body_overflow = true;
-                    return 0;
+                    return;
                 }
                 st.body_streaming = true;
                 if (st.target_too_long) {
                     const err_resp = http_server.Response{ .status = 414, .body = .{ .slice = "uri too long" } };
                     submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
-                    return 0;
+                    return;
                 }
                 if (st.framing_error) {
                     const err_resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
                     submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
-                    return 0;
+                    return;
                 }
-                const raw_len = st.prepare(true);
-                if (raw_len > 0) {
-                    st.raw_req_len = raw_len;
-                    st.ready_now_ns = cb_ctx.now_ns;
-                    if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
-                        .conn_id = slot.conn_id,
-                        .slot_idx = cb_ctx.slot_idx,
-                        .stream_id = st.stream_id,
-                        .raw_len = raw_len,
-                        .now_ns = cb_ctx.now_ns,
-                        .peer_addr = slot.peer_addr,
-                        .body_streaming = true,
-                        .content_length = st.content_length_hdr,
-                    } })) {
-                        st.request_ready = false;
-                        st.request_dispatched = true;
-                    } else {
-                        self.markPending(&st.request_ready);
-                    }
-                } else {
-                    rejectOversizedHead(self, slot, st);
-                }
-                return 0;
+                dispatchRequest(self, slot, st);
+                return;
             }
-            if (len > 0) {
-                @memcpy(st.bodyBuffer()[st.body_len .. st.body_len + len], data[0..len]);
-                st.body_len += @intCast(len);
+            if (data.len > 0) {
+                @memcpy(st.bodyBuffer()[st.body_len..][0..data.len], data);
+                st.body_len += @intCast(data.len);
                 st.body_received = st.body_len;
             }
-            return 0;
         }
 
-        pub fn h2OnFrameRecv(
-            session: ?*c.nghttp2_session,
-            frame: [*c]const c.nghttp2_frame,
-            user_data: ?*anyopaque,
-        ) callconv(.c) c_int {
-            const ftype = frame.*.hd.type;
-            if (user_data) |ud| {
-                const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(ud));
-                if (cb_ctx.pump) |self| {
-                    const slot = &self.slots[cb_ctx.slot_idx];
-                    // Peer resets also reach on_stream_close with the peer's error code.
-                    if (ftype == c.NGHTTP2_RST_STREAM and self.upload_notice != null) {
-                        if (slot.findH2Stream(frame.*.hd.stream_id)) |st| st.body_aborted = true;
-                    }
-                    if (ftype == c.NGHTTP2_SETTINGS and (frame.*.hd.flags & c.NGHTTP2_FLAG_ACK) != 0 and
-                        cb_ctx.manual_credit and !cb_ctx.window_acknowledged)
-                    {
-                        if (cb_ctx.early_withheld != 0 and c.nghttp2_session_consume_connection(session, cb_ctx.early_withheld) != 0)
-                            return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-                        cb_ctx.early_withheld = 0;
-                        cb_ctx.window_acknowledged = true;
-                        releaseIfDrained(self, slot);
-                    }
-                    if (ftype == c.NGHTTP2_HEADERS) {
-                        if (slot.findH2Stream(frame.*.hd.stream_id)) |st_hdr| {
-                            const has_body = (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) == 0;
-                            if (frame.*.headers.cat == c.NGHTTP2_HCAT_REQUEST) {
-                                // Classic CONNECT has no :path. Preserve the embedded
-                                // handler's historical target without relaxing other methods.
-                                if (st_hdr.path_len == 0 and st_hdr.saw_authority and
-                                    std.mem.eql(u8, st_hdr.method[0..st_hdr.method_len], "CONNECT"))
-                                    st_hdr.recordPath("/");
-                                const status: u16 = if (st_hdr.target_too_long)
-                                    414
-                                else if (st_hdr.fields_too_large)
-                                    431
-                                else if (!st_hdr.validRequest())
-                                    400
-                                else if (st_hdr.prepare(false) == 0)
-                                    431
-                                else
-                                    0;
-                                if (status != 0) {
-                                    slot.request_started_ns = null;
-                                    st_hdr.body_aborted = true;
-                                    const err_resp = http_server.Response{ .status = status };
-                                    submitH2Response(self, slot.conn_id, st_hdr.stream_id, &err_resp, false) catch {};
-                                    return 0;
-                                }
-                                const length = st_hdr.content_length_hdr orelse 0;
-                                const oversized = length > self.cfg.max_body_bytes or length > wire.h2_body_bytes;
-                                if (self.application_body_policy) |select| {
-                                    st_hdr.body_streaming = has_body and
-                                        select(st_hdr.method[0..st_hdr.method_len], st_hdr.path());
-                                    st_hdr.local_buffered_only = !st_hdr.body_streaming;
-                                } else if (cb_ctx.manual_credit) {
-                                    st_hdr.body_streaming = oversized or (has_body and st_hdr.expect_continue);
-                                }
-                                st_hdr.body_overflow = oversized and !st_hdr.body_streaming;
-                            }
-                            st_hdr.headers_done = true;
-                            slot.request_started_ns = null;
-                            if (frame.*.headers.cat == c.NGHTTP2_HCAT_REQUEST and has_body) {
-                                // REFUSED_STREAM permits replay. Reserve before dispatch or proxy selection.
-                                if (!st_hdr.reserveUpload(uploadBlocks(self, st_hdr)) or
-                                    (cb_ctx.manual_credit and !st_hdr.local_buffered_only and !cb_ctx.window_acknowledged and cb_ctx.early_index == null and
-                                        !claimEarly(self, slot, cb_ctx.now_ns)))
-                                {
-                                    assert(!st_hdr.request_dispatched and !st_hdr.request_ready);
-                                    if (c.nghttp2_submit_rst_stream(session, c.NGHTTP2_FLAG_NONE, st_hdr.stream_id, c.NGHTTP2_REFUSED_STREAM) != 0)
-                                        return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-                                    st_hdr.reset();
-                                    return 0;
-                                }
-                                if (!cb_ctx.manual_credit or st_hdr.local_buffered_only) return 0;
-                                if (self.application_body_policy == null) {
-                                    if (self.stream_h2_at_headers) |policy| {
-                                        const host = st_hdr.authority[0..st_hdr.authority_len];
-                                        const path = st_hdr.path();
-                                        if (policy.select(policy.ctx, host, path)) st_hdr.body_streaming = true;
-                                    }
-                                }
-                            }
-                            if (st_hdr.body_streaming and has_body and !st_hdr.request_ready and !st_hdr.request_dispatched) {
-                                if (st_hdr.target_too_long) {
-                                    const err_resp = http_server.Response{ .status = 414, .body = .{ .slice = "uri too long" } };
-                                    submitH2Response(self, slot.conn_id, st_hdr.stream_id, &err_resp, false) catch {};
-                                    return 0;
-                                }
-                                if (st_hdr.framing_error) {
-                                    const err_resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
-                                    submitH2Response(self, slot.conn_id, st_hdr.stream_id, &err_resp, false) catch {};
-                                    return 0;
-                                }
-                                const raw_len = st_hdr.prepare(true);
-                                if (raw_len > 0) {
-                                    st_hdr.raw_req_len = raw_len;
-                                    st_hdr.ready_now_ns = cb_ctx.now_ns;
-                                    if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
-                                        .conn_id = slot.conn_id,
-                                        .slot_idx = cb_ctx.slot_idx,
-                                        .stream_id = st_hdr.stream_id,
-                                        .raw_len = raw_len,
-                                        .now_ns = cb_ctx.now_ns,
-                                        .peer_addr = slot.peer_addr,
-                                        .body_streaming = true,
-                                        .content_length = st_hdr.content_length_hdr,
-                                    } })) {
-                                        st_hdr.request_ready = false;
-                                        st_hdr.request_dispatched = true;
-                                    } else {
-                                        self.markPending(&st_hdr.request_ready);
-                                    }
-                                } else {
-                                    rejectOversizedHead(self, slot, st_hdr);
-                                }
-                            }
-                        }
-                    }
-                }
+        /// The head of a request is complete. Answer it now if it cannot be
+        /// served, or decide how its body is read.
+        fn admitRequest(self: *Self, slot: *ConnSlot, st: *H2StreamSlot, has_body: bool) error{ OutputFlood, OutOfMemory }!void {
+            const state = &slot.h2_state;
+            // Classic CONNECT has no :path. Preserve the embedded
+            // handler's historical target without relaxing other methods.
+            if (st.path_len == 0 and st.saw_authority and
+                std.mem.eql(u8, st.method[0..st.method_len], "CONNECT"))
+                st.recordPath("/");
+            const status: u16 = if (st.target_too_long)
+                414
+            else if (st.fields_too_large)
+                431
+            else if (!st.validRequest())
+                400
+            else if (st.prepare(false) == 0)
+                431
+            else
+                0;
+            if (status != 0) {
+                slot.request_started_ns = null;
+                st.body_aborted = true;
+                const err_resp = http_server.Response{ .status = status };
+                submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                return;
             }
-            if ((ftype == c.NGHTTP2_HEADERS or ftype == c.NGHTTP2_DATA) and (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) != 0) {
-                const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
-                const self = cb_ctx.pump orelse return 0;
-                const slot = &self.slots[cb_ctx.slot_idx];
-                const st = slot.findH2Stream(frame.*.hd.stream_id) orelse return 0;
-                // REFUSED_STREAM permits replay. A dispatched request may already have a response waiting for credit.
-                if (self.draining and !st.request_dispatched and !st.request_ready) {
-                    discardEarly(self, slot, st.stream_id);
+            const length = st.content_length_hdr orelse 0;
+            const oversized = length > self.cfg.max_body_bytes or length > wire.h2_body_bytes;
+            if (self.application_body_policy) |select| {
+                st.body_streaming = has_body and
+                    select(st.method[0..st.method_len], st.path());
+                st.local_buffered_only = !st.body_streaming;
+            } else if (state.manual_credit) {
+                st.body_streaming = oversized or (has_body and st.expect_continue);
+            }
+            st.body_overflow = oversized and !st.body_streaming;
+            st.headers_done = true;
+            slot.request_started_ns = null;
+            if (has_body) {
+                // REFUSED_STREAM permits replay. Reserve before dispatch or proxy selection.
+                if (!st.reserveUpload(uploadBlocks(self, st)) or
+                    (state.manual_credit and !st.local_buffered_only and !state.window_acknowledged and state.early_index == null and
+                        !claimEarly(self, slot, state.now_ns)))
+                {
+                    assert(!st.request_dispatched and !st.request_ready);
+                    if (slot.h2_sess) |hs| try hs.reset(@intCast(st.stream_id), .refused_stream);
                     st.reset();
-                    if (slot.h2_sess) |hs| {
-                        _ = c.nghttp2_submit_rst_stream(hs, c.NGHTTP2_FLAG_NONE, frame.*.hd.stream_id, c.NGHTTP2_REFUSED_STREAM);
-                    }
-                    return 0;
+                    return;
                 }
-                if (!st.acceptsRequestBody()) return 0;
-                if (st.body_streaming) {
-                    // Note: nghttp2 itself enforces content-length on END_STREAM and may reset
-                    // a short stream with PROTOCOL_ERROR before this callback fires, which clears
-                    // the stream slot so origin_queue abandons and closes the upstream socket
-                    // without retry. This guard handles any remaining mismatch.
-                    if (st.content_length_hdr) |cl| {
-                        if (st.body_received != cl) {
-                            st.body_err = true;
-                            if (!st.request_ready and !st.request_dispatched) {
-                                const err_resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
-                                submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
-                            }
-                            return 0;
-                        }
-                    }
-                    st.body_eof = true;
-                }
-                if (st.request_ready or st.request_dispatched) return 0;
-                if (st.target_too_long) {
-                    const err_resp = http_server.Response{ .status = 414, .body = .{ .slice = "uri too long" } };
-                    submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
-                    return 0;
-                }
-                if (st.body_overflow) {
-                    const err_resp = http_server.Response{ .status = 413, .body = .{ .slice = "payload too large" } };
-                    submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
-                    return 0;
-                }
-                if (st.framing_error or (st.content_length_hdr != null and st.content_length_hdr.? != st.body_len)) {
-                    const err_resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
-                    submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
-                    return 0;
-                }
-                const raw_len = st.prepare(false);
-                if (raw_len > 0) {
-                    st.raw_req_len = @intCast(raw_len);
-                    st.ready_now_ns = cb_ctx.now_ns;
-                    if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
-                        .conn_id = slot.conn_id,
-                        .slot_idx = cb_ctx.slot_idx,
-                        .stream_id = st.stream_id,
-                        .raw_len = raw_len,
-                        .now_ns = cb_ctx.now_ns,
-                        .peer_addr = slot.peer_addr,
-                    } })) {
-                        st.request_ready = false;
-                        st.request_dispatched = true;
-                    } else {
-                        self.markPending(&st.request_ready);
-                    }
-                } else {
-                    rejectOversizedHead(self, slot, st);
-                }
-            }
-            return 0;
-        }
-
-        pub fn h2OnFrameSend(
-            session: ?*c.nghttp2_session,
-            frame: [*c]const c.nghttp2_frame,
-            user_data: ?*anyopaque,
-        ) callconv(.c) c_int {
-            const ftype = frame.*.hd.type;
-            if ((ftype == c.NGHTTP2_HEADERS or ftype == c.NGHTTP2_DATA) and (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM) != 0) {
-                const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
-                const self = cb_ctx.pump orelse return 0;
-                const slot = &self.slots[cb_ctx.slot_idx];
-                if (slot.findH2Stream(frame.*.hd.stream_id)) |st| {
-                    st.resp_end_stream_sent = true;
-                    if (st.body_aborted and !st.rst_submitted) {
-                        if (session) |hs| {
-                            submitBodyReset(hs, st, slot.h2_cb_ctx.now_ns);
-                        }
+                if (!state.manual_credit or st.local_buffered_only) return;
+                if (self.application_body_policy == null) {
+                    if (self.stream_h2_at_headers) |policy| {
+                        const host = st.authority[0..st.authority_len];
+                        const path = st.path();
+                        if (policy.select(policy.ctx, host, path)) st.body_streaming = true;
                     }
                 }
             }
-            return 0;
+            if (st.body_streaming and !st.request_ready and !st.request_dispatched) dispatchRequest(self, slot, st);
         }
 
-        pub fn h2OnStreamClose(
-            _: ?*c.nghttp2_session,
-            stream_id: i32,
-            error_code: u32,
-            user_data: ?*anyopaque,
-        ) callconv(.c) c_int {
-            const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return 0));
-            const self = cb_ctx.pump orelse return 0;
-            const slot = &self.slots[cb_ctx.slot_idx];
+        /// Publishes a request whose head, or whole body, has arrived.
+        fn dispatchRequest(self: *Self, slot: *ConnSlot, st: *H2StreamSlot) void {
+            const streaming = st.body_streaming;
+            const raw_len = st.prepare(streaming);
+            if (raw_len == 0) return rejectOversizedHead(self, slot, st);
+            st.raw_req_len = raw_len;
+            st.ready_now_ns = slot.h2_state.now_ns;
+            if (!slot.pending_close and !slot.pending_connected and self.tryPushEvent(.{ .http_request = .{
+                .conn_id = slot.conn_id,
+                .slot_idx = @intCast(self.findSlotIndex(slot.conn_id).?),
+                .stream_id = st.stream_id,
+                .raw_len = raw_len,
+                .now_ns = slot.h2_state.now_ns,
+                .peer_addr = slot.peer_addr,
+                .body_streaming = streaming,
+                .content_length = if (streaming) st.content_length_hdr else null,
+            } })) {
+                st.request_ready = false;
+                st.request_dispatched = true;
+            } else {
+                self.markPending(&st.request_ready);
+            }
+        }
+
+        /// The body of a request is complete.
+        fn endRequest(self: *Self, slot: *ConnSlot, stream_id: i32) void {
+            const st = slot.findH2Stream(stream_id) orelse return;
+            // REFUSED_STREAM permits replay. A dispatched request may already have a response waiting for credit.
+            if (self.draining and !st.request_dispatched and !st.request_ready) {
+                discardEarly(self, slot, st.stream_id);
+                st.reset();
+                if (slot.h2_sess) |hs| resetStream(hs, stream_id, .refused_stream);
+                return;
+            }
+            if (!st.acceptsRequestBody()) return;
+            if (st.body_streaming) {
+                // The session has already reset a stream whose length does not match,
+                // which clears the slot so origin_queue abandons and closes the upstream
+                // socket without retry. This guard handles any remaining mismatch.
+                if (st.content_length_hdr) |cl| {
+                    if (st.body_received != cl) {
+                        st.body_err = true;
+                        if (!st.request_ready and !st.request_dispatched) {
+                            const err_resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
+                            submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                        }
+                        return;
+                    }
+                }
+                st.body_eof = true;
+            }
+            if (st.request_ready or st.request_dispatched) return;
+            if (st.target_too_long) {
+                const err_resp = http_server.Response{ .status = 414, .body = .{ .slice = "uri too long" } };
+                submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                return;
+            }
+            if (st.body_overflow) {
+                const err_resp = http_server.Response{ .status = 413, .body = .{ .slice = "payload too large" } };
+                submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                return;
+            }
+            if (st.framing_error or (st.content_length_hdr != null and st.content_length_hdr.? != st.body_len)) {
+                const err_resp = http_server.Response{ .status = 400, .body = .{ .slice = "bad request" } };
+                submitH2Response(self, slot.conn_id, st.stream_id, &err_resp, false) catch {};
+                return;
+            }
+            dispatchRequest(self, slot, st);
+        }
+
+        fn closeStream(self: *Self, slot: *ConnSlot, stream_id: i32, code: h2.ErrorCode, by_peer: bool) void {
             discardEarly(self, slot, stream_id);
             if (slot.findH2Stream(stream_id)) |st| {
                 if (self.upload_notice) |*notice| {
                     // A bodyless upload stays with its driver until answered.
                     if (st.request_dispatched and (st.body_streaming or !st.response_submitted)) {
                         notice.ended = true;
-                        // nghttp2 can reject excess DATA before h2OnDataChunk counts it.
-                        if (st.body_streaming and error_code == c.NGHTTP2_PROTOCOL_ERROR and !st.body_aborted and
+                        // The session rejects excess DATA before receiveBody counts it.
+                        if (st.body_streaming and code == .protocol_error and !st.body_aborted and
                             st.content_length_hdr != null)
                         {
                             notice.invalid_body(notice.driver, slot.conn_id, stream_id);
                         }
                     }
                 }
-                if (!self.draining and !st.request_ready and !st.request_dispatched and !st.rst_submitted and !st.response_submitted) {
+                // Streams that broke a rule are limited by the session.
+                if (by_peer and !self.draining and !st.request_ready and !st.request_dispatched and !st.rst_submitted and !st.response_submitted) {
                     slot.h2_stream_timeouts +|= 1;
                 }
                 st.reset();
             }
-            return 0;
         }
 
-        pub fn h2SendCb(
-            _: ?*c.nghttp2_session,
-            data: [*c]const u8,
-            length: usize,
-            _: c_int,
-            user_data: ?*anyopaque,
-        ) callconv(.c) isize {
-            const cb_ctx: *H2CbCtx = @ptrCast(@alignCast(user_data orelse return c.NGHTTP2_ERR_CALLBACK_FAILURE));
-            const self = cb_ctx.pump orelse return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-            const slot = &self.slots[cb_ctx.slot_idx];
-            Self.io_ops.drainFilterIntoTx(self, slot);
-            if ((slot.tx_len - slot.tx_off) > (tx_buf_bytes / 2)) {
-                return c.NGHTTP2_ERR_WOULDBLOCK;
+        /// Response bodies of one connection. A body source may close the
+        /// connection or finish its own stream while it is asked for data.
+        const BodySource = struct {
+            slot: *ConnSlot,
+            session: *h2.Session,
+
+            pub fn read(source: BodySource, id: h2.StreamId, out: []u8) h2.Read {
+                if (source.slot.h2_sess != source.session) return .failed;
+                const st = source.slot.findH2Stream(id) orelse return .failed;
+                return wire.readH2Body(st, source.session, id, out);
             }
-            const written = slot.filter.writePlainPartial(data[0..length]) catch return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-            if (written == 0) return c.NGHTTP2_ERR_WOULDBLOCK;
-            Self.io_ops.drainFilterIntoTx(self, slot);
-            return @intCast(written);
-        }
+        };
 
         pub fn flushH2Tx(self: *Self, slot: *ConnSlot) void {
             if (comptime !use_h2) return;
-            const h2_sess = slot.h2_sess orelse return;
-            slot.h2_cb_ctx.pump = self;
-            const rc = c.nghttp2_session_send(h2_sess);
-            Self.io_ops.drainFilterIntoTx(self, slot);
-            if (rc < 0) {
-                self.releaseSlot(slot, true, .tls_error);
+            const session = slot.h2_sess orelse return;
+            // Callbacks can release the slot, which drops its session.
+            session.retain();
+            defer session.release();
+            session.now_ns = slot.h2_state.now_ns;
+            while (true) {
+                Self.io_ops.drainFilterIntoTx(self, slot);
+                if (slot.tx_len - slot.tx_off > tx_buf_bytes / 2) break;
+                const source: BodySource = .{ .slot = slot, .session = session };
+                const bytes = session.output(source) catch return failSession(self, slot, session);
+                if (slot.h2_sess != session) return;
+                if (bytes.len == 0) break;
+                const written = slot.filter.writePlainPartial(bytes) catch return failSession(self, slot, session);
+                if (written == 0) break;
+                session.sent(written);
+                while (session.takeEvent()) |event| {
+                    handleEvent(self, slot, event) catch return failSession(self, slot, session);
+                    if (slot.h2_sess != session) return;
+                }
             }
+            Self.io_ops.drainFilterIntoTx(self, slot);
+            closeFailed(self, slot, session);
+        }
+
+        fn failSession(self: *Self, slot: *ConnSlot, session: *h2.Session) void {
+            if (slot.h2_sess == session) self.releaseSlot(slot, true, .tls_error);
+        }
+
+        /// After a connection error no stream can make progress.
+        fn closeFailed(self: *Self, slot: *ConnSlot, session: *h2.Session) void {
+            if (!session.hasFailed()) return;
+            for (&slot.h2_streams) |*st| {
+                if (!st.active) continue;
+                closeStream(self, slot, st.stream_id, .internal_error, false);
+                if (slot.h2_sess != session) return;
+            }
+        }
+
+        /// Why a finished connection can be closed now, if it can. It lingers
+        /// for `h2_linger_ns` once the transport has taken all of its output,
+        /// so that the peer can close first. Until then only the idle timeout
+        /// applies.
+        pub fn finishedReason(slot: *ConnSlot, now_ns: i64) ?CloseReason {
+            const session = slot.h2_sess orelse return null;
+            if (!session.isFinished() or slot.tx_off < slot.tx_len or slot.filter.pendingRawBytes() > 0) return null;
+            const since = slot.h2_state.finished_ns orelse now_ns;
+            slot.h2_state.finished_ns = since;
+            if (now_ns -| since < Self.h2_linger_ns) return null;
+            return if (session.hasFailed()) .bad_request else .app_closed;
         }
 
         pub fn initSlotH2(self: *Self, idx: usize, now_ns: i64) bool {
             if (comptime !use_h2) return false;
             const slot = &self.slots[idx];
-            const cbs = self.h2_cbs orelse return false;
-            const opts = self.h2_opts orelse return false;
-            slot.h2_cb_ctx = .{ .pump = self, .slot_idx = @intCast(idx), .now_ns = now_ns };
-            slot.h2_cb_ctx.manual_credit = self.stream_request_bodies or self.application_body_policy != null;
-            c.nghttp2_option_set_no_auto_window_update(opts, @intFromBool(slot.h2_cb_ctx.manual_credit));
-            var sess: ?*c.nghttp2_session = null;
-            if (c.nghttp2_session_server_new2(&sess, cbs, &slot.h2_cb_ctx, opts) != 0) return false;
-            slot.h2_sess = sess;
+            if (!self.cfg.enable_h2) return false;
+            slot.h2_state = .{ .now_ns = now_ns };
+            slot.h2_state.manual_credit = self.stream_request_bodies or self.application_body_policy != null;
+            var options = session_options;
+            options.auto_credit = !slot.h2_state.manual_credit;
+            options.settings = if (slot.h2_state.manual_credit) &session_settings else session_settings[0 .. session_settings.len - 1];
+            const session = h2.Session.create(session_allocator, .server, options) catch return false;
+            session.now_ns = now_ns;
+            slot.h2_sess = session;
             slot.mode = .http2;
             slot.request_started_ns = now_ns;
-            const iv = [_]c.nghttp2_settings_entry{
-                .{ .settings_id = c.NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, .value = h2_streams_max },
-                .{ .settings_id = c.NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, .value = wire.h2_list_bytes },
-                .{ .settings_id = c.NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, .value = wire.h2_body_bytes + wire.h2_body_lookahead_bytes },
-            };
-            const count: usize = if (slot.h2_cb_ctx.manual_credit) iv.len else iv.len - 1;
-            if (c.nghttp2_submit_settings(sess, c.NGHTTP2_FLAG_NONE, &iv, count) != 0) return false;
             flushH2Tx(self, slot);
             return true;
         }
@@ -1111,10 +1004,11 @@ pub fn Ops(comptime Self: type) type {
         // END_STREAM. Event backpressure and the read budget can both stop us early.
         pub fn receiveFrames(self: *Self, idx: usize, now_ns: i64) bool {
             const slot = &self.slots[idx];
-            const h2_sess = slot.h2_sess orelse return false;
-            slot.h2_cb_ctx.pump = self;
-            slot.h2_cb_ctx.slot_idx = @intCast(idx);
-            slot.h2_cb_ctx.now_ns = now_ns;
+            const session = slot.h2_sess orelse return false;
+            session.retain();
+            defer session.release();
+            slot.h2_state.now_ns = now_ns;
+            session.now_ns = now_ns;
 
             var tmp: [h2_body_bytes]u8 = undefined;
             var reads: u32 = 0;
@@ -1126,14 +1020,21 @@ pub fn Ops(comptime Self: type) type {
                 }
                 switch (slot.filter.readPlain(&tmp)) {
                     .bytes => |n| {
-                        slot.last_activity_ns = now_ns;
+                        // See `feedRaw`.
+                        if (!session.hasFailed()) slot.last_activity_ns = now_ns;
                         if (n > 0 and !slot.hasAnyActiveH2Stream() and slot.request_started_ns == null) {
                             slot.request_started_ns = now_ns;
                         }
-                        const consumed = c.nghttp2_session_mem_recv2(h2_sess, &tmp, n);
-                        if (consumed < 0) {
-                            self.releaseSlot(slot, true, .tls_error);
+                        var input: []const u8 = tmp[0..n];
+                        while (session.receive(&input) catch {
+                            failSession(self, slot, session);
                             return false;
+                        }) |event| {
+                            handleEvent(self, slot, event) catch {
+                                failSession(self, slot, session);
+                                return false;
+                            };
+                            if (slot.h2_sess != session) return false;
                         }
                         if (self.cfg.request_timeout_ns > 0 and slot.h2_stream_timeouts >= h2_stream_timeouts_max) {
                             self.releaseSlot(slot, true, .request_timeout);

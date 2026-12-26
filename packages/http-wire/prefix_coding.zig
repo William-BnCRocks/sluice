@@ -28,24 +28,39 @@ pub fn intLenMax(comptime T: type) usize {
 /// Decodes an integer whose first octet keeps its value in the low `prefix`
 /// bits. Zero-valued trailing octets are accepted only up to the width of `T`.
 pub fn decodeInt(comptime T: type, prefix: u4, in: []const u8) IntError!DecodedInt(T) {
-    assert(prefix >= 1 and prefix <= 8);
-    if (in.len == 0) return error.Truncated;
-    const prefix_max: u8 = @intCast((@as(u9, 1) << prefix) - 1);
-    const first = in[0] & prefix_max;
-    if (first != prefix_max) return .{ .value = first, .len = 1 };
-
-    var value: T = prefix_max;
-    var shift: usize = 0;
-    for (in[1..], 2..) |octet, len| {
-        if (shift >= @bitSizeOf(T)) return error.InvalidInteger;
-        const digit: T = octet & 0x7f;
-        const add = std.math.shlExact(T, digit, @intCast(shift)) catch return error.InvalidInteger;
-        value = std.math.add(T, value, add) catch return error.InvalidInteger;
-        if (octet & 0x80 == 0) return .{ .value = value, .len = len };
-        shift += 7;
+    var decoder: IntDecoder(T) = .{};
+    for (in, 1..) |octet, len| {
+        if (try decoder.feed(prefix, octet)) |value| return .{ .value = value, .len = len };
     }
-    if (shift >= @bitSizeOf(T)) return error.InvalidInteger;
     return error.Truncated;
+}
+
+/// Decodes one integer an octet at a time, for input that arrives in pieces.
+pub fn IntDecoder(comptime T: type) type {
+    return struct {
+        value: T = 0,
+        /// Position of the next digit; null before the first octet.
+        shift: ?u8 = null,
+
+        /// Returns the value once `octet` completes it.
+        pub fn feed(decoder: *@This(), prefix: u4, octet: u8) error{InvalidInteger}!?T {
+            const shift = decoder.shift orelse {
+                assert(prefix >= 1 and prefix <= 8);
+                const prefix_max: u8 = @intCast((@as(u9, 1) << prefix) - 1);
+                decoder.value = octet & prefix_max;
+                decoder.shift = 0;
+                return if (octet & prefix_max == prefix_max) null else decoder.value;
+            };
+            const digit: T = octet & 0x7f;
+            const add = std.math.shlExact(T, digit, @intCast(shift)) catch return error.InvalidInteger;
+            decoder.value = std.math.add(T, decoder.value, add) catch return error.InvalidInteger;
+            if (octet & 0x80 == 0) return decoder.value;
+            decoder.shift = shift + 7;
+            // Another octet could only add zeros or overflow.
+            if (shift + 7 >= @bitSizeOf(T)) return error.InvalidInteger;
+            return null;
+        }
+    };
 }
 
 /// Encodes `value` after the pattern bits `flags`, which must be clear in the

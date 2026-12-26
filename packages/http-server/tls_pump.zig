@@ -1,6 +1,6 @@
 //! tls_pump: `TlsPump` - `StreamPump(Tls13BioFilter, max_conns, max_events)`
 //! driving AWS-LC TLS 1.3 over in-memory `BIO_new_bio_pair` with optional
-//! ALPN HTTP/2 (`nghttp2`), RFC 6455 WebSocket (`wss://`), SSE, streaming
+//! ALPN HTTP/2, RFC 6455 WebSocket (`wss://`), SSE, streaming
 //! `BodySource`, zero-downtime certificate hot-swap, deterministic `SimNet`,
 //! and live non-blocking POSIX `poll()`.
 
@@ -475,14 +475,16 @@ test "TlsPump stepPoll serves live TLS 1.3 under slowloris peers, enforces 413, 
     }
 }
 
-fn testMakeNv(name: []const u8, value: []const u8) c.nghttp2_nv {
-    return .{
-        .name = @constCast(name.ptr),
-        .value = @constCast(value.ptr),
-        .namelen = name.len,
-        .valuelen = value.len,
-        .flags = c.NGHTTP2_NV_FLAG_NONE,
-    };
+const TestClient = http_wire.h2_test_peer.TestClient;
+
+fn sendTestClient(ssl: *c.SSL, client: *TestClient) !void {
+    for (0..32) |_| {
+        const bytes = try client.output();
+        if (bytes.len == 0) return;
+        const taken = c.SSL_write(ssl, bytes.ptr, @intCast(bytes.len));
+        if (taken <= 0) return;
+        try client.sent(@intCast(taken));
+    }
 }
 
 test "TlsPump negotiates ALPN h2, multiplexes concurrent HTTP/2 streams and refuses overlong targets inside SimNet (zero OS sockets)" {
@@ -550,65 +552,8 @@ test "TlsPump negotiates ALPN h2, multiplexes concurrent HTTP/2 streams and refu
     c.SSL_set_bio(cli_ssl, cli_int, cli_int);
     c.SSL_set_connect_state(cli_ssl);
 
-    const CliH2 = struct {
-        s1_body: [64]u8 = @splat(0),
-        s1_len: usize = 0,
-        s3_body: [64]u8 = @splat(0),
-        s3_len: usize = 0,
-        s5_status: [3]u8 = @splat(0),
-        s7_status: [3]u8 = @splat(0),
-        s7_body: [64]u8 = @splat(0),
-        s7_len: usize = 0,
-        closed_count: u32 = 0,
-
-        fn onData(_: ?*c.nghttp2_session, _: u8, sid: i32, data: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            if (sid == 1) {
-                const n = @min(len, st.s1_body.len - st.s1_len);
-                @memcpy(st.s1_body[st.s1_len .. st.s1_len + n], data[0..n]);
-                st.s1_len += n;
-            } else if (sid == 3) {
-                const n = @min(len, st.s3_body.len - st.s3_len);
-                @memcpy(st.s3_body[st.s3_len .. st.s3_len + n], data[0..n]);
-                st.s3_len += n;
-            } else if (sid == 7) {
-                const n = @min(len, st.s7_body.len - st.s7_len);
-                @memcpy(st.s7_body[st.s7_len .. st.s7_len + n], data[0..n]);
-                st.s7_len += n;
-            }
-            return 0;
-        }
-
-        fn onHeader(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, name: [*c]const u8, namelen: usize, value: [*c]const u8, valuelen: usize, _: u8, ud: ?*anyopaque) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            if (!std.mem.eql(u8, name[0..namelen], ":status") or valuelen != 3) return 0;
-            const dest = switch (frame.*.hd.stream_id) {
-                5 => &st.s5_status,
-                7 => &st.s7_status,
-                else => return 0,
-            };
-            @memcpy(dest, value[0..3]);
-            return 0;
-        }
-
-        fn onClose(_: ?*c.nghttp2_session, _: i32, _: u32, ud: ?*anyopaque) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            st.closed_count += 1;
-            return 0;
-        }
-    };
-
-    var cli_h2_state = CliH2{};
-    var cli_cbs: ?*c.nghttp2_session_callbacks = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cli_cbs));
-    defer c.nghttp2_session_callbacks_del(cli_cbs);
-    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cli_cbs, CliH2.onData);
-    c.nghttp2_session_callbacks_set_on_stream_close_callback(cli_cbs, CliH2.onClose);
-    c.nghttp2_session_callbacks_set_on_header_callback(cli_cbs, CliH2.onHeader);
-
-    var cli_sess: ?*c.nghttp2_session = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&cli_sess, cli_cbs, &cli_h2_state));
-    defer c.nghttp2_session_del(cli_sess);
+    const client: *TestClient = try .create(std.testing.allocator, .{ .settings = &.{ .{ .id = .enable_push, .value = 0 }, .{ .id = .max_concurrent_streams, .value = 16 } } });
+    defer client.destroy();
 
     const conn_id = try pump.openConn(0);
     var h2_started = false;
@@ -625,53 +570,19 @@ test "TlsPump negotiates ALPN h2, multiplexes concurrent HTTP/2 streams and refu
                 c.SSL_get0_alpn_selected(cli_ssl, &sel_ptr, &sel_len);
                 try std.testing.expectEqualStrings("h2", sel_ptr[0..sel_len]);
 
-                const iv = [_]c.nghttp2_settings_entry{
-                    .{ .settings_id = c.NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, .value = 16 },
-                };
-                try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(cli_sess, c.NGHTTP2_FLAG_NONE, &iv, iv.len));
-
-                var req1 = [_]c.nghttp2_nv{
-                    testMakeNv(":method", "GET"),
-                    testMakeNv(":scheme", "https"),
-                    testMakeNv(":authority", "sim.local"),
-                    testMakeNv(":path", "/alpha"),
-                };
-                var req2 = [_]c.nghttp2_nv{
-                    testMakeNv(":method", "GET"),
-                    testMakeNv(":scheme", "https"),
-                    testMakeNv(":authority", "sim.local"),
-                    testMakeNv(":path", "/beta"),
-                };
-                try std.testing.expectEqual(@as(i32, 1), c.nghttp2_submit_request2(cli_sess, null, &req1, req1.len, null, null));
-                var req3 = [_]c.nghttp2_nv{
-                    testMakeNv(":method", "GET"),
-                    testMakeNv(":scheme", "https"),
-                    testMakeNv(":authority", "x"),
-                    testMakeNv(":path", long_path),
-                };
-                var req4 = [_]c.nghttp2_nv{
-                    testMakeNv(":method", "GET"),
-                    testMakeNv(":scheme", "https"),
-                    testMakeNv(":authority", "x"),
-                    testMakeNv(":path", full_path),
-                };
-                try std.testing.expectEqual(@as(i32, 3), c.nghttp2_submit_request2(cli_sess, null, &req2, req2.len, null, null));
-                try std.testing.expectEqual(@as(i32, 5), c.nghttp2_submit_request2(cli_sess, null, &req3, req3.len, null, null));
-                try std.testing.expectEqual(@as(i32, 7), c.nghttp2_submit_request2(cli_sess, null, &req4, req4.len, null, null));
+                try std.testing.expectEqual(1, try client.request("GET", "/alpha", .{ .authority = "sim.local" }));
+                try std.testing.expectEqual(3, try client.request("GET", "/beta", .{ .authority = "sim.local" }));
+                try std.testing.expectEqual(5, try client.request("GET", long_path, .{ .authority = "x" }));
+                try std.testing.expectEqual(7, try client.request("GET", full_path, .{ .authority = "x" }));
                 h2_started = true;
             }
         }
 
         if (h2_started) {
-            for (0..16) |_| {
-                var out_ptr: [*c]const u8 = null;
-                const n = c.nghttp2_session_mem_send2(cli_sess, &out_ptr);
-                if (n <= 0) break;
-                _ = c.SSL_write(cli_ssl, out_ptr, @intCast(n));
-            }
+            try sendTestClient(cli_ssl, client);
             const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
             if (rn > 0) {
-                _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                try client.receive(ssl_rx[0..@intCast(rn)]);
             }
         }
 
@@ -709,7 +620,7 @@ test "TlsPump negotiates ALPN h2, multiplexes concurrent HTTP/2 streams and refu
                 } else {
                     const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
                     if (rn > 0 and h2_started) {
-                        _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                        try client.receive(ssl_rx[0..@intCast(rn)]);
                     } else if (rn <= 0) {
                         break;
                     }
@@ -717,15 +628,15 @@ test "TlsPump negotiates ALPN h2, multiplexes concurrent HTTP/2 streams and refu
             }
         }
 
-        if (cli_h2_state.closed_count >= 4) break;
+        if (client.closed >= 4) break;
     }
 
-    try std.testing.expectEqual(@as(u32, 4), cli_h2_state.closed_count);
-    try std.testing.expectEqualStrings("resp-alpha", cli_h2_state.s1_body[0..cli_h2_state.s1_len]);
-    try std.testing.expectEqualStrings("resp-beta", cli_h2_state.s3_body[0..cli_h2_state.s3_len]);
-    try std.testing.expectEqualStrings("414", &cli_h2_state.s5_status);
-    try std.testing.expectEqualStrings("200", &cli_h2_state.s7_status);
-    try std.testing.expectEqualStrings("resp-full", cli_h2_state.s7_body[0..cli_h2_state.s7_len]);
+    try std.testing.expectEqual(4, client.closed);
+    try std.testing.expectEqualStrings("resp-alpha", client.exchange(1).body.items);
+    try std.testing.expectEqualStrings("resp-beta", client.exchange(3).body.items);
+    try std.testing.expectEqual(414, client.exchange(5).status);
+    try std.testing.expectEqual(200, client.exchange(7).status);
+    try std.testing.expectEqualStrings("resp-full", client.exchange(7).body.items);
     try std.testing.expectEqual(@as(u32, 1), FullTarget.hits);
 }
 
@@ -846,37 +757,8 @@ test "TlsPump streams 128 KB BodySource.stream over ALPN HTTP/2 inside SimNet (z
     c.SSL_set_bio(cli_ssl, cli_int, cli_int);
     c.SSL_set_connect_state(cli_ssl);
 
-    const CliState = struct {
-        total_bytes: usize = 0,
-        total_q: usize = 0,
-        close_error_code: u32 = 0,
-        closed: bool = false,
-        fn onData(_: ?*c.nghttp2_session, _: u8, _: i32, data: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            st.total_bytes += len;
-            for (data[0..len]) |b| {
-                if (b == 'Q') st.total_q += 1;
-            }
-            return 0;
-        }
-        fn onClose(_: ?*c.nghttp2_session, _: i32, err_code: u32, ud: ?*anyopaque) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            st.close_error_code = err_code;
-            st.closed = true;
-            return 0;
-        }
-    };
-
-    var cli_state = CliState{};
-    var cli_cbs: ?*c.nghttp2_session_callbacks = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cli_cbs));
-    defer c.nghttp2_session_callbacks_del(cli_cbs);
-    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cli_cbs, CliState.onData);
-    c.nghttp2_session_callbacks_set_on_stream_close_callback(cli_cbs, CliState.onClose);
-
-    var cli_sess: ?*c.nghttp2_session = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&cli_sess, cli_cbs, &cli_state));
-    defer c.nghttp2_session_del(cli_sess);
+    const client: *TestClient = try .create(std.testing.allocator, .{ .settings = &.{ .{ .id = .enable_push, .value = 0 }, .{ .id = .initial_window_size, .value = 256 * 1024 } } });
+    defer client.destroy();
 
     const conn_id = try pump.openConn(0);
     var h2_started = false;
@@ -888,32 +770,17 @@ test "TlsPump streams 128 KB BodySource.stream over ALPN HTTP/2 inside SimNet (z
     for (0..400) |_| {
         if (!h2_started) {
             if (c.SSL_do_handshake(cli_ssl) == 1) {
-                const iv = [_]c.nghttp2_settings_entry{
-                    .{ .settings_id = c.NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, .value = 256 * 1024 },
-                };
-                try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(cli_sess, c.NGHTTP2_FLAG_NONE, &iv, iv.len));
-                var req = [_]c.nghttp2_nv{
-                    testMakeNv(":method", "GET"),
-                    testMakeNv(":scheme", "https"),
-                    testMakeNv(":authority", "sim.local"),
-                    testMakeNv(":path", "/big-h2"),
-                };
-                try std.testing.expectEqual(@as(i32, 1), c.nghttp2_submit_request2(cli_sess, null, &req, req.len, null, null));
+                try std.testing.expectEqual(1, try client.request("GET", "/big-h2", .{ .authority = "sim.local" }));
                 h2_started = true;
             }
         }
 
         if (h2_started) {
-            for (0..16) |_| {
-                var out_ptr: [*c]const u8 = null;
-                const n = c.nghttp2_session_mem_send2(cli_sess, &out_ptr);
-                if (n <= 0) break;
-                _ = c.SSL_write(cli_ssl, out_ptr, @intCast(n));
-            }
+            try sendTestClient(cli_ssl, client);
             for (0..16) |_| {
                 const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
                 if (rn <= 0) break;
-                _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                try client.receive(ssl_rx[0..@intCast(rn)]);
             }
         }
 
@@ -951,7 +818,7 @@ test "TlsPump streams 128 KB BodySource.stream over ALPN HTTP/2 inside SimNet (z
                 } else {
                     const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
                     if (rn > 0 and h2_started) {
-                        _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                        try client.receive(ssl_rx[0..@intCast(rn)]);
                     } else if (rn <= 0) {
                         break;
                     }
@@ -959,13 +826,12 @@ test "TlsPump streams 128 KB BodySource.stream over ALPN HTTP/2 inside SimNet (z
             }
         }
 
-        if (cli_state.closed) break;
+        if (client.closed > 0) break;
     }
 
-    try std.testing.expect(cli_state.closed);
-    try std.testing.expectEqual(@as(u32, c.NGHTTP2_NO_ERROR), cli_state.close_error_code);
-    try std.testing.expectEqual(@as(usize, 131_072), cli_state.total_bytes);
-    try std.testing.expectEqual(@as(usize, 131_072), cli_state.total_q);
+    try std.testing.expectEqual(.no_error, client.exchange(1).closed.?);
+    try std.testing.expectEqual(131_072, client.exchange(1).body.items.len);
+    try std.testing.expectEqual(131_072, std.mem.count(u8, client.exchange(1).body.items, "Q"));
 }
 
 test "TlsPump beginDrain refuses new HTTP/2 streams while flushing in-flight stream responses" {
@@ -1020,47 +886,8 @@ test "TlsPump beginDrain refuses new HTTP/2 streams while flushing in-flight str
     c.SSL_set_bio(cli_ssl, cli_int, cli_int);
     c.SSL_set_connect_state(cli_ssl);
 
-    const CliDrainState = struct {
-        s1_body: [64]u8 = @splat(0),
-        s1_len: usize = 0,
-        s1_closed: bool = false,
-        s1_err: u32 = 0,
-        s3_len: usize = 0,
-        s3_closed: bool = false,
-        s3_err: u32 = 0,
-        fn onData(_: ?*c.nghttp2_session, _: u8, stream_id: i32, data: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            if (stream_id == 1 and st.s1_len + len <= st.s1_body.len) {
-                @memcpy(st.s1_body[st.s1_len .. st.s1_len + len], data[0..len]);
-                st.s1_len += len;
-            } else if (stream_id == 3) {
-                st.s3_len += len;
-            }
-            return 0;
-        }
-        fn onClose(_: ?*c.nghttp2_session, stream_id: i32, err_code: u32, ud: ?*anyopaque) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            if (stream_id == 1) {
-                st.s1_closed = true;
-                st.s1_err = err_code;
-            } else if (stream_id == 3) {
-                st.s3_closed = true;
-                st.s3_err = err_code;
-            }
-            return 0;
-        }
-    };
-
-    var cli_state = CliDrainState{};
-    var cli_cbs: ?*c.nghttp2_session_callbacks = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cli_cbs));
-    defer c.nghttp2_session_callbacks_del(cli_cbs);
-    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cli_cbs, CliDrainState.onData);
-    c.nghttp2_session_callbacks_set_on_stream_close_callback(cli_cbs, CliDrainState.onClose);
-
-    var cli_sess: ?*c.nghttp2_session = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&cli_sess, cli_cbs, &cli_state));
-    defer c.nghttp2_session_del(cli_sess);
+    const client: *TestClient = try .create(std.testing.allocator, .{ .settings = &.{.{ .id = .enable_push, .value = 0 }} });
+    defer client.destroy();
 
     const conn_id = try pump.openConn(0);
     var h2_started = false;
@@ -1076,29 +903,17 @@ test "TlsPump beginDrain refuses new HTTP/2 streams while flushing in-flight str
     for (0..120) |_| {
         if (!h2_started) {
             if (c.SSL_do_handshake(cli_ssl) == 1) {
-                try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(cli_sess, c.NGHTTP2_FLAG_NONE, null, 0));
-                var req1 = [_]c.nghttp2_nv{
-                    testMakeNv(":method", "GET"),
-                    testMakeNv(":scheme", "https"),
-                    testMakeNv(":authority", "sim.local"),
-                    testMakeNv(":path", "/alpha"),
-                };
-                try std.testing.expectEqual(@as(i32, 1), c.nghttp2_submit_request2(cli_sess, null, &req1, req1.len, null, null));
+                try std.testing.expectEqual(1, try client.request("GET", "/alpha", .{ .authority = "sim.local" }));
                 h2_started = true;
             }
         }
 
         if (h2_started) {
-            for (0..16) |_| {
-                var out_ptr: [*c]const u8 = null;
-                const n = c.nghttp2_session_mem_send2(cli_sess, &out_ptr);
-                if (n <= 0) break;
-                _ = c.SSL_write(cli_ssl, out_ptr, @intCast(n));
-            }
+            try sendTestClient(cli_ssl, client);
             for (0..16) |_| {
                 const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
                 if (rn <= 0) break;
-                _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                try client.receive(ssl_rx[0..@intCast(rn)]);
             }
         }
 
@@ -1130,18 +945,12 @@ test "TlsPump beginDrain refuses new HTTP/2 streams while flushing in-flight str
         if (pending_s1 != null and !drain_started) {
             pump.beginDrain();
             drain_started = true;
-            var req3 = [_]c.nghttp2_nv{
-                testMakeNv(":method", "GET"),
-                testMakeNv(":scheme", "https"),
-                testMakeNv(":authority", "sim.local"),
-                testMakeNv(":path", "/beta"),
-            };
-            try std.testing.expectEqual(@as(i32, 3), c.nghttp2_submit_request2(cli_sess, null, &req3, req3.len, null, null));
+            try std.testing.expectEqual(3, try client.request("GET", "/beta", .{ .authority = "sim.local" }));
             continue;
         }
 
         // After stream 3 has been refused during drain, dispatch the in-flight response for stream 1.
-        if (drain_started and cli_state.s3_closed and !s1_dispatched) {
+        if (drain_started and client.exchange(3).closed != null and !s1_dispatched) {
             try pump.dispatchApp(H2DrainApp, &app, null, pending_s1.?, &scratch);
             s1_dispatched = true;
         }
@@ -1162,7 +971,7 @@ test "TlsPump beginDrain refuses new HTTP/2 streams while flushing in-flight str
                 } else {
                     const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
                     if (rn > 0 and h2_started) {
-                        _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                        try client.receive(ssl_rx[0..@intCast(rn)]);
                     } else if (rn <= 0) {
                         break;
                     }
@@ -1170,16 +979,14 @@ test "TlsPump beginDrain refuses new HTTP/2 streams while flushing in-flight str
             }
         }
 
-        if (cli_state.s1_closed and cli_state.s3_closed and pump.activeCount() == 0) break;
+        if (client.closed == 2 and pump.activeCount() == 0) break;
     }
 
     try std.testing.expectEqual(@as(u32, 1), dispatched_requests);
-    try std.testing.expect(cli_state.s3_closed);
-    try std.testing.expectEqual(@as(u32, c.NGHTTP2_REFUSED_STREAM), cli_state.s3_err);
-    try std.testing.expectEqual(@as(usize, 0), cli_state.s3_len);
-    try std.testing.expect(cli_state.s1_closed);
-    try std.testing.expectEqual(@as(u32, c.NGHTTP2_NO_ERROR), cli_state.s1_err);
-    try std.testing.expectEqualStrings("alpha-ok", cli_state.s1_body[0..cli_state.s1_len]);
+    try std.testing.expectEqual(.refused_stream, client.exchange(3).closed.?);
+    try std.testing.expectEqual(0, client.exchange(3).body.items.len);
+    try std.testing.expectEqual(.no_error, client.exchange(1).closed.?);
+    try std.testing.expectEqualStrings("alpha-ok", client.exchange(1).body.items);
     try std.testing.expectEqual(@as(u32, 0), pump.activeCount());
 }
 
@@ -1228,40 +1035,8 @@ test "TlsPump delivers multiplexed HTTP/2 streams under a 1-slot event ring and 
     c.SSL_set_connect_state(cli_ssl);
 
     const total_streams: usize = 10;
-    const CliH2 = struct {
-        ok_count: u32 = 0,
-        refused_count: u32 = 0,
-        closed_count: u32 = 0,
-        bytes_total: usize = 0,
-
-        fn onData(_: ?*c.nghttp2_session, _: u8, _: i32, _: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            st.bytes_total += len;
-            return 0;
-        }
-
-        fn onClose(_: ?*c.nghttp2_session, _: i32, err_code: u32, ud: ?*anyopaque) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            st.closed_count += 1;
-            if (err_code == c.NGHTTP2_NO_ERROR) {
-                st.ok_count += 1;
-            } else if (err_code == c.NGHTTP2_REFUSED_STREAM) {
-                st.refused_count += 1;
-            }
-            return 0;
-        }
-    };
-
-    var cli_h2_state = CliH2{};
-    var cli_cbs: ?*c.nghttp2_session_callbacks = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cli_cbs));
-    defer c.nghttp2_session_callbacks_del(cli_cbs);
-    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cli_cbs, CliH2.onData);
-    c.nghttp2_session_callbacks_set_on_stream_close_callback(cli_cbs, CliH2.onClose);
-
-    var cli_sess: ?*c.nghttp2_session = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&cli_sess, cli_cbs, &cli_h2_state));
-    defer c.nghttp2_session_del(cli_sess);
+    const client: *TestClient = try .create(std.testing.allocator, .{ .settings = &.{.{ .id = .enable_push, .value = 0 }} });
+    defer client.destroy();
 
     // openConn fills the 1-slot event ring with .connected; submit 10 concurrent streams (> h2_streams_max = 8)
     // before receiving the server SETTINGS frame so streams 9 & 10 hit the server-side overflow refusal path.
@@ -1276,42 +1051,21 @@ test "TlsPump delivers multiplexed HTTP/2 streams under a 1-slot event ring and 
     for (0..120) |_| {
         if (!h2_started) {
             if (c.SSL_do_handshake(cli_ssl) == 1) {
-                try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(cli_sess, c.NGHTTP2_FLAG_NONE, null, 0));
-                var hdrs = [_]c.nghttp2_nv{
-                    testMakeNv(":method", "GET"),
-                    testMakeNv(":scheme", "https"),
-                    testMakeNv(":authority", "sim.local"),
-                    testMakeNv(":path", "/ok"),
-                };
                 for (0..total_streams) |si| {
-                    const expected_sid: i32 = @intCast(si * 2 + 1);
-                    try std.testing.expectEqual(expected_sid, c.nghttp2_submit_request2(cli_sess, null, &hdrs, hdrs.len, null, null));
+                    const id = try client.request("GET", "/ok", .{ .authority = "sim.local" });
+                    try std.testing.expectEqual(@as(i32, @intCast(si * 2 + 1)), id);
                 }
                 h2_started = true;
             }
         }
 
         if (h2_started) {
-            // Coalesce client preface + all 10 HEADERS frames into a single TLS record
-            // so the server receives the full concurrent burst in one nghttp2_session_mem_recv2 call.
-            var burst_buf: [4096]u8 = undefined;
-            var burst_len: usize = 0;
-            for (0..32) |_| {
-                var out_ptr: [*c]const u8 = null;
-                const n = c.nghttp2_session_mem_send2(cli_sess, &out_ptr);
-                if (n <= 0) break;
-                const un: usize = @intCast(n);
-                if (burst_len + un <= burst_buf.len) {
-                    @memcpy(burst_buf[burst_len .. burst_len + un], out_ptr[0..un]);
-                    burst_len += un;
-                }
-            }
-            if (burst_len > 0) {
-                _ = c.SSL_write(cli_ssl, &burst_buf, @intCast(burst_len));
-            }
+            // The client preface and all 10 HEADERS frames leave as one TLS record
+            // so the server receives the full concurrent burst in one read.
+            try sendTestClient(cli_ssl, client);
             const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
             if (rn > 0) {
-                _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                try client.receive(ssl_rx[0..@intCast(rn)]);
             }
         }
 
@@ -1352,7 +1106,7 @@ test "TlsPump delivers multiplexed HTTP/2 streams under a 1-slot event ring and 
                 } else {
                     const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
                     if (rn > 0 and h2_started) {
-                        _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                        try client.receive(ssl_rx[0..@intCast(rn)]);
                     } else if (rn <= 0) {
                         break;
                     }
@@ -1360,13 +1114,21 @@ test "TlsPump delivers multiplexed HTTP/2 streams under a 1-slot event ring and 
             }
         }
 
-        if (cli_h2_state.closed_count >= total_streams) break;
+        if (client.closed >= total_streams) break;
     }
 
-    try std.testing.expectEqual(@as(u32, total_streams), cli_h2_state.closed_count);
-    try std.testing.expectEqual(@as(u32, 8), cli_h2_state.ok_count);
-    try std.testing.expectEqual(@as(u32, 2), cli_h2_state.refused_count);
-    try std.testing.expectEqual(@as(usize, 8 * 2), cli_h2_state.bytes_total);
+    try std.testing.expectEqual(total_streams, client.closed);
+    var ok_count: usize = 0;
+    var refused_count: usize = 0;
+    var bytes_total: usize = 0;
+    for (client.exchanges[0..total_streams]) |*exchange| {
+        if (exchange.closed.? == .no_error) ok_count += 1;
+        if (exchange.closed.? == .refused_stream) refused_count += 1;
+        bytes_total += exchange.body.items.len;
+    }
+    try std.testing.expectEqual(8, ok_count);
+    try std.testing.expectEqual(2, refused_count);
+    try std.testing.expectEqual(8 * 2, bytes_total);
     try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
 }
 
@@ -1416,33 +1178,8 @@ test "TlsPump keeps reading HTTP/2 WINDOW_UPDATE while all 8 stream slots are di
     c.SSL_set_bio(cli_ssl, cli_int, cli_int);
     c.SSL_set_connect_state(cli_ssl);
 
-    const CliH2Large = struct {
-        ok_count: u32 = 0,
-        bytes_total: usize = 0,
-
-        fn onData(_: ?*c.nghttp2_session, _: u8, _: i32, _: [*c]const u8, len: usize, ud: ?*anyopaque) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            st.bytes_total += len;
-            return 0;
-        }
-
-        fn onClose(_: ?*c.nghttp2_session, _: i32, err_code: u32, ud: ?*anyopaque) callconv(.c) c_int {
-            const st: *@This() = @ptrCast(@alignCast(ud.?));
-            if (err_code == c.NGHTTP2_NO_ERROR) st.ok_count += 1;
-            return 0;
-        }
-    };
-
-    var cli_h2_state = CliH2Large{};
-    var cli_cbs: ?*c.nghttp2_session_callbacks = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_callbacks_new(&cli_cbs));
-    defer c.nghttp2_session_callbacks_del(cli_cbs);
-    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cli_cbs, CliH2Large.onData);
-    c.nghttp2_session_callbacks_set_on_stream_close_callback(cli_cbs, CliH2Large.onClose);
-
-    var cli_sess: ?*c.nghttp2_session = null;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_client_new(&cli_sess, cli_cbs, &cli_h2_state));
-    defer c.nghttp2_session_del(cli_sess);
+    const client: *TestClient = try .create(std.testing.allocator, .{ .settings = &.{.{ .id = .enable_push, .value = 0 }} });
+    defer client.destroy();
 
     const conn_id = try pump.openConn(0);
     var h2_started = false;
@@ -1457,31 +1194,17 @@ test "TlsPump keeps reading HTTP/2 WINDOW_UPDATE while all 8 stream slots are di
     for (0..1500) |_| {
         if (!h2_started) {
             if (c.SSL_do_handshake(cli_ssl) == 1) {
-                try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_submit_settings(cli_sess, c.NGHTTP2_FLAG_NONE, null, 0));
-                var hdrs = [_]c.nghttp2_nv{
-                    testMakeNv(":method", "GET"),
-                    testMakeNv(":scheme", "https"),
-                    testMakeNv(":authority", "sim.local"),
-                    testMakeNv(":path", "/big"),
-                };
-                for (0..8) |_| {
-                    _ = c.nghttp2_submit_request2(cli_sess, null, &hdrs, hdrs.len, null, null);
-                }
+                for (0..8) |_| _ = try client.request("GET", "/big", .{ .authority = "sim.local" });
                 h2_started = true;
             }
         }
 
         if (h2_started) {
-            for (0..32) |_| {
-                var out_ptr: [*c]const u8 = null;
-                const n = c.nghttp2_session_mem_send2(cli_sess, &out_ptr);
-                if (n <= 0) break;
-                _ = c.SSL_write(cli_ssl, out_ptr, @intCast(n));
-            }
+            try sendTestClient(cli_ssl, client);
             for (0..16) |_| {
                 const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
                 if (rn <= 0) break;
-                _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                try client.receive(ssl_rx[0..@intCast(rn)]);
             }
         }
 
@@ -1519,7 +1242,7 @@ test "TlsPump keeps reading HTTP/2 WINDOW_UPDATE while all 8 stream slots are di
                 } else {
                     const rn = c.SSL_read(cli_ssl, &ssl_rx, @intCast(ssl_rx.len));
                     if (rn > 0 and h2_started) {
-                        _ = c.nghttp2_session_mem_recv2(cli_sess, &ssl_rx, @intCast(rn));
+                        try client.receive(ssl_rx[0..@intCast(rn)]);
                     } else if (rn <= 0) {
                         break;
                     }
@@ -1527,11 +1250,13 @@ test "TlsPump keeps reading HTTP/2 WINDOW_UPDATE while all 8 stream slots are di
             }
         }
 
-        if (cli_h2_state.ok_count >= 8) break;
+        if (client.closed >= 8) break;
     }
 
-    try std.testing.expectEqual(@as(u32, 8), cli_h2_state.ok_count);
-    try std.testing.expectEqual(@as(usize, 8 * body_size), cli_h2_state.bytes_total);
+    for (client.exchanges[0..8]) |*exchange| {
+        try std.testing.expectEqual(.no_error, exchange.closed.?);
+        try std.testing.expectEqualStrings(&large_payload, exchange.body.items);
+    }
     try std.testing.expectEqual(@as(u64, 0), pump.events_dropped);
 }
 
@@ -2009,7 +1734,7 @@ test "TlsPump evicts HTTP/2 peer when backed-up writes block RST_STREAM flush" {
     if (init_cn > 0) _ = try pump.feedRaw(cid, wire[0..@intCast(init_cn)], 20);
     _ = pump.drainRaw(cid, &wire);
 
-    // Simulate a peer that stops reading so server tx_buf stays above half capacity (blocking h2SendCb).
+    // Simulate a peer that stops reading so server tx_buf stays above half capacity (blocking flushH2Tx).
     const ping_frame = "\x00\x00\x08\x06\x00\x00\x00\x00\x00PING1234";
     for (0..500) |_| {
         _ = c.SSL_write(ssl, ping_frame.ptr, @intCast(ping_frame.len));

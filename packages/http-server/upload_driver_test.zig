@@ -531,7 +531,7 @@ test "upload HTTP/2 sibling DATA and partial frame headers leave a blocked strea
     const sibling = "\x00\x28\x00\x00\x01\x00\x00\x00\x03" ++ @as([10240]u8, @splat('y'));
     const partial = "\x00\x00\x01\x00\x00\x00\x00\x00";
     _ = try pump.feedRaw(conn, headers ++ "\x03" ++ post ++ sibling ++ partial, 2);
-    try t.expect(pump.slots[0].h2_cb_ctx.early_index != null);
+    try t.expect(pump.slots[0].h2_state.early_index != null);
     try t.expectEqual(3, pump.pollEvent().?.http_request.stream_id);
     for (0..100) |_| d.advance(pump, &m, t.io);
     try t.expect(!d.runnable and m.offers == 1 and m.returns == 1);

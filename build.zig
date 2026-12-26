@@ -78,15 +78,16 @@ pub fn build(b: *std.Build) !void {
 
     const Profile = enum { core, tls, h2, full };
     // `core` is the default on every target: C is compiled only on request.
-    const profile_opt: Profile = b.option(Profile, "profile", "Transport profile: core (pure Zig, no C; the default), tls (AWS-LC), h2 (AWS-LC + nghttp2), full (all C cores)") orelse .core;
+    const profile_opt: Profile = b.option(Profile, "profile", "Transport profile: core (pure Zig, no C; the default), tls (AWS-LC, HTTP/1.1 only), h2 (tls plus HTTP/2 servers), full (all C cores)") orelse .core;
     const explicit_c_cores = b.option(bool, "c_cores", "Compile and link all C protocol cores, or with false none (default: true for -Dprofile=full)");
     const enable_c_cores = explicit_c_cores orelse (profile_opt == .full);
     const allow_c_deps = if (explicit_c_cores) |v| v else (profile_opt != .core);
     const default_tls = allow_c_deps and ((profile_opt != .core) or enable_c_cores);
-    const default_h2 = allow_c_deps and ((profile_opt == .h2 or profile_opt == .full) or enable_c_cores);
+    // HTTP/2 is pure Zig, so only the HTTP/1.1-only profile leaves it out.
+    const default_h2 = profile_opt != .tls or enable_c_cores;
     const default_quic = allow_c_deps and ((profile_opt == .full) or enable_c_cores);
     const enable_tls = b.option(bool, "tls", "Compile and link AWS-LC for TLS 1.3, TlsPump, and wss://") orelse default_tls;
-    const enable_h2 = b.option(bool, "h2", "Compile and link nghttp2 for HTTP/2 ALPN multiplexing") orelse default_h2;
+    const enable_h2 = b.option(bool, "h2", "Serve HTTP/2 where TLS negotiates it (default: true except with -Dprofile=tls)") orelse default_h2;
     const enable_quic = b.option(bool, "quic", "Compile and link ngtcp2 + nghttp3 for QUIC / HTTP/3") orelse (default_quic and enable_tls);
     if (enable_quic and !enable_tls) {
         std.log.err("-Dquic=true requires TLS, enable it with -Dtls=true", .{});
@@ -110,14 +111,12 @@ pub fn build(b: *std.Build) !void {
     addProtocolOptions(build_options, enable_tls, enable_h2, enable_quic, aws_lc_no_getenv);
     const build_options_mod = build_options.createModule();
 
-    // Opt-in AWS-LC + nghttp2 + ngtcp2 + nghttp3 static libraries (lazy fetched only when enabled).
-    var libnghttp2: ?*std.Build.Step.Compile = null;
+    // Opt-in AWS-LC + ngtcp2 + nghttp3 static libraries (lazy fetched only when enabled).
     var libngtcp2: ?*std.Build.Step.Compile = null;
     var libnghttp3: ?*std.Build.Step.Compile = null;
     var libcrypto: ?*std.Build.Step.Compile = null;
     var libssl: ?*std.Build.Step.Compile = null;
 
-    var nghttp2_dep: ?*std.Build.Dependency = null;
     var ngtcp2_dep: ?*std.Build.Dependency = null;
     var nghttp3_dep: ?*std.Build.Dependency = null;
 
@@ -131,13 +130,6 @@ pub fn build(b: *std.Build) !void {
                 disableAwsLcGetenv(b, libcrypto.?);
                 disableAwsLcGetenv(b, libssl.?);
             }
-        }
-    }
-
-    if (enable_h2) {
-        if (b.lazyDependency("nghttp2", .{})) |dep| {
-            nghttp2_dep = dep;
-            libnghttp2 = buildNghttp2(b, dep, target, optimize);
         }
     }
 
@@ -218,7 +210,7 @@ pub fn build(b: *std.Build) !void {
         .imports = &.{.{ .name = "brotli", .module = brotli_mod }},
     });
 
-    const any_c_proto = enable_tls or enable_h2 or enable_quic;
+    const any_c_proto = enable_tls or enable_quic;
     const http_wire_mod = b.addModule("http_wire", .{
         .root_source_file = b.path("packages/http-wire/root.zig"),
         .target = target,
@@ -237,11 +229,6 @@ pub fn build(b: *std.Build) !void {
             tc.addIncludePath(libcrypto.?.getEmittedIncludeTree());
             http_wire_mod.linkLibrary(libssl.?);
             http_wire_mod.linkLibrary(libcrypto.?);
-        }
-        if (enable_h2 and nghttp2_dep != null and libnghttp2 != null) {
-            tc.defineCMacro("SLUICE_ENABLE_H2", "1");
-            tc.addIncludePath(nghttp2_dep.?.path("lib/includes"));
-            http_wire_mod.linkLibrary(libnghttp2.?);
         }
         if (enable_quic and ngtcp2_dep != null and nghttp3_dep != null and libngtcp2 != null and libnghttp3 != null) {
             tc.defineCMacro("SLUICE_ENABLE_QUIC", "1");
@@ -1263,7 +1250,7 @@ fn configureSinebarAuditModule(
 }
 
 fn addProtocolOptions(options: *std.Build.Step.Options, tls: bool, h2: bool, quic: bool, aws_lc_no_getenv: bool) void {
-    options.addOption(bool, "enable_c_cores", tls and h2 and quic);
+    options.addOption(bool, "enable_c_cores", tls and quic);
     options.addOption(bool, "enable_tls", tls);
     options.addOption(bool, "enable_h2", h2);
     options.addOption(bool, "enable_quic", quic);
@@ -1352,59 +1339,6 @@ const ClientModules = struct {
         return core;
     }
 };
-
-fn buildNghttp2(
-    b: *std.Build,
-    dep: *std.Build.Dependency,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-) *std.Build.Step.Compile {
-    const mod = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    mod.addIncludePath(dep.path("lib/includes"));
-    mod.addIncludePath(dep.path("lib"));
-    mod.addCMacro("BUILDING_NGHTTP2", "1");
-    mod.addCMacro("NGHTTP2_STATICLIB", "1");
-    mod.addCMacro("HAVE_ARPA_INET_H", "1");
-    mod.addCMacro("HAVE_NETINET_IN_H", "1");
-    mod.addCMacro("HAVE_TIME_H", "1");
-    mod.addCSourceFiles(.{
-        .root = dep.path(""),
-        .files = &.{
-            "lib/nghttp2_alpn.c",
-            "lib/nghttp2_buf.c",
-            "lib/nghttp2_callbacks.c",
-            "lib/nghttp2_debug.c",
-            "lib/nghttp2_extpri.c",
-            "lib/nghttp2_frame.c",
-            "lib/nghttp2_hd.c",
-            "lib/nghttp2_hd_huffman.c",
-            "lib/nghttp2_hd_huffman_data.c",
-            "lib/nghttp2_helper.c",
-            "lib/nghttp2_http.c",
-            "lib/nghttp2_map.c",
-            "lib/nghttp2_mem.c",
-            "lib/nghttp2_option.c",
-            "lib/nghttp2_outbound_item.c",
-            "lib/nghttp2_pq.c",
-            "lib/nghttp2_priority_spec.c",
-            "lib/nghttp2_queue.c",
-            "lib/nghttp2_ratelim.c",
-            "lib/nghttp2_rcbuf.c",
-            "lib/nghttp2_session.c",
-            "lib/nghttp2_stream.c",
-            "lib/nghttp2_submit.c",
-            "lib/nghttp2_time.c",
-            "lib/nghttp2_version.c",
-            "lib/sfparse.c",
-        },
-        .flags = &.{ "-std=c11", "-fno-sanitize=undefined" },
-    });
-    return b.addLibrary(.{ .name = "nghttp2", .linkage = .static, .root_module = mod });
-}
 
 fn buildNghttp3(
     b: *std.Build,

@@ -30,7 +30,8 @@ pub const Type = enum(u8) {
     _,
 };
 
-/// RFC 9113 Section 7. Unknown codes are kept as received.
+/// RFC 9113 Section 7. Unknown codes are kept as received, so `@tagName` and
+/// `{t}` panic on them; use `std.enums.tagName`.
 pub const ErrorCode = enum(u32) {
     no_error = 0,
     protocol_error = 1,

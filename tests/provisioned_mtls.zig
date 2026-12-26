@@ -17,6 +17,7 @@ const http_wire = @import("http_wire");
 
 const c = http_wire.c_cores.c;
 const h3 = http_wire.quic_h3;
+const TestClient = http_wire.h2_test_peer.TestClient;
 const linux = std.os.linux;
 
 const listening_marker = "listening on https://127.0.0.1:";
@@ -152,116 +153,45 @@ const H2Connection = struct {
     stream: core_io.os_driver.TcpStream,
     ssl_ctx: *c.SSL_CTX,
     ssl: *c.SSL,
-    session: *c.nghttp2_session,
-    /// Response state of the request in flight; the session reports into it.
-    pending: Pending,
+    client: *TestClient,
 
-    const Pending = struct {
-        stream_id: i32 = 0,
-        status: u16 = 0,
-        end_stream: bool = false,
-        closed: bool = false,
-    };
-
-    /// Connects and negotiates h2 in place; `self` must not move until `close`.
-    fn open(self: *H2Connection, material: *const ClientMaterial, port: u16) !void {
+    /// Connects and negotiates h2.
+    fn open(material: *const ClientMaterial, port: u16) !H2Connection {
         const tls = try VerifiedTls.connect(material, port, "h2");
         errdefer tls.close();
 
-        var callbacks: ?*c.nghttp2_session_callbacks = null;
-        if (c.nghttp2_session_callbacks_new(&callbacks) != 0) return error.H2InitFailed;
-        // The session keeps its own copy of the callbacks.
-        defer c.nghttp2_session_callbacks_del(callbacks);
-        c.nghttp2_session_callbacks_set_on_header_callback(callbacks, onHeader);
-        c.nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, onFrameRecv);
-        c.nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, onStreamClose);
-        self.pending = .{};
-        var session: ?*c.nghttp2_session = null;
-        if (c.nghttp2_session_client_new(&session, callbacks, &self.pending) != 0) return error.H2InitFailed;
-        errdefer c.nghttp2_session_del(session);
-        if (c.nghttp2_submit_settings(session, c.NGHTTP2_FLAG_NONE, null, 0) != 0) return error.H2InitFailed;
-        self.io = tls.io;
-        self.stream = tls.stream;
-        self.ssl_ctx = tls.ssl_ctx;
-        self.ssl = tls.ssl;
-        self.session = session.?;
+        return .{
+            .io = tls.io,
+            .stream = tls.stream,
+            .ssl_ctx = tls.ssl_ctx,
+            .ssl = tls.ssl,
+            .client = try .create(std.heap.page_allocator, .{}),
+        };
     }
 
     fn close(self: *H2Connection) void {
-        c.nghttp2_session_del(self.session);
+        self.client.destroy();
         (VerifiedTls{ .io = self.io, .stream = self.stream, .ssl_ctx = self.ssl_ctx, .ssl = self.ssl }).close();
     }
 
     /// Sends a GET on a new stream and returns the response status once the
     /// stream closes. Any connection failure is an error.
     fn get(self: *H2Connection, path: []const u8) !u16 {
-        var headers = [_]c.nghttp2_nv{
-            headerField(":method", "GET"),
-            headerField(":scheme", "https"),
-            headerField(":authority", "localhost"),
-            headerField(":path", path),
-        };
-        const stream_id = c.nghttp2_submit_request2(self.session, null, &headers, headers.len, null, null);
-        if (stream_id < 0) return error.H2SubmitFailed;
-        self.pending = .{ .stream_id = stream_id };
+        const response = self.client.exchange(try self.client.request("GET", path, .{}));
         var rx: [16384]u8 = undefined;
-        while (!self.pending.closed) {
+        while (response.closed == null) {
             while (true) {
-                var out: [*c]const u8 = null;
-                const n = c.nghttp2_session_mem_send2(self.session, &out);
-                if (n < 0) return error.H2SendFailed;
-                if (n == 0) break;
-                if (c.SSL_write(self.ssl, out, @intCast(n)) != n) return error.TlsWriteFailed;
+                const bytes = try self.client.output();
+                if (bytes.len == 0) break;
+                if (c.SSL_write(self.ssl, bytes.ptr, @intCast(bytes.len)) != bytes.len) return error.TlsWriteFailed;
+                try self.client.sent(bytes.len);
             }
             const got = c.SSL_read(self.ssl, &rx, rx.len);
             if (got <= 0) return error.TlsReadFailed;
-            if (c.nghttp2_session_mem_recv2(self.session, &rx, @intCast(got)) != got) return error.H2ReceiveFailed;
+            try self.client.receive(rx[0..@intCast(got)]);
         }
-        if (!self.pending.end_stream) return error.IncompleteH2Response;
-        return self.pending.status;
-    }
-
-    fn headerField(comptime name: []const u8, value: []const u8) c.nghttp2_nv {
-        return .{
-            .name = @constCast(name.ptr),
-            .value = @constCast(value.ptr),
-            .namelen = name.len,
-            .valuelen = value.len,
-            .flags = c.NGHTTP2_NV_FLAG_NONE,
-        };
-    }
-
-    fn onHeader(
-        _: ?*c.nghttp2_session,
-        frame: [*c]const c.nghttp2_frame,
-        name: [*c]const u8,
-        name_len: usize,
-        value: [*c]const u8,
-        value_len: usize,
-        _: u8,
-        user_data: ?*anyopaque,
-    ) callconv(.c) c_int {
-        const pending: *Pending = @ptrCast(@alignCast(user_data.?));
-        if (frame.*.hd.stream_id != pending.stream_id) return 0;
-        if (!std.mem.eql(u8, name[0..name_len], ":status")) return 0;
-        pending.status = std.fmt.parseInt(u16, value[0..value_len], 10) catch return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-        return 0;
-    }
-
-    fn onFrameRecv(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_data: ?*anyopaque) callconv(.c) c_int {
-        const pending: *Pending = @ptrCast(@alignCast(user_data.?));
-        const hd = frame.*.hd;
-        if (hd.stream_id == pending.stream_id and (hd.type == c.NGHTTP2_HEADERS or hd.type == c.NGHTTP2_DATA) and
-            (hd.flags & c.NGHTTP2_FLAG_END_STREAM) != 0) pending.end_stream = true;
-        return 0;
-    }
-
-    fn onStreamClose(_: ?*c.nghttp2_session, stream_id: i32, error_code: u32, user_data: ?*anyopaque) callconv(.c) c_int {
-        const pending: *Pending = @ptrCast(@alignCast(user_data.?));
-        if (stream_id != pending.stream_id) return 0;
-        if (error_code != c.NGHTTP2_NO_ERROR) return c.NGHTTP2_ERR_CALLBACK_FAILURE;
-        pending.closed = true;
-        return 0;
+        if (response.closed.? != .no_error or !response.ended) return error.IncompleteH2Response;
+        return response.status;
     }
 };
 
@@ -1091,8 +1021,7 @@ pub fn main(init: std.process.Init) !void {
         _ = stop(io, &revoking.child) catch {};
     };
     const revoking_port = revoking.port;
-    var held: H2Connection = undefined;
-    try held.open(&revoked_client, revoking_port);
+    var held: H2Connection = try .open(&revoked_client, revoking_port);
     var held_open = true;
     defer if (held_open) held.close();
     try expectStatus(try held.get("/api/jobs/1"), 200, "held connection before revocation");

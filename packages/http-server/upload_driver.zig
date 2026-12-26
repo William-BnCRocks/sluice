@@ -40,7 +40,7 @@ const Slot = struct {
 /// last upload retires. The pump never reaches application code through it.
 pub const UploadNotice = struct {
     driver: *anyopaque,
-    /// Only for a local length mismatch, which nghttp2 reports as a close.
+    /// Only for a local length mismatch, which the HTTP/2 session reports as a close.
     invalid_body: *const fn (driver: *anyopaque, conn_id: transport.ConnId, stream_id: i32) void,
     /// A dispatched upload request ended outside the driver's turn.
     ended: bool = false,
@@ -273,7 +273,7 @@ pub fn Driver(comptime capacity: usize) type {
             self.notice = notice;
         }
 
-        // nghttp2 can discard the stream and reuse its storage before the next driver turn.
+        // The HTTP/2 session can discard the stream and reuse its storage before the next driver turn.
         fn markInvalidBody(driver: *anyopaque, conn_id: transport.ConnId, stream_id: i32) void {
             const self: *Self = @ptrCast(@alignCast(driver));
             for (&self.slots) |*entry| {
