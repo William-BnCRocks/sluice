@@ -10,6 +10,12 @@
 //! ECDHE-ECDSA suites for TLS 1.2, a minimum version and public key pins. The
 //! message formats and rules for these are in `client_handshake.zig`; the
 //! edits connect them to the audited handshake.
+//!
+//! After a TLS 1.3 handshake, a server's request for new sending keys is
+//! answered by the writer, ahead of its next record. The stock source changes
+//! the keys without telling the server. The client also announces new keys on
+//! its own after 2^24 records. TLS 1.2 has no such message, so a connection
+//! that sends more must be replaced by its owner.
 
 const std = @import("std");
 
@@ -51,6 +57,11 @@ const edits = [_]Edit{
         \\/// sluice: the application protocol the server chose, or null when it chose
         \\/// none. Points into `Options.alpn_protocols`.
         \\alpn_protocol: ?[]const u8 = null,
+        \\/// sluice: the server asked for new sending keys and has no answer yet. The
+        \\/// reader sets this and the writer clears it. Otherwise each uses only its
+        \\/// own keys and counter, so one thread may read while another writes,
+        \\/// unless `ssl_key_log` is set.
+        \\key_update_requested: std.atomic.Value(bool) = .init(false),
         \\
         \\
         ,
@@ -567,8 +578,6 @@ const edits = [_]Edit{
         \\                            .certificate => return error.TlsCertificateNotVerified, // sluice
         ,
     },
-    // The ephemeral ECDH scalar is secret. The stock source passes it to
-    // `mulPublic`, which std documents as variable-time and for public scalars.
     .{
         .find =
         \\                                try main_cert_pub_key.verifySignature(&hsd, &.{
@@ -611,6 +620,91 @@ const edits = [_]Edit{
     },
     .{
         .find =
+        \\    const ciphertext_buf = try output.writableSliceGreedy(min_buffer_len);
+        \\    var ciphertext_end: usize = 0;
+        \\    var total_clear: usize = 0;
+        ,
+        .replace =
+        \\    const ciphertext_buf = try output.writableSliceGreedy(min_buffer_len);
+        \\    var ciphertext_end: usize = prepareKeyUpdate(c, ciphertext_buf); // sluice
+        \\    var total_clear: usize = 0;
+        ,
+    },
+    .{
+        .find =
+        \\    const ciphertext_buf = try output.writableSliceGreedy(min_buffer_len);
+        \\    const prepared = prepareCiphertextRecord(c, ciphertext_buf, w.buffered(), .application_data);
+        \\    output.advance(prepared.ciphertext_end);
+        \\    w.end = 0;
+        \\}
+        ,
+        .replace =
+        \\    // sluice: repeats when a write buffer near `min_buffer_len` does not fit
+        \\    // behind the key update, where stock dropped what was left over.
+        \\    while (true) {
+        \\        const ciphertext_buf = try output.writableSliceGreedy(min_buffer_len);
+        \\        const update_len = prepareKeyUpdate(c, ciphertext_buf);
+        \\        const prepared = prepareCiphertextRecord(c, ciphertext_buf[update_len..], w.buffered(), .application_data);
+        \\        output.advance(update_len + prepared.ciphertext_end);
+        \\        _ = w.consume(prepared.cleartext_len);
+        \\        if (w.end == 0) return;
+        \\    }
+        \\}
+        ,
+    },
+    .{
+        .find =
+        \\fn prepareCiphertextRecord(
+        \\    c: *Client,
+        ,
+        .replace =
+        \\/// sluice: records sent under one key. RFC 8446 5.5 allows about 2^24.5 full
+        \\/// records for AES-GCM, and one call seals at most a buffer of them more.
+        \\const records_per_key = 1 << 24;
+        \\
+        \\/// sluice: seals the KeyUpdate that is due, if any, under the current key and
+        \\/// then changes to the next one. Runs in the writer only, once `ciphertext_buf`
+        \\/// is secured, so nothing fails between the message and the change. Any number
+        \\/// of requests since the last call get one answer (RFC 8446 4.6.3).
+        \\fn prepareKeyUpdate(c: *Client, ciphertext_buf: []u8) usize {
+        \\    if (c.tls_version != .tls_1_3) return 0;
+        \\    const requested = c.key_update_requested.swap(false, .acquire);
+        \\    if (!requested and c.write_seq < records_per_key) return 0;
+        \\    const message = .{@backingInt(tls.HandshakeType.key_update)} ++
+        \\        int(u24, 1) ++ .{@backingInt(tls.KeyUpdateRequest.update_not_requested)};
+        \\    const prepared = prepareCiphertextRecord(c, ciphertext_buf, &message, .handshake);
+        \\    assert(prepared.cleartext_len == message.len);
+        \\    switch (c.application_cipher) {
+        \\        inline else => |*p| {
+        \\            const pv = &p.tls_1_3;
+        \\            const P = @TypeOf(p.*);
+        \\            const client_secret = hkdfExpandLabel(P.Hkdf, pv.client_secret, "traffic upd", "", P.Hash.digest_length);
+        \\            if (c.ssl_key_log) |key_log| logSecrets(key_log.writer, .{
+        \\                .counter = key_log.clientCounter(),
+        \\                .client_random = &key_log.client_random,
+        \\            }, .{
+        \\                .CLIENT_TRAFFIC_SECRET = &client_secret,
+        \\            });
+        \\            pv.client_secret = client_secret;
+        \\            pv.client_key = hkdfExpandLabel(P.Hkdf, client_secret, "key", "", P.AEAD.key_length);
+        \\            pv.client_iv = hkdfExpandLabel(P.Hkdf, client_secret, "iv", "", P.AEAD.nonce_length);
+        \\        },
+        \\    }
+        \\    c.write_seq = 0;
+        \\    return prepared.ciphertext_end;
+        \\}
+        \\
+        \\fn prepareCiphertextRecord(
+        \\    c: *Client,
+        ,
+    },
+    // By value, each read would copy what another thread's writer is changing.
+    .{
+        .find = "pub fn eof(c: Client) bool {",
+        .replace = "pub fn eof(c: *const Client) bool { // sluice",
+    },
+    .{
+        .find =
         \\                const handshake_type: tls.HandshakeType = @fromBackingInt(@intCast(cleartext[ct_i]));
         ,
         .replace =
@@ -626,8 +720,49 @@ const edits = [_]Edit{
         .replace =
         \\                        if (c.tls_version != .tls_1_3) return failRead(c, error.TlsUnexpectedMessage); // sluice
         \\                        if (handshake.len != 1) return failRead(c, error.TlsDecodeError);
+        \\                        // sluice: checked before the keys change. What follows a key
+        \\                        // update uses the new keys, so it ends its record (RFC 8446 5.1).
+        \\                        const request: tls.KeyUpdateRequest = @fromBackingInt(handshake[0]);
+        \\                        switch (request) {
+        \\                            .update_requested, .update_not_requested => {},
+        \\                            _ => return failRead(c, error.TlsIllegalParameter),
+        \\                        }
+        \\                        if (next_handshake_i != cleartext.len) return failRead(c, error.TlsUnexpectedMessage);
         ,
     },
+    .{
+        .find =
+        \\                        switch (@as(tls.KeyUpdateRequest, @fromBackingInt(@intCast(handshake[0])))) {
+        \\                            .update_requested => {
+        \\                                switch (c.application_cipher) {
+        \\                                    inline else => |*p| {
+        \\                                        const pv = &p.tls_1_3;
+        \\                                        const P = @TypeOf(p.*);
+        \\                                        const client_secret = hkdfExpandLabel(P.Hkdf, pv.client_secret, "traffic upd", "", P.Hash.digest_length);
+        \\                                        if (c.ssl_key_log) |key_log| logSecrets(key_log.writer, .{
+        \\                                            .counter = key_log.clientCounter(),
+        \\                                            .client_random = &key_log.client_random,
+        \\                                        }, .{
+        \\                                            .CLIENT_TRAFFIC_SECRET = &client_secret,
+        \\                                        });
+        \\                                        pv.client_secret = client_secret;
+        \\                                        pv.client_key = hkdfExpandLabel(P.Hkdf, client_secret, "key", "", P.AEAD.key_length);
+        \\                                        pv.client_iv = hkdfExpandLabel(P.Hkdf, client_secret, "iv", "", P.AEAD.nonce_length);
+        \\                                    },
+        \\                                }
+        \\                                c.write_seq = 0;
+        \\                            },
+        \\                            .update_not_requested => {},
+        \\                            _ => return failRead(c, error.TlsIllegalParameter),
+        \\                        }
+        ,
+        .replace =
+        \\                        // sluice: a reader must not write. The answer waits for the writer.
+        \\                        if (request == .update_requested) c.key_update_requested.store(true, .release);
+        ,
+    },
+    // The ephemeral ECDH scalar is secret. The stock source passes it to
+    // `mulPublic`, which std documents as variable-time and for public scalars.
     .{
         .find = "                const mul = pk.p.mulPublic(ks.secp256r1_kp.secret_key.bytes, .big) catch",
         .replace = "                const mul = pk.p.mul(ks.secp256r1_kp.secret_key.bytes, .big) catch // sluice",
@@ -1048,6 +1183,11 @@ test "the compiler's std client derives with a single guarded certificate path" 
     // RSA handshake signatures are length-checked before the fixed-size copy.
     try std.testing.expectEqual(@as(usize, 1), count(derived, "RsaSignature.fromBytes("));
     try std.testing.expectEqual(@as(usize, 1), count(derived, "if (!policy.rsaHandshakeSignature(modulus_len, encoded_sig.len))"));
+    // Only the writer changes the sending keys, after announcing it.
+    try std.testing.expectEqual(@as(usize, 1), count(derived, "pv.client_secret = client_secret;"));
+    try std.testing.expectEqual(@as(usize, 2), count(derived, "= prepareKeyUpdate(c, ciphertext_buf);"));
+    // Nothing copies the client while another thread uses it.
+    try std.testing.expectEqual(@as(usize, 0), count(derived, "(c: Client"));
     // No secret scalar reaches the variable-time multiplication.
     try std.testing.expectEqual(@as(usize, 2), count(source, "mulPublic"));
     try std.testing.expectEqual(@as(usize, 0), count(derived, "mulPublic"));

@@ -218,6 +218,7 @@ fn Server(comptime suite: tls.CipherSuite, comptime Aead: type, comptime Hash: t
         script: *Script,
         transcript: Hash = .init(.{}),
         secret: [Hash.digest_length]u8 = undefined,
+        master: [Hash.digest_length]u8 = undefined,
         seq: u64 = 0,
 
         const Self = @This();
@@ -259,7 +260,9 @@ fn Server(comptime suite: tls.CipherSuite, comptime Aead: type, comptime Hash: t
             const empty = tls.emptyHash(Hash);
             const early = Hkdf.extract(&.{0}, &zeroes);
             const derived = tls.hkdfExpandLabel(Hkdf, early, "derived", &empty, Hash.digest_length);
-            self.secret = tls.hkdfExpandLabel(Hkdf, Hkdf.extract(&derived, shared), "s hs traffic", &self.transcript.peek(), Hash.digest_length);
+            const agreed = Hkdf.extract(&derived, shared);
+            self.secret = tls.hkdfExpandLabel(Hkdf, agreed, "s hs traffic", &self.transcript.peek(), Hash.digest_length);
+            self.master = Hkdf.extract(&tls.hkdfExpandLabel(Hkdf, agreed, "derived", &empty, Hash.digest_length), &zeroes);
             return self.script.record(.handshake, reply);
         }
 
@@ -294,6 +297,104 @@ fn Server(comptime suite: tls.CipherSuite, comptime Aead: type, comptime Hash: t
             const finished = self.seal(s.message(.finished, &tls.hmac(Hmac, &self.transcript.peek(), finished_key)));
             return s.bytes().raw(cert).raw(verify).raw(finished).list.items;
         }
+
+        /// Completes a handshake and returns both ends of the connection.
+        fn connect(script: *Script) !Session {
+            var self: Self = .{ .script = script };
+            const reply = self.hello(script.run(&.{}).handshake(0), .x25519);
+            const done = script.run(&.{ reply, self.encryptedExtensions(&.{}), self.authenticate(.ecdsa_secp256r1_sha256) });
+            const client = try script.state.allocator().create(Client);
+            client.* = try done.result;
+            const context = self.transcript.peek();
+            return .{
+                .client = client,
+                .sending = .{ .secret = tls.hkdfExpandLabel(Hkdf, self.master, "s ap traffic", &context, Hash.digest_length) },
+                .receiving = .{ .secret = tls.hkdfExpandLabel(Hkdf, self.master, "c ap traffic", &context, Hash.digest_length) },
+                .opened = done.sent.len,
+            };
+        }
+
+        /// The server's side of an open connection.
+        const Session = struct {
+            client: *Client,
+            sending: Keys,
+            receiving: Keys,
+            /// Bytes of the client's output opened so far.
+            opened: usize,
+
+            const Keys = struct {
+                secret: [Hash.digest_length]u8,
+                seq: u64 = 0,
+
+                fn update(self: *Keys) void {
+                    self.* = .{ .secret = tls.hkdfExpandLabel(Hkdf, self.secret, "traffic upd", "", Hash.digest_length) };
+                }
+
+                fn key(self: *const Keys) [Aead.key_length]u8 {
+                    return tls.hkdfExpandLabel(Hkdf, self.secret, "key", "", Aead.key_length);
+                }
+
+                fn nonce(self: *Keys) [Aead.nonce_length]u8 {
+                    var iv = tls.hkdfExpandLabel(Hkdf, self.secret, "iv", "", Aead.nonce_length);
+                    for (iv[iv.len - 8 ..], tls.int(u64, self.seq)) |*n, b| n.* ^= b;
+                    self.seq += 1;
+                    return iv;
+                }
+            };
+
+            /// Delivers one record to the client.
+            fn send(self: *Session, kind: tls.ContentType, data: []const u8) void {
+                const in = self.client.input;
+                if (in.seek == in.end) {
+                    in.seek = 0;
+                    in.end = 0;
+                }
+                const inner_len = data.len + 1;
+                const out = in.buffer[in.end..][0 .. 5 + inner_len + Aead.tag_length];
+                var inner: [1024]u8 = undefined;
+                @memcpy(inner[0..data.len], data);
+                inner[data.len] = @backingInt(kind);
+                out[0..5].* = "\x17\x03\x03".* ++ tls.int(u16, @intCast(inner_len + Aead.tag_length));
+                Aead.encrypt(out[5..][0..inner_len], out[5 + inner_len ..][0..Aead.tag_length], inner[0..inner_len], out[0..5], self.sending.nonce(), self.sending.key());
+                in.end += out.len;
+            }
+
+            /// Sends a KeyUpdate and changes the server's sending keys.
+            fn updateKeys(self: *Session, request: tls.KeyUpdateRequest) void {
+                self.send(.handshake, "\x18\x00\x00\x01" ++ [1]u8{@backingInt(request)});
+                self.sending.update();
+            }
+
+            /// Lets the client read the records delivered so far, which carry no data.
+            fn deliver(self: *Session) !void {
+                while (self.client.input.bufferedLen() != 0) try self.client.reader.fillMore();
+                try testing.expectEqual(@as(usize, 0), self.client.reader.bufferedLen());
+            }
+
+            /// Opens the client's next record, which must have this type and data.
+            fn expect(self: *Session, kind: tls.ContentType, data: []const u8) !void {
+                const rest = self.client.output.buffered()[self.opened..];
+                try testing.expect(rest.len > 5);
+                const len = std.mem.readInt(u16, rest[3..5], .big);
+                const sealed = rest[5..][0 .. len - Aead.tag_length];
+                var inner_buf: [tls.max_ciphertext_len]u8 = undefined;
+                const inner = inner_buf[0..sealed.len];
+                try Aead.decrypt(inner, sealed, rest[5 + sealed.len ..][0..Aead.tag_length].*, rest[0..5], self.receiving.nonce(), self.receiving.key());
+                try testing.expectEqual(@backingInt(kind), inner[inner.len - 1]);
+                try testing.expectEqualSlices(u8, data, inner[0 .. inner.len - 1]);
+                self.opened += 5 + len;
+            }
+
+            /// The client's next record must be a KeyUpdate that asks for nothing.
+            fn expectUpdate(self: *Session) !void {
+                try self.expect(.handshake, "\x18\x00\x00\x01\x00");
+                self.receiving.update();
+            }
+
+            fn expectNothing(self: *Session) !void {
+                try testing.expectEqual(self.opened, self.client.output.end);
+            }
+        };
     };
 }
 
@@ -636,4 +737,160 @@ test "damaged server flights fail without a crash" {
             if (round.run(&.{damaged[0..len]}).result) |_| return error.HandshakeWithoutFinished else |_| {}
         }
     }
+}
+
+test "a key update request is answered once, under the old keys, before the next data" {
+    inline for (.{ ChaChaServer, AesServer }) |S| {
+        var script: Script = .init();
+        defer script.deinit();
+        var session = try S.connect(&script);
+        const client = session.client;
+        // Records before, between and after updates check both sequence numbers.
+        for (0..40) |round| {
+            const requests = round % 4;
+            for (0..requests) |_| session.updateKeys(.update_requested);
+            if (round % 3 == 0) session.updateKeys(.update_not_requested);
+            for ([_][]const u8{ "ping", "more" }) |text| {
+                session.send(.application_data, text);
+                try testing.expectEqualStrings(text, try client.reader.take(text.len));
+            }
+            // Reading never writes.
+            try session.expectNothing();
+            for ([_][]const u8{ "pong", "more" }, 0..) |text, i| {
+                try client.writer.writeAll(text);
+                try client.writer.flush();
+                if (i == 0 and requests != 0) try session.expectUpdate();
+                try session.expect(.application_data, text);
+            }
+            try session.expectNothing();
+        }
+    }
+}
+
+test "a key update answer leaves with a flush or a close, once" {
+    var script: Script = .init();
+    defer script.deinit();
+    var session = try ChaChaServer.connect(&script);
+    const client = session.client;
+    try client.writer.flush();
+    try session.expectNothing();
+    session.updateKeys(.update_requested);
+    try session.deliver();
+    try client.writer.flush();
+    try session.expectUpdate();
+    try client.writer.flush();
+    try session.expectNothing();
+    // A request read while data waits in the write buffer precedes that data.
+    try client.writer.writeAll("held");
+    session.updateKeys(.update_requested);
+    try session.deliver();
+    try client.end();
+    try session.expectUpdate();
+    try session.expect(.application_data, "held");
+    try session.expect(.alert, &tls.close_notify_alert);
+    try session.expectNothing();
+}
+
+test "a flood of key update requests costs one answer" {
+    var script: Script = .init();
+    defer script.deinit();
+    var session = try ChaChaServer.connect(&script);
+    for (0..20) |_| {
+        for (0..500) |_| session.updateKeys(.update_requested);
+        try session.deliver();
+    }
+    try session.expectNothing();
+    try session.client.writer.writeAll("x");
+    try session.client.writer.flush();
+    try session.expectUpdate();
+    try session.expect(.application_data, "x");
+    try session.expectNothing();
+}
+
+test "a key update that is malformed or does not end its record is refused" {
+    for ([_]struct { Client.ReadError, []const u8 }{
+        .{ error.TlsIllegalParameter, "\x18\x00\x00\x01\x02" },
+        .{ error.TlsIllegalParameter, "\x18\x00\x00\x01\xff" },
+        .{ error.TlsDecodeError, "\x18\x00\x00\x00" },
+        .{ error.TlsDecodeError, "\x18\x00\x00\x02\x01\x01" },
+        .{ error.TlsBadLength, "\x18\x00\x00\x01" },
+        .{ error.TlsUnexpectedMessage, "\x18\x00\x00\x01\x01\x00" },
+        .{ error.TlsUnexpectedMessage, "\x18\x00\x00\x01\x00\x18\x00\x00\x01\x00" },
+        .{ error.TlsUnexpectedMessage, "\x18\x00\x00\x01\x01\x04\x00\x00\x00" },
+    }) |case| {
+        var script: Script = .init();
+        defer script.deinit();
+        var session = try ChaChaServer.connect(&script);
+        session.send(.handshake, case[1]);
+        try testing.expectError(error.ReadFailed, session.client.reader.fillMore());
+        try testing.expectEqual(case[0], session.client.read_err.?);
+        // A refused request is not answered.
+        try session.client.writer.flush();
+        try session.expectNothing();
+    }
+    // It may follow another message in its record.
+    var script: Script = .init();
+    defer script.deinit();
+    var session = try ChaChaServer.connect(&script);
+    session.send(.handshake, "\x04\x00\x00\x00\x18\x00\x00\x01\x01");
+    session.sending.update();
+    try session.deliver();
+    try session.client.writer.flush();
+    try session.expectUpdate();
+}
+
+test "a key update answer survives a failed write and shares the buffer with a full record" {
+    var script: Script = .init();
+    defer script.deinit();
+    var session = try ChaChaServer.connect(&script);
+    const client = session.client;
+    session.updateKeys(.update_requested);
+    try session.deliver();
+    // `fetch` relies on a full record and the answer fitting one empty buffer.
+    const whole = client.output.buffer;
+    client.output.buffer = whole[0 .. client.output.end + Client.min_buffer_len - 1];
+    const block: [tls.max_ciphertext_inner_record_len]u8 = @splat('b');
+    try testing.expectError(error.WriteFailed, client.writer.writeAll(&block));
+    try testing.expectError(error.WriteFailed, client.writer.flush());
+    try session.expectNothing();
+    client.output.buffer = whole[0 .. client.output.end + Client.min_buffer_len];
+    try client.writer.writeAll(&block);
+    try testing.expectEqual(@as(usize, 0), client.writer.end);
+    try session.expectUpdate();
+    try session.expect(.application_data, &block);
+    try session.expectNothing();
+
+    // A write buffer too large for the space behind the answer is not cut short.
+    client.writer.buffer = try script.state.allocator().alloc(u8, Client.min_buffer_len);
+    @memset(client.writer.buffer, 'f');
+    client.writer.end = client.writer.buffer.len;
+    session.updateKeys(.update_requested);
+    try session.deliver();
+    client.output.buffer = whole[0 .. client.output.end + Client.min_buffer_len];
+    try testing.expectError(error.WriteFailed, client.writer.flush());
+    const left = client.writer.end;
+    try testing.expect(left != 0);
+    client.output.buffer = whole;
+    try client.writer.flush();
+    try session.expectUpdate();
+    try session.expect(.application_data, &@as([tls.max_ciphertext_inner_record_len]u8, @splat('f')));
+    try session.expect(.application_data, client.writer.buffer[0 .. Client.min_buffer_len - tls.max_ciphertext_inner_record_len - left]);
+    try session.expect(.application_data, client.writer.buffer[0..left]);
+    try session.expectNothing();
+}
+
+test "sending keys change after 2^24 records without a request" {
+    var script: Script = .init();
+    defer script.deinit();
+    var session = try AesServer.connect(&script);
+    const client = session.client;
+    client.write_seq = (1 << 24) - 1;
+    session.receiving.seq = client.write_seq;
+    for ([_]bool{ false, true, false }) |due| {
+        try client.writer.writeAll("x");
+        try client.writer.flush();
+        if (due) try session.expectUpdate();
+        try session.expect(.application_data, "x");
+    }
+    try session.expectNothing();
 }

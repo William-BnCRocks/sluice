@@ -35,9 +35,9 @@ pub const Options = struct {
 /// Nothing here has a time limit. Run `open` and all reads and writes in a task
 /// and cancel it, as `fetch` does.
 ///
-/// A TLS 1.3 server may ask the client to change its sending keys
-/// (`KeyUpdate` with `update_requested`). The client then changes them without
-/// announcing it, as Zig's does, so the server rejects whatever is sent next.
+/// One task may read while another writes. A TLS 1.3 server can ask for new
+/// sending keys at any time (`KeyUpdate`). Reading only notes the request; the
+/// answer goes out ahead of the next bytes written, or with `flush` alone.
 pub const Connection = struct {
     io: Io,
     stream: net.Stream,
