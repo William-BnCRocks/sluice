@@ -9,9 +9,10 @@
             .hash = "N-V-__8AADZuMgDspY43u-br5xyrGgNLZCjutg-0FQsWhtfl",
             .lazy = true,
         },
-        .ztls = .{
-            .url = "git+https://github.com/lalinsky/ztls#4acfdd9f4669d81bce21a6928ce47049fbab15d0",
-            .hash = "ztls-0.3.0-kXOuzj8SDAB7mQ_mZkFaaacBRjQeumq5V_ijzOmmEaF_",
+        // AWS-LC v5.15.0, built by vendor/aws-lc/recipe.zig.
+        .aws_lc = .{
+            .url = "https://github.com/aws/aws-lc/archive/refs/tags/v5.15.0.tar.gz",
+            .hash = "N-V-__8AAE0N8hJ-yPwU2dYxwjVeQQ_kykYVjkm_BxpoLzF2",
             .lazy = true,
         },
         .nghttp2 = .{
@@ -37,9 +38,11 @@
         "cmd",
         "examples",
         "tools",
+        "vendor/aws-lc",
         "tests/mobile_pic_client.zig",
         "LICENSE",
         "licenses",
         "README.md",
+        "THIRD_PARTY_NOTICES.md",
     },
 }

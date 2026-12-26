@@ -225,7 +225,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (!build_options.enable_tls) {
         std.debug.print("sluice-server requires -Dprofile=tls, h2, or full (AWS-LC TLS 1.3)\n", .{});
-        return;
+        return error.TlsDisabled;
     }
 
     try ingress.validateAdminTokenConflict(cfg.admin_token, cfg.admin_token_path);

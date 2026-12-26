@@ -2,27 +2,31 @@
 
 Composable, single-binary Zig 0.17+ networking and application server stack (`v0.4.0`).
 
-`sluice` gives you a single-threaded, zero-allocation-hot-path event pump architecture (`StreamPump(comptime ByteFilter)`, `TcpPump`, and UDP `SluicePump`) with opt-in C protocol cores. Downstream projects can pick only the transport tier they need, from pure Zig with zero C dependencies and zero libc (`-Dprofile=core`, the default on Windows) up to full in-process TLS 1.3 + HTTP/2 + QUIC/HTTP/3 (`-Dprofile=full`, the default on POSIX), while keeping deterministic `SimNet` replay and live `Poller` (`poll` / `WSAPoll`) on the same state machine.
+`sluice` gives you a single-threaded, zero-allocation-hot-path event pump architecture (`StreamPump(comptime ByteFilter)`, `TcpPump`, and UDP `SluicePump`) with opt-in C protocol cores. Downstream projects can pick only the transport tier they need, from pure Zig with zero C dependencies and zero libc (`-Dprofile=core`, the default on every target) up to full in-process TLS 1.3 + HTTP/2 + QUIC/HTTP/3 (`-Dprofile=full`), while keeping deterministic `SimNet` replay and live `Poller` (`poll` / `WSAPoll`) on the same state machine.
 
 ## Opt-In Transport Profiles (`v0.4.0`)
 
-All C dependencies (`ztls`/AWS-LC, `nghttp2`, `ngtcp2`, `nghttp3`) are marked `.lazy = true` in `build.zig.zon` and only fetched/compiled when enabled by `-Dprofile` (or granular `-Dc_cores`, `-Dtls`, `-Dh2`, `-Dquic` overrides):
+**C is opt-in.** A build that asks for nothing is `core`: pure Zig, no libc, and no C dependency fetched.
+
+> **Upgrading:** the default used to be `full` on every target except Windows. If you relied on the default for TLS, HTTP/2 or HTTP/3, pass `.profile = .full` (or `.tls` / `.h2`) to `b.dependency("sluice", ...)`, and `-Dprofile=full` to `zig build` in this repository. In a `core` build `sluice-server`, `sluice-client`, `sluice-load` and `sluice-audit` still compile, but they have no TLS and exit with an error.
+
+All C dependencies (AWS-LC, `nghttp2`, `ngtcp2`, `nghttp3`) are marked `.lazy = true` in `build.zig.zon` and only fetched/compiled when enabled by `-Dprofile` (or granular `-Dc_cores`, `-Dtls`, `-Dh2`, `-Dquic` overrides):
 
 | Profile | C Dependencies | Included Transports & Pumps |
 | --- | --- | --- |
-| `-Dprofile=core` (default on Windows) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)`: HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `fetch` (HTTP and HTTPS), `requestHttp1`, `ChunkedDecoder`, `SseDecoder` |
-| `-Dprofile=tls` | AWS-LC (`ztls`) only | Everything in `core` + `TlsPump` (`StreamPump(Tls13BioFilter)`: Memory-BIO TLS 1.3, `wss://`, zero-downtime `reloadPemFiles` / `rotateEphemeralLeaf` cert hot-swap, `serveTlsPump`), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
+| `-Dprofile=core` (default) | None (0 C deps, 0 libc) | `Poller` (POSIX `poll` / Windows `WSAPoll`), `TcpPump`, UDP `SluicePump`, `HttpPump` (`StreamPump(PassThroughFilter)`: HTTP/1.1, `ws://`, SSE, streaming `BodySource`, `serveHttpPump`), `fetch` (HTTP and HTTPS), `requestHttp1`, `ChunkedDecoder`, `SseDecoder` |
+| `-Dprofile=tls` | AWS-LC only | Everything in `core` + `TlsPump` (`StreamPump(Tls13BioFilter)`: Memory-BIO TLS 1.3, `wss://`, zero-downtime `reloadPemFiles` / `rotateEphemeralLeaf` cert hot-swap, `serveTlsPump`), `requestTls13`, `LoopbackMtlsHarness`, SPKI SHA-256 pinning |
 | `-Dprofile=h2` | AWS-LC + `nghttp2` | Everything in `tls` + ALPN HTTP/2 stream multiplexing & streaming `BodySource` (`nghttp2_data_provider2`) on `TlsPump` |
-| `-Dprofile=full` (default on POSIX) | AWS-LC + `nghttp2` + `ngtcp2` + `nghttp3` | Full stack including QUIC v1 / HTTP/3 |
+| `-Dprofile=full` | AWS-LC + `nghttp2` + `ngtcp2` + `nghttp3` | Full stack including QUIC v1 / HTTP/3 |
 
 QUIC requires TLS and works independently of HTTP/2. Add `-Dquic=true` to the `tls` or `h2` profile. The server opens UDP for HTTP/3 only when `--h3-max` is positive or `--h3-once` is set. An unavailable UDP port fails startup before readiness. The one-shot HTTP/3 client returns `error.H3ResponseTooLarge` above 256 bytes. Use `http_wire.quic_h3.h3GetInto` with caller-owned storage for larger responses. `h3GetStatus` consumes the entire response without storing its body. The client's `timeout_ms` covers the handshake and the complete response.
 
 ```zig
-// Example: consume sluice with zero C dependencies in build.zig
+// Example: consume sluice with TLS, HTTP/2 and HTTP/3 in build.zig
 const sluice_dep = b.dependency("sluice", .{
     .target = target,
     .optimize = optimize,
-    .profile = .core, // or .tls, .h2, .full
+    .profile = .full, // or .tls, .h2; omit for .core
 });
 exe.root_module.addImport("sluice", sluice_dep.module("sluice"));
 ```
@@ -31,7 +35,7 @@ exe.root_module.addImport("sluice", sluice_dep.module("sluice"));
 
 For airgapped or `--network=none` CI containers:
 
-1. **Zero-C-Dependency Profile (`-Dprofile=core`)**: Because `ztls`, `nghttp2`, `ngtcp2`, and `nghttp3` are `.lazy = true`, building with `-Dprofile=core` requires **zero external dependency fetches** beyond the `sluice` source tree itself (can be consumed via `.path = "../sluice"` in `build.zig.zon` with zero network access).
+1. **Zero-C-Dependency Profile (`-Dprofile=core`)**: Because AWS-LC, `nghttp2`, `ngtcp2`, and `nghttp3` are `.lazy = true`, building with `-Dprofile=core` requires **zero external dependency fetches** beyond the `sluice` source tree itself (can be consumed via `.path = "../sluice"` in `build.zig.zon` with zero network access).
 2. **Pre-warmed Global Cache (`ZIG_GLOBAL_CACHE_DIR`) for TLS/H2/Full Profiles**: Pre-populate Zig's global cache directory once during container image build (`zig build --fetch=all`) and mount or set `ZIG_GLOBAL_CACHE_DIR` inside `--network=none` builds so `zig build` resolves all package hashes from `$ZIG_GLOBAL_CACHE_DIR/p` without network access:
 
 ```bash
@@ -58,6 +62,19 @@ Consumers that pin trust to an explicit CA bundle can avoid AWS-LC's default-pat
 - `cmd/sluice-client` and `cmd/sluice-load` when `--cacert` is omitted and `--insecure` is not set.
 
 `tls.ctx.createServerCtx`, `http_server.tls_filter`, `http_server.serve`, and `packages/pki` never call `SSL_CTX_set_default_verify_paths`.
+
+### WebAssembly
+
+The `certificate_policy`, `http_framing`, `ip_identity`, `realtime` and `verified_tls_client` modules need no sockets, libc or C. There is no socket or transport layer on WebAssembly: move the bytes with your host's APIs.
+
+```bash
+zig build wasm-check                      # .wasm files in zig-out/wasm-check
+zig build -Dtarget=wasm32-freestanding    # the same check, and nothing else is built
+```
+
+`wasm-check` compiles each module for `wasm32-freestanding`, analyzes its public functions and fails if a module links libc or C or the `.wasm` imports anything from its host. To hold another pure module to it, append its name to the list passed to `addWasmCheck` in `build.zig`.
+
+`zig build c-free-check -Dtarget=<target>` fails if any step of that configuration compiles C, C++ or assembly or links libc. CI runs it for the default profile on Linux and macOS.
 
 ## Packages (12 Composable Modules)
 
@@ -206,7 +223,8 @@ zig build test -Dprofile=full --summary all
 zig build test-ingress -Dprofile=core -Dtest-filter="static response refused"
 
 # Build all binaries (sluice-server, sluice-client, sluice-load, sluice-audit, sim-demo)
-zig build -Doptimize=ReleaseFast
+# with TLS, HTTP/2 and HTTP/3, which the commands below need
+zig build -Dprofile=full -Doptimize=ReleaseFast
 
 # Run direct-TLS 1.3 server (TlsPump, H1/H2, UDP QUIC/H3, UDP STUN, WS/SSE, WHIP/TURN, Multipart, ACME, Cluster, Offload, Static, Encoding, CORS/CSRF, RateLimit, PROXY v2, LISTEN_FDS, Admin/OTLP)
 ./zig-out/bin/sluice-server --port 8443 --h3-max 10 --stun-max 100 --stun-port 10000 --static-dir ./public --cert-dir ./certs
@@ -224,12 +242,12 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/sluice-server --port 8444 --mtls-provisioned-dir /etc/sluice/mtls
 
 # Run ReleaseFast hot-path microbenchmarks & deterministic SimNet demo
-zig build bench -Doptimize=ReleaseFast
-zig build run
+zig build bench -Dprofile=full -Doptimize=ReleaseFast
+zig build run -Dprofile=full
 
 # Cross-compile for ARM64 Linux and macOS
-zig build -Dtarget=aarch64-linux -Doptimize=ReleaseFast
-zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast
+zig build -Dprofile=full -Dtarget=aarch64-linux -Doptimize=ReleaseFast
+zig build -Dprofile=full -Dtarget=aarch64-macos -Doptimize=ReleaseFast
 ```
 
 The server runs one TCP pump. `--workers` sets the worker count for the routing simulation at `/admin/io/offload`.
@@ -384,19 +402,19 @@ Sluice checks the earliest expiry in the verified chain before publication and a
 
 `GET /admin/acme/status` reports the state, error, installed generation, SHA-256 leaf fingerprint and `next_attempt_epoch` (Unix seconds or `null`). To renew immediately, send `POST /admin/acme/renew`. It returns 202 when queued, 409 while an order is active, 503 during drain, or 501 when no issuer is configured. Provisioned mTLS uses the separate reload flow below.
 
-`--mtls-dir` is a loopback fixture. It generates a fresh CA, server identity and client identity, including the client private key, on every start. For deployed certificates use `--mtls-provisioned-dir`. Sluice only reads `ca.pem`, `server.crt` and `server.key` from that directory, never creates or writes anything there, and never needs a client key. Each file may be at most 16 KiB. `server.key` may be readable by its group but not writable by it, and must not be accessible to other users. On POSIX systems `ca.pem` and `server.crt` may be world-readable but must not be writable by their group or other users; on Windows these mode checks do not apply, so restrict the directory with its ACL. `ca.pem` and `server.crt` must contain only complete `CERTIFICATE` blocks separated by whitespace; LF and CRLF line endings both work. `server.key` must be exactly one unencrypted `PRIVATE KEY` (PKCS#8), `EC PRIVATE KEY` or `RSA PRIVATE KEY` block with only whitespace around it. Every block must decode to exactly one DER value with no bytes after it. Sluice never asks for a password: encrypted keys, including keys encrypted with an empty password, and certificate blocks with encryption headers are refused. Every certificate must be within its validity period. Each client CA in `ca.pem` must be a CA certificate (basic constraints, and `keyCertSign` when key usage is present). Each one is a trust anchor, so `ca.pem` may list only an issuing intermediate: clients issued under it are accepted, while clients of its issuer or of sibling CAs are not. `server.crt` may hold the leaf alone, or the leaf followed by its issuers, each a CA certificate that issued the one before it (matching name, key identifier, key usage and signature); the root may be omitted, and the server chain need not be issued by the client CA. A missing, partial or invalid set, a malformed, cut-off or trailing block or other text anywhere in `ca.pem` or `server.crt`, an expired, not-yet-valid or unlinked certificate, an encrypted or extra key block, a key that does not match the leaf certificate, or a combination with `--mtls-dir`, a certificate directory or `--acme-server` stops startup before the server listens. Startup and each certificate rotation read the three files as one snapshot, apply the same checks, and install those bytes on both TCP and QUIC; a rotation that fails a check is refused and the listeners keep serving the previous certificate and client CA. The directory is opened once, following a symbolic link, and every file is checked by name before and after the read: if the configured path, a link the files resolve through, or any file is replaced during the read, the set is read again, and after four changing reads the rotation is refused. Three separately replaced files carry no shared generation, so publish a complete staged directory atomically (for example by renaming a new symbolic link over the configured path) or finish installing every file before requesting a rotation. In this mode `POST /admin/acme/renew` only queues a rotation and answers `202` with `"queued":true`. `GET /admin/acme/status` then reports `"source":"provisioned"`, `rotations_requested`, `rotations_completed` (applied or refused), the TLS `generation` installed on both listeners, `active_cert` as `sha256:` followed by the SHA-256 of the installed DER leaf certificate, and `client_ca` as `sha256:` followed by the SHA-256 of the installed client CA certificates' DER encodings in file order (for a single CA, its certificate SHA-256). A refused rotation leaves `generation`, `active_cert` and `client_ca` unchanged. The value after any option, such as `--port` or `--admin-token-file`, may not be `--mtls-provisioned-dir`; that start fails instead of ignoring the identity source. On Linux with the full profile, `zig build provisioned-mtls` stops and restarts the server and verifies the same clients over TCP and QUIC on both starts, then rotates the server certificate and, through staged generation directories, the client CA, checking new, retired and anonymous clients and refused rotations over TCP and QUIC.
+`--mtls-dir` is a loopback fixture. It generates a fresh CA, server identity and client identity, including the client private key, on every start. For deployed certificates use `--mtls-provisioned-dir`. Sluice only reads `ca.pem`, `server.crt` and `server.key` from that directory, never creates or writes anything there, and never needs a client key. Each file may be at most 16 KiB. `server.key` may be readable by its group but not writable by it, and must not be accessible to other users. On POSIX systems `ca.pem` and `server.crt` may be world-readable but must not be writable by their group or other users; on Windows these mode checks do not apply, so restrict the directory with its ACL. `ca.pem` and `server.crt` must contain only complete `CERTIFICATE` blocks separated by whitespace; LF and CRLF line endings both work. `server.key` must be exactly one unencrypted `PRIVATE KEY` (PKCS#8), `EC PRIVATE KEY` or `RSA PRIVATE KEY` block with only whitespace around it. Every block must decode to exactly one DER value with no bytes after it. Sluice never asks for a password: encrypted keys, including keys encrypted with an empty password, and certificate blocks with encryption headers are refused. Every certificate must be within its validity period. Each client CA in `ca.pem` must be a CA certificate (basic constraints, and `keyCertSign` when key usage is present). Each one is a trust anchor, so `ca.pem` may list only an issuing intermediate: clients issued under it are accepted, while clients of its issuer or of sibling CAs are not. `server.crt` may hold the leaf alone, or the leaf followed by its issuers, each a CA certificate that issued the one before it (matching name, key identifier, key usage and signature); the root may be omitted, and the server chain need not be issued by the client CA. A missing, partial or invalid set, a malformed, cut-off or trailing block or other text anywhere in `ca.pem` or `server.crt`, an expired, not-yet-valid or unlinked certificate, an encrypted or extra key block, a key that does not match the leaf certificate, or a combination with `--mtls-dir`, a certificate directory or `--acme-server` stops startup before the server listens. Startup and each certificate rotation read the three files as one snapshot, apply the same checks, and install those bytes on both TCP and QUIC; a rotation that fails a check is refused and the listeners keep serving the previous certificate and client CA. The directory is opened once, following a symbolic link, and every file is checked by name before and after the read: if the configured path, a link the files resolve through, or any file is replaced during the read, the set is read again, and after four changing reads the rotation is refused. Three separately replaced files carry no shared generation, so publish a complete staged directory atomically (for example by renaming a new symbolic link over the configured path) or finish installing every file before requesting a rotation. In this mode `POST /admin/acme/renew` only queues a rotation and answers `202` with `"queued":true`. `GET /admin/acme/status` then reports `"source":"provisioned"`, `rotations_requested`, `rotations_completed` (applied or refused), the TLS `generation` installed on both listeners, `active_cert` as `sha256:` followed by the SHA-256 of the installed DER leaf certificate, and `client_ca` as `sha256:` followed by the SHA-256 of the installed client CA certificates' DER encodings in file order (for a single CA, its certificate SHA-256). A refused rotation leaves `generation`, `active_cert` and `client_ca` unchanged. The value after any option, such as `--port` or `--admin-token-file`, may not be `--mtls-provisioned-dir`; that start fails instead of ignoring the identity source. On Linux, `zig build provisioned-mtls -Dprofile=full` stops and restarts the server and verifies the same clients over TCP and QUIC on both starts, then rotates the server certificate and, through staged generation directories, the client CA, checking new, retired and anonymous clients and refused rotations over TCP and QUIC.
 
 To revoke a client certificate, use `POST /admin/revocations/add?serial=` or `POST /admin/cluster/revoke-sync/:version/:serial`. Both accept a nonzero decimal `u64` or a `0x`-prefixed serial of up to 40 hex digits, including leading zeros. Both revoke that serial under **every trusted client CA**. Invalid serials return `400` without changing state. Send one change per version starting at 1. A version gap returns HTTP 409 with `applied_version` and `expected_version`, leaving both the list and version unchanged. Replay from the expected version. Repeating a version at or below the applied version is a no-op, so never reuse a version for a different serial. Restart clears both the list and version. The sender must retain the ordered history for replay. Library callers should use `applyCheckedDelta` to distinguish `VersionGap` from a duplicate.
 
 On mTLS listeners, every HTTP/1.1, HTTP/2 and HTTP/3 request admitted to dispatch checks the verified peer's full serial and issuer before CORS, authorization, proxying or handler execution. A revoked peer or an unavailable verified identity gets `403`, with an empty body for `HEAD`. A certificate without a common name or URI SAN is served with that name empty, but one whose common name has no UTF-8 form or contains a NUL byte, whose subjectAltName extension is repeated or cannot be decoded, or whose first nonempty URI SAN contains bytes outside visible ASCII, counts as an unavailable identity. A valid certificate with a common name over 127 bytes or a URI SAN over 256 bytes can still use ordinary routes. Handlers receive no client certificate in that case, and routes that require a certificate name deny access.
 
-A revocation takes effect on the next request, including on an open TCP connection. HTTP/3 currently serves one request per QUIC connection. The TLS handshake and transport parsing precede dispatch, so malformed requests can get `400` before this check. Existing connections stay open, requests already admitted may finish, and upgraded WebSocket frames continue. Run `zig build provisioned-mtls` to exercise revocation with held HTTP/2 connections, fresh QUIC connections and an unaffected client.
+A revocation takes effect on the next request, including on an open TCP connection. HTTP/3 currently serves one request per QUIC connection. The TLS handshake and transport parsing precede dispatch, so malformed requests can get `400` before this check. Existing connections stay open, requests already admitted may finish, and upgraded WebSocket frames continue. Run `zig build provisioned-mtls -Dprofile=full` to exercise revocation with held HTTP/2 connections, fresh QUIC connections and an unaffected client.
 
 `--static-dir` serves files up to 64 KiB over HTTP/1.1 and HTTP/2. Larger files receive 413. The HTTP/3 listener does not serve this directory. Both legacy and managed files support GET, HEAD, weak ETags and single byte ranges. With `If-Range`, the server sends the full representation because a weak ETag cannot establish a strong match.
 
 ### Quick Start: Reverse Proxy & Zig Library
 
-Run `sluice-server` directly in front of an upstream service (one-liner or declarative JSON config):
+Run `sluice-server` (built with `-Dprofile=full`) directly in front of an upstream service (one-liner or declarative JSON config):
 
 ```bash
 # Instant HTTPS reverse proxy in front of localhost:3000
@@ -636,7 +654,8 @@ Run `python3 tests/ingress_handover.py zig-out/bin/sluice-server` with an H2-ena
 
 ### Embedding one or more servers
 
-`sluice.ingress.run(allocator, io, config)` runs the default server. Call
+`sluice.ingress.run(allocator, io, config)` runs the default server. It needs TLS,
+so build sluice with `.profile = .tls`, `.h2` or `.full`. Call
 `sluice.ingress.beginDrain()` to shut it down. An overlapping default run
 returns `error.AlreadyRunning`. The CLI uses this same single pump.
 
@@ -791,7 +810,7 @@ For managed routes and runtime SNI, follow [Replacing a live HTTPS process on Li
 3. Because the supervisor still holds the kernel listening sockets open, incoming TCP handshakes and queued requests remain in the kernel accept queue with zero `ECONNREFUSED` window.
 4. The supervisor starts the new `sluice-server` process with `LISTEN_PID`, `LISTEN_FDS`, and `LISTEN_FDNAMES` pointing to the same sockets; the new process adopts all roles and immediately drains the queued connections.
 
-Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project: see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer, [`examples/stream-upload/`](#streaming-request-bodies) for streaming request bodies, [`examples/core-https/`](examples/core-https/) for an HTTPS client on the zero-C-dependency `core` profile using the Zig standard-library TLS client, and [`examples/systemd/`](examples/systemd/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).
+Use `sluice` as a Zig library (`@import("sluice")`) in a downstream project: see [`examples/hello-server/`](examples/hello-server/) for a complete standalone `build.zig.zon` consumer (it builds the `core` profile unless given `-Dprofile`), [`examples/stream-upload/`](#streaming-request-bodies) for streaming request bodies, [`examples/core-https/`](examples/core-https/) for an HTTPS client on the zero-C-dependency `core` profile using the Zig standard-library TLS client, and [`examples/systemd/`](examples/systemd/) for unprivileged `systemd` socket activation (`sluice.socket` + `sluice.service`).
 
 ### Application listener capacity
 
@@ -806,7 +825,7 @@ const Pump = sluice.PumpServer(1024);
 try Pump.serveHttp(io, App, &app, null, .{});
 ```
 
-Use `Pump.serveTls` for TLS. If you pass a bound listener to `Pump.serveHttpListener`
+Use `Pump.serveTls` for TLS, which needs `.profile = .tls`, `.h2` or `.full`. If you pass a bound listener to `Pump.serveHttpListener`
 or `Pump.serveTlsListener`, you retain ownership and must close it after serving.
 The `serveHttpPump` and `serveTlsPump` helpers and their listener variants default
 to 32 connections and 64 event slots.
@@ -967,3 +986,7 @@ curl http://127.0.0.1:8080/uploads
 On Linux, `python3 tests/stream_upload.py examples/stream-upload/zig-out/bin/stream-upload`
 checks the example over loopback, with Python h2 4.3.0 installed. It covers
 HTTP/1.1 over TCP and TLS, and multiplexed HTTP/2 over TLS.
+
+## Third-party notices
+
+A `core` build contains only Zig code. The `tls`, `h2` and `full` profiles also link AWS-LC, nghttp2, ngtcp2, nghttp3 and sfparse, and binaries that do should ship their license texts. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) says which profile links what and points at each text.

@@ -5,6 +5,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const sluice_dep = b.dependency("sluice", .{
+        // Pure Zig unless asked: -Dprofile=full adds TLS, HTTP/2 and HTTP/3.
+        .profile = b.option(enum { core, tls, h2, full }, "profile", "Sluice transport profile") orelse .core,
         .target = target,
         .optimize = optimize,
     });

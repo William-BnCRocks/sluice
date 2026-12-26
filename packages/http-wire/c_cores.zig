@@ -1,6 +1,6 @@
 //! Unified C protocol core bindings (Milestone 1 proof):
 //! Links nghttp2 (HTTP/2), ngtcp2 + ngtcp2_crypto_boringssl (QUIC), nghttp3 (HTTP/3),
-//! and ztls against ONE shared AWS-LC libcrypto/libssl build.
+//! all against ONE shared AWS-LC libcrypto/libssl build.
 
 const std = @import("std");
 const assert = std.debug.assert;

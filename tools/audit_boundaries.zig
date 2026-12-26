@@ -210,7 +210,7 @@ fn testTargetFor(rel_path: []const u8) []const u8 {
     if (std.mem.eql(u8, rel_path, "packages/http-wire/framing.zig") or
         std.mem.eql(u8, rel_path, "packages/http-wire/multipart.zig") or
         std.mem.eql(u8, rel_path, "packages/http-wire/streaming.zig")) return "zig build test-http-framing -Dprofile=core";
-    if (std.mem.startsWith(u8, rel_path, "packages/http-wire/")) return "zig build test-http-wire";
+    if (std.mem.startsWith(u8, rel_path, "packages/http-wire/")) return "zig build test-http-wire -Dprofile=full";
     if (std.mem.startsWith(u8, rel_path, "packages/http-middleware/")) return "zig build test-http-middleware";
     if (std.mem.eql(u8, rel_path, "packages/http-server/live_loopback.zig")) return "zig build test-http-server -Dprofile=full";
     if (std.mem.eql(u8, rel_path, "packages/http-server/tls_filter.zig") or
@@ -220,7 +220,7 @@ fn testTargetFor(rel_path: []const u8) []const u8 {
         std.mem.eql(u8, rel_path, "packages/http-server/serve_tls.zig") or
         std.mem.eql(u8, rel_path, "packages/http-server/serve_tls_test.zig") or
         std.mem.eql(u8, rel_path, "packages/http-server/serve_test.zig")) return "zig build test-http-server -Dprofile=tls";
-    if (std.mem.startsWith(u8, rel_path, "packages/http-server/")) return "zig build test-http-server";
+    if (std.mem.startsWith(u8, rel_path, "packages/http-server/")) return "zig build test-http-server -Dprofile=full";
     if (std.mem.startsWith(u8, rel_path, "packages/acme/")) return "zig build test-acme";
     if (std.mem.startsWith(u8, rel_path, "packages/client/")) return "zig build test-client -Dprofile=tls";
     if (std.mem.eql(u8, rel_path, "packages/telemetry/otlp_tls_fixture.zig")) return "zig build otlp-tls-test";
@@ -230,7 +230,7 @@ fn testTargetFor(rel_path: []const u8) []const u8 {
     if (std.mem.startsWith(u8, rel_path, "packages/cluster/")) return "zig build test-cluster";
     if (std.mem.eql(u8, rel_path, "packages/sluice/native_pump_test.zig")) return "zig build test-native-pumps -Dprofile=core";
     if (std.mem.startsWith(u8, rel_path, "packages/sluice/")) return "zig build test-sluice";
-    return "zig build test";
+    return "zig build test -Dprofile=full";
 }
 
 fn maxAllowed(rel_path: []const u8, allowlist: []const AllowEntry) u32 {

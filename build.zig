@@ -1,4 +1,5 @@
 const std = @import("std");
+const aws_lc_recipe = @import("vendor/aws-lc/recipe.zig");
 
 // Standalone examples fetch dependencies next to their own source. Keep the
 // format check independent of which consumers have already been built.
@@ -76,21 +77,15 @@ pub fn build(b: *std.Build) !void {
     });
 
     const Profile = enum { core, tls, h2, full };
-    const default_profile: Profile = if (target.result.os.tag == .windows) .core else .full;
-    const explicit_profile = b.option(Profile, "profile", "Opt-in transport profile: core (0 C deps; default on Windows), tls (AWS-LC only), h2 (AWS-LC + nghttp2), full (all C cores; default on POSIX)");
-    const explicit_c_cores = b.option(bool, "c_cores", "Compile and link all C protocol cores (default: true unless -Dprofile is set)");
-    const profile_opt: Profile = if (explicit_profile) |p|
-        p
-    else if (explicit_c_cores != null and !explicit_c_cores.?)
-        .core
-    else
-        default_profile;
+    // `core` is the default on every target: C is compiled only on request.
+    const profile_opt: Profile = b.option(Profile, "profile", "Transport profile: core (pure Zig, no C; the default), tls (AWS-LC), h2 (AWS-LC + nghttp2), full (all C cores)") orelse .core;
+    const explicit_c_cores = b.option(bool, "c_cores", "Compile and link all C protocol cores, or with false none (default: true for -Dprofile=full)");
     const enable_c_cores = explicit_c_cores orelse (profile_opt == .full);
     const allow_c_deps = if (explicit_c_cores) |v| v else (profile_opt != .core);
     const default_tls = allow_c_deps and ((profile_opt != .core) or enable_c_cores);
     const default_h2 = allow_c_deps and ((profile_opt == .h2 or profile_opt == .full) or enable_c_cores);
     const default_quic = allow_c_deps and ((profile_opt == .full) or enable_c_cores);
-    const enable_tls = b.option(bool, "tls", "Compile and link AWS-LC (ztls) for TLS 1.3, TlsPump, and wss://") orelse default_tls;
+    const enable_tls = b.option(bool, "tls", "Compile and link AWS-LC for TLS 1.3, TlsPump, and wss://") orelse default_tls;
     const enable_h2 = b.option(bool, "h2", "Compile and link nghttp2 for HTTP/2 ALPN multiplexing") orelse default_h2;
     const enable_quic = b.option(bool, "quic", "Compile and link ngtcp2 + nghttp3 for QUIC / HTTP/3") orelse (default_quic and enable_tls);
     if (enable_quic and !enable_tls) {
@@ -116,7 +111,6 @@ pub fn build(b: *std.Build) !void {
     const build_options_mod = build_options.createModule();
 
     // Opt-in AWS-LC + nghttp2 + ngtcp2 + nghttp3 static libraries (lazy fetched only when enabled).
-    var ztls_mod: ?*std.Build.Module = null;
     var libnghttp2: ?*std.Build.Step.Compile = null;
     var libngtcp2: ?*std.Build.Step.Compile = null;
     var libnghttp3: ?*std.Build.Step.Compile = null;
@@ -128,21 +122,11 @@ pub fn build(b: *std.Build) !void {
     var nghttp3_dep: ?*std.Build.Dependency = null;
 
     if (enable_tls) {
-        if (b.lazyDependency("ztls", .{
-            .target = target,
-            .optimize = optimize,
-            .impl = .libssl,
-        })) |ztls_dep| {
-            ztls_mod = ztls_dep.module("ztls");
-            // Share the exact AWS-LC build produced by ztls so only one libcrypto/libssl exists.
-            const needs_nasm = target.result.os.tag == .windows and target.result.cpu.arch == .x86_64;
-            const aws_lc_dep = ztls_dep.builder.dependency("aws_lc", .{
-                .target = target,
-                .optimize = if (optimize == .debug) .safe else optimize,
-                .@"asm" = !needs_nasm,
-            });
-            libcrypto = aws_lc_dep.artifact("crypto");
-            libssl = aws_lc_dep.artifact("ssl");
+        if (b.lazyDependency("aws_lc", .{})) |upstream| {
+            // One libcrypto and one libssl, shared by every module below.
+            const aws_lc = aws_lc_recipe.addLibraries(b, upstream, target, optimize);
+            libcrypto = aws_lc.crypto;
+            libssl = aws_lc.ssl;
             if (aws_lc_no_getenv) {
                 disableAwsLcGetenv(b, libcrypto.?);
                 disableAwsLcGetenv(b, libssl.?);
@@ -181,7 +165,6 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
         .link_libc = enable_tls,
     });
-    if (ztls_mod) |zm| tls_mod.addImport("ztls", zm);
     if (enable_tls and libcrypto != null and libssl != null) {
         const tls_tc = b.addTranslateC(.{
             .root_source_file = b.path("packages/tls/tls_c.h"),
@@ -246,7 +229,6 @@ pub fn build(b: *std.Build) !void {
             tc.addIncludePath(libcrypto.?.getEmittedIncludeTree());
             http_wire_mod.linkLibrary(libssl.?);
             http_wire_mod.linkLibrary(libcrypto.?);
-            if (ztls_mod) |zm| http_wire_mod.addImport("ztls", zm);
         }
         if (enable_h2 and nghttp2_dep != null and libnghttp2 != null) {
             tc.defineCMacro("SLUICE_ENABLE_H2", "1");
@@ -400,6 +382,26 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "ingress", .module = ingress_mod },
         },
     });
+
+    // Modules that need no sockets, libc or C. `zig build wasm-check` compiles
+    // each for wasm32-freestanding; hold a new pure codec to the same check by
+    // appending its module name.
+    const wasm_check_step = addWasmCheck(b, optimize, &.{
+        "brotli",
+        "certificate_policy",
+        "client_handshake",
+        "http_framing",
+        "ip_identity",
+        "realtime",
+        "verified_tls_client",
+    });
+    // Everything below needs an operating system, so a WebAssembly or
+    // freestanding `zig build` of this package checks the modules above and
+    // stops. Dependents still get every module declared above.
+    if (b.isRoot() and (target.result.cpu.arch.isWasm() or target.result.os.tag == .freestanding)) {
+        b.getInstallStep().dependOn(wasm_check_step);
+        return;
+    }
 
     // Runnable deterministic simulation demo.
     const demo_exe = b.addExecutable(.{
@@ -585,10 +587,10 @@ pub fn build(b: *std.Build) !void {
     run_provisioned_mtls.setCwd(b.path("."));
     run_provisioned_mtls.addArtifactArg(server_exe);
     const provisioned_mtls_step = b.step("provisioned-mtls", "Run live --mtls-provisioned-dir server starts with verified loopback TCP and QUIC clients and admin revocations");
-    if (target.result.os.tag == .linux) {
+    if (target.result.os.tag == .linux and enable_tls and enable_h2 and enable_quic) {
         provisioned_mtls_step.dependOn(&run_provisioned_mtls.step);
     } else {
-        provisioned_mtls_step.dependOn(&b.addFail("The provisioned-mtls fixture requires a Linux target").step);
+        provisioned_mtls_step.dependOn(&b.addFail("The provisioned-mtls fixture requires a Linux target and -Dprofile=full").step);
     }
 
     // End-to-end check that `-Daws-lc-no-getenv=true` eliminates getenv ELF symbols
@@ -759,7 +761,7 @@ pub fn build(b: *std.Build) !void {
         run_stream.has_side_effects = true;
         stream_step.dependOn(&run_stream.step);
     } else {
-        stream_step.dependOn(&b.addFail("tls-stream-test requires Linux and an enabled TLS profile").step);
+        stream_step.dependOn(&b.addFail("tls-stream-test requires Linux and -Dprofile=tls, h2 or full").step);
     }
     const otlp_test_options = b.addOptions();
     otlp_test_options.addOptionPath("resolver_fixture", otlp_resolve_fixture.getEmittedBin());
@@ -849,6 +851,15 @@ pub fn build(b: *std.Build) !void {
             }),
         },
         .{ .step_name = "test-filter-tool", .desc = "Run -Dtest-filter runner unit tests", .mod = test_filter_mod },
+        .{
+            .step_name = "test-wasm-imports",
+            .desc = "Run the wasm-check import reader unit tests",
+            .mod = b.createModule(.{
+                .root_source_file = b.path("tools/wasm_imports.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        },
         .{
             .step_name = "test-audit-boundaries",
             .desc = "Run boundary audit and repo-map unit tests",
@@ -1016,6 +1027,109 @@ pub fn build(b: *std.Build) !void {
                 .make_imports = makeSinebarAuditImports,
                 .configure_module = configureSinebarAuditModule,
             });
+        }
+    }
+    addCFreeCheck(b);
+}
+
+/// Compiles each named module for wasm32-freestanding through
+/// tools/wasm_check.zig, which forces analysis of its public functions. Refuses
+/// a module that links libc or C, and a .wasm that imports from its host.
+fn addWasmCheck(b: *std.Build, optimize: std.builtin.OptimizeMode, names: []const []const u8) *std.Build.Step {
+    const step = b.step("wasm-check", "Compile the socket-free modules for wasm32-freestanding without libc or C (zig-out/wasm-check)");
+    const wasm = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    const imports_tool = b.addExecutable(.{
+        .name = "wasm-imports",
+        .root_module = b.createModule(.{ .root_source_file = b.path("tools/wasm_imports.zig"), .target = b.graph.host }),
+    });
+    var copies: std.AutoHashMapUnmanaged(*std.Build.Module, *std.Build.Module) = .empty;
+    for (names) |name| {
+        const source = b.modules.get(name) orelse std.debug.panic("wasm-check: no module named {s}", .{name});
+        if (firstNativeInput(b, source)) |found| {
+            step.dependOn(&b.addFail(b.fmt("wasm-check: module {s} links {s}", .{ name, found })).step);
+            continue;
+        }
+        const options = b.addOptions();
+        options.addOption([]const u8, "name", name);
+        const check = b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/wasm_check.zig"),
+                .target = wasm,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "subject", .module = retargetModule(b, source, wasm, optimize, &copies) },
+                    .{ .name = "wasm_check_options", .module = options.createModule() },
+                },
+            }),
+        });
+        check.entry = .disabled;
+        check.rdynamic = true;
+        const install = b.addInstallArtifact(check, .{ .dest_dir = .{ .override = .{ .custom = "wasm-check" } } });
+        step.dependOn(&install.step);
+        const no_imports = b.addRunArtifact(imports_tool);
+        no_imports.addArtifactArg(check);
+        step.dependOn(&no_imports.step);
+    }
+    return step;
+}
+
+/// A copy of `source` and of everything it imports, for another target. It takes
+/// no link inputs along, so `firstNativeInput` must have passed `source`.
+fn retargetModule(
+    b: *std.Build,
+    source: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    copies: *std.AutoHashMapUnmanaged(*std.Build.Module, *std.Build.Module),
+) *std.Build.Module {
+    if (copies.get(source)) |copy| return copy;
+    const copy = b.createModule(.{ .root_source_file = source.root_source_file, .target = target, .optimize = optimize });
+    // Recorded before the imports, which may lead back here.
+    copies.put(b.allocator, source, copy) catch @panic("OOM");
+    for (source.import_table.keys(), source.import_table.values()) |name, import| {
+        copy.addImport(name, retargetModule(b, import, target, optimize, copies));
+    }
+    return copy;
+}
+
+/// The first input that is not Zig in `root`'s module graph, following imports
+/// and linked libraries, or null.
+fn firstNativeInput(b: *std.Build, root: *std.Build.Module) ?[]const u8 {
+    var pending: std.ArrayList(*std.Build.Module) = .empty;
+    var seen: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    pending.append(b.allocator, root) catch @panic("OOM");
+    while (pending.pop()) |mod| {
+        if ((seen.getOrPut(b.allocator, mod) catch @panic("OOM")).found_existing) continue;
+        if (mod.link_libc == true) return "libc";
+        if (mod.link_libcpp == true) return "libc++";
+        if (mod.frameworks.count() != 0) return "a framework";
+        for (mod.link_objects.items) |object| switch (object) {
+            .other_step => |library| pending.append(b.allocator, library.root_module) catch @panic("OOM"),
+            .c_source_file, .c_source_files => return "C or C++ sources",
+            .assembly_file => return "assembly",
+            .static_path => return "a prebuilt object",
+            .system_lib => |library| return b.fmt("system library {s}", .{library.name}),
+            .win32_resource_file => return "a resource file",
+        };
+        pending.appendSlice(b.allocator, mod.import_table.values()) catch @panic("OOM");
+    }
+    return null;
+}
+
+/// Call after every step is declared. The check fails when any compile step
+/// reachable from a top-level step has an input that is not Zig.
+fn addCFreeCheck(b: *std.Build) void {
+    const step = b.step("c-free-check", "Check that no step of this configuration compiles C, C++ or assembly or links libc");
+    var pending: std.ArrayList(*std.Build.Step) = .empty;
+    var seen: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    for (b.top_level_steps.values()) |top| pending.append(b.allocator, &top.step) catch @panic("OOM");
+    while (pending.pop()) |next| {
+        if ((seen.getOrPut(b.allocator, next) catch @panic("OOM")).found_existing) continue;
+        pending.appendSlice(b.allocator, next.dependencies.items) catch @panic("OOM");
+        const compile = next.cast(std.Build.Step.Compile) orelse continue;
+        if (firstNativeInput(b, compile.root_module)) |found| {
+            step.dependOn(&b.addFail(b.fmt("c-free-check: {s} links {s}", .{ compile.name, found })).step);
         }
     }
 }
