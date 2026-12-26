@@ -41,4 +41,8 @@ if ! command -v "$ZIG" >/dev/null 2>&1; then
   echo "pre-push: zig toolchain not found" >&2
   exit 1
 fi
-"$ZIG" build audit -j2 --summary all </dev/null
+# Audit the whole stack where it is the supported target, and the pure-Zig core on
+# Windows. Without -Dprofile the build is core everywhere.
+profile=full
+case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) profile=core ;; esac
+"$ZIG" build audit -Dprofile="$profile" -j2 --summary all </dev/null

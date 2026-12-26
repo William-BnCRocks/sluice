@@ -48,6 +48,26 @@ jobs:
         with:
           version: 0.17.1
 
+      - name: Verify the default profile is C-free on Linux and macOS
+        if: matrix.profile == 'core'
+        run: |
+          # Zig fills zig-pkg with whatever the global cache already holds, asked for
+          # or not, so the checkout and the global cache both start empty.
+          export ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/default-profile-cache"
+          git clone -q . "$RUNNER_TEMP/default-profile"
+          cd "$RUNNER_TEMP/default-profile"
+          for target in x86_64-linux aarch64-linux x86_64-macos aarch64-macos; do
+            zig build c-free-check -Dtarget="$target"
+            zig build -Dtarget="$target"
+          done
+          test -z "$(ls -A zig-pkg 2>/dev/null)"
+
+      - name: Compile the socket-free modules for wasm32-freestanding
+        if: matrix.profile == 'core'
+        run: |
+          zig build wasm-check
+          zig build -Dtarget=wasm32-freestanding
+
       - name: Check deterministic stream replay
         if: matrix.profile == 'core'
         run: |
@@ -114,15 +134,15 @@ jobs:
         run: zig build fmt-check
 
       - name: Run all package tests (Debug)
-        run: zig build test --summary all
+        run: zig build test -Dprofile=full --summary all
 
       - name: Run all package tests (ReleaseSafe)
-        run: zig build test -Doptimize=ReleaseSafe --summary all
+        run: zig build test -Dprofile=full -Doptimize=ReleaseSafe --summary all
 
       - name: Build binaries and run SimNet demo
         run: |
-          zig build
-          zig build run
+          zig build -Dprofile=full
+          zig build run -Dprofile=full
 
       - name: Verify HTTP/1 response framing in both TLS clients
         run: python3 tests/cli_framing.py zig-out/bin/sluice-client zig-out/bin/sluice-load
@@ -157,15 +177,15 @@ jobs:
           "$RUNNER_TEMP/route-tests/bin/python" tests/udp_idle_shutdown.py zig-out/bin/sluice-server
 
       - name: Verify OTLP export to a loopback HTTPS collector with a private test CA
-        run: zig build otlp-tls-test
+        run: zig build otlp-tls-test -Dprofile=full
 
       - name: Verify TLS stream greetings, backpressure and shared listener handover
-        run: zig build tls-stream-test
+        run: zig build tls-stream-test -Dprofile=full
 
       - name: Build standalone server examples
         run: |
-          (cd examples/hello-server && zig build)
-          (cd examples/blocking-handler && zig build)
+          (cd examples/hello-server && zig build -Dprofile=full)
+          (cd examples/blocking-handler && zig build -Dprofile=full)
           (cd examples/tls-stream && zig build)
           python3 tests/tls_stream_consumer.py examples/tls-stream/zig-out/bin/tls-stream
 
@@ -202,11 +222,11 @@ jobs:
         run: python3 tests/cert_directory.py zig-out/bin/sluice-server
 
       - name: Verify operator-provisioned mTLS starts and rotations over TCP and QUIC
-        run: zig build provisioned-mtls
+        run: zig build provisioned-mtls -Dprofile=full
 
       - name: Live ReleaseFast 8-probe sluice-audit gate + SIGTERM drain
         run: |
-          zig build -Doptimize=ReleaseFast
+          zig build -Dprofile=full -Doptimize=ReleaseFast
           AUDIT_CERT_DIR="$RUNNER_TEMP/audit-certs"
           rm -rf "$AUDIT_CERT_DIR"
           mkdir -p "$AUDIT_CERT_DIR"
@@ -233,8 +253,8 @@ jobs:
 
       - name: Cross-compile ARM64 Linux and macOS
         run: |
-          zig build -Dtarget=aarch64-linux-gnu
-          zig build -Dtarget=aarch64-macos
+          zig build -Dprofile=full -Dtarget=aarch64-linux-gnu
+          zig build -Dprofile=full -Dtarget=aarch64-macos
 
       - name: Run ReleaseFast hot-path benchmarks
-        run: zig build bench -Doptimize=ReleaseFast
+        run: zig build bench -Dprofile=full -Doptimize=ReleaseFast

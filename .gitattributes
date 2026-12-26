@@ -13,3 +13,6 @@
 *.png binary
 *.wasm binary
 *.woff2 binary
+
+# Third-party license texts are copied byte for byte.
+licenses/** -whitespace
