@@ -803,6 +803,7 @@ pub fn build(b: *std.Build) !void {
         .{ .step_name = "test-ip-identity", .desc = "Run IP identity unit tests", .mod = ip_identity },
         .{ .step_name = "test-certificate-policy", .desc = "Run certificate policy and system roots unit tests", .mod = certificate_policy },
         .{ .step_name = "test-derive-tls", .desc = "Run build-time TLS client derivation unit tests", .mod = derive_module },
+        .{ .step_name = "test-verified-tls-client", .desc = "Run unit tests of the derived TLS client", .mod = b.modules.get("verified_tls_client").? },
         .{ .step_name = "test-filter-tool", .desc = "Run -Dtest-filter runner unit tests", .mod = test_filter_mod },
         .{
             .step_name = "test-audit-boundaries",
