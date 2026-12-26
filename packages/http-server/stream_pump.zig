@@ -90,7 +90,7 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
             early_index: ?u8 = null,
             early_reserved_ns: i64 = 0,
             early_withheld: u16 = 0,
-            /// When the session finished, while its connection lingers.
+            /// When the finished session had no output left, while it lingers.
             finished_ns: ?i64 = null,
         };
 
@@ -1224,12 +1224,12 @@ pub fn StreamPump(comptime ByteFilter: type, comptime max_conns: u32, comptime m
                     continue;
                 }
                 if (comptime use_h2) {
-                    if (slot.h2_state.finished_ns) |finished_ns| if (now_ns -| finished_ns >= h2_linger_ns) {
-                        self.releaseSlot(slot, true, .bad_request);
+                    if (h2_ops.finishedReason(slot, now_ns)) |reason| {
+                        self.releaseSlot(slot, true, reason);
                         self.rr_cursor = @intCast((idx + 1) % max_conns);
                         evicted += 1;
                         continue;
-                    };
+                    }
                 }
                 const idle_ns = if (slot.mode == .ws_tunnel) slot.upstream.tunnel_idle_ns else self.cfg.idle_timeout_ns;
                 if (now_ns - slot.last_activity_ns >= idle_ns) {

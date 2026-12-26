@@ -49,6 +49,10 @@ pub const Options = struct {
     /// beyond this or `fields_max` are decoded but not reported.
     header_list_max: u32 = 64 * 1024,
     fields_max: u32 = 256,
+    /// Drop regular response fields with an invalid name or value, as
+    /// `field_rules.Message.drop_invalid` describes, instead of resetting the
+    /// stream. Only for clients.
+    drop_invalid_fields: bool = false,
     /// Encoded size of one received field section, over all its frames.
     header_block_max: u32 = 9 * 16 * 1024,
     /// CONTINUATION frames in one field section (CVE-2024-27316).
@@ -317,12 +321,17 @@ pub const Session = struct {
     goaway_last: ?StreamId = null,
     peer_goaway: bool = false,
     failure: ?ErrorCode = null,
+    /// A control frame was lost, so the connection cannot go on. `receive` and
+    /// `output` report it even if the caller that lost it could not.
+    control_error: ?ControlError = null,
 
     peer_resets: TokenBucket,
     provoked_resets: TokenBucket,
     idle_frames: TokenBucket,
 
     local_settings: LocalSettings = .{},
+
+    const ControlError = error{ OutputFlood, OutOfMemory };
 
     const Step = enum { preface, header, prefix, control, settings, block, data, skip, end };
 
@@ -344,6 +353,7 @@ pub const Session = struct {
     /// Allocates a session and queues the connection preface.
     pub fn create(gpa: std.mem.Allocator, role: Role, options: Options) error{OutOfMemory}!*Session {
         assert(options.streams_max > 0);
+        assert(role == .client or !options.drop_invalid_fields);
         var table_max: u32 = hpack.default_table_capacity;
         var payload_max: u32 = frame.payload_len_min_limit;
         for (options.settings) |setting| {
@@ -506,7 +516,7 @@ pub const Session = struct {
             if (stream.id != 0) continue;
             stream.* = .{
                 .id = id,
-                .message = .init(kind),
+                .message = .{ .kind = kind, .drop_invalid = session.options.drop_invalid_fields },
                 .send_window = session.peer.window,
                 .receive = .{ .size = session.local_window },
             };
@@ -524,6 +534,7 @@ pub const Session = struct {
     /// sent.
     pub fn receive(session: *Session, input: *[]const u8) ReceiveError!?Event {
         while (true) {
+            if (session.control_error) |err| return err;
             if (session.takeEvent()) |event| return event;
             if (session.failure != null) {
                 input.* = input.*[input.len..];
@@ -783,17 +794,18 @@ pub const Session = struct {
             const field = decoded.field;
             // What is left of a truncated value may end in a space.
             const value = if (decoded.truncated) std.mem.trimEnd(u8, field.value, " \t") else field.value;
+            const reported = !block.too_large;
+            if (decoded.truncated or block.list_size > session.options.header_list_max or
+                block.fields > session.options.fields_max) block.too_large = true;
+            // The field that breaks the limit is reported if it was cut.
+            if (block.too_large and !(reported and decoded.truncated)) {
+                stream.message.skip(field.name, value) catch try session.resetProvoked(stream, .protocol_error);
+                continue;
+            }
             const action = stream.message.field(field.name, value) catch {
                 try session.resetProvoked(stream, .protocol_error);
                 continue;
             };
-            if (decoded.truncated or block.list_size > session.options.header_list_max or
-                block.fields > session.options.fields_max)
-            {
-                const first = !block.too_large;
-                block.too_large = true;
-                if (!first or !decoded.truncated) continue;
-            } else if (block.too_large) continue;
             if (action == .drop) continue;
             if (block.kind == .request and std.mem.eql(u8, field.name, "priority")) setPriority(stream, field.value);
             return .{ .field = .{
@@ -1241,6 +1253,7 @@ pub const Session = struct {
         // The source may flush the connection that is asking it. What it queued
         // belongs after the frame being filled.
         if (session.in_source) return "";
+        if (session.control_error) |err| return err;
         if (!session.hasQueued()) try session.readBody(source);
         if (session.data_start < session.data_end) return session.data[session.data_start..session.data_end];
         return session.queue[session.queue_start..session.queue_end];
@@ -1385,14 +1398,19 @@ pub const Session = struct {
         session.queue_end = pending.len;
     }
 
-    fn queueControl(session: *Session, raw: []const u8) error{ OutputFlood, OutOfMemory }!void {
+    fn queueControl(session: *Session, raw: []const u8) ControlError!void {
         session.control_frames += 1;
-        if (session.control_frames > session.options.control_frames_max) return error.OutputFlood;
-        session.reserve(raw.len) catch |err| switch (err) {
-            error.OutputFull => return error.OutputFlood,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        if (session.control_frames > session.options.control_frames_max) return session.failControl(error.OutputFlood);
+        session.reserve(raw.len) catch |err| return session.failControl(switch (err) {
+            error.OutputFull => error.OutputFlood,
+            error.OutOfMemory => error.OutOfMemory,
+        });
         session.append(raw);
+    }
+
+    fn failControl(session: *Session, err: ControlError) ControlError {
+        session.control_error = err;
+        return err;
     }
 
     fn queueReset(session: *Session, id: StreamId, code: ErrorCode) !void {

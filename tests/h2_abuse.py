@@ -149,10 +149,14 @@ def continuation_flood(port):
 
 
 def field_bomb(port):
-    """One octet per copy of a 4 KB table entry. Refused, but the stream only."""
+    """One octet per copy of a 4 KB table entry, 590 MB in the largest section
+    that is accepted. Refused, but the stream only."""
     with closing(Connection(port)) as connection:
         entry = literal(0x40, b"v" * 3900)
-        connection.sock.sendall(frame(HEADERS, END_HEADERS | END_STREAM, 1, GET + entry + b"\xbe" * 12000))
+        first = GET + entry
+        connection.sock.sendall(frame(HEADERS, END_STREAM, 1, first + b"\xbe" * (16384 - len(first))))
+        for index in range(8):
+            connection.sock.sendall(frame(CONTINUATION, END_HEADERS if index == 7 else 0, 1, b"\xbe" * 16384))
         for kind, _, stream, payload in connection.frames():
             assert kind != GOAWAY, payload
             if stream == 1 and kind in (HEADERS, RST_STREAM):

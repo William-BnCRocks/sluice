@@ -492,8 +492,8 @@ pub fn Ops(comptime Self: type) type {
             return .would_block;
         }
 
-        /// A session that cannot queue the frame has failed. The next receive
-        /// or flush reports that and closes the connection.
+        /// If the session cannot queue the frame, its next receive or flush
+        /// reports that and closes the connection.
         fn resetStream(hs: *h2.Session, stream_id: i32, code: h2.ErrorCode) void {
             hs.reset(@intCast(stream_id), code) catch {};
         }
@@ -947,23 +947,34 @@ pub fn Ops(comptime Self: type) type {
                 }
             }
             Self.io_ops.drainFilterIntoTx(self, slot);
-            closeFinished(self, slot, session);
+            closeFailed(self, slot, session);
         }
 
         fn failSession(self: *Self, slot: *ConnSlot, session: *h2.Session) void {
             if (slot.h2_sess == session) self.releaseSlot(slot, true, .tls_error);
         }
 
-        /// Lets a finished connection linger until the peer closes it or
-        /// `h2_linger_ns` has passed. After a connection error no stream can
-        /// make progress.
-        fn closeFinished(self: *Self, slot: *ConnSlot, session: *h2.Session) void {
-            if (session.hasFailed()) for (&slot.h2_streams) |*st| {
+        /// After a connection error no stream can make progress.
+        fn closeFailed(self: *Self, slot: *ConnSlot, session: *h2.Session) void {
+            if (!session.hasFailed()) return;
+            for (&slot.h2_streams) |*st| {
                 if (!st.active) continue;
                 closeStream(self, slot, st.stream_id, .internal_error, false);
                 if (slot.h2_sess != session) return;
-            };
-            if (session.isFinished() and slot.h2_state.finished_ns == null) slot.h2_state.finished_ns = slot.h2_state.now_ns;
+            }
+        }
+
+        /// Why a finished connection can be closed now, if it can. It lingers
+        /// for `h2_linger_ns` once the transport has taken all of its output,
+        /// so that the peer can close first. Until then only the idle timeout
+        /// applies.
+        pub fn finishedReason(slot: *ConnSlot, now_ns: i64) ?CloseReason {
+            const session = slot.h2_sess orelse return null;
+            if (!session.isFinished() or slot.tx_off < slot.tx_len or slot.filter.pendingRawBytes() > 0) return null;
+            const since = slot.h2_state.finished_ns orelse now_ns;
+            slot.h2_state.finished_ns = since;
+            if (now_ns -| since < Self.h2_linger_ns) return null;
+            return if (session.hasFailed()) .bad_request else .app_closed;
         }
 
         pub fn initSlotH2(self: *Self, idx: usize, now_ns: i64) bool {

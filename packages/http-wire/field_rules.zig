@@ -6,16 +6,23 @@
 //! body octet. Every violation is `error.Malformed`, which both protocols treat
 //! as a stream error. Nothing invalid is repaired or silently dropped, because
 //! a peer that reads the same bytes differently is how requests are smuggled.
+//! The one exception is `Message.drop_invalid`, for clients.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const framing = @import("framing.zig");
 const assert = std.debug.assert;
 
 pub const Error = error{Malformed};
 
+/// Octets examined one by one, so that tests can bound the work that a small
+/// encoding causes.
+pub threadlocal var octets_examined: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {};
+
 /// Whether `name` is a lowercase token (RFC 9113 Section 8.2.1). Pseudo-header
 /// names are not.
 pub fn isFieldName(name: []const u8) bool {
+    if (builtin.is_test) octets_examined += name.len;
     for (name) |byte| if (std.ascii.isUpper(byte)) return false;
     return framing.isFieldName(name);
 }
@@ -23,6 +30,7 @@ pub fn isFieldName(name: []const u8) bool {
 /// Whether `value` has no control octets but tab, and no space or tab at
 /// either end (RFC 9113 Section 8.2.1).
 pub fn isFieldValue(value: []const u8) bool {
+    if (builtin.is_test) octets_examined += value.len;
     if (value.len == 0) return true;
     if (isBlank(value[0]) or isBlank(value[value.len - 1])) return false;
     return framing.isFieldValue(value);
@@ -74,6 +82,11 @@ pub const Message = struct {
     /// The announced body length. It is zero when the message cannot have a body.
     content_length: ?u64 = null,
     received: u64 = 0,
+    /// For responses: drop a regular field with an invalid name or value
+    /// instead of refusing the message. Such responses are common enough that
+    /// browsers and proxies tolerate them. Uppercase names, pseudo-headers,
+    /// `content-length`, `te` and connection-specific fields stay errors.
+    drop_invalid: bool = false,
 
     pub const Method = enum { head, connect, options, other };
 
@@ -103,7 +116,8 @@ pub const Message = struct {
     /// Checks the next field of the header or trailer section.
     pub fn field(message: *Message, name: []const u8, value: []const u8) Error!Action {
         assert(message.stage != .body and message.stage != .done);
-        if (!isFieldValue(value)) return error.Malformed;
+        const valid_value = isFieldValue(value);
+        if (!valid_value and !message.drop_invalid) return error.Malformed;
         if (name.len > 0 and name[0] == ':') {
             // Pseudo-headers come first, once each, and never in trailers.
             const pseudo = Pseudo.parse(name) orelse return error.Malformed;
@@ -113,17 +127,40 @@ pub const Message = struct {
             return .keep;
         }
         if (message.stage == .pseudo) message.stage = .regular;
-        if (!isFieldName(name) or isConnectionSpecific(name)) return error.Malformed;
+        const valid_name = isFieldName(name);
+        if (!valid_name) {
+            if (!message.drop_invalid) return error.Malformed;
+            // The first invalid octet decides, as in nghttp2.
+            for (name) |byte| {
+                if (std.ascii.isUpper(byte)) return error.Malformed;
+                if (!framing.isFieldName(&.{byte})) break;
+            }
+            return .drop;
+        }
+        if (isConnectionSpecific(name)) return error.Malformed;
         if (std.mem.eql(u8, name, "te")) {
             if (!std.ascii.eqlIgnoreCase(value, "trailers")) return error.Malformed;
         }
-        if (message.stage == .trailers) return .keep;
+        // In trailers too, a length must match the body and not repeat.
         if (std.mem.eql(u8, name, "content-length")) return message.contentLength(value);
         if (message.kind == .request and std.mem.eql(u8, name, "host")) {
             if (message.has_host or !isAuthority(value)) return error.Malformed;
             message.has_host = true;
         }
-        return .keep;
+        return if (valid_value) .keep else .drop;
+    }
+
+    /// Takes the next field of a list that is over its limit, which nobody will
+    /// use. A small encoding can repeat a long field very often, so regular
+    /// fields are not examined. Pseudo-headers are: a message has few of them
+    /// before the next is an error.
+    pub fn skip(message: *Message, name: []const u8, value: []const u8) Error!void {
+        if (name.len > 0 and name[0] == ':') {
+            _ = try message.field(name, value);
+            return;
+        }
+        if (message.stage == .pseudo) message.stage = .regular;
+        if (std.mem.eql(u8, name, "host")) message.has_host = true;
     }
 
     fn pseudoField(message: *Message, pseudo: Pseudo, value: []const u8) Error!void {
@@ -192,7 +229,7 @@ pub const Message = struct {
             .response => |method| {
                 if (!message.seen.contains(.status)) return error.Malformed;
                 if (message.status < 200) {
-                    message.* = .init(message.kind);
+                    message.* = .{ .kind = message.kind, .drop_invalid = message.drop_invalid };
                     return .informational;
                 }
                 // The length then describes the body a GET would have had.
@@ -349,6 +386,74 @@ test "request heads" {
     try expectHead(request, false, &.{.{ ":method", "CONNECT" }});
 }
 
+test "a client may drop invalid regular fields and nothing else" {
+    const Expected = enum { keep, drop, malformed };
+    const cases = [_]struct { []const u8, []const u8, Expected }{
+        .{ "x", "a\x01", .drop },
+        .{ "x", "a ", .drop },
+        .{ "a b", "v", .drop },
+        .{ "", "v", .drop },
+        .{ "a B", "v", .drop },
+        .{ "x", "a", .keep },
+        .{ "X", "a", .malformed },
+        .{ "X", "a ", .malformed },
+        .{ "A b", "v", .malformed },
+        .{ "connection", "close", .malformed },
+        .{ "connection", "close ", .malformed },
+        .{ "te", "trailers ", .malformed },
+        .{ "content-length", " 5", .malformed },
+        .{ "transfer-encoding", "chunked", .malformed },
+        .{ "te", "gzip", .malformed },
+        .{ "content-length", "x", .malformed },
+        .{ ":status", "200", .malformed },
+        .{ ":path", "/", .malformed },
+        .{ ":x y", "/", .malformed },
+    };
+    for ([_]bool{ false, true }) |trailers| for (cases) |case| {
+        errdefer std.debug.print("  {s}: {s}\n", .{ case[0], case[1] });
+        // An interim response before it does not end the tolerance.
+        var message: Message = .{ .kind = .{ .response = .other }, .drop_invalid = true };
+        _ = try message.field(":status", "103");
+        _ = try message.finishHead();
+        _ = try message.field(":status", "200");
+        if (trailers) {
+            _ = try message.finishHead();
+            try message.beginTrailers();
+        }
+        const got: Expected = if (message.field(case[0], case[1])) |action| switch (action) {
+            .keep => .keep,
+            .drop => .drop,
+        } else |_| .malformed;
+        try testing.expectEqual(case[2], got);
+        if (got == .drop) {
+            // It still ends the pseudo-headers.
+            try testing.expectError(error.Malformed, message.field(":status", "200"));
+            try testing.expectEqual(null, message.content_length);
+        }
+    };
+    var message: Message = .{ .kind = .{ .response = .other }, .drop_invalid = true };
+    try testing.expectError(error.Malformed, message.field(":status", "200 "));
+    message = .{ .kind = .{ .response = .other }, .drop_invalid = true };
+    try testing.expectEqual(.drop, try message.field("x", "\n"));
+    try testing.expectError(error.Malformed, message.field(":status", "200"));
+}
+
+test "skipped fields are not examined but still count towards the head" {
+    const long: [5000]u8 = @splat('v');
+    var message: Message = .init(.{ .request = .{} });
+    for ([_]Pair{ get[0], get[1], get[3] }) |pair| try message.skip(pair[0], pair[1]);
+    const before = octets_examined;
+    for (0..100) |_| try message.skip("x", &long);
+    try message.skip(&long, "a\nb");
+    try testing.expectEqual(before, octets_examined);
+    var other = message;
+    try testing.expectError(error.Malformed, other.finishHead());
+    try message.skip("host", "example.com");
+    other = message;
+    try testing.expectError(error.Malformed, other.skip(":authority", "example.com"));
+    try testing.expectEqual(.final, try message.finishHead());
+}
+
 test "extended CONNECT is accepted only when advertised" {
     const fields = [_]Pair{ .{ ":method", "CONNECT" }, .{ ":protocol", "websocket" }, get[1], get[2], get[3] };
     try expectHead(.{ .request = .{ .extended_connect = true } }, true, &fields);
@@ -395,6 +500,18 @@ test "informational responses, bodies and trailers" {
     _ = try message.field("content-length", "5");
     _ = try message.finishHead();
     try testing.expectError(error.Malformed, message.data(6));
+
+    // A length in the trailers is held to the same rules.
+    for ([_]?[]const u8{ null, "5" }) |length| for ([_][]const u8{ "5", "4", "x" }) |trailer| {
+        message = .init(.{ .response = .other });
+        _ = try message.field(":status", "200");
+        if (length) |value| _ = try message.field("content-length", value);
+        _ = try message.finishHead();
+        try message.data(5);
+        try message.beginTrailers();
+        const result = if (message.field("content-length", trailer)) |_| message.finish() else |err| err;
+        if (length == null and trailer[0] == '5') try result else try testing.expectError(error.Malformed, result);
+    };
 }
 
 test "responses without a body ignore the length that a GET would have" {

@@ -148,6 +148,7 @@ pub const H2cClient = struct {
             },
             .streams_max = 1,
             .auto_credit = false,
+            .drop_invalid_fields = true,
             // `resp_hdr_lines` is the limit on response fields. These only
             // bound the work before it is reached.
             .field_bytes_max = wire.header_bytes_max + 256,
@@ -230,10 +231,7 @@ pub const H2cClient = struct {
         const sess = self.sess orelse return;
         self.compactTx();
         while (self.tx_len < self.tx_buf.len) {
-            const bytes = sess.output(self) catch {
-                self.session_closed = true;
-                return error.H2ProtocolError;
-            };
+            const bytes = sess.output(self) catch return self.endSession() catch error.H2ProtocolError;
             if (bytes.len == 0) break;
             const len = @min(bytes.len, self.tx_buf.len - self.tx_len);
             @memcpy(self.tx_buf[self.tx_len..][0..len], bytes[0..len]);
@@ -269,15 +267,16 @@ pub const H2cClient = struct {
         const sess = self.sess orelse return error.H2SessionClosed;
         if (bytes.len == 0) return;
         var input = bytes;
-        while (sess.receive(&input) catch {
-            self.session_closed = true;
-            return error.InvalidResponse;
-        }) |event| try self.onEvent(event);
-        if (sess.hasFailed()) {
-            self.session_closed = true;
-            return error.InvalidResponse;
-        }
+        while (sess.receive(&input) catch return self.endSession()) |event| try self.onEvent(event);
+        if (sess.hasFailed()) try self.endSession();
         try self.drainTx();
+    }
+
+    /// The connection is of no more use. A response that was complete before
+    /// it broke still is.
+    fn endSession(self: *Self) error{InvalidResponse}!void {
+        self.session_closed = true;
+        if (!self.resp_end_stream or self.resp_head_err) return error.InvalidResponse;
     }
 
     pub fn reqAvailableSpace(self: *const Self) usize {
@@ -416,8 +415,8 @@ pub const H2cClient = struct {
                 self.stream_closed = true;
                 self.stream_rst_code = closed.code;
             },
-            .goaway => self.session_closed = true,
-            .reset, .end_sent, .settings_acknowledged => {},
+            // `canReuse` asks the session about GOAWAY.
+            .goaway, .reset, .end_sent, .settings_acknowledged => {},
         }
     }
 
@@ -734,6 +733,89 @@ test "an origin's PING frames are limited by rate and not by the age of its conn
         } else {};
         if (slow) try result else try std.testing.expectError(error.InvalidResponse, result);
     }
+}
+
+/// A client that has sent one request, and SETTINGS from its origin.
+fn requestForTest(client: *H2cClient) !void {
+    try client.initSession();
+    try client.submitRequest("GET / HTTP/1.1\r\nHost: origin\r\n\r\n", false, false);
+    client.advanceTx(client.txPending().len);
+    try client.feedRx("\x00\x00\x00\x04\x00\x00\x00\x00\x00");
+}
+
+test "an invalid field from an origin is dropped and the response delivered" {
+    const Case = struct { []const u8, []const u8 };
+    for ([_]Case{
+        .{ "\x00\x01x\x02a ", "HTTP/1.1 200 OK\r\nz: 1\r\n\r\n" },
+        .{ "\x00\x01x\x02a\x01", "HTTP/1.1 200 OK\r\nz: 1\r\n\r\n" },
+        .{ "\x00\x01x\x02ab", "HTTP/1.1 200 OK\r\nx: ab\r\nz: 1\r\n\r\n" },
+        // Uppercase, and a field of HTTP/1.1.
+        .{ "\x00\x01X\x02ab", "" },
+        .{ "\x00\x07upgrade\x01x", "" },
+    }) |case| {
+        errdefer std.debug.print("case: {x}\n", .{case[0]});
+        var client: H2cClient = .{};
+        defer client.deinit();
+        try requestForTest(&client);
+        const tail = "\x00\x01z\x011";
+        try client.feedRx(&.{ 0, 0, @intCast(1 + case[0].len + tail.len), 1, 5, 0, 0, 0, 1, 0x88 });
+        try client.feedRx(case[0]);
+        try client.feedRx(tail);
+        const delivered = case[1].len > 0;
+        try std.testing.expectEqual(delivered, client.resp_headers_done);
+        try std.testing.expectEqual(if (delivered) h2.ErrorCode.no_error else .protocol_error, client.stream_rst_code);
+        if (delivered) try std.testing.expectEqualStrings(case[1], client.responseHead(.GET).raw_head);
+        try std.testing.expectEqual(delivered, client.canReuse());
+    }
+}
+
+test "a complete response is used even if its connection breaks in the same read" {
+    const head = "\x00\x00\x01\x01\x04\x00\x00\x00\x01\x88";
+    const bad_ping = "\x00\x00\x08\x06\x00\x00\x00\x00\x0112345678";
+    const flood: [1100][17]u8 = @splat("\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678".*);
+    for ([_][]const u8{ bad_ping, @ptrCast(&flood) }) |breaks| for ([_]bool{ true, false }) |complete| {
+        var client: H2cClient = .{};
+        defer client.deinit();
+        try requestForTest(&client);
+        var input: [20_000]u8 = undefined;
+        const data = if (complete) "\x00\x00\x02\x00\x01\x00\x00\x00\x01ok" else "\x00\x00\x02\x00\x00\x00\x00\x00\x01ok";
+        const bytes = try std.fmt.bufPrint(&input, "{s}{s}{s}", .{ head, data, breaks });
+        const result = client.feedRx(bytes);
+        try std.testing.expect(!client.canReuse());
+        if (!complete) {
+            try std.testing.expectError(error.InvalidResponse, result);
+            continue;
+        }
+        try result;
+        try std.testing.expectEqualStrings("ok", client.rxPending());
+        try std.testing.expectEqual(200, client.responseHead(.GET).status);
+        // The relay goes on with the connection until it has delivered these.
+        client.consumeRespBody(2);
+        try client.drainTx();
+        try client.feedRx("more");
+    };
+}
+
+test "an origin connection that is closing is not used again" {
+    for ([_]bool{ true, false }) |closing| {
+        var client: H2cClient = .{};
+        defer client.deinit();
+        try requestForTest(&client);
+        if (closing) try client.feedRx("\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00");
+        try client.feedRx("\x00\x00\x01\x01\x05\x00\x00\x00\x01\x88");
+        try std.testing.expect(client.resp_headers_done and client.stream_closed);
+        try std.testing.expectEqual(!closing, client.canReuse());
+    }
+}
+
+test "a cancelled request is reset at the origin" {
+    var client: H2cClient = .{};
+    defer client.deinit();
+    try requestForTest(&client);
+    client.advanceTx(client.txPending().len);
+    client.cancelStream();
+    try std.testing.expectEqualStrings("\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x08", client.txPending());
+    try std.testing.expect(!client.canReuse());
 }
 
 test "origin_h2c surfaces 100 Continue, accurate reason phrases, preserves long header names, and zeroes buffers" {

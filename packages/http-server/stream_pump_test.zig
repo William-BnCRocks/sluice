@@ -2625,10 +2625,71 @@ test "an HTTP/2 connection error is answered with GOAWAY and closes the connecti
     try std.testing.expect(!rig.pump.slots[0].hasAnyActiveH2Stream());
     // Closing now could lose the GOAWAY. More input does not extend the wait.
     _ = try rig.pump.feedRaw(rig.conn_id, "\x00\x00\x00\x04\x01\x00\x00\x00\x00", 500);
+    try std.testing.expectEqual(0, rig.pump.tick(31));
     try std.testing.expectEqual(0, rig.pump.tick(30 + H2Rig.Pump.h2_linger_ns));
     try std.testing.expectEqual(1, rig.pump.tick(31 + H2Rig.Pump.h2_linger_ns));
     try std.testing.expectEqual(0, rig.pump.activeCount());
     try std.testing.expect(rig.pump.pollEvent().? == .closed);
+}
+
+test "a finished HTTP/2 connection keeps output that its peer has not read" {
+    if (comptime !build_options.enable_h2) return;
+    const linger = H2Rig.Pump.h2_linger_ns;
+    const idle = 60 * linger;
+    const body: [15_000]u8 = @splat('b');
+    const Case = enum { graceful, too_many_cancels, connection_error };
+    for (std.enums.values(Case)) |case| for ([_]bool{ true, false }) |reads| {
+        errdefer std.debug.print("case: {t}, reads: {}\n", .{ case, reads });
+        // Input without an open stream also starts the timeout for a request.
+        var rig: H2Rig = try .init(.{ .enable_h2 = true, .idle_timeout_ns = idle, .request_timeout_ns = 0 }, .{}, false);
+        defer rig.deinit();
+        const slot = &rig.pump.slots[0];
+        const id = try rig.client.request("GET", "/", .{});
+        try rig.exchange(30);
+        const event = rig.pump.pollEvent().?.http_request;
+        if (case == .too_many_cancels) for (0..60) |_| {
+            const cancelled = rig.client.request("GET", "/", .{}) catch break;
+            try rig.client.session.reset(@intCast(cancelled), .cancel);
+            try rig.exchange(30);
+            while (rig.pump.pollEvent()) |_| {}
+        } else return error.NoGoaway;
+        try rig.pump.respondStream(rig.conn_id, event.stream_id, &.{ .status = 200, .body = .{ .slice = &body } });
+        switch (case) {
+            .graceful => {
+                try slot.h2_sess.?.goAway(@intCast(id), .no_error);
+                H2Rig.Pump.h2_ops.flushH2Tx(rig.pump, slot);
+            },
+            .too_many_cancels => {},
+            .connection_error => _ = try rig.pump.feedRaw(rig.conn_id, "\x00\x00\x08\x06\x00\x00\x00\x00\x0112345678", 30),
+        }
+        const response_len = if (case == .connection_error) 1 else body.len;
+        try std.testing.expect(slot.tx_len - slot.tx_off + slot.filter.pendingRawBytes() >= response_len);
+
+        // The wait begins when the transport has taken everything.
+        for ([_]i64{ 31, 31 + linger, 29 + idle }) |now| try std.testing.expectEqual(0, rig.pump.tick(now));
+        var closed_ns = 30 + idle;
+        if (reads) {
+            const read_ns = 31 + 2 * linger;
+            try rig.exchange(read_ns);
+            try std.testing.expectEqual(0, rig.pump.tick(read_ns));
+            if (case != .connection_error) try std.testing.expectEqualSlices(u8, &body, rig.client.exchange(id).body.items);
+            closed_ns = read_ns + linger;
+        }
+        try std.testing.expectEqual(0, rig.pump.tick(closed_ns - 1));
+        if (reads) {
+            // Output can also wait in the filter alone.
+            var octet: [1]u8 = undefined;
+            try std.testing.expectEqual(1, slot.filter.writePlainPartial("x"));
+            try std.testing.expectEqual(0, rig.pump.tick(closed_ns));
+            try std.testing.expectEqual(1, slot.filter.drainRaw(&octet));
+        }
+        try std.testing.expectEqual(1, rig.pump.tick(closed_ns));
+        const reason: CloseReason = if (!reads) .idle_timeout else if (case == .connection_error) .bad_request else .app_closed;
+        const closed = while (rig.pump.pollEvent()) |next| {
+            if (next == .closed) break next.closed;
+        } else return error.NotClosed;
+        try std.testing.expectEqual(reason, closed.reason);
+    };
 }
 
 test "input after an HTTP/2 connection error does not keep a peer that never reads" {

@@ -2,6 +2,7 @@ const std = @import("std");
 const h2 = @import("h2_session.zig");
 const hpack = @import("hpack.zig");
 const frame = @import("h2_frame.zig");
+const field_rules = @import("field_rules.zig");
 const testing = std.testing;
 const Session = h2.Session;
 const Event = h2.Event;
@@ -646,6 +647,7 @@ test "a list over the limit is reported as such and leaves the tables in step" {
         .{ .{ .fields_max = 5 }, &(get ++ .{entry} ++ .{entry}), " x:5 request1/end/large" },
         .{ .{ .fields_max = 6 }, &(get ++ .{entry} ++ .{entry}), " x:5 x:5 request1/end" },
         .{ .{ .field_bytes_max = 4096 }, &(get ++ .{Field{ .name = "y", .value = long[0..4096] }} ++ .{entry}), " y:4095+ request1/end/large" },
+        .{ .{ .field_bytes_max = 4096 }, &(get ++ @as([2]Field, @splat(.{ .name = "y", .value = long[0..4096] })) ++ .{entry}), " y:4095+ request1/end/large" },
         .{ .{ .field_bytes_max = 4097 }, &(get ++ .{Field{ .name = "y", .value = long[0..4096] }} ++ .{entry}), " y:4096 x:5 request1/end" },
     };
     for (cases) |case| {
@@ -672,29 +674,82 @@ test "a list over the limit is reported as such and leaves the tables in step" {
     try pair.expect("head1 :method:3 :scheme:5 :authority:11 :path:4096+ request1/end/large");
 }
 
-test "a small encoding cannot expand without bound" {
-    var pair: Pair = try .server(.{ .header_list_max = 64 * 1024 });
-    defer pair.deinit();
-    // One entry of 4000 octets, then a reference to it per octet of the block.
-    var block: [16_000]u8 = @splat(0xbe);
-    var len: usize = 3;
-    @memcpy(block[0..3], "\x82\x87\x84");
-    block[len] = 0x40;
-    len += 1;
-    len += @import("prefix_coding.zig").encodeString(7, 0, "x", block[len..]);
-    len += @import("prefix_coding.zig").encodeString(7, 0, &@as([4000]u8, @splat(1)), block[len..]);
-    @memset(block[4..len], 0);
-    len = 4;
-    len += @import("prefix_coding.zig").encodeString(7, 0, "x", block[len..]);
-    len += @import("prefix_coding.zig").encodeString(7, 0, &@as([4000]u8, @splat('v')), block[len..]);
-    block[2] = 0x84;
-    @memset(block[len..], 0xbe);
-    try pair.wire.add(.headers, frame.flag.end_headers, 1, &block);
-    pair.subject.log_fields = true;
-    try pair.run();
-    // At most 64 KiB of the 45 MiB reaches the application.
-    try testing.expectEqual(16, std.mem.count(u8, pair.subject.log.items, "x:4000"));
-    try testing.expect(std.mem.endsWith(u8, pair.subject.log.items, "RST1=protocol_error closed1=protocol_error"));
+test "a small encoding costs no more than the limit on its list" {
+    const strings = @import("prefix_coding.zig");
+    const Attack = struct { []const u8, enum { request, refused, ignored, reset }, []const u8 };
+    const cases = [_]Attack{
+        .{ "a request over the limit", .request, "head3 request3/end/large" },
+        .{ "a request over the stream limit", .refused, "RST3=refused_stream" },
+        .{ "a request after GOAWAY", .ignored, "" },
+        .{ "a request that was reset", .reset, "head3 RST3=protocol_error closed3=protocol_error" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case[0]});
+        var wire: Wire = try .init();
+        defer wire.deinit();
+        var subject: Subject = try .init(.server, .{ .streams_max = if (case[1] == .refused) 1 else 3 });
+        defer subject.deinit();
+        try wire.raw(frame.client_preface);
+        try wire.settings(&.{});
+        try wire.head(1, &get, true);
+        try subject.feed(wire.bytes.items);
+        if (case[1] == .ignored) try subject.session.goAway(1, .no_error);
+        try subject.drain();
+        subject.log.clearRetainingCapacity();
+
+        // One entry of 4000 octets, then a reference to it per octet, in the
+        // largest section that is accepted.
+        var payload: [frame.payload_len_min_limit]u8 = @splat(0xbe);
+        var len: usize = 0;
+        for ([_][]const u8{ "\x82\x87\x84\x41\x01a", if (case[1] == .reset) "\x00\x01A\x00" else "", "\x40" }) |part| {
+            @memcpy(payload[len..][0..part.len], part);
+            len += part.len;
+        }
+        len += strings.encodeString(7, 0, "x", payload[len..]);
+        len += strings.encodeString(7, 0, &@as([4000]u8, @splat('v')), payload[len..]);
+        wire.bytes.clearRetainingCapacity();
+        try wire.add(.headers, frame.flag.end_stream, 3, &payload);
+        @memset(&payload, 0xbe);
+        for (1..9) |index| try wire.add(.continuation, if (index == 8) frame.flag.end_headers else 0, 3, &payload);
+
+        const before = field_rules.octets_examined;
+        try subject.feed(wire.bytes.items);
+        const examined = field_rules.octets_examined - before;
+        try subject.drain();
+        try subject.expect(case[2]);
+        // The list is 590 MB long. Without a stream none of it matters.
+        const limit: u64 = switch (case[1]) {
+            .request => (h2.Options{}).header_list_max,
+            .refused, .ignored => 0,
+            .reset => 100,
+        };
+        try testing.expect(examined <= limit);
+        try testing.expect(case[1] != .request or examined > limit / 2);
+        // The compression state is still in step.
+        if (case[1] == .ignored or case[1] == .refused) continue;
+        wire.bytes.clearRetainingCapacity();
+        try wire.add(.headers, frame.flag.end_headers | frame.flag.end_stream, 5, "\x82\x87\x84\x41\x01a\xbf");
+        subject.log_fields = true;
+        try subject.feed(wire.bytes.items);
+        try subject.expect("head5 :method:3 :scheme:5 :path:1 :authority:1 x:4000 request5/end");
+    }
+}
+
+test "a list over the limit is refused as such whatever follows the limit" {
+    const filler: Field = .{ .name = "x", .value = "12345" };
+    const cases = [_]struct { []const Field, []const u8 }{
+        // Fields that the head needs, and ones that would break a small list.
+        .{ &(get[0..2].* ++ [_]Field{ get[3], filler, .{ .name = "host", .value = "a" } }), " request1/end/large" },
+        .{ &(get[0..3].* ++ [_]Field{ get[3], filler, .{ .name = "x", .value = "a\nb" } }), " request1/end/large" },
+        .{ &(get ++ [_]Field{ filler, .{ .name = ":path", .value = "/" } }), " RST1=protocol_error closed1=protocol_error" },
+    };
+    for (cases) |case| {
+        var pair: Pair = try .server(.{ .fields_max = 3 });
+        defer pair.deinit();
+        try pair.wire.head(1, case[0], true);
+        try pair.run();
+        try testing.expectEqualStrings(case[1], pair.subject.log.items["head1".len..]);
+    }
 }
 
 test "too many streams are refused before the limit is acknowledged and an error after" {
@@ -881,6 +936,21 @@ test "a peer that sends without reading reaches the control frame limit" {
     for (0..100) |_| try pair.wire.add(.ping, 0, 0, "12345678");
     try pair.subject.feed(pair.wire.bytes.items);
     try testing.expectError(error.OutputFlood, pair.subject.feed(pair.wire.bytes.items[0 .. frame.header_len + 8]));
+}
+
+test "a control frame that could not be queued ends the connection later" {
+    var pair: Pair = try .server(.{ .control_frames_max = 100 });
+    defer pair.deinit();
+    const session = pair.subject.session;
+    try pair.wire.head(1, &get, true);
+    try pair.run();
+    for (0..100) |_| try pair.wire.add(.ping, 0, 0, "12345678");
+    try pair.subject.feed(pair.wire.bytes.items);
+    // A caller may be unable to report this, and the queue may drain.
+    try testing.expectError(error.OutputFlood, session.reset(1, .cancel));
+    session.sent(100 * (frame.header_len + 8));
+    try testing.expectError(error.OutputFlood, session.output(&pair.subject.bodies));
+    try testing.expectError(error.OutputFlood, pair.subject.feed(""));
 }
 
 test "settings frames are limited in entries and unknown ones ignored" {
@@ -1322,6 +1392,23 @@ test "a client refuses responses that break a rule" {
     try head.wire.head(1, &ok, false);
     try head.wire.add(.data, 0, 1, "x");
     try head.expect("head1 response1 RST1=protocol_error closed1=protocol_error");
+}
+
+test "a client can be told to drop invalid fields" {
+    const bad: Field = .{ .name = "x", .value = "a\x01" };
+    var pair: Pair = try .client(.{ .drop_invalid_fields = true }, "GET");
+    defer pair.deinit();
+    pair.subject.log_fields = true;
+    try pair.wire.head(1, &.{ .{ .name = ":status", .value = "103" }, bad }, false);
+    try pair.wire.head(1, &.{ ok[0], bad, .{ .name = "a b", .value = "" }, .{ .name = "y", .value = "z" } }, false);
+    try pair.wire.head(1, &.{ bad, .{ .name = "sum", .value = "7" } }, true);
+    try pair.expect("head1 :status:3 interim1 head1 :status:3 y:1 response1 head1 sum:1 trailers1/end closed1=no_error");
+    for ([_]Field{ .{ .name = "X", .value = "a" }, .{ .name = "upgrade", .value = "h2c" }, ok[0] }) |field| {
+        var other: Pair = try .client(.{ .drop_invalid_fields = true }, "GET");
+        defer other.deinit();
+        try other.wire.head(1, &.{ ok[0], bad, field }, true);
+        try other.expect("head1 RST1=protocol_error closed1=protocol_error");
+    }
 }
 
 test "a server cannot push or open streams" {
