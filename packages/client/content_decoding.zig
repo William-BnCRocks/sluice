@@ -101,6 +101,15 @@ const Wire = struct {
         self.pending = self.pending[n..];
         return n;
     }
+
+    /// Notices cancellation and time limits while buffered data is decoded.
+    fn check(r: *Reader) error{ReadFailed}!void {
+        const self: *Wire = @alignCast(@fieldParentPtr("reader", r));
+        self.blocks.transport.checkActive() catch |err| {
+            self.err = err;
+            return error.ReadFailed;
+        };
+    }
 };
 
 /// Decodes the rest of the message body into `writer` and returns the number of
@@ -120,6 +129,7 @@ pub fn writeDecoded(
     };
     const decoder = try content_coding.Decoder.create(decoding.gpa, &wire.reader, codings.slice(), decoding.options);
     defer decoder.destroy();
+    decoder.check = Wire.check;
     var written: u64 = 0;
     while (true) {
         const left = limit - written;
@@ -129,7 +139,8 @@ pub fn writeDecoded(
         const n = decoder.reader.stream(if (left == 0) &probe else writer, .limited64(@max(left, 1))) catch |err| switch (err) {
             error.EndOfStream => break,
             error.WriteFailed => |e| return e,
-            error.ReadFailed => return switch (decoder.err.?) {
+            // `wire.err` comes first, so that a cancellation is never lost.
+            error.ReadFailed => return wire.err orelse switch (decoder.err.?) {
                 error.OutputLimitExceeded => error.PayloadTooLarge,
                 error.ExpansionLimitExceeded => error.ContentExpansionTooLarge,
                 error.WindowLimitExceeded => error.ContentWindowTooLarge,
@@ -138,13 +149,14 @@ pub fn writeDecoded(
                 error.ChecksumMismatch => error.ContentChecksumMismatch,
                 error.TrailingData => error.ContentTrailingData,
                 error.OutOfMemory => |e| e,
-                error.ReadFailed => wire.err.?,
+                error.ReadFailed => unreachable, // sets `wire.err`
             },
         };
         if (n > left) return error.PayloadTooLarge;
         written += n;
         if (n != 0) try wire.blocks.transport.checkActive();
     }
+    try wire.blocks.transport.checkActive();
     result.* = .{ .codings = codings.*, .wire_bytes = wire.blocks.written };
     return written;
 }

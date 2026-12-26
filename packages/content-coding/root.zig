@@ -133,6 +133,13 @@ pub const Decoder = struct {
     gpa: Allocator,
     options: Options,
     source: Source,
+    /// Called with the source that was passed to `create`, to stop decoding for
+    /// a reason outside the body, such as a deadline. Set it before the first
+    /// read. It runs before every read from the source and every decoding step,
+    /// also while they give no output, as empty blocks, padding and skippable
+    /// frames do. Between two calls each coding uses at most about 128 KiB of
+    /// input and gives as much output. Its error ends decoding with `ReadFailed`.
+    check: ?*const fn (source: *Reader) error{ReadFailed}!void = null,
     /// `layers[0]` reads the source.
     layers: [codings_max]*Layer = undefined,
     layers_len: u8 = 0,
@@ -150,7 +157,7 @@ pub const Decoder = struct {
             .options = options,
             .source = undefined,
         };
-        self.source.init(source);
+        self.source.init(self, source);
         errdefer self.destroy();
         var input = &self.source.reader;
         var left = codings.len;
@@ -200,11 +207,13 @@ pub const Decoder = struct {
 /// Buffers and counts the encoded input.
 const Source = struct {
     reader: Reader,
+    decoder: *const Decoder,
     inner: *Reader,
     received: u64,
     buffer: [input_buffer_bytes]u8,
 
-    fn init(self: *Source, inner: *Reader) void {
+    fn init(self: *Source, decoder: *const Decoder, inner: *Reader) void {
+        self.decoder = decoder;
         self.inner = inner;
         self.received = 0;
         self.reader = .{ .vtable = &.{ .stream = stream }, .buffer = &self.buffer, .seek = 0, .end = 0 };
@@ -212,9 +221,14 @@ const Source = struct {
 
     fn stream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
         const self: *Source = @alignCast(@fieldParentPtr("reader", r));
+        try self.runCheck();
         const n = try self.inner.stream(w, limit);
         self.received += n;
         return n;
+    }
+
+    fn runCheck(self: *Source) error{ReadFailed}!void {
+        if (self.decoder.check) |check| try check(self.inner);
     }
 };
 
@@ -287,6 +301,7 @@ const Layer = struct {
 
     /// Decodes some input. All earlier output has been delivered.
     fn advance(self: *Layer) Error!void {
+        try self.decoder.source.runCheck();
         const options = &self.decoder.options;
         if (self.produced == 0 and self.state != .end) {
             // A body without any bytes is an empty body in every coding.

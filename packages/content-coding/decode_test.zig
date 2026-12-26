@@ -416,6 +416,79 @@ test "a failing source is not a truncated body" {
     }
 }
 
+/// Source that counts the calls of `Decoder.check` and fails one of them.
+const Checked = struct {
+    reader: Reader,
+    data: Reader,
+    calls: usize = 0,
+    fail_at: usize = std.math.maxInt(usize),
+
+    fn init(data: []const u8) Checked {
+        return .{ .reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 }, .data = .fixed(data) };
+    }
+
+    fn stream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+        const self: *Checked = @alignCast(@fieldParentPtr("reader", r));
+        return self.data.stream(w, limit);
+    }
+
+    fn check(r: *Reader) error{ReadFailed}!void {
+        const self: *Checked = @alignCast(@fieldParentPtr("reader", r));
+        self.calls += 1;
+        if (self.calls >= self.fail_at) return error.ReadFailed;
+    }
+};
+
+test "work without output is interrupted" {
+    const size = 1 << 20;
+    const body = try testing.allocator.alloc(u8, size);
+    defer testing.allocator.free(body);
+    const empty_gzip = [_]u8{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255, 3, 0 } ++ zeros(8);
+    for ([_]struct { []const u8, Coding }{
+        .{ &.{ 0, 0, 0, 0xff, 0xff }, .deflate }, // empty stored blocks
+        .{ &empty_gzip, .gzip },
+        .{ "\x50\x2a\x4d\x18\x00\x00\x00\x00", .zstd }, // empty skippable frames
+        .{ "\x28\xb5\x2f\xfd\x20\x00\x01\x00\x00", .zstd }, // empty frames
+    }) |case| {
+        for (body, 0..) |*byte, i| byte.* = case[0][i % case[0].len];
+        for ([_]usize{ 1, 5 }) |fail_at| {
+            var input: Checked = .init(body);
+            input.fail_at = fail_at;
+            const decoder: *Decoder = try .create(testing.allocator, &input.reader, &.{case[1]}, .{});
+            defer decoder.destroy();
+            decoder.check = Checked.check;
+            try testing.expectError(error.ReadFailed, decoder.reader.discardRemaining());
+            try testing.expectEqual(error.ReadFailed, decoder.err.?);
+            try testing.expectEqual(fail_at, input.calls);
+            try testing.expect(input.data.seek <= fail_at * 16 * 1024);
+        }
+    }
+}
+
+test "work between codings is interrupted" {
+    // An empty gzip member and 128 MiB of zero padding, in 4 KiB of zstd.
+    const runs = 1024;
+    const member = [_]u8{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255, 3, 0 } ++ zeros(8);
+    const run = [_]u8{ 0x02, 0x00, 0x10, 0 }; // 128 KiB
+    const encoded = "\x28\xb5\x2f\xfd\x00\x38" ++ [_]u8{ member.len << 3, 0, 0 } ++ member ++ @as([4 * runs]u8, @bitCast(@as([runs][4]u8, @splat(run)))) ++ "\x01\x00\x00";
+    const options: Options = .{ .max_output_bytes = 1 << 30, .max_expansion = 0 };
+    for ([_]usize{ std.math.maxInt(usize), 100 }) |fail_at| {
+        var input: Checked = .init(encoded);
+        input.fail_at = fail_at;
+        const decoder: *Decoder = try .create(testing.allocator, &input.reader, &.{ .gzip, .zstd }, options);
+        defer decoder.destroy();
+        decoder.check = Checked.check;
+        if (decoder.reader.discardRemaining()) |n| {
+            try testing.expectEqual(0, n);
+            try testing.expect(input.calls > runs);
+        } else |err| {
+            try testing.expectEqual(error.ReadFailed, err);
+            try testing.expectEqual(fail_at, input.calls);
+        }
+        try testing.expectEqual(fail_at > runs, decoder.err == null);
+    }
+}
+
 fn decodeWith(gpa: std.mem.Allocator, encoded: []const u8, codings: []const Coding) !void {
     const out = try content_coding.decodeAlloc(gpa, encoded, codings, .{});
     gpa.free(out);

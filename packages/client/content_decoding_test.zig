@@ -426,9 +426,19 @@ test "trailing data can be skipped" {
 const Script = struct {
     data: []const u8,
     size: usize,
+    /// Cancels the exchange when a read has returned the end of the stream.
+    cancel_at_end: bool = false,
+    ended: bool = false,
+    checks: usize = 0,
 
     fn transport(self: *Script) root.Transport {
-        return .{ .ctx = self, .writeAllFn = write, .readFn = read };
+        return .{ .ctx = self, .writeAllFn = write, .readFn = read, .checkActiveFn = checkActive };
+    }
+
+    fn checkActive(ctx: *anyopaque) anyerror!void {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        self.checks += 1;
+        if (self.cancel_at_end and self.ended) return error.Canceled;
     }
 
     fn write(_: *anyopaque, _: []const u8) anyerror!void {}
@@ -438,9 +448,127 @@ const Script = struct {
         const n = @min(buf.len, self.size, self.data.len);
         @memcpy(buf[0..n], self.data[0..n]);
         self.data = self.data[n..];
+        if (n == 0) self.ended = true;
         return n;
     }
 };
+
+test "a cancellation after the last output is reported" {
+    // The read that finds the end of the stream follows the gzip footer.
+    const message = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n" ++ hello_gz;
+    for ([_]bool{ false, true }) |cancel| {
+        var script: Script = .{ .data = message, .size = 4096, .cancel_at_end = cancel };
+        var scratch: [1024]u8 = undefined;
+        var response_buf: [1024]u8 = undefined;
+        const result = root.executeOnTransport(script.transport(), .{ .content_decoding = .{ .gpa = testing.allocator } }, &scratch, &response_buf);
+        if (cancel) try testing.expectError(error.Canceled, result) else try testing.expectEqualStrings(hello, (try result).body);
+        try testing.expect(script.ended);
+    }
+}
+
+test "activity is checked while received data gives no output" {
+    // An empty gzip member and 8 MiB of zero padding, in 128 KiB runs of zstd.
+    const runs = 64;
+    const member = [_]u8{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255, 3, 0 } ++ @as([8]u8, @splat(0));
+    const run = [_]u8{ 0x02, 0x00, 0x10, 0 };
+    const body = "\x28\xb5\x2f\xfd\x00\x38" ++ [_]u8{ member.len << 3, 0, 0 } ++ member ++ @as([4 * runs]u8, @bitCast(@as([runs][4]u8, @splat(run)))) ++ "\x01\x00\x00";
+    const message = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Encoding: gzip, zstd\r\nContent-Length: {d}\r\n\r\n", .{body.len}) ++ body;
+    var script: Script = .{ .data = message, .size = 4096 };
+    var scratch: [1024]u8 = undefined;
+    var response_buf: [1024]u8 = undefined;
+    const response = try root.executeOnTransport(script.transport(), .{
+        .content_decoding = .{ .gpa = testing.allocator, .options = .{ .max_expansion = 0 } },
+    }, &scratch, &response_buf);
+    try testing.expectEqual(0, response.body.len);
+    try testing.expectEqual(body.len, response.decoded.?.wire_bytes);
+    try testing.expect(script.checks > runs);
+}
+
+/// Writer that holds the first piece of a body until the exchange has to end,
+/// as slow decoding of received data would.
+const Holding = struct {
+    writer: Io.Writer,
+    until: enum { canceled, deadline },
+    entered: Io.Event = .unset,
+    written: usize = 0,
+
+    const total_timeout_ms = 60;
+
+    fn init(until: @FieldType(Holding, "until")) Holding {
+        return .{ .writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } }, .until = until };
+    }
+
+    fn sink(self: *Holding) root.ResponseSink {
+        return .{ .ctx = self, .selectWriter = select };
+    }
+
+    fn select(ctx: *anyopaque, _: *const root.ResponseHead) anyerror!*Io.Writer {
+        const self: *Holding = @ptrCast(@alignCast(ctx));
+        return &self.writer;
+    }
+
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const self: *Holding = @alignCast(@fieldParentPtr("writer", w));
+        const io = testing.io;
+        const n = Io.Writer.countSplat(data, splat);
+        const first = self.written == 0;
+        self.written += n;
+        if (!first) return n;
+        self.entered.set(io);
+        switch (self.until) {
+            // Leaves the request pending for the client to notice.
+            .canceled => while (true) {
+                io.checkCancel() catch {
+                    io.recancel();
+                    break;
+                };
+                std.atomic.spinLoopHint();
+            },
+            // Hides the request, so that only the clock tells.
+            .deadline => {
+                _ = io.swapCancelProtection(.blocked);
+                const start = Io.Clock.awake.now(io);
+                while (start.durationTo(Io.Clock.awake.now(io)).toMilliseconds() <= total_timeout_ms) std.atomic.spinLoopHint();
+            },
+        }
+        return n;
+    }
+};
+
+test "fetch ends at the total timeout while it decodes received data" {
+    for ([_]Holding{ .init(.canceled), .init(.deadline) }) |initial| {
+        var holding = initial;
+        var origin: Origin = undefined;
+        try origin.start("200 OK", "Content-Encoding: gzip\r\n", hello_gz, .fixed);
+        defer origin.finish();
+        var response_buf: [1024]u8 = undefined;
+        try testing.expectError(error.TotalTimeout, origin.fetch(.{
+            .content_decoding = .{},
+            .response_sink = holding.sink(),
+            .total_timeout_ms = Holding.total_timeout_ms,
+        }, &response_buf));
+        // Nothing was decoded after it.
+        try testing.expectEqual(1, holding.written);
+    }
+}
+
+test "canceling the caller ends a fetch that decodes received data" {
+    const io = testing.io;
+    var holding: Holding = .init(.canceled);
+    var origin: Origin = undefined;
+    try origin.start("200 OK", "Content-Encoding: gzip\r\n", hello_gz, .fixed);
+    defer origin.finish();
+    var response_buf: [1024]u8 = undefined;
+    var task = try io.concurrent(Origin.fetch, .{ &origin, root.FetchOptions{
+        .content_decoding = .{},
+        .response_sink = holding.sink(),
+        .total_timeout_ms = 0,
+        .read_timeout_ms = 0,
+    }, &response_buf });
+    holding.entered.waitUncancelable(io);
+    try testing.expectError(error.Canceled, task.cancel(io));
+    try testing.expectEqual(1, holding.written);
+}
 
 test "a connection that ends early is incomplete and not a coding error" {
     const head = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n", .{hello_gz.len});

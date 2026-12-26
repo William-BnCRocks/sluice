@@ -411,7 +411,17 @@ const Exchange = struct {
             .writeUploadFn = writeUpload,
             .readFn = read,
             .readAvailableFn = readAvailable,
+            .checkActiveFn = checkActive,
         };
+    }
+
+    /// Ends work on data that has already arrived. The caller of `fetch` cancels
+    /// this task when a time limit expires and then reports which one it was.
+    /// The clock covers an `io` that cannot run the caller in the meantime.
+    fn checkActive(ctx: *anyopaque) anyerror!void {
+        const self: *Exchange = @ptrCast(@alignCast(ctx));
+        try self.io.checkCancel();
+        if (now(self.io) >= self.limits.total) return error.TotalTimeout;
     }
 
     fn writeAll(ctx: *anyopaque, data: []const u8) anyerror!void {
