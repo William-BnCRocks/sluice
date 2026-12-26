@@ -72,11 +72,13 @@ class Pki:
 
 class SServer:
     """`openssl s_server -www`, which reports the connection as its page. That
-    mode ignores `-stateless`, so with that option this class answers instead."""
+    mode ignores `-stateless`, so with that option this class answers instead.
+    With `interactive` the test drives the server through `say`."""
 
-    def __init__(self, work, leaf, *options):
+    def __init__(self, work, leaf, *options, interactive=False):
         self.answers = "-stateless" in options
-        command = ["openssl", "s_server", "-accept", "127.0.0.1:0", "-msg", *([] if self.answers else ["-www"]),
+        command = ["openssl", "s_server", "-accept", "127.0.0.1:0", "-msg",
+                   *([] if self.answers or interactive else ["-www"]),
                    "-cert", str(work / f"{leaf}.pem"), "-key", str(work / f"{leaf}.key"), *options]
         self.log = work / "s_server.log"
         self.file = open(self.log, "wb")
@@ -120,6 +122,31 @@ class SServer:
 
     def messages(self, name):
         return len(re.findall(rb"^(?:<<<|>>>) .*, " + name.encode() + rb"\r?$", self.log.read_bytes(), re.M))
+
+
+    def wait(self, pattern, count=1):
+        """Waits until the log has `count` matches and returns them all."""
+        deadline = time.monotonic() + WALL_SECONDS
+        while time.monotonic() < deadline:
+            found = re.findall(pattern, self.log.read_bytes(), re.M)
+            if len(found) >= count:
+                return found
+            time.sleep(0.002)
+        raise AssertionError(f"s_server log lacks {count} of {pattern}: {self.summary()[-2000:]}")
+
+    def say(self, line):
+        """Sends one line, or runs the command `K` (KeyUpdate that requests an
+        answer) or `k` (one that does not). s_server takes a command only at the
+        start of a read, so this waits until it has written a record."""
+        record = rb"^>>> .*, RecordHeader"
+        before = len(re.findall(record, self.log.read_bytes(), re.M))
+        self.process.stdin.write(line.encode() + b"\n")
+        self.process.stdin.flush()
+        self.wait(record, before + 1)
+
+    def updates(self):
+        """KeyUpdate messages received from the client."""
+        return len(re.findall(rb"^<<< .*, KeyUpdate", self.log.read_bytes(), re.M))
 
 
 class Hostile:
@@ -248,6 +275,66 @@ def main():
             with SServer(work, "p256", "-tls1_3", "-stateless", *options) as server:
                 expect(f"TLS 1.3 stateless retry {' '.join(options)}", client("fetch", server.port), "ok status=200", "stateless")
                 assert server.messages("ClientHello") == 2, server.summary()
+
+        # Key updates. The client answers `K` once, before its next data, and
+        # `k` never; OpenSSL ends the connection if a record has the wrong key.
+        def start(mode, port, *options):
+            return subprocess.Popen([fixture, mode, "--ca", str(work / "ca.pem"), *options, f"https://{HOST}:{port}/"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def finish(process):
+            stdout, stderr = process.communicate(timeout=WALL_SECONDS)
+            first, _, body = stdout.partition(b"\n")
+            return first.decode(), body.decode(errors="replace"), stderr.decode(errors="replace")
+
+        connected = rb"^CIPHER is "
+        for suite in ("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"):
+            options = ("-tls1_3", "-ciphersuites", suite)
+            with SServer(work, "p256", *options, interactive=True) as server, start("echo", server.port) as process:
+                server.wait(connected)
+                commands, answers = ("K", "k", "", "KKK", "kK", "Kk"), 0
+                for n in range(24):
+                    for command in commands[n % len(commands)]:
+                        server.say(command)
+                    server.say(f"{n}")
+                    server.wait(rb"<%d>\n" % n)
+                    answers += "K" in commands[n % len(commands)]
+                    assert server.updates() == answers, (suite, n, answers, server.summary()[-2000:])
+                server.say("end")
+                expect(f"key updates over {suite}", finish(process), "ok lines=24")
+            # One task writes while another reads the requests.
+            with SServer(work, "p256", *options, interactive=True) as server, start("duplex", server.port) as process:
+                server.wait(connected)
+                for n in range(50):
+                    server.say("Kk"[n % 3 == 2])
+                    server.say(f"{n}")
+                server.say("end")
+                got = finish(process)
+                sent = int(got[0].rpartition("=")[2])
+                expect(f"key updates in both directions over {suite}", got, f"ok lines=50 sent={sent}")
+                received = server.wait(rb"<(\d+)>\n", sent)
+                assert [int(n) for n in received] == list(range(sent)), (suite, received[-5:], sent)
+                assert 0 < server.updates() <= 34, server.updates()
+            # `fetch` seals upload records itself and watches for input meanwhile.
+            # The newline keeps the message log at the start of a line.
+            block, blocks = b"~" * 32767 + b"\n", 12
+            with SServer(work, "p256", *options, interactive=True) as server, \
+                    start("fetch", server.port, "--upload", str(len(block) * blocks)) as process:
+                for n in range(blocks):
+                    process.stdin.write(block)
+                    process.stdin.flush()
+                    server.wait(rb"~", (len(block) - 1) * (n + 1))
+                    # The answer leaves at the latest with the second block after
+                    # the request: the client may already wait for the first.
+                    if n % 3 == 0:
+                        server.say("K")
+                    elif n % 3 == 2:
+                        assert server.updates() == n // 3 + 1, (suite, n, server.updates())
+                body = "0123456789" * 200
+                server.say(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body) * 2 + 2}\r\n\r\n{body}")
+                server.say("K")
+                server.say(body)
+                expect(f"key updates during an upload over {suite}", finish(process), "ok status=200", f"{body}\n{body}\n")
 
         # Version floor.
         with SServer(work, "p256", "-tls1_2") as server:

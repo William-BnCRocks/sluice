@@ -429,8 +429,9 @@ const Exchange = struct {
         const sealed = &self.conn.socket_writer.interface;
         var rest = data;
         while (rest.len != 0) {
-            // One record at a time fits the empty socket buffer, so sealing
-            // never writes to the socket itself.
+            // One record at a time, with the answer to a server's KeyUpdate in
+            // front, fits the empty socket buffer, so sealing never writes to
+            // the socket itself.
             const record = rest[0..@min(rest.len, std.crypto.tls.max_ciphertext_inner_record_len)];
             rest = rest[record.len..];
             self.conn.tls.writer.writeAll(record) catch |err| return self.conn.cause(err);

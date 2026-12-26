@@ -86,6 +86,7 @@ The derived client also guards three handshake steps. Zig's RSA handshake verifi
 - Application protocol negotiation: `.alpn_protocols` offers a list and `client.alpn_protocol` holds the server's choice. An answer that was not offered fails with `TlsAlpnMismatch`.
 - `.min_version = .tls_1_3` refuses older servers. The default accepts TLS 1.2 and checks the marks that TLS 1.3 servers leave when somebody forces a downgrade.
 - `.spki_pins` requires one of up to 16 SHA-256 digests of the server certificate's SubjectPublicKeyInfo, after the path and host name checks. Pins of intermediate or root keys never match.
+- TLS 1.3 key updates: a server's request is answered ahead of the next record sent, where Zig's client changes keys without telling the server. The client also changes its own sending keys after 2^24 records, within the AES-GCM limit of RFC 8446 section 5.5.
 
 These rules are deliberately narrower than a browser's. They can reject legitimate chains, for example those that need name constraints, certificate policies, a CN-only server certificate, underscores in DNS names or algorithms outside the list above. The fixture suite can verify a switch to the stock client once Zig provides equivalent checks.
 

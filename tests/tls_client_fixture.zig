@@ -1,10 +1,12 @@
 //! Test-only driver for `tests/tls_client.py`, built by `zig build tls-client-test`.
 //!
-//! `tls-client-fixture fetch|open [--ca PEM] [--pin HEX]... [--tls13] [--alpn A,B] URL`
+//! `tls-client-fixture fetch|open|echo|duplex [--ca PEM] [--pin HEX]... [--tls13] [--alpn A,B] [--upload LEN] URL`
 //!
-//! `fetch` runs one `client.fetch`. `open` drives a `client.Connection` the way
+//! `fetch` runs one `client.fetch`; `--upload` posts LEN bytes from stdin. `open` drives a `client.Connection` the way
 //! another protocol would: it offers the `--alpn` list and, unless the server
-//! chose `h2`, sends one HTTP/1.1 request on the raw stream. Without `--ca` the
+//! chose `h2`, sends one HTTP/1.1 request on the raw stream. `echo` returns each
+//! line the server sends. `duplex` numbers the lines it sends in one task while
+//! another task reads. Both stop at the line `end`. Without `--ca` the
 //! system trust store applies. Loopback is allowed. Prints `ok ...` and the
 //! response body, or `error NAME` with exit status 1.
 
@@ -33,6 +35,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
     var min_tls_version: client.MinTlsVersion = .tls_1_2;
     var protocols: [8][]const u8 = undefined;
     var protocol_count: usize = 0;
+    var upload_len: ?u64 = null;
     var i: usize = 2;
     while (i < args.len - 1) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--tls13")) {
@@ -49,6 +52,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
         } else if (std.mem.eql(u8, args[i], "--alpn")) {
             var names = std.mem.splitScalar(u8, value, ',');
             while (names.next()) |name| : (protocol_count += 1) protocols[protocol_count] = name;
+        } else if (std.mem.eql(u8, args[i], "--upload")) {
+            upload_len = try std.fmt.parseInt(u64, value, 10);
         } else return error.Usage;
         i += 1;
     }
@@ -65,7 +70,11 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
     if (std.mem.eql(u8, args[1], "fetch")) {
         const response = try gpa.alloc(u8, 4 * 1024 * 1024);
         defer gpa.free(response);
+        var stdin_buf: [4096]u8 = undefined;
+        var stdin = std.Io.File.stdin().readerStreaming(io, &stdin_buf);
         const reply = try client.fetch(io, gpa, url, .{
+            .method = if (upload_len == null) .GET else .POST,
+            .upload = if (upload_len) |length| .{ .reader = &stdin.interface, .length = length } else null,
             .trust = .{ .roots = &roots },
             .min_tls_version = min_tls_version,
             .spki_pins = if (pin_count == 0) null else pins[0..pin_count],
@@ -88,6 +97,28 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
         .ssrf_policy = .{ .allow_loopback = true },
     });
     defer conn.close();
+    if (std.mem.eql(u8, args[1], "echo")) {
+        var lines: usize = 0;
+        while (try readLine(conn)) |line| : (lines += 1) {
+            try conn.writer().print("<{s}>\n", .{line});
+            try conn.flush();
+        }
+        try conn.end();
+        return out.print("ok lines={d}\n", .{lines});
+    }
+    if (std.mem.eql(u8, args[1], "duplex")) {
+        var stop: std.atomic.Value(bool) = .init(false);
+        var sender = try io.concurrent(sendLines, .{ io, conn, &stop });
+        defer _ = sender.cancel(io) catch {};
+        var lines: usize = 0;
+        while (try readLine(conn)) |line| : (lines += 1) {
+            if (try std.fmt.parseInt(usize, line, 10) != lines) return error.LineOutOfOrder;
+        }
+        stop.store(true, .release);
+        const sent = try sender.await(io);
+        try conn.end();
+        return out.print("ok lines={d} sent={d}\n", .{ lines, sent });
+    }
     const protocol = conn.negotiatedProtocol();
     try out.print("ok version={t} protocol={s}\n", .{ conn.tls.tls_version, protocol orelse "none" });
     if (protocol != null and std.mem.eql(u8, protocol.?, "h2")) {
@@ -103,4 +134,21 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
         _ = conn.reader().streamRemaining(out) catch |err| return conn.cause(err);
     }
     try conn.end();
+}
+
+/// The server's next line, or null for `end`.
+fn readLine(conn: *client.Connection) !?[]const u8 {
+    const line = conn.reader().takeDelimiterExclusive('\n') catch |err| return conn.cause(err);
+    conn.reader().toss(1);
+    return if (std.mem.eql(u8, line, "end")) null else line;
+}
+
+fn sendLines(io: std.Io, conn: *client.Connection, stop: *std.atomic.Value(bool)) !usize {
+    var n: usize = 0;
+    while (!stop.load(.acquire)) : (n += 1) {
+        try conn.writer().print("<{d}>\n", .{n});
+        try conn.flush();
+        try io.sleep(.fromMicroseconds(200), .awake);
+    }
+    return n;
 }
