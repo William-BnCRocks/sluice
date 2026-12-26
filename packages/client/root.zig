@@ -68,7 +68,7 @@ pub const Transport = struct {
     /// Check cancellation and deadlines when delivering already-buffered bytes.
     checkActiveFn: ?*const fn (ctx: *anyopaque) anyerror!void = null,
 
-    fn checkActive(self: Transport) !void {
+    pub fn checkActive(self: Transport) !void {
         if (self.checkActiveFn) |check| try check(self.ctx);
     }
 };
@@ -85,6 +85,12 @@ pub const ConnectionOptions = connection_mod.Options;
 pub const MinTlsVersion = connection_mod.MinTlsVersion;
 /// One-call HTTP and HTTPS client for a URL; pure Zig in every profile.
 pub const fetch = fetch_mod.fetch;
+
+pub const content_coding = @import("content_coding");
+const content_decoding = @import("content_decoding.zig");
+pub const ContentDecoding = content_decoding.ContentDecoding;
+pub const DecodedBody = content_decoding.DecodedBody;
+pub const ContentDecodeError = content_decoding.DecodeError;
 
 pub const Upload = @import("upload.zig").Upload;
 pub const ResponseProbe = @import("upload.zig").ResponseProbe;
@@ -142,6 +148,10 @@ pub const RequestOptions = struct {
     max_read_calls: u32 = 0,
     max_body_bytes: u64 = 48 * 1024,
     keep_alive: bool = false,
+    /// Offers content codings to the server and decodes the response body.
+    /// Off by default: the body arrives as sent. `readResponseHead` callers
+    /// decode with `ResponseHead.writeDecodedBodyTo`.
+    content_decoding: ?ContentDecoding = null,
 };
 
 pub const ClientResponse = struct {
@@ -152,6 +162,8 @@ pub const ClientResponse = struct {
     streamed_bytes: ?u64 = null,
     /// True when a streaming upload received an early final response before sending its full body.
     early_upload_response: bool = false,
+    /// Set when content codings were removed from the body.
+    decoded: ?DecodedBody = null,
 
     pub fn getHeader(self: *const ClientResponse, name: []const u8) ?[]const u8 {
         return self.parsed.getHeader(name);
@@ -166,12 +178,15 @@ pub const ResponseHead = struct {
     max_read_calls: u32 = 0,
     body_started: bool = false,
     early_upload_response: bool = false,
+    /// Codings that a complete exchange removes from the body. Set before a
+    /// `ResponseSink` is asked for its writer.
+    decodes: ?content_coding.Codings = null,
 
     pub fn getHeader(self: *const ResponseHead, name: []const u8) ?[]const u8 {
         return self.parsed.getHeader(name);
     }
 
-    fn isBodyless(self: *const ResponseHead) bool {
+    pub fn isBodyless(self: *const ResponseHead) bool {
         return self.method == .HEAD or self.status < 200 or self.status == 204 or self.status == 304;
     }
 
@@ -192,62 +207,140 @@ pub const ResponseHead = struct {
     /// one for other bodies. The caller flushes the writer. Close the transport
     /// on error, as the writer can already contain a prefix.
     pub fn writeBodyTo(self: *ResponseHead, transport: Transport, writer: *std.Io.Writer, scratch: []u8, limit: u64) !u64 {
-        if (self.body_started) return error.BodyAlreadyRead;
-        self.body_started = true;
-        try transport.checkActive();
-        try self.checkInitialFraming();
-        if (self.isBodyless()) return 0;
-        const length = self.parsed.content_length;
-        if (length) |size| {
-            if (size > limit) return error.PayloadTooLarge;
-            if (size == 0) return 0;
+        var blocks: BodyBlocks = try .init(self, transport, scratch, limit);
+        while (try blocks.next()) |payload| {
+            if (payload.len == 0) continue;
+            try writer.writeAll(payload);
+            try transport.checkActive();
         }
+        return blocks.written;
+    }
 
-        var initial = self.initial_body;
-        self.initial_body = &.{};
-        const chunked = self.parsed.chunked;
+    /// `writeBodyTo` with content codings removed, for a request that was sent
+    /// with `RequestOptions.content_decoding`. `limit` applies to the received
+    /// and to the decoded body. `decoded` is null when the body was passed on
+    /// as received.
+    pub fn writeDecodedBodyTo(
+        self: *ResponseHead,
+        transport: Transport,
+        writer: *std.Io.Writer,
+        scratch: []u8,
+        limit: u64,
+        decoding: ContentDecoding,
+    ) !WrittenBody {
+        self.decodes = try content_decoding.codingsToRemove(self);
+        return self.writeBodyDecoding(transport, writer, scratch, limit, limit, decoding);
+    }
+
+    fn writeBodyDecoding(
+        self: *ResponseHead,
+        transport: Transport,
+        writer: *std.Io.Writer,
+        scratch: []u8,
+        wire_limit: u64,
+        limit: u64,
+        decoding: ?ContentDecoding,
+    ) !WrittenBody {
+        const codings = self.decodes orelse return .{ .written = try self.writeBodyTo(transport, writer, scratch, @min(wire_limit, limit)), .decoded = null };
+        var decoded: DecodedBody = undefined;
+        const written = try content_decoding.writeDecoded(try .init(self, transport, scratch, wire_limit), writer, limit, &codings, decoding.?, &decoded);
+        return .{ .written = written, .decoded = decoded };
+    }
+};
+
+pub const WrittenBody = struct {
+    written: u64,
+    /// Set when content codings were removed.
+    decoded: ?DecodedBody,
+};
+
+/// Reads the payload of a response body block by block.
+pub const BodyBlocks = struct {
+    transport: Transport,
+    raw: []u8,
+    payload: []u8,
+    limit: u64,
+    length: ?u64,
+    chunked: bool,
+    initial: []const u8,
+    max_read_calls: u32,
+    decoder: ChunkedDecoder = .{},
+    written: u64 = 0,
+    reads: u32 = 0,
+    done: bool = false,
+
+    /// Takes over the body of `head`. See `ResponseHead.writeBodyTo` for the
+    /// rules on buffers.
+    fn init(head: *ResponseHead, transport: Transport, scratch: []u8, limit: u64) !BodyBlocks {
+        if (head.body_started) return error.BodyAlreadyRead;
+        head.body_started = true;
+        try transport.checkActive();
+        try head.checkInitialFraming();
+        const chunked = head.parsed.chunked;
         const raw = if (chunked) scratch[0 .. scratch.len / 2] else scratch;
-        if (raw.len == 0) return error.BufferTooSmall;
-        const decoded = scratch[raw.len..];
-        var decoder = ChunkedDecoder{};
-        var written: u64 = 0;
-        var reads: u32 = 0;
-        while (true) {
-            // One extra byte distinguishes a close-delimited body at its limit from overflow.
-            const capacity: usize = @intCast(if (length) |size|
-                @min(raw.len, size - written)
-            else if (!chunked)
-                @min(raw.len, (limit - written) +| 1)
-            else
-                raw.len);
-            const input = if (initial.len != 0) blk: {
-                const prefix = initial[0..@min(capacity, initial.len)];
-                initial = initial[prefix.len..];
-                break :blk prefix;
-            } else blk: {
-                if (self.max_read_calls > 0 and reads >= self.max_read_calls) return error.ReadTimeout;
-                reads +|= 1;
-                const n = try transport.readFn(transport.ctx, raw[0..capacity]);
-                break :blk raw[0..n];
-            };
-            if (input.len == 0) {
-                if (chunked or length != null) return error.Incomplete;
-                return written;
-            }
-            const payload = if (chunked) blk: {
-                const fed = try decoder.feed(input, decoded);
-                if (fed.done and (fed.consumed != input.len or initial.len != 0)) return error.UnexpectedResponseBytes;
-                assert(fed.consumed == input.len);
-                break :blk decoded[0..fed.written];
-            } else input;
-            if (payload.len > limit - written) return error.PayloadTooLarge;
-            if (payload.len != 0) {
-                try writer.writeAll(payload);
-                try transport.checkActive();
-            }
-            written += payload.len;
-            if ((chunked and decoder.isDone()) or length == written) return written;
+        var self: BodyBlocks = .{
+            .transport = transport,
+            .raw = raw,
+            .payload = scratch[raw.len..],
+            .limit = limit,
+            .length = head.parsed.content_length,
+            .chunked = chunked,
+            .initial = &.{},
+            .max_read_calls = head.max_read_calls,
+        };
+        if (head.isBodyless()) {
+            self.done = true;
+            return self;
         }
+        if (self.length) |size| {
+            if (size > limit) return error.PayloadTooLarge;
+            if (size == 0) {
+                self.done = true;
+                return self;
+            }
+        }
+        self.initial = head.initial_body;
+        head.initial_body = &.{};
+        if (raw.len == 0) return error.BufferTooSmall;
+        return self;
+    }
+
+    /// Returns the next part of the body, which may be empty, or null after the
+    /// last one. It is valid until the next call.
+    pub fn next(self: *BodyBlocks) !?[]const u8 {
+        if (self.done) return null;
+        // One extra byte distinguishes a close-delimited body at its limit from overflow.
+        const capacity: usize = @intCast(if (self.length) |size|
+            @min(self.raw.len, size - self.written)
+        else if (!self.chunked)
+            @min(self.raw.len, (self.limit - self.written) +| 1)
+        else
+            self.raw.len);
+        const input = if (self.initial.len != 0) blk: {
+            const prefix = self.initial[0..@min(capacity, self.initial.len)];
+            self.initial = self.initial[prefix.len..];
+            break :blk prefix;
+        } else blk: {
+            if (self.max_read_calls > 0 and self.reads >= self.max_read_calls) return error.ReadTimeout;
+            self.reads +|= 1;
+            const n = try self.transport.readFn(self.transport.ctx, self.raw[0..capacity]);
+            break :blk self.raw[0..n];
+        };
+        if (input.len == 0) {
+            if (self.chunked or self.length != null) return error.Incomplete;
+            self.done = true;
+            return null;
+        }
+        const payload = if (self.chunked) blk: {
+            const fed = try self.decoder.feed(input, self.payload);
+            if (fed.done and (fed.consumed != input.len or self.initial.len != 0)) return error.UnexpectedResponseBytes;
+            assert(fed.consumed == input.len);
+            break :blk self.payload[0..fed.written];
+        } else input;
+        if (payload.len > self.limit - self.written) return error.PayloadTooLarge;
+        self.written += payload.len;
+        self.done = (self.chunked and self.decoder.isDone()) or self.length == self.written;
+        return payload;
     }
 };
 
@@ -469,11 +562,13 @@ const UploadResponse = struct {
 
 fn sendRequest(transport: Transport, opts: RequestOptions, wire_scratch: []u8, receiver: *HeadReader) !?ResponseHead {
     defer std.crypto.secureZero(u8, wire_scratch);
+    const offered = if (opts.content_decoding) |decoding| try content_decoding.offerCodings(decoding.gpa, opts.headers) else null;
+    defer if (offered) |headers| opts.content_decoding.?.gpa.free(headers);
     const req = OutboundRequest{
         .method = opts.method,
         .path = opts.path,
         .host = opts.host,
-        .headers = opts.headers,
+        .headers = offered orelse opts.headers,
         .body = opts.body,
         .keep_alive = opts.keep_alive,
     };
@@ -555,16 +650,29 @@ fn executeOnTransportInner(
 ) !ClientResponse {
     var head = try readResponseHeadOnTransportInner(transport, opts, wire_scratch, resp_buf);
     try head.checkInitialFraming();
+    if (opts.content_decoding != null) head.decodes = try content_decoding.codingsToRemove(&head);
     if (opts.response_sink) |sink| {
         const writer = try sink.selectWriter(sink.ctx, &head);
         defer std.crypto.secureZero(u8, wire_scratch);
-        const count = try head.writeBodyTo(transport, writer, wire_scratch, opts.max_body_bytes);
-        return .{ .status = head.status, .parsed = head.parsed, .body = "", .streamed_bytes = count, .early_upload_response = head.early_upload_response };
+        const body = try head.writeBodyDecoding(transport, writer, wire_scratch, opts.max_body_bytes, opts.max_body_bytes, opts.content_decoding);
+        return .{ .status = head.status, .parsed = head.parsed, .body = "", .streamed_bytes = body.written, .early_upload_response = head.early_upload_response, .decoded = body.decoded };
     }
     const body_offset: usize = head.parsed.body_offset;
     var total = body_offset + head.initial_body.len;
     if (head.isBodyless()) {
         return .{ .status = head.status, .parsed = head.parsed, .body = resp_buf[body_offset..body_offset], .early_upload_response = head.early_upload_response };
+    }
+    if (head.decodes != null) {
+        const gpa = opts.content_decoding.?.gpa;
+        // The decoded body replaces these bytes and can be longer.
+        const initial = try gpa.dupe(u8, head.initial_body);
+        defer gpa.free(initial);
+        head.initial_body = initial;
+        const body_buf = resp_buf[body_offset..];
+        var writer: std.Io.Writer = .fixed(body_buf);
+        var scratch: [2 * 4096]u8 = undefined;
+        const body = try head.writeBodyDecoding(transport, &writer, &scratch, opts.max_body_bytes, @min(body_buf.len, opts.max_body_bytes), opts.content_decoding);
+        return .{ .status = head.status, .parsed = head.parsed, .body = writer.buffered(), .early_upload_response = head.early_upload_response, .decoded = body.decoded };
     }
     if (head.parsed.chunked) {
         const body_buf = resp_buf[body_offset..];
@@ -904,6 +1012,7 @@ test {
     _ = tls_transport;
     _ = tls_conn;
     _ = fetch_mod;
+    _ = @import("content_decoding_test.zig");
     _ = @import("tls_conn_test.zig");
     _ = @import("fetch_test.zig");
     _ = @import("http_test.zig");

@@ -197,6 +197,10 @@ pub const FetchOptions = struct {
     response_sink: ?root.ResponseSink = null,
     /// Largest decoded response body.
     max_body_bytes: u64 = 64 * 1024 * 1024,
+    /// Set to `.{}` to offer `gzip`, `deflate`, `br` and `zstd` and to decode the
+    /// response; see `ContentDecoding`. `max_body_bytes` then bounds the body
+    /// before and after decoding. The window, up to 16 MiB, comes from `gpa`.
+    content_decoding: ?root.content_coding.Options = null,
     trust: Trust = .system,
     /// Refuses `https` servers that choose an older version, with
     /// `TlsVersionBelowMinimum` or the server's `TlsAlert`. The default keeps
@@ -390,6 +394,7 @@ const Exchange = struct {
             .upload = upload,
             .response_sink = self.options.response_sink,
             .max_body_bytes = self.options.max_body_bytes,
+            .content_decoding = if (self.options.content_decoding) |options| .{ .gpa = self.gpa, .options = options } else null,
         }, &self.scratch, self.response_buf);
         if (self.url.scheme == .https and !response.early_upload_response) {
             // Not sent after a failure or an early response, where a peer that
@@ -406,7 +411,17 @@ const Exchange = struct {
             .writeUploadFn = writeUpload,
             .readFn = read,
             .readAvailableFn = readAvailable,
+            .checkActiveFn = checkActive,
         };
+    }
+
+    /// Ends work on data that has already arrived. The caller of `fetch` cancels
+    /// this task when a time limit expires and then reports which one it was.
+    /// The clock covers an `io` that cannot run the caller in the meantime.
+    fn checkActive(ctx: *anyopaque) anyerror!void {
+        const self: *Exchange = @ptrCast(@alignCast(ctx));
+        try self.io.checkCancel();
+        if (now(self.io) >= self.limits.total) return error.TotalTimeout;
     }
 
     fn writeAll(ctx: *anyopaque, data: []const u8) anyerror!void {
