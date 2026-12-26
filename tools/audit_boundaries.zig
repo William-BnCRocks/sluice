@@ -199,6 +199,8 @@ fn testTargetFor(rel_path: []const u8) []const u8 {
     if (std.mem.eql(u8, rel_path, "packages/tls/certificate_policy.zig") or
         std.mem.eql(u8, rel_path, "packages/tls/system_roots.zig")) return "zig build test-certificate-policy";
     if (std.mem.eql(u8, rel_path, "packages/tls/derive_client.zig")) return "zig build test-derive-tls";
+    if (std.mem.eql(u8, rel_path, "packages/tls/client_handshake.zig")) return "zig build test-client-handshake";
+    if (std.mem.eql(u8, rel_path, "packages/tls/client_script_test.zig")) return "zig build test-tls-client-script";
     if (std.mem.startsWith(u8, rel_path, "packages/tls/")) return "zig build test-tls -Dprofile=tls";
     if (std.mem.startsWith(u8, rel_path, "packages/pki/")) return "zig build test-pki -Dprofile=tls";
     if (std.mem.eql(u8, rel_path, "packages/http-wire/h2_driver.zig")) return "zig build test-http-wire -Dprofile=h2";
@@ -624,6 +626,8 @@ test "countCodeAndTestLines unions same-line test blocks and testTargetFor route
     try std.testing.expectEqualStrings("zig build test-certificate-policy", testTargetFor("packages/tls/certificate_policy.zig"));
     try std.testing.expectEqualStrings("zig build test-certificate-policy", testTargetFor("packages/tls/system_roots.zig"));
     try std.testing.expectEqualStrings("zig build test-derive-tls", testTargetFor("packages/tls/derive_client.zig"));
+    try std.testing.expectEqualStrings("zig build test-client-handshake", testTargetFor("packages/tls/client_handshake.zig"));
+    try std.testing.expectEqualStrings("zig build test-tls-client-script", testTargetFor("packages/tls/client_script_test.zig"));
     try std.testing.expectEqualStrings("zig build otlp-tls-test", testTargetFor("packages/telemetry/otlp_tls_fixture.zig"));
     try std.testing.expectEqualStrings("zig build test-http-wire -Dprofile=h2", testTargetFor("packages/http-wire/h2_driver.zig"));
     try std.testing.expectEqualStrings("zig build test-http-wire -Dprofile=full", testTargetFor("packages/http-wire/quic_h3.zig"));

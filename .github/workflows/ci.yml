@@ -73,6 +73,10 @@ jobs:
       - name: Run tests (-Dprofile=${{ matrix.profile }})
         run: zig build test -Dprofile=${{ matrix.profile }} --summary all
 
+      - name: Verify the pure-Zig TLS client against OpenSSL and hostile servers
+        if: matrix.profile == 'core'
+        run: zig build tls-client-test -Dprofile=core -j2 --summary all
+
       - name: Verify HTTP application listener capacity
         if: matrix.profile == 'core'
         run: zig build listener-capacity-test -Dprofile=core -j2 --summary all

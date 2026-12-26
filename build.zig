@@ -48,6 +48,11 @@ pub fn build(b: *std.Build) !void {
         .target = target,
         .optimize = optimize,
     });
+    const client_handshake = b.addModule("client_handshake", .{
+        .root_source_file = b.path("packages/tls/client_handshake.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     // The core HTTPS TLS client is derived at build time from the compiler's
     // own std source; packages/tls/derive_client.zig refuses unaudited sources.
     const std_tls_client = std.Build.LazyPath.zig_lib.path(b, "std/crypto/tls/Client.zig");
@@ -66,6 +71,7 @@ pub fn build(b: *std.Build) !void {
         .imports = &.{
             .{ .name = "certificate_policy", .module = certificate_policy },
             .{ .name = "ip_identity", .module = ip_identity },
+            .{ .name = "client_handshake", .module = client_handshake },
         },
     });
 
@@ -294,6 +300,7 @@ pub fn build(b: *std.Build) !void {
         .client = client_mod,
         .certificate_policy = certificate_policy,
         .ip_identity = ip_identity,
+        .client_handshake = client_handshake,
         .verified_tls_client = b.modules.get("verified_tls_client").?,
     };
     client_modules.addImports(build_options_mod);
@@ -685,6 +692,23 @@ pub fn build(b: *std.Build) !void {
     run_otlp_tls.has_side_effects = true;
     const otlp_tls_step = b.step("otlp-tls-test", "Export spans to a loopback HTTPS collector with a private test CA (needs python3 and openssl)");
     otlp_tls_step.dependOn(&run_otlp_tls.step);
+    // `zig build tls-client-test`: the pure-Zig TLS client against openssl
+    // s_server and scripted hostile servers on loopback.
+    const tls_client_fixture = b.addExecutable(.{
+        .name = "tls-client-fixture",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/tls_client_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "client", .module = client_mod }},
+        }),
+    });
+    const run_tls_client = b.addSystemCommand(&.{"python3"});
+    run_tls_client.addFileArg(b.path("tests/tls_client.py"));
+    run_tls_client.addArtifactArg(tls_client_fixture);
+    run_tls_client.has_side_effects = true;
+    const tls_client_step = b.step("tls-client-test", "Connect the pure-Zig TLS client to openssl s_server and to hostile servers (needs python3 and openssl)");
+    tls_client_step.dependOn(&run_tls_client.step);
     const capacity_step = b.step("listener-capacity-test", "Exercise 1024 concurrent HTTP application connections on Linux");
     if (target.result.os.tag == .linux) {
         const fixture = b.addExecutable(.{
@@ -804,6 +828,17 @@ pub fn build(b: *std.Build) !void {
         .{ .step_name = "test-certificate-policy", .desc = "Run certificate policy and system roots unit tests", .mod = certificate_policy },
         .{ .step_name = "test-derive-tls", .desc = "Run build-time TLS client derivation unit tests", .mod = derive_module },
         .{ .step_name = "test-verified-tls-client", .desc = "Run unit tests of the derived TLS client", .mod = b.modules.get("verified_tls_client").? },
+        .{ .step_name = "test-client-handshake", .desc = "Run TLS client handshake codec unit tests", .mod = client_handshake },
+        .{
+            .step_name = "test-tls-client-script",
+            .desc = "Run the derived TLS client against scripted servers in memory",
+            .mod = b.createModule(.{
+                .root_source_file = b.path("packages/tls/client_script_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "verified_tls_client", .module = b.modules.get("verified_tls_client").? }},
+            }),
+        },
         .{ .step_name = "test-filter-tool", .desc = "Run -Dtest-filter runner unit tests", .mod = test_filter_mod },
         .{
             .step_name = "test-audit-boundaries",
@@ -1133,6 +1168,7 @@ const ClientModules = struct {
     client: *std.Build.Module,
     certificate_policy: *std.Build.Module,
     ip_identity: *std.Build.Module,
+    client_handshake: *std.Build.Module,
     verified_tls_client: *std.Build.Module,
 
     fn addImports(mods: ClientModules, options: *std.Build.Module) void {
@@ -1171,6 +1207,7 @@ const ClientModules = struct {
         }
         core.verified_tls_client.addImport("certificate_policy", core.certificate_policy);
         core.verified_tls_client.addImport("ip_identity", core.ip_identity);
+        core.verified_tls_client.addImport("client_handshake", core.client_handshake);
         core.addImports(options);
         return core;
     }

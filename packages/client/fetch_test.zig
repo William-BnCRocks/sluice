@@ -147,6 +147,25 @@ test "fetch refuses bad URLs and blocked addresses before any connection" {
     }) |url| try testing.expectError(error.SsrfBlocked, root.fetch(io, gpa, url, .{}, &response));
 }
 
+test "pins are refused for a URL without TLS and when the set cannot be checked" {
+    var response: [1024]u8 = undefined;
+    const pins = [_][32]u8{@splat(1)};
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var options = local;
+    options.spki_pins = &pins;
+    // Port 9 has no listener; the pins are refused before any connection.
+    try testing.expectError(error.SpkiPinsNeedHttps, root.fetch(io, gpa, "http://127.0.0.1:9/", options, &response));
+    var peer: Peer = undefined;
+    try peer.start(stall);
+    defer peer.stop();
+    var roots = testRoots();
+    options.trust = .{ .roots = &roots };
+    options.spki_pins = &.{};
+    var url_buf: [96]u8 = undefined;
+    try testing.expectError(error.EmptySpkiPinSet, root.fetch(io, gpa, peer.url(&url_buf, "https", "/"), options, &response));
+}
+
 test "fetch runs a loopback GET with the URL's target, host and headers" {
     var peer: Peer = undefined;
     try peer.start(struct {

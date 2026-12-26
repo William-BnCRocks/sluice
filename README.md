@@ -96,6 +96,11 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
   To avoid loading the store for each call, load it once with
   `FetchRoots.system` and pass `.trust = .{ .roots = &roots }`.
   `FetchRoots.only` trusts a private CA bundle instead.
+- TLS 1.2 and 1.3 servers are accepted. `.min_tls_version = .tls_1_3` refuses
+  older ones. `.spki_pins` takes 1 to 16 SHA-256 digests of the server
+  certificate's DER SubjectPublicKeyInfo and fails with `SpkiPinMismatch`
+  unless one matches. Pins add to the trust and host name checks and cover the
+  server's own key only, never an intermediate's or root's.
 - Every resolved address is checked. Loopback and private networks fail with
   `SsrfBlocked` unless `ssrf_policy` allows them.
 - `connect_timeout_ms` (10 s) covers name resolution, connect and TLS handshake.
@@ -110,6 +115,22 @@ const reply = try sluice.fetch(io, gpa, "https://example.com/items?limit=2", .{
   `IncompleteUpload`.
 - Redirects are returned, not followed. Each call uses its own connection.
 - `io` must support concurrency, as `std.Io.Threaded` does.
+
+`sluice.Connection` opens the same authenticated stream for another protocol.
+It offers `alpn_protocols` and reports the server's choice:
+
+```zig
+const conn = try gpa.create(sluice.Connection);
+defer gpa.destroy(conn);
+var path_buf: [256]u8 = undefined;
+const url = try sluice.Url.parse("https://example.com/", &path_buf);
+try conn.open(io, gpa, url, .{ .alpn_protocols = &.{ "h2", "http/1.1" } });
+defer conn.close();
+const protocol = conn.negotiatedProtocol() orelse "http/1.1";
+// conn.writer(), conn.flush(), conn.reader(), conn.end()
+```
+
+A `Connection` has no time limits. Run its use in a task and cancel that task.
 
 ### Streaming HTTP client bodies
 

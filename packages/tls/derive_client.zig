@@ -5,6 +5,11 @@
 //! signatures must be as long as the modulus, and Ed25519 server keys reach
 //! the Ed25519 verifier the audited source already contains. ECDH multiplies
 //! by its secret scalar in constant time.
+//!
+//! The edits also add application protocol negotiation, HelloRetryRequest,
+//! ECDHE-ECDSA suites for TLS 1.2, a minimum version and public key pins. The
+//! message formats and rules for these are in `client_handshake.zig`; the
+//! edits connect them to the audited handshake.
 
 const std = @import("std");
 
@@ -27,9 +32,27 @@ const edits = [_]Edit{
         \\const std = @import("std");
         \\const policy = @import("certificate_policy"); // sluice
         \\const ip_identity = @import("ip_identity"); // sluice
+        \\const negotiation = @import("client_handshake"); // sluice
         \\/// Loads the OS roots like `Certificate.Bundle.rescan`, without its Windows
         \\/// certificate context leak on error. Use it for `.ca = .bundle` system roots.
         \\pub const rescanSystemRoots = policy.rescanSystemRoots; // sluice
+        \\pub const MinVersion = negotiation.MinVersion; // sluice
+        \\pub const spki_pins_max = negotiation.spki_pins_max; // sluice
+        ,
+    },
+    .{
+        .find =
+        \\application_cipher: tls.ApplicationCipher,
+        \\
+        \\
+        ,
+        .replace =
+        \\application_cipher: tls.ApplicationCipher,
+        \\/// sluice: the application protocol the server chose, or null when it chose
+        \\/// none. Points into `Options.alpn_protocols`.
+        \\alpn_protocol: ?[]const u8 = null,
+        \\
+        \\
         ,
     },
     .{
@@ -58,22 +81,389 @@ const edits = [_]Edit{
         ,
     },
     .{
+        .find =
+        \\    pub const entropy_len = 240;
+        ,
+        .replace =
+        \\    /// sluice: application protocols to offer in order of preference, such as
+        \\    /// `&.{ "h2", "http/1.1" }`; see `Client.alpn_protocol` for the answer. A
+        \\    /// server may ignore the offer. An answer that was not offered fails with
+        \\    /// `TlsAlpnMismatch`. The names must outlive the client.
+        \\    alpn_protocols: []const []const u8 = &.{},
+        \\    /// sluice: refuse servers that choose an older version. TLS 1.2 stays
+        \\    /// allowed by default because many servers still lack 1.3.
+        \\    min_version: negotiation.MinVersion = .tls_1_2,
+        \\    /// sluice: when set, the SHA-256 digest of the server certificate's DER
+        \\    /// SubjectPublicKeyInfo must be one of these 1 to `spki_pins_max` values,
+        \\    /// or the handshake fails with `SpkiPinMismatch`. This adds to the checks
+        \\    /// of `host` and `ca` and replaces none of them. Only the leaf counts, so a
+        \\    /// pin of an intermediate or root key never matches.
+        \\    spki_pins: ?[]const [32]u8 = null,
+        \\
+        \\    pub const entropy_len = 240;
+        ,
+    },
+    .{
+        .find =
+        \\pub const InitError = error{
+        \\    InsufficientEntropy,
+        ,
+        .replace =
+        \\pub const InitError = negotiation.Error || negotiation.OfferError || error{ // sluice
+        \\    SpkiPinMismatch, // sluice
+        \\    InsufficientEntropy,
+        ,
+    },
+    .{
         .find = "        .no_verification => \"\",",
         .replace = "        .no_verification, .ip_address => \"\",",
     },
     .{
-        .find = "        .no_verification => 0,",
-        .replace = "        .no_verification, .ip_address => 0,",
+        .find =
+        \\    const host_len: u16 = @intCast(host.len);
+        \\
+        \\
+        ,
+        .replace =
+        \\    try negotiation.checkOffer(host, options.alpn_protocols, options.spki_pins); // sluice
+        \\
+        \\
+        ,
     },
     .{
-        .find = "        .no_verification => cleartext_header_buf",
-        .replace = "        .no_verification, .ip_address => cleartext_header_buf",
+        .find =
+        \\    const extensions_payload = tls.extension(.supported_versions, array(u8, tls.ProtocolVersion, .{
+        \\        .tls_1_3,
+        \\        .tls_1_2,
+        \\    })) ++ tls.extension(.signature_algorithms, array(u16, tls.SignatureScheme, .{
+        \\        .ecdsa_secp256r1_sha256,
+        \\        .ecdsa_secp384r1_sha384,
+        \\        .rsa_pkcs1_sha256,
+        \\        .rsa_pkcs1_sha384,
+        \\        .rsa_pkcs1_sha512,
+        \\        .rsa_pss_rsae_sha256,
+        \\        .rsa_pss_rsae_sha384,
+        \\        .rsa_pss_rsae_sha512,
+        \\        .rsa_pss_pss_sha256,
+        \\        .rsa_pss_pss_sha384,
+        \\        .rsa_pss_pss_sha512,
+        \\        .rsa_pkcs1_sha1,
+        \\        .ed25519,
+        \\    })) ++ tls.extension(.supported_groups, array(u16, tls.NamedGroup, .{
+        \\        .x25519_ml_kem768,
+        \\        .secp256r1,
+        \\        .secp384r1,
+        \\        .x25519,
+        \\    })) ++ tls.extension(.psk_key_exchange_modes, array(u8, tls.PskKeyExchangeMode, .{
+        \\        .psk_dhe_ke,
+        \\    })) ++ tls.extension(.key_share, array(
+        \\        u16,
+        \\        u8,
+        \\        int(u16, @backingInt(tls.NamedGroup.x25519_ml_kem768)) ++
+        \\            array(u16, u8, key_share.ml_kem768_kp.public_key.toBytes() ++ key_share.x25519_kp.public_key) ++
+        \\            int(u16, @backingInt(tls.NamedGroup.secp256r1)) ++
+        \\            array(u16, u8, key_share.secp256r1_kp.public_key.toUncompressedSec1()) ++
+        \\            int(u16, @backingInt(tls.NamedGroup.secp384r1)) ++
+        \\            array(u16, u8, key_share.secp384r1_kp.public_key.toUncompressedSec1()) ++
+        \\            int(u16, @backingInt(tls.NamedGroup.x25519)) ++
+        \\            array(u16, u8, key_share.x25519_kp.public_key),
+        \\    ));
+        \\    const server_name_extension = int(u16, @backingInt(tls.ExtensionType.server_name)) ++
+        \\        int(u16, 2 + 1 + 2 + host_len) ++ // byte length of this extension payload
+        \\        int(u16, 1 + 2 + host_len) ++ // server_name_list byte count
+        \\        .{0x00} ++ // name_type
+        \\        int(u16, host_len);
+        \\    const server_name_extension_len = switch (options.host) {
+        \\        .no_verification => 0,
+        \\        .explicit => server_name_extension.len + host_len,
+        \\    };
+        \\
+        \\    const extensions_header =
+        \\        int(u16, @intCast(extensions_payload.len + server_name_extension_len)) ++
+        \\        extensions_payload ++
+        \\        server_name_extension;
+        \\
+        \\    const client_hello =
+        \\        int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)) ++
+        \\        client_hello_rand ++
+        \\        [1]u8{32} ++ legacy_session_id ++
+        \\        cipher_suites ++
+        \\        array(u8, tls.CompressionMethod, .{.null}) ++
+        \\        extensions_header;
+        \\
+        \\    const out_handshake = .{@backingInt(tls.HandshakeType.client_hello)} ++
+        \\        int(u24, @intCast(client_hello.len - server_name_extension.len + server_name_extension_len)) ++
+        \\        client_hello;
+        \\
+        \\    const cleartext_header_buf = .{@backingInt(tls.ContentType.handshake)} ++
+        \\        int(u16, @backingInt(tls.ProtocolVersion.tls_1_0)) ++
+        \\        int(u16, @intCast(out_handshake.len - server_name_extension.len + server_name_extension_len)) ++
+        \\        out_handshake;
+        \\    const cleartext_header = switch (options.host) {
+        \\        .no_verification => cleartext_header_buf[0 .. cleartext_header_buf.len - server_name_extension.len],
+        \\        .explicit => &cleartext_header_buf,
+        \\    };
+        \\
+        \\    {
+        \\        var iovecs: [2][]const u8 = .{ cleartext_header, host };
+        \\        try output.writeVecAll(iovecs[0..if (host.len == 0) 1 else 2]);
+        \\        try output.flush();
+        \\    }
+        ,
+        .replace =
+        \\    defer crypto.secureZero(u8, mem.asBytes(&key_share)); // sluice
+        \\
+        \\    // sluice: the first hello carries a key for every offered group except
+        \\    // P-384. A server that accepts only P-384 asks for it with a
+        \\    // HelloRetryRequest.
+        \\    const x25519_ml_kem768_share = key_share.ml_kem768_kp.public_key.toBytes() ++ key_share.x25519_kp.public_key;
+        \\    const secp256r1_share = key_share.secp256r1_kp.public_key.toUncompressedSec1();
+        \\    const secp384r1_share = key_share.secp384r1_kp.public_key.toUncompressedSec1();
+        \\    const all_shares = [_]negotiation.KeyShareEntry{
+        \\        .{ .group = .x25519_ml_kem768, .key = &x25519_ml_kem768_share },
+        \\        .{ .group = .secp256r1, .key = &secp256r1_share },
+        \\        .{ .group = .x25519, .key = &key_share.x25519_kp.public_key },
+        \\        .{ .group = .secp384r1, .key = &secp384r1_share },
+        \\    };
+        \\    var hello: negotiation.ClientHello = .{
+        \\        .random = &client_hello_rand,
+        \\        .session_id = &legacy_session_id,
+        \\        .host = host,
+        \\        .alpn = options.alpn_protocols,
+        \\        .min_version = options.min_version,
+        \\        .key_shares = all_shares[0..3],
+        \\    };
+        \\    var hello_buf: [negotiation.client_hello_max]u8 = undefined;
+        \\    var hello_message = hello.encode(&hello_buf);
+        \\    try sendHello(output, .tls_1_0, hello_message);
+        \\    // The cipher suite of a HelloRetryRequest; at most one is accepted.
+        \\    var retry_suite: ?tls.CipherSuite = null;
+        \\    var cipher_suite: tls.CipherSuite = undefined;
+        \\    var alpn_protocol: ?[]const u8 = null;
+        ,
     },
     .{
         .find = "    var cert_index: usize = 0;",
         .replace =
         \\    var cert_index: usize = 0;
         \\    var cert_path: policy.Path = .init(options.ca == .bundle, options.host == .explicit); // sluice
+        ,
+    },
+    .{
+        .find =
+        \\                if (record_ct != .application_data) return error.TlsUnexpectedMessage;
+        ,
+        .replace =
+        \\                // sluice: servers send this record for middleboxes, after either
+        \\                // hello or not at all. It carries nothing (RFC 8446 5).
+        \\                if (record_ct == .change_cipher_spec) {
+        \\                    if (!mem.eql(u8, record_buffer, &.{1})) return error.TlsUnexpectedMessage;
+        \\                    continue :fragment;
+        \\                }
+        \\                if (record_ct != .application_data) return error.TlsUnexpectedMessage;
+        ,
+    },
+    .{
+        .find =
+        \\                        try hsd.ensure(2 + 32 + 1);
+        \\                        const legacy_version = hsd.decode(u16);
+        \\                        @memcpy(&server_hello_rand, hsd.array(32));
+        \\                        if (mem.eql(u8, &server_hello_rand, &tls.hello_retry_request_sequence)) {
+        \\                            // This is a HelloRetryRequest message. This client implementation
+        \\                            // does not expect to get one.
+        \\                            return error.TlsUnexpectedMessage;
+        \\                        }
+        \\                        const legacy_session_id_echo_len = hsd.decode(u8);
+        \\                        try hsd.ensure(legacy_session_id_echo_len + 2 + 1);
+        \\                        const legacy_session_id_echo = hsd.slice(legacy_session_id_echo_len);
+        \\                        const cipher_suite_tag = hsd.decode(tls.CipherSuite);
+        \\                        hsd.skip(1); // legacy_compression_method
+        \\                        var supported_version: ?u16 = null;
+        \\                        if (!hsd.eof()) {
+        \\                            try hsd.ensure(2);
+        \\                            const extensions_size = hsd.decode(u16);
+        \\                            var all_extd = try hsd.sub(extensions_size);
+        \\                            while (!all_extd.eof()) {
+        \\                                try all_extd.ensure(2 + 2);
+        \\                                const et = all_extd.decode(tls.ExtensionType);
+        \\                                const ext_size = all_extd.decode(u16);
+        \\                                var extd = try all_extd.sub(ext_size);
+        \\                                switch (et) {
+        \\                                    .supported_versions => {
+        \\                                        if (supported_version) |_| return error.TlsIllegalParameter;
+        \\                                        try extd.ensure(2);
+        \\                                        supported_version = extd.decode(u16);
+        \\                                    },
+        \\                                    .key_share => {
+        \\                                        if (key_share.getSharedSecret()) |_| return error.TlsIllegalParameter;
+        \\                                        try extd.ensure(4);
+        \\                                        const named_group = extd.decode(tls.NamedGroup);
+        \\                                        const key_size = extd.decode(u16);
+        \\                                        try extd.ensure(key_size);
+        \\                                        try key_share.exchange(named_group, extd.slice(key_size));
+        \\                                    },
+        \\                                    else => {},
+        \\                                }
+        \\                            }
+        \\                        }
+        \\
+        \\                        tls_version = @fromBackingInt(@intCast(supported_version orelse legacy_version));
+        \\                        switch (tls_version) {
+        \\                            .tls_1_3 => if (!mem.eql(u8, legacy_session_id_echo, &legacy_session_id)) return error.TlsIllegalParameter,
+        \\                            .tls_1_2 => if (mem.eql(u8, server_hello_rand[24..31], "DOWNGRD") and
+        \\                                server_hello_rand[31] >> 1 == 0x00) return error.TlsIllegalParameter,
+        \\                            else => return error.TlsIllegalParameter,
+        \\                        }
+        \\
+        \\                        switch (cipher_suite_tag) {
+        \\                            inline .AES_128_GCM_SHA256,
+        \\                            .AES_256_GCM_SHA384,
+        \\                            .CHACHA20_POLY1305_SHA256,
+        \\                            .AEGIS_256_SHA512,
+        \\                            .AEGIS_128L_SHA256,
+        \\
+        \\                            .ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        \\                            .ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        \\                            .ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        \\                            => |tag| {
+        \\                                handshake_cipher = @unionInit(tls.HandshakeCipher, @tagName(tag.with()), .{
+        \\                                    .transcript_hash = .init(.{}),
+        \\                                    .version = undefined,
+        \\                                });
+        \\                                const p = &@field(handshake_cipher, @tagName(tag.with()));
+        \\                                p.transcript_hash.update(cleartext_header[tls.record_header_len..]); // Client Hello part 1
+        \\                                p.transcript_hash.update(host); // Client Hello part 2
+        \\                                p.transcript_hash.update(wrapped_handshake);
+        \\                            },
+        ,
+        .replace =
+        \\                        // sluice: `negotiation.ServerHello` parses and checks the message.
+        \\                        const server_hello: negotiation.ServerHello = try .parse(hsd.rest(), .{
+        \\                            .session_id = &legacy_session_id,
+        \\                            .alpn = options.alpn_protocols,
+        \\                            .min_version = options.min_version,
+        \\                        });
+        \\                        server_hello_rand = server_hello.random;
+        \\                        tls_version = server_hello.version;
+        \\                        cipher_suite = server_hello.cipher_suite;
+        \\                        alpn_protocol = server_hello.alpn;
+        \\                        // Both messages end a flight or change keys, so nothing may
+        \\                        // follow in their record (RFC 8446 5.1).
+        \\                        if (tls_version == .tls_1_3 and !ctd.eof()) return error.TlsUnexpectedMessage;
+        \\                        if (retry_suite) |suite| {
+        \\                            if (server_hello.retry) return error.TlsUnexpectedMessage;
+        \\                            if (tls_version != .tls_1_3 or cipher_suite != suite) return error.TlsIllegalParameter;
+        \\                        }
+        \\
+        \\                        switch (cipher_suite) {
+        \\                            inline .AES_128_GCM_SHA256,
+        \\                            .AES_256_GCM_SHA384,
+        \\                            .CHACHA20_POLY1305_SHA256,
+        \\                            .AEGIS_256_SHA512,
+        \\                            .AEGIS_128L_SHA256,
+        \\
+        \\                            .ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        \\                            .ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        \\                            .ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        \\                            .ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        \\                            .ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        \\                            .ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        \\                            => |tag| {
+        \\                                if (retry_suite == null) handshake_cipher = @unionInit(tls.HandshakeCipher, @tagName(tag.with()), .{
+        \\                                    .transcript_hash = .init(.{}),
+        \\                                    .version = undefined,
+        \\                                });
+        \\                                const p = &@field(handshake_cipher, @tagName(tag.with()));
+        \\                                if (server_hello.retry) {
+        \\                                    // The transcript starts with a hash of the first
+        \\                                    // hello in its place (RFC 8446 4.4.1).
+        \\                                    const Hash = @TypeOf(p.*).A.Hash;
+        \\                                    var first_hello: [Hash.digest_length]u8 = undefined;
+        \\                                    Hash.hash(hello_message, &first_hello, .{});
+        \\                                    p.transcript_hash.update(&(.{@backingInt(tls.HandshakeType.message_hash)} ++ array(u24, u8, first_hello)));
+        \\                                    p.transcript_hash.update(wrapped_handshake);
+        \\                                    hello.key_shares = try server_hello.retryShares(&all_shares, hello.key_shares);
+        \\                                    hello.cookie = server_hello.cookie;
+        \\                                    hello_message = hello.encode(&hello_buf);
+        \\                                    p.transcript_hash.update(hello_message);
+        \\                                } else {
+        \\                                    if (retry_suite == null) p.transcript_hash.update(hello_message);
+        \\                                    p.transcript_hash.update(wrapped_handshake);
+        \\                                }
+        \\                            },
+        ,
+    },
+    .{
+        .find =
+        \\                        switch (tls_version) {
+        \\                            .tls_1_3 => {
+        \\                                switch (cipher_suite_tag) {
+        ,
+        .replace =
+        \\                        if (server_hello.retry) {
+        \\                            retry_suite = cipher_suite;
+        \\                            try sendHello(output, .tls_1_2, hello_message);
+        \\                            break;
+        \\                        }
+        \\                        if (server_hello.key_share) |share| {
+        \\                            // Only a key this client sent can be answered.
+        \\                            if (negotiation.findShare(hello.key_shares, share.group) == null) return error.TlsIllegalParameter;
+        \\                            try key_share.exchange(share.group, share.key);
+        \\                        }
+        \\                        switch (tls_version) {
+        \\                            .tls_1_3 => {
+        \\                                switch (cipher_suite) { // sluice
+        ,
+    },
+    .{
+        .find =
+        \\                                pending_cipher_state = .handshake;
+        \\                                handshake_state = .encrypted_extensions;
+        \\                            },
+        \\                            .tls_1_2 => switch (cipher_suite_tag) {
+        \\                                .ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        \\                                .ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        \\                                .ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        \\                                => handshake_state = .certificate,
+        \\                                else => return error.TlsIllegalParameter,
+        ,
+        .replace =
+        \\                                // sluice: the server need not send change_cipher_spec, and
+        \\                                // after a HelloRetryRequest it already has.
+        \\                                pending_cipher_state = .handshake;
+        \\                                cipher_state = .handshake;
+        \\                                handshake_state = .encrypted_extensions;
+        \\                            },
+        \\                            .tls_1_2 => switch (cipher_suite) { // sluice
+        \\                                .ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        \\                                .ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        \\                                .ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        \\                                .ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        \\                                .ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        \\                                .ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        \\                                => handshake_state = .certificate,
+        \\                                else => return error.TlsIllegalParameter,
+        ,
+    },
+    .{
+        .find =
+        \\                        try hsd.ensure(2);
+        \\                        const total_ext_size = hsd.decode(u16);
+        \\                        var all_extd = try hsd.sub(total_ext_size);
+        \\                        while (!all_extd.eof()) {
+        \\                            try all_extd.ensure(4);
+        \\                            const et = all_extd.decode(tls.ExtensionType);
+        \\                            const ext_size = all_extd.decode(u16);
+        \\                            const extd = try all_extd.sub(ext_size);
+        \\                            _ = extd;
+        \\                            switch (et) {
+        \\                                .server_name => {},
+        \\                                else => {},
+        \\                            }
+        \\                        }
+        ,
+        .replace =
+        \\                        alpn_protocol = try negotiation.encryptedExtensions(hsd.rest(), options.alpn_protocols, host.len != 0); // sluice
         ,
     },
     .{
@@ -147,8 +537,16 @@ const edits = [_]Edit{
         \\                        if (tls_version != .tls_1_2) return error.TlsUnexpectedMessage;
         \\                        if (cipher_state != .cleartext) return error.TlsUnexpectedMessage;
         \\                        switch (handshake_state) {
-        \\                            .trust_chain_established => {},
+        \\                            .trust_chain_established => try cert_path.requirePin(options.spki_pins), // sluice
         \\                            .certificate => return error.TlsCertificateNotVerified, // sluice
+        ,
+    },
+    .{
+        .find =
+        \\                        try main_cert_pub_key.verifySignature(&hsd, &.{ &client_hello_rand, &server_hello_rand, hsd.buf[0..hsd.idx] });
+        ,
+        .replace =
+        \\                        try main_cert_pub_key.verifySignature(tls_version, cipher_suite, &hsd, &.{ &client_hello_rand, &server_hello_rand, hsd.buf[0..hsd.idx] }); // sluice
         ,
     },
     .{
@@ -165,12 +563,71 @@ const edits = [_]Edit{
         \\                        if (tls_version != .tls_1_3) return error.TlsUnexpectedMessage;
         \\                        if (cipher_state != .handshake) return error.TlsUnexpectedMessage;
         \\                        switch (handshake_state) {
-        \\                            .trust_chain_established => {},
+        \\                            .trust_chain_established => try cert_path.requirePin(options.spki_pins), // sluice
         \\                            .certificate => return error.TlsCertificateNotVerified, // sluice
         ,
     },
     // The ephemeral ECDH scalar is secret. The stock source passes it to
     // `mulPublic`, which std documents as variable-time and for public scalars.
+    .{
+        .find =
+        \\                                try main_cert_pub_key.verifySignature(&hsd, &.{
+        ,
+        .replace =
+        \\                                try main_cert_pub_key.verifySignature(tls_version, cipher_suite, &hsd, &.{ // sluice
+        ,
+    },
+    .{
+        .find =
+        \\                            .ssl_key_log = options.ssl_key_log,
+        \\                        };
+        ,
+        .replace =
+        \\                            .ssl_key_log = options.ssl_key_log,
+        \\                            .alpn_protocol = alpn_protocol, // sluice
+        \\                        };
+        ,
+    },
+    .{
+        .find =
+        \\}
+        \\
+        \\fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        ,
+        .replace =
+        \\}
+        \\
+        \\// sluice
+        \\fn sendHello(output: *Writer, record_version: tls.ProtocolVersion, message: []const u8) Writer.Error!void {
+        \\    try output.writeAll(&(.{@backingInt(tls.ContentType.handshake)} ++
+        \\        int(u16, @backingInt(record_version)) ++
+        \\        int(u16, @intCast(message.len))));
+        \\    try output.writeAll(message);
+        \\    try output.flush();
+        \\}
+        \\
+        \\fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        ,
+    },
+    .{
+        .find =
+        \\                const handshake_type: tls.HandshakeType = @fromBackingInt(@intCast(cleartext[ct_i]));
+        ,
+        .replace =
+        \\                // sluice: the server chose this length.
+        \\                if (cleartext.len - ct_i < 4) return failRead(c, error.TlsDecodeError);
+        \\                const handshake_type: tls.HandshakeType = @fromBackingInt(@intCast(cleartext[ct_i]));
+        ,
+    },
+    .{
+        .find =
+        \\                        if (handshake.len != 1) return failRead(c, error.TlsDecodeError);
+        ,
+        .replace =
+        \\                        if (c.tls_version != .tls_1_3) return failRead(c, error.TlsUnexpectedMessage); // sluice
+        \\                        if (handshake.len != 1) return failRead(c, error.TlsDecodeError);
+        ,
+    },
     .{
         .find = "                const mul = pk.p.mulPublic(ks.secp256r1_kp.secret_key.bytes, .big) catch",
         .replace = "                const mul = pk.p.mul(ks.secp256r1_kp.secret_key.bytes, .big) catch // sluice",
@@ -180,16 +637,90 @@ const edits = [_]Edit{
         .replace = "                const mul = pk.p.mul(ks.secp384r1_kp.secret_key.bytes, .big) catch // sluice",
     },
     .{
-        // The audited verifier below has an Ed25519 branch, but the stock key
-        // category check rejects the scheme before reaching it.
         .find =
-        \\            => .rsassa_pss,
-        \\            else => return error.TlsBadSignatureScheme,
+        \\    algo: Certificate.AlgorithmCategory,
+        \\    buf: [600]u8,
         ,
         .replace =
+        \\    algo: Certificate.Parsed.PubKeyAlgo, // sluice: with the curve
+        \\    buf: [600]u8,
+        ,
+    },
+    .{
+        .find =
+        \\        algo: Certificate.AlgorithmCategory,
+        \\        pub_key: []const u8,
+        ,
+        .replace =
+        \\        algo: Certificate.Parsed.PubKeyAlgo, // sluice
+        \\        pub_key: []const u8,
+        ,
+    },
+    .{
+        .find =
+        \\        cert_pub_key: *const CertificatePublicKey,
+        ,
+        .replace =
+        \\        cert_pub_key: *const CertificatePublicKey,
+        \\        version: tls.ProtocolVersion, // sluice
+        \\        cipher_suite: tls.CipherSuite, // sluice
+        ,
+    },
+    .{
+        .find =
+        \\        const encoded_sig = sigd.slice(sig_len);
+        \\
+        \\        if (cert_pub_key.algo != @as(Certificate.AlgorithmCategory, switch (scheme) {
+        \\            .ecdsa_secp256r1_sha256,
+        \\            .ecdsa_secp384r1_sha384,
+        \\            => .X9_62_id_ecPublicKey,
+        \\            .rsa_pkcs1_sha256,
+        \\            .rsa_pkcs1_sha384,
+        \\            .rsa_pkcs1_sha512,
+        \\            .rsa_pss_rsae_sha256,
+        \\            .rsa_pss_rsae_sha384,
+        \\            .rsa_pss_rsae_sha512,
+        \\            .rsa_pkcs1_sha1,
+        \\            => .rsaEncryption,
+        \\            .rsa_pss_pss_sha256,
+        \\            .rsa_pss_pss_sha384,
+        \\            .rsa_pss_pss_sha512,
         \\            => .rsassa_pss,
-        \\            .ed25519 => .curveEd25519, // sluice
         \\            else => return error.TlsBadSignatureScheme,
+        \\        })) return error.TlsBadSignatureScheme;
+        ,
+        .replace =
+        \\        const encoded_sig = sigd.slice(sig_len);
+        \\        // sluice: the signature ends both messages that carry one, and the
+        \\        // scheme must be offered and fit the version, the suite and the key.
+        \\        if (!sigd.eof()) return error.TlsDecodeError;
+        \\        if (!negotiation.signatureAllowed(version, cipher_suite, cert_pub_key.algo, scheme)) return error.TlsBadSignatureScheme;
+        ,
+    },
+    .{
+        .find =
+        \\            => |comptime_scheme| {
+        \\                const Ecdsa = SchemeEcdsa(comptime_scheme);
+        \\                const sig = try Ecdsa.Signature.fromDer(encoded_sig);
+        \\                const key = try Ecdsa.PublicKey.fromSec1(pub_key);
+        \\                var ver = try sig.verifier(key);
+        \\                for (msg) |part| ver.update(part);
+        \\                try ver.verify();
+        \\            },
+        ,
+        .replace =
+        \\            // sluice: TLS 1.2 schemes name the hash, the key names the curve.
+        \\            => |comptime_scheme| switch (cert_pub_key.algo.X9_62_id_ecPublicKey) {
+        \\                inline .X9_62_prime256v1, .secp384r1 => |curve| {
+        \\                    const Ecdsa = crypto.sign.ecdsa.Ecdsa(curve.Curve(), SchemeHash(comptime_scheme));
+        \\                    const sig = try Ecdsa.Signature.fromDer(encoded_sig);
+        \\                    const key = try Ecdsa.PublicKey.fromSec1(pub_key);
+        \\                    var ver = try sig.verifier(key);
+        \\                    for (msg) |part| ver.update(part);
+        \\                    try ver.verify();
+        \\                },
+        \\                .secp521r1 => return error.TlsBadSignatureScheme,
+        \\            },
         ,
     },
     .{
@@ -246,6 +777,56 @@ const edits = [_]Edit{
         \\    defer ca.lock.unlock(ca.io);
         \\    std.mem.swap(Certificate.Bundle, ca.bundle, &bundle);
         \\}
+        ,
+    },
+    .{
+        .find =
+        \\/// The priority order here is chosen based on what crypto algorithms Zig has
+        \\/// available in the standard library as well as what is faster. Following are
+        \\/// a few data points on the relative performance of these algorithms.
+        \\///
+        \\/// Measurement taken with 0.11.0-dev.810+c2f5848fe
+        \\/// on x86_64-linux Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz:
+        \\/// zig run .lib/std/crypto/benchmark.zig -OReleaseFast
+        \\///       aegis-128l:      15382 MiB/s
+        \\///        aegis-256:       9553 MiB/s
+        \\///       aes128-gcm:       3721 MiB/s
+        \\///       aes256-gcm:       3010 MiB/s
+        \\/// chacha20Poly1305:        597 MiB/s
+        \\///
+        \\/// Measurement taken with 0.11.0-dev.810+c2f5848fe
+        \\/// on x86_64-linux Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz:
+        \\/// zig run .lib/std/crypto/benchmark.zig -OReleaseFast -mcpu=baseline
+        \\///       aegis-128l:        629 MiB/s
+        \\/// chacha20Poly1305:        529 MiB/s
+        \\///        aegis-256:        461 MiB/s
+        \\///       aes128-gcm:        138 MiB/s
+        \\///       aes256-gcm:        120 MiB/s
+        \\const cipher_suites = if (crypto.core.aes.has_hardware_support)
+        \\    array(u16, tls.CipherSuite, .{
+        \\        .AEGIS_128L_SHA256,
+        \\        .AEGIS_256_SHA512,
+        \\        .AES_128_GCM_SHA256,
+        \\        .ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        \\        .AES_256_GCM_SHA384,
+        \\        .ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        \\        .CHACHA20_POLY1305_SHA256,
+        \\        .ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        \\    })
+        \\else
+        \\    array(u16, tls.CipherSuite, .{
+        \\        .CHACHA20_POLY1305_SHA256,
+        \\        .ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        \\        .AEGIS_128L_SHA256,
+        \\        .AEGIS_256_SHA512,
+        \\        .AES_128_GCM_SHA256,
+        \\        .ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        \\        .AES_256_GCM_SHA384,
+        \\        .ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        \\    });
+        ,
+        .replace =
+        \\// sluice: `client_handshake.zig` holds the cipher suites.
         ,
     },
 };
@@ -317,6 +898,33 @@ const derived_tests =
     \\    try std.testing.expectError(error.TlsDecryptFailure, ks.exchange(.secp256r1, &off));
     \\    ks.secp256r1_kp.secret_key.bytes = @splat(0);
     \\    try std.testing.expectError(error.TlsDecryptFailure, ks.exchange(.secp256r1, &p256));
+    \\}
+    \\
+    \\test "post-handshake messages the server cut short or may not send are errors" { // sluice
+    \\    const Chacha = crypto.aead.chacha_poly.ChaCha20Poly1305;
+    \\    const Seal = struct {
+    \\        fn seal(comptime plain: []const u8, comptime version: tls.ProtocolVersion) [5 + plain.len + 16]u8 {
+    \\            const len: u16 = plain.len + 16;
+    \\            var out: [5 + plain.len + 16]u8 = undefined;
+    \\            const inner = version == .tls_1_3;
+    \\            out[0..5].* = [_]u8{ if (inner) 0x17 else 0x16, 3, 3 } ++ int(u16, len);
+    \\            const header = out[0..5].*;
+    \\            const ad12 = @as([8]u8, @splat(0)) ++ header[0..3].* ++ int(u16, plain.len);
+    \\            const ad: []const u8 = if (inner) &header else &ad12;
+    \\            Chacha.encrypt(out[5..][0..plain.len], out[5 + plain.len ..][0..16], plain, ad, @splat(0), @splat(0));
+    \\            return out;
+    \\        }
+    \\    };
+    \\    const P = tls.ApplicationCipherT(Chacha, crypto.hash.sha2.Sha256, 0);
+    \\    const keys13: tls.ApplicationCipher = .{ .CHACHA20_POLY1305_SHA256 = .{ .tls_1_3 = mem.zeroes(P.Tls_1_3) } };
+    \\    const keys12: tls.ApplicationCipher = .{ .CHACHA20_POLY1305_SHA256 = .{ .tls_1_2 = mem.zeroes(P.Tls_1_2) } };
+    \\    // One to three bytes of a message header, alone and after a whole message.
+    \\    inline for (.{ "\x18", "\x18\x00", "\x18\x00\x00", "\x04\x00\x00\x00\x18" }) |cut| {
+    \\        try std.testing.expectEqual(error.TlsDecodeError, testReadError(&Seal.seal(cut ++ "\x16", .tls_1_3), .tls_1_3, keys13));
+    \\        try std.testing.expectEqual(error.TlsDecodeError, testReadError(&Seal.seal(cut, .tls_1_2), .tls_1_2, keys12));
+    \\    }
+    \\    // KeyUpdate exists only in TLS 1.3.
+    \\    try std.testing.expectEqual(error.TlsUnexpectedMessage, testReadError(&Seal.seal("\x18\x00\x00\x01\x00", .tls_1_2), .tls_1_2, keys12));
     \\}
     \\
 ;
@@ -429,9 +1037,14 @@ test "the compiler's std client derives with a single guarded certificate path" 
     // The OS verdict alone no longer establishes trust.
     try std.testing.expectEqual(@as(usize, 0), count(derived, "tryDownloadRootCert"));
     try std.testing.expectEqual(@as(usize, 0), count(derived, "the os has verified"));
+    // Both signature checks ask the shared rule table first, which also lets
     // Ed25519 server keys reach the one Ed25519 verifier the audited source has.
     try std.testing.expectEqual(@as(usize, 1), count(source, "inline .ed25519 => |comptime_scheme| {"));
-    try std.testing.expectEqual(@as(usize, 1), count(derived, ".ed25519 => .curveEd25519, // sluice"));
+    try std.testing.expectEqual(@as(usize, 1), count(derived, "if (!negotiation.signatureAllowed(version, cipher_suite, cert_pub_key.algo, scheme))"));
+    try std.testing.expectEqual(@as(usize, 2), count(derived, "verifySignature(tls_version, cipher_suite, &hsd,"));
+    // Both ways to leave the trusted state check the pins.
+    try std.testing.expectEqual(@as(usize, 2), count(derived, ".trust_chain_established => try cert_path.requirePin(options.spki_pins),"));
+    try std.testing.expectEqual(@as(usize, 0), count(derived, ".trust_chain_established => {},"));
     // RSA handshake signatures are length-checked before the fixed-size copy.
     try std.testing.expectEqual(@as(usize, 1), count(derived, "RsaSignature.fromBytes("));
     try std.testing.expectEqual(@as(usize, 1), count(derived, "if (!policy.rsaHandshakeSignature(modulus_len, encoded_sig.len))"));
