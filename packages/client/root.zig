@@ -77,6 +77,12 @@ const fetch_mod = @import("fetch.zig");
 pub const Url = fetch_mod.Url;
 pub const FetchOptions = fetch_mod.FetchOptions;
 pub const FetchRoots = fetch_mod.Roots;
+const connection_mod = @import("connection.zig");
+/// An authenticated byte stream to a URL's host, for protocols other than the
+/// HTTP/1.1 of `fetch`.
+pub const Connection = connection_mod.Connection;
+pub const ConnectionOptions = connection_mod.Options;
+pub const MinTlsVersion = connection_mod.MinTlsVersion;
 /// One-call HTTP and HTTPS client for a URL; pure Zig in every profile.
 pub const fetch = fetch_mod.fetch;
 

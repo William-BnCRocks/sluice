@@ -449,6 +449,8 @@ const Decoded = struct {
     tbs: []const u8,
     issuer: []const u8,
     subject: []const u8,
+    /// SubjectPublicKeyInfo with its header, the bytes a key pin digests.
+    spki: []const u8,
     key_algorithm: Certificate.Parsed.PubKeyAlgo,
     key: []const u8,
     signature_algorithm: Certificate.Algorithm,
@@ -477,7 +479,8 @@ fn decode(encoded: []const u8, use: Use) Error!Decoded {
     try time(&validity);
     if (validity.len != 0) return invalid;
     const subject = try name(&fields);
-    var spki = (try take(&fields, 0x30)).value;
+    const public_key_info = try take(&fields, 0x30);
+    var spki = public_key_info.value;
     const key_algorithm = try keyAlgorithm((try take(&spki, 0x30)).encoded);
     const key = try bytesOfBits(&spki);
     if (spki.len != 0) return invalid;
@@ -490,6 +493,7 @@ fn decode(encoded: []const u8, use: Use) Error!Decoded {
         .tbs = tbs.encoded,
         .issuer = issuer,
         .subject = subject,
+        .spki = public_key_info.encoded,
         .key_algorithm = key_algorithm,
         .key = key,
         .signature_algorithm = signature_algorithm,
@@ -500,6 +504,7 @@ fn decode(encoded: []const u8, use: Use) Error!Decoded {
 
 const Checked = struct {
     parsed: Certificate.Parsed,
+    spki: []const u8,
     policy: Policy,
 
     fn require(self: Checked, issuer: bool, intermediates_below: u32) Error!void {
@@ -525,7 +530,7 @@ fn check(encoded: []const u8, use: Use) Error!Checked {
         !same(parsed.signature(), d.signature) or
         parsed.subjectAltName().len != san.len or (san.len != 0 and !same(parsed.subjectAltName(), san)) or
         parsed.validity.not_before > parsed.validity.not_after) return invalid;
-    return .{ .parsed = parsed, .policy = d.policy };
+    return .{ .parsed = parsed, .spki = d.spki, .policy = d.policy };
 }
 
 /// One TLS certificate path, from the leaf to the chosen trust anchor.
@@ -535,6 +540,8 @@ pub const Path = struct {
     /// The leaf will be matched against a host name.
     host_identity: bool,
     intermediates_below: u32 = 0,
+    /// SHA-256 of the leaf's SubjectPublicKeyInfo.
+    leaf_spki: ?[32]u8 = null,
 
     pub fn init(roles: bool, host_identity: bool) Path {
         return .{ .roles = roles, .host_identity = host_identity };
@@ -545,12 +552,28 @@ pub const Path = struct {
     pub fn peer(self: *Path, encoded: []const u8, index: usize) Error!Certificate.Parsed {
         const cert = try check(encoded, .peer);
         const issuer = index != 0;
+        if (!issuer) {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(cert.spki, &digest, .{});
+            self.leaf_spki = digest;
+        }
         if (!issuer and self.host_identity and cert.policy.identities == 0) return invalid;
         if (self.roles) {
             try cert.require(issuer, self.intermediates_below);
             if (issuer and !cert.selfIssued()) self.intermediates_below += 1;
         }
         return cert.parsed;
+    }
+
+    /// Call once the path is trusted. With `pins`, the leaf's key must be one
+    /// of them; its digest is the only value compared, so a pinned issuer key
+    /// does not admit other leaves. Every mismatch gives the same error.
+    pub fn requirePin(self: Path, pins: ?[]const [32]u8) error{SpkiPinMismatch}!void {
+        const accepted = pins orelse return;
+        const actual = self.leaf_spki orelse return error.SpkiPinMismatch;
+        var matched = false;
+        for (accepted) |pin| matched = std.crypto.timing_safe.eql([32]u8, actual, pin) or matched;
+        if (!matched) return error.SpkiPinMismatch;
     }
 
     /// Call under the bundle's read lock. Apply issuer policy to the actual
@@ -722,6 +745,33 @@ test "an anchor outside its validity period is refused" {
     const parsed = try path.peer(intermediate, 1);
     const anchor = (try check(root, .anchor)).parsed;
     try testing.expectError(invalid, path.verifyBundle(bundle, parsed, @as(i64, @intCast(anchor.validity.not_before)) - 1));
+}
+
+test "a pin matches the SubjectPublicKeyInfo of the leaf only" {
+    const digest = struct {
+        /// The digest of `openssl x509 -pubkey | openssl pkey -pubin -outform DER`.
+        fn digest(der: []const u8) [32]u8 {
+            var out: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash((check(der, .peer) catch unreachable).spki, &out, .{});
+            return out;
+        }
+    }.digest;
+    var path: Path = .init(true, true);
+    try testing.expectError(error.SpkiPinMismatch, path.requirePin(&.{digest(leaf)}));
+    _ = try path.peer(leaf, 0);
+    _ = try path.peer(intermediate, 1);
+    try path.requirePin(null);
+    try path.requirePin(&.{digest(leaf)});
+    try path.requirePin(&.{ digest(leaf_rsa), digest(leaf) });
+    try path.requirePin(&.{ digest(leaf), digest(leaf_rsa) });
+    try testing.expectError(error.SpkiPinMismatch, path.requirePin(&.{}));
+    try testing.expectError(error.SpkiPinMismatch, path.requirePin(&.{digest(intermediate)}));
+    var flipped = digest(leaf);
+    flipped[31] ^= 1;
+    try testing.expectError(error.SpkiPinMismatch, path.requirePin(&.{flipped}));
+    var expected: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&expected, "2da3d45ec8ffc5fbbd2aa9ee893802202c1e3a58796dd28486869101eb66ff52");
+    try testing.expectEqualSlices(u8, &expected, &digest(leaf));
 }
 
 test "malformed certificate encodings are refused before std parses them" {

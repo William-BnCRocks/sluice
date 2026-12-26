@@ -18,6 +18,8 @@ const http_wire = @import("http_wire");
 const TlsClient = @import("verified_tls_client");
 const root = @import("root.zig");
 const policy = @import("policy.zig");
+const Connection = @import("connection.zig").Connection;
+const MinTlsVersion = @import("connection.zig").MinTlsVersion;
 
 const Io = std.Io;
 const net = Io.net;
@@ -102,7 +104,7 @@ pub const Url = struct {
 
     /// DNS name without the root dot, as SNI and certificate checks expect it
     /// (RFC 6066).
-    fn dnsName(self: Url) []const u8 {
+    pub fn dnsName(self: Url) []const u8 {
         return std.mem.cutSuffix(u8, self.host, ".") orelse self.host;
     }
 };
@@ -196,6 +198,18 @@ pub const FetchOptions = struct {
     /// Largest decoded response body.
     max_body_bytes: u64 = 64 * 1024 * 1024,
     trust: Trust = .system,
+    /// Refuses `https` servers that choose an older version, with
+    /// `TlsVersionBelowMinimum` or the server's `TlsAlert`. The default keeps
+    /// TLS 1.2 because many servers still lack 1.3. A server that supports 1.3
+    /// cannot be pushed down to 1.2 by somebody on the network in either case.
+    min_tls_version: MinTlsVersion = .tls_1_2,
+    /// SHA-256 digests of DER SubjectPublicKeyInfo, 1 to 16 of them. When set,
+    /// the server's own certificate must hold one of these keys, or the call
+    /// fails with `SpkiPinMismatch` before the request is sent. Trust and host
+    /// name checks still apply. Keys of intermediate and root certificates never
+    /// match; to accept any server of one CA, trust only that CA with
+    /// `Roots.only`. Pins with an `http` URL fail with `SpkiPinsNeedHttps`.
+    spki_pins: ?[]const [32]u8 = null,
     /// Every resolved address is checked. Loopback and private networks need an
     /// explicit opt-in here or `enforce_ssrf = false`.
     ssrf_policy: policy.SsrfPolicy = .{},
@@ -214,7 +228,7 @@ pub const FetchOptions = struct {
 ///
 /// The response head and body are stored in `response_buf`, which the result
 /// borrows; a larger response fails with `HeadersTooLarge` or
-/// `PayloadTooLarge`. `gpa` holds about 100 KiB of connection buffers during
+/// `PayloadTooLarge`. `gpa` holds about 130 KiB of connection buffers during
 /// the call, plus the system trust anchors for `Trust.system`, and is used from
 /// another thread while the caller waits.
 ///
@@ -225,7 +239,8 @@ pub const FetchOptions = struct {
 /// Fails with `InvalidUrl`, `UnsupportedScheme` or `UrlTooLong` for a refused
 /// URL, `SsrfBlocked` when no resolved address is permitted, `ConnectTimeout`,
 /// `WriteTimeout`, `ReadTimeout` or `TotalTimeout` when a time limit expires,
-/// and otherwise with the lookup, socket, certificate or framing error.
+/// `SpkiPinMismatch` for an unexpected server key, and otherwise with the
+/// lookup, socket, certificate, TLS or framing error.
 pub fn fetch(
     io: Io,
     gpa: std.mem.Allocator,
@@ -331,32 +346,29 @@ const Exchange = struct {
     response_buf: []u8,
     limits: Limits,
 
-    stream: net.Stream,
-    socket_reader: net.Stream.Reader,
-    socket_writer: net.Stream.Writer,
-    /// `stream` again, for the part of an exchange that sends a request body
+    conn: Connection,
+    /// The connection's stream again, for the part of an exchange that sends a request body
     /// and watches for a response at the same time. It has no time limits of
     /// its own: the caller of `fetch` cancels the task.
     tcp: root.TcpTransport,
     tcp_stream: core_io.os_driver.TcpStream,
-    tls: TlsClient,
-    // Each holds a whole TLS record; `http` uses only the socket buffers.
-    socket_in: [TlsClient.min_buffer_len]u8,
-    socket_out: [TlsClient.min_buffer_len]u8,
-    plain_in: [TlsClient.min_buffer_len]u8,
-    plain_out: [4096]u8,
     scratch: [scratch_bytes]u8,
 
     fn run(self: *Exchange) anyerror!root.ClientResponse {
         defer self.limits.enter(self.io, .finished);
         const io = self.io;
-        self.stream = try self.connect();
-        defer self.stream.close(io);
-        self.socket_reader = self.stream.reader(io, &self.socket_in);
-        self.socket_writer = self.stream.writer(io, &self.socket_out);
-        self.tcp_stream = .{ .stream = self.stream, .peer_addr = .fromPeer(self.stream.socket.address) };
+        try self.conn.open(io, self.gpa, self.url, .{
+            .trust = self.options.trust,
+            .ssrf_policy = self.options.ssrf_policy,
+            .enforce_ssrf = self.options.enforce_ssrf,
+            .alpn_protocols = &.{"http/1.1"},
+            .min_tls_version = self.options.min_tls_version,
+            .spki_pins = self.options.spki_pins,
+        });
+        defer self.conn.close();
+        const stream = self.conn.stream;
+        self.tcp_stream = .{ .stream = stream, .peer_addr = .fromPeer(stream.socket.address) };
         self.tcp = .{ .io = io, .stream = &self.tcp_stream };
-        if (self.url.scheme == .https) try self.handshake();
 
         var host_buf: [HostName.max_len + ":65535".len]u8 = undefined;
         const host = if (self.url.port == self.url.scheme.defaultPort())
@@ -382,51 +394,9 @@ const Exchange = struct {
         if (self.url.scheme == .https and !response.early_upload_response) {
             // Not sent after a failure or an early response, where a peer that
             // stopped reading could hold the write.
-            self.tls.end() catch {};
-            self.socket_writer.interface.flush() catch {};
+            self.conn.end() catch {};
         }
         return response;
-    }
-
-    fn connect(self: *Exchange) !net.Stream {
-        var candidates: Addresses = .{ .allowed = if (self.options.enforce_ssrf) self.options.ssrf_policy else null };
-        if (self.url.address()) |literal| candidates.add(literal) else try candidates.lookup(self.io, self.url);
-        if (candidates.len == 0) return error.SsrfBlocked;
-        return candidates.connect(self.io);
-    }
-
-    fn handshake(self: *Exchange) !void {
-        const io = self.io;
-        var loaded: ?Roots = null;
-        defer if (loaded) |*own| own.deinit();
-        const roots = switch (self.options.trust) {
-            .roots => |shared| shared,
-            .system => blk: {
-                loaded = try .system(self.gpa, io);
-                break :blk &loaded.?;
-            },
-        };
-
-        var entropy: [TlsClient.Options.entropy_len]u8 = undefined;
-        try io.randomSecure(&entropy);
-        defer std.crypto.secureZero(u8, &entropy);
-        const literal = self.url.address();
-        self.tls = TlsClient.init(&self.socket_reader.interface, &self.socket_writer.interface, .{
-            .host = if (literal) |*address| .{ .ip_address = switch (address.*) {
-                inline else => |*ip| &ip.bytes,
-            } } else .{ .explicit = self.url.dnsName() },
-            .ca = .{ .bundle = .{
-                .gpa = roots.gpa,
-                .io = io,
-                .lock = &roots.lock,
-                .bundle = &roots.bundle,
-                .allow_system_fallback = roots.allow_system_fallback,
-            } },
-            .read_buffer = &self.plain_in,
-            .write_buffer = &self.plain_out,
-            .entropy = &entropy,
-            .realtime_now = Io.Clock.real.now(io),
-        }) catch |err| return self.socketError(err);
     }
 
     fn transport(self: *Exchange) root.Transport {
@@ -442,17 +412,12 @@ const Exchange = struct {
     fn writeAll(ctx: *anyopaque, data: []const u8) anyerror!void {
         const self: *Exchange = @ptrCast(@alignCast(ctx));
         self.limits.step(self.io, .writing);
-        self.send(data) catch |err| return self.socketError(err);
+        self.send(data) catch |err| return self.conn.cause(err);
     }
 
     fn send(self: *Exchange, data: []const u8) Io.Writer.Error!void {
-        // Sealing plaintext into records does not send them; both layers
-        // need a flush.
-        if (self.url.scheme == .https) {
-            try self.tls.writer.writeAll(data);
-            try self.tls.writer.flush();
-        } else try self.socket_writer.interface.writeAll(data);
-        try self.socket_writer.interface.flush();
+        try self.conn.writer().writeAll(data);
+        try self.conn.flush();
     }
 
     /// Sends one block of the request body and calls `probe` when response
@@ -461,15 +426,15 @@ const Exchange = struct {
         const self: *Exchange = @ptrCast(@alignCast(ctx));
         self.limits.step(self.io, .writing);
         if (self.url.scheme == .http) return self.sendWatching(data, probe);
-        const sealed = &self.socket_writer.interface;
+        const sealed = &self.conn.socket_writer.interface;
         var rest = data;
         while (rest.len != 0) {
             // One record at a time fits the empty socket buffer, so sealing
             // never writes to the socket itself.
             const record = rest[0..@min(rest.len, std.crypto.tls.max_ciphertext_inner_record_len)];
             rest = rest[record.len..];
-            self.tls.writer.writeAll(record) catch |err| return self.socketError(err);
-            if (self.tls.writer.end != 0) self.tls.writer.flush() catch |err| return self.socketError(err);
+            self.conn.tls.writer.writeAll(record) catch |err| return self.conn.cause(err);
+            if (self.conn.tls.writer.end != 0) self.conn.tls.writer.flush() catch |err| return self.conn.cause(err);
             try self.sendWatching(sealed.buffered(), probe);
             _ = sealed.consumeAll();
         }
@@ -486,11 +451,11 @@ const Exchange = struct {
         const readSocket = self.tcp.transport().readAvailableFn.?;
         if (self.url.scheme == .http) return readSocket(&self.tcp, buf);
 
-        const plain = &self.tls.reader;
-        const sealed = &self.socket_reader.interface;
+        const plain = &self.conn.tls.reader;
+        const sealed = &self.conn.socket_reader.interface;
         while (plain.bufferedLen() == 0) {
             if (!hasRecord(sealed.buffered())) {
-                sealed.rebase(sealed.buffer.len) catch |err| return self.socketError(err);
+                sealed.rebase(sealed.buffer.len) catch |err| return self.conn.cause(err);
                 const n = try readSocket(&self.tcp, sealed.buffer[sealed.end..]) orelse return null;
                 // The TLS client reports the truncation.
                 if (n == 0) return try self.take(plain, buf);
@@ -501,7 +466,7 @@ const Exchange = struct {
             // session ticket, which leaves no plaintext.
             plain.fillMore() catch |err| switch (err) {
                 error.EndOfStream => return 0,
-                error.ReadFailed => return self.socketError(err),
+                error.ReadFailed => return self.conn.cause(err),
             };
         }
         return try self.take(plain, buf);
@@ -520,7 +485,7 @@ const Exchange = struct {
         const self: *Exchange = @ptrCast(@alignCast(ctx));
         if (buf.len == 0) return 0;
         self.limits.step(self.io, .reading);
-        return self.take(if (self.url.scheme == .https) &self.tls.reader else &self.socket_reader.interface, buf);
+        return self.take(self.conn.reader(), buf);
     }
 
     fn take(self: *Exchange, reader: *Io.Reader, buf: []u8) anyerror!usize {
@@ -528,38 +493,23 @@ const Exchange = struct {
         // stream ends only with `close_notify`; a bare TCP close is an error.
         const available = reader.peekGreedy(1) catch |err| switch (err) {
             error.EndOfStream => return 0,
-            error.ReadFailed => return self.socketError(err),
+            error.ReadFailed => return self.conn.cause(err),
         };
         const n = @min(available.len, buf.len);
         @memcpy(buf[0..n], available[0..n]);
         reader.toss(n);
         return n;
     }
-
-    /// Replaces a generic `ReadFailed` or `WriteFailed` with its cause.
-    fn socketError(self: *const Exchange, err: anyerror) anyerror {
-        switch (err) {
-            error.ReadFailed => {
-                if (self.socket_reader.err) |cause| return cause;
-                // The TLS client exists only after the handshake.
-                const handshaken = self.limits.phase.load(.monotonic) != @backingInt(Phase.connecting);
-                if (self.url.scheme == .https and handshaken) return self.tls.read_err orelse err;
-            },
-            error.WriteFailed => if (self.socket_writer.err) |cause| return cause,
-            else => {},
-        }
-        return err;
-    }
 };
 
-const Addresses = struct {
+pub const Addresses = struct {
     /// Null permits every address.
     allowed: ?policy.SsrfPolicy,
     items: [addresses_max]net.IpAddress = undefined,
     len: usize = 0,
 
     /// Keeps the first `addresses_max` permitted addresses.
-    fn add(self: *Addresses, address: net.IpAddress) void {
+    pub fn add(self: *Addresses, address: net.IpAddress) void {
         if (self.allowed) |ssrf_policy| {
             const ip: policy.IpAddr = switch (address) {
                 .ip4 => |a| .{ .v4 = a.bytes },
@@ -572,7 +522,7 @@ const Addresses = struct {
         self.len += 1;
     }
 
-    fn lookup(self: *Addresses, io: Io, url: Url) !void {
+    pub fn lookup(self: *Addresses, io: Io, url: Url) !void {
         // The lookup never blocks on a queue with room for 16 results.
         var results: [32]HostName.LookupResult = undefined;
         var queue: Io.Queue(HostName.LookupResult) = .init(&results);
@@ -596,7 +546,7 @@ const Addresses = struct {
 
     /// Dials all addresses at once and returns the first connection, so an
     /// unreachable address does not use up the connect timeout.
-    fn connect(self: *const Addresses, io: Io) !net.Stream {
+    pub fn connect(self: *const Addresses, io: Io) !net.Stream {
         var results: [addresses_max]Dialed = undefined;
         var queue: Io.Queue(Dialed) = .init(&results);
         var group: Io.Group = .init;
