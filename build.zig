@@ -87,7 +87,7 @@ pub fn build(b: *std.Build) !void {
     const default_quic = allow_c_deps and ((profile_opt == .full) or enable_c_cores);
     const enable_tls = b.option(bool, "tls", "Compile and link AWS-LC for TLS 1.3, TlsPump, and wss://") orelse default_tls;
     const enable_h2 = b.option(bool, "h2", "Compile and link nghttp2 for HTTP/2 ALPN multiplexing") orelse default_h2;
-    const enable_quic = b.option(bool, "quic", "Compile and link ngtcp2 + nghttp3 for QUIC / HTTP/3") orelse (default_quic and enable_tls);
+    const enable_quic = b.option(bool, "quic", "Compile and link ngtcp2 for QUIC / HTTP/3") orelse (default_quic and enable_tls);
     if (enable_quic and !enable_tls) {
         std.log.err("-Dquic=true requires TLS, enable it with -Dtls=true", .{});
         b.invalid_user_input = true;
@@ -110,16 +110,14 @@ pub fn build(b: *std.Build) !void {
     addProtocolOptions(build_options, enable_tls, enable_h2, enable_quic, aws_lc_no_getenv);
     const build_options_mod = build_options.createModule();
 
-    // Opt-in AWS-LC + nghttp2 + ngtcp2 + nghttp3 static libraries (lazy fetched only when enabled).
+    // Opt-in AWS-LC + nghttp2 + ngtcp2 static libraries (lazy fetched only when enabled).
     var libnghttp2: ?*std.Build.Step.Compile = null;
     var libngtcp2: ?*std.Build.Step.Compile = null;
-    var libnghttp3: ?*std.Build.Step.Compile = null;
     var libcrypto: ?*std.Build.Step.Compile = null;
     var libssl: ?*std.Build.Step.Compile = null;
 
     var nghttp2_dep: ?*std.Build.Dependency = null;
     var ngtcp2_dep: ?*std.Build.Dependency = null;
-    var nghttp3_dep: ?*std.Build.Dependency = null;
 
     if (enable_tls) {
         if (b.lazyDependency("aws_lc", .{})) |upstream| {
@@ -142,10 +140,6 @@ pub fn build(b: *std.Build) !void {
     }
 
     if (enable_quic and libcrypto != null and libssl != null) {
-        if (b.lazyDependency("nghttp3", .{})) |dep3| {
-            nghttp3_dep = dep3;
-            libnghttp3 = buildNghttp3(b, dep3, target, optimize);
-        }
         if (b.lazyDependency("ngtcp2", .{})) |dept| {
             ngtcp2_dep = dept;
             libngtcp2 = buildNgtcp2(b, dept, target, optimize, libcrypto.?, libssl.?);
@@ -243,13 +237,11 @@ pub fn build(b: *std.Build) !void {
             tc.addIncludePath(nghttp2_dep.?.path("lib/includes"));
             http_wire_mod.linkLibrary(libnghttp2.?);
         }
-        if (enable_quic and ngtcp2_dep != null and nghttp3_dep != null and libngtcp2 != null and libnghttp3 != null) {
+        if (enable_quic and ngtcp2_dep != null and libngtcp2 != null) {
             tc.defineCMacro("SLUICE_ENABLE_QUIC", "1");
             tc.addIncludePath(ngtcp2_dep.?.path("lib/includes"));
             tc.addIncludePath(ngtcp2_dep.?.path("crypto/includes"));
-            tc.addIncludePath(nghttp3_dep.?.path("lib/includes"));
             http_wire_mod.linkLibrary(libngtcp2.?);
-            http_wire_mod.linkLibrary(libnghttp3.?);
         }
         http_wire_mod.addImport("c_proto", tc.createModule());
     }
@@ -407,11 +399,14 @@ pub fn build(b: *std.Build) !void {
         "realtime",
         "verified_tls_client",
     });
-    // Everything below needs an operating system, so a WebAssembly or
-    // freestanding `zig build` of this package checks the modules above and
-    // stops. Dependents still get every module declared above.
+    // Everything below needs an operating system, so a WebAssembly `zig build`
+    // of this package checks the modules above and stops, and any other
+    // freestanding one fails. Dependents still get every module declared above.
     if (b.isRoot() and (target.result.cpu.arch.isWasm() or target.result.os.tag == .freestanding)) {
-        b.getInstallStep().dependOn(wasm_check_step);
+        b.getInstallStep().dependOn(if (target.result.cpu.arch.isWasm()) wasm_check_step else &b.addFail(b.fmt(
+            "sluice has no programs for {s}-freestanding; `zig build wasm-check` compiles its socket-free modules for wasm32-freestanding",
+            .{@tagName(target.result.cpu.arch)},
+        )).step);
         return;
     }
 
@@ -1404,64 +1399,6 @@ fn buildNghttp2(
         .flags = &.{ "-std=c11", "-fno-sanitize=undefined" },
     });
     return b.addLibrary(.{ .name = "nghttp2", .linkage = .static, .root_module = mod });
-}
-
-fn buildNghttp3(
-    b: *std.Build,
-    dep: *std.Build.Dependency,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-) *std.Build.Step.Compile {
-    const mod = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    mod.addIncludePath(dep.path("lib/includes"));
-    mod.addIncludePath(dep.path("lib"));
-    mod.addCMacro("BUILDING_NGHTTP3", "1");
-    mod.addCMacro("NGHTTP3_STATICLIB", "1");
-    mod.addCMacro("HAVE_ARPA_INET_H", "1");
-    mod.addCMacro("HAVE_NETINET_IN_H", "1");
-    mod.addCSourceFiles(.{
-        .root = dep.path(""),
-        .files = &.{
-            "lib/nghttp3_balloc.c",
-            "lib/nghttp3_buf.c",
-            "lib/nghttp3_callbacks.c",
-            "lib/nghttp3_conn.c",
-            "lib/nghttp3_conv.c",
-            "lib/nghttp3_debug.c",
-            "lib/nghttp3_err.c",
-            "lib/nghttp3_frame.c",
-            "lib/nghttp3_gaptr.c",
-            "lib/nghttp3_http.c",
-            "lib/nghttp3_idtr.c",
-            "lib/nghttp3_ksl.c",
-            "lib/nghttp3_map.c",
-            "lib/nghttp3_mem.c",
-            "lib/nghttp3_objalloc.c",
-            "lib/nghttp3_opl.c",
-            "lib/nghttp3_pq.c",
-            "lib/nghttp3_qpack.c",
-            "lib/nghttp3_qpack_huffman.c",
-            "lib/nghttp3_qpack_huffman_data.c",
-            "lib/nghttp3_range.c",
-            "lib/nghttp3_ratelim.c",
-            "lib/nghttp3_rcbuf.c",
-            "lib/nghttp3_ringbuf.c",
-            "lib/nghttp3_settings.c",
-            "lib/nghttp3_str.c",
-            "lib/nghttp3_stream.c",
-            "lib/nghttp3_tnode.c",
-            "lib/nghttp3_unreachable.c",
-            "lib/nghttp3_vec.c",
-            "lib/nghttp3_version.c",
-            "lib/sfparse/sfparse.c",
-        },
-        .flags = &.{ "-std=c11", "-fno-sanitize=undefined" },
-    });
-    return b.addLibrary(.{ .name = "nghttp3", .linkage = .static, .root_module = mod });
 }
 
 fn buildNgtcp2(

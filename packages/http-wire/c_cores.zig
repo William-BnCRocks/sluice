@@ -1,5 +1,5 @@
 //! Unified C protocol core bindings (Milestone 1 proof):
-//! Links nghttp2 (HTTP/2), ngtcp2 + ngtcp2_crypto_boringssl (QUIC), nghttp3 (HTTP/3),
+//! Links nghttp2 (HTTP/2), ngtcp2 + ngtcp2_crypto_boringssl (QUIC),
 //! all against ONE shared AWS-LC libcrypto/libssl build.
 
 const std = @import("std");
@@ -11,7 +11,6 @@ pub const c = if (build_options.enable_tls or build_options.enable_h2 or build_o
 pub const Versions = struct {
     nghttp2: []const u8,
     ngtcp2: []const u8,
-    nghttp3: []const u8,
 };
 
 pub fn linkedVersions() Versions {
@@ -19,7 +18,6 @@ pub fn linkedVersions() Versions {
     return .{
         .nghttp2 = if (build_options.enable_h2 and @hasDecl(c, "nghttp2_version")) std.mem.span(c.nghttp2_version(0).*.version_str) else "disabled",
         .ngtcp2 = if (quic_linked and @hasDecl(c, "ngtcp2_version")) std.mem.span(c.ngtcp2_version(0).*.version_str) else "disabled",
-        .nghttp3 = if (quic_linked and @hasDecl(c, "nghttp3_version")) std.mem.span(c.nghttp3_version(0).*.version_str) else "disabled",
     };
 }
 
@@ -83,13 +81,12 @@ fn pumpBio(src_net: *c.BIO, dst_net: *c.BIO) void {
     }
 }
 
-test "M1 unified proof: AWS-LC TLS 1.3 + ALPN h2 + nghttp2 + ngtcp2 + nghttp3" {
+test "M1 unified proof: AWS-LC TLS 1.3 + ALPN h2 + nghttp2 + ngtcp2" {
     if (!build_options.enable_c_cores) return;
 
     const vers = linkedVersions();
     try std.testing.expect(vers.nghttp2.len > 0);
     try std.testing.expect(vers.ngtcp2.len > 0);
-    try std.testing.expect(vers.nghttp3.len > 0);
 
     // 1. Generate in-memory self-signed EC P-256 cert via AWS-LC.
     const id = try generateSelfSignedP256();
@@ -161,7 +158,7 @@ test "M1 unified proof: AWS-LC TLS 1.3 + ALPN h2 + nghttp2 + ngtcp2 + nghttp3" {
     try std.testing.expectEqual(@as(c_int, 0), c.nghttp2_session_server_new2(&h2_sess, h2_cbs, null, h2_opts));
     defer c.nghttp2_session_del(h2_sess);
 
-    // 5. Verify QUIC (ngtcp2 + ngtcp2_crypto_boringssl) & HTTP/3 (nghttp3) on the same AWS-LC.
+    // 5. Verify QUIC (ngtcp2 + ngtcp2_crypto_boringssl) on the same AWS-LC.
     const quic_srv_ctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.SslCtxInitFailed;
     defer c.SSL_CTX_free(quic_srv_ctx);
     try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_crypto_boringssl_configure_server_context(quic_srv_ctx));
@@ -169,8 +166,4 @@ test "M1 unified proof: AWS-LC TLS 1.3 + ALPN h2 + nghttp2 + ngtcp2 + nghttp3" {
     const quic_cli_ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.SslCtxInitFailed;
     defer c.SSL_CTX_free(quic_cli_ctx);
     try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_crypto_boringssl_configure_client_context(quic_cli_ctx));
-
-    var h3_settings: c.nghttp3_settings = undefined;
-    c.nghttp3_settings_default(&h3_settings);
-    try std.testing.expect(h3_settings.max_field_section_size > 0);
 }

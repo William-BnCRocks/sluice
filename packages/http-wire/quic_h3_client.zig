@@ -10,12 +10,6 @@ const PeerCtx = wire.PeerCtx;
 const getConnRef = wire.getConnRef;
 const randCb = wire.randCb;
 const getNewCidCb = wire.getNewCidCb;
-const makeH3Nv = wire.makeH3Nv;
-const h3CliRecvHeader = wire.h3CliRecvHeader;
-const h3CliRecvData = wire.h3CliRecvData;
-const h3CliEndStream = wire.h3CliEndStream;
-const quicRecvStreamData = wire.quicRecvStreamData;
-const quicAckedStreamDataOffset = wire.quicAckedStreamDataOffset;
 const bindH3ControlStreams = wire.bindH3ControlStreams;
 const flushPeerToUdp = wire.flushPeerToUdp;
 
@@ -198,8 +192,7 @@ fn exchange(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOpt
     cli_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     cli_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     cli_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
-    cli_cbs.recv_stream_data = quicRecvStreamData;
-    cli_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+    wire.setStreamCallbacks(&cli_cbs);
 
     var settings = std.mem.zeroes(c.ngtcp2_settings);
     c.ngtcp2_settings_default(&settings);
@@ -231,17 +224,8 @@ fn exchange(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOpt
     defer c.ngtcp2_conn_del(cli_peer.conn);
     c.ngtcp2_conn_set_tls_native_handle(cli_peer.conn, cli_peer.ssl);
 
-    var h3_settings: c.nghttp3_settings = undefined;
-    c.nghttp3_settings_default(&h3_settings);
-    var h3_cbs = std.mem.zeroes(c.nghttp3_callbacks);
-    h3_cbs.recv_header = h3CliRecvHeader;
-    h3_cbs.recv_data = h3CliRecvData;
-    h3_cbs.deferred_consume = wire.h3CliConsumed;
-    h3_cbs.end_stream = h3CliEndStream;
-    if (c.nghttp3_conn_client_new(&cli_peer.h3, &h3_cbs, &h3_settings, null, &cli_peer) != 0) {
-        return error.H3InitFailed;
-    }
-    defer c.nghttp3_conn_del(cli_peer.h3);
+    cli_peer.initH3() catch return error.H3InitFailed;
+    defer cli_peer.deinitH3();
 
     var rx_buf: [2048]u8 = undefined;
     var pi = std.mem.zeroes(c.ngtcp2_pkt_info);
@@ -249,7 +233,7 @@ fn exchange(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOpt
 
     try flushPeerToUdp(io, &cli_peer, &cli_sock, srv_addr, quicTimestamp(io));
 
-    while (!cli_peer.resp_done) {
+    while (!cli_peer.resp_done and !cli_peer.resp_failed) {
         const now = quicTimestamp(io);
         if (now >= deadline) break;
         const expiry = c.ngtcp2_conn_get_expiry2(cli_peer.conn);
@@ -271,6 +255,7 @@ fn exchange(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOpt
         if (ts >= deadline) break;
         const rc = c.ngtcp2_conn_read_pkt(cli_peer.conn, &cli_path, &pi, &rx_buf, pkt.data.len, ts);
         if (cli_peer.resp_body_overflow) break;
+        if (rc != 0 and wire.h3CloseReason(&cli_peer) != null) break;
         if (rc != 0) return error.QuicReadFailed;
         if (!req_sent and c.ngtcp2_conn_get_handshake_completed(cli_peer.conn) != 0) {
             try bindH3ControlStreams(&cli_peer);
@@ -278,26 +263,23 @@ fn exchange(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOpt
             if (c.ngtcp2_conn_open_bidi_stream(cli_peer.conn, &req_stream_id, null) != 0) {
                 return error.QuicStreamOpenFailed;
             }
-            var req_hdrs = [_]c.nghttp3_nv{
-                makeH3Nv(":method", options.method),
-                makeH3Nv(":scheme", "https"),
-                makeH3Nv(":authority", options.server_name),
-                makeH3Nv(":path", path),
-                undefined,
-                undefined,
+            var fields: [6]wire.Field = undefined;
+            fields[0..4].* = .{
+                .{ .name = ":method", .value = options.method },
+                .{ .name = ":scheme", .value = "https" },
+                .{ .name = ":authority", .value = options.server_name },
+                .{ .name = ":path", .value = path },
             };
             var count: usize = 4;
             if (options.authorization) |auth| {
-                req_hdrs[count] = makeH3Nv("authorization", auth);
+                fields[count] = .{ .name = "authorization", .value = auth };
                 count += 1;
             }
             if (options.origin) |origin| {
-                req_hdrs[count] = makeH3Nv("origin", origin);
+                fields[count] = .{ .name = "origin", .value = origin };
                 count += 1;
             }
-            if (c.nghttp3_conn_submit_request(cli_peer.h3, req_stream_id, &req_hdrs, count, null, null) != 0) {
-                return error.H3SubmitFailed;
-            }
+            cli_peer.sendRequest(req_stream_id, fields[0..count]) catch return error.H3SubmitFailed;
             req_sent = true;
         }
         try flushPeerToUdp(io, &cli_peer, &cli_sock, srv_addr, ts);
@@ -306,13 +288,50 @@ fn exchange(io: std.Io, server_port: u16, path: []const u8, options: H3ClientOpt
     // Release the peer promptly even when the body exceeded our receive buffer.
     var reason: c.ngtcp2_ccerr = undefined;
     c.ngtcp2_ccerr_default(&reason);
+    if (wire.h3CloseReason(&cli_peer)) |failure| reason = failure;
     var close_packet: [1452]u8 = undefined;
     if (closeTimeout(quicTimestamp(io), deadline)) |timeout| {
         const len = c.ngtcp2_conn_write_connection_close(cli_peer.conn, null, null, &close_packet, close_packet.len, &reason, quicTimestamp(io));
-        const dest = core_io.os_driver.toIpAddress(srv_addr);
-        if (len > 0) cli_sock.socket.sendTimeout(io, &dest, close_packet[0..@intCast(len)], timeout) catch {};
+        if (len > 0) try sendClose(io, &cli_sock, srv_addr, close_packet[0..@intCast(len)], timeout);
     }
+    if (wire.h3CloseReason(&cli_peer) != null) return error.QuicReadFailed;
     return finishResponse(&cli_peer);
+}
+
+/// Delivery is best effort; only cancelation is reported.
+fn sendClose(
+    io: std.Io,
+    sock: *const @import("core_io").os_driver.UdpSocket,
+    peer: @import("core_io").Address,
+    packet: []const u8,
+    timeout: std.Io.Timeout,
+) error{Canceled}!void {
+    const dest = @import("core_io").os_driver.toIpAddress(peer);
+    sock.socket.sendTimeout(io, &dest, packet, timeout) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => {},
+    };
+}
+
+test "an HTTP/3 close reports cancelation and no other error" {
+    const Script = struct {
+        fn operate(userdata: ?*anyopaque, _: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+            const failure: *const std.Io.net.Socket.SendError = @ptrCast(@alignCast(userdata.?));
+            return if (failure.* == error.Canceled) error.Canceled else .{ .net_send = .{ error.NetworkDown, 0 } };
+        }
+    };
+    var vtable = std.Io.failing.vtable.*;
+    vtable.operate = Script.operate;
+    const sock: @import("core_io").os_driver.UdpSocket = .{
+        .socket = .{ .handle = undefined, .address = .{ .ip4 = .loopback(0) } },
+        .bound_addr = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 0 },
+    };
+    const peer: @import("core_io").Address = .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = 4433 };
+    var failure: std.Io.net.Socket.SendError = error.Canceled;
+    const io: std.Io = .{ .userdata = &failure, .vtable = &vtable };
+    try std.testing.expectError(error.Canceled, sendClose(io, &sock, peer, "close", .none));
+    failure = error.NetworkDown;
+    try sendClose(io, &sock, peer, "close", .none);
 }
 
 // A best-effort close shares the exchange deadline and never starts a new budget.
@@ -329,8 +348,9 @@ test "HTTP/3 best-effort close has only the remaining exchange budget" {
     try std.testing.expect(closeTimeout(101, 100) == null);
 }
 
-fn finishResponse(peer: *const PeerCtx) error{ H3ResponseTooLarge, H3NoResponse, Timeout }!H3ResponseView {
+fn finishResponse(peer: *const PeerCtx) error{ H3ResponseTooLarge, H3ResponseFailed, H3NoResponse, Timeout }!H3ResponseView {
     if (peer.resp_body_overflow) return error.H3ResponseTooLarge;
+    if (peer.resp_failed) return error.H3ResponseFailed;
     if (!peer.resp_done) return error.Timeout;
     if (peer.resp_status_len == 0) return error.H3NoResponse;
     return .{

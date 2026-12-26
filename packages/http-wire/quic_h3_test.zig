@@ -16,16 +16,6 @@ const randCb = wire.randCb;
 const getNewCidCb = wire.getNewCidCb;
 const alpnSelectH3 = wire.alpnSelectH3;
 const generateSelfSignedP256 = wire.generateSelfSignedP256;
-const makeH3Nv = wire.makeH3Nv;
-const h3SrvRecvHeader = wire.h3SrvRecvHeader;
-const h3SrvEndStream = wire.h3SrvEndStream;
-const h3CliRecvHeader = wire.h3CliRecvHeader;
-const h3CliRecvData = wire.h3CliRecvData;
-const h3CliEndStream = wire.h3CliEndStream;
-const quicRecvStreamData = wire.quicRecvStreamData;
-const quicAckedStreamDataOffset = wire.quicAckedStreamDataOffset;
-const responseStreamClosed = wire.responseStreamClosed;
-const streamCreditExtended = wire.streamCreditExtended;
 const bindH3ControlStreams = wire.bindH3ControlStreams;
 const accountStreamWrite = wire.accountStreamWrite;
 const flushPeerToUdp = wire.flushPeerToUdp;
@@ -57,6 +47,14 @@ const deinitH3ClientContext = client.deinitH3ClientContext;
 const h3GetOverUdp = client.h3GetOverUdp;
 const h3GetWithOptions = client.h3GetWithOptions;
 
+/// The request that the tests send.
+pub const healthz_request = [_]wire.Field{
+    .{ .name = ":method", .value = "GET" },
+    .{ .name = ":scheme", .value = "https" },
+    .{ .name = ":authority", .value = "localhost" },
+    .{ .name = ":path", .value = "/healthz" },
+};
+
 test "HTTP/3 response callbacks enforce the cumulative body limit" {
     if (!build_options.enable_quic) return error.SkipZigTest;
     var data: [257]u8 = undefined;
@@ -65,20 +63,29 @@ test "HTTP/3 response callbacks enforce the cumulative body limit" {
         for ([_]usize{ 0, 129, 255 }) |split| {
             var body: [256]u8 = undefined;
             var peer = PeerCtx{ .is_server = false, .resp_body = &body };
-            if (split != 0) try std.testing.expectEqual(0, h3CliRecvData(null, 0, &data, split, &peer, null));
-            const rc = h3CliRecvData(null, 0, data[split..].ptr, len - split, &peer, null);
+            try wire.clientEvent(&peer, .{ .data = .{ .stream = 0, .bytes = data[0..split] } });
+            const rest = wire.clientEvent(&peer, .{ .data = .{ .stream = 0, .bytes = data[split..len] } });
             if (len > body.len) {
-                try std.testing.expectEqual(c.NGHTTP3_ERR_CALLBACK_FAILURE, rc);
+                try std.testing.expectError(error.H3ResponseTooLarge, rest);
                 try std.testing.expect(peer.resp_body_overflow);
                 try std.testing.expectEqual(split, peer.resp_body_len);
             } else {
-                try std.testing.expectEqual(0, rc);
-                try std.testing.expectEqual(0, h3CliEndStream(null, 0, &peer, null));
+                try rest;
+                try wire.clientEvent(&peer, .{ .end = .{ .stream = 0 } });
                 try std.testing.expect(peer.resp_done and !peer.resp_body_overflow);
                 try std.testing.expectEqualSlices(u8, data[0..len], body[0..peer.resp_body_len]);
             }
         }
     }
+}
+
+test "HTTP/3 GOAWAY fails only a request that the server refuses" {
+    if (!build_options.enable_quic) return error.SkipZigTest;
+    var peer = PeerCtx{ .is_server = false, .request_stream = 0 };
+    try wire.clientEvent(&peer, .{ .goaway = .{ .id = 4 } });
+    try std.testing.expect(!peer.resp_failed);
+    try wire.clientEvent(&peer, .{ .goaway = .{ .id = 0 } });
+    try std.testing.expect(peer.resp_failed);
 }
 
 test "HTTP/3 one-shot client rejects oversized responses and accepts caller storage" {
@@ -181,12 +188,9 @@ test "HTTP/3 status client times out without a complete exchange" {
 
 test "QUIC write outcomes retire only the matching HTTP/3 response" {
     if (!build_options.enable_quic) return;
-    var peer = PeerCtx{ .request_stream = 4 };
-    var settings: c.nghttp3_settings = undefined;
-    c.nghttp3_settings_default(&settings);
-    const callbacks = std.mem.zeroes(c.nghttp3_callbacks);
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_server_new(&peer.h3, &callbacks, &settings, null, &peer));
-    defer c.nghttp3_conn_del(peer.h3);
+    var peer = PeerCtx{ .is_server = true, .request_stream = 4 };
+    try peer.initH3();
+    defer peer.deinitH3();
 
     try accountStreamWrite(&peer, 4, c.NGTCP2_ERR_STREAM_DATA_BLOCKED, -1);
     try accountStreamWrite(&peer, 0, c.NGTCP2_ERR_STREAM_NOT_FOUND, -1);
@@ -201,42 +205,10 @@ fn pumpQuic(src: *PeerCtx, dst: *PeerCtx, path_to_dst: *const c.ngtcp2_path, ts:
     var pi: c.ngtcp2_pkt_info = undefined;
 
     for (0..16) |_| {
-        var stream_id: i64 = -1;
-        var fin: c_int = 0;
-        var vecs: [8]c.nghttp3_vec = undefined;
-        var vcnt: isize = 0;
-
-        if (src.h3_bound) {
-            vcnt = c.nghttp3_conn_writev_stream(src.h3, &stream_id, &fin, &vecs, vecs.len);
-            if (vcnt < 0) return error.H3WriteFailed;
-        }
-
-        var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
-        if (fin != 0) flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
-
-        var pdatalen: isize = -1;
-        const n = if (stream_id >= 0)
-            c.ngtcp2_conn_writev_stream(
-                src.conn,
-                null,
-                &pi,
-                &pkt_buf,
-                pkt_buf.len,
-                &pdatalen,
-                flags,
-                stream_id,
-                @as([*c]const c.ngtcp2_vec, @ptrCast(&vecs)),
-                @as(usize, @intCast(vcnt)),
-                ts,
-            )
-        else
-            c.ngtcp2_conn_write_pkt(src.conn, null, &pi, &pkt_buf, pkt_buf.len, ts);
-
-        try accountStreamWrite(src, stream_id, n, pdatalen);
-        if (n < 0) continue;
+        const n = try wire.writePacket(src, &pkt_buf, ts) orelse continue;
         if (n == 0) break;
 
-        const rrc = c.ngtcp2_conn_read_pkt(dst.conn, path_to_dst, &pi, &pkt_buf, @as(usize, @intCast(n)), ts);
+        const rrc = c.ngtcp2_conn_read_pkt(dst.conn, path_to_dst, &pi, &pkt_buf, n, ts);
         if (rrc != 0) return error.QuicReadFailed;
     }
 }
@@ -324,8 +296,7 @@ test "M8 full QUIC v1 client-server handshake + HTTP/3 GET /healthz -> 200 ok-h3
     cli_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     cli_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     cli_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
-    cli_cbs.recv_stream_data = quicRecvStreamData;
-    cli_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+    wire.setStreamCallbacks(&cli_cbs);
 
     var srv_cbs = std.mem.zeroes(c.ngtcp2_callbacks);
     srv_cbs.recv_client_initial = c.ngtcp2_crypto_recv_client_initial_cb;
@@ -339,8 +310,7 @@ test "M8 full QUIC v1 client-server handshake + HTTP/3 GET /healthz -> 200 ok-h3
     srv_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     srv_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     srv_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
-    srv_cbs.recv_stream_data = quicRecvStreamData;
-    srv_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+    wire.setStreamCallbacks(&srv_cbs);
 
     var settings = std.mem.zeroes(c.ngtcp2_settings);
     c.ngtcp2_settings_default(&settings);
@@ -391,22 +361,10 @@ test "M8 full QUIC v1 client-server handshake + HTTP/3 GET /healthz -> 200 ok-h3
     defer c.ngtcp2_conn_del(srv_peer.conn);
     c.ngtcp2_conn_set_tls_native_handle(srv_peer.conn, srv_peer.ssl);
 
-    // 3. Create nghttp3 server & client sessions.
-    var h3_settings: c.nghttp3_settings = undefined;
-    c.nghttp3_settings_default(&h3_settings);
-
-    var h3_srv_cbs = std.mem.zeroes(c.nghttp3_callbacks);
-    h3_srv_cbs.recv_header = h3SrvRecvHeader;
-    h3_srv_cbs.end_stream = h3SrvEndStream;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_server_new(&srv_peer.h3, &h3_srv_cbs, &h3_settings, null, &srv_peer));
-    defer c.nghttp3_conn_del(srv_peer.h3);
-
-    var h3_cli_cbs = std.mem.zeroes(c.nghttp3_callbacks);
-    h3_cli_cbs.recv_header = h3CliRecvHeader;
-    h3_cli_cbs.recv_data = h3CliRecvData;
-    h3_cli_cbs.end_stream = h3CliEndStream;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_client_new(&cli_peer.h3, &h3_cli_cbs, &h3_settings, null, &cli_peer));
-    defer c.nghttp3_conn_del(cli_peer.h3);
+    try srv_peer.initH3();
+    defer srv_peer.deinitH3();
+    try cli_peer.initH3();
+    defer cli_peer.deinitH3();
 
     // 4. Complete full QUIC v1 TLS 1.3 handshake!
     var ts: u64 = 1_000_000;
@@ -429,13 +387,7 @@ test "M8 full QUIC v1 client-server handshake + HTTP/3 GET /healthz -> 200 ok-h3
 
     var req_stream_id: i64 = 0;
     try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_bidi_stream(cli_peer.conn, &req_stream_id, null));
-    var req_hdrs = [_]c.nghttp3_nv{
-        makeH3Nv(":method", "GET"),
-        makeH3Nv(":scheme", "https"),
-        makeH3Nv(":authority", "localhost"),
-        makeH3Nv(":path", "/healthz"),
-    };
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_submit_request(cli_peer.h3, req_stream_id, &req_hdrs, req_hdrs.len, null, null));
+    try cli_peer.sendRequest(req_stream_id, &healthz_request);
 
     for (0..12) |_| {
         ts += 1_000_000;
@@ -448,6 +400,9 @@ test "M8 full QUIC v1 client-server handshake + HTTP/3 GET /healthz -> 200 ok-h3
     try std.testing.expectEqualStrings("/healthz", srv_peer.req_path[0..srv_peer.req_path_len]);
     try std.testing.expectEqualStrings("200", cli_peer.resp_status[0..cli_peer.resp_status_len]);
     try std.testing.expectEqualStrings("ok-h3", cli_peer.resp_body[0..cli_peer.resp_body_len]);
+    // The server has acknowledged the client's SETTINGS, so nothing holds them.
+    const control = &cli_peer.h3.?.critical.?[0].out;
+    try std.testing.expect(control.sent > 0 and control.count == 0);
 }
 
 fn pumpQuicOverUdp(
@@ -465,43 +420,11 @@ fn pumpQuicOverUdp(
     var pi: c.ngtcp2_pkt_info = undefined;
 
     for (0..16) |_| {
-        var stream_id: i64 = -1;
-        var fin: c_int = 0;
-        var vecs: [8]c.nghttp3_vec = undefined;
-        var vcnt: isize = 0;
-
-        if (src.h3_bound) {
-            vcnt = c.nghttp3_conn_writev_stream(src.h3, &stream_id, &fin, &vecs, vecs.len);
-            if (vcnt < 0) return error.H3WriteFailed;
-        }
-
-        var flags: u32 = c.NGTCP2_WRITE_STREAM_FLAG_NONE;
-        if (fin != 0) flags |= c.NGTCP2_WRITE_STREAM_FLAG_FIN;
-
-        var pdatalen: isize = -1;
-        const n = if (stream_id >= 0)
-            c.ngtcp2_conn_writev_stream(
-                src.conn,
-                null,
-                &pi,
-                &pkt_buf,
-                pkt_buf.len,
-                &pdatalen,
-                flags,
-                stream_id,
-                @as([*c]const c.ngtcp2_vec, @ptrCast(&vecs)),
-                @as(usize, @intCast(vcnt)),
-                ts,
-            )
-        else
-            c.ngtcp2_conn_write_pkt(src.conn, null, &pi, &pkt_buf, pkt_buf.len, ts);
-
-        try accountStreamWrite(src, stream_id, n, pdatalen);
-        if (n < 0) continue;
+        const n = try wire.writePacket(src, &pkt_buf, ts) orelse continue;
         if (n == 0) break;
 
         // Transmit real encrypted QUIC UDP datagram across kernel loopback!
-        const dg = [_]core_io.Datagram{.{ .peer = dst_sock.bound_addr, .data = pkt_buf[0..@intCast(n)] }};
+        const dg = [_]core_io.Datagram{.{ .peer = dst_sock.bound_addr, .data = pkt_buf[0..n] }};
         _ = try src_sock.sendBatch(io, &dg);
         const recvd = try dst_sock.receiveOne(io, &rx_buf);
 
@@ -598,8 +521,7 @@ test "M11 live kernel UDP loopback: QUIC v1 handshake + HTTP/3 GET /healthz -> 2
     cli_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     cli_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     cli_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
-    cli_cbs.recv_stream_data = quicRecvStreamData;
-    cli_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+    wire.setStreamCallbacks(&cli_cbs);
 
     var srv_cbs = std.mem.zeroes(c.ngtcp2_callbacks);
     srv_cbs.recv_client_initial = c.ngtcp2_crypto_recv_client_initial_cb;
@@ -613,8 +535,7 @@ test "M11 live kernel UDP loopback: QUIC v1 handshake + HTTP/3 GET /healthz -> 2
     srv_cbs.delete_crypto_aead_ctx = c.ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     srv_cbs.delete_crypto_cipher_ctx = c.ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     srv_cbs.get_path_challenge_data = c.ngtcp2_crypto_get_path_challenge_data_cb;
-    srv_cbs.recv_stream_data = quicRecvStreamData;
-    srv_cbs.acked_stream_data_offset = quicAckedStreamDataOffset;
+    wire.setStreamCallbacks(&srv_cbs);
 
     var settings = std.mem.zeroes(c.ngtcp2_settings);
     c.ngtcp2_settings_default(&settings);
@@ -665,21 +586,10 @@ test "M11 live kernel UDP loopback: QUIC v1 handshake + HTTP/3 GET /healthz -> 2
     defer c.ngtcp2_conn_del(srv_peer.conn);
     c.ngtcp2_conn_set_tls_native_handle(srv_peer.conn, srv_peer.ssl);
 
-    var h3_settings: c.nghttp3_settings = undefined;
-    c.nghttp3_settings_default(&h3_settings);
-
-    var h3_srv_cbs = std.mem.zeroes(c.nghttp3_callbacks);
-    h3_srv_cbs.recv_header = h3SrvRecvHeader;
-    h3_srv_cbs.end_stream = h3SrvEndStream;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_server_new(&srv_peer.h3, &h3_srv_cbs, &h3_settings, null, &srv_peer));
-    defer c.nghttp3_conn_del(srv_peer.h3);
-
-    var h3_cli_cbs = std.mem.zeroes(c.nghttp3_callbacks);
-    h3_cli_cbs.recv_header = h3CliRecvHeader;
-    h3_cli_cbs.recv_data = h3CliRecvData;
-    h3_cli_cbs.end_stream = h3CliEndStream;
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_client_new(&cli_peer.h3, &h3_cli_cbs, &h3_settings, null, &cli_peer));
-    defer c.nghttp3_conn_del(cli_peer.h3);
+    try srv_peer.initH3();
+    defer srv_peer.deinitH3();
+    try cli_peer.initH3();
+    defer cli_peer.deinitH3();
 
     var ts: u64 = 1_000_000;
     for (0..12) |_| {
@@ -700,13 +610,7 @@ test "M11 live kernel UDP loopback: QUIC v1 handshake + HTTP/3 GET /healthz -> 2
 
     var req_stream_id: i64 = 0;
     try std.testing.expectEqual(@as(c_int, 0), c.ngtcp2_conn_open_bidi_stream(cli_peer.conn, &req_stream_id, null));
-    var req_hdrs = [_]c.nghttp3_nv{
-        makeH3Nv(":method", "GET"),
-        makeH3Nv(":scheme", "https"),
-        makeH3Nv(":authority", "localhost"),
-        makeH3Nv(":path", "/healthz"),
-    };
-    try std.testing.expectEqual(@as(c_int, 0), c.nghttp3_conn_submit_request(cli_peer.h3, req_stream_id, &req_hdrs, req_hdrs.len, null, null));
+    try cli_peer.sendRequest(req_stream_id, &healthz_request);
 
     for (0..12) |_| {
         ts += 1_000_000;
