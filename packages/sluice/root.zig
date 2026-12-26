@@ -10,6 +10,7 @@ pub const tls = @import("tls");
 pub const pki = @import("pki");
 pub const http_framing = @import("http_framing");
 pub const brotli = @import("brotli");
+pub const content_coding = @import("content_coding");
 pub const http_wire = @import("http_wire");
 pub const http_middleware = @import("http_middleware");
 pub const acme = @import("acme");

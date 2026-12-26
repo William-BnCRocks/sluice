@@ -210,6 +210,14 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
 
+    // Bounded decoding of gzip, deflate, br and zstd bodies, for any HTTP version.
+    const content_coding_mod = b.addModule("content_coding", .{
+        .root_source_file = b.path("packages/content-coding/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "brotli", .module = brotli_mod }},
+    });
+
     const any_c_proto = enable_tls or enable_h2 or enable_quic;
     const http_wire_mod = b.addModule("http_wire", .{
         .root_source_file = b.path("packages/http-wire/root.zig"),
@@ -286,6 +294,8 @@ pub fn build(b: *std.Build) !void {
         .pki = pki_mod,
         .http_framing = http_framing_mod,
         .http_wire = http_wire_mod,
+        .brotli = brotli_mod,
+        .content_coding = content_coding_mod,
         .client = client_mod,
         .certificate_policy = certificate_policy,
         .ip_identity = ip_identity,
@@ -370,6 +380,7 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "pki", .module = pki_mod },
             .{ .name = "http_framing", .module = http_framing_mod },
             .{ .name = "brotli", .module = brotli_mod },
+            .{ .name = "content_coding", .module = content_coding_mod },
             .{ .name = "http_wire", .module = http_wire_mod },
             .{ .name = "http_middleware", .module = http_middleware_mod },
             .{ .name = "acme", .module = acme_mod },
@@ -390,6 +401,7 @@ pub fn build(b: *std.Build) !void {
         "brotli",
         "certificate_policy",
         "client_handshake",
+        "content_coding",
         "http_framing",
         "ip_identity",
         "realtime",
@@ -800,6 +812,7 @@ pub fn build(b: *std.Build) !void {
         .{ .step_name = "test-pki", .desc = "Run pki package unit tests", .mod = pki_mod },
         .{ .step_name = "test-http-framing", .desc = "Run offline zero-C http-framing codec tests", .mod = http_framing_mod },
         .{ .step_name = "test-brotli", .desc = "Run brotli decoder tests", .mod = brotli_mod },
+        .{ .step_name = "test-content-coding", .desc = "Run HTTP content decoding tests", .mod = content_coding_mod },
         .{ .step_name = "test-http-wire", .desc = "Run http-wire parser and framing tests", .mod = http_wire_mod },
         .{
             .step_name = "test-telemetry",
@@ -1288,6 +1301,8 @@ const ClientModules = struct {
     pki: *std.Build.Module,
     http_framing: *std.Build.Module,
     http_wire: *std.Build.Module,
+    brotli: *std.Build.Module,
+    content_coding: *std.Build.Module,
     client: *std.Build.Module,
     certificate_policy: *std.Build.Module,
     ip_identity: *std.Build.Module,
@@ -1307,6 +1322,7 @@ const ClientModules = struct {
         mods.client.addImport("tls", mods.tls);
         mods.client.addImport("pki", mods.pki);
         mods.client.addImport("http_wire", mods.http_wire);
+        mods.client.addImport("content_coding", mods.content_coding);
         mods.client.addImport("verified_tls_client", mods.verified_tls_client);
         mods.client.addImport("build_options", options);
     }
@@ -1331,6 +1347,7 @@ const ClientModules = struct {
         core.verified_tls_client.addImport("certificate_policy", core.certificate_policy);
         core.verified_tls_client.addImport("ip_identity", core.ip_identity);
         core.verified_tls_client.addImport("client_handshake", core.client_handshake);
+        core.content_coding.addImport("brotli", core.brotli);
         core.addImports(options);
         return core;
     }
