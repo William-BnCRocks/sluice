@@ -752,6 +752,39 @@ test "a list over the limit is refused as such whatever follows the limit" {
     }
 }
 
+test "a response head or trailers over the limit never complete a message" {
+    const x: Field = .{ .name = "x", .value = "" };
+    const filler: [300]Field = @splat(x);
+    // Fields that are errors within the limit, and one that is not.
+    for ([_]Field{ .{ .name = "connection", .value = "x" }, .{ .name = "content-length", .value = "9" }, x }) |last| {
+        errdefer std.debug.print("last field: {s}\n", .{last.name});
+        const fields = filler ++ .{last};
+        var server: Pair = try .server(.{});
+        defer server.deinit();
+        try server.wire.head(1, &post, false);
+        try server.wire.add(.data, 0, 1, "hi");
+        try server.wire.head(1, &fields, true);
+        try server.expect("head1 request1 data1:2 head1 RST1=enhance_your_calm closed1=enhance_your_calm");
+        // The connection and its tables go on.
+        try server.wire.head(3, &(get ++ .{x}), true);
+        try server.expect("head3 request3/end");
+
+        for ([_][]const u8{ "trailers", "200", "103" }, [_][]const u8{ "head1 response1 data1:2 ", "", "" }) |kind, before| {
+            var client: Pair = try .client(.{ .drop_invalid_fields = true }, "GET");
+            defer client.deinit();
+            if (before.len > 0) {
+                try client.wire.head(1, &ok, false);
+                try client.wire.add(.data, 0, 1, "hi");
+                try client.wire.head(1, &fields, true);
+            } else {
+                try client.wire.head(1, &(.{Field{ .name = ":status", .value = kind }} ++ fields), !std.mem.eql(u8, kind, "103"));
+            }
+            var expected: [128]u8 = undefined;
+            try client.expect(try std.fmt.bufPrint(&expected, "{s}head1 RST1=enhance_your_calm closed1=enhance_your_calm", .{before}));
+        }
+    }
+}
+
 test "too many streams are refused before the limit is acknowledged and an error after" {
     var wire: Wire = try .init();
     defer wire.deinit();

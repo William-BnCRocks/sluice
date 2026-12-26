@@ -403,7 +403,6 @@ pub const H2cClient = struct {
             .head => |head| if (head.stream == self.stream_id) self.beginHead(),
             .field => |field| if (field.stream == self.stream_id) try self.recordField(field.name, field.value),
             .head_end => |head| if (head.stream == self.stream_id) {
-                if (head.too_large) return error.InvalidResponse;
                 try self.endHead();
                 if (head.end_stream) self.resp_end_stream = true;
             },
@@ -414,6 +413,9 @@ pub const H2cClient = struct {
             .closed => |closed| if (closed.stream == self.stream_id) {
                 self.stream_closed = true;
                 self.stream_rst_code = closed.code;
+                // The session found a field section over its limits. Another
+                // attempt would get the same one.
+                if (!closed.by_peer and closed.code == .enhance_your_calm) return error.InvalidResponse;
             },
             // `canReuse` asks the session about GOAWAY.
             .goaway, .reset, .end_sent, .settings_acknowledged => {},
@@ -766,6 +768,33 @@ test "an invalid field from an origin is dropped and the response delivered" {
         try std.testing.expectEqual(if (delivered) h2.ErrorCode.no_error else .protocol_error, client.stream_rst_code);
         if (delivered) try std.testing.expectEqualStrings(case[1], client.responseHead(.GET).raw_head);
         try std.testing.expectEqual(delivered, client.canReuse());
+    }
+}
+
+test "an origin's fields over the session's limits fail the response" {
+    // Invalid fields are dropped before they count towards our own limits.
+    const count = wire.header_bytes_max / 4 + 1;
+    const fields: [count][5]u8 = @splat("\x00\x01x\x01\x01".*);
+    for ([_]enum { interim, trailers }{ .interim, .trailers }) |kind| {
+        var client: H2cClient = .{};
+        defer client.deinit();
+        try requestForTest(&client);
+        const head = "\x00\x00\x01\x01\x04\x00\x00\x00\x01\x88";
+        const interim = "\x00\x00\x05\x01\x00\x00\x00\x00\x01\x08\x03103";
+        try client.feedRx(if (kind == .trailers) head else interim);
+        var rest: []const u8 = @ptrCast(&fields);
+        var first = kind == .trailers;
+        const result = while (rest.len > 0) {
+            const len = @min(rest.len, 16_000);
+            const flags: u8 = if (len == rest.len) 4 else 0;
+            const header = [9]u8{ 0, @intCast(len >> 8), @truncate(len), if (first) 1 else 9, flags | @intFromBool(first), 0, 0, 0, 1 };
+            first = false;
+            client.feedRx(&header) catch |err| break err;
+            client.feedRx(rest[0..len]) catch |err| break err;
+            rest = rest[len..];
+        } else {};
+        try std.testing.expectError(error.InvalidResponse, result);
+        try std.testing.expect(!client.resp_end_stream and client.resp_head_err and !client.canReuse());
     }
 }
 

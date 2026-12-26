@@ -102,7 +102,9 @@ pub const Event = union(enum) {
         stream: StreamId,
         kind: HeadKind,
         end_stream: bool,
-        /// The list exceeded a limit, so some of it was not reported.
+        /// The list exceeded a limit, so some of it was neither checked nor
+        /// reported. The request can only be refused. Other sections over a
+        /// limit reset their stream.
         too_large: bool,
     },
     /// Body octets, valid until the next call to `receive`.
@@ -824,6 +826,12 @@ pub const Session = struct {
         session.decoder.finishBlock() catch return session.failNull(.compression_error);
         const stream = block.stream orelse return null;
         if (stream.resetting) return null;
+        // What was not examined completely must not complete a message. A
+        // request can still be answered, so the application refuses it.
+        if (block.too_large and block.kind != .request) {
+            try session.resetProvoked(stream, .enhance_your_calm);
+            return null;
+        }
         var kind = block.kind;
         session.checkHead(stream, block, &kind) catch {
             try session.resetProvoked(stream, .protocol_error);

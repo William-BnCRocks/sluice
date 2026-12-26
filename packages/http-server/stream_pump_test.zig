@@ -2610,6 +2610,40 @@ test "HTTP/2 fields over a limit are answered with 431 or 414 and leave the tabl
     }
 }
 
+test "HTTP/2 request trailers over the limit reset the stream and dispatch nothing" {
+    if (comptime !build_options.enable_h2) return;
+    const reset = "\x00\x00\x04\x03\x00\x00\x00\x00\x01";
+    for ([_]bool{ false, true }) |stream_bodies| for ([_]usize{ 1, 300 }) |fillers| {
+        var rig: H2Rig = try .init(.{ .enable_h2 = true }, .{}, stream_bodies);
+        defer rig.deinit();
+        const trailers: [300][4]u8 = @splat("\x00\x01x\x00".*);
+        _ = try rig.pump.feedRaw(rig.conn_id, "\x00\x00\x06\x01\x04\x00\x00\x00\x01\x83\x87\x84\x41\x01a", 30);
+        // A streamed body is handed over once it exceeds the buffer.
+        const data = "\x00\x0b\xb8\x00\x00\x00\x00\x00\x01".* ++ @as([3000]u8, @splat('d'));
+        for (0..if (stream_bodies) 3 else 1) |_| try std.testing.expectEqual(data.len, try rig.pump.feedRaw(rig.conn_id, &data, 30));
+        if (stream_bodies) try std.testing.expect(rig.pump.pollEvent().?.http_request.body_streaming);
+        const len: u16 = @intCast(fillers * 4);
+        _ = try rig.pump.feedRaw(rig.conn_id, &.{ 0, @intCast(len >> 8), @truncate(len), 1, 5, 0, 0, 0, 1 }, 31);
+        _ = try rig.pump.feedRaw(rig.conn_id, @as([]const u8, @ptrCast(&trailers))[0..len], 31);
+        var out: [512]u8 = undefined;
+        const sent = out[0..rig.pump.drainRaw(rig.conn_id, &out)];
+        const refused = fillers > 1;
+        try std.testing.expectEqual(refused, std.mem.indexOf(u8, sent, reset) != null);
+        if (stream_bodies) {
+            // The upload never looks complete.
+            var body: [2000]u8 = undefined;
+            const end = for (0..20) |_| {
+                const got = rig.pump.readRequestBody(rig.conn_id, 1, &body);
+                if (got != .bytes) break got;
+            } else return error.BodyTooLong;
+            try std.testing.expect(if (refused) end == .err else end == .eof);
+        } else {
+            const event = rig.pump.pollEvent();
+            try std.testing.expectEqual(!refused, event != null and event.? == .http_request);
+        }
+    };
+}
+
 test "an HTTP/2 connection error is answered with GOAWAY and closes the connection" {
     if (comptime !build_options.enable_h2) return;
     var rig: H2Rig = try .init(.{ .enable_h2 = true }, .{}, false);
